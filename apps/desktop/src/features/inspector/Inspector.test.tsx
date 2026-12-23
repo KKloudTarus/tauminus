@@ -4988,13 +4988,102 @@ it("asks where a shell folder leads once more when the host is back after a fail
   await expect.poll(rootName).toBe("src");
   await view.rerender(shown("/tmp/other"));
   await expect.poll(rootName).toBe("other");
-  // The link moved and the host dropped: the last answer stands in.
+  // The link moved and the host dropped. The old answer does not settle the
+  // folder, nor does the failed lookup: the folder left holds until the host
+  // answers.
   leads = undefined;
+  const names = sampleRootNames();
   await view.rerender(shown("/home/me/link"));
-  await expect.poll(rootName).toBe("src");
+  await vi.waitFor(() =>
+    expect(
+      vi.mocked(f.client.resolveFolder!).mock.calls.filter(([, s]) => s.root === "/home/me/link"),
+    ).toHaveLength(2),
+  );
+  await new Promise((done) => setTimeout(done, 150));
+  expect(rootName()).toBe("other");
+  expect(names.stop()).not.toContain("src");
   leads = "/srv/elsewhere";
   links.send({ kind: "connected" });
   await expect.poll(rootName).toBe("link");
+  await expect.poll(() => row("notes.md")).toBeTruthy();
+});
+
+/** Records each name the tree root shows until `stop`. */
+function sampleRootNames() {
+  const names = new Set<string>();
+  const take = () => {
+    const name = rootName();
+    if (name) names.add(name);
+  };
+  const observer = new MutationObserver(take);
+  observer.observe(document.body, { subtree: true, childList: true, characterData: true });
+  return {
+    stop: () => {
+      take();
+      observer.disconnect();
+      return [...names];
+    },
+  };
+}
+
+it("holds the folder left, not the old place, while a moved link is looked up", async () => {
+  const f = await fixture();
+  const elsewhere = new FakeProjectFilesClient();
+  await elsewhere.create("p", "notes.md", "file");
+  outsideFolders(f, elsewhere);
+  const late = lateResolve();
+  f.client.resolveFolder = late.resolveFolder;
+  const shown = (followFolder?: string) => (
+    <div style={{ height: 500, width: 340 }}>
+      <Inspector {...f} project={project} visible followFolder={followFolder} />
+    </div>
+  );
+  // `/home/me/link` leads to `/work/src`, inside the project.
+  const view = await render(shown("/home/me/link"));
+  await late.answer("/home/me/link", "/work/src");
+  await expect.poll(rootName).toBe("src");
+  await view.rerender(shown("/tmp/other"));
+  await late.answer("/tmp/other");
+  await expect.poll(rootName).toBe("other");
+  // The link was moved; back in it, the writable tree never shows the old place.
+  const names = sampleRootNames();
+  await view.rerender(shown("/home/me/link"));
+  await vi.waitFor(() => expect(late.waiting.has("/home/me/link")).toBe(true));
+  await new Promise((done) => setTimeout(done, 150));
+  expect(rootName()).toBe("other");
+  expect(names.stop()).not.toContain("src");
+  await late.answer("/home/me/link", "/srv/elsewhere");
+  await expect.poll(rootName).toBe("link");
+  await expect.poll(() => row("notes.md")).toBeTruthy();
+});
+
+it("says a folder outside the project is read-only while its host is down", async () => {
+  const f = await fixture();
+  const remote = { ...project, host: "saved" };
+  const elsewhere = new FakeProjectFilesClient();
+  await elsewhere.create("p", "notes.md", "file");
+  const { list } = outsideFolders(f, elsewhere);
+  list.mockRejectedValue(
+    new SessionCommandError({
+      code: "connect_failed",
+      message: "File listing needs a connection.",
+    }),
+  );
+  f.client.resolveFolder = vi.fn<NonNullable<InspectorClient["resolveFolder"]>>(
+    async (_p, scope) => scope.root,
+  );
+  const view = await render(
+    <div style={{ height: 500, width: 340 }}>
+      <Inspector {...f} project={remote} visible followFolder="/tmp/out" />
+    </div>,
+  );
+  await expect.poll(rootName).toBe("out");
+  await expect.element(view.getByRole("button", { name: "Reconnect" })).toBeVisible();
+  await expect
+    .element(
+      view.getByRole("status").filter({ hasText: "outside the project, so it is read-only" }),
+    )
+    .toBeVisible();
 });
 
 it("opens View diff on the first click from behind a folder outside the project", async () => {

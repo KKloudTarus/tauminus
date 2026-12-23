@@ -31,12 +31,44 @@ use super::{
 };
 use crate::fs;
 use crate::ipc::{CommandError, ErrorCode, OutputChunk};
-use tauminus_app::ProjectScope;
+use tauminus_app::ports::FsError;
+use tauminus_app::{ProjectFilesError, ProjectScope};
 use tauminus_domain::{HostPath, HostRef, OsFamily};
 use tauminus_pty::share_links::{DiskLinks, reaches_network};
 use tauri::ipc::Channel;
 
 const NETWORK_REFUSED: &str = "A network share is not shown from a shell's folder.";
+
+/// Rule 2's refusal. The folder is the root here, and it is not the project.
+const OUTSIDE_FOLDER: &str = "the path leads outside this folder";
+
+/// Whether `error` is rule 2's refusal of a path that leaves the folder.
+fn escapes(error: &ProjectFilesError) -> bool {
+    match error {
+        ProjectFilesError::EscapesRoot | ProjectFilesError::Fs(FsError::EscapesRoot) => true,
+        ProjectFilesError::CleanupFailed { primary, .. } => escapes(primary),
+        _ => false,
+    }
+}
+
+/// A file error for the folder: as for a project, but a path that leaves
+/// the folder is named for the folder.
+fn folder_error(error: ProjectFilesError) -> CommandError {
+    if escapes(&error) {
+        CommandError::new(ErrorCode::InvalidArgument, OUTSIDE_FOLDER)
+    } else {
+        fs::fs_error(error)
+    }
+}
+
+/// Why a link in the folder cannot be followed, named for the folder.
+fn link_reason(error: &ProjectFilesError) -> String {
+    if escapes(error) {
+        OUTSIDE_FOLDER.to_owned()
+    } else {
+        error.to_string()
+    }
+}
 
 /// Rules 1 and 4: the folder `requested` names as a root on the project's
 /// host, once its host and connection context still match the project's.
@@ -183,7 +215,7 @@ pub(crate) async fn inspector_folder_list<R: tauri::Runtime>(
         .files
         .list(&folder.scope, &path)
         .await
-        .map_err(fs::fs_error)?;
+        .map_err(folder_error)?;
     Ok(fs::FsListingView {
         path: listing.path,
         entries: listing
@@ -205,7 +237,15 @@ pub(crate) async fn inspector_folder_read<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<fs::FsReadView, CommandError> {
     let folder = resolve_folder(&app, &project_id, &scope, &path).await?;
-    fs::read_in_scope(&folder.files, &folder.scope, &path, None, &on_data).await
+    fs::read_in_scope(
+        &folder.files,
+        &folder.scope,
+        &path,
+        None,
+        &on_data,
+        folder_error,
+    )
+    .await
 }
 
 /// Reads part of a large file below `scope.root` for the read-only preview.
@@ -227,6 +267,7 @@ pub(crate) async fn inspector_folder_read_range<R: tauri::Runtime>(
         range.offset,
         range.length,
         &on_data,
+        folder_error,
     )
     .await
 }
@@ -246,15 +287,17 @@ pub(crate) async fn inspector_folder_link_target<R: tauri::Runtime>(
         .files
         .link_target(&folder.scope, &path)
         .await
-        .map_err(|e| unavailable(e.to_string()))?;
+        .map_err(|e| unavailable(link_reason(&e)))?;
     Ok(LinkTargetView { path, directory })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::folder_scope;
+    use super::{folder_error, folder_scope, link_reason};
     use crate::inspector::InspectorReadScope;
-    use tauminus_app::ProjectScope;
+    use crate::ipc::ErrorCode;
+    use tauminus_app::ports::FsError;
+    use tauminus_app::{ProjectFilesError, ProjectScope};
     use tauminus_domain::{HostPath, HostRef, OsFamily};
 
     fn at(root: &str) -> InspectorReadScope {
@@ -330,5 +373,21 @@ mod tests {
         assert!(folder_scope(&base, "ctx", &other_host).is_err());
         assert!(folder_scope(&base, "reconnected", &at("/srv")).is_err());
         assert!(folder_scope(&base, "ctx", &at("/srv")).is_ok());
+    }
+
+    #[test]
+    fn names_the_folder_not_the_project_for_a_path_that_leaves_it() {
+        for escape in [
+            ProjectFilesError::EscapesRoot,
+            ProjectFilesError::Fs(FsError::EscapesRoot),
+        ] {
+            assert_eq!(link_reason(&escape), "the path leads outside this folder");
+            let error = folder_error(escape);
+            assert_eq!(error.code, ErrorCode::InvalidArgument);
+            assert_eq!(error.message, "the path leads outside this folder");
+        }
+        let other = folder_error(ProjectFilesError::Gone);
+        assert_eq!(other.code, ErrorCode::NotFound);
+        assert_eq!(other.message, ProjectFilesError::Gone.to_string());
     }
 }

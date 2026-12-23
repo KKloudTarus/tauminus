@@ -234,7 +234,7 @@ impl InspectorReadScope {
         channel: &Channel<OutputChunk>,
     ) -> Result<fs::FsReadView, CommandError> {
         self.check(current, context)?;
-        fs::read_in_scope(files, current, path, None, channel).await
+        fs::read_in_scope(files, current, path, None, channel, fs::fs_error).await
     }
     async fn range(
         &self,
@@ -246,7 +246,16 @@ impl InspectorReadScope {
         channel: &Channel<OutputChunk>,
     ) -> Result<fs::FsRangeView, CommandError> {
         self.check(current, context)?;
-        fs::range_in_scope(files, current, path, range.offset, range.length, channel).await
+        fs::range_in_scope(
+            files,
+            current,
+            path,
+            range.offset,
+            range.length,
+            channel,
+            fs::fs_error,
+        )
+        .await
     }
 }
 

@@ -11,8 +11,12 @@ import type { ProjectTree } from "./inspector-store.ts";
 /** The last root found per client and project, for the connection context it was found in. */
 const found = new WeakMap<InspectorClient, Map<string, { key: string; root: string }>>();
 
-/** Shell folders resolved per client, by project, host, context and folder. Answers only. */
-const resolved = new WeakMap<InspectorClient, Map<string, string>>();
+/**
+ * Shell folders resolved per client, by project, host, context and folder.
+ * `failed` marks an answer whose last lookup failed: it is asked again, and
+ * a folder with one is not settled until the host answers.
+ */
+const resolved = new WeakMap<InspectorClient, Map<string, { folder: string; failed: boolean }>>();
 
 function remembered(client: InspectorClient, project: string, key: string): string | undefined {
   const entry = found.get(client)?.get(project);
@@ -137,14 +141,17 @@ function useTreeBack(tree: ProjectTree | undefined, back: () => void): void {
  * The shell's `folder` as the Inspector should place it. A folder inside
  * `roots` as text is itself. One that is not is asked of the host each
  * time the shell moves to it, with its links resolved and in the disk's
- * letter case (the last answer for it stands in while the host is asked): the project's own folder spelled another way (a second
+ * letter case: the project's own folder spelled another way (a second
  * link, `~/Work` for `~/work` on a case-insensitive disk) comes back inside
  * the resolved root and is placed there, keeping the writable tree. A folder
  * really outside, or one the host refuses or cannot resolve, stays as the
  * shell spelled it; a failure is not remembered, and `askAgain` asks once
- * more for a folder without an answer, as when the host comes back. While the host is asked, the last
- * folder placed for the same project, host and connection context holds, so
- * the tree does not jump; `settled` is false until the answer is in.
+ * more for a folder without an answer, as when the host comes back. While
+ * the host is asked, the last folder placed for the same project, host and
+ * connection context holds, so the tree does not jump; `settled` is false
+ * until the answer is in. An answer from an earlier cd never settles the
+ * folder, since its link may have moved: a lookup that fails for a folder
+ * answered before keeps the last placed folder until the host answers.
  */
 export function useFollowedFolder(
   client: InspectorClient,
@@ -166,8 +173,10 @@ export function useFollowedFolder(
     !plain && roots !== undefined && id !== undefined && context !== undefined
       ? JSON.stringify([id, host, context, folder])
       : undefined;
-  const cached = key === undefined ? undefined : resolved.get(client)?.get(key);
+  // Only an answer to this cd counts: one left from an earlier cd into the
+  // same folder is dropped as the shell moves.
   const [answer, setAnswer] = useState<{ key: string; folder: string }>();
+  if (answer !== undefined && answer.key !== key) setAnswer(undefined);
   // The key on screen, so a late answer for another folder is dropped.
   const shown = useRef(key);
   useEffect(() => {
@@ -178,27 +187,29 @@ export function useFollowedFolder(
   const ask = useCallback(
     (current: () => boolean, fresh: boolean) => {
       if (!resolve || key === undefined || id === undefined || folder === undefined) return;
-      if (context === undefined || (!fresh && resolved.get(client)?.has(key))) return;
+      if (context === undefined) return;
+      if (!fresh && resolved.get(client)?.get(key)?.failed === false) return;
       resolve(id, { host, root: folder, context }).then(
         (real) => {
           let folders = resolved.get(client);
           if (!folders) resolved.set(client, (folders = new Map()));
-          folders.set(key, real);
+          folders.set(key, { folder: real, failed: false });
           if (current()) setAnswer({ key, folder: real });
         },
         () => {
-          // A failure keeps an earlier answer standing in, but forgets it, so
-          // `askAgain` asks once more when the host is back.
+          // `askAgain` asks once more when the host is back. A folder never
+          // answered stays as the shell spelled it. One answered before may
+          // lead elsewhere now, so it is not settled on that answer or on
+          // its spelling: the last placed folder holds.
           const earlier = resolved.get(client)?.get(key);
-          resolved.get(client)?.delete(key);
-          if (current()) setAnswer({ key, folder: earlier ?? folder });
+          if (earlier) earlier.failed = true;
+          else if (current()) setAnswer({ key, folder });
         },
       );
     },
     [client, resolve, id, host, context, folder, key],
   );
-  // Each cd asks again: a link may have been moved since the last answer,
-  // which only stands in while the host is asked.
+  // Each cd asks again: a link may have been moved since the last answer.
   useEffect(() => {
     let current = true;
     ask(() => current, true);
@@ -207,7 +218,7 @@ export function useFollowedFolder(
     };
   }, [ask]);
   const askAgain = useCallback(() => ask(() => shown.current === key, false), [ask, key]);
-  const real = key === undefined ? undefined : answer?.key === key ? answer.folder : cached;
+  const real = key !== undefined && answer?.key === key ? answer.folder : undefined;
   // Settled once the roots are known and, for a folder asked about, the
   // host answered; until then the last settled folder of this scope holds.
   const settled = plain ? roots !== undefined || folder === undefined : real !== undefined;

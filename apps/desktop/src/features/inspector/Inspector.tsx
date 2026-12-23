@@ -1197,6 +1197,9 @@ function TreePane({
   const hostDown = errors.some(([, folder]) => folder.offline);
   // Git's answer from while the host was down is stale once it is back.
   const offline = Boolean(root?.offline) || hostDown;
+  // Why Git is unavailable. A host that is down says so once, with
+  // Reconnect, below.
+  const gitNote = !!changesError && changesError !== CHECKING_GIT && !gitMissing && !offline;
   const wasOffline = useRef(offline);
   useEffect(() => {
     if (wasOffline.current && !offline && visible) void probeRepository();
@@ -1273,26 +1276,19 @@ function TreePane({
         aria-label={tab.charAt(0).toUpperCase() + tab.slice(1)}
         className="inspector-panel"
       >
-        {!phone &&
-          !screenTab &&
-          tab === "files" &&
-          changesError &&
-          changesError !== CHECKING_GIT &&
-          !gitMissing &&
-          // A host that is down says so once, with Reconnect, below.
-          !root?.offline &&
-          !hostDown && (
-            <div className="inspector-note inspector-git-note">
-              {/* A folder outside the project says why its actions are gone, politely. */}
-              {readOnly && <output className="block">{readOnly}</output>}
-              <p role={readOnly ? "status" : "alert"}>{changesError}</p>
-              {gitClient && (
-                <Button size="sm" onClick={() => void probeRepository()}>
-                  Retry Git status
-                </Button>
-              )}
-            </div>
-          )}
+        {!phone && !screenTab && tab === "files" && (readOnly || gitNote) && (
+          <div className="inspector-note inspector-git-note">
+            {/* A folder outside the project says why its actions are gone,
+                politely, with its host up or down. */}
+            {readOnly && <output className="block">{readOnly}</output>}
+            {gitNote && <p role={readOnly ? "status" : "alert"}>{changesError}</p>}
+            {gitNote && gitClient && (
+              <Button size="sm" onClick={() => void probeRepository()}>
+                Retry Git status
+              </Button>
+            )}
+          </div>
+        )}
         {state.notice && <output className="inspector-note">{state.notice}</output>}
         {tab === "ports" ? (
           visible && <ProjectPorts shell={shell} tree={portsTree ?? tree} scan={portScan} />
