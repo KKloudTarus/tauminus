@@ -34,7 +34,7 @@ pkg-config --atleast-version=2.40 webkit2gtk-4.1
 that WebKitGTK is 2.40 or newer. Building the AppImage also needs `libfuse2`
 (`libfuse2t64` on Ubuntu 24.04).
 
-Some integration tests use OpenSSH's server, BusyBox, socat, tmux, Mosh, zsh
+Some integration tests use OpenSSH's server, BusyBox, socat, Mosh, zsh
 and fish. The "Install Linux system libraries" step of
 [ci.yml](.github/workflows/ci.yml) lists them.
 
@@ -81,7 +81,7 @@ runs on its own:
 |---|---|
 | `cargo xtask deps` | The dependency rules between layers (`LAYER_RULES` in `xtask/src/main.rs`) |
 | `cargo xtask rust` | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` |
-| `cargo xtask bindings` | Regenerates `apps/desktop/src/ipc/bindings.ts` and `apps/desktop/src/ipc/observed-agent-fixtures.ts`; commit both |
+| `cargo xtask bindings` | Regenerates `apps/desktop/src/ipc/bindings.ts`, `apps/desktop/src/ipc/observed-agent-fixtures.ts` and `apps/desktop/src/ipc/agent-products-fixture.ts`; commit all three |
 | `cargo xtask web` | `pnpm format:check`, `pnpm lint`, `pnpm typecheck`, `pnpm test` |
 
 CI also runs `cargo deny`, `reuse lint`, `typos`, and `zizmor`. Run
