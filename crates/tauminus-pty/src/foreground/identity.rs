@@ -36,10 +36,6 @@ pub(crate) fn node(arguments: &[String]) -> Kind {
     };
     match observed(products.into_iter()) {
         Some((product, presence)) => match presence.node {
-            // A product that retitles itself shows only its title in
-            // `/proc/<pid>/cmdline` once it has started: its run cannot be
-            // verified past start-up, so it is never one.
-            NodeRole::Agent if cfg!(target_os = "linux") && presence.retitles => Kind::Other,
             // The script is the interactive session.
             NodeRole::Agent => agent(product, &arguments[at + 1..]),
             // It starts a native child, which is the session.

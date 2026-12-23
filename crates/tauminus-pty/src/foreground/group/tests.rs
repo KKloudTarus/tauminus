@@ -618,9 +618,8 @@ fn a_script_run_through_its_npm_link_is_its_product() {
 /// Pi replaces its arguments with its process title once started, so on
 /// Linux only its start-up shows the script: it is never a run there, also
 /// not in that first moment, so no row appears and goes (#1130).
-#[cfg(target_os = "linux")]
 #[test]
-fn a_product_that_retitles_itself_is_never_a_run_on_linux() {
+fn a_product_that_retitles_itself_is_never_a_run() {
     let fake = Fake::new();
     let (probe, lease) = probe(&fake);
     let pi =

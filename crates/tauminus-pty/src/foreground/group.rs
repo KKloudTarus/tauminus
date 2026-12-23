@@ -48,7 +48,8 @@ use tauminus_app::ports::{
     Candidate, CliId, ExitCallback, ExitWatch, ExitWatchError, ForegroundProbe, ForegroundRead,
     ObserverCapability, ProbeRoot, ProcessIdentity, ReadFailure, Unavailable,
 };
-use tauminus_domain::agent_product::{EntryKind, by_entry_point};
+use tauminus_domain::agent_product::evidence;
+use tauminus_domain::agent_product::{AgentProduct, EntryKind, by_entry_point};
 
 use super::identity::{Kind, agent, launcher, node, observed};
 use super::roots::{RootLease, Roots, Shell};
@@ -388,11 +389,24 @@ fn identify(
             {
                 *script = real;
             }
-            node(after)
+            match node(after) {
+                // A product that retitles itself shows only its title in
+                // `/proc/<pid>/cmdline` once started: its run cannot be
+                // verified past start-up, so it is never one here.
+                Kind::Agent(product) if retitles(product) => Kind::Other,
+                kind => kind,
+            }
         }
         _ if launcher(name) => Kind::Wrapper,
         _ => Kind::Other,
     })
+}
+
+/// Whether `product`'s slot says Node running it retitles itself.
+fn retitles(product: AgentProduct) -> bool {
+    evidence::of(product)
+        .and_then(|e| e.presence)
+        .is_some_and(|presence| presence.retitles)
 }
 
 /// Denied outranks any other refusal.

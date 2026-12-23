@@ -526,19 +526,24 @@ mod native {
         );
     }
 
-    /// Leaves whatever runs in the pane with Ctrl+C, then Escape and Ctrl+C,
-    /// until the prompt reads again.
-    async fn leave(pane: &Pane, cli: &str) {
+    /// Leaves whatever runs in the pane: Ctrl+C twice, Escape, then Ctrl+D,
+    /// until the prompt reads again. False when it is still running after
+    /// 20 seconds; the pane is then dropped, which hangs it up.
+    async fn leave(pane: &Pane) -> bool {
         let start = Instant::now();
-        let mut keys = ["\x03", "\x1b", "\x03", "\x03"].into_iter().cycle();
+        let mut keys = ["\x03\x03", "\x1b", "\x04"].into_iter().cycle();
         while pane.read() != ForegroundRead::NoForeground {
-            assert!(
-                start.elapsed() < Duration::from_secs(30),
-                "{cli} did not leave"
-            );
-            pane.send(keys.next().unwrap()).await;
+            if start.elapsed() > Duration::from_secs(20) {
+                return false;
+            }
+            let key = keys.next().unwrap();
+            for byte in key.chars() {
+                pane.send(&byte.to_string()).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
+        true
     }
 
     /// The sixteen expansion products (#1062 to #1077, #1130), each typed into
@@ -590,8 +595,10 @@ mod native {
                 pane.type_line(command).await;
                 pane.never_a_candidate(cli, Duration::from_secs(5)).await;
                 let read = pane.read();
-                leave(&pane, cli).await;
-                println!("PRODUCT {cli}: never a run; read {read:?} while it ran");
+                let left = leave(&pane).await;
+                println!(
+                    "PRODUCT {cli}: never a run; read {read:?} while it ran; left by keys {left}"
+                );
                 continue;
             }
             let mut times = Vec::new();
@@ -603,14 +610,14 @@ mod native {
                     (command.to_owned(), Duration::ZERO)
                 };
                 times.push(launch(&pane, &line, cli, delay).await);
-                leave(&pane, cli).await;
+                assert!(leave(&pane).await, "{cli}: the prompt did not return");
             }
             let pane = Pane::open(home.path()).await;
             pane.type_line(&format!("{command} --help </dev/null"))
                 .await;
             pane.never_a_candidate("--help", Duration::from_secs(2))
                 .await;
-            leave(&pane, cli).await;
+            assert!(leave(&pane).await, "{cli} --help did not end");
             println!(
                 "PRODUCT {cli}: found in {:?} and {:?} after a delay; exit seen {:?} and {:?} \
                  after the last Ctrl+C; never for --help",
