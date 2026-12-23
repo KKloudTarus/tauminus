@@ -351,6 +351,15 @@ with no new evidence, is missed until the next interaction in that pane.
 The scripts in `foreground-traces.ts` allow for this: each start appears
 within 2 s of its evidence and must show within 3 s.
 
+A row also needs the run's own interactive evidence: a mode the program
+turns on after the submit. A CLI that opens with a plain line prompt, as a
+first-run question or a sign-in start, turns on none, so the probe names it
+but no row shows until its own screen starts and turns a mode on. The
+observer lab met this on Windows with Hermes, Goose, Cline, Amp, Cursor CLI
+and Kiro CLI on a machine where they were not set up; the products that
+started their screen at once showed in every start
+(`docs/testing/agents/`).
+
 Two scenarios test a late read: "late read after reset" and "out-of-order
 read". Each slows the read that would confirm the agent under the epic's
 proposed schedule (probes at 150, 550, 1300 and 2000 ms, and its two-sample
