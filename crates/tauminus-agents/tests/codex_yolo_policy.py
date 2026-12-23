@@ -67,6 +67,25 @@ def setup(root, file_policy, file_sandbox):
     return env, work
 
 
+def stop_daemons(home):
+    """Kills what still runs with `home` as CODEX_HOME. From 0.179.0 the TUI
+    starts an app-server daemon in its own session, so killing the TUI's
+    process group leaves it running after the case, and its home, behind."""
+    wanted = f"CODEX_HOME={home}".encode()
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            environ = (entry / "environ").read_bytes()
+        except OSError:
+            continue
+        if wanted in environ.split(b"\0"):
+            try:
+                os.kill(int(entry.name), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
 def observe(codex, args, env, work):
     """What Codex does with `args` in a PTY: ("refused", its error) when it
     exits before its TUI starts, else ("permissions", what /status shows)."""
@@ -136,6 +155,7 @@ def observe(codex, args, env, work):
             pass
         os.waitpid(child, 0)
         os.close(fd)
+        stop_daemons(env["CODEX_HOME"])
 
 
 def main():
