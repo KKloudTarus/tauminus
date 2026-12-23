@@ -368,7 +368,11 @@ the badge; a read that finds the prompt or another program in front takes
 the badge away. A one-shot run (`claude -p`) gets the badge at its first
 `OneShot` read, while it runs. A badge has no exit wait, and a shell
 without marks says nothing when its program ends, so a pane with a badge
-is read again every 2 s until a read takes the badge away. Badges come from the reads
+is read again every 2 s, on a grid every such pane shares, until a read
+takes the badge away; reads that fail retry as usual and then wait for
+evidence. Another product found in front takes the badge away too. A
+product's one-shot command below an agent, as an MCP server it starts, is
+that agent's tool and part of its run. Badges come from the reads
 after a submit, so a CLI whose first screen appears after the last planned
 probe (2 s), as a start delayed by a command before it, gets none: the lab
 badged 18 of 18 plain starts of the six CLIs above and none of the 18 starts

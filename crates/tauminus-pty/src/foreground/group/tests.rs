@@ -299,6 +299,28 @@ fn lookalikes_are_other_processes_and_one_shot_runs_one_shot_reads() {
     }
 }
 
+/// Another product's one-shot command the agent runs as a tool, as an MCP
+/// server or `codex exec`, is part of the agent's run.
+#[test]
+fn another_products_one_shot_below_an_agent_is_its_tool() {
+    let fake = Fake::new();
+    let (probe, lease) = probe(&fake);
+    fake.job(300, SHELL, 300, CLAUDE, "claude");
+    fake.job(301, 300, 300, CODEX, "codex mcp-server");
+    fake.front(300);
+    assert_eq!(read(&probe, &lease), candidate("claude-code", 300));
+    fake.remove(301);
+    fake.job(302, 300, 300, CODEX, "codex exec hello");
+    assert_eq!(read(&probe, &lease), candidate("claude-code", 300));
+    // An interactive agent below another product's one-shot is still two.
+    fake.remove(302);
+    fake.remove(300);
+    fake.job(303, SHELL, 303, CLAUDE, "claude -p hello");
+    fake.job(304, 303, 303, CODEX, "codex");
+    fake.front(303);
+    assert_eq!(read(&probe, &lease), ForegroundRead::OtherProcess);
+}
+
 #[test]
 fn a_dead_leader_a_wrapper_and_nested_tools_keep_the_agent_in_front() {
     let fake = Fake::new();

@@ -203,14 +203,16 @@ impl<P: ProcFs> GroupProbe<P> {
             }
         }
         // A product's own children of the same product, as Node restarting
-        // itself with other options, are part of its run.
+        // itself with other options, are part of its run, and so is any
+        // product's one-shot command below it: a tool it runs, as an MCP
+        // server or `codex exec`.
         let outermost: Vec<_> = agents
             .iter()
-            .filter(|(agent, product, _)| {
+            .filter(|(agent, product, run)| {
                 let above = table.ancestors(agent.pid);
-                !agents
-                    .iter()
-                    .any(|(other, same, _)| same == product && above.contains(&other.pid))
+                !agents.iter().any(|(other, same, _)| {
+                    above.contains(&other.pid) && (same == product || *run == Run::OneShot)
+                })
             })
             .copied()
             .collect();

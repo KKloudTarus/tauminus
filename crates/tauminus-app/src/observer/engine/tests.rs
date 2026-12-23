@@ -1984,4 +1984,78 @@ fn a_one_shot_below_a_run_changes_nothing() {
     sim.run(4000);
     assert_eq!(sim.agent(1).as_deref(), Some("claude-code"));
     assert_eq!(sim.badge(1), None);
+    // The run is still tracked and waited on.
+    assert!(sim.watches.contains_key(&sid(1)));
+    assert!(sim.tracker.generation(sid(1)).is_some());
+}
+
+/// A badged pane whose reads fail, as a stopped job at the prompt, retries
+/// as usual and then stops reading until evidence.
+#[test]
+fn a_badge_whose_reads_fail_stops_reading_after_the_retries() {
+    let mut sim = Sim::new(Box::new(|_, at| {
+        if at < 3000 {
+            one_shot("claude-code", CLAUDE)
+        } else {
+            ForegroundRead::Unavailable(Unavailable::Suspended)
+        }
+    }));
+    sim.attach(local(1), false);
+    sim.run(100);
+    sim.evidence(1, Evidence::Submit);
+    sim.run(2900);
+    assert_eq!(sim.badge(1).as_deref(), Some("claude-code"));
+    sim.run(12_000);
+    let reads = sim.reads.len();
+    sim.run(30_000);
+    assert_eq!(
+        sim.reads.len(),
+        reads,
+        "an idle pane with a badge was polled"
+    );
+}
+
+/// A badge names the product in front: another one on a recheck takes it
+/// away, so it never names a CLI that left.
+#[test]
+fn another_product_on_a_recheck_takes_the_badge_away() {
+    let mut sim = Sim::new(Box::new(|_, at| {
+        if at < 4000 {
+            agent("goose", CODEX)
+        } else {
+            agent("amp", CLAUDE)
+        }
+    }));
+    sim.attach(local(1), false);
+    sim.run(100);
+    sim.evidence(1, Evidence::Submit);
+    sim.run(3000);
+    assert_eq!(sim.badge(1).as_deref(), Some("goose"));
+    sim.run(4000 + 2 * BADGE_RECHECK_MS);
+    assert_eq!(sim.badge(1), None);
+    assert_eq!(sim.agent(1), None);
+}
+
+/// Badged panes are read again together, one process list for all.
+#[test]
+fn badged_panes_are_rechecked_in_one_batch() {
+    let mut sim = Sim::new(Box::new(|_, _| one_shot("codex", CODEX)));
+    sim.attach(local(1), false);
+    sim.attach(local(2), false);
+    sim.run(100);
+    sim.evidence(1, Evidence::Submit);
+    sim.run(870);
+    sim.evidence(2, Evidence::Submit);
+    sim.run(6000);
+    assert_eq!(sim.badge(1).as_deref(), Some("codex"));
+    assert_eq!(sim.badge(2).as_deref(), Some("codex"));
+    let late = |s: u64| -> Vec<u64> {
+        sim.reads
+            .iter()
+            .filter(|(session, at)| *session == sid(s) && *at > 4000)
+            .map(|(_, at)| *at)
+            .collect()
+    };
+    assert_ne!(late(1), Vec::<u64>::new());
+    assert_eq!(late(1), late(2));
 }

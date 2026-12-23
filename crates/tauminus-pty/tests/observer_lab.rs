@@ -379,9 +379,7 @@ impl Lab {
         let _ = self.sessions.close(pane.id);
         let id = pane.id;
         if self.mode == ObserverMode::Legacy {
-            let open = || self.sessions.open_count();
-            let before = open();
-            let _ = until(Duration::from_secs(10), || open() < before).await;
+            // No claim or row to wait for: the session is gone at once.
             return;
         }
         let gone = until(Duration::from_secs(10), || {

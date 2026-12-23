@@ -38,7 +38,9 @@
 //! [`COALESCE_MS`] of each other leave together, one process list for the
 //! batch. The first idle read is inconclusive; the window stops at a bound
 //! run, a verified prompt return, or its last probe. Nothing reads an idle
-//! shell outside a window.
+//! shell outside a window, except a pane with a badge: it has no exit
+//! wait, so it is read again every [`BADGE_RECHECK_MS`], on a grid all such
+//! panes share, until a read takes the badge away or a read fails.
 //!
 //! Each pane has a read budget, so no stream of evidence reads without a
 //! limit. A boundary on a fresh run, and any evidence for a run whose exit
@@ -546,10 +548,12 @@ impl Pane {
         self.interactive = None;
         self.last_edge = None;
         self.seen = None;
-        if self.badge.is_some() {
+        if self.badge.is_some() && self.failures == 0 {
             // A badge has no exit wait, and a shell without marks says
             // nothing when its program ends: read again until it is gone.
-            self.at(now + BADGE_RECHECK_MS);
+            // On a grid, so the badged panes are read in one batch. A read
+            // that fails retries as usual and then waits for evidence.
+            self.at((now / BADGE_RECHECK_MS + 1) * BADGE_RECHECK_MS);
         }
     }
 }
@@ -904,6 +908,16 @@ impl RunTracker {
             return Ok(Vec::new());
         };
         let mut actions = Vec::new();
+        if pane
+            .badge
+            .as_ref()
+            .is_some_and(|badge| *badge != candidate.cli)
+        {
+            // Another product in front: the badge's CLI is gone. The new
+            // one gets its own badge once confirmed.
+            batch.recognize(session, pane.generation, None)?;
+            pane.badge = None;
+        }
         if let Some((process, stale)) = &mut pane.bound {
             if *process == candidate.process {
                 // The run is still in front: freshen it and stop reading.
