@@ -277,7 +277,7 @@ pub(super) mod pty {
         }
 
         /// Reads for `period` and fails on any candidate.
-        async fn never_a_candidate(&self, what: &str, period: Duration) {
+        pub(super) async fn never_a_candidate(&self, what: &str, period: Duration) {
             let start = Instant::now();
             while start.elapsed() < period {
                 let read = self.read();
@@ -524,6 +524,75 @@ mod native {
             threads(),
             fds()
         );
+    }
+
+    /// The sixteen expansion products (#1062 to #1077, #1130), each typed into
+    /// a fresh pane at once and behind a one-second `sleep`, then left with
+    /// Ctrl+C; its `--help` must never be a run. Needs the CLIs on `PATH` and
+    /// `TAUMINUS_NATIVE_AGENTS=1`; `TAUMINUS_PRODUCTS` limits the ids. Sends
+    /// no prompt.
+    #[tokio::test]
+    #[ignore = "runs the installed agent CLIs; set TAUMINUS_NATIVE_AGENTS=1"]
+    #[expect(
+        clippy::print_stdout,
+        reason = "the measurements are the output, read with --nocapture"
+    )]
+    async fn every_expansion_product_is_found_and_its_exit_seen() {
+        const PRODUCTS: [(&str, &str); 16] = [
+            ("hermes", "hermes"),
+            ("pi", "pi"),
+            ("omp", "omp"),
+            ("opencode", "opencode"),
+            ("gemini", "gemini-cli"),
+            ("cursor-agent", "cursor"),
+            ("copilot", "copilot-cli"),
+            ("qwen", "qwen-code"),
+            ("kiro-cli", "kiro-cli"),
+            ("goose", "goose"),
+            ("aider", "aider"),
+            ("amp", "amp"),
+            ("cline", "cline"),
+            ("kilo", "kilo"),
+            ("crush", "crush"),
+            ("auggie", "auggie"),
+        ];
+        if std::env::var_os("TAUMINUS_NATIVE_AGENTS").is_none() {
+            return;
+        }
+        let only = std::env::var("TAUMINUS_PRODUCTS").ok();
+        let home = tempfile::tempdir().unwrap();
+        for (command, cli) in PRODUCTS {
+            if only
+                .as_deref()
+                .is_some_and(|ids| !ids.split(',').any(|id| id == cli))
+            {
+                continue;
+            }
+            let mut found = Vec::new();
+            for delayed in [false, true] {
+                let pane = Pane::open(home.path()).await;
+                let (line, delay) = if delayed {
+                    (format!("sleep 1; {command}"), Duration::from_secs(1))
+                } else {
+                    (command.to_owned(), Duration::ZERO)
+                };
+                let (detected, removed) = launch(&pane, &line, cli, delay).await;
+                found.push((detected, removed));
+            }
+            let pane = Pane::open(home.path()).await;
+            pane.type_line(&format!("{command} --help </dev/null")).await;
+            pane.never_a_candidate("--help", Duration::from_secs(2))
+                .await;
+            pane.until("the prompt after --help", |r| {
+                *r == ForegroundRead::NoForeground
+            })
+            .await;
+            println!(
+                "PRODUCT {cli}: found in {:?} and {:?} after a delay; exit seen {:?} and {:?} \
+                 after the last Ctrl+C; never for --help",
+                found[0].0, found[1].0, found[0].1, found[1].1
+            );
+        }
     }
 
     /// A hundred verified waits registered and released, with no thread or
