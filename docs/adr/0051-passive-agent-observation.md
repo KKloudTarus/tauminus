@@ -302,6 +302,67 @@ rule on evidence, including the interactive evidence it asks for and what an
 attach may use; a change that does so moves the slow windows and those
 checkpoints in the same pull request, with the reason.
 
+### Evidence slots
+
+What tells one product's interactive run from everything else that shares
+its process lives in that product's own slot (#1061):
+`crates/tauminus-domain/src/agent_product/evidence/<id>.rs`, named by the
+catalog's stable id. A slot holds:
+- the one-shot arguments taken from the product's own `--help`, with the
+  version they come from;
+- a native binary whose version resource names the product and its vendor,
+  where an install has no catalog path;
+- what Node running one of its scripts is: the session, or a launcher whose
+  native child is the session;
+- its fixtures, one or more for each shared check;
+- its measured results, per operating system.
+
+The domain's build script collects the directory, so an adapter change adds
+or edits one file and never a table another change also edits. A process
+adapter reads only the slots: Windows inspects the images the slots name
+and matches the signers they list, with no product named in its code.
+
+A product with a `Presence` is observed. One without it keeps the
+badge-only fallback when it has a foreground key, and shows nothing
+otherwise. Each of the eight foreground ids takes exactly one of those
+routes, so no product gets a second detector or a second indicator.
+
+Every observed slot covers the same eleven checks, or says why one cannot
+apply: interactive entry, wrapper and child, missing version, same-name
+program, generic interpreter, help or version, long one-shot, background
+job, helper, copied output, and verified exit. Each process adapter runs
+every slot's fixtures through its own walk. A new adapter (Linux, macOS)
+runs the same cases against its own fake process tree, and a new product
+brings its cases with its slot.
+
+`docs/agent-results.md` is assembled from the slots by `cargo xtask
+bindings` and checked like the bindings. Inventory, presence and activity
+are recorded separately, and each outcome is a native pass, fixtures only,
+failed, blocked or unsupported, with its reason. Activity stays blocked
+until #1049 measures it.
+
+### WSL
+
+A WSL pane is unsupported, with `Remote` (#1053). On Windows the only
+process this machine can read for it is the launcher: `wsl.exe`, the
+`bash.exe` Windows ships (in a system folder, as an app execution alias, or
+found by `PATH` under its bare name), or a distro's launcher such as
+`ubuntu.exe`. A Linux run's identity lives in the distro's own process
+tree. Reading it would need a reader inside the distro, and the observer
+never invokes WSL, wakes or lists a distro, or deploys a helper. A Windows
+pid, a distro's name or the launcher's arguments are never evidence for a
+Linux run.
+
+So the local adapter mints no probe root for a shell that starts WSL, and
+the hub claims its pane for the legacy path with `Remote`. Typed inside a
+PowerShell or cmd pane, `wsl` is another process in front: the walk checks
+only that it is alive and never opens its arguments or anything below it,
+including a Windows binary started through interop. A managed launch into
+WSL keeps its managed claim. Supporting WSL needs a backend that holds an
+authenticated distro instance with a Linux PTY and a verified foreground
+identity there, scoped by host, distro instance, session, pane and
+generation. That backend would declare its own capability.
+
 ### SSH
 
 An SSH pane is unsupported, with `Remote` (#1054). A shell channel carries
