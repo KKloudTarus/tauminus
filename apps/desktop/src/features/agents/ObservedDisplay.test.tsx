@@ -11,6 +11,7 @@ import { Root } from "@/app/Root.tsx";
 import { Workbench } from "@/app/workbench.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
 import { fakeAgents } from "@/ipc/fake-agents.ts";
+import type { AgentsClient } from "@/ipc/agents.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { FakeObservedAgents } from "@/ipc/fake-observed-agents.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
@@ -45,12 +46,12 @@ function observed(patch: Partial<ObservedAgentView> & { sessionId: number }): Ob
   };
 }
 
-async function boot() {
+async function boot(agentSessions: AgentsClient = fakeAgents) {
   const shell = new Workbench({
     sessions: fakeSessions,
     hosts: fakeHosts(),
     vault: fakeVault(),
-    agentSessions: fakeAgents,
+    agentSessions,
     observedAgents: source,
     userAgent: "test",
     storage: undefined,
@@ -100,7 +101,7 @@ async function sessions(shell: Workbench, count: number): Promise<number[]> {
 }
 
 const agents = () => page.getByRole("region", { name: "Agents" });
-const observedRows = () => agents().getByRole("button", { name: /found in a terminal/ });
+const observedRows = () => agents().getByRole("button", { name: /found in terminal/ });
 
 it("lists a run in a background tab once, under the name the user gave the tab, and focuses it on click", async () => {
   const shell = await boot();
@@ -114,7 +115,7 @@ it("lists a run in a background tab once, under the name the user gave the tab, 
 
   source.put(observed({ sessionId: first! }));
   const row = agents().getByRole("button", {
-    name: "build shell. Claude Code, found in a terminal. Unknown",
+    name: "build shell. Claude Code, found in terminal. Unknown",
     exact: true,
   });
   await expect.element(row).toBeVisible();
@@ -308,7 +309,7 @@ it("silences stale attention and clears indicators on removal and replacement", 
   const tab = shell.workspace.activeTab!;
   shell.workspace.focusPane(paneIds(tab.root)[0]!);
   source.put(observed({ sessionId: b!, activity: "needsInput", stale: true }));
-  const row = agents().getByRole("button", { name: /found in a terminal/ });
+  const row = agents().getByRole("button", { name: /found in terminal/ });
   await expect.element(row).toHaveAccessibleName(/Needs input\. Last known$/);
   // Stale: grouped as Unknown, and no way to it from the tab as attention.
   await expect.element(agents().getByRole("heading", { name: "Unknown (1)" })).toBeVisible();
@@ -326,7 +327,7 @@ it("silences stale attention and clears indicators on removal and replacement", 
     ]),
   );
   await expect
-    .element(agents().getByRole("button", { name: /Codex, found in a terminal/ }))
+    .element(agents().getByRole("button", { name: /Codex, found in terminal/ }))
     .toBeVisible();
   source.reset();
   await expect.element(observedRows()).toHaveLength(0);
@@ -345,4 +346,68 @@ it("focuses an observed row by keyboard and opens no action menu for it", async 
   expect(page.getByRole("menu").elements()).toHaveLength(0);
   await userEvent.keyboard("{Enter}");
   expect(document.activeElement?.closest("[data-observed-row]")).toBeNull();
+});
+
+it("tells a background tab's description of attention in its other panes", async () => {
+  const shell = await boot();
+  shell.workspace.newTab(HOME_TERMINAL);
+  shell.workspace.split("row");
+  const background = shell.workspace.activeTab!;
+  shell.workspace.renameTab(background.id, "review");
+  shell.workspace.focusPane(paneIds(background.root)[0]!);
+  shell.workspace.newTab(HOME_TERMINAL);
+  const [, b] = await sessions(shell, 3);
+  source.put(observed({ sessionId: b!, activity: "needsInput", inputKind: "permission" }));
+  const tab = page.getByRole("tab", { name: "review", exact: true });
+  await expect
+    .element(tab)
+    .toHaveAccessibleDescription(/Claude Code in pane 2: Needs input: permission/);
+  // Stale evidence calls for no one.
+  source.put(observed({ sessionId: b!, activity: "needsInput", stale: true, revision: 2 }));
+  await expect.element(tab).not.toHaveAccessibleDescription(/in pane 2/);
+});
+
+it("keeps focus on the attention button when its chooser empties and closes", async () => {
+  const shell = await boot();
+  shell.workspace.newTab(HOME_TERMINAL);
+  shell.workspace.split("row");
+  shell.workspace.split("row");
+  const [, b, c] = await sessions(shell, 3);
+  shell.workspace.focusPane(paneIds(shell.workspace.activeTab!.root)[0]!);
+  source.put(observed({ sessionId: b!, activity: "needsInput" }));
+  source.put(observed({ sessionId: c!, activity: "needsInput" }));
+  const choose = page.getByRole("button", { name: "2 agents in other panes need input" });
+  await choose.click();
+  const menu = page.getByRole("menu", { name: /Agents that need input in/ });
+  await expect.element(menu.getByRole("menuitem")).toHaveLength(2);
+  source.remove(`o${b}`);
+  source.remove(`o${c}`);
+  await expect
+    .element(menu.getByRole("menuitem", { name: /Go to agent/ }))
+    .toHaveAttribute("aria-disabled", "true");
+  await userEvent.keyboard("{Escape}");
+  await expect.element(menu).not.toBeInTheDocument();
+  const button = page.getByRole("button", { name: "No agent in another pane needs input now" });
+  await expect.element(button).toHaveFocus();
+  await expect.element(button).toHaveAttribute("aria-disabled", "true");
+  // Once focus moves on, it goes away.
+  shell.workspace.focusPane(paneIds(shell.workspace.activeTab!.root)[0]!);
+  await expect.element(button).not.toBeInTheDocument();
+});
+
+it("still lists observed runs when the managed list could not load", async () => {
+  // The fake's methods keep their own `this`; only the stream refuses.
+  const failing = new Proxy(fakeAgents, {
+    get(target, key) {
+      if (key === "list") return () => Promise.reject(new Error("boom"));
+      const value: unknown = Reflect.get(target, key);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const shell = await boot(failing);
+  shell.workspace.newTab(HOME_TERMINAL);
+  const [first] = await sessions(shell, 1);
+  source.put(observed({ sessionId: first! }));
+  await expect.element(agents().getByRole("alert")).toHaveTextContent("boomRetry");
+  await expect.element(observedRows()).toHaveLength(1);
 });
