@@ -21,7 +21,6 @@ use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use super::{HostDial, HostHolders, HostWay, Reached};
-use crate::SessionManager;
 use crate::agents::AgentSessions;
 use crate::held::{
     DialError, Dialled, HeldError, HeldSession, HistoryLimit, HolderDial, Looks, attach_later,
@@ -31,10 +30,13 @@ use crate::ports::{
     AdmissionFence, BoxFuture, ConnectError, HeldNote, KeptState, QueueFence, ScreenModel,
     SshConnection, TerminalStream,
 };
+use crate::{SessionEnd, SessionManager};
 
 /// Between two tries to end a session whose host was away, at first and later.
 const SOONEST: Duration = Duration::from_secs(2);
 const LATEST: Duration = Duration::from_secs(60);
+/// How long the removal of a host waits for its sessions to end.
+const REMOVAL: Duration = Duration::from_secs(10);
 
 /// What this computer knows of one session on a host. No secret is in it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -534,25 +536,32 @@ impl HostShells {
                     continue;
                 }
             };
-            let session = match self.session(id, None).await {
-                Ok(session) => session,
-                Err(why) => {
-                    warn!(%id, why, "a session on a host cannot be reached");
-                    continue;
-                }
-            };
-            let holders = HostHolders::new(self.way(&host.id, None, record.helper.clone()));
-            let dial = self.dial(&holders, id, record.socket);
             let agent = record.note.agent.as_ref();
             let at = HostRef::Saved(host.id.clone());
             let meta = SessionMeta {
                 kind: SessionKind::Ssh,
-                host: Some(host),
+                host: Some(host.clone()),
                 opened_from: None,
                 transfers: agent.is_none(),
                 agent: agent.is_some(),
                 software_flow: false,
             };
+            let session = match self.session(id, None).await {
+                Ok(session) => session,
+                Err(why) => {
+                    // The next start may read the key again.
+                    warn!(%id, why, "a session on a host cannot be reached");
+                    let words = "This session cannot be reached. It may still run on its host.";
+                    let end = SessionEnd {
+                        code: None,
+                        lost: true,
+                    };
+                    sessions.keep_ended(slot, meta, words, end);
+                    continue;
+                }
+            };
+            let holders = HostHolders::new(self.way(&host.id, None, record.helper.clone()));
+            let dial = self.dial(&holders, id, record.socket);
             let back = agent.zip(agents).and_then(|(agent, (list, screens))| {
                 let back = list.returning(agent, &at);
                 let back = back.inspect_err(|error| {
@@ -684,10 +693,43 @@ impl HostShells {
         if new {
             let name = id.to_string();
             let record = self.known().iter().find(|one| one.id == name).cloned();
-            let older = record.and_then(|record| record.helper);
+            let (older, socket) = record.map_or((None, None), |one| (one.helper, one.socket));
             let holders = HostHolders::new(self.way(host, None, older));
-            tokio::spawn(end(Arc::downgrade(&self.0), holders, id));
+            tokio::spawn(end(Arc::downgrade(&self.0), holders, id, socket));
         }
+    }
+}
+
+impl HostShells {
+    /// The user removes `host` from the app, which cannot reach it any more
+    /// afterwards. Ends what it keeps there, as far as the host answers
+    /// soon, and forgets it.
+    pub async fn host_removed(&self, host: &HostId) {
+        let of_host = |one: &HostSession| one.host == host.as_str();
+        let there: Vec<_> = self
+            .known()
+            .iter()
+            .filter(|one| of_host(one))
+            .cloned()
+            .collect();
+        let mut ends = tokio::task::JoinSet::new();
+        for record in there {
+            let Ok(id) = record.id.parse::<HeldId>() else {
+                continue;
+            };
+            let holders = HostHolders::new(self.way(host, None, record.helper));
+            let shells = self.clone();
+            ends.spawn(async move {
+                match tokio::time::timeout(REMOVAL, holders.end(id, record.socket.as_deref())).await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(why)) => warn!(%id, why, "a session stays on a removed host"),
+                    Err(_) => warn!(%id, "a session stays on a removed host"),
+                }
+                shells.forget(id).await;
+            });
+        }
+        while ends.join_next().await.is_some() {}
     }
 }
 
@@ -710,16 +752,18 @@ impl Drop for Opening<'_> {
 }
 
 /// Tries until the session is over on its host.
-async fn end(shells: Weak<Shared>, holders: HostHolders, id: HeldId) {
+async fn end(shells: Weak<Shared>, holders: HostHolders, id: HeldId, socket: Option<String>) {
     let mut wait = SOONEST;
+    let name = id.to_string();
     loop {
-        match holders.end(id).await {
+        match holders.end(id, socket.as_deref()).await {
             Ok(()) => break,
             Err(why) => debug!(%id, why, "a session on a host is not ended yet"),
         }
         tokio::time::sleep(wait).await;
         wait = (wait * 2).min(LATEST);
-        if shells.strong_count() == 0 {
+        let known = shells.upgrade().map(HostShells);
+        if !known.is_some_and(|shells| shells.known().iter().any(|one| one.id == name)) {
             return;
         }
     }
@@ -731,14 +775,14 @@ async fn end(shells: Weak<Shared>, holders: HostHolders, id: HeldId) {
 
 impl HostHolders {
     /// Ends the session and clears what is left of it. Fine when there is
-    /// none.
-    async fn end(&self, id: HeldId) -> Result<(), String> {
-        let find = |all: Vec<super::Listed>| {
-            let mut all = all.into_iter();
-            all.find(|one| held(one.session.id) == id)
-        };
-        let state = |all| find(all).map(|one| one.session.state);
-        let first = find(self.listed().await?);
+    /// none, if the host could know: it listened at `socket`.
+    async fn end(&self, id: HeldId, socket: Option<&str>) -> Result<(), String> {
+        let list = self.listed().await?;
+        let elsewhere = !list.covers(socket);
+        let first = list.find(id);
+        if first.is_none() && elsewhere {
+            return Err("the host does not have its folder".into());
+        }
         if first.as_ref().is_some_and(|one| one.waiting) {
             // What starts its program may still be on its way. If nothing
             // comes it ends by itself.
@@ -746,12 +790,16 @@ impl HostHolders {
         }
         match first.map(|one| one.session.state) {
             None => return Ok(()),
-            Some(KeptState::Here | KeptState::Unreachable) => self.stop(id).await?,
+            Some(KeptState::Here | KeptState::Unreachable | KeptState::Orphaned { .. }) => {
+                self.stop(id).await?;
+            }
             Some(KeptState::Ended { .. } | KeptState::Lost { .. }) => {}
         }
         self.forget(id).await;
-        match state(self.listed().await?) {
-            Some(KeptState::Here | KeptState::Unreachable) => Err("it still runs".into()),
+        match self.listed().await?.find(id).map(|one| one.session.state) {
+            Some(KeptState::Here | KeptState::Unreachable | KeptState::Orphaned { .. }) => {
+                Err("it still runs".into())
+            }
             _ => Ok(()),
         }
     }
@@ -870,7 +918,8 @@ impl HolderDial for Kept {
                 let one = known.iter().find(|one| one.id == name);
                 one.and_then(|one| HostId::parse(&one.host).ok())
             };
-            let Some(host) = host else { return false };
+            // Its host was removed from the app, which cannot do more.
+            let Some(host) = host else { return true };
             shells.end_later(id, &host).await;
             true
         })

@@ -58,6 +58,7 @@ pub struct Details {
     pub note: Vec<u8>,
 }
 
+#[expect(clippy::struct_excessive_bools, reason = "each is a field on the wire")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attach {
     /// The same for every connection of one running app, so a reconnect gets
@@ -69,6 +70,9 @@ pub struct Attach {
     pub size: Option<TerminalSize>,
     /// The end of what the client has already shown.
     pub resume: Option<u64>,
+    /// Send the scrollback and the screen again all the same. What follows
+    /// `resume` still comes as `DATA`, before the screen that shows it.
+    pub all: bool,
     /// Bytes the client takes before it acknowledges any.
     pub window: u32,
     /// Paint the screen before the scrollback, for a slow link.
@@ -192,8 +196,9 @@ pub enum Frame {
         offset: u64,
         size: TerminalSize,
     },
-    /// `offset` is the end of the output shown; `bulk` counts the `HISTORY`
-    /// and `SNAPSHOT` bytes taken since the connection began.
+    /// `offset` is the end of the output shown; `bulk` counts the bytes taken
+    /// since the last `ATTACH` that `offset` does not say: `HISTORY`,
+    /// `SNAPSHOT`, and the `DATA` before a screen.
     Ack {
         offset: u64,
         bulk: u64,
@@ -296,7 +301,8 @@ impl Frame {
                     .put(2, &[u8::from(attach.control)])
                     .put(5, &attach.window.to_be_bytes())
                     .put(6, &[u8::from(attach.screen_first)])
-                    .put(8, &[u8::from(attach.shared)]);
+                    .put(8, &[u8::from(attach.shared)])
+                    .put(9, &[u8::from(attach.all)]);
                 if let Some(size) = attach.size {
                     fields.put(3, &size_bytes(size));
                 }
@@ -639,7 +645,7 @@ fn info(payload: &[u8]) -> Result<Info, Malformed> {
 fn attach(payload: &[u8]) -> Result<Attach, Malformed> {
     let (mut client, mut size, mut window) = (None, None, super::WINDOW);
     let (mut control, mut screen_first, mut shared) = (false, false, false);
-    let (mut resume, mut profile) = (None, None);
+    let (mut resume, mut profile, mut all) = (None, None, false);
     for field in Reader(payload) {
         match field? {
             (1, value) => client = Some(array(value)?),
@@ -650,6 +656,7 @@ fn attach(payload: &[u8]) -> Result<Attach, Malformed> {
             (6, value) => screen_first = bool_of(value)?,
             (7, value) => profile = Some(Profile::decode(value)?),
             (8, value) => shared = bool_of(value)?,
+            (9, value) => all = bool_of(value)?,
             _ => {}
         }
     }
@@ -658,6 +665,7 @@ fn attach(payload: &[u8]) -> Result<Attach, Malformed> {
         control,
         size,
         resume,
+        all,
         window: window.clamp(super::MIN_WINDOW, super::WINDOW),
         screen_first,
         shared,

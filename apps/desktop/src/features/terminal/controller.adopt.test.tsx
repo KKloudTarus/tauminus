@@ -14,9 +14,10 @@ import {
   type TerminalSession,
 } from "@/ipc/index.ts";
 import type { HostLinkClient, LinkView } from "@/ipc/host-links.ts";
-import type { AttachedState, ShellMarkView, ShellStateView } from "@/ipc/sessions.ts";
+import type { AttachedState, ScreenAbove, ShellMarkView, ShellStateView } from "@/ipc/sessions.ts";
 
 import { isLive } from "../workspace/close-tab.ts";
+import { DEFAULT_TERMINAL_CONFIG, fixedFeed } from "./config.ts";
 import { TerminalController } from "./controller.ts";
 import type { RecordedCommand } from "./recorder.ts";
 import { TerminalView } from "./TerminalView.tsx";
@@ -112,6 +113,10 @@ function adopt(sessions: LiveSession, options: Options = {}): TerminalController
   return controller;
 }
 
+function written(sessions: LiveSession): string {
+  return sessions.session.write.mock.calls.map(([data]) => data).join("");
+}
+
 async function painted(controller: TerminalController): Promise<void> {
   await vi.waitFor(() => {
     expect(controller.status.kind).not.toBe("starting");
@@ -165,6 +170,22 @@ const SHELL: Partial<ShellStateView> = {
   ],
 };
 
+/** The scrollback that follows the screen, with where the marks are then. */
+const scrollback = (shell: Partial<ShellStateView> = SHELL, rows = "older\r\n"): ScreenAbove => ({
+  rows: `\x18\x1bc${rows}${"\n".repeat(SIZE.rows - 1)}\x1b[H`,
+  fresh: true,
+  shell: {
+    title: null,
+    folder: null,
+    program: null,
+    firstFolder: null,
+    prompted: false,
+    numbered: 0,
+    marks: [],
+    ...shell,
+  },
+});
+
 describe("a terminal that shows a session already running", () => {
   it("shows its screen, title, folder and commands before any view is there", async () => {
     const sessions = new LiveSession(SHELL_SCREEN, SHELL);
@@ -186,7 +207,7 @@ describe("a terminal that shows a session already running", () => {
   });
 
   it("keeps the shell's marks when its scrollback comes after its screen", async () => {
-    const above = { rows: `\x18\x1bcolder\r\n${"\n".repeat(SIZE.rows - 1)}\x1b[H`, fresh: true };
+    const above = scrollback();
     const first = adopt(new LiveSession(SHELL_SCREEN, SHELL));
     await painted(first);
     const recorded: RecordedCommand[] = [];
@@ -212,6 +233,115 @@ describe("a terminal that shows a session already running", () => {
     );
     await vi.waitFor(() => expect(recorded).toHaveLength(1));
     expect(recorded[0]).toMatchObject({ command: "git status", mark: { ordinal: 9, exit: 0 } });
+  });
+
+  it("reads the marks that came between its screen and its scrollback", async () => {
+    const recorded: RecordedCommand[] = [];
+    const sessions = new LiveSession("$ make\r\nworking\r\n", {
+      numbered: 7,
+      marks: [mark("A", [0, 0]), mark("B", [0, 2]), mark("C", [1, 0])],
+    });
+    const controller = adopt(sessions, {
+      beginRecord: () => (entry) => {
+        recorded.push(entry);
+      },
+    });
+    await painted(controller);
+    await print(controller, sessions, "\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+    const before = read(controller);
+    const above = scrollback({
+      numbered: 7,
+      marks: [
+        mark("A", [0, 0]),
+        mark("B", [0, 2]),
+        mark("C", [1, 0]),
+        mark("D;0", [2, 0]),
+        mark("A", [2, 0]),
+        mark("B", [2, 2]),
+      ],
+    });
+    sessions.events.onScreenSnapshot?.(SIZE, "$ make\r\nworking\r\n$ ", [], sessions.at, above);
+    await vi.waitFor(() => expect(screen(controller)[0]).toBe("older"));
+    expect(read(controller)).toMatchObject({
+      target: { exit: before.target.exit },
+      jump: before.jump,
+    });
+    await print(controller, sessions, "date");
+    controller.type("\r");
+    await vi.waitFor(() => expect(sessions.session.write).toHaveBeenCalled());
+    await print(
+      controller,
+      sessions,
+      "\r\n\x1b]133;C\x07today\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07",
+    );
+    await vi.waitFor(() => expect(recorded).toHaveLength(1));
+    expect(recorded[0]).toMatchObject({ command: "date", mark: { ordinal: 9, exit: 0 } });
+  });
+
+  it("loses no key typed before and while its scrollback comes", async () => {
+    const sessions = new LiveSession("$ ");
+    const config = fixedFeed({ ...DEFAULT_TERMINAL_CONFIG, paste: "always" });
+    const controller = adopt(sessions, { config });
+    await painted(controller);
+    const gate = new EventTarget();
+    sessions.session.write.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          gate.addEventListener("open", () => resolve());
+        }),
+    );
+    const keys = (text: string) => {
+      for (const key of text) controller.terminal.input(key, true);
+    };
+    keys("make");
+    const rows = "an ordinary line of a build log, not very long\r\n".repeat(20_000);
+    // Cursor keys and a paste mean what the program asked for, not what the
+    // terminal is set to while it is painted.
+    const contents = "\x1b[?1h\x1b[?2004h$ ";
+    sessions.events.onScreenSnapshot?.(SIZE, contents, [], sessions.at, scrollback({}, rows));
+    keys(" all");
+    expect(controller.inputLocked).toBe(false);
+    expect(controller.getScreenGap()).toBe(false);
+    // Now it is being written, and its modes come last.
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
+    expect(controller.terminal.modes.applicationCursorKeysMode).toBe(false);
+    keys("!");
+    controller.terminal.input("\x1b[A", true);
+    controller.terminal.input("one\rtwo", true);
+    expect(written(sessions)).toBe("m");
+    gate.dispatchEvent(new Event("open"));
+    await vi.waitFor(() =>
+      expect(written(sessions)).toBe("make all!\x1bOA\x1b[200~one\rtwo\x1b[201~"),
+    );
+  });
+
+  it("sends Ctrl+C at once while its scrollback comes", async () => {
+    const sessions = new LiveSession("$ ");
+    const controller = adopt(sessions);
+    await painted(controller);
+    sessions.events.onScreenSnapshot?.(SIZE, "$ ", [], sessions.at, scrollback());
+    controller.terminal.input("x", true);
+    controller.terminal.input("\x03", true);
+    await vi.waitFor(() => expect(written(sessions)).toBe("\x03"));
+    await vi.waitFor(() => expect(screen(controller)[0]).toBe("older"));
+    expect(written(sessions)).toBe("\x03");
+  });
+
+  it("drops what was typed when output was lost while its scrollback came", async () => {
+    const sessions = new LiveSession("$ ");
+    const controller = adopt(sessions);
+    await painted(controller);
+    sessions.events.onScreenSnapshot?.(SIZE, "$ ", [], sessions.at, scrollback());
+    controller.terminal.input("x", true);
+    sessions.events.onScreenGap?.();
+    expect(controller.inputLocked).toBe(true);
+    sessions.events.onScreenSnapshot?.(SIZE, "password: ", [], sessions.at);
+    await painted(controller);
+    controller.terminal.input("y", true);
+    await vi.waitFor(() => expect(written(sessions)).toBe("y"));
+    expect(screen(controller).at(-1)).toBe("password: ");
   });
 
   it("goes on with live output from the checkpoint, acknowledging only that", async () => {
@@ -552,6 +682,21 @@ describe("a terminal that shows a session already running", () => {
     await vi.waitFor(() => expect(recorded.at(-1)?.mark?.ordinal).toBe(10));
   });
 
+  it("says that a terminal of this computer does not answer", async () => {
+    const sessions = new LiveSession("$ ");
+    const controller = adopt(sessions);
+    const view = await render(<TerminalView controller={controller} />);
+    await painted(controller);
+    sessions.events.onAway?.(true);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("away"));
+    expect(controller.inputLocked).toBe(true);
+    const bar = view.getByTestId("cached-terminal");
+    expect(bar.element().textContent).toContain("Input is locked until this session answers");
+    expect(view.getByRole("button", { name: "Reconnect host" }).query()).toBeNull();
+    sessions.events.onAway?.(false);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+  });
+
   it("waits with its session for a host that is out of reach, and goes on", async () => {
     const reconnect = vi.fn<HostLinkClient["reconnect"]>(async () => {});
     let publish: ((link: LinkView) => void) | undefined;
@@ -586,7 +731,7 @@ describe("a terminal that shows a session already running", () => {
     expect(isLive(controller.status.kind)).toBe(true);
     expect(controller.inputLocked).toBe(true);
     const bar = view.getByTestId("cached-terminal");
-    expect(bar.element().textContent).toContain("This session keeps running on its host");
+    expect(bar.element().textContent).toContain("This session was running on its host then");
     expect(view.getByRole("button", { name: "New terminal" }).query()).toBeNull();
     publish?.({
       kind: "status",

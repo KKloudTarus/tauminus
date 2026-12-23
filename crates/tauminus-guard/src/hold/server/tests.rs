@@ -150,8 +150,8 @@ fn a_device_queues_only_so_much_and_takes_nothing_from_another() {
 }
 
 /// What a holder writes down for the next release, with something in all of
-/// its parts.
-fn written_down() -> Vec<u8> {
+/// its parts. `full_screen`: a program shows its own screen over the shell's.
+fn written_down(full_screen: bool) -> Vec<u8> {
     let mut output = Output::new(size(20, 8), Profile::default(), 1024 * 1024);
     let mut push = |text: &str| {
         output.push(text.as_bytes());
@@ -162,8 +162,17 @@ fn written_down() -> Vec<u8> {
         push(&format!("\x1b[3{}mrow {n}\x1b[m \u{4e2d}\r\n", n % 8));
     }
     // It stops inside a sequence.
-    push("$ \x1b[3");
+    push("$ ");
+    if full_screen {
+        push("\x1b[?1049h\x1b[HFILE");
+    }
+    push("\x1b[3");
+    // The program took a part of one input, and was not told something yet.
     let mut input = Input::default();
+    assert!(input.push(DEVICE, 4, b"half".to_vec()));
+    let (device, number, bytes) = input.queue.pop_front().unwrap();
+    (input.current, input.at, input.number) = (bytes, 2, Some((device, number)));
+    input.replies = "\x1b[0n".into();
     assert!(input.push(DEVICE, 5, b"first".to_vec()));
     assert!(input.push(DEVICE, 6, b"second".to_vec()));
     let core = Core::new(
@@ -174,7 +183,7 @@ fn written_down() -> Vec<u8> {
             note: b"a note".to_vec(),
             size: output.size(),
             controller: Some(DEVICE),
-            done: vec![(DEVICE, 4)],
+            done: vec![(DEVICE, 3)],
         },
         Record {
             boot: "a start".into(),
@@ -196,7 +205,7 @@ fn written_down() -> Vec<u8> {
 }
 
 /// Checks that this release can go on from `whole`.
-fn goes_on(whole: &[u8]) {
+fn goes_on(whole: &[u8], full_screen: bool) {
     try_load(whole).unwrap();
     let mut parts = Parts::decode(whole).unwrap();
     let core: Core = parts.json("core").unwrap();
@@ -209,17 +218,25 @@ fn goes_on(whole: &[u8]) {
     assert_eq!(session.keys.1.as_bytes(), &[4; 32]);
     assert_eq!(session.note, b"a note");
     assert_eq!(session.controller, Some(DEVICE));
-    assert_eq!(session.done, [(DEVICE, 4)]);
+    assert_eq!(session.done, [(DEVICE, 3)]);
     assert_eq!((core.record.version.as_str(), core.program), ("0.0.7", 2));
 
     let (mut output, input, wanted) = read_parts(parts, core.history).unwrap();
     assert_eq!(wanted, Some(size(30, 9)));
-    assert_eq!(input.taken(Some(DEVICE)), 6);
+    let sender = input.sender(DEVICE).unwrap();
+    assert_eq!((sender.taken, sender.done), (6, 0));
+    assert_eq!(sender.queued, "halffirstsecond".len() + 3 * INPUT_COST);
+    assert_eq!((&input.current[..], input.at), (b"half".as_slice(), 2));
+    assert_eq!(input.number, Some((DEVICE, 4)));
+    assert_eq!(input.replies, "\x1b[0n");
     let queued: Vec<&[u8]> = input.queue.iter().map(|(.., bytes)| &bytes[..]).collect();
     assert_eq!(queued, [b"first".as_slice(), b"second"]);
 
     // The sequence it stopped in goes on, and a new view sees all of it.
     output.push(b"1mred");
+    if full_screen {
+        output.push(b"\x1b[?1049l\x1b[31mred");
+    }
     while output.step().0 {}
     let now = Instant::now();
     let mut view = View::new(None, WINDOW, false, now);
@@ -245,7 +262,10 @@ fn goes_on(whole: &[u8]) {
     }
     let last = &lines[300];
     assert!(last.contains("$ ") && last.ends_with("red"), "{last}");
-    assert!(!last.contains("1mred"), "{last}");
+    assert!(
+        !last.contains("1mred") && !last.contains("redred"),
+        "{last}"
+    );
 }
 
 /// A terminal that was started by a release that is long gone goes on in this
@@ -254,18 +274,23 @@ fn goes_on(whole: &[u8]) {
 /// something new gets a file of its own beside it.
 #[test]
 fn what_0_0_7_wrote_down_can_be_read() {
-    goes_on(include_bytes!(
-        "../../../tests/fixtures/session-0.0.7.state"
-    ));
+    let shell = include_bytes!("../../../tests/fixtures/session-0.0.7.state");
+    goes_on(shell, false);
+    let full = include_bytes!("../../../tests/fixtures/full-screen-0.0.7.state");
+    goes_on(full, true);
 }
 
 #[test]
 fn what_this_release_writes_down_can_be_read() {
-    let whole = written_down();
-    if let Some(path) = std::env::var_os("TAUMINUS_WRITE_STATE") {
-        std::fs::write(path, &whole).unwrap();
+    let full = written_down(true);
+    goes_on(&full, true);
+    let whole = written_down(false);
+    goes_on(&whole, false);
+    if let Some(folder) = std::env::var_os("TAUMINUS_WRITE_STATE") {
+        let folder = std::path::Path::new(&folder);
+        std::fs::write(folder.join("session-0.0.7.state"), &whole).unwrap();
+        std::fs::write(folder.join("full-screen-0.0.7.state"), &full).unwrap();
     }
-    goes_on(&whole);
     // Something a later release needs understood is not passed over.
     let mut parts = Parts::decode(&whole).unwrap();
     let mut state: serde_json::Value = parts.json("state").unwrap();
@@ -278,5 +303,5 @@ fn what_this_release_writes_down_can_be_read() {
     state["added"] = serde_json::json!(1);
     parts.put_json("state", &state).unwrap();
     parts.put("added", vec![1]);
-    goes_on(&parts.encode());
+    goes_on(&parts.encode(), false);
 }

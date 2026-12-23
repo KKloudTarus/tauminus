@@ -254,9 +254,14 @@ fn a_program_that_ends_meanwhile_is_still_heard() {
     let next = installed.next();
     for round in 0..40_u32 {
         let wait = f64::from(round) * 0.004;
-        let launch = installed
-            .place
-            .sh(&format!("sleep {wait}; echo bye; exit {}", 10 + round));
+        // One that has nothing left to say is gone at once, and on macOS it
+        // takes its end of the terminal along.
+        let script = if round % 2 == 0 {
+            format!("sleep {wait}; echo bye; exit {}", 10 + round)
+        } else {
+            format!("echo bye; sleep {wait}; exit {}", 10 + round)
+        };
+        let launch = installed.place.sh(&script);
         let held = installed.start(&launch);
         let (client, _) = held.attach();
         // It may be over before the holder is asked.

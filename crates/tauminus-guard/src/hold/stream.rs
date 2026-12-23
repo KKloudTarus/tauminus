@@ -348,6 +348,10 @@ pub(super) struct View {
     /// For a client whose link carries other sessions too.
     pace: Option<Pace>,
     screen_first: bool,
+    /// The client wants the scrollback and the screen, whatever it has.
+    all: bool,
+    /// The end of what such a client was sent, up to where its screen starts.
+    before: Option<Position>,
     step: Step,
     /// Scrollback that follows a first screen while output goes on.
     later: Option<Rows>,
@@ -370,6 +374,8 @@ impl View {
             window: u64::from(window.clamp(MIN_WINDOW, WINDOW)),
             pace: None,
             screen_first,
+            all: false,
+            before: None,
             step: Step::Start(resume),
             later: None,
             later_next: false,
@@ -388,6 +394,18 @@ impl View {
         Self { pace, ..self }
     }
 
+    /// Sends the scrollback and the screen also to a client that could just
+    /// go on, and the output it does not have before the screen. `last` is
+    /// what this connection carried before.
+    pub(super) fn whole(self, last: Option<&Self>) -> Self {
+        let live = last.filter(|last| matches!(last.step, Step::Live));
+        Self {
+            all: true,
+            before: live.map(|last| last.at),
+            ..self
+        }
+    }
+
     /// Of what was sent before, only scrollback and screens are still
     /// answered.
     fn restart_pace(&mut self) {
@@ -400,7 +418,15 @@ impl View {
     /// `resume`, and takes the first step.
     fn start(&mut self, output: &Output, resume: Option<u64>) -> Resume {
         self.later = None;
-        if let Some(position) = resume.and_then(|offset| output.ring.at(offset)) {
+        let all = std::mem::take(&mut self.all) && output.whole();
+        self.before = self
+            .before
+            .or_else(|| output.ring.near(resume?))
+            .filter(|_| all);
+        if all {
+            // It may have to start over, and still wants it then.
+            self.all = true;
+        } else if let Some(position) = resume.and_then(|offset| output.ring.at(offset)) {
             self.at = position;
             self.shown = position.offset;
             self.step = Step::Live;
@@ -410,7 +436,10 @@ impl View {
         if !output.whole() {
             return self.raw(output);
         }
-        if let Some(missed) = resume.and_then(|offset| output.model.missed(offset)) {
+        if let Some(missed) = resume
+            .filter(|_| !all)
+            .and_then(|offset| output.model.missed(offset))
+        {
             self.step = Step::Rows(Rows::new(output, Some(missed)));
             return Resume::CatchUp;
         }
@@ -427,6 +456,15 @@ impl View {
         Resume::Fresh
     }
 
+    /// Whether a client that wants everything was sent output that the model
+    /// has not read. Scrollback from the model would end before the screen
+    /// this client has, without the lines in between.
+    fn is_ahead(&self, output: &Output, resume: Option<u64>) -> bool {
+        let position = self.before.or_else(|| output.ring.near(resume?));
+        let read = output.read;
+        output.whole() && position.is_some_and(|at| at.offset > read.offset || at.mark > read.mark)
+    }
+
     fn announced(&self, output: &Output, resume: Resume) -> Sent {
         let size = match resume {
             Resume::Exact | Resume::Raw => output.ring.size_at(self.at),
@@ -438,6 +476,7 @@ impl View {
     fn raw(&mut self, output: &Output) -> Resume {
         self.at = output.ring.head();
         self.shown = self.at.offset;
+        (self.all, self.before) = (false, None);
         self.step = Step::Live;
         self.restart_pace();
         Resume::Raw
@@ -524,6 +563,9 @@ impl View {
         match &mut self.step {
             Step::Start(resume) => {
                 let resume = *resume;
+                if self.all && self.is_ahead(output, resume) {
+                    return None;
+                }
                 let resume = self.start(output, resume);
                 Some(self.announced(output, resume))
             }
@@ -554,6 +596,32 @@ impl View {
                 Some(Sent::Frame(frame))
             }
             Step::Paint(paint) => {
+                // The output it did not have yet, up to this screen.
+                if let Some(at) = self.before {
+                    let left = usize::try_from(paint.offset.saturating_sub(at.offset));
+                    let left = left.unwrap_or(usize::MAX);
+                    match output.ring.next(at, room.min(left)) {
+                        Next::Bytes(bytes) if left > 0 => {
+                            let offset = at.offset;
+                            let next = offset + bytes.len() as u64;
+                            self.before = Some(Position { offset: next, ..at });
+                            self.bulk.0 += bytes.len() as u64;
+                            return Some(Sent::Frame(Frame::Data { offset, bytes }));
+                        }
+                        Next::Resized(size) if left > 0 => {
+                            self.before = Some(Position {
+                                mark: at.mark + 1,
+                                ..at
+                            });
+                            return Some(Sent::Frame(Frame::Resized {
+                                offset: at.offset,
+                                size,
+                            }));
+                        }
+                        // All of it, or some of it is gone.
+                        _ => self.before = None,
+                    }
+                }
                 let to = paint.bytes.len().min(paint.at + room);
                 let last = to == paint.bytes.len();
                 let frame = Frame::Snapshot {
@@ -566,6 +634,7 @@ impl View {
                 paint.at = to;
                 if last {
                     self.step = Step::Live;
+                    self.all = false;
                 }
                 self.count(&frame);
                 Some(Sent::Frame(frame))
@@ -932,6 +1001,156 @@ mod tests {
             assert!(ways.get(way).is_some_and(|&n| n > 0), "{ways:?}");
         }
         assert!(!ways.contains_key("Raw"));
+    }
+
+    /// A client that shows its output twice: in a terminal that only ever goes
+    /// on, and in one that starts over whenever it asks for everything.
+    struct Twice {
+        view: View,
+        on: User,
+        over: User,
+        /// The end of what `on` has.
+        end: u64,
+        /// The same when it asked, without a glyph or a sequence the model
+        /// may still wait for the rest of.
+        asked: u64,
+        shown: u64,
+        bulk: u64,
+        painting: bool,
+        paints: u32,
+    }
+
+    impl Twice {
+        fn ask(&mut self, now: Instant) {
+            let new = View::new(Some(self.end), MIN_WINDOW, false, now);
+            self.view = new.whole(Some(&self.view));
+            (self.painting, self.bulk) = (true, 0);
+            self.asked = self.end.saturating_sub(64);
+        }
+
+        fn step(&mut self, output: &Output, now: Instant) -> bool {
+            match self.view.next(output, now) {
+                None => return false,
+                Some(Sent::Announced(Resume::Exact, _)) => {}
+                Some(Sent::Announced(resume, _)) => assert_eq!(resume, Resume::Fresh),
+                Some(Sent::Frame(Frame::History { bytes, .. })) => {
+                    self.bulk += bytes.len() as u64;
+                    self.over.write(&bytes);
+                }
+                Some(Sent::Frame(Frame::Snapshot {
+                    last,
+                    offset,
+                    size,
+                    bytes,
+                    ..
+                })) => {
+                    self.bulk += bytes.len() as u64;
+                    self.on.resize(size);
+                    self.over.resize(size);
+                    self.over.write(&bytes);
+                    if last {
+                        assert!(offset <= self.end, "a hole before the screen");
+                        // The app keeps its own screen, which is newer, and
+                        // would miss the lines in between.
+                        assert!(offset >= self.asked, "a hole after the scrollback");
+                        (self.painting, self.shown) = (false, offset);
+                        self.paints += 1;
+                    }
+                }
+                Some(Sent::Frame(Frame::Data { offset, bytes })) => {
+                    let to = offset + bytes.len() as u64;
+                    if to > self.end {
+                        let new = usize::try_from(self.end - offset).unwrap();
+                        self.on.write(&bytes[new..]);
+                        self.end = to;
+                    }
+                    if self.painting {
+                        self.bulk += bytes.len() as u64;
+                    } else {
+                        self.over.write(&bytes);
+                        self.shown = to;
+                    }
+                }
+                Some(Sent::Frame(Frame::Resized { size, .. })) => {
+                    self.on.resize(size);
+                    if !self.painting {
+                        self.over.resize(size);
+                    }
+                }
+                Some(Sent::Frame(other)) => panic!("{other:?}"),
+            }
+            true
+        }
+
+        fn settle(&mut self, output: &Output, now: Instant) {
+            loop {
+                while self.step(output, now) {}
+                if self.view.is_done(output) {
+                    return;
+                }
+                self.view.acknowledge(self.shown, self.bulk, now);
+            }
+        }
+    }
+
+    #[test]
+    fn a_client_that_asks_for_everything_misses_no_output() {
+        let now = Instant::now();
+        let mut paints = 0;
+        for seed in 1..=60_u64 {
+            let mut random = Random::new(seed);
+            let mut output = output(20, 8);
+            let mut client = Twice {
+                view: View::new(Some(0), MIN_WINDOW, false, now),
+                on: User(blank(20, 8)),
+                over: User(blank(20, 8)),
+                end: 0,
+                asked: 0,
+                shown: 0,
+                bulk: 0,
+                painting: false,
+                paints: 0,
+            };
+            let mut always = User(blank(20, 8));
+            for _ in 0..2000 {
+                match random.below(100) {
+                    0..=2 if !client.painting => client.ask(now),
+                    3 if seed % 2 == 0 && output.can_resize() => {
+                        let cols = u16::try_from(random.below(30) + 2).unwrap();
+                        if output.resize(size(cols, 8)) {
+                            always.resize(size(cols, 8));
+                        }
+                    }
+                    4..=40 => {
+                        let piece = random.piece();
+                        output.push(piece.as_bytes());
+                        always.write(piece.as_bytes());
+                    }
+                    41..=70 => {
+                        output.step();
+                    }
+                    71..=95 => {
+                        client.step(&output, now);
+                    }
+                    _ => (client.view).acknowledge(client.shown, client.bulk, now),
+                }
+                if output.end() - client.end > RING as u64 / 4 {
+                    drain(&mut output);
+                    client.settle(&output, now);
+                }
+            }
+            drain(&mut output);
+            client.settle(&output, now);
+            assert_eq!(client.end, output.end(), "seed {seed}");
+            if seed % 2 == 1 {
+                // After a resize a line that starts above a painted screen
+                // breaks elsewhere: the painted one does not join it.
+                assert_eq!(client.over.screen(), always.screen(), "seed {seed}");
+            }
+            assert_eq!(client.on.screen(), always.screen(), "seed {seed}");
+            paints += client.paints;
+        }
+        assert!(paints > 500, "{paints}");
     }
 
     #[test]

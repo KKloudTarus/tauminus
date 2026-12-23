@@ -21,7 +21,9 @@ use tauminus_domain::hold::{
     VERSIONS, feature,
 };
 
-use super::carry::{self, Core, InputState, Parts, Session, State};
+use super::carry::{
+    self, Core, InputId, InputState, Parts, QueuedState, SenderState, Session, State,
+};
 use super::place::{Ending, Files, Place, Record, now_ms};
 use super::pty::{Pty, reap};
 use super::signals::{self, Came, Signals};
@@ -292,18 +294,27 @@ impl Input {
         }
         parts.put("input", bytes);
         InputState {
-            current: (self.current.len(), self.at),
-            number: self.number.map(|(d, n)| (carry::name(d), n)),
+            current: self.current.len(),
+            written: self.at,
+            from: self.number.map(InputId::new),
             replies: self.replies.clone(),
             queue: self
                 .queue
                 .iter()
-                .map(|(d, n, bytes)| (carry::name(*d), *n, bytes.len()))
+                .map(|(d, n, bytes)| QueuedState {
+                    id: InputId::new((*d, *n)),
+                    len: bytes.len(),
+                })
                 .collect(),
             senders: self
                 .senders
                 .iter()
-                .map(|s| (carry::name(s.device), s.taken, s.done, s.queued))
+                .map(|s| SenderState {
+                    device: carry::name(s.device),
+                    taken: s.taken,
+                    done: s.done,
+                    queued: s.queued,
+                })
                 .collect(),
         }
     }
@@ -311,28 +322,29 @@ impl Input {
     /// `None` when the parts do not belong together.
     fn load(state: InputState, parts: &mut Parts) -> Option<Self> {
         let bytes = parts.take("input")?;
-        let (len, at) = state.current;
+        let (len, at) = (state.current, state.written);
         let (current, mut rest) = bytes.split_at_checked(len)?;
         let mut queue = VecDeque::new();
-        for (device, number, len) in state.queue {
-            let (input, after) = rest.split_at_checked(len)?;
-            queue.push_back((carry::device(&device)?, number, input.to_vec()));
+        for one in state.queue {
+            let (input, after) = rest.split_at_checked(one.len)?;
+            let (device, number) = one.id.read()?;
+            queue.push_back((device, number, input.to_vec()));
             rest = after;
         }
         let senders = state
             .senders
             .into_iter()
-            .map(|(device, taken, done, queued)| {
+            .map(|sender| {
                 Some(Sender {
-                    device: carry::device(&device)?,
-                    taken,
-                    done,
-                    queued,
+                    device: carry::device(&sender.device)?,
+                    taken: sender.taken,
+                    done: sender.done,
+                    queued: sender.queued,
                 })
             })
             .collect::<Option<_>>()?;
-        let number = match state.number {
-            Some((device, number)) => Some((carry::device(&device)?, number)),
+        let number = match state.from {
+            Some(id) => Some(id.read()?),
             None => None,
         };
         (at <= len && rest.is_empty()).then(|| Self {
@@ -853,7 +865,8 @@ impl Holder {
             pty, until, end, ..
         } = &self.program
             && *until <= now
-            && (*end <= now || !pty.has_output())
+            // What was read and is not in the model yet makes the rest wait.
+            && (*end <= now && self.output.has_room() || !pty.has_output())
         {
             self.ended();
         }
@@ -1222,8 +1235,14 @@ impl Holder {
         }
         let client = &mut self.clients[index];
         client.told_exit = false;
-        let view = View::new(attach.resume, attach.window, attach.screen_first, now);
-        client.view = Some(if attach.shared { view.shared() } else { view });
+        let mut view = View::new(attach.resume, attach.window, attach.screen_first, now);
+        if attach.shared {
+            view = view.shared();
+        }
+        if attach.all {
+            view = view.whole(client.view.as_ref());
+        }
+        client.view = Some(view);
     }
 
     fn attached(&self, index: usize, resume: Resume, size: TerminalSize) -> Attached {

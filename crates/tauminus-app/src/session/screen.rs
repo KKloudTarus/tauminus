@@ -4,8 +4,8 @@
 //! Materialize both terminal buffers, including parser state, for a late view.
 //! Short sessions retain their ordered input until a checkpoint is needed.
 
-use super::SessionError;
 use super::shell::{ShellState, ShellTracker};
+use super::{RECENT_OUTPUT, SessionError};
 use std::{fmt, sync::Arc, time::Instant};
 use tauminus_domain::TerminalSize;
 use tokio::sync::broadcast;
@@ -46,6 +46,33 @@ pub struct ScreenAbove {
     /// It is all there is. Otherwise it goes on from what the view has.
     pub fresh: bool,
     pub rows: String,
+    /// Set when the view missed nothing: this only adds the scrollback to
+    /// what it shows. Then it says where the shell's marks are now.
+    pub shell: Option<ShellState>,
+}
+
+/// A picture that is not whole yet.
+struct Painting {
+    /// It replaces everything.
+    fresh: bool,
+    rows: Vec<u8>,
+    /// How much of `rows` prepares the terminal for them.
+    first: usize,
+    screen: Vec<u8>,
+}
+
+impl ScreenAbove {
+    fn new(fresh: bool, rows: Vec<u8>, shell: Option<ShellState>) -> Self {
+        let mut rows = String::from_utf8(rows)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+        if !rows.is_empty() {
+            rows.push_str(DRAW);
+        }
+        if !fresh {
+            rows.push_str(PLAIN);
+        }
+        Self { fresh, rows, shell }
+    }
 }
 
 /// The modes a checkpoint only ever sets, for a terminal that was not reset
@@ -82,9 +109,10 @@ pub(super) struct ScreenHistory {
     // The next live scalar may combine with this glyph. Replay it after the
     // dump's cursor and mode restoration so xterm retains its join state.
     last_glyph: String,
-    /// The rows of the last repaint, until there is newer output.
-    above: Option<(bool, Vec<u8>)>,
-    painting: bool,
+    /// The rows of the last repaint, until a view has them or there is newer
+    /// output.
+    above: Option<Vec<u8>>,
+    painting: Option<Painting>,
     /// Something was shown that a later view has not seen.
     begun: bool,
     live: Option<broadcast::Sender<ScreenFrame>>,
@@ -117,7 +145,7 @@ impl ScreenHistory {
             prefix: Vec::new(),
             last_glyph: String::new(),
             above: None,
-            painting: false,
+            painting: None,
             begun: false,
             live: None,
         }
@@ -164,9 +192,7 @@ impl ScreenHistory {
 
     pub(super) fn output(&mut self, bytes: &[u8]) {
         self.begun = true;
-        if !self.painting {
-            self.above = None;
-        }
+        self.above = None;
         if self.bytes.saturating_add(bytes.len()) > 64 * 1024 || self.journal.len() >= 256 {
             self.materialize();
         }
@@ -194,7 +220,7 @@ impl ScreenHistory {
     }
 
     pub(super) fn resize(&mut self, size: TerminalSize) {
-        if !self.painting && size != self.size {
+        if size != self.size {
             // Those rows are cut for the old width.
             self.above = None;
         }
@@ -278,52 +304,99 @@ impl ScreenHistory {
         })
     }
 
-    /// The next bytes paint what was there before.
+    /// What follows paints what was there before.
     pub(super) fn start_repaint(&mut self, fresh: bool) {
-        if fresh {
-            // Everything, the scrollback too.
-            self.output(b"\x1bc\x1b[3J");
-        }
-        self.painting = true;
-        self.above = Some((fresh, Vec::new()));
+        self.above = None;
+        self.painting = Some(Painting {
+            fresh,
+            rows: Vec::new(),
+            first: 0,
+            screen: Vec::new(),
+        });
     }
 
     pub(super) fn paint_row(&mut self, bytes: &[u8]) {
-        if let Some((_, rows)) = &mut self.above {
-            // The first piece resets the terminal, and that mode with it.
-            let first = rows.is_empty();
-            rows.extend_from_slice(bytes);
-            if first {
-                rows.extend_from_slice(HOLD);
+        let Some(painting) = &mut self.painting else {
+            return;
+        };
+        // The first piece resets the terminal, and that mode with it.
+        let first = painting.rows.is_empty();
+        painting.rows.extend_from_slice(bytes);
+        if first {
+            painting.first = bytes.len();
+            painting.rows.extend_from_slice(HOLD);
+        }
+        if !painting.fresh {
+            self.output(bytes);
+        }
+    }
+
+    pub(super) fn paint_screen(&mut self, bytes: &[u8]) {
+        match &mut self.painting {
+            Some(painting) if painting.fresh => painting.screen.extend_from_slice(bytes),
+            _ => self.output(bytes),
+        }
+    }
+
+    /// The screen of the picture that is whole now, with its rows. `same`: the
+    /// model here had all of it and keeps what it knows. Without a view that
+    /// is `watched` the rows wait for the first to come.
+    pub(super) fn end_repaint(
+        &mut self,
+        same: bool,
+        watched: bool,
+    ) -> Result<ScreenSnapshot, SessionError> {
+        let Some(painting) = self.painting.take() else {
+            return self.snapshot();
+        };
+        let Painting {
+            fresh,
+            rows,
+            first,
+            screen,
+        } = painting;
+        let same = fresh && same && self.can_recover();
+        if fresh && !same {
+            // Everything, the scrollback too. The model keeps none, so it
+            // needs only what makes the terminal new.
+            self.output(b"\x1bc\x1b[3J");
+            let rows = if self.has_listeners() {
+                &rows[..]
+            } else {
+                &rows[..first]
+            };
+            for bytes in rows
+                .chunks(RECENT_OUTPUT)
+                .chain(screen.chunks(RECENT_OUTPUT))
+            {
+                self.output(bytes);
             }
         }
-        self.output(bytes);
-    }
-
-    /// The snapshot with the rows of the repaint that ends here.
-    pub(super) fn end_repaint(&mut self) -> Result<ScreenSnapshot, SessionError> {
-        self.painting = false;
-        let snapshot = self.snapshot_with_above();
-        // For a later view these rows alone would not be everything.
-        self.above.take_if(|(fresh, _)| !*fresh);
-        snapshot
-    }
-
-    pub(super) fn snapshot_with_above(&mut self) -> Result<ScreenSnapshot, SessionError> {
         let mut snapshot = self.snapshot()?;
-        if let Some((fresh, rows)) = self.above.as_ref().filter(|_| !self.painting) {
-            let mut rows = String::from_utf8_lossy(rows).into_owned();
-            if !rows.is_empty() {
-                rows.push_str(DRAW);
-            }
-            if !fresh {
-                rows.push_str(PLAIN);
-            }
-            snapshot.above = Some(ScreenAbove {
-                fresh: *fresh,
-                rows,
-            });
+        if watched || !fresh {
+            // For a later view the rows of a loss alone are not everything.
+            let shell = same.then(|| self.shell());
+            snapshot.above = Some(ScreenAbove::new(fresh, rows, shell));
+        } else {
+            self.above = Some(rows);
         }
+        Ok(snapshot)
+    }
+
+    /// For a view that starts. It takes the rows along: whoever comes later
+    /// asks for them again, unless the session has `ended` and nobody is left
+    /// to ask.
+    pub(super) fn snapshot_with_above(
+        &mut self,
+        ended: bool,
+    ) -> Result<ScreenSnapshot, SessionError> {
+        let mut snapshot = self.snapshot()?;
+        let rows = if ended {
+            self.above.clone()
+        } else {
+            self.above.take()
+        };
+        snapshot.above = rows.map(|rows| ScreenAbove::new(true, rows, None));
         Ok(snapshot)
     }
 

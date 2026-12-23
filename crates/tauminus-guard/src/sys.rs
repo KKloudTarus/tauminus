@@ -39,6 +39,17 @@ pub(crate) fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     }
 }
 
+/// The process that listens at the other end of `stream`, a connection made
+/// here.
+pub(crate) fn peer_pid(stream: &UnixStream) -> io::Result<i32> {
+    use nix::sys::socket::{getsockopt, sockopt};
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let pid = getsockopt(stream, sockopt::PeerCredentials).map(|peer| peer.pid());
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let pid = getsockopt(stream, sockopt::LocalPeerPid);
+    pid.map_err(io::Error::from)
+}
+
 /// Why a folder or a socket fails its rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Unsafe {

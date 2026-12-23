@@ -199,7 +199,7 @@ impl EndedSessions {
         }
         let ended = self.kept.get_mut(&id).ok_or(SessionError::NotFound(id))?;
         let shell = ended.screen.shell();
-        let drawn = match ended.screen.snapshot_with_above() {
+        let drawn = match ended.screen.snapshot_with_above(true) {
             Ok(snapshot) => view.sink.send_screen(ended.at, snapshot),
             // Too much for the model to draw. How it ended still counts.
             Err(_) => true,
@@ -395,8 +395,9 @@ impl Pump {
         self.flush();
         let (size, snapshot, shell, lacks_rows) = {
             let mut screen = lock(&self.control.screen);
-            let snapshot = screen.snapshot_with_above();
-            (screen.size(), snapshot, screen.shell(), screen.lacks_rows())
+            let lacks_rows = screen.lacks_rows();
+            let snapshot = screen.snapshot_with_above(false);
+            (screen.size(), snapshot, screen.shell(), lacks_rows)
         };
         if self.terminator.outlives() {
             view.sink.send_answered();

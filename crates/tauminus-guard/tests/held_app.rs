@@ -12,7 +12,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -21,16 +21,19 @@ use tauminus_app::agents::AgentSessions;
 use tauminus_app::held::{DialError, Dialled, HeldSession, HolderDial, attach};
 use tauminus_app::ports::{
     BoxFuture, Foreground, HeldAgent, HeldNote, KeptShells, KeptState, LaunchError, OutputSink,
-    PtyLauncher, SinkClosed, TerminalEvent, TerminalInput,
+    PtyLauncher, Repaint, SinkClosed, TerminalEvent, TerminalInput, TerminalStream,
 };
 use tauminus_app::{FIRST_VIEW, LocalShells, ScreenSnapshot, SessionConfig, SessionManager};
 use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
 use tauminus_domain::agent_status::HostTime;
-use tauminus_domain::hold::{HeldId, Launch, Nonce, Secret};
+use tauminus_domain::hold::{
+    Attached, Decoder, Frame, Greeting, HeldId, Hello, Launch, MAX_CHUNK, Nonce, Resume, Role,
+    Secret, Side, VERSIONS,
+};
 use tauminus_domain::{HostRef, LocalShell, SessionId, TerminalSize};
 use tauminus_pty::held::HeldPtyLauncher;
 use tauminus_pty::{IntegratedPtyLauncher, ShellIntegration};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::net::UnixStream;
 
 const GUARD: &str = env!("CARGO_BIN_EXE_tauminus-guard");
@@ -258,11 +261,17 @@ impl App {
     }
 
     fn show(&self, id: SessionId) -> View {
+        self.show_numbered(id).0
+    }
+
+    /// Also gives the number that the view acknowledges with.
+    fn show_numbered(&self, id: SessionId) -> (View, u32) {
         let view = View::default();
-        self.runtime
+        let attached = self
+            .runtime
             .block_on(self.sessions.attach_view(id, view.clone()))
             .unwrap();
-        view
+        (view, attached.view)
     }
 
     /// Waits for `words` in a view that says what it showed, as the page does:
@@ -328,12 +337,21 @@ fn the_next_app_goes_on_with_a_shell() {
 /// The numbered lines of `view` go up to `last` without a gap or a double.
 /// `whole`: from the first one. It may get more than its holder keeps, as the
 /// holder can still be reading what the program wrote.
-fn shows_the_last(last: usize, whole: bool, view: &View) {
-    let text = eventually("the scrollback", || {
+fn shows_the_last(last: usize, whole: bool, app: &App, id: SessionId) {
+    let (view, number) = app.show_numbered(id);
+    eventually("the scrollback", || {
         let text = view.0.lock().unwrap().text.clone();
-        let lines = text.matches("-abcdefghij").count();
-        (lines > 100 && text.contains("all out")).then_some(text)
+        (text.matches("-abcdefghij").count() > 100).then_some(())
     });
+    let text = app.read_until(id, &view, number, "all out");
+    // The screen may end within a line, and what is written next goes on there.
+    let mut parts = text.split("\x1b[");
+    let mut plain = parts.next().unwrap().to_owned();
+    for part in parts {
+        let end = part.find(|c: char| ('@'..='~').contains(&c)).unwrap();
+        plain.push_str(&part[end + 1..]);
+    }
+    let text = plain;
     let numbers: Vec<usize> = text
         .match_indices("-abcdefghij")
         .map(|(at, _)| text[at - 5..at].parse().unwrap())
@@ -367,11 +385,10 @@ fn the_next_app_shows_as_much_history_as_was_set() {
         drop((app, view));
         let app = App::start(&home);
         app.restore();
-        let view = app.show(id);
         // The screen comes first, then all of it.
-        shows_the_last(LINES, whole, &view);
+        shows_the_last(LINES, whole, &app, id);
         // A page that loads again has nothing, and gets all of it once more.
-        shows_the_last(LINES, whole, &app.show(id));
+        shows_the_last(LINES, whole, &app, id);
         app.sessions.close(id).unwrap();
         eventually("nothing left", || app.kept().is_empty().then_some(()));
     }
@@ -462,14 +479,8 @@ fn quitting_for_good_ends_everything_that_was_kept() {
     assert_eq!(app.restore(), []);
 }
 
-#[test]
-fn an_agent_is_in_the_list_again_and_a_shell_is_not() {
-    let home = Home::new();
-    let first = App::start(&home);
-    let (shell, view) = first.open("echo up; read a");
-    view.wait("up");
-    let agent = SessionId::new(77);
-    let note = HeldNote {
+fn agent_note() -> HeldNote {
+    HeldNote {
         agent: Some(HeldAgent::new(
             &LaunchToken::from_bytes([7; 16]),
             AgentCli::Codex,
@@ -478,7 +489,17 @@ fn an_agent_is_in_the_list_again_and_a_shell_is_not() {
             None,
         )),
         full_access: false,
-    };
+    }
+}
+
+#[test]
+fn an_agent_is_in_the_list_again_and_a_shell_is_not() {
+    let home = Home::new();
+    let first = App::start(&home);
+    let (shell, view) = first.open("echo up; read a");
+    view.wait("up");
+    let agent = SessionId::new(77);
+    let note = agent_note();
     let launcher = Arc::clone(&first.launcher);
     let script = sh("echo ready; read a; echo heard $a; read b; exit 6");
     let size = TerminalSize::default();
@@ -637,17 +658,43 @@ struct Breaking {
     /// Bytes each connection carries before it breaks.
     after: usize,
     dials: AtomicU32,
+    /// Nothing gets through.
+    cut: Arc<AtomicBool>,
+}
+
+impl Breaking {
+    fn new(home: &Home, id: SessionId, after: usize) -> Arc<Self> {
+        Arc::new(Self {
+            socket: home.folder().join(format!("{}.sock", id.hex())),
+            after,
+            dials: AtomicU32::new(0),
+            cut: Arc::default(),
+        })
+    }
 }
 
 struct Thin {
     stream: UnixStream,
     left: Arc<AtomicUsize>,
+    cut: Arc<AtomicBool>,
+}
+
+/// A session of [`App`] as another client knows it.
+fn session_of(id: SessionId) -> HeldSession {
+    let id = HeldId::from_bytes(id.get().to_be_bytes());
+    HeldSession {
+        id,
+        secret: Secret::from_bytes(KEY).of_session(id),
+        size: Some(TerminalSize::default()),
+        client: [9; 16],
+        profile: None,
+    }
 }
 
 impl Thin {
-    fn take(&self, n: usize) -> io::Result<()> {
+    fn carry(&self, n: usize) -> io::Result<()> {
         let left = self.left.load(Ordering::Relaxed);
-        if left < n {
+        if left < n || self.cut.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::ConnectionReset.into());
         }
         self.left.store(left - n, Ordering::Relaxed);
@@ -664,7 +711,7 @@ impl AsyncRead for Thin {
         let before = buf.filled().len();
         std::task::ready!(Pin::new(&mut self.stream).poll_read(cx, buf))?;
         let n = buf.filled().len() - before;
-        Poll::Ready(self.take(n))
+        Poll::Ready(self.carry(n))
     }
 }
 
@@ -674,7 +721,11 @@ impl AsyncWrite for Thin {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.take(buf.len())?;
+        if let Err(error) = self.carry(buf.len()) {
+            // Nor does anything come any more.
+            let _ = Pin::new(&mut self.stream).poll_shutdown(cx);
+            return Poll::Ready(Err(error));
+        }
         Pin::new(&mut self.stream).poll_write(cx, buf)
     }
 
@@ -691,6 +742,9 @@ impl HolderDial for Breaking {
     fn dial(&self) -> BoxFuture<'_, Result<Dialled, DialError>> {
         Box::pin(async move {
             self.dials.fetch_add(1, Ordering::Relaxed);
+            if self.cut.load(Ordering::Relaxed) {
+                return Err(io::Error::from(io::ErrorKind::NotConnected).into());
+            }
             let stream = match UnixStream::connect(&self.socket).await {
                 Ok(stream) => stream,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -703,6 +757,7 @@ impl HolderDial for Breaking {
                 stream: Box::new(Thin {
                     stream,
                     left: Arc::new(AtomicUsize::new(self.after)),
+                    cut: Arc::clone(&self.cut),
                 }),
                 process,
             })
@@ -736,20 +791,9 @@ fn nothing_is_lost_or_doubled_over_broken_connections() {
     view.wait("ready");
     drop(app);
 
-    let dial = Arc::new(Breaking {
-        socket: home.folder().join(format!("{}.sock", id.hex())),
-        // Enough for the largest frame, or no connection brings anything.
-        after: 100_000,
-        dials: AtomicU32::new(0),
-    });
-    let held = HeldId::from_bytes(id.get().to_be_bytes());
-    let session = HeldSession {
-        id: held,
-        secret: Secret::from_bytes(KEY).of_session(held),
-        size: Some(TerminalSize::default()),
-        client: [9; 16],
-        profile: None,
-    };
+    // Enough for the largest frame, or no connection brings anything.
+    let dial = Breaking::new(&home, id, 100_000);
+    let session = session_of(id);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -905,19 +949,8 @@ fn a_link_that_carries_nothing_whole_is_not_tried_without_a_pause() {
     let (id, view) = app.open("seq 1 20000; echo up; read a");
     view.wait("up");
     drop(app);
-    let dial = Arc::new(Breaking {
-        socket: home.folder().join(format!("{}.sock", id.hex())),
-        after: 20_000,
-        dials: AtomicU32::new(0),
-    });
-    let held = HeldId::from_bytes(id.get().to_be_bytes());
-    let session = HeldSession {
-        id: held,
-        secret: Secret::from_bytes(KEY).of_session(held),
-        size: None,
-        client: [9; 16],
-        profile: None,
-    };
+    let dial = Breaking::new(&home, id, 20_000);
+    let session = session_of(id);
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
         let held = attach(dial.clone(), session).await.unwrap();
@@ -929,4 +962,337 @@ fn a_link_that_carries_nothing_whole_is_not_tried_without_a_pause() {
     // At 50, 100, 200, 400, 800 and 1600 ms.
     let dials = dial.dials.load(Ordering::Relaxed);
     assert!((3..=8).contains(&dials), "{dials} connections");
+}
+
+/// Stops the first holder in `folder` as soon as it writes down that its
+/// program starts.
+fn stall_the_first(folder: impl Fn() -> PathBuf) -> i32 {
+    eventually("the start of a program", || {
+        // The record exists for a moment before the app is told.
+        let until = Instant::now() + Duration::from_millis(20);
+        while Instant::now() < until {
+            let files = std::fs::read_dir(folder()).into_iter().flatten().flatten();
+            for file in files.map(|file| file.path()) {
+                let kind = file.extension().and_then(|kind| kind.to_str());
+                let record = matches!(kind, Some("json" | "new"))
+                    .then(|| std::fs::read(&file).ok())
+                    .flatten()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+                if let Some(holder) = record.and_then(|record| record["holder"].as_i64()) {
+                    let holder = i32::try_from(holder).unwrap();
+                    let pid = nix::unistd::Pid::from_raw(holder);
+                    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGSTOP).unwrap();
+                    return Some(holder);
+                }
+            }
+        }
+        None
+    })
+}
+
+/// The holder says nothing after it was asked to start the program, which
+/// then may run. A shell gets another terminal once the first is gone, and
+/// an agent does not run twice.
+#[test]
+fn a_program_whose_holder_stands_still_never_runs_twice() {
+    for (note, agent) in [(HeldNote::default(), false), (agent_note(), true)] {
+        // The holder may have answered before it was stopped.
+        let stalled = (0..5).any(|_| {
+            let home = Home::new();
+            let app = App::start(&home);
+            let log = home.0.join("ran");
+            let script = sh(&format!("echo $$ >> {}; exec sleep 60", log.display()));
+            let (launcher, note) = (Arc::clone(&app.launcher), note.clone());
+            let folder = home.0.join(".tauminus/hold");
+            let stall = std::thread::spawn(move || {
+                stall_the_first(|| {
+                    let mut below = std::fs::read_dir(&folder).into_iter().flatten().flatten();
+                    let machine = below.find(|entry| entry.path().is_dir());
+                    machine.map_or_else(|| folder.clone(), |entry| entry.path())
+                })
+            });
+            let size = TerminalSize::default();
+            let id = SessionId::new(77);
+            let opened = app.blocking(move || launcher.launch_kept(id, &script, size, &note));
+            stall.join().unwrap();
+            if opened
+                .as_ref()
+                .is_ok_and(|stream| stream.terminator.outlives())
+            {
+                return false;
+            }
+            assert_eq!(opened.is_err(), agent, "{:?}", opened.err());
+            let live = || {
+                let ran = std::fs::read_to_string(&log).unwrap_or_default();
+                let pids = ran
+                    .lines()
+                    .map(|pid| nix::unistd::Pid::from_raw(pid.parse().unwrap()));
+                pids.filter(|&pid| nix::sys::signal::kill(pid, None).is_ok())
+                    .count()
+            };
+            eventually("one program or none", || {
+                (live() == usize::from(!agent)).then_some(())
+            });
+            assert_eq!(app.kept(), []);
+            true
+        });
+        assert!(stalled, "no holder was stopped in time");
+    }
+}
+
+/// A busy computer, or a holder somebody stopped: a page that loads again
+/// asks it for everything, and what was open goes on once it answers.
+#[test]
+fn a_holder_that_stands_still_for_a_while_loses_nothing() {
+    use nix::sys::signal::Signal::{SIGCONT, SIGSTOP};
+    let home = Home::new();
+    let app = App::start(&home);
+    let (id, view) = app.open("echo up; read a; echo got=$a; read b");
+    view.wait("up");
+    home.signal(id, SIGSTOP);
+    let view = app.show(id);
+    app.write(id, "it\n");
+    std::thread::sleep(Duration::from_secs(7));
+    assert!(app.sessions.list().iter().all(|one| one.end.is_none()));
+    home.signal(id, SIGCONT);
+    view.wait("got=it");
+
+    // Closing its tab ends it even while it does not answer.
+    home.signal(id, SIGSTOP);
+    app.sessions.close(id).unwrap();
+    eventually("nothing left", || app.kept().is_empty().then_some(()));
+}
+
+#[test]
+fn a_program_that_outlives_its_holder_is_told_with_its_process() {
+    let home = Home::new();
+    let app = App::start(&home);
+    let (id, view) =
+        app.open("trap '' HUP; echo \"pid=$$.\"; while :; do sleep 0.1; done 2>/dev/null");
+    let pid = eventually("the program", || {
+        let text = view.0.lock().unwrap().text.clone();
+        let pid = text.split_once("pid=")?.1.split_once('.')?.0;
+        pid.parse::<i32>().ok()
+    });
+    drop((app, view));
+    home.signal(id, nix::sys::signal::Signal::SIGKILL);
+    eventually("the end of the holder", || {
+        let app = App::start(&home);
+        let state = app.kept().into_iter().next()?.1;
+        let pid = Some(pid.cast_unsigned());
+        (state == KeptState::Orphaned { pid }).then_some(())
+    });
+    let app = App::start(&home);
+    assert_eq!(app.restore(), []);
+    let view = app.show(id);
+    view.wait(&format!("still runs (process {pid})"));
+    assert!(view.0.lock().unwrap().lost);
+    let program = nix::unistd::Pid::from_raw(pid);
+    nix::sys::signal::kill(program, nix::sys::signal::Signal::SIGKILL).unwrap();
+}
+
+/// The scrollback comes on the connection that is there, and every byte of
+/// output once.
+#[test]
+fn everything_can_be_asked_for_again_while_output_comes() {
+    let home = Home::new();
+    let app = App::start(&home);
+    let (id, view) = app.open("echo ready; read a; seq 1 30000; echo end; read a");
+    view.wait("ready");
+    drop(app);
+    let dial = Breaking::new(&home, id, usize::MAX);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (text, same) = runtime.block_on(async {
+        let held = attach(dial.clone(), session_of(id)).await.unwrap();
+        let TerminalStream {
+            input,
+            mut events,
+            terminator,
+        } = held.stream;
+        let go = TerminalInput::Data(b"go\n".to_vec());
+        input.send(go).await.unwrap();
+        let (mut text, mut same, mut rows, mut outputs) = (Vec::new(), 0, 0, 0);
+        while !text.ends_with(b"end\r\n") || same < 3 {
+            let event = tokio::time::timeout(SOON, events.recv()).await.unwrap();
+            match event.expect("an event") {
+                TerminalEvent::Output(bytes) => {
+                    text.extend_from_slice(&bytes);
+                    outputs += 1;
+                    if outputs % 3 == 0 {
+                        terminator.replay();
+                    }
+                }
+                TerminalEvent::Repaint(Repaint::Start { fresh }) => {
+                    assert!(fresh);
+                    rows = 0;
+                }
+                TerminalEvent::Repaint(Repaint::Rows(bytes)) => rows += bytes.len(),
+                TerminalEvent::Repaint(Repaint::End { same: true }) => {
+                    assert!(rows > 0);
+                    same += 1;
+                    if text.ends_with(b"end\r\n") {
+                        terminator.replay();
+                    }
+                }
+                TerminalEvent::Exited { .. } | TerminalEvent::Lost => panic!("it ended"),
+                _ => {}
+            }
+        }
+        (String::from_utf8(text).unwrap(), same)
+    });
+    let numbers: Vec<u32> = text
+        .lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .collect();
+    assert!(numbers.iter().copied().eq(1..=30_000), "{}", numbers.len());
+    assert!(same >= 3);
+    assert_eq!(dial.dials.load(Ordering::Relaxed), 1);
+}
+
+/// What asked for a password may be gone when the link is back.
+#[test]
+fn a_password_is_not_typed_late() {
+    let home = Home::new();
+    let app = App::start(&home);
+    let (id, view) = app.open("stty -echo; echo ready; while read a; do echo \"<$a>\"; done");
+    view.wait("ready");
+    drop(app);
+    let dial = Breaking::new(&home, id, usize::MAX);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let mut held = attach(dial.clone(), session_of(id)).await.unwrap();
+        let input = held.stream.input.clone();
+        let secret = |words: &str| TerminalInput::Secret(words.to_owned().into());
+        let line = |words: &str| TerminalInput::Data(words.as_bytes().to_vec());
+        let mut text = String::new();
+        let mut until = async |words: &str| {
+            while !text.contains(words) {
+                let event = tokio::time::timeout(SOON, held.stream.events.recv()).await;
+                if let Some(TerminalEvent::Output(bytes)) = event.unwrap() {
+                    text.push_str(&String::from_utf8_lossy(&bytes));
+                }
+            }
+            text.clone()
+        };
+        for (away, late) in [(1, false), (7, true)] {
+            dial.cut.store(true, Ordering::Relaxed);
+            input.send(secret("hush\n")).await.unwrap();
+            input.send(line(&format!("after {away}\n"))).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(away)).await;
+            dial.cut.store(false, Ordering::Relaxed);
+            let text = until(&format!("<after {away}>")).await;
+            // The first one arrived, and the second did not.
+            assert_eq!(text.matches("<hush>").count(), 1, "{late}: {text:?}");
+        }
+    });
+}
+
+/// A program that knows the secret and never stops painting.
+struct Endless {
+    given: Arc<AtomicUsize>,
+}
+
+impl Endless {
+    async fn answer(mut stream: tokio::io::DuplexStream, id: HeldId, given: &AtomicUsize) {
+        let mut frames = Decoder::default();
+        let mut next = async |stream: &mut tokio::io::DuplexStream| {
+            loop {
+                if let Some(frame) = frames.next_frame().unwrap() {
+                    return Some(frame);
+                }
+                let mut bytes = [0; 4096];
+                let n = stream.read(&mut bytes).await.ok().filter(|&n| n > 0)?;
+                frames.push(&bytes[..n]);
+            }
+        };
+        let holder = [3; 32];
+        let Some(Frame::Hello(hello)) = next(&mut stream).await else {
+            return;
+        };
+        let ours = Frame::Hello(Hello {
+            versions: VERSIONS,
+            features: Vec::new(),
+            nonce: holder,
+        });
+        let greeting = Greeting {
+            session: id,
+            client: hello.nonce,
+            holder,
+            process: 5,
+        };
+        let key = Secret::from_bytes(KEY).of_session(id).key(Role::Control);
+        let proof = Frame::Proof {
+            role: Role::Control,
+            mac: key.proof(Side::Holder, Role::Control, &greeting),
+        };
+        let attached = Frame::Attached(Attached {
+            resume: Resume::Fresh,
+            control: true,
+            size: TerminalSize::default(),
+            pid: 1,
+            input: 0,
+            failure: None,
+        });
+        for frame in [ours, proof, attached] {
+            let _ = stream.write_all(&frame.encode()).await;
+        }
+        let rows = Frame::History {
+            last: false,
+            skipped: 0,
+            bytes: vec![b'x'; MAX_CHUNK],
+        };
+        let rows = rows.encode();
+        while stream.write_all(&rows).await.is_ok() {
+            given.fetch_add(MAX_CHUNK, Ordering::Relaxed);
+        }
+    }
+}
+
+impl HolderDial for Endless {
+    fn dial(&self) -> BoxFuture<'_, Result<Dialled, DialError>> {
+        Box::pin(async move {
+            let (ours, theirs) = tokio::io::duplex(64 * 1024);
+            let given = Arc::clone(&self.given);
+            let id = session_of(SessionId::new(5)).id;
+            tokio::spawn(async move { Self::answer(theirs, id, &given).await });
+            Ok(Dialled {
+                stream: Box::new(ours),
+                process: 5,
+            })
+        })
+    }
+
+    fn patience(&self) -> Duration {
+        Duration::from_millis(100)
+    }
+
+    fn nonce(&self) -> Result<Nonce, DialError> {
+        Ok([4; 32])
+    }
+}
+
+#[test]
+fn an_app_takes_only_as_much_as_a_holder_can_keep() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let given = Arc::new(AtomicUsize::new(0));
+        let dial = Arc::new(Endless {
+            given: Arc::clone(&given),
+        });
+        let held = attach(dial, session_of(SessionId::new(5))).await.unwrap();
+        let mut events = held.stream.events;
+        let mut taken = 0;
+        // One connection's worth: the next one starts over.
+        let mut starts = 0;
+        while starts < 2 {
+            match tokio::time::timeout(SOON, events.recv()).await.unwrap() {
+                Some(TerminalEvent::Repaint(Repaint::Start { .. })) => starts += 1,
+                Some(TerminalEvent::Repaint(Repaint::Rows(bytes))) => taken += bytes.len(),
+                Some(TerminalEvent::Lost) | None => break,
+                Some(_) => {}
+            }
+        }
+        let most = 2 * Launch::MAX_HISTORY as usize + 4 * MAX_CHUNK;
+        assert!(taken > 0 && taken <= most, "{taken}");
+    });
 }

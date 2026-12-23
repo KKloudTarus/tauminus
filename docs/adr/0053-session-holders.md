@@ -61,6 +61,11 @@ numbers and the process number of the holder, so a process between them learns
 nothing it could use. There are two roles. Whoever only watches gets a key from
 which the other one cannot be derived.
 
+On this computer each side asks the system which process is at the other end and
+compares it with the number in the proof. Over SSH the app cannot see that and
+takes the number it is told. A program of the same user on the host that put its
+own socket in place of the holder's could then pass everything on, and read it.
+
 This protects a session from other accounts and from a program that listens in
 its place. It does not protect it from another program of the same user: that one
 can read the user's memory and files in any case.
@@ -81,8 +86,39 @@ holder send them once more. The user sets how much a new session keeps: 1 MiB
 and 10,000 lines by default, up to eight times that. Where older lines are gone,
 a line in the terminal says how many.
 
+A page that loads again asks for this on the connection that is open. The
+output goes on meanwhile, and the app drops what it has already seen. The holder
+answers once its model has read everything the app was sent, or the lines between
+the two would be in neither the scrollback nor the screen. The app takes no more
+scrollback and no larger screen than a holder can keep, and breaks a connection
+that sends more.
+
+The design would have sent the screen before the scrollback. It is not done: with
+the default amount the whole comes in a few milliseconds.
+
 Keys are numbered by each device. The app sends again what the holder did not
-confirm, and the holder drops what it already has.
+confirm, and the holder drops what it already has. A password that the app typed
+is the exception. After 5 seconds without a confirmation it is not sent again,
+because what asked for it may be gone and a shell may read it instead. Nothing is
+filled while the host is out of reach.
+
+### When something is wrong
+
+The app says that a session is over only when it knows. These are different:
+
+- **The holder does not answer.** The session stays, its input is locked, and the
+  app tries again. If this happens while a session starts, the app ends the
+  silent holder before it opens an ordinary terminal instead. An agent is not
+  started again at all, and the user is asked to try again.
+- **The holder is gone and its program is not.** The tab says so, with the number
+  of the process.
+- **The same host name leads to another machine, or the home folder is not
+  mounted.** The app compares the folder and the socket with its record. The
+  session counts as out of reach.
+- **The keychain cannot be read.** The tab says that the session may still run.
+- **A saved host is deleted.** Its sessions are ended first, for at most 10
+  seconds. What cannot be reached by then goes on on the host, where
+  `tauminus-guard hold-list` and `hold-stop` find it.
 
 ### On SSH hosts
 
@@ -129,6 +165,10 @@ becomes another release when the user asks for it, one after another:
    the one that checked it.
 5. The program is not read until the app is back, for at most 2 seconds.
 
+The state holds what the terminal shows and the keys of the session. Another
+program of the same user with the right to debug could read it in either process
+for that moment, as it can read the holder's memory at any time.
+
 If anything fails before step 4, the old release goes on and the app is told why.
 If the state does not come back in step 4, the new release still has the
 terminal, the program, the lock and the socket. Only the screen is lost, and it
@@ -141,6 +181,22 @@ check the state keeps it instead.
 The state is made of named parts. Parts and fields are only added. A list in it
 names what a reader must know, and one that does not refuses the update.
 
+### What it costs
+
+Measured on this project's macOS development machine with the release build. "Footprint" is what
+macOS counts for the process.
+
+| What | Value |
+|---|---|
+| Holder without output | 1.55 MB footprint |
+| Holder of an agent with 1 MiB of scrollback | 4.2 MiB |
+| Holder with 8 MiB of scrollback | 14 MiB |
+| 64 sessions | 255 MiB |
+| Echo of a key, median | 0.19 ms idle, 0.05 ms while output floods |
+| Coming back, 1 MiB and 8 MiB | 2.4 to 3.5 ms, 19 ms |
+| Start of a session | 6.4 to 7.1 ms |
+| Update of a holder, 1 MiB and 8 MiB | 37 ms, 75 ms |
+
 ## Consequences
 
 - A local terminal, a terminal on a saved host and an agent in either go on when
@@ -149,6 +205,9 @@ names what a reader must know, and one that does not refuses the update.
   ([#1143](https://github.com/KKloudTarus/tauminus/issues/1143)), on a
   host with agent forwarding or another charset, on a host without the helper,
   and the first one on a host that was never connected before.
+- On a Linux desktop, signing out ends the sessions of that computer when logind
+  is set to end a user's processes and lingering is off. Restarting any computer ends them, and the tab says so.
+  What signing out of macOS does to them was not checked.
 - A kept shell on a host shows no message of the day and no "Last login" line,
   since it does not start through the SSH server.
 - A session closed while its host is out of reach ends when the host is connected

@@ -38,8 +38,10 @@ use crate::{IntegratedPtyLauncher, foreground};
 
 /// A holder answers at once. One that takes longer than this never will.
 const ANSWER: Duration = Duration::from_secs(10);
-/// How long to try a socket again. A holder on this machine is there or not.
-const PATIENCE: Duration = Duration::from_secs(5);
+/// How long to try a socket again. A holder that is gone is known at once by
+/// its lock, so one that only does not answer is stopped, or the computer is
+/// busy.
+const PATIENCE: Duration = Duration::from_hours(1);
 
 /// Gives the helper this build carries, checked, or `None` without one.
 pub type HelperPath = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
@@ -70,21 +72,36 @@ impl Holders {
 
     /// Removes what is left of `id`. The helper refuses while its holder may
     /// live. Blocks.
-    fn forget(&self, id: HeldId) {
-        let Some(mut command) = self.command("hold-forget", Some(id)) else {
-            return;
+    fn forget(&self, id: HeldId) -> bool {
+        self.run("hold-forget", id)
+    }
+
+    /// Ends whatever holds `id`. True when nothing of it runs any more.
+    /// Blocks, for some seconds when it does not react.
+    fn end(&self, id: HeldId) -> bool {
+        let stopped = self.run("hold-stop", id);
+        self.forget(id) || stopped
+    }
+
+    fn run(&self, mode: &str, id: HeldId) -> bool {
+        let Some(mut command) = self.command(mode, Some(id)) else {
+            return false;
         };
         #[expect(
             clippy::disallowed_methods,
             reason = "callers run this off the async workers"
         )]
         match command.output() {
-            Ok(out) if out.status.success() => {}
+            Ok(out) if out.status.success() => true,
             Ok(out) => {
                 let why = String::from_utf8_lossy(&out.stderr);
-                debug!(%id, why = why.trim(), "a session's record stays");
+                debug!(%id, mode, why = why.trim(), "the helper refused");
+                false
             }
-            Err(error) => warn!(%id, %error, "a session's record stays"),
+            Err(error) => {
+                warn!(%id, mode, %error, "the helper did not start");
+                false
+            }
         }
     }
 
@@ -202,7 +219,21 @@ impl HeldPtyLauncher {
         match tokio::runtime::Handle::current().block_on(attach(dial, session)) {
             Ok(held) => Ok(held.stream),
             Err(HeldError::Start(failure)) => Err(started(failure, command, shell)),
-            Err(error) => Err(not(error.to_string())),
+            // It was not asked to start anything, and ends by itself.
+            Err(error @ (HeldError::Refused | HeldError::Version | HeldError::Withheld)) => {
+                Err(not(error.to_string()))
+            }
+            Err(error) => {
+                // It may have started the program. A second one beside it
+                // could do the same work twice.
+                let over = self.holders.end(id);
+                if over && note.agent.is_none() {
+                    return Err(not(error.to_string()));
+                }
+                let state = if over { "" } else { " and may still run" };
+                let why = format!("{error}{state}. Try again.");
+                Err(Unheld::Failed(io::Error::other(why).into()))
+            }
         }
     }
 }
@@ -435,7 +466,15 @@ impl SocketDial {
     /// Whether the holder is dead for certain: it has its lock for as long as
     /// it lives. A refused connection alone may be a full queue.
     fn dead(&self) -> bool {
-        std::fs::File::open(self.file("lock")).is_ok_and(|lock| lock.try_lock().is_ok())
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // The program can write to this folder too.
+        let lock = std::fs::File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(self.file("lock"));
+        lock.is_ok_and(|lock| {
+            lock.metadata().is_ok_and(|meta| meta.is_file()) && lock.try_lock().is_ok()
+        })
     }
 }
 
@@ -480,6 +519,14 @@ impl HolderDial for SocketDial {
         let (holders, id) = (self.holders.clone(), self.id);
         Box::pin(async move {
             let _ = tokio::task::spawn_blocking(move || holders.forget(id)).await;
+        })
+    }
+
+    fn end_later(&self) -> BoxFuture<'_, bool> {
+        let (holders, id) = (self.holders.clone(), self.id);
+        Box::pin(async move {
+            let ended = tokio::task::spawn_blocking(move || holders.end(id));
+            ended.await.unwrap_or(false)
         })
     }
 

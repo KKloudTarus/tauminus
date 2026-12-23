@@ -21,7 +21,7 @@ use tauminus_domain::SessionId;
 use tauminus_domain::hold::{HeldId, Launch, Launched, Nonce};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::time::timeout;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::held::{DialError, Dialled, Duplex, HolderDial};
 use crate::ports::{BoxFuture, KeptSession, KeptState, SocketError, SshConnection};
@@ -133,7 +133,7 @@ impl HostHolders {
             .map_err(|_| "the helper did not answer".to_owned())?
     }
 
-    async fn listed(&self) -> Result<Vec<Listed>, String> {
+    async fn listed(&self) -> Result<Listing, String> {
         let work = async {
             let pipe = self.run(&format!("hold-list && echo {WHOLE}")).await?;
             let mut text = Vec::new();
@@ -156,7 +156,7 @@ impl HostHolders {
     /// # Errors
     /// Why nobody can tell.
     pub async fn list(&self) -> Result<Vec<KeptSession>, String> {
-        Ok(begun(self.listed().await?))
+        Ok(begun(self.listed().await?.all))
     }
 
     /// Drops what is left of one that is over. The helper refuses while its
@@ -247,16 +247,24 @@ impl HostDial {
         }
         // Nobody listens there, or the server does not connect to sockets.
         // Only the helper can tell.
-        let all = self.holders.listed().await.map_err(down)?;
-        let here = all
-            .into_iter()
-            .find(|one| one.session.id == session(self.id));
+        let list = self.holders.listed().await.map_err(down)?;
+        let elsewhere = !list.covers(known.as_deref());
+        let here = list.find(self.id);
         let Some(here) = here else {
+            // Another machine has the host's name now, or its home folder is
+            // not there. The session may run where it was.
+            if elsewhere {
+                return Err(down("the host does not have this session's folder".into()));
+            }
             return Err(DialError::Gone);
         };
         match here.session.state {
             KeptState::Here | KeptState::Unreachable => {}
             KeptState::Ended { .. } | KeptState::Lost { .. } => return Err(DialError::Gone),
+            KeptState::Orphaned { pid } => {
+                warn!(id = %self.id, ?pid, "a lost session's program still runs on its host");
+                return Err(DialError::Gone);
+            }
         }
         if here.socket.is_some() && here.socket != known {
             self.joined.store(false, Ordering::Relaxed);
@@ -311,6 +319,30 @@ impl HolderDial for HostDial {
     }
 }
 
+/// What a host says of its sessions.
+struct Listing {
+    /// Where it looked, and whether that is there. An older helper does not
+    /// say.
+    place: Option<(String, bool)>,
+    all: Vec<Listed>,
+}
+
+impl Listing {
+    /// Whether a session that listened at `socket` would be in it.
+    fn covers(&self, socket: Option<&str>) -> bool {
+        let (Some((folder, missing)), Some(socket)) = (&self.place, socket) else {
+            return true;
+        };
+        let parent = socket.rsplit_once('/').map(|(parent, _)| parent);
+        !missing && parent == Some(folder.trim_end_matches('/'))
+    }
+
+    fn find(self, id: HeldId) -> Option<Listed> {
+        let mut all = self.all.into_iter();
+        all.find(|one| one.session.id == session(id))
+    }
+}
+
 struct Listed {
     session: KeptSession,
     /// Its program runs once somebody attaches.
@@ -320,6 +352,9 @@ struct Listed {
 
 #[derive(Deserialize)]
 struct Line {
+    folder: Option<String>,
+    #[serde(default)]
+    missing: bool,
     id: Option<String>,
     state: Option<String>,
     #[serde(default)]
@@ -331,6 +366,7 @@ struct Line {
 #[derive(Deserialize)]
 struct Record {
     exit: Option<Ending>,
+    pid: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -342,7 +378,7 @@ struct Ending {
 /// out.
 #[must_use]
 pub fn kept_sessions(text: &str) -> Vec<KeptSession> {
-    begun(listed(text))
+    begun(listed(text).all)
 }
 
 /// Without those whose program never ran: the app that started them died.
@@ -351,18 +387,26 @@ fn begun(all: Vec<Listed>) -> Vec<KeptSession> {
     begun.map(|one| one.session).collect()
 }
 
-fn listed(text: &str) -> Vec<Listed> {
-    text.lines()
+fn listed(text: &str) -> Listing {
+    let mut place = None;
+    let all = text
+        .lines()
         .filter_map(|line| serde_json::from_str::<Line>(line).ok())
         .filter_map(|line| {
+            if let Some(folder) = line.folder {
+                place = Some((folder, line.missing));
+                return None;
+            }
             let id: HeldId = line.id?.parse().ok()?;
+            let pid = line.record.as_ref().and_then(|record| record.pid);
             let exit = line.record.and_then(|record| record.exit);
             let code = exit.and_then(|exit| exit.code).map(i32::cast_unsigned);
             let word = line.state?;
             let state = match word.as_str() {
                 "waiting" | "running" | "exited" => KeptState::Here,
                 "ended" => KeptState::Ended { code },
-                "lost" | "orphaned" => KeptState::Lost {
+                "orphaned" => KeptState::Orphaned { pid },
+                "lost" => KeptState::Lost {
                     restarted: line.restarted,
                 },
                 _ => KeptState::Unreachable,
@@ -376,5 +420,6 @@ fn listed(text: &str) -> Vec<Listed> {
                 socket: line.socket,
             })
         })
-        .collect()
+        .collect();
+    Listing { place, all }
 }

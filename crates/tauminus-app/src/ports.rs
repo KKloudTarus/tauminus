@@ -641,7 +641,11 @@ pub enum Repaint {
     /// Rows that scrolled off the screen: only a view keeps them.
     Rows(Vec<u8>),
     Bytes(Vec<u8>),
-    End,
+    /// `same`: the session had all the output this picture shows, so what it
+    /// knows of the screen is as good, and more.
+    End {
+        same: bool,
+    },
 }
 
 /// What the view needs to show an agent badge and decide whether to poll again.
@@ -1175,6 +1179,8 @@ pub enum KeptState {
     Ended { code: Option<u32> },
     /// Nothing says how it ended. `restarted`: the computer started again.
     Lost { restarted: bool },
+    /// What held it is gone, and its program goes on without a terminal.
+    Orphaned { pid: Option<u32> },
     /// Something holds it and does not answer. It may still run.
     Unreachable,
 }

@@ -175,12 +175,53 @@ impl State {
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(super) struct InputState {
     /// How long the one being written is, and how much of it is.
-    pub(super) current: (usize, usize),
-    pub(super) number: Option<(String, u64)>,
+    pub(super) current: usize,
+    pub(super) written: usize,
+    /// Whose it is. A reply of the terminal is nobody's.
+    #[serde(default)]
+    pub(super) from: Option<InputId>,
+    #[serde(default)]
     pub(super) replies: String,
-    pub(super) queue: Vec<(String, u64, usize)>,
-    /// Device, the last input taken, the last one done, and what waits.
-    pub(super) senders: Vec<(String, u64, u64, usize)>,
+    #[serde(default)]
+    pub(super) queue: Vec<QueuedState>,
+    #[serde(default)]
+    pub(super) senders: Vec<SenderState>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct InputId {
+    pub(super) device: String,
+    pub(super) number: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct QueuedState {
+    #[serde(flatten)]
+    pub(super) id: InputId,
+    pub(super) len: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct SenderState {
+    pub(super) device: String,
+    /// The last input that came, and the last the program's terminal took.
+    pub(super) taken: u64,
+    pub(super) done: u64,
+    /// What waits, in bytes.
+    pub(super) queued: usize,
+}
+
+impl InputId {
+    pub(super) fn new((device, number): ([u8; 16], u64)) -> Self {
+        Self {
+            device: name(device),
+            number,
+        }
+    }
+
+    pub(super) fn read(&self) -> Option<([u8; 16], u64)> {
+        Some((device(&self.device)?, self.number))
+    }
 }
 
 pub(super) fn name(device: [u8; 16]) -> String {

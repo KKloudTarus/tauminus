@@ -17,8 +17,8 @@ use std::time::Duration;
 use tauminus_domain::TerminalSize;
 use tauminus_domain::hold::{
     Attach, Attached, Decoder, Details, Exit, Frame, FrameError, Greeting, HeldId, Hello,
-    INPUT_QUEUE, MAX_CHUNK, Nonce, Profile, Resume, Rgb, Role, Secret, Side, StartFailure, Upgrade,
-    VERSIONS, WINDOW, feature,
+    INPUT_QUEUE, Launch, MAX_CHUNK, Nonce, Profile, Resume, Rgb, Role, Secret, Side, StartFailure,
+    Upgrade, VERSIONS, WINDOW, feature,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -48,6 +48,15 @@ const INPUTS: usize = 64;
 /// Input the holder has not written to the program yet. Below what it keeps,
 /// so a connection made again can send all of it once more.
 const UNWRITTEN: usize = INPUT_QUEUE / 2;
+/// A password that did not arrive within this is not sent again: whatever
+/// asked for it may be gone.
+const SECRET: Duration = Duration::from_secs(5);
+/// Scrollback a holder may send at once. It keeps at most the half of it, and
+/// ends what it began.
+const MOST_ROWS: usize = 2 * Launch::MAX_HISTORY as usize + 2 * MAX_CHUNK;
+/// How long a holder may take to end its session: a few seconds more than its
+/// program gets.
+const ENDING: Duration = Duration::from_secs(12);
 /// How long a holder may take to become another release and be shown again.
 const RENEWAL: Duration = Duration::from_secs(30);
 
@@ -315,7 +324,8 @@ pub async fn attach_under(
 pub fn attach_later(dial: Arc<dyn HolderDial>, session: HeldSession) -> TerminalStream {
     let (stream, mut ends) = ends(&dial);
     tokio::spawn(async move {
-        match connect(&*dial, &session, session.size, None, &mut ends).await {
+        let ask = session.ask(session.size, None, dial.shared());
+        match connect(&*dial, &session, ask, &mut ends).await {
             // It never ran, so nothing of it is left to see.
             Ok((_, attached)) if attached.failure.is_some() => {
                 let _ = ends.events.send(TerminalEvent::Lost).await;
@@ -460,6 +470,7 @@ impl HeldSession {
             control: true,
             size,
             resume,
+            all: false,
             window: WINDOW,
             screen_first: false,
             shared,
@@ -666,6 +677,8 @@ struct Sent {
     bytes: zeroize::Zeroizing<Vec<u8>>,
     /// Reports the write when the last part of it reached the program.
     delivery: Option<InputDelivery>,
+    /// When it came, for a password.
+    secret: Option<Instant>,
 }
 
 /// Runs one held session until its program ends or its holder is gone.
@@ -687,9 +700,17 @@ struct Driver {
     /// The end of the output the session has. `None` until its screen is
     /// whole: before that a new connection must begin again.
     offset: Option<u64>,
-    /// `HISTORY` and `SNAPSHOT` bytes taken on this connection.
+    /// The end of the output the session was given, without a gap. A screen
+    /// can start a little before it. `None` when what the session knows was
+    /// painted over and is not whole yet.
+    heard: Option<u64>,
+    /// `HISTORY` and `SNAPSHOT` bytes taken since `ATTACHED`, and the output
+    /// that came before a screen.
     bulk: u64,
-    replaying: bool,
+    painting: Option<Painting>,
+    /// Everything was asked for on this connection. What comes until
+    /// `ATTACHED` still belongs to what was before.
+    asked: bool,
     /// Output before this was there before the app was.
     live_from: u64,
     /// What the user asked for and was not told about yet.
@@ -699,8 +720,19 @@ struct Driver {
     row_open: Option<bool>,
 }
 
+/// A picture of the session that is on its way.
+struct Painting {
+    /// It replaces everything.
+    fresh: bool,
+    /// Bytes of scrollback and of the screen so far.
+    rows: usize,
+    screen: usize,
+}
+
 /// What a wait ended with.
 enum Turn {
+    /// The user ended it, and its holder does not.
+    Overdue,
     Ending(bool),
     Input(Option<TerminalInput>),
     Profile(Option<Profile>),
@@ -715,8 +747,6 @@ enum Turn {
 enum Stop {
     /// Connect again. As the last word: it does not answer any more.
     Broken,
-    /// Connect again, for all there is.
-    Replay,
     /// The user ended it, and its holder will be told when it can be reached.
     Later,
     /// Nobody listens to the stream any more. The program goes on.
@@ -746,8 +776,10 @@ impl Driver {
             unwritten_bytes: 0,
             sent: attached.input,
             offset: None,
+            heard: None,
             bulk: 0,
-            replaying: false,
+            painting: None,
+            asked: false,
             live_from: 0,
             renewal: None,
             row_open: None,
@@ -766,20 +798,39 @@ impl Driver {
         let release = self.link.renews.then(|| self.link.release.clone());
         self.ends.release.send_replace(release);
         self.row_open = None;
-        self.replaying = match attached.resume {
+        let paint = |fresh| {
+            Some(Painting {
+                fresh,
+                rows: 0,
+                screen: 0,
+            })
+        };
+        self.painting = match attached.resume {
             Resume::Exact => {
+                if self.painting.as_ref().is_some_and(|last| last.fresh) {
+                    // The rest of that picture is not coming.
+                    self.repaint(Repaint::Start { fresh: true });
+                    self.repaint(Repaint::End { same: true });
+                }
                 // A session just started has nothing before it.
-                self.offset.get_or_insert(0);
-                false
+                let heard = *self.heard.get_or_insert(0);
+                self.offset.get_or_insert(heard);
+                None
             }
             Resume::CatchUp => {
                 self.repaint(Repaint::Start { fresh: false });
-                true
+                self.heard = None;
+                paint(false)
             }
-            Resume::Fresh | Resume::Raw => {
+            Resume::Fresh => {
                 self.repaint(Repaint::Start { fresh: true });
                 self.offset = None;
-                attached.resume == Resume::Fresh
+                paint(true)
+            }
+            Resume::Raw => {
+                self.repaint(Repaint::Start { fresh: true });
+                (self.offset, self.heard) = (None, None);
+                None
             }
         };
         if attached.resume == Resume::Raw {
@@ -789,7 +840,7 @@ impl Driver {
                 .as_ref()
                 .map_or(0, |details| details.offset);
             if self.live_from == 0 {
-                self.repaint(Repaint::End);
+                self.repaint(Repaint::End { same: false });
             }
         }
         self.resized(attached.size);
@@ -818,10 +869,6 @@ impl Driver {
         loop {
             let began = Instant::now();
             let last = match self.serve().await {
-                Stop::Replay => match self.reconnect().await {
-                    Ok(()) => continue,
-                    Err(stop) => stop,
-                },
                 Stop::Broken => {
                     // A link that breaks before it carries the screen would
                     // otherwise start over at once, for ever.
@@ -841,7 +888,7 @@ impl Driver {
             };
             match last {
                 Stop::Exited(exit) => self.finish(exit).await,
-                Stop::Gone | Stop::Broken | Stop::Replay | Stop::Later => {
+                Stop::Gone | Stop::Broken | Stop::Later => {
                     self.ends.leave(&*self.dial, self.waiting, &last).await;
                 }
                 Stop::Left => debug!(id = %self.session.id, "left a kept session running"),
@@ -872,6 +919,7 @@ impl Driver {
     /// Moves frames both ways until the connection or the session ends.
     async fn serve(&mut self) -> Stop {
         let mut killed = false;
+        let mut overdue = None;
         loop {
             // Everything that came, before waiting for more.
             while self.waiting.len() < WAITING {
@@ -895,6 +943,7 @@ impl Driver {
                 killed = true;
                 self.dial.ending().await;
                 self.link.queue(&Frame::Kill);
+                overdue = Some(Instant::now() + ENDING);
             }
             if ended && !self.waiting.is_empty() && self.ends.events.is_closed() {
                 // The holder still has to hear it, and to say how it ended.
@@ -903,14 +952,25 @@ impl Driver {
             }
             let room = self.waiting.len() < WAITING;
             let typing = self.unwritten_bytes < UNWRITTEN && self.link.out.len() < UNWRITTEN;
+            // While the session is painted, those who ask are served by that.
+            // An update ends with a new connection of its own.
+            let whole = self.offset.is_some() && self.painting.is_none() && self.live_from == 0;
+            let paint = whole && !self.asked && self.renewal.is_none() && !killed;
+            let late = overdue.map(tokio::time::sleep_until);
+            let late = async {
+                match late {
+                    Some(late) => late.await,
+                    None => std::future::pending().await,
+                }
+            };
             let turn = tokio::select! {
                 biased;
+                () = late => Turn::Overdue,
                 changed = self.ends.ending.changed(), if !killed => Turn::Ending(changed.is_ok()),
                 input = self.ends.inputs.recv(), if typing && !self.untyped => Turn::Input(input),
                 profile = next_profile(&mut self.session.profile) => Turn::Profile(profile),
                 Some(renewal) = self.ends.renewals.recv(), if self.renewal.is_none() => Turn::Renew(renewal),
-                // An update ends with a new connection of its own.
-                Ok(()) = self.ends.replays.changed(), if self.renewal.is_none() && !killed => Turn::Replay,
+                Ok(()) = self.ends.replays.changed(), if paint => Turn::Replay,
                 place = self.ends.events.reserve(), if !self.waiting.is_empty() => {
                     let Ok(place) = place else {
                         if self.ends.ended() {
@@ -938,8 +998,17 @@ impl Driver {
                     self.ask_to_renew("no release is known");
                 }
                 Turn::Replay => {
-                    self.ends.replays.mark_changed();
-                    return Stop::Replay;
+                    let mut ask = self.session.ask(self.size, self.heard, self.dial.shared());
+                    ask.all = true;
+                    self.link.queue(&Frame::Attach(ask));
+                    self.asked = true;
+                }
+                Turn::Overdue => {
+                    // It stands still, or the link is dead without a word.
+                    if self.dial.end_later().await {
+                        return Stop::Later;
+                    }
+                    overdue = Some(Instant::now() + ENDING);
                 }
                 Turn::Given => self.acknowledge(),
                 Turn::Moved(true) => {}
@@ -963,7 +1032,7 @@ impl Driver {
 
     /// Says how an update went, once the session is whole again after it.
     fn renewed(&mut self) {
-        let whole = self.offset.is_some() && !self.replaying && self.waiting.is_empty();
+        let whole = self.offset.is_some() && self.painting.is_none() && self.waiting.is_empty();
         let Some(renewal) = self.renewal.take_if(|one| one.moved && whole) else {
             return;
         };
@@ -978,7 +1047,7 @@ impl Driver {
     /// Tells the holder what the session took. With nothing waiting, that is
     /// everything that came.
     fn acknowledge(&mut self) {
-        if self.waiting.is_empty() {
+        if self.waiting.is_empty() && !self.asked {
             self.link.queue(&Frame::Ack {
                 offset: self.offset.unwrap_or(0),
                 bulk: self.bulk,
@@ -989,21 +1058,38 @@ impl Driver {
     fn take(&mut self, frame: Frame) -> Option<Stop> {
         match frame {
             Frame::Data { offset, bytes } => {
-                let end = offset + bytes.len() as u64;
+                let end = offset.saturating_add(bytes.len() as u64);
+                if self.painting.is_some() {
+                    // Before the screen comes the output it shows and the
+                    // session was not given.
+                    self.bulk += bytes.len() as u64;
+                    self.heard = self.heard.filter(|&heard| offset <= heard);
+                    if self.heard.is_some() {
+                        self.output(offset, bytes);
+                    }
+                    return None;
+                }
                 if offset < self.live_from {
                     self.repaint(Repaint::Bytes(bytes));
+                    self.heard = Some(end);
                     if end >= self.live_from {
                         self.live_from = 0;
-                        self.repaint(Repaint::End);
+                        self.repaint(Repaint::End { same: false });
                     }
                 } else {
-                    self.waiting.push_back(TerminalEvent::Output(bytes));
+                    self.output(offset, bytes);
                 }
                 self.offset = Some(end);
             }
             Frame::Resized { size, .. } => self.resized(size),
             Frame::History { bytes, skipped, .. } => {
                 self.bulk += bytes.len() as u64;
+                if let Some(painting) = &mut self.painting {
+                    painting.rows += bytes.len();
+                    if painting.rows > MOST_ROWS {
+                        return Some(self.too_much());
+                    }
+                }
                 if skipped > 0 {
                     let end = if self.row_open == Some(true) {
                         "\r\n"
@@ -1026,15 +1112,36 @@ impl Driver {
             } => {
                 self.resized(size);
                 self.bulk += bytes.len() as u64;
+                let mut fresh = false;
+                if let Some(painting) = &mut self.painting {
+                    fresh = painting.fresh;
+                    painting.screen += bytes.len();
+                    if painting.screen > crate::ScreenSnapshot::MAX_BYTES {
+                        return Some(self.too_much());
+                    }
+                }
                 self.repaint(Repaint::Bytes(bytes));
                 if last {
-                    self.replaying = false;
+                    let same = fresh && self.heard.is_some_and(|heard| offset <= heard);
+                    if !same {
+                        self.heard = Some(offset);
+                    }
+                    self.painting = None;
                     self.offset = Some(offset);
-                    self.repaint(Repaint::End);
+                    self.repaint(Repaint::End { same });
+                    if fresh {
+                        // For whoever asked meanwhile too.
+                        self.ends.replays.mark_unchanged();
+                    }
                 }
             }
-            // It could not wait for this app, and starts over.
-            Frame::Attached(attached) => self.begin(&attached),
+            // It could not wait for this app, or was asked, and starts over.
+            Frame::Attached(attached) => {
+                if std::mem::take(&mut self.asked) {
+                    self.bulk = 0;
+                }
+                self.begin(&attached);
+            }
             Frame::InputAck { seq } => self.written(seq),
             Frame::Info(info) => self.link.details = info.details,
             Frame::UpgradeFailed(reason) => {
@@ -1047,6 +1154,24 @@ impl Driver {
             _ => {}
         }
         None
+    }
+
+    /// Gives the session what it was not given yet of output from `offset`.
+    fn output(&mut self, offset: u64, mut bytes: Vec<u8>) {
+        let heard = self.heard.unwrap_or(offset);
+        let known = usize::try_from(heard.saturating_sub(offset)).unwrap_or(usize::MAX);
+        let new = bytes.split_off(known.min(bytes.len()));
+        if !new.is_empty() {
+            self.heard = Some(offset + (known + new.len()) as u64);
+            self.waiting.push_back(TerminalEvent::Output(new));
+        }
+    }
+
+    /// No holder keeps that much. Someone else may answer in its place, and
+    /// the app must not run out of memory for it.
+    fn too_much(&self) -> Stop {
+        warn!(id = %self.session.id, "a holder sent more than it can keep");
+        Stop::Broken
     }
 
     /// The program's terminal took every input up to `seq`.
@@ -1069,6 +1194,11 @@ impl Driver {
         let Some((input, delivery)) = input.at_writer() else {
             return;
         };
+        let secret = matches!(
+            input,
+            TerminalInput::Secret(_) | TerminalInput::SecretBytes(_)
+        );
+        let secret = secret.then(Instant::now);
         let bytes = match input {
             TerminalInput::Resize(size) => {
                 self.size = Some(size);
@@ -1103,6 +1233,7 @@ impl Driver {
                 } else {
                     None
                 },
+                secret,
             };
             self.send_input(&sent);
             self.unwritten_bytes += sent.bytes.len();
@@ -1120,17 +1251,14 @@ impl Driver {
     /// Connects again after a break, and goes on where the output stopped.
     async fn reconnect(&mut self) -> Result<(), Stop> {
         // What the session was not given yet stays in order before the rest.
-        let all = self.replaying || self.ends.replays.has_changed().unwrap_or(false);
+        let all = self.painting.is_some()
+            || std::mem::take(&mut self.asked)
+            || self.ends.replays.has_changed().unwrap_or(false);
         self.ends.replays.mark_unchanged();
-        let resume = self.offset.filter(|_| !all);
-        let (link, attached) = connect(
-            &*self.dial,
-            &self.session,
-            self.size,
-            resume,
-            &mut self.ends,
-        )
-        .await?;
+        let resume = if all { self.heard } else { self.offset };
+        let mut ask = self.session.ask(self.size, resume, self.dial.shared());
+        ask.all = all;
+        let (link, attached) = connect(&*self.dial, &self.session, ask, &mut self.ends).await?;
         debug!(id = %self.session.id, resume = ?attached.resume, "connected again");
         self.link = link;
         if let Some(renewal) = &mut self.renewal {
@@ -1141,8 +1269,13 @@ impl Driver {
         self.begin(&attached);
         self.sent = self.sent.max(attached.input);
         // What it has already counts until it says that the program took it.
-        for sent in std::mem::take(&mut self.unwritten) {
+        for mut sent in std::mem::take(&mut self.unwritten) {
             if sent.seq > attached.input {
+                if sent.secret.is_some_and(|came| came.elapsed() > SECRET) {
+                    // Its number is still used, or those after it would wait.
+                    self.unwritten_bytes -= sent.bytes.len();
+                    (sent.bytes, sent.delivery) = (zeroize::Zeroizing::default(), None);
+                }
                 self.send_input(&sent);
             }
             self.unwritten.push_back(sent);
@@ -1155,8 +1288,7 @@ impl Driver {
 async fn connect(
     dial: &dyn HolderDial,
     session: &HeldSession,
-    size: Option<TerminalSize>,
-    resume: Option<u64>,
+    ask: Attach,
     ends: &mut Ends,
 ) -> Result<(Link, Attached), Stop> {
     let id = session.id;
@@ -1170,7 +1302,7 @@ async fn connect(
         }
         let opened = timeout(GREETING, async {
             let mut link = Link::open(dial, session).await?;
-            link.queue(&Frame::Attach(session.ask(size, resume, dial.shared())));
+            link.queue(&Frame::Attach(ask.clone()));
             let attached = link.attached().await?;
             Ok::<_, HeldError>((link, attached))
         })

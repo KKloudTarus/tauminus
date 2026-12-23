@@ -859,6 +859,11 @@ fn held(rows: &str) -> String {
 
 /// What the keeper of a session sends to paint it: rows, then the screen.
 async fn repaint(remote: &Remote, fresh: bool, rows: &[&str], screen: &str) {
+    repaint_as(remote, fresh, false, rows, screen).await;
+}
+
+/// As [`repaint`]. `same`: the session had all of it.
+async fn repaint_as(remote: &Remote, fresh: bool, same: bool, rows: &[&str], screen: &str) {
     let paint = |paint| remote.events.send(TerminalEvent::Repaint(paint));
     paint(Repaint::Start { fresh }).await.unwrap();
     paint(Repaint::Rows(CLEAR.into())).await.unwrap();
@@ -869,7 +874,7 @@ async fn repaint(remote: &Remote, fresh: bool, rows: &[&str], screen: &str) {
         }
     }
     paint(Repaint::Bytes(screen.into())).await.unwrap();
-    paint(Repaint::End).await.unwrap();
+    paint(Repaint::End { same }).await.unwrap();
     flushed().await;
 }
 
@@ -885,19 +890,15 @@ async fn a_view_gets_the_rows_above_the_screen() {
         .store(FIRST_VIEW, Ordering::Relaxed);
     repaint(&remote, true, &["m\u{1ed9}t\r\n", "hai\r\n"], "$ ").await;
 
-    // Nobody was there. The first to come needs no second paint, nor does a
-    // page that loads again.
-    for _ in 0..2 {
-        let view = RecordingSink::default();
-        h.sessions.attach_view(id, view.clone()).await.unwrap();
-        let all = above(&view).unwrap();
-        assert_eq!((all.rows, all.fresh), (held("m\u{1ed9}t\r\nhai\r\n"), true));
-        assert_eq!((lock(&view.screens).len(), replays()), (1, 0));
-    }
+    // Nobody was there. The first to come needs no second paint, and takes
+    // the rows along.
+    let view = RecordingSink::default();
+    h.sessions.attach_view(id, view.clone()).await.unwrap();
+    let all = above(&view).unwrap();
+    assert_eq!((all.rows, all.fresh), (held("m\u{1ed9}t\r\nhai\r\n"), true));
+    assert_eq!((lock(&view.screens).len(), replays()), (1, 0));
 
-    // With newer output those rows are not all: they are asked for.
-    output(&remote, b"ba").await;
-    flushed().await;
+    // A page that loads again asks for them.
     let view = RecordingSink::default();
     h.sessions.attach_view(id, view.clone()).await.unwrap();
     assert_eq!((above(&view), replays()), (None, 1));
@@ -914,10 +915,47 @@ async fn a_view_gets_the_rows_above_the_screen() {
     assert_eq!((above(&view), replays()), (None, 2));
 }
 
+/// The page has all output by then: it only lacks the scrollback, and its
+/// marks stay where they are.
+#[tokio::test(start_paused = true)]
+async fn the_rows_alone_change_nothing_on_the_screen() {
+    let h = Harness::new(config());
+    let (id, remote) = h.open_ok();
+    output(&remote, b"\x1b]133;A\x07$ \x1b]133;B\x07ls").await;
+    flushed().await;
+    let view = RecordingSink::default();
+    let first = h.sessions.attach_view(id, view.clone()).await.unwrap();
+    let marks = |state: &ShellState| state.marks.iter().map(|m| m.at).collect::<Vec<_>>();
+    assert_eq!(marks(&first.shell), [Some((0, 0)), Some((0, 2))]);
+    let before = lock(&view.screens)[0].contents.clone();
+
+    for _ in 0..2 {
+        repaint_as(&remote, true, true, &["old\r\n"], "\x1b[Hof the holder").await;
+        let shown = lock(&view.screens).last().unwrap().clone();
+        assert_eq!(shown.contents, before);
+        let above = shown.above.unwrap();
+        assert_eq!((above.rows, above.fresh), (held("old\r\n"), true));
+        assert_eq!(marks(&above.shell.unwrap()), marks(&first.shell));
+    }
+
+    // With output the session never had, the picture is what counts.
+    repaint_as(&remote, true, false, &["old\r\n"], "\x1b[Hnew").await;
+    let shown = lock(&view.screens).last().unwrap().clone();
+    assert!(
+        shown.contents.starts_with("ne") && !shown.contents.contains("ls"),
+        "{shown:?}"
+    );
+    assert_eq!(shown.above.unwrap().shell, None);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_session_that_ended_while_away_still_has_its_rows() {
     let h = Harness::new(config());
     let (id, remote) = h.open_ok();
+    lock(&h.sessions.sessions)[&id]
+        .control
+        .views_gone
+        .store(FIRST_VIEW, Ordering::Relaxed);
     repaint(&remote, true, &["one\r\n"], "last words").await;
     remote
         .events
@@ -925,9 +963,12 @@ async fn a_session_that_ended_while_away_still_has_its_rows() {
         .await
         .unwrap();
     flushed().await;
-    let view = RecordingSink::default();
-    let attached = h.sessions.attach_view(id, view.clone()).await.unwrap();
-    assert_eq!(attached.end.unwrap().code, Some(3));
-    let screens = lock(&view.screens);
-    assert_eq!(screens[0].above.as_ref().unwrap().rows, held("one\r\n"));
+    // Also for a page that loads again: nobody is left to ask.
+    for _ in 0..2 {
+        let view = RecordingSink::default();
+        let attached = h.sessions.attach_view(id, view.clone()).await.unwrap();
+        assert_eq!(attached.end.unwrap().code, Some(3));
+        let screens = lock(&view.screens);
+        assert_eq!(screens[0].above.as_ref().unwrap().rows, held("one\r\n"));
+    }
 }

@@ -72,6 +72,7 @@ impl IpcResponse for TerminalFrame {
                 "above": snapshot.above.map(|above| serde_json::json!({
                     "rows": above.rows,
                     "fresh": above.fresh,
+                    "shell": above.shell.map(crate::live_sessions::ShellStateView::from),
                 })),
             })
             .body(),
@@ -85,7 +86,7 @@ impl IpcResponse for TerminalFrame {
 impl Type for TerminalFrame {
     fn definition(_: &mut specta::Types) -> DataType {
         DataType::Reference(specta_typescript::define(
-            "ArrayBuffer | GridSize | { screenGap: true } | { answered: true } | { away: boolean } | { screenSnapshot: string, at: number, size: GridSize, utf8Prefix: number[], above: { rows: string, fresh: boolean } | null }",
+            "ArrayBuffer | GridSize | { screenGap: true } | { answered: true } | { away: boolean } | { screenSnapshot: string, at: number, size: GridSize, utf8Prefix: number[], above: { rows: string, fresh: boolean, shell: ShellStateView | null } | null }",
         ))
     }
 }

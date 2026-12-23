@@ -10,6 +10,9 @@
 //! A proof names the process that holds the session, as each side knows it: a
 //! program that put its own socket in place of the holder's and passes the
 //! greeting on gets proofs of two different processes, and both ends close.
+//! That holds on one computer. Over SSH the app cannot see the process at the
+//! other end and takes the number it is told, so there a program of the same
+//! account on the host can stand in between.
 
 use std::fmt;
 

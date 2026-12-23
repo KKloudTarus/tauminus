@@ -450,6 +450,23 @@ function plainModes(terminal: Terminal): string {
   return `\u0018\u001b]8;;\u0007${alternate}\u001b[!p\u001b[?1000l\u001b[?1002l\u001b[?1003l\u001b[?1006l\u001b[?1l\u001b[?2004l`;
 }
 
+/**
+ * `raw`, typed while the terminal was reset to be painted, as it sends the
+ * same keys or paste in the modes it has now.
+ */
+function encodedFor(raw: string, modes: Terminal["modes"]): string {
+  // oxlint-disable-next-line no-control-regex -- a cursor key starts with one
+  const key = /^\u001b[[O]([A-DFH])$/u.exec(raw)?.[1];
+  if (key) return `\u001b${modes.applicationCursorKeysMode ? "O" : "["}${key}`;
+  // No key sends a line break and more: it was pasted, and must not run.
+  if (raw.length > 1 && /[\r\n]/u.test(raw) && !raw.startsWith("\u001b"))
+    return asPaste(raw, modes.bracketedPasteMode);
+  return raw;
+}
+
+/** Characters of scrollback written at once: a few frames' work. */
+const ROWS_PIECE = 256 * 1024;
+
 /** The rows for a checkpoint that takes the place of `last`, painted or not. */
 function joinAbove(
   last: { above: ScreenAbove | undefined; writing: boolean } | undefined,
@@ -625,8 +642,14 @@ export class TerminalController {
    * leave: xterm marks no line of a screen that is not shown.
    */
   #lateMarks: { shell: ShellStateView; placed: boolean } | undefined;
-  /** What this view started from, and the last command number then. */
-  #startedFrom: { state: AttachedState; ordinal: number } | undefined;
+  /** The checkpoint on its way only adds the scrollback: typing goes on. */
+  #adding = false;
+  /** What the user typed while it was painted. */
+  #typedMeanwhile: {
+    raw: string;
+    phone: { accepted: (() => void) | undefined } | undefined;
+    pointer: boolean;
+  }[] = [];
   /** The session that ended here. The backend keeps its screen until this closes it. */
   #ended: TerminalSession | undefined;
   /** The offset after the last output received, in all the session printed. */
@@ -1263,6 +1286,16 @@ export class TerminalController {
           this.#input.push({ kind: "text", data: raw });
         return;
       }
+      if (this.#adding && fromUser) {
+        if (raw !== "\u0003") {
+          // What they do depends on the screen, which is whole in a moment.
+          const [phone, pointer] = [this.#phoneInput, this.#fromPointer];
+          this.#typedMeanwhile.push({ raw, phone, pointer });
+          return;
+        }
+        // Ctrl+C goes ahead of what waits, as before a paste question.
+        this.#typedMeanwhile = [];
+      }
       // While files come, keys would go into the protocol; the backend
       // refuses them too. Ctrl+C stops the transfer.
       if (this.#transferring()) {
@@ -1657,7 +1690,7 @@ export class TerminalController {
 
   get #screenLocked(): boolean {
     return (
-      this.#screenGap ||
+      (this.#screenGap && !this.#adding) ||
       this.#desktopControl?.local === false ||
       this.#afterLoss ||
       this.#waitsForHost
@@ -3024,7 +3057,8 @@ export class TerminalController {
    * The first checkpoint of a session shown again closes no gap, but without
    * one the person must be able to go on from a blank screen.
    */
-  getScreenGap = () => this.#screenGap && (!this.#attached || this.#checkpointUnavailable);
+  getScreenGap = () =>
+    this.#screenGap && !this.#adding && (!this.#attached || this.#checkpointUnavailable);
   getCheckpointUnavailable = () => this.#checkpointUnavailable;
 
   resumeLiveOutput(): void {
@@ -3037,9 +3071,11 @@ export class TerminalController {
     );
   }
 
-  #loseScreen(request = true): void {
+  /** `adds`: only the scrollback comes, and what the user sees is right. */
+  #loseScreen(request = true, adds = false): void {
     if (this.#disposed) return;
     this.#checkpointPrefix = undefined;
+    if (!adds && (!this.#screenGap || this.#adding)) this.#stopInput();
     if (this.#screenGap) {
       if (this.#screenReplay) {
         this.#ackDiscarded(this.#screenReplay.bytes);
@@ -3060,15 +3096,36 @@ export class TerminalController {
     this.#ackDiscarded(discarded);
     this.#gridPending = [];
     this.#gridHead = 0;
-    this.#clearPasteQueue();
-    this.#accepting = undefined;
+    this.#adding = adds;
     this.#clearGhost();
     this.#closeCompletion();
+    this.#notify();
+    if (request) this.#requestScreen();
+  }
+
+  /** Nobody can know what keys would do on a screen that is not right. */
+  #stopInput(): void {
+    this.#adding = false;
+    this.#typedMeanwhile = [];
+    this.#clearPasteQueue();
+    this.#accepting = undefined;
     this.#input.clear();
     void this.invalidateInput();
     this.terminal.options.disableStdin = true;
-    this.#notify();
-    if (request) this.#requestScreen();
+  }
+
+  /** Types what waited for the screen, as it was typed. */
+  #typeWaiting(): void {
+    for (const { raw, phone, pointer } of this.#typedMeanwhile.splice(0)) {
+      this.#phoneInput = phone;
+      this.#fromPointer = pointer;
+      try {
+        this.terminal.input(encodedFor(raw, this.terminal.modes), true);
+      } finally {
+        this.#phoneInput = undefined;
+        this.#fromPointer = false;
+      }
+    }
   }
 
   #requestScreen(): void {
@@ -3097,7 +3154,9 @@ export class TerminalController {
     this.#checkpointUnavailable = false;
     this.#lastPhysicalGrid = size;
     // A newly attached view receives its checkpoint before its first live byte.
-    if (!this.#screenGap) this.#loseScreen(false);
+    const adds = !!above?.shell;
+    if (!this.#screenGap) this.#loseScreen(false, adds);
+    else if (this.#adding && !adds) this.#stopInput();
     if (this.#screenReplay) this.#ackDiscarded(this.#screenReplay.bytes);
     this.#screenReplay = {
       size,
@@ -3117,13 +3176,11 @@ export class TerminalController {
     if (!replay || this.#checkpointWriting || this.#outputEpochs.length) return;
     this.#checkpointWriting = true;
     replay.writing = true;
-    const started = this.#startedFrom;
-    this.#startedFrom = undefined;
-    if (replay.above?.fresh && started?.ordinal === this.#outputCounter.ordinal) {
-      // The first screen once more, now with its scrollback: its marks too.
-      this.#outputCounter = new MarkCounter(started.state.shell.numbered);
+    const shell = replay.above?.shell;
+    if (shell) {
+      // This screen once more, now with its scrollback: its marks too.
+      this.#outputCounter = new MarkCounter(shell.numbered);
       this.#directoryReportsAllowed = true;
-      this.#attached ??= started.state;
     } else {
       // The marks before it are on lines the checkpoint replaces. The shell's
       // own say where they are now, if they came with it.
@@ -3140,7 +3197,10 @@ export class TerminalController {
     // an escape sequence restored by this checkpoint.
     this.#lastSubmittedEpoch = this.#openEpoch;
     this.terminal.write(Uint8Array.of(0x18));
-    if (replay.above) this.terminal.write(replay.above.rows);
+    // xterm.js lets the page go on between two writes only.
+    const rows = replay.above?.rows ?? "";
+    for (let at = 0; at < rows.length; at += ROWS_PIECE)
+      this.terminal.write(rows.slice(at, at + ROWS_PIECE));
     this.terminal.write(replay.contents, () => {
       this.#checkpointWriting = false;
       if (this.#disposed) return;
@@ -3151,6 +3211,7 @@ export class TerminalController {
       this.#screenReplay = undefined;
       this.#checkpointPrefix = replay.prefix.length ? replay.prefix : undefined;
       this.#screenGap = false;
+      this.#adding = false;
       // The offset the backend compares a password fill with.
       this.#parsedBytes = replay.at;
       this.#replayPainted(replay);
@@ -3160,6 +3221,7 @@ export class TerminalController {
       }
       this.terminal.options.disableStdin = this.#screenLocked;
       this.#notify();
+      this.#typeWaiting();
       // The pane may have another size than the page the session came from.
       this.#resizeSession();
       this.#settleExit();
@@ -3176,7 +3238,7 @@ export class TerminalController {
    * The checkpoint is on the screen. What it shows happened before: no rule
    * reads it, and a password prompt in it is not offered again.
    */
-  #replayPainted(replay: { at: number }): void {
+  #replayPainted(replay: { at: number; above: ScreenAbove | undefined }): void {
     this.#watcher?.skip();
     clearTimeout(this.#offerTimer);
     this.#offered = undefined;
@@ -3192,10 +3254,13 @@ export class TerminalController {
     }
     const attached = this.#attached;
     this.#attached = undefined;
-    if (!attached) return;
-    this.#lateMarks = { shell: attached.shell, placed: replay.at === attached.at };
+    // Those that came with the checkpoint itself are on its screen for sure.
+    const told = replay.above?.shell;
+    if (told) this.#lateMarks = { shell: told, placed: true };
+    else if (attached)
+      this.#lateMarks = { shell: attached.shell, placed: replay.at === attached.at };
+    else return;
     if (this.terminal.buffer.active.type === "normal") this.#readLateMarks();
-    this.#startedFrom = { state: attached, ordinal: this.#outputCounter.ordinal };
   }
 
   /** What the session said before this view came, apart from its screen. */

@@ -589,7 +589,9 @@ function CachedPane({
     <div data-testid="cached-terminal" className={CACHED_BAR}>
       <output className={CACHED_TEXT}>
         {status.kind === "away"
-          ? `Out of reach since ${observedAt(at, nowMs)}. This session keeps running on its host, and input is locked until the host is back.`
+          ? controller.spec.kind === "host"
+            ? `Out of reach since ${observedAt(at, nowMs)}. This session was running on its host then, and input is locked until the host is back.`
+            : `No answer since ${observedAt(at, nowMs)}. Input is locked until this session answers again.`
           : `Cached at ${observedAt(at, nowMs)}. Input is locked because this session ${status.kept ? "can no longer be found on its host" : "ended with its connection"}.`}{" "}
         {notice}
       </output>

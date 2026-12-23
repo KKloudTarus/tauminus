@@ -125,11 +125,18 @@ impl Host {
             .unwrap();
         String::from_utf8(out.stdout).unwrap()
     }
+
+    /// The lines of the list, without the one that names the folder.
+    fn sessions(&self) -> String {
+        let list = self.helper(&["hold-list"]);
+        let lines = list.split_inclusive('\n');
+        lines.filter(|line| line.contains("\"id\"")).collect()
+    }
 }
 
 impl Drop for Host {
     fn drop(&mut self) {
-        for line in self.helper(&["hold-list"]).lines() {
+        for line in self.sessions().lines() {
             let line: serde_json::Value = serde_json::from_str(line).unwrap();
             if let Some(id) = line["id"].as_str() {
                 self.helper(&["hold-stop", id]);
@@ -375,8 +382,7 @@ fn a_dead_holder_on_a_host_is_told_as_lost() {
         let mut screen = Screen::new(held);
         screen.type_in("echo up\n").await;
         screen.until("up").await;
-        let line: serde_json::Value =
-            serde_json::from_str(host.helper(&["hold-list"]).trim()).unwrap();
+        let line: serde_json::Value = serde_json::from_str(host.sessions().trim()).unwrap();
         assert_eq!(line["id"], id.to_string());
         let holder = i32::try_from(line["record"]["holder"].as_i64().unwrap()).unwrap();
         let holder = nix::unistd::Pid::from_raw(holder);
@@ -386,7 +392,7 @@ fn a_dead_holder_on_a_host_is_told_as_lost() {
         // What is left goes once the app has noted the loss.
         drop(screen);
         let gone = async {
-            while !host.helper(&["hold-list"]).is_empty() {
+            while !host.sessions().is_empty() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         };
@@ -454,7 +460,7 @@ fn a_session_waits_for_its_host_when_the_app_starts() {
         screen.stream.terminator.terminate();
         drop(screen);
         let gone = async {
-            while !host.helper(&["hold-list"]).is_empty() {
+            while !host.sessions().is_empty() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         };
@@ -490,7 +496,7 @@ fn a_session_closed_without_a_network_is_ended_later() {
         let end = tokio::time::timeout(Duration::from_secs(3), end).await;
         assert_eq!(end.unwrap(), Some(TerminalEvent::Closed));
         assert!(dial.later.load(Ordering::Relaxed));
-        assert!(host.helper(&["hold-list"]).contains(&id.to_string()));
+        assert!(host.sessions().contains(&id.to_string()));
     });
 }
 
@@ -540,7 +546,13 @@ struct Run {
 
 impl Host {
     fn run(&self) -> Run {
-        let app = self.app();
+        self.run_with(self.helper.to_str().unwrap())
+    }
+
+    /// The same where the host's name leads to `helper`.
+    fn run_with(&self, helper: &str) -> Run {
+        let mut app = self.app();
+        helper.clone_into(&mut Arc::get_mut(&mut app).unwrap().helper);
         let folder = self.client.path("hosts");
         let shells = HostShells::new(
             app.clone(),
@@ -643,7 +655,7 @@ fn the_app_finds_its_shells_on_a_host_again() {
             run.files.load().unwrap().iter().all(|one| one.ending)
         })
         .await;
-        assert_ne!(host.helper(&["hold-list"]), "");
+        assert_ne!(host.sessions(), "");
         drop((sessions, run));
 
         // Even by the next run of the app, which shows it no more.
@@ -651,7 +663,7 @@ fn the_app_finds_its_shells_on_a_host_again() {
         let sessions = SessionManager::new(SessionConfig::default());
         run.shells.restore(&sessions, None).await;
         assert_eq!(sessions.list().len(), 0);
-        eventually("ending it", || host.helper(&["hold-list"]).is_empty()).await;
+        eventually("ending it", || host.sessions().is_empty()).await;
         eventually("forgetting it", || run.files.load().unwrap().is_empty()).await;
     });
 }
@@ -706,7 +718,7 @@ fn a_session_is_reached_with_the_release_that_started_it() {
         *run.app.older.lock().unwrap() = Some("0.0.1");
         let sessions = SessionManager::new(SessionConfig::default());
         run.shells.restore(&sessions, None).await;
-        eventually("ending both", || host.helper(&["hold-list"]).is_empty()).await;
+        eventually("ending both", || host.sessions().is_empty()).await;
         eventually("forgetting both", || run.files.load().unwrap().is_empty()).await;
     });
 }
@@ -747,7 +759,7 @@ fn a_session_on_a_host_goes_on_with_a_new_release() {
         run.shells.restore(&sessions, None).await;
         eventually("reaching it", || sessions.list()[0].keeper.is_some()).await;
         let holder = || {
-            let list = host.helper(&["hold-list"]);
+            let list = host.sessions();
             let line: serde_json::Value = serde_json::from_str(list.trim()).unwrap();
             line["record"]["holder"].as_u64().unwrap()
         };
@@ -1001,8 +1013,7 @@ fn a_quit_right_after_the_network_went_still_ends_the_session() {
         let mut shell = screen(stream);
         shell.type_in("echo up\n").await;
         shell.until("up").await;
-        let line: serde_json::Value =
-            serde_json::from_str(host.helper(&["hold-list"]).trim()).unwrap();
+        let line: serde_json::Value = serde_json::from_str(host.sessions().trim()).unwrap();
         let holder = i32::try_from(line["record"]["holder"].as_i64().unwrap()).unwrap();
         let holder = nix::unistd::Pid::from_raw(holder);
         nix::sys::signal::kill(holder, nix::sys::signal::Signal::SIGSTOP).unwrap();
@@ -1024,7 +1035,7 @@ fn a_quit_right_after_the_network_went_still_ends_the_session() {
         let sessions = SessionManager::new(SessionConfig::default());
         run.shells.restore(&sessions, None).await;
         assert_eq!(sessions.list().len(), 0);
-        eventually("ending it", || host.helper(&["hold-list"]).is_empty()).await;
+        eventually("ending it", || host.sessions().is_empty()).await;
         eventually("forgetting it", || run.files.load().unwrap().is_empty()).await;
     });
 }
@@ -1050,10 +1061,7 @@ fn an_open_that_is_given_up_leaves_nothing_on_the_host() {
             }
         }
         assert!(given_up > 2, "{given_up}");
-        eventually("ending all of them", || {
-            host.helper(&["hold-list"]).is_empty()
-        })
-        .await;
+        eventually("ending all of them", || host.sessions().is_empty()).await;
         eventually("forgetting them", || run.files.load().unwrap().is_empty()).await;
     });
 }
@@ -1091,7 +1099,7 @@ fn what_a_holder_cannot_give_is_left_to_the_app() {
             assert!(matches!(run.shells.outlive(&run.saved.id), Some(Err(_))));
         }
         assert_eq!(run.files.load().unwrap(), []);
-        eventually("nothing staying", || host.helper(&["hold-list"]).is_empty()).await;
+        eventually("nothing staying", || host.sessions().is_empty()).await;
     });
 }
 
@@ -1128,5 +1136,135 @@ fn a_terminal_looks_for_a_helper_only_where_one_was_seen() {
         }
         std::fs::write(&host.helper, script).unwrap();
         std::fs::set_permissions(&host.helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    });
+}
+
+/// The same name leads to another machine, or the home folder is not there:
+/// neither says that the session is over.
+#[test]
+fn a_session_is_not_lost_because_another_machine_does_not_know_it() {
+    // A socket of another machine cannot be reached, as here none can.
+    let Some(host) = Host::start(&["AllowStreamLocalForwarding no"]) else {
+        return;
+    };
+    runtime().block_on(async {
+        let run = host.run();
+        let opened = run
+            .open(SessionId::new(1), &SessionOptions::default())
+            .await;
+        let mut first = screen(opened.unwrap());
+        first.type_in("echo up\n").await;
+        first.until("up").await;
+        drop((first, run));
+
+        for made in [false, true] {
+            let other = host.home.join(format!("other-{made}"));
+            std::fs::create_dir(&other).unwrap();
+            let guard = other.join("guard");
+            let script = format!(
+                "#!/bin/sh\nHOME={} SHELL=/bin/sh exec {GUARD} \"$@\"\n",
+                other.display()
+            );
+            std::fs::write(&guard, script).unwrap();
+            std::fs::set_permissions(&guard, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let run = host.run_with(guard.to_str().unwrap());
+            if made {
+                // It keeps sessions of its own.
+                let options = SessionOptions::default();
+                let opened = run.open(SessionId::new(2), &options).await;
+                screen(opened.unwrap()).stream.terminator.terminate();
+            }
+            let sessions = SessionManager::new(SessionConfig::default());
+            run.shells.restore(&sessions, None).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let shown = sessions.list();
+            let one = shown
+                .iter()
+                .find(|one| one.id == SessionId::new(1))
+                .unwrap();
+            assert_eq!(one.end, None);
+            let records = run.files.load().unwrap();
+            let id = HeldId::from_bytes(1_u128.to_be_bytes()).to_string();
+            assert!(records.iter().any(|record| record.id == id));
+            assert!(host.sessions().contains("running"));
+        }
+        // On its own machine it is there again.
+        let run = host.run();
+        let sessions = SessionManager::new(SessionConfig::default());
+        run.shells.restore(&sessions, None).await;
+        sessions.close(SessionId::new(1)).unwrap();
+        eventually("ending it", || host.sessions().is_empty()).await;
+    });
+}
+
+#[test]
+fn a_host_that_is_removed_takes_its_sessions_along() {
+    let Some(host) = Host::start(&[]) else { return };
+    runtime().block_on(async {
+        let run = host.run();
+        let mut screens = Vec::new();
+        for id in 1..=3 {
+            let opened = run
+                .open(SessionId::new(id), &SessionOptions::default())
+                .await;
+            let mut one = screen(opened.unwrap());
+            one.type_in("echo up\n").await;
+            one.until("up").await;
+            screens.push(one);
+        }
+        let other = HostId::parse("other").unwrap();
+        run.shells.host_removed(&other).await;
+        assert_eq!(run.files.load().unwrap().len(), 3);
+        run.shells.host_removed(&run.saved.id).await;
+        assert_eq!(host.sessions(), "");
+        assert_eq!(run.files.load().unwrap(), []);
+
+        // One that cannot be reached is forgotten, and holds up nothing.
+        let opened = run
+            .open(SessionId::new(4), &SessionOptions::default())
+            .await;
+        let mut one = screen(opened.unwrap());
+        one.type_in("echo up\n").await;
+        one.until("up").await;
+        run.app.down.store(true, Ordering::Relaxed);
+        host.sshd.kill_sessions();
+        let began = std::time::Instant::now();
+        run.shells.host_removed(&run.saved.id).await;
+        assert!(began.elapsed() < Duration::from_secs(12));
+        assert_eq!(run.files.load().unwrap(), []);
+        // Its tab closes at once, though nobody can end it any more.
+        one.stream.terminator.terminate();
+        let end = one.until("nothing more comes").await;
+        assert!(matches!(end, Some(TerminalEvent::Closed)), "{end:?}");
+    });
+}
+
+#[test]
+fn a_session_without_its_key_is_shown_and_not_forgotten() {
+    let Some(host) = Host::start(&[]) else { return };
+    runtime().block_on(async {
+        let run = host.run();
+        let opened = run
+            .open(SessionId::new(1), &SessionOptions::default())
+            .await;
+        let mut one = screen(opened.unwrap());
+        one.type_in("echo up\n").await;
+        one.until("up").await;
+        drop((one, run));
+        let mut run = host.run();
+        run.shells = HostShells::new(
+            run.app.clone(),
+            Arc::new(HostSessionFiles::new(host.client.path("hosts"))),
+            Arc::new(|_| Err("the keychain is locked".into())),
+            Arc::new(|| Ok(random())),
+            Arc::new(|_| Launch::HISTORY),
+        )
+        .unwrap();
+        let sessions = SessionManager::new(SessionConfig::default());
+        run.shells.restore(&sessions, None).await;
+        let end = sessions.list()[0].end.unwrap();
+        assert!(end.lost && end.code.is_none());
+        assert_eq!(run.files.load().unwrap().len(), 1);
+        assert!(host.sessions().contains("running"));
     });
 }

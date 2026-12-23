@@ -186,6 +186,19 @@ impl Ring {
         })
     }
 
+    /// As [`at`](Self::at), for a reader that may be told of the last resizes
+    /// before `offset` once more.
+    pub(super) fn near(&self, offset: u64) -> Option<Position> {
+        self.at(offset).or_else(|| {
+            let from = self.marks.iter().filter(|m| m.offset >= offset).count();
+            let known = offset >= self.start() && offset <= self.end;
+            (known && from < self.marks.len()).then(|| Position {
+                offset,
+                mark: self.marked - from as u64,
+            })
+        })
+    }
+
     /// The size a reader at `position` has the terminal in, if that resize
     /// is still known.
     pub(super) fn size_at(&self, position: Position) -> Option<TerminalSize> {

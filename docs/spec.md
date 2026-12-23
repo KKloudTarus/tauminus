@@ -819,11 +819,15 @@ rebound.
   one, goes on when the app quits, crashes or updates, and on a saved host also
   when the connection is lost. Terminals are kept on macOS and Linux, and on
   saved hosts with the guard helper. The host's page says why one is not kept.
+  Restarting the computer that runs it ends it. So does signing out of a Linux
+  computer that is set to end a user's processes.
 - Any other terminal lives as long as its process or connection. A remote
   process that stays behind is unverified and cannot be attached again.
 - After a lost link a pane with a kept terminal says since when its host is out
   of reach, locks input, and goes on with the same session when the host is
-  back, with what was printed meanwhile. Another pane keeps its screen, says
+  back, with what was printed meanwhile. It says that the session was running
+  then, and not that it still does. Deleting a saved host ends the kept
+  terminals on it that can be reached. Another pane keeps its screen, says
   that the connection was lost, and connects to a new shell. An agent is never
   started again by itself.
 - A kept terminal shows its screen, its colours and its scrollback again.

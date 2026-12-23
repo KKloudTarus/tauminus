@@ -182,6 +182,11 @@ export interface ScreenAbove {
   readonly rows: string;
   /** It is all there is. Otherwise it goes on from what the terminal has. */
   readonly fresh: boolean;
+  /**
+   * Set when the terminal missed nothing and only gets its scrollback: where
+   * the shell's marks are on the screen that comes with it.
+   */
+  readonly shell?: ShellStateView | null;
 }
 
 /** What a view that attaches to a running or ended session starts from. */

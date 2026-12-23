@@ -177,10 +177,10 @@ impl Place {
         String::from_utf8(out.stdout)
             .unwrap()
             .lines()
-            .map(|line| {
+            .filter_map(|line| {
                 let entry: serde_json::Value = serde_json::from_str(line).unwrap();
-                let text = |name: &str| entry[name].as_str().unwrap().to_owned();
-                (text("id"), text("state"))
+                let text = |name: &str| Some(entry[name].as_str()?.to_owned());
+                Some((text("id")?, text("state")?))
             })
             .collect()
     }
@@ -264,6 +264,7 @@ fn asks(device: u8) -> Attach {
         size: Some(size(80, 24)),
         resume: None,
         window: 256 * 1024,
+        all: false,
         screen_first: false,
         shared: false,
         profile: None,
@@ -932,6 +933,51 @@ fn a_session_can_be_stopped_without_its_secret() {
     let again = stop(&held.session.to_string());
     assert!(!again.status.success());
     assert!(String::from_utf8_lossy(&again.stderr).contains("hold-failed"));
+}
+
+impl Place {
+    fn stop(&self, held: &Held) -> bool {
+        let out = Command::new(GUARD)
+            .args(["hold-stop", "--folder"])
+            .arg(self.folder())
+            .arg(held.session.to_string())
+            .output()
+            .unwrap();
+        out.status.success()
+    }
+}
+
+#[test]
+fn whatever_is_left_of_a_session_can_be_stopped() {
+    let stubborn = "trap '' HUP TERM; echo up; while :; do sleep 0.2; done 2>/dev/null";
+    // Its lock file was removed, so nothing but the socket says who holds it.
+    let place = Place::new();
+    let held = place.start(&place.sh(stubborn)).unwrap();
+    let (mut client, attached) = held.attach();
+    client.until("up");
+    std::fs::remove_file(place.folder().join(format!("{}.lock", held.session))).unwrap();
+    assert!(place.stop(&held));
+    eventually("both to end", || {
+        (!alive(held.pid) && !alive(attached.pid)).then_some(())
+    });
+
+    // The holder died, and its program does not mind.
+    let held = place.start(&place.sh(stubborn)).unwrap();
+    let (mut client, attached) = held.attach();
+    client.until("up");
+    signal(held.pid, nix::sys::signal::Signal::SIGKILL);
+    eventually("the end of the holder", || {
+        (place.state(&held)? == "orphaned").then_some(())
+    });
+    assert!(place.stop(&held));
+    assert!(!alive(attached.pid));
+    assert_eq!(place.state(&held).as_deref(), Some("lost"));
+
+    // Nobody attached, and it stands still: there is no record of it.
+    let held = place.start(&place.sh(stubborn)).unwrap();
+    signal(held.pid, nix::sys::signal::Signal::SIGSTOP);
+    assert!(place.stop(&held));
+    eventually("the end of the holder", || (!alive(held.pid)).then_some(()));
 }
 
 #[test]

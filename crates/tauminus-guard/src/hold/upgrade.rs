@@ -23,7 +23,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
 use nix::sys::socket::{setsockopt, sockopt};
@@ -165,8 +165,7 @@ struct Verdict {
 pub(super) fn check(next: &Next, version: &str, whole: &[u8]) -> Result<UnixStream, String> {
     let said = |error: io::Error| format!("the new version did not take the session: {error}");
     let (mut ours, theirs) = UnixStream::pair().map_err(said)?;
-    ours.set_write_timeout(Some(PATIENCE)).map_err(said)?;
-    ours.set_read_timeout(Some(PATIENCE)).map_err(said)?;
+    let until = Instant::now() + PATIENCE;
     let mut child = Command::new(next.program().map_err(said)?)
         .arg(CHECK)
         .stdin(OwnedFd::from(theirs))
@@ -174,8 +173,13 @@ pub(super) fn check(next: &Next, version: &str, whole: &[u8]) -> Result<UnixStre
         .stderr(Stdio::null())
         .spawn()
         .map_err(said)?;
-    let verdict = put(&mut ours, whole)
-        .and_then(|()| take(&mut ours, 4096))
+    // The session stands still meanwhile, so this is for all of it.
+    let mut within = Within {
+        stream: &mut ours,
+        until,
+    };
+    let verdict = put(&mut within, whole)
+        .and_then(|()| take(&mut within, 4096))
         .and_then(|answer| Ok(serde_json::from_slice::<Verdict>(&answer)?));
     let reason = match verdict {
         Ok(verdict) if verdict.version != version => {
@@ -322,8 +326,11 @@ pub(super) fn receive() -> io::Result<Hands> {
     let kind = |fd: &OwnedFd| -> io::Result<std::fs::FileType> {
         Ok(File::from(fd.try_clone()?).metadata()?.file_type())
     };
+    // When the program ended in between, macOS took its terminal away, and
+    // nothing can be asked about this end any more. How it ended still counts.
+    let slave_is_right = kind(&slave).map_or(true, |kind| kind.is_char_device());
     let right = kind(&master)?.is_char_device()
-        && kind(&slave)?.is_char_device()
+        && slave_is_right
         && kind(&lock)?.is_file()
         && kind(&listener)?.is_socket()
         && kind(&keeper)?.is_socket();
@@ -362,12 +369,47 @@ fn own_input() -> io::Result<UnixStream> {
     Ok(io::stdin().as_fd().try_clone_to_owned()?.into())
 }
 
-fn put(to: &mut UnixStream, bytes: &[u8]) -> io::Result<()> {
+/// A stream that fails once its time is over, however much still moves.
+struct Within<'a> {
+    stream: &'a mut UnixStream,
+    until: Instant,
+}
+
+impl Within<'_> {
+    fn left(&self) -> io::Result<Option<Duration>> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        // Zero would mean no limit.
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(Some(left))
+    }
+}
+
+impl Read for Within<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(self.left()?)?;
+        self.stream.read(buffer)
+    }
+}
+
+impl Write for Within<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(self.left()?)?;
+        self.stream.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+fn put(to: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     to.write_all(&(bytes.len() as u64).to_be_bytes())?;
     to.write_all(bytes)
 }
 
-fn take(from: &mut UnixStream, most: usize) -> io::Result<Vec<u8>> {
+fn take(from: &mut impl Read, most: usize) -> io::Result<Vec<u8>> {
     let mut len = [0; 8];
     from.read_exact(&mut len)?;
     let len = usize::try_from(u64::from_be_bytes(len)).map_err(io::Error::other)?;

@@ -1020,6 +1020,11 @@ impl SessionManager {
         Ok(lock(&self.control(id)?.recent).last(RECENT_OUTPUT))
     }
 
+    /// Whether what keeps the session is out of reach, so that input waits.
+    pub fn away(&self, id: SessionId) -> Result<bool, SessionError> {
+        Ok(self.control(id)?.away.load(Ordering::Relaxed))
+    }
+
     /// Marks the output so far as filled at: `false` when it was already,
     /// with nothing shown since, so one prompt is filled once.
     pub fn mark_filled(&self, id: SessionId, at: u64) -> Result<bool, SessionError> {
@@ -1740,6 +1745,8 @@ impl Pump {
                     // What came before it is seen before it.
                     self.flush();
                     self.control.away.store(away, Ordering::Relaxed);
+                    // A password sent meanwhile may not have arrived.
+                    self.control.filled_at.store(0, Ordering::Relaxed);
                     if let Some(view) = &self.view {
                         view.sink.send_away(away);
                     }
@@ -1779,14 +1786,11 @@ impl Pump {
                     screen.paint_row(bytes);
                 }
             }
-            Repaint::Bytes(bytes) => {
-                let mut screen = lock(&self.control.screen);
-                for bytes in bytes.chunks(RECENT_OUTPUT) {
-                    screen.output(bytes);
-                }
-            }
-            Repaint::End => {
-                let snapshot = lock(&self.control.screen).end_repaint();
+            Repaint::Bytes(bytes) => lock(&self.control.screen).paint_screen(&bytes),
+            Repaint::End { same } => {
+                self.drop_gone_view();
+                let watched = self.view.is_some();
+                let snapshot = lock(&self.control.screen).end_repaint(same, watched);
                 // Without a view the next one asks for the picture itself.
                 let _ = self.show_checkpoint(snapshot);
             }

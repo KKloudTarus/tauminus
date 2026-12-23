@@ -62,6 +62,7 @@ fn frames() -> Vec<Frame> {
             size: Some(size(80, 24)),
             resume: Some(77),
             window: WINDOW,
+            all: true,
             screen_first: true,
             shared: true,
             profile: Some(profile()),

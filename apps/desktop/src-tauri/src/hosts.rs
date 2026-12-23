@@ -1297,6 +1297,10 @@ pub(crate) async fn host_duplicate(
     Ok(listed(book))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is state of another service"
+)]
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn host_delete(
@@ -1306,10 +1310,17 @@ pub(crate) async fn host_delete(
     settings: State<'_, crate::settings::Settings>,
     state: State<'_, crate::settings::StateDb>,
     guard: State<'_, crate::guard::GuardState>,
+    kept: State<'_, Arc<crate::held::Kept>>,
     id: String,
 ) -> Result<HostsView, CommandError> {
     let id = HostId::parse(&id).map_err(invalid)?;
     let book = hosts.book()?;
+    // Nothing could end these once the host is not known any more.
+    if let Some(shells) = kept.on_hosts()
+        && book.snapshot().await.host(&id).is_some()
+    {
+        shells.host_removed(&id).await;
+    }
     let (removed, saved) = book
         .remove_host(&id, || {
             forwards.stop_host(&id);

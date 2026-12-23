@@ -51,10 +51,9 @@ impl HostSessionStore for HostSessionFiles {
             }
             // One that cannot be read must not hide the others.
             let read = || -> io::Result<HostSession> {
-                if std::fs::metadata(&path)?.len() > MOST {
-                    return Err(io::Error::from(io::ErrorKind::InvalidData));
-                }
-                Ok(serde_json::from_slice(&std::fs::read(&path)?)?)
+                let bytes = crate::read_with_limit(&path, true, MOST).map_err(io::Error::other)?;
+                let bytes = bytes.ok_or(io::ErrorKind::NotFound)?;
+                Ok(serde_json::from_slice(&bytes)?)
             };
             match read() {
                 Ok(session) if self.file(&session.id).is_ok_and(|file| file == path) => {
@@ -86,8 +85,9 @@ impl HostSessionStore for HostSessionFiles {
     }
 
     fn helped(&self) -> Vec<String> {
-        let read = std::fs::read(self.folder.join(HELPED)).ok();
-        read.and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        let read = crate::read_with_limit(&self.folder.join(HELPED), true, MOST).ok();
+        read.flatten()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default()
     }
 

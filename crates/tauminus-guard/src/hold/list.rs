@@ -57,6 +57,12 @@ pub(super) struct Entry {
     pub(super) record: Option<Record>,
 }
 
+#[derive(Debug, Serialize)]
+struct Place {
+    folder: String,
+    missing: bool,
+}
+
 /// Every session in `folder`, and whether there are more. Holders are asked
 /// one after another, all within [`ANSWER`] of the start.
 pub(super) fn entries(folder: &Path) -> io::Result<(Vec<Entry>, bool)> {
@@ -163,10 +169,11 @@ fn orphaned(record: &Record, boot: &str) -> bool {
         return false;
     };
     let pid = Pid::from_raw(pid);
-    place::same_boot(&record.boot, boot)
-        && nix::sys::signal::kill(pid, None).is_ok()
-        && nix::unistd::getsid(Some(pid)) == Ok(pid)
-        && !zombie(pid)
+    place::same_boot(&record.boot, boot) && nix::unistd::getsid(Some(pid)) == Ok(pid) && alive(pid)
+}
+
+fn alive(pid: Pid) -> bool {
+    nix::sys::signal::kill(pid, None).is_ok() && !zombie(pid)
 }
 
 /// Whether it ended and nobody has collected it, as in a container whose
@@ -239,11 +246,18 @@ fn ask(files: &Files, id: HeldId, until: Instant) -> Option<SessionState> {
     }
 }
 
-/// Prints one JSON object per line. `{"more":true}` ends a list that leaves
-/// some out.
+/// Prints one JSON object per line. The first names the folder and whether it
+/// is there: a session missing from another one says nothing about it.
+/// `{"more":true}` ends a list that leaves some out.
 pub(crate) fn list(folder: &Path) -> io::Result<()> {
+    let missing = !folder.try_exists()?;
     let (entries, more) = entries(folder)?;
     let mut out = io::BufWriter::new(io::stdout().lock());
+    let place = Place {
+        folder: folder.to_string_lossy().into_owned(),
+        missing,
+    };
+    writeln!(out, "{}", serde_json::to_string(&place)?)?;
     for entry in entries {
         writeln!(out, "{}", serde_json::to_string(&entry)?)?;
     }
@@ -260,33 +274,88 @@ pub(crate) fn drop_record(folder: &Path, id: HeldId) -> io::Result<()> {
 }
 
 /// Ends a session without its secret, as its owner can. A holder that does
-/// not react is killed.
+/// not react is killed, and then what its program left running. Fails unless
+/// both are gone.
 pub(crate) fn stop(folder: &Path, id: HeldId) -> io::Result<()> {
     check(folder)?;
     let files = Files::new(folder, id);
-    let held = || Ok::<_, io::Error>(files.lock().exists() && files.try_lock()?.is_none());
-    if !held()? {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "no holder runs"));
-    }
-    // The number is the holder's while it has the lock.
-    let holder = files
-        .known()
-        .record()
-        .and_then(|record| i32::try_from(record.holder).ok())
-        .filter(|&pid| pid > 1)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "its record is unreadable"))?;
-    for signal in [Signal::SIGTERM, Signal::SIGKILL] {
-        nix::sys::signal::kill(Pid::from_raw(holder), signal)?;
-        let until = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < until {
-            if !held()? {
-                return Ok(());
-            }
-            #[expect(clippy::disallowed_methods, reason = "no async runtime in the helper")]
-            std::thread::sleep(Duration::from_millis(20));
+    let none = || io::Error::new(io::ErrorKind::NotFound, "no holder runs");
+    let record = files.known().record();
+    // A holder has no record before its program runs, and the program can
+    // write to this folder: the socket knows better.
+    let listener = place::dial(&files.socket())
+        .and_then(|stream| sys::peer_pid(&stream))
+        .ok();
+    let recorded = || i32::try_from(record.as_ref()?.holder).ok();
+    let holder = listener.or_else(recorded).filter(|&pid| pid > 1);
+    // While it has the lock, the number is its own. Without the file that
+    // cannot be asked, and the socket gave the number just now.
+    let runs = || -> io::Result<bool> {
+        if files.lock().exists() {
+            return Ok(files.try_lock()?.is_none());
         }
+        Ok(listener.is_some_and(|pid| alive(Pid::from_raw(pid))))
+    };
+    if !runs()? {
+        let left = record
+            .as_ref()
+            .is_some_and(|record| record.exit.is_none() && orphaned(record, &place::boot()));
+        return if left { end_left(&files) } else { Err(none()) };
     }
-    Err(io::Error::new(io::ErrorKind::TimedOut, "it did not end"))
+    let holder = holder
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "its record is unreadable"))?;
+    let late = || io::Error::new(io::ErrorKind::TimedOut, "it did not end");
+    let ended = [Signal::SIGTERM, Signal::SIGKILL].into_iter().try_fold(
+        false,
+        |ended, signal| -> io::Result<bool> {
+            if ended {
+                return Ok(true);
+            }
+            match nix::sys::signal::kill(Pid::from_raw(holder), signal) {
+                Ok(()) | Err(nix::Error::ESRCH) => {}
+                Err(error) => return Err(error.into()),
+            }
+            within(Duration::from_secs(5), || Ok(!runs()?))
+        },
+    )?;
+    if !ended {
+        return Err(late());
+    }
+    end_left(&files)
+}
+
+/// Ends what the program of a dead holder left running.
+fn end_left(files: &Files) -> io::Result<()> {
+    // Written since, when its program started meanwhile.
+    let Some(record) = files.known().record() else {
+        return Ok(());
+    };
+    let boot = place::boot();
+    let over = || Ok(record.exit.is_some() || !orphaned(&record, &boot));
+    if within(Duration::from_secs(1), over)? {
+        return Ok(());
+    }
+    if let Some(pid) = record.pid.and_then(|pid| i32::try_from(pid).ok()) {
+        let _ = nix::sys::signal::killpg(Pid::from_raw(pid), Signal::SIGKILL);
+    }
+    within(Duration::from_secs(1), over)?
+        .then_some(())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "its program did not end"))
+}
+
+/// Whether `done` became true in `time`.
+fn within(time: Duration, done: impl Fn() -> io::Result<bool>) -> io::Result<bool> {
+    let until = Instant::now() + time;
+    loop {
+        if done()? {
+            return Ok(true);
+        }
+        if Instant::now() >= until {
+            return Ok(false);
+        }
+        #[expect(clippy::disallowed_methods, reason = "no async runtime in the helper")]
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Joins standard input and output to a holder, for a connection that cannot

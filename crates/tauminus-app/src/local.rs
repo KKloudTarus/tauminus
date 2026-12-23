@@ -142,6 +142,7 @@ impl LocalShells {
             }
         };
         let meta = SessionMeta::local();
+        let orphan;
         let (words, code, lost) = match state {
             KeptState::Here | KeptState::Unreachable => match kept.attach(id) {
                 Ok((note, size, stream)) => {
@@ -179,6 +180,14 @@ impl LocalShells {
                 None,
                 true,
             ),
+            KeptState::Orphaned { pid } => {
+                let process = pid.map_or_else(String::new, |pid| format!(" (process {pid})"));
+                orphan = format!(
+                    "This session was lost: the process that kept it is gone. Its program \
+                     still runs{process}, without a terminal."
+                );
+                (&*orphan, None, true)
+            }
             KeptState::Lost { restarted: false } => (
                 "This session was lost: the process that kept it is gone.",
                 None,
@@ -187,7 +196,7 @@ impl LocalShells {
         };
         self.sessions
             .keep_ended(slot, meta, words, SessionEnd { code, lost });
-        if matches!(state, KeptState::Ended { .. } | KeptState::Lost { .. }) {
+        if !matches!(state, KeptState::Here | KeptState::Unreachable) {
             kept.forget(id);
         }
     }
