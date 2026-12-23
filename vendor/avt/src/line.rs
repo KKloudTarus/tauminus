@@ -1,5 +1,7 @@
 use crate::anchor::{Anchor, Mark};
 use crate::cell::{Cell, Combined, Occupancy, Overflow};
+use crate::engine::{as_u16, to_sgr, to_sgr_diff};
+use crate::parser::{self, ElScope, Function};
 use crate::pen::Pen;
 use std::borrow::Cow;
 use std::collections::{HashMap, hash_map::Entry};
@@ -9,7 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 mod glyphs;
+mod reflow;
 use glyphs::GlyphSpan;
+pub(crate) use reflow::Reflow;
 
 // Shared by both zero-scrollback checkpoint buffers. Cells outside the stored
 // span have exactly the same glyph, occupancy and pen as the fill cell.
@@ -385,7 +389,7 @@ impl Line {
                 self.cells[col].set(ch, Occupancy::WideHead, pen);
 
                 if self.cells[col + 1].occupancy() == Occupancy::WideHead {
-                    self.cells[col + 2].set(' ', Occupancy::Single, pen);
+                    self.cells[col + 2] = Cell::blank(pen);
                 }
 
                 self.cells[col + 1].set(' ', Occupancy::WideTail, pen);
@@ -396,7 +400,7 @@ impl Line {
                 debug_assert_eq!(self.cells[col + 1].occupancy(), Occupancy::WideTail);
 
                 self.cells[col].set(ch, Occupancy::Single, pen);
-                self.cells[col + 1].set(' ', Occupancy::Single, pen);
+                self.cells[col + 1] = Cell::blank(pen);
             }
 
             (Occupancy::WideHead, CharWidth::Double, right) => {
@@ -411,7 +415,7 @@ impl Line {
                 debug_assert!(col > 0);
                 debug_assert_eq!(self.cells[col - 1].occupancy(), Occupancy::WideHead);
 
-                self.cells[col - 1].set(' ', Occupancy::Single, pen);
+                self.cells[col - 1] = Cell::blank(pen);
                 self.cells[col].set(ch, Occupancy::Single, pen);
             }
 
@@ -426,7 +430,7 @@ impl Line {
                 debug_assert!(col > 0);
                 debug_assert_eq!(self.cells[col - 1].occupancy(), Occupancy::WideHead);
 
-                self.cells[col - 1].set(' ', Occupancy::Single, pen);
+                self.cells[col - 1] = Cell::blank(pen);
                 self.cells[col].set(ch, Occupancy::WideHead, pen);
                 self.cells[col + 1].set(' ', Occupancy::WideTail, pen);
             }
@@ -435,11 +439,11 @@ impl Line {
                 debug_assert!(col > 0);
                 debug_assert_eq!(self.cells[col - 1].occupancy(), Occupancy::WideHead);
 
-                self.cells[col - 1].set(' ', Occupancy::Single, pen);
+                self.cells[col - 1] = Cell::blank(pen);
                 self.cells[col].set(ch, Occupancy::WideHead, pen);
 
                 if self.cells[col + 1].occupancy() == Occupancy::WideHead {
-                    self.cells[col + 2].set(' ', Occupancy::Single, pen);
+                    self.cells[col + 2] = Cell::blank(pen);
                 }
 
                 self.cells[col + 1].set(' ', Occupancy::WideTail, pen);
@@ -470,8 +474,8 @@ impl Line {
 
         if cur_cell.occupancy() == Occupancy::WideTail {
             self.marks.retain(|mark| mark.col != col - 1);
-            cur_cell.set(' ', Occupancy::Single, pen);
-            self.cells[col - 1].set(' ', Occupancy::Single, pen);
+            *cur_cell = Cell::blank(pen);
+            self.cells[col - 1] = Cell::blank(pen);
         }
 
         self.cells[col..].rotate_right(n);
@@ -480,12 +484,9 @@ impl Line {
 
         if cur_cell.occupancy() == Occupancy::WideTail {
             self.marks.retain(|mark| mark.col != width - 1);
-            cur_cell.set(' ', Occupancy::Single, pen);
+            *cur_cell = Cell::blank(pen);
 
-            self.cells
-                .last_mut()
-                .unwrap()
-                .set(' ', Occupancy::Single, pen);
+            *self.cells.last_mut().unwrap() = Cell::blank(pen);
         }
     }
 
@@ -505,7 +506,7 @@ impl Line {
 
         if self.cells[col].occupancy() == Occupancy::WideTail {
             self.marks.retain(|mark| mark.col != col - 1);
-            self.cells[col - 1].set(' ', Occupancy::Single, *pen);
+            self.cells[col - 1] = Cell::blank(*pen);
         }
 
         self.cells[col..].rotate_left(n);
@@ -514,58 +515,11 @@ impl Line {
 
         if cur_cell.occupancy() == Occupancy::WideTail {
             self.marks.retain(|mark| mark.col != col);
-            cur_cell.set(' ', Occupancy::Single, *pen);
+            *cur_cell = Cell::blank(*pen);
         }
 
         let fill_start = self.cells.len() - n;
         self.cells[fill_start..].fill(Cell::blank(*pen));
-    }
-
-    pub(crate) fn extend(&mut self, mut other: Line, len: usize) -> Option<Line> {
-        let mut needed = len - self.len();
-
-        if !self.wrapped {
-            self.expand(len);
-
-            return Some(other);
-        }
-
-        if !other.wrapped {
-            other.trim();
-        }
-
-        if needed < other.len() {
-            if other[needed].occupancy() == Occupancy::WideTail {
-                needed -= 1;
-                let pen = self.cells[self.len() - 1].pen();
-                self.cells.push(Cell::new(' ', Occupancy::Single, *pen));
-            }
-
-            let rest_marks = other.split_marks(needed);
-            self.append_marks(&mut other, self.len());
-            self.cells.extend(&other[0..needed]);
-            let mut cells = other.cells;
-            cells.rotate_left(needed);
-            cells.truncate(cells.len() - needed);
-
-            return Some(Line {
-                used: cells.len(),
-                cells,
-                packed: None,
-                wrapped: other.wrapped,
-                marks: rest_marks,
-            });
-        }
-
-        self.append_marks(&mut other, self.len());
-        self.cells.extend(&other[..]);
-
-        if !other.wrapped {
-            self.wrapped = false;
-            self.expand(len);
-        }
-
-        None
     }
 
     /// Resizes a row without reflow, preserving its soft-wrap relationship.
@@ -587,50 +541,15 @@ impl Line {
         self.used = self.cells.len();
     }
 
-    pub(crate) fn expand(&mut self, len: usize) {
+    fn expand(&mut self, len: usize) {
         let filler = std::iter::repeat_n(Cell::blank(Pen::default()), len - self.len());
         self.cells.extend(filler);
     }
 
-    pub(crate) fn contract(&mut self, mut len: usize) -> Option<Line> {
-        // A wide pair cannot fit on a one-column row, even after wrapping.
-        if len == 1 && self.cells[0].occupancy() == Occupancy::WideHead {
-            let pen = *self.cells[0].pen();
-            self.clear(0..2, &pen);
-        }
-
-        if !self.wrapped {
-            let trimmed_len = self.len() - self.trailers();
-            self.cells.truncate(len.max(trimmed_len));
-        }
-
-        if self.len() > len {
-            let wide_char_boundary = self.cells[len].occupancy() == Occupancy::WideTail;
-
-            if wide_char_boundary {
-                len -= 1;
-            }
-
-            let cells = self.cells.split_off(len);
-            let rest = Line {
-                used: cells.len(),
-                cells,
-                packed: None,
-                wrapped: self.wrapped,
-                marks: self.split_marks(len),
-            };
-
-            if wide_char_boundary {
-                let pen = self.cells[self.cells.len() - 1].pen();
-                self.cells.push(Cell::new(' ', Occupancy::Single, *pen));
-            }
-
-            self.wrapped = true;
-
-            Some(rest)
-        } else {
-            None
-        }
+    /// Resizes a row whose text fits in `len` columns.
+    pub(crate) fn fit(&mut self, len: usize) {
+        self.cells.truncate(len);
+        self.expand(len);
     }
 
     pub fn len(&self) -> usize {
@@ -665,20 +584,6 @@ impl Line {
         });
 
         rest
-    }
-
-    fn append_marks(&mut self, other: &mut Line, offset: usize) {
-        self.marks.extend(
-            other
-                .marks
-                .drain(..)
-                .filter(|mark| mark.live())
-                .map(|mut mark| {
-                    mark.col += offset;
-
-                    mark
-                }),
-        );
     }
 
     pub(crate) fn clip_marks(&mut self) {
@@ -758,12 +663,92 @@ impl Line {
         self.chars().collect()
     }
 
-    fn trim(&mut self) {
-        let trailers = self.trailers();
+    /// The part of the row that belongs to a text joined from several rows. A
+    /// row that continues on the next one can end in cells nothing was printed
+    /// in: a wide glyph did not fit, or a wider screen left the row as it was.
+    pub(crate) fn joined_cells(&self) -> &[Cell] {
+        let len = if self.wrapped {
+            self.text_len()
+        } else {
+            self.len()
+        };
+        &self.cells()[..len]
+    }
 
-        if trailers > 0 {
-            self.cells.truncate(self.len() - trailers);
+    /// Appends the row for a reader whose cursor is at its first column,
+    /// starting from `pen`, which ends as the pen the reader is left with.
+    ///
+    /// Glyphs are written as text, empty cells between them as spaces. A row
+    /// that continues on the next one is written to its full width, so that
+    /// the next glyph wraps. In any other row the cells after the last glyph
+    /// are erased and not written, or a narrower screen would wrap them. A
+    /// cell left empty because a wide glyph did not fit becomes a space, which
+    /// a reader that gets wider keeps; [`crate::Terminal::dump`] erases it.
+    ///
+    /// No line break is written. Reset the pen before one: a terminal fills a
+    /// row it scrolls in with the pen's background. If the row continues the
+    /// one above and has no glyph ([`Line::text_len`] is 0) or starts with a
+    /// mark on its own, nothing here makes the reader wrap; write a space
+    /// without attributes, CR and `ESC [ X` first.
+    pub fn dump_into(&self, out: &mut String, pen: &mut Pen) {
+        let line = self.expanded();
+        let end = if line.wrapped {
+            line.cells.len()
+        } else {
+            line.text_len()
+        };
+
+        for cell in &line.cells[..end] {
+            if cell.occupancy() == Occupancy::WideTail {
+                continue;
+            }
+            if crate::is_combining(cell.char()) {
+                // A mark on its own. The sequence keeps it off the glyph before.
+                parser::dump_function(out, &to_sgr(cell.pen()));
+            } else if let Some(change) = to_sgr_diff(pen, cell.pen()) {
+                parser::dump_function(out, &change);
+            }
+            *pen = *cell.pen();
+            out.extend(cell.chars());
         }
+
+        let erased = &line.cells[end..];
+        if erased.is_empty() {
+            return;
+        }
+        if end > 0 && line.cells[0].pen().background().is_some() {
+            // If the first glyph wrapped onto a row it scrolled in, its
+            // background is in the whole row.
+            *pen = Pen::default();
+            parser::dump_function(out, &to_sgr(pen));
+            parser::dump_function(out, &Function::El(ElScope::ToRight));
+        }
+        let mut gap = 0;
+        for run in erased.chunk_by(|a, b| a.pen() == b.pen()) {
+            if run[0].is_default() {
+                gap += run.len();
+                continue;
+            }
+            if gap > 0 {
+                parser::dump_function(out, &Function::Cuf(as_u16(gap)));
+            }
+            if let Some(change) = to_sgr_diff(pen, run[0].pen()) {
+                parser::dump_function(out, &change);
+            }
+            *pen = *run[0].pen();
+            parser::dump_function(out, &Function::Ech(as_u16(run.len())));
+            // Erasing leaves the cursor at the start of the run.
+            gap = run.len();
+        }
+    }
+
+    /// The width up to the last cell with a glyph. Erased cells do not
+    /// count, whatever their background.
+    pub fn text_len(&self) -> usize {
+        self.cells()
+            .iter()
+            .rposition(|cell| !cell.is_empty())
+            .map_or(0, |last| last + 1)
     }
 
     fn trailers(&self) -> usize {

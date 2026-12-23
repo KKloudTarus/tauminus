@@ -34,6 +34,8 @@ enum Finished {
     Csi(char),
     Osc,
     Dcs,
+    /// A C0 or C1 control, or a cancelled OSC. Observers do not see these.
+    Control,
 }
 
 /// A completed control sequence as the application wrote it, whether or not
@@ -116,6 +118,8 @@ pub enum Function {
     Hts,
     Ich(u16),
     Il(u16),
+    /// Down one row like `Lf`, but the row it leaves may still continue.
+    Ind,
     Lf,
     Nel,
     Osc(Osc),
@@ -497,7 +501,7 @@ impl Parser {
         let input2 = if input >= '\u{a0}' { '\u{41}' } else { input };
 
         match (&self.state, input2) {
-            (Ground, '\u{20}'..='\u{7f}') => {
+            (Ground, '\u{20}'..='\u{7e}') => {
                 return Some(Function::Print(input));
             }
 
@@ -589,6 +593,7 @@ impl Parser {
             (OscString, '\u{18}') | (OscString, '\u{1a}') => {
                 self.state = Ground;
                 self.osc_buffer.clear();
+                self.finished = Finished::Control;
             }
 
             (_, '\u{18}')
@@ -692,8 +697,8 @@ impl Parser {
                 self.clear();
             }
 
-            // DEL (0x7F) is ignored in all states except Ground and OscString
-            (Escape | EscapeIntermediate
+            // DEL (0x7F) is ignored in all states except OscString
+            (Ground | Escape | EscapeIntermediate
             | CsiEntry | CsiParam | CsiIntermediate | CsiIgnore
             | DcsEntry | DcsParam | DcsIntermediate | DcsPassthrough | DcsIgnore
             | SosPmApcString, '\u{7f}')
@@ -732,6 +737,10 @@ impl Parser {
     fn execute(&mut self, input: char) -> Option<Function> {
         use Function::*;
 
+        if self.finished == Finished::None {
+            self.finished = Finished::Control;
+        }
+
         match input {
             '\u{08}' => Some(Bs),
             '\u{09}' => Some(Ht),
@@ -741,10 +750,9 @@ impl Parser {
             '\u{0d}' => Some(Cr),
             '\u{0e}' => Some(So),
             '\u{0f}' => Some(Si),
-            '\u{84}' => Some(Lf),
+            '\u{84}' => Some(Ind),
             '\u{85}' => Some(Nel),
             '\u{88}' => Some(Hts),
-            '\u{8d}' => Some(Ri),
             _ => None,
         }
     }
@@ -764,12 +772,19 @@ impl Parser {
         self.cut = false;
     }
 
+    /// Whether the last character completed a control or a sequence, known or
+    /// not. A mark or REP after it does not see the glyph before. Ask before
+    /// `finished`, which takes the answer.
+    pub(crate) fn separates(&self) -> bool {
+        self.finished != Finished::None
+    }
+
     /// The sequence the last character completed, if any. Call it after each
     /// `feed`; a sequence is reported once.
     pub(crate) fn finished(&mut self) -> Option<Sequence<'_>> {
         let intermediate = self.intermediate.filter(|_| self.intermediate != self.marker);
         match std::mem::take(&mut self.finished) {
-            Finished::None => None,
+            Finished::None | Finished::Control => None,
             Finished::Esc(action) => Some(Sequence::Esc {
                 intermediate,
                 action,
@@ -821,6 +836,9 @@ impl Parser {
         self.finished = Finished::Esc(input);
 
         match (self.intermediate, input) {
+            // Only the 7-bit form: xterm.js has no handler for C1 RI.
+            (None, 'M') => Some(Ri),
+
             (None, c) if ('@'..='_').contains(&c) => self.execute(((input as u8) + 0x40) as char),
 
             (None, '7') => Some(Decsc),
@@ -1140,7 +1158,8 @@ pub(crate) fn dump_sgr_color(color: Color, base: u8) -> String {
         Color::Indexed(c) if c < 8 => (base + c).to_string(),
         Color::Indexed(c) if c < 16 => (base + 52 + c).to_string(),
         Color::Indexed(c) => format!("{}:5:{}", base + 8, c),
-        Color::RGB(c) => format!("{}:2:{}:{}:{}", base + 8, c.r, c.g, c.b),
+        // With semicolons: after `2:` xterm.js expects a color space first.
+        Color::RGB(c) => format!("{};2;{};{};{}", base + 8, c.r, c.g, c.b),
     }
 }
 
@@ -1255,6 +1274,7 @@ pub(crate) fn dump_function(seq: &mut String, fun: &Function) {
         Hts => push_esc(seq, None, 'H'),
         Ich(n) => push_csi(seq, None, &[n.to_string()], '@'),
         Il(n) => push_csi(seq, None, &[n.to_string()], 'L'),
+        Ind => push_esc(seq, None, 'D'),
         Lf => seq.push('\n'),
         Nel => push_esc(seq, None, 'E'),
 
@@ -2021,10 +2041,17 @@ mod tests {
 
     #[test]
     fn parse_c1() {
-        assert_eq!(parse("\u{84}"), [Lf]);
+        assert_eq!(parse("\u{84}"), [Ind]);
         assert_eq!(parse("\u{85}"), [Nel]);
         assert_eq!(parse("\u{88}"), [Hts]);
-        assert_eq!(parse("\u{8d}"), [Ri]);
+        // As in xterm.js, RI has only its 7-bit form.
+        assert_eq!(parse("\u{8d}"), []);
+        assert_eq!(parse("\x1bM"), [Ri]);
+    }
+
+    #[test]
+    fn delete_prints_nothing() {
+        assert_eq!(parse("a\x7fb"), [Print('a'), Print('b')]);
     }
 
     #[test]
@@ -2611,6 +2638,7 @@ mod tests {
             Gzd4(Charset::Ascii),
             Ht,
             Hts,
+            Ind,
             Ich(16),
             Il(16),
             Lf,

@@ -9,7 +9,6 @@ use crate::parser::{
 };
 use crate::pen::{Intensity, Pen};
 use crate::tabs::Tabs;
-use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -23,9 +22,7 @@ pub(crate) trait Effects {
 pub(crate) struct Engine {
     checkpoint_available: bool,
     pub(crate) preceding_print: bool,
-    // Without autowrap the cursor stays on the last column after a print
-    // there, so the glyph a mark joins is under the cursor, not left of it.
-    printed_under_cursor: bool,
+    pub(crate) keep_erased: bool,
     cols: usize,
     rows: usize,
     primary_buffer: Buffer,
@@ -55,8 +52,18 @@ pub(crate) struct Engine {
     mouse_encoding: Option<DecMode>,
     top_margin: usize,
     bottom_margin: usize,
+    // Each screen has its own margins and tab stops. The primary's wait here
+    // while the alternate is active; the alternate's start over on entry.
+    primary_layout: Option<Layout>,
     primary_saved_cursor: SavedCursorState,
     alternate_saved_cursor: SavedCursorState,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Layout {
+    top_margin: usize,
+    bottom_margin: usize,
+    tabs: Tabs,
 }
 
 /// Identifies the primary or alternate screen.
@@ -109,39 +116,20 @@ pub(crate) enum CursorKeysMode {
     Application,
 }
 
-#[derive(Debug, Copy, Clone, PartialEq)]
+#[derive(Debug, Default, Copy, Clone, PartialEq)]
 pub(crate) struct SavedCursorState {
     pub cursor_col: usize,
+    // Counted from the top of the scrollback, as in xterm.js, so the cursor
+    // comes back to its text when rows went to history or came out of it.
+    // `Engine::saved_cursor` gives the row on the screen.
     pub cursor_row: usize,
     pub pen: Pen,
-    pub origin_mode: bool,
-    pub auto_wrap_mode: bool,
-}
-
-impl Default for SavedCursorState {
-    fn default() -> Self {
-        SavedCursorState {
-            cursor_col: 0,
-            cursor_row: 0,
-            pen: Pen::default(),
-            origin_mode: false,
-            auto_wrap_mode: true,
-        }
-    }
 }
 
 impl SavedCursorState {
     fn dump(&self, funs: &mut Dump<impl FnMut(Function)>) {
         if self.is_default() {
             return;
-        }
-
-        if !self.auto_wrap_mode {
-            funs.push(Function::Decrst(DecModes::one(DecMode::AutoWrap)));
-        }
-
-        if self.origin_mode {
-            funs.push(Function::Decset(DecModes::one(DecMode::Origin)));
         }
 
         funs.push(Function::Cup(
@@ -151,22 +139,10 @@ impl SavedCursorState {
 
         funs.push(to_sgr(&self.pen));
         funs.push(Function::Decsc);
-
-        if !self.auto_wrap_mode {
-            funs.push(Function::Decset(DecModes::one(DecMode::AutoWrap)));
-        }
-
-        if self.origin_mode {
-            funs.push(Function::Decrst(DecModes::one(DecMode::Origin)));
-        }
     }
 
     fn is_default(&self) -> bool {
-        self.cursor_col == 0
-            && self.cursor_row == 0
-            && self.pen.is_default()
-            && !self.origin_mode
-            && self.auto_wrap_mode
+        self.cursor_col == 0 && self.cursor_row == 0 && self.pen.is_default()
     }
 }
 
@@ -222,7 +198,7 @@ impl Engine {
         Engine {
             checkpoint_available: true,
             preceding_print: false,
-            printed_under_cursor: false,
+            keep_erased: true,
             cols,
             rows,
             primary_buffer,
@@ -251,6 +227,7 @@ impl Engine {
             mouse_encoding: None,
             top_margin: 0,
             bottom_margin: (rows - 1),
+            primary_layout: None,
             primary_saved_cursor: SavedCursorState::default(),
             alternate_saved_cursor: SavedCursorState::default(),
         }
@@ -312,11 +289,21 @@ impl Engine {
         }
     }
 
-    #[inline(always)]
-    fn active_saved_cursor(&self) -> &SavedCursorState {
-        match self.active {
-            ScreenKind::Primary => &self.primary_saved_cursor,
-            ScreenKind::Alternate => &self.alternate_saved_cursor,
+    /// The saved cursor of a screen, with its row on that screen.
+    fn saved_cursor(&self, screen: ScreenKind) -> SavedCursorState {
+        let (saved, base) = match screen {
+            ScreenKind::Primary => (
+                self.primary_saved_cursor,
+                self.primary_buffer.saved_row_base(),
+            ),
+            ScreenKind::Alternate => (self.alternate_saved_cursor, 0),
+        };
+        SavedCursorState {
+            // A glyph waited to wrap when it was saved: only a wider screen
+            // has that column.
+            cursor_col: saved.cursor_col.min(self.cols - 1),
+            cursor_row: saved.cursor_row.saturating_sub(base).min(self.rows - 1),
+            ..saved
         }
     }
 
@@ -345,6 +332,7 @@ impl Engine {
         {
             return;
         }
+        let after_glyph = self.preceding_print;
         if !matches!(function, Print(_)) {
             self.preceding_print = false;
         }
@@ -411,13 +399,15 @@ impl Engine {
 
             Il(n) => self.il(n, observer),
 
+            Ind => self.ind(observer),
+
             Lf => self.lf(observer),
 
             Nel => self.nel(observer),
 
             Print(ch) => self.print(ch, observer),
 
-            Rep(n) => self.rep(n, observer),
+            Rep(n) => self.rep(n, after_glyph, observer),
 
             Ri => self.ri(observer),
 
@@ -474,24 +464,21 @@ impl Engine {
 
     fn save_cursor(&mut self) {
         let state = SavedCursorState {
-            cursor_col: self.cursor.col.min(self.cols - 1),
-            cursor_row: self.cursor.row,
+            cursor_col: self.cursor.col,
+            cursor_row: self.active_buffer().saved_row_base() + self.cursor.row,
             pen: self.pen,
-            origin_mode: self.origin_mode,
-            auto_wrap_mode: self.auto_wrap_mode,
         };
 
         *self.active_saved_cursor_mut() = state;
     }
 
     fn restore_cursor(&mut self) {
-        let state = *self.active_saved_cursor();
+        let state = self.saved_cursor(self.active);
 
         self.cursor.col = state.cursor_col;
         self.cursor.row = state.cursor_row;
         self.pen = state.pen;
-        self.origin_mode = state.origin_mode;
-        self.auto_wrap_mode = state.auto_wrap_mode;
+        self.restrict_cursor();
     }
 
     fn move_cursor_to_col(&mut self, col: usize) {
@@ -526,17 +513,34 @@ impl Engine {
         }
     }
 
+    /// Back into the grid from the pending wrap, and between the margins in
+    /// origin mode, as xterm.js does before an operation at the cursor.
+    fn restrict_cursor(&mut self) {
+        self.cursor.col = self.cursor.col.min(self.cols - 1);
+        self.cursor.row = self
+            .cursor
+            .row
+            .clamp(self.actual_top_margin(), self.actual_bottom_margin());
+    }
+
     fn move_cursor_home(&mut self) {
         self.cursor.col = 0;
         self.do_move_cursor_to_row(self.actual_top_margin());
     }
 
     fn move_cursor_to_next_tab(&mut self, n: usize) {
+        // Past the last column a glyph waits to wrap; a tab leaves it so.
+        if self.cursor.col >= self.cols {
+            return;
+        }
         let next_tab = self.tabs.after(self.cursor.col, n).unwrap_or(self.cols - 1);
         self.move_cursor_to_col(next_tab);
     }
 
     fn move_cursor_to_prev_tab(&mut self, n: usize) {
+        if self.cursor.col >= self.cols {
+            return;
+        }
         let prev_tab = self.tabs.before(self.cursor.col, n).unwrap_or(0);
         self.move_cursor_to_col(prev_tab);
     }
@@ -623,6 +627,13 @@ impl Engine {
         if let ScreenKind::Primary = self.active {
             self.primary_cursor = (self.cursor.col, self.cursor.row);
             self.active = ScreenKind::Alternate;
+            self.primary_layout = Some(Layout {
+                top_margin: self.top_margin,
+                bottom_margin: self.bottom_margin,
+                tabs: std::mem::replace(&mut self.tabs, Tabs::new(self.cols)),
+            });
+            self.top_margin = 0;
+            self.bottom_margin = self.rows - 1;
             self.alternate_buffer = Some(Buffer::with_budget(
                 self.cols,
                 self.rows,
@@ -637,6 +648,11 @@ impl Engine {
     fn switch_to_primary_buffer(&mut self, observer: &mut impl Effects) {
         if let ScreenKind::Alternate = self.active {
             self.active = ScreenKind::Primary;
+            if let Some(layout) = self.primary_layout.take() {
+                self.top_margin = layout.top_margin;
+                self.bottom_margin = layout.bottom_margin;
+                self.tabs = layout.tabs;
+            }
             if self.budget.is_some() {
                 self.alternate_buffer = None;
             }
@@ -656,25 +672,25 @@ impl Engine {
         {
             // Preserve the parser until RIS. No geometry change can make the
             // discarded cells recoverable.
+            let keep_erased = self.keep_erased;
             *self =
                 Self::with_buffer_limit((cols, rows), self.scrollback_limit, self.budget.clone());
+            self.keep_erased = keep_erased;
+            observer.resized(cols, rows);
+            observer.dirty(0..rows);
             return;
         }
         if (cols, rows) == self.size() {
             return;
         }
 
-        match cols.cmp(&self.cols) {
-            Ordering::Less => self.tabs.contract(cols),
-
-            Ordering::Equal => {}
-
-            Ordering::Greater => self.tabs.expand(self.cols, cols),
-        }
-
-        if rows != self.rows {
-            self.top_margin = 0;
-            self.bottom_margin = rows - 1;
+        self.tabs.resize(cols);
+        self.top_margin = 0;
+        self.bottom_margin = rows - 1;
+        if let Some(layout) = &mut self.primary_layout {
+            layout.tabs.resize(cols);
+            layout.top_margin = 0;
+            layout.bottom_margin = rows - 1;
         }
 
         self.cols = cols;
@@ -682,23 +698,31 @@ impl Engine {
 
         observer.resized(cols, rows);
         let cursor = (self.cursor.col, self.cursor.row);
-        let reflow = self.active == ScreenKind::Primary;
+        let primary_row = &mut self.primary_saved_cursor.cursor_row;
+        let alternate_row = &mut self.alternate_saved_cursor.cursor_row;
 
-        (self.cursor.col, self.cursor.row) =
-            self.active_buffer_mut().resize(cols, rows, cursor, reflow);
-
-        if self.active == ScreenKind::Alternate {
-            self.primary_cursor = self
-                .primary_buffer
-                .resize(cols, rows, self.primary_cursor, true);
-        }
+        (self.cursor.col, self.cursor.row) = match self.active {
+            ScreenKind::Primary => {
+                self.primary_buffer
+                    .resize(cols, rows, cursor, primary_row, true)
+            }
+            ScreenKind::Alternate => {
+                self.primary_cursor =
+                    self.primary_buffer
+                        .resize(cols, rows, self.primary_cursor, primary_row, true);
+                self.alternate_buffer
+                    .as_mut()
+                    .expect("active alternate buffer")
+                    .resize(cols, rows, cursor, alternate_row, false)
+            }
+        };
+        *alternate_row = (*alternate_row).min(rows - 1);
 
         for saved in [
             &mut self.primary_saved_cursor,
             &mut self.alternate_saved_cursor,
         ] {
             saved.cursor_col = saved.cursor_col.min(cols - 1);
-            saved.cursor_row = saved.cursor_row.min(rows - 1);
         }
 
         observer.dirty(0..rows);
@@ -716,10 +740,15 @@ impl Engine {
         self.bottom_margin = self.rows - 1;
         self.insert_mode = false;
         self.origin_mode = false;
+        self.auto_wrap_mode = true;
+        self.cursor_keys_mode = CursorKeysMode::Normal;
         self.pen = Pen::default();
         self.charsets = [Charset::Ascii, Charset::Ascii];
         self.active_charset = 0;
-        *self.active_saved_cursor_mut() = SavedCursorState::default();
+        *self.active_saved_cursor_mut() = SavedCursorState {
+            cursor_row: self.active_buffer().saved_row_base(),
+            ..SavedCursorState::default()
+        };
     }
 
     fn hard_reset(&mut self, observer: &mut impl Effects) {
@@ -727,7 +756,11 @@ impl Engine {
             .budget
             .as_ref()
             .map(|budget| CellBudget::new(budget.limit()));
+        let (keep_erased, new_line_mode) = (self.keep_erased, self.new_line_mode);
         *self = Self::with_buffer_limit(self.size(), self.scrollback_limit, budget);
+        self.keep_erased = keep_erased;
+        // An option in xterm.js, which RIS leaves alone.
+        self.new_line_mode = new_line_mode;
         observer.dirty(0..self.rows);
     }
 
@@ -741,6 +774,22 @@ impl Engine {
         Screen {
             buffer: &self.primary_buffer,
         }
+    }
+
+    /// Of the active screen.
+    pub fn margins(&self) -> (usize, usize) {
+        (self.top_margin, self.bottom_margin)
+    }
+
+    pub fn scrollback_len(&self) -> usize {
+        self.primary_buffer.scrollback_len()
+    }
+
+    pub fn set_scrollback_limit(&mut self, limit: usize) {
+        self.scrollback_limit = Some(limit);
+        let trimmed = self.primary_buffer.set_scrollback_limit(limit);
+        let row = &mut self.primary_saved_cursor.cursor_row;
+        *row = row.saturating_sub(trimmed);
     }
 
     pub fn cursor_keys_app_mode(&self) -> bool {
@@ -758,8 +807,7 @@ impl Engine {
         }
 
         for saved in [&self.primary_saved_cursor, &self.alternate_saved_cursor] {
-            assert!(saved.cursor_col < self.cols);
-            assert!(saved.cursor_row < self.rows);
+            assert!(saved.cursor_col <= self.cols);
         }
 
         let buffers = std::iter::once(&self.primary_buffer).chain(
@@ -807,31 +855,29 @@ impl Engine {
         assert_eq!(self.cursor_keys_mode, other.cursor_keys_mode);
         assert_eq!(self.top_margin, other.top_margin);
         assert_eq!(self.bottom_margin, other.bottom_margin);
-        assert_eq!(self.primary_saved_cursor, other.primary_saved_cursor);
-        assert_eq!(self.alternate_saved_cursor, other.alternate_saved_cursor);
-
-        for (row, (left, right)) in self
-            .primary_buffer
-            .view()
-            .zip(other.primary_buffer.view())
-            .enumerate()
-        {
-            for (col, (a, b)) in left.cells().iter().zip(right.cells()).enumerate() {
-                assert_eq!(a, b, "primary cell ({col},{row})");
-            }
-            assert_eq!(
-                left.is_wrapped(),
-                right.is_wrapped(),
-                "primary wrap at row {row}"
-            );
+        assert_eq!(self.primary_layout, other.primary_layout);
+        for screen in [ScreenKind::Primary, ScreenKind::Alternate] {
+            assert_eq!(self.saved_cursor(screen), other.saved_cursor(screen));
         }
+
+        let primary_cursor = match self.active {
+            ScreenKind::Primary => (self.cursor.col, self.cursor.row),
+            ScreenKind::Alternate => self.primary_cursor,
+        };
+        assert_same_rows(
+            "primary",
+            &self.primary_buffer,
+            &other.primary_buffer,
+            primary_cursor,
+        );
 
         if self.active == ScreenKind::Alternate {
             assert_eq!(self.primary_cursor, other.primary_cursor);
-
-            assert_eq!(
-                self.active_buffer().view().collect::<Vec<_>>(),
-                other.active_buffer().view().collect::<Vec<_>>()
+            assert_same_rows(
+                "alternate",
+                self.active_buffer(),
+                other.active_buffer(),
+                (self.cursor.col, self.cursor.row),
             );
         }
     }
@@ -858,6 +904,44 @@ impl Engine {
             .flat_map(|line| line.dense_cells().iter())
     }
 
+    /// Copies what a dump cannot say: whether a mark that arrives next has a
+    /// glyph to join, where exactly the cursor was saved, whether the first row
+    /// continues one above the screen, and that the cell under a pending wrap
+    /// was erased since.
+    #[cfg(test)]
+    pub(crate) fn take_undumped(&mut self, other: &Self) {
+        self.preceding_print = other.preceding_print;
+        // A saved row can lie below a screen that got shorter, and a saved
+        // column past the last one.
+        self.primary_saved_cursor = other.primary_saved_cursor;
+        self.alternate_saved_cursor = other.alternate_saved_cursor;
+        self.primary_buffer
+            .set_incoming_wrap(0, other.primary_buffer.incoming_wrap(0));
+        if let (Some(buffer), Some(other)) = (&mut self.alternate_buffer, &other.alternate_buffer) {
+            buffer.set_incoming_wrap(0, other.incoming_wrap(0));
+        }
+        if self.erased_at_the_edge(other) {
+            let (row, last) = (self.cursor.row, self.cols - 1);
+            let cell = other.active_buffer()[row].cell_at(last);
+            self.active_buffer_mut()[row].fill(last..last + 1, cell);
+        }
+        let (col, row) = self.primary_cursor;
+        if self.active == ScreenKind::Alternate && col == self.cols {
+            let cell = other.primary_buffer[row].cell_at(col - 1);
+            self.primary_buffer[row].fill(col - 1..col, cell);
+        }
+    }
+
+    /// The cursor waits to wrap over a cell that is empty in `other`. A dump
+    /// can only get there with a printed space.
+    #[cfg(test)]
+    fn erased_at_the_edge(&self, other: &Self) -> bool {
+        self.cursor.col == self.cols
+            && other.active_buffer()[self.cursor.row]
+                .cell_at(self.cols - 1)
+                .is_empty()
+    }
+
     fn print(&mut self, mut ch: char, observer: &mut impl Effects) {
         if self
             .budget
@@ -871,7 +955,7 @@ impl Engine {
         let combining = crate::is_combining(ch);
         if combining && self.preceding_print && self.cursor.col > 0 {
             let row = self.cursor.row;
-            let mut col = self.cursor.col - usize::from(!self.printed_under_cursor);
+            let mut col = self.cursor.col - 1;
             if self.active_buffer()[row].cell_at(col).occupancy() == Occupancy::WideTail {
                 col -= 1;
             }
@@ -895,9 +979,13 @@ impl Engine {
             return;
         }
         self.preceding_print = !combining;
-        self.printed_under_cursor = false;
+        if combining && self.cursor.col >= self.cols {
+            // A mark on its own has no width, so it does not wrap; its cell
+            // would lie past the end of the row.
+            return;
+        }
         match self.try_print(ch) {
-            Some(width) => self.advance_cursor_after_print(width),
+            Some(width) => self.cursor.col += width,
 
             None if self.auto_wrap_mode => self.wrap_and_print_at_line_start(ch, observer),
 
@@ -915,20 +1003,12 @@ impl Engine {
         let pos = (self.cursor.col, self.cursor.row);
         let pen = self.pen;
 
-        if self.insert_mode {
-            self.active_buffer_mut().shift_right(pos, 1, pen);
+        let width = crate::cell_width(ch).max(1);
+        if self.insert_mode && !crate::is_combining(ch) && pos.0 + width <= self.cols {
+            self.active_buffer_mut().shift_right(pos, width, pen);
         }
 
         self.active_buffer_mut().print(pos, ch, pen)
-    }
-
-    fn advance_cursor_after_print(&mut self, width: usize) {
-        self.cursor.col += width;
-
-        if self.cursor.col == self.cols && !self.auto_wrap_mode {
-            self.cursor.col = self.cols - 1;
-            self.printed_under_cursor = true;
-        }
     }
 
     fn wrap_and_print_at_line_start(&mut self, ch: char, observer: &mut impl Effects) {
@@ -954,36 +1034,20 @@ impl Engine {
         } else if row < self.rows - 1 {
             self.active_buffer_mut().wrap_to_next_row(row);
             self.cursor.row += 1;
-        }
-
-        let pos = (0, self.cursor.row);
-
-        if let Some(width) = self.active_buffer_mut().print(pos, ch, pen) {
-            self.cursor.col = width;
         } else {
-            self.cursor.col = 0;
+            // Below the margins the last row continues on itself.
+            self.active_buffer_mut().set_incoming_wrap(row, true);
         }
+
+        self.cursor.col = 0;
+        self.cursor.col = self.try_print(ch).unwrap_or(0);
     }
 
+    /// Without autowrap a glyph takes the last column and the cursor stays
+    /// past it. A wide one does not fit there and is dropped.
     fn print_at_line_end(&mut self, ch: char) {
-        self.printed_under_cursor = true;
-        let row = self.cursor.row;
-        let pen = self.pen;
-
-        if self.cursor.col > 0 {
-            let col = self.cursor.col - 1;
-
-            let printed = self
-                .active_buffer_mut()
-                .print((col, row), ch, pen)
-                .is_some();
-
-            if !printed && col > 0 {
-                self.active_buffer_mut().print((col - 1, row), ch, pen);
-            }
-        }
-
         self.cursor.col = self.cols - 1;
+        self.cursor.col += self.try_print(ch).unwrap_or(0);
     }
 
     fn bs(&mut self, observer: &mut impl Effects) {
@@ -1021,7 +1085,13 @@ impl Engine {
     }
 
     fn lf(&mut self, observer: &mut impl Effects) {
+        let row = self.cursor.row;
         self.move_cursor_down_with_scroll(observer);
+        if self.cursor.row != row {
+            // An explicit line feed ends the line, as in xterm.js: text
+            // written over an old wrapped line is not part of it.
+            self.active_buffer_mut().unwrap_row(row);
+        }
         // LF cancels pending wrap even at the bottom margin, where the
         // cursor stays on its row and the buffer scrolls beneath it.
         self.cursor.col = if self.new_line_mode {
@@ -1043,9 +1113,14 @@ impl Engine {
         self.active_charset = 0;
     }
 
-    fn nel(&mut self, observer: &mut impl Effects) {
+    fn ind(&mut self, observer: &mut impl Effects) {
+        self.restrict_cursor();
         self.move_cursor_down_with_scroll(observer);
+    }
+
+    fn nel(&mut self, observer: &mut impl Effects) {
         self.cursor.col = 0;
+        self.ind(observer);
     }
 
     fn hts(&mut self) {
@@ -1053,6 +1128,7 @@ impl Engine {
     }
 
     fn ri(&mut self, observer: &mut impl Effects) {
+        self.restrict_cursor();
         if self.cursor.row == self.top_margin {
             self.scroll_down_in_region(1, observer);
         } else if self.cursor.row > 0 {
@@ -1073,7 +1149,9 @@ impl Engine {
     }
 
     fn decaln(&mut self, observer: &mut impl Effects) {
-        for row in 0..self.rows {
+        // In origin mode xterm.js starts at the top margin.
+        self.move_cursor_home();
+        for row in self.cursor.row..self.rows {
             if self
                 .budget
                 .as_ref()
@@ -1086,8 +1164,11 @@ impl Engine {
                     .print((col, row), '\u{45}', Pen::default());
             }
 
+            self.active_buffer_mut().disconnect_incoming_wrap(row);
             observer.dirty(row..row + 1);
         }
+        let last = self.rows - 1;
+        self.active_buffer_mut().unwrap_row(last);
     }
 
     fn gzd4(&mut self, charset: Charset) {
@@ -1099,21 +1180,13 @@ impl Engine {
     }
 
     fn ich(&mut self, n: u16, observer: &mut impl Effects) {
-        if self.cursor.col == self.cols {
-            self.cursor.col = self.cols - 1;
-        }
-
+        self.restrict_cursor();
         let n = as_usize(n, 1).min(self.cols - self.cursor.col);
-
-        let pos = (self.cursor.col, self.cursor.row);
-        let row = self.cursor.row;
+        let (col, row) = (self.cursor.col, self.cursor.row);
         let pen = self.pen;
 
-        self.active_buffer_mut().shift_right(pos, n, pen);
-
-        for col in pos.0..pos.0 + n {
-            self.active_buffer_mut().print((col, row), ' ', pen);
-        }
+        self.active_buffer_mut().shift_right((col, row), n, pen);
+        self.active_buffer_mut()[row].fill(col..col + n, Cell::blank(pen));
 
         observer.dirty(self.cursor.row..self.cursor.row + 1);
     }
@@ -1178,8 +1251,12 @@ impl Engine {
             }
 
             EdScope::All => {
-                if self.active == ScreenKind::Primary {
+                if self.active == ScreenKind::Primary && self.keep_erased {
+                    // The screen stays where it is; only its rows move.
+                    let base = self.primary_buffer.saved_row_base();
                     self.primary_buffer.scroll_out(&self.pen);
+                    self.primary_saved_cursor.cursor_row +=
+                        self.primary_buffer.saved_row_base() - base;
                 }
 
                 self.erase_at_cursor(EraseMode::WholeView);
@@ -1187,7 +1264,13 @@ impl Engine {
                 observer.dirty(0..self.rows);
             }
 
-            _ => {}
+            // The alternate screen has no scrollback, and the primary's is
+            // out of its reach.
+            EdScope::SavedLines => {
+                if self.active == ScreenKind::Primary {
+                    self.primary_buffer.clear_scrollback();
+                }
+            }
         }
     }
 
@@ -1212,40 +1295,39 @@ impl Engine {
     }
 
     fn il(&mut self, n: u16, observer: &mut impl Effects) {
-        let range = if self.cursor.row <= self.bottom_margin {
-            self.cursor.row..self.bottom_margin + 1
-        } else {
-            self.cursor.row..self.rows
-        };
-
+        self.restrict_cursor();
+        // Only between the margins, and the cursor goes to the first column.
+        if !(self.top_margin..=self.bottom_margin).contains(&self.cursor.row) {
+            return;
+        }
+        let range = self.cursor.row..self.bottom_margin + 1;
         let pen = self.pen;
 
         self.active_buffer_mut()
             .scroll_down(range.clone(), as_usize(n, 1), &pen);
+        self.cursor.col = 0;
 
         observer.dirty(range);
     }
 
     fn dl(&mut self, n: u16, observer: &mut impl Effects) {
-        let range = if self.cursor.row <= self.bottom_margin {
-            self.cursor.row..self.bottom_margin + 1
-        } else {
-            self.cursor.row..self.rows
-        };
-
+        self.restrict_cursor();
+        // Only between the margins, and the cursor goes to the first column.
+        if !(self.top_margin..=self.bottom_margin).contains(&self.cursor.row) {
+            return;
+        }
+        let range = self.cursor.row..self.bottom_margin + 1;
         let pen = self.pen;
 
         self.active_buffer_mut()
-            .scroll_up(range.clone(), as_usize(n, 1), &pen);
+            .delete_rows(range.clone(), as_usize(n, 1), &pen);
+        self.cursor.col = 0;
 
         observer.dirty(range);
     }
 
     fn dch(&mut self, n: u16, observer: &mut impl Effects) {
-        if self.cursor.col >= self.cols {
-            self.move_cursor_to_col(self.cols - 1);
-        }
-
+        self.restrict_cursor();
         let pos = (self.cursor.col, self.cursor.row);
         let pen = self.pen;
 
@@ -1255,7 +1337,11 @@ impl Engine {
     }
 
     fn su(&mut self, n: u16, observer: &mut impl Effects) {
-        self.scroll_up_in_region(as_usize(n, 1), observer);
+        let range = self.top_margin..self.bottom_margin + 1;
+        let pen = self.pen;
+        self.active_buffer_mut()
+            .delete_rows(range.clone(), as_usize(n, 1), &pen);
+        observer.dirty(range);
     }
 
     fn sd(&mut self, n: u16, observer: &mut impl Effects) {
@@ -1281,6 +1367,7 @@ impl Engine {
     fn ech(&mut self, n: u16, observer: &mut impl Effects) {
         let n = as_usize(n, 1);
 
+        self.restrict_cursor();
         self.erase_at_cursor(EraseMode::NextChars(n));
 
         observer.dirty(self.cursor.row..self.cursor.row + 1);
@@ -1290,8 +1377,9 @@ impl Engine {
         self.move_cursor_to_prev_tab(as_usize(n, 1));
     }
 
-    fn rep(&mut self, n: u16, observer: &mut impl Effects) {
-        if self.cursor.col > 0 {
+    fn rep(&mut self, n: u16, repeats: bool, observer: &mut impl Effects) {
+        // Only straight after a printed glyph; anything else ends the run.
+        if repeats && self.cursor.col > 0 {
             let n = as_usize(n, 1);
             let row = self.cursor.row;
             let mut col = self.cursor.col - 1;
@@ -1324,6 +1412,7 @@ impl Engine {
                 }
                 n -= 1 + self.repeat_in_row(n - 1);
             }
+            self.preceding_print = false;
         }
     }
 
@@ -1353,7 +1442,7 @@ impl Engine {
             line.print(col, glyph, *cell.pen());
         }
         line.fill(col..col + n, cell);
-        self.advance_cursor_after_print(n);
+        self.cursor.col += n;
         n
     }
 
@@ -1362,7 +1451,9 @@ impl Engine {
     }
 
     fn vpr(&mut self, n: u16) {
-        self.cursor_down(as_usize(n, 1));
+        // Unlike CUD it passes the bottom margin.
+        let row = self.cursor.row + as_usize(n, 1);
+        self.do_move_cursor_to_row(row.min(self.actual_bottom_margin()));
     }
 
     fn tbc(&mut self, scope: &TbcScope) {
@@ -1491,14 +1582,14 @@ impl Engine {
 
     fn decstbm(&mut self, top: u16, bottom: u16) {
         let top = as_usize(top, 1) - 1;
-        let bottom = as_usize(bottom, self.rows) - 1;
+        // A program that has not seen a resize yet still names the old bottom.
+        let bottom = as_usize(bottom, self.rows).min(self.rows) - 1;
 
-        if top < bottom && bottom < self.rows {
+        if top < bottom {
             self.top_margin = top;
             self.bottom_margin = bottom;
+            self.move_cursor_home();
         }
-
-        self.move_cursor_home();
     }
 
     fn scosc(&mut self) {
@@ -1602,8 +1693,8 @@ impl Engine {
     }
 
     pub fn emit_dump(&self, emit: impl FnMut(Function)) {
-        let primary_ctx = &self.primary_saved_cursor;
-        let alternate_ctx = &self.alternate_saved_cursor;
+        let primary_ctx = &self.saved_cursor(ScreenKind::Primary);
+        let alternate_ctx = &self.saved_cursor(ScreenKind::Alternate);
         // Switching into a fresh alternate buffer can leave its cursor just
         // past a genuinely empty last cell. Reprinting a space there would
         // change that cell; the switch itself restores the pending wrap.
@@ -1614,6 +1705,7 @@ impl Engine {
             && !self.origin_mode
             && self.top_margin == 0
             && self.bottom_margin == self.rows - 1
+            && self.tabs == Tabs::new(self.cols)
             && alternate_ctx.is_default()
             && self.active_buffer().view().all(|line| {
                 !line.is_wrapped()
@@ -1635,16 +1727,8 @@ impl Engine {
 
         // 2. setup tab stops
 
-        if self.tabs != Tabs::new(self.cols) {
-            // clear all tab stops
-            funs.push(Function::Ctc(CtcOp::ClearAll));
-
-            // set each tab stop
-            for t in &self.tabs {
-                funs.push(Function::Cha(as_u16(t + 1)));
-                funs.push(Function::Ctc(CtcOp::Set));
-            }
-        }
+        let primary_tabs = self.primary_layout.as_ref().map_or(&self.tabs, |l| &l.tabs);
+        dump_tabs(primary_tabs, self.cols, &mut funs);
 
         // 3. configure the primary saved cursor while its buffer is active
 
@@ -1653,7 +1737,16 @@ impl Engine {
         if self.active == ScreenKind::Alternate {
             let (col, row) = self.primary_cursor;
 
-            funs.push(Function::Cup(as_u16(row + 1), as_u16(col + 1)));
+            if let Some(layout) = &self.primary_layout {
+                dump_margins(
+                    layout.top_margin,
+                    layout.bottom_margin,
+                    self.rows,
+                    &mut funs,
+                );
+            }
+            let first = reprint_col(&self.primary_buffer, col, row);
+            funs.push(Function::Cup(as_u16(row + 1), as_u16(first + 1)));
             dump_pending_wrap(&self.primary_buffer, col, row, self.cols, &mut funs);
         }
 
@@ -1682,6 +1775,7 @@ impl Engine {
             } else {
                 dump_buffer(self.active_buffer(), &mut funs);
             }
+            dump_tabs(&self.tabs, self.cols, &mut funs);
         }
 
         // 5. configure the alternate saved cursor while its buffer is active
@@ -1705,52 +1799,21 @@ impl Engine {
         // 8. setup margins
 
         // Setting margins moves the cursor home, so restore its position afterward.
-        if self.top_margin > 0 || self.bottom_margin < self.rows - 1 {
-            funs.push(Function::Decstbm(
-                as_u16(self.top_margin + 1),
-                as_u16(self.bottom_margin + 1),
-            ));
-        }
+        dump_margins(self.top_margin, self.bottom_margin, self.rows, &mut funs);
 
         // 9. setup cursor
 
-        let col = self.cursor.col;
+        let col = reprint_col(self.active_buffer(), self.cursor.col, self.cursor.row);
         let mut row = self.cursor.row;
 
         if self.origin_mode {
             if row < self.top_margin || row > self.bottom_margin {
-                // CUP is constrained by origin mode. Restore the saved cursor,
-                // then use relative movement to reach a position outside the margins.
-
-                funs.push(Function::Scorc);
-
-                match col.cmp(&self.active_saved_cursor().cursor_col) {
-                    Ordering::Less => {
-                        let n = self.active_saved_cursor().cursor_col - col;
-                        funs.push(Function::Cub(as_u16(n)));
-                    }
-
-                    Ordering::Greater => {
-                        let n = col - self.active_saved_cursor().cursor_col;
-                        funs.push(Function::Cuf(as_u16(n)));
-                    }
-
-                    Ordering::Equal => (),
-                }
-
-                match row.cmp(&self.active_saved_cursor().cursor_row) {
-                    Ordering::Less => {
-                        let n = self.active_saved_cursor().cursor_row - row;
-                        funs.push(Function::Cuu(as_u16(n)));
-                    }
-
-                    Ordering::Greater => {
-                        let n = row - self.active_saved_cursor().cursor_row;
-                        funs.push(Function::Cud(as_u16(n)));
-                    }
-
-                    Ordering::Equal => (),
-                }
+                // Only a switch of screens leaves the cursor outside the
+                // margins, and only so can it get back there: the alternate
+                // screen has margins of its own and hands its cursor over.
+                funs.push(Function::Decset(DecModes::one(DecMode::AltScreenBuffer)));
+                funs.push(Function::Cup(as_u16(row + 1), as_u16(col + 1)));
+                funs.push(Function::Decrst(DecModes::one(DecMode::AltScreenBuffer)));
             } else {
                 row -= self.top_margin;
                 funs.push(Function::Cup(as_u16(row + 1), as_u16(col + 1)));
@@ -1890,6 +1953,51 @@ impl<F: FnMut(Function)> Extend<Function> for Dump<F> {
     }
 }
 
+fn dump_margins(top: usize, bottom: usize, rows: usize, funs: &mut Dump<impl FnMut(Function)>) {
+    if top > 0 || bottom < rows - 1 {
+        funs.push(Function::Decstbm(as_u16(top + 1), as_u16(bottom + 1)));
+    }
+}
+
+/// Moves the cursor when the stops are not the default ones.
+fn dump_tabs(tabs: &Tabs, cols: usize, funs: &mut Dump<impl FnMut(Function)>) {
+    if *tabs != Tabs::new(cols) {
+        funs.push(Function::Ctc(CtcOp::ClearAll));
+
+        for stop in tabs {
+            funs.push(Function::Cha(as_u16(stop + 1)));
+            funs.push(Function::Ctc(CtcOp::Set));
+        }
+    }
+}
+
+#[cfg(test)]
+fn assert_same_rows(screen: &str, a: &Buffer, b: &Buffer, cursor: (usize, usize)) {
+    for (row, (left, right)) in a.view().zip(b.view()).enumerate() {
+        for (col, (a, b)) in left.cells().iter().zip(right.cells()).enumerate() {
+            // A dump gets to a pending wrap only by printing a glyph, so a cell
+            // erased under one comes back as a space.
+            if (col + 1, row) == cursor && col + 1 == left.len() && a.is_empty() {
+                assert_eq!((b.char(), b.pen()), (' ', a.pen()));
+                continue;
+            }
+            assert_eq!(a, b, "{screen} cell ({col},{row})");
+        }
+        assert_eq!(
+            left.is_wrapped(),
+            right.is_wrapped(),
+            "{screen} wrap at row {row}"
+        );
+    }
+}
+
+/// The column to move to before `dump_pending_wrap` prints the last glyph again.
+fn reprint_col(buffer: &Buffer, col: usize, row: usize) -> usize {
+    let wide =
+        col == buffer.cols && buffer[row].cell_at(col - 1).occupancy() == Occupancy::WideTail;
+    if wide { col - 2 } else { col }
+}
+
 fn dump_pending_wrap(
     buffer: &Buffer,
     col: usize,
@@ -1911,7 +2019,6 @@ fn dump_pending_wrap(
     } else if occupancy == Occupancy::WideTail {
         let prev_cell = buffer[row].cell_at(cols - 2);
 
-        funs.push(Function::Cub(1));
         funs.push(to_sgr(prev_cell.pen()));
         funs.extend(prev_cell.chars().map(Function::Print));
     }
@@ -1955,9 +2062,11 @@ fn dump_buffer(buffer: &Buffer, funs: &mut Dump<impl FnMut(Function)>) {
 
     for (i, line) in buffer.view().take(cutoff).enumerate() {
         let line = line.expanded();
-        if i > 0 && buffer[i - 1].wrapped && !line.wrapped && line.is_blank() {
+        let empty = !line.wrapped && line.is_blank();
+        if i > 0 && buffer[i - 1].wrapped && (empty || crate::is_combining(line[0].char())) {
             // An erased continuation still participates in reverse wrap. CR/LF
-            // alone would cancel the pending wrap before entering this row.
+            // alone would cancel the pending wrap before entering this row,
+            // and a mark on its own does not wrap.
             if let Some(sgr) = to_sgr_diff(&pen, &Pen::default()) {
                 funs.push(sgr);
                 pen = Pen::default();
@@ -2002,7 +2111,7 @@ fn dump_buffer(buffer: &Buffer, funs: &mut Dump<impl FnMut(Function)>) {
     }
 }
 
-fn to_sgr_diff(from: &Pen, to: &Pen) -> Option<Function> {
+pub(crate) fn to_sgr_diff(from: &Pen, to: &Pen) -> Option<Function> {
     if from == to {
         return None;
     }
@@ -2124,7 +2233,7 @@ fn dump_cells(cells: &[Cell], funs: &mut Dump<impl FnMut(Function)>) {
     }
 }
 
-fn to_sgr(pen: &Pen) -> Function {
+pub(crate) fn to_sgr(pen: &Pen) -> Function {
     Function::Sgr(to_sgr_ops(pen))
 }
 
@@ -2169,7 +2278,7 @@ fn to_sgr_ops(pen: &Pen) -> SgrOps {
     ops
 }
 
-fn as_u16(value: usize) -> u16 {
+pub(crate) fn as_u16(value: usize) -> u16 {
     value
         .try_into()
         .expect("terminal dump parameter exceeds u16 range")
@@ -2205,15 +2314,17 @@ mod tests {
 
     #[test]
     fn primary_reflows_while_alternate_is_active() {
-        let mut terminal = Terminal::new(4, 2).unwrap();
-        terminal.feed(["abcd\x1b[H", "\x1b[?1047h"]);
+        let mut terminal = Terminal::with_scrollback(4, 2, None).unwrap();
+        terminal.feed(["abcd\r\n", "\x1b[?1047h"]);
         terminal.resize(2, 2);
         assert_eq!(terminal.size(), (2, 2));
-        assert_eq!(terminal.primary_screen().line(0).unwrap().text(), "ab");
-        assert_eq!(terminal.primary_screen().line(1).unwrap().text(), "cd");
+        assert_eq!(terminal.primary_screen().text(), ["abcd", ""]);
+        let rows = |screen: crate::Screen<'_>| -> Vec<_> {
+            screen.all_lines().map(crate::Line::text).collect()
+        };
+        assert_eq!(rows(terminal.primary_screen()), ["ab", "cd", "  "]);
         terminal.feed("\x1b[?1047l");
-        assert_eq!(terminal.screen().line(0).unwrap().text(), "ab");
-        assert_eq!(terminal.screen().line(1).unwrap().text(), "cd");
+        assert_eq!(rows(terminal.screen()), ["ab", "cd", "  "]);
     }
 
     #[test]
@@ -2349,7 +2460,8 @@ mod tests {
                 "ab漢漢漢漢漢漢\x1b[1;2H",
                 "漢漢漢\x1b[1;1H",
             ] {
-                for (cols, count) in [(10, 3), (10, 7), (10, 9), (10, 61), (10, 65_535), (7, 1000)] {
+                for (cols, count) in [(10, 3), (10, 7), (10, 9), (10, 61), (10, 65_535), (7, 1000)]
+                {
                     let mut repeated = Terminal::new(cols, 5).unwrap();
                     let mut printed = Terminal::new(cols, 5).unwrap();
                     repeated.feed([setup, glyph]);
@@ -3047,11 +3159,11 @@ mod tests {
 
         term.execute(Rep(3));
 
-        assert_eq!(text(&term), "AAAAA|\n");
+        assert_eq!(text(&term), "AA|\n"); // Only a glyph can be repeated.
 
         term.execute([Cuf(5), Rep(0)]);
 
-        assert_eq!(text(&term), "AAAAA      |\n");
+        assert_eq!(text(&term), "AA     |\n");
     }
 
     #[test]
@@ -3064,12 +3176,13 @@ mod tests {
     }
 
     #[test]
-    fn execute_rep_after_moving_into_wide_char_tail() {
+    fn execute_rep_after_moving_the_cursor_does_nothing() {
         let mut term = build_term(20, 2, 0, 0, "");
 
         term.execute([Print('ハ'), Cub(1), Rep(3)]);
 
-        assert_eq!(text(&term), " ハハハ|\n");
+        assert_eq!(term.cursor().position().unwrap(), (1, 0));
+        assert_eq!(term.screen().line(0).unwrap().text().trim_end(), "ハ");
     }
 
     #[test]
@@ -3157,17 +3270,17 @@ mod tests {
 
         term.execute(Il(0));
 
-        assert_eq!(text(&term), "abcd\n  |\nefgh\nij");
-        assert_eq!(wrapped(&term), vec![false, false, true, false]);
+        assert_eq!(text(&term), "abcd\n|\nefgh\nij");
+        assert_eq!(wrapped(&term), vec![false, true, true, false]);
 
         term.execute([Cuu(1), Il(0)]);
 
-        assert_eq!(text(&term), "  |\nabcd\n\nefgh");
-        assert_eq!(wrapped(&term), vec![false, false, false, false]);
+        assert_eq!(text(&term), "|\nabcd\n\nefgh");
+        assert_eq!(wrapped(&term), vec![false, false, true, false]);
 
         term.execute([Cud(3), Il(100)]);
 
-        assert_eq!(text(&term), "\nabcd\n\n  |");
+        assert_eq!(text(&term), "\nabcd\n\n|");
     }
 
     #[test]
@@ -3177,16 +3290,16 @@ mod tests {
         term.feed("abcdefghijklmn");
         term.execute([Cuu(2), Dl(0)]);
 
-        assert_eq!(text(&term), "abcd\nij|kl\nmn\n");
-        assert_eq!(wrapped(&term), vec![false, true, false, false]);
+        assert_eq!(text(&term), "abcd\n|ijkl\nmn\n");
+        assert_eq!(wrapped(&term), vec![true, true, false, false]);
 
         let mut term = Terminal::with_scrollback(4, 4, None).unwrap();
 
         term.feed("abcdefghijklmn");
         term.execute([Decstbm(1, 2), Cup(4, 1), Dl(0)]);
 
-        assert_eq!(text(&term), "abcd\nefgh\nijkl\n|");
-        assert_eq!(wrapped(&term), vec![true, true, false, false]);
+        assert_eq!(text(&term), "abcd\nefgh\nijkl\n|mn");
+        assert_eq!(wrapped(&term), vec![true, true, true, false]);
     }
 
     #[test]
@@ -3295,7 +3408,7 @@ mod tests {
         term.execute(Dch(0));
 
         assert_eq!(text(&term), "abc|efgh\nijkl");
-        assert_eq!(wrapped(&term), vec![false, false]);
+        assert_eq!(wrapped(&term), vec![true, false]);
 
         term.execute(Dch(2));
 
@@ -3348,7 +3461,7 @@ mod tests {
     }
 
     #[test]
-    fn execute_sc_rc_restores_pen_and_modes() {
+    fn execute_sc_rc_restores_pen_and_position_but_no_modes() {
         fn assert_save_restore(save: Function, restore: Function) {
             let mut term = Engine::new((4, 4), None);
 
@@ -3370,8 +3483,8 @@ mod tests {
 
             assert_eq!(term.cursor().position().unwrap(), (2, 2));
             assert_eq!(term.pen.intensity, Intensity::Bold);
-            assert!(term.origin_mode);
-            assert!(!term.auto_wrap_mode);
+            assert!(!term.origin_mode);
+            assert!(term.auto_wrap_mode);
         }
 
         assert_save_restore(Decsc, Decrc);
@@ -3397,7 +3510,7 @@ mod tests {
         term.execute(Decrst(dec_modes([DecMode::AutoWrap])));
         term.feed("abcdef");
 
-        assert_eq!(text(&term), "abc|f\n\n\n");
+        assert_eq!(text(&term), "abcf|\n\n\n");
     }
 
     #[test]
@@ -3467,7 +3580,7 @@ mod tests {
             }
 
             terminal.execute([Decstbm(2, 4), Cup(4, 1)]);
-            terminal.feed("ABCDE");
+            terminal.feed("ABCDE\x1b[H"); // Off the line, or it is not reflowed.
             let mut restored = Terminal::new(4, 5).unwrap();
             restored.feed(terminal.dump());
             terminal.engine.assert_dump_equivalent(&restored.engine);
@@ -3493,26 +3606,26 @@ mod tests {
     }
 
     #[test]
-    fn autowrap_scroll_breaks_only_the_displaced_upper_connection() {
+    fn autowrap_scroll_carries_wrap_connections() {
         let mut terminal = Terminal::new(4, 5).unwrap();
         terminal.feed("abcdefghijklmnopq");
         terminal.execute([Decstbm(2, 4), Cup(4, 1)]);
         terminal.feed("ABCD");
         terminal.execute(Rep(1));
-        assert_eq!(wrapped(&terminal), [false, true, true, false, false]);
-        assert_eq!(terminal.screen().text(), ["abcd", "ijklABCDD", "q"]);
+        assert_eq!(wrapped(&terminal), [true, true, true, true, false]);
+        assert_eq!(terminal.screen().text(), ["abcdijklABCDD   q"]);
         assert_eq!(terminal.cursor().position(), Some((1, 3)));
     }
 
     #[test]
-    fn ordinary_scrolling_breaks_displaced_wrap_connections() {
+    fn ordinary_scrolling_carries_wrap_connections() {
         for (function, top, row) in [(Su(1), 2, 1), (Dl(1), 1, 2), (Lf, 2, 4), (Nel, 2, 4)] {
             let mut terminal = Terminal::new(4, 5).unwrap();
             terminal.feed("abcdefghijklmnopq");
             terminal.execute([Decstbm(top, 4), Cup(row, 1)]);
             terminal.execute(function);
-            assert_eq!(wrapped(&terminal), [false, true, false, false, false]);
-            assert_eq!(terminal.screen().text(), ["abcd", "ijklmnop", "", "q"]);
+            assert_eq!(wrapped(&terminal), [true, true, false, true, false]);
+            assert_eq!(terminal.screen().text(), ["abcdijklmnop", "    q"]);
             assert_eq!(terminal.cursor().position(), Some((0, row as usize - 1)));
         }
     }
@@ -3526,16 +3639,16 @@ mod tests {
             terminal.execute(Cup(3, 4));
             terminal.feed("界");
             terminal.engine.verify();
-            let expected = "abc 界";
             assert_eq!(wrapped(&terminal), [false, true, false, false]);
-            assert_eq!(terminal.screen().text(), ["", expected, ""]);
+            assert_eq!(terminal.screen().text(), ["", "abc 界", ""]);
             assert_eq!(terminal.cursor().position(), Some((2, 2)));
+            terminal.feed("\x1b[H"); // Off the line, or it is not reflowed.
             terminal.resize(8, 4);
             terminal.engine.verify();
 
             assert_eq!(
                 terminal.screen().line(1).unwrap().text().trim_end(),
-                expected
+                "abc界" // The cell the wrap left empty is not part of the line.
             );
         }
     }
@@ -3632,8 +3745,8 @@ mod tests {
         term.feed("Aハz");
         term.execute([Cub(1), Print('界')]);
 
-        assert_eq!(term.cursor().position().unwrap(), (3, 0));
-        assert_eq!(text(&term), "A |界\n");
+        assert_eq!(term.cursor().position().unwrap(), (4, 0));
+        assert_eq!(text(&term), "A 界|\n");
         assert_eq!(wrapped(&term), vec![false, false]);
 
         let row0 = term.screen().line(0).unwrap();
@@ -3693,10 +3806,14 @@ mod tests {
 
         let mut term = Terminal::with_scrollback(4, 6, None).unwrap();
         term.feed("aa\r\nbb\r\ncc\r\ndd\r\nee\r\nff");
-        term.execute([sgr(SetBoldIntensity), Su(2)]);
+        term.feed("\x1b[1;41m");
+        term.execute(Su(2));
         assert_eq!(text(&term), "cc\ndd\nee\nff\n\n  |");
 
-        assert!(term.screen().line(5).unwrap()[0].pen().is_bold());
+        // New rows have the pen's background and nothing else.
+        let pen = *term.screen().line(5).unwrap()[0].pen();
+        assert_eq!(pen.background(), Some(crate::Color::Indexed(1)));
+        assert!(!pen.is_bold());
 
         let mut term = Terminal::with_scrollback(4, 6, None).unwrap();
 
@@ -3745,10 +3862,7 @@ mod tests {
 
         assert_eq!(text(&term), "|aaaa\n\n\naa\nbbbb\ncc");
 
-        assert_eq!(
-            wrapped(&term),
-            vec![false, false, false, false, false, false]
-        );
+        assert_eq!(wrapped(&term), vec![false, false, true, false, true, false]);
     }
 
     #[test]
@@ -3777,8 +3891,8 @@ mod tests {
         term.feed("ab\r\nc");
         term.execute([Cup(2, 3), Decaln]);
 
-        assert_eq!(term.cursor().position().unwrap(), (2, 1));
-        assert_eq!(text(&term), "EEEE\nEE|EE");
+        assert_eq!(term.cursor().position().unwrap(), (0, 0));
+        assert_eq!(text(&term), "|EEEE\nEEEE");
     }
 
     #[test]
@@ -3802,14 +3916,21 @@ mod tests {
         assert_eq!(text(&term), "000000\n111111\n222222\n333333\n444444\n555|");
         assert_eq!(wrapped(&term), vec![true, true, true, true, true, false]);
 
+        // The cursor's own line stays as it is.
         term.resize(7, 6);
 
-        assert_eq!(text(&term), "0000001\n1111122\n2222333\n3334444\n44555|\n");
+        assert_eq!(text(&term), "000000\n111111\n222222\n333333\n444444\n555|");
+
+        let mut term = Terminal::with_scrollback(6, 6, None).unwrap();
+        term.feed("000000111111222222333333444444555\r\n");
+        term.resize(7, 6);
+
+        assert_eq!(text(&term), "0000001\n1111122\n2222333\n3334444\n44555\n|");
         assert_eq!(wrapped(&term), vec![true, true, true, true, false, false]);
 
         term.resize(15, 6);
 
-        assert_eq!(text(&term), "000000111111222\n222333333444444\n555|\n\n\n");
+        assert_eq!(text(&term), "000000111111222\n222333333444444\n555\n|\n\n");
         assert_eq!(wrapped(&term), vec![true, true, false, false, false, false]);
 
         let mut term = Terminal::with_scrollback(4, 3, None).unwrap();
@@ -3847,25 +3968,26 @@ mod tests {
 
         term.resize(4, 2);
 
-        assert_eq!(text(&term), "abcd\nef|");
-        assert_eq!(wrapped(&term), vec![true, false]);
+        // The cursor's own line is cut instead, for the program to redraw.
+        assert_eq!(text(&term), "\nabc|d");
+        assert_eq!(wrapped(&term), vec![false, false]);
 
         let mut term = Terminal::with_scrollback(15, 6, None).unwrap();
 
-        term.feed("000000111111222222333333444444555");
+        term.feed("000000111111222222333333444444555\r\n");
 
-        assert_eq!(text(&term), "000000111111222\n222333333444444\n555|\n\n\n");
+        assert_eq!(text(&term), "000000111111222\n222333333444444\n555\n|\n\n");
         assert_eq!(wrapped(&term), vec![true, true, false, false, false, false]);
 
         term.resize(7, 6);
 
-        assert_eq!(text(&term), "2222333\n3334444\n44555|\n\n\n");
-        assert_eq!(wrapped(&term), vec![true, true, false, false, false, false]);
+        assert_eq!(text(&term), "0000001\n1111122\n2222333\n3334444\n44555\n|");
+        assert_eq!(wrapped(&term), vec![true, true, true, true, false, false]);
 
         term.resize(6, 6);
 
-        assert_eq!(text(&term), "333333\n444444\n555|\n\n\n");
-        assert_eq!(wrapped(&term), vec![true, true, false, false, false, false]);
+        assert_eq!(text(&term), "111111\n222222\n333333\n444444\n555\n|");
+        assert_eq!(wrapped(&term), vec![true, true, true, true, false, false]);
     }
 
     #[test]
@@ -3885,25 +4007,25 @@ mod tests {
 
         term.resize(4, 5);
 
-        assert_eq!(text(&term), "qrst\nuw\nAAAB\nBBB|B\n");
+        assert_eq!(text(&term), "ijkl\nmnop\nqrst\nuw\nAAA|B");
 
         term.feed("\rCCC");
 
-        assert_eq!(text(&term), "qrst\nuw\nAAAB\nCCC|B\n");
+        assert_eq!(text(&term), "ijkl\nmnop\nqrst\nuw\nCCC|B");
         assert_eq!(wrapped(&term), vec![true, false, true, false, false]);
 
         term.resize(3, 5);
 
-        assert_eq!(text(&term), "tuw\nAAA\nBCC\nC|B\n");
+        assert_eq!(text(&term), "lmn\nop\nqrs\ntuw\nCC|C");
 
         term.resize(5, 5);
 
-        assert_eq!(text(&term), "qrstu\nw\nAAABC\nCC|B\n");
+        assert_eq!(text(&term), "ijklm\nnop\nqrstu\nw\nCC|C");
 
         term.feed("DDD");
         term.resize(6, 5);
 
-        assert_eq!(text(&term), "op\nqrstuw\nAAABCC\nCDDD|\n");
+        assert_eq!(text(&term), "gh\nijklmn\nop\nqrstuw\nCCDDD|");
     }
 
     #[test]
@@ -3950,8 +4072,8 @@ mod tests {
 
         term.execute(Decrst(dec_modes([DecMode::SaveCursorAltScreenBuffer])));
 
-        // The saved cursor was clamped by each intermediate resize.
-        assert_eq!(text(&term), "bbb\nc|\nddd");
+        // The saved cursor comes back to its text; its column was clamped.
+        assert_eq!(text(&term), "bbb\nc\nd|d");
     }
 
     #[test]
@@ -4081,9 +4203,9 @@ mod tests {
         assert!(term.cursor.visible);
         assert!(!term.insert_mode);
         assert!(!term.origin_mode);
-        assert!(!term.auto_wrap_mode);
+        assert!(term.auto_wrap_mode);
         assert!(term.new_line_mode);
-        assert!(term.cursor_keys_app_mode());
+        assert!(!term.cursor_keys_app_mode());
         assert_eq!(term.top_margin, 0);
         assert_eq!(term.bottom_margin, 2);
         assert_eq!(term.charsets, [Charset::Ascii, Charset::Ascii]);

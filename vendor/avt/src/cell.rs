@@ -307,7 +307,10 @@ impl Cell {
         Cell(ch, occupancy, pen, 0)
     }
 
+    /// An erased cell. As in xterm.js it has the pen's background, not its
+    /// other attributes: inverse or underline would show without a glyph.
     pub(crate) fn blank(pen: Pen) -> Self {
+        let pen = pen.background_only();
         Self::new('\0', Occupancy::Single, pen)
     }
 
@@ -346,6 +349,11 @@ impl Cell {
     /// Adds a combining mark. Two or more marks live in `overflow`, the store
     /// of this cell's terminal.
     pub(crate) fn combine(&mut self, ch: char, overflow: &mut Overflow) -> Combined {
+        if self.is_empty() {
+            // Nothing to join: the mark becomes the glyph.
+            self.0 = ch;
+            return Combined::Kept;
+        }
         if self.3 == 0 {
             self.3 = u32::from(ch);
             return Combined::Kept;
