@@ -22,8 +22,12 @@ export class FakeObservedAgents implements ObservedAgentSource {
     return () => this.#listeners.delete(listener);
   };
 
-  /** An upsert replaces a row of a lower revision or adds one; a removal drops it. */
+  /**
+   * An upsert replaces a row of a lower revision or adds one; a removal
+   * drops it. A badge is a pane's, not a run's: the rows stay.
+   */
   apply(change: ObservedAgentChangeView): void {
+    if (change.kind === "badge") return;
     const id = change.kind === "upsert" ? change.row.observationId : change.observationId;
     const at = this.#rows.findIndex((row) => row.observationId === id);
     if (change.kind === "removed") {

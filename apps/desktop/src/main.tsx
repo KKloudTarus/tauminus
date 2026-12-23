@@ -36,6 +36,7 @@ import {
   projectsClient,
   recentsClient,
   hostDependenciesClient,
+  observedSessionsClient,
   preflightClient,
   zmodemClient,
   recordingsClient,
@@ -81,6 +82,7 @@ const storage = await openSettingsStorage(safeLocalStorage(), settingsStore);
 
 // Created outside React so StrictMode's double mount cannot open or close sessions.
 const inspector = new InspectorStore(await inspectorClient(), await gitClient());
+const observedAgents = await observedAgentsSource();
 const shell: Workbench = new Workbench({
   sessions: await sessionClient(),
   listCompletionDirectory: inspector.client.list,
@@ -92,7 +94,8 @@ const shell: Workbench = new Workbench({
   cloudMachines: await cloudMachinesClient(),
   hostLinks: await hostLinksClient(),
   agentSessions: await agentsClient(),
-  observedAgents: await observedAgentsSource(),
+  observedSessions: await observedSessionsClient(),
+  ...(observedAgents ? { observedAgents } : {}),
   vault: await vaultClient(),
   history: await historyClient(),
   commandOutputs: await commandOutputsClient(),

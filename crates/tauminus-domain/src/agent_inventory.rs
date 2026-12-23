@@ -416,7 +416,16 @@ fn identify<'a>(
                 // The Nix store, or a keg under a prefix the check does not trust: the
                 // store manages the copy, and its source is not known.
                 None if store_managed(target) => (Fact::Unknown, None),
-                None => npm_source(product, target, best.package.as_ref()),
+                // A WinGet package's own folder holding the entry point
+                // names its package as the source.
+                None => install_path(target, &[product])
+                    .filter(|(_, source, _)| {
+                        matches!(source, Fact::Known(InstallSource::WinGet(_)))
+                    })
+                    .map_or_else(
+                        || npm_source(product, target, best.package.as_ref()),
+                        |(_, source, version)| (source, version),
+                    ),
             };
             return (confirmed(product, Evidence::EntryPoint), source, version);
         }
@@ -798,7 +807,10 @@ fn normal(path: &str, family: OsFamily) -> String {
     out
 }
 
-fn same_path(a: &str, b: &str, family: OsFamily) -> bool {
+/// Whether two spellings name the same path on `family`, as the inventory
+/// groups them: separators and case on Windows, doubled separators on both.
+#[must_use]
+pub fn same_path(a: &str, b: &str, family: OsFamily) -> bool {
     normal(a, family) == normal(b, family)
 }
 

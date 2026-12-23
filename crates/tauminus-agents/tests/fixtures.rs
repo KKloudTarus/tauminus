@@ -16,12 +16,14 @@ use std::time::{Duration, Instant};
 use tauminus_agents::pane::{PaneScreen, Sequence};
 use tauminus_agents::rules::{MAX_ROWS, Verdict};
 use tauminus_agents::{RuleBook, Screen, Tail};
+use tauminus_app::observer::Observations;
+use tauminus_app::observer::fake::{FakeProducer, status};
 use tauminus_app::ports::PaneSignal;
 use tauminus_domain::agent_gate::{Refusal, check};
 use tauminus_domain::agent_status::{
     Activity, AgentState, Evidence, HostTime, InputKind, ScreenReport,
 };
-use tauminus_domain::osc_status::StatusState;
+use tauminus_domain::osc_status::{OscScanner, OscSignal, StatusState};
 use tauminus_domain::{HostRef, TerminalSize};
 
 const PERMISSION: ScreenReport = ScreenReport::NeedsInput(Some(InputKind::Permission));
@@ -678,5 +680,129 @@ fn a_genuine_osc_7501_report_with_no_prompt_still_sets_the_status() {
         let state = applied(AgentState::launched(HostTime(0)), &out);
         assert_eq!(state.activity(), Activity::Idle, "{agent}");
         assert_eq!(check(&state), Err(Refusal::Advisory), "{agent}");
+    }
+}
+
+/// What Claude Code and Codex wrote from start to Ctrl+C with no prompt sent
+/// (#1049): `no-prompt-<version>-<os>.bin`, from a `ConPTY` pane on Windows 11
+/// and a `script` pty on Linux, with user and temporary paths rewritten. And
+/// what Claude Code wrote through short prompts in the default permission
+/// mode, `prompts-<version>-<os>.bin`: folder trust, an answer, a write it
+/// asked permission for and was refused, and a task interrupted with Escape.
+/// Through all of them it only sets a spinner title (OSC 0).
+/// Claude asks `OSC 7501 ; ?` on both systems; neither answers, sets the title
+/// (OSC 0), prints a link (OSC 8) or asks for colours (OSC 10, 11) with a
+/// status report. Read whole and in every split, none of it is evidence, and
+/// a run the observer found keeps an Unknown activity.
+#[test]
+fn a_status_query_titles_and_links_with_no_prompt_are_no_evidence() {
+    let captures = [
+        ("claude-code", "no-prompt-2.1.355-windows.bin"),
+        ("claude-code", "no-prompt-2.1.355-linux.bin"),
+        ("claude-code", "prompts-2.1.355-windows.bin"),
+        ("codex", "no-prompt-0.179.0-windows.bin"),
+        ("codex", "no-prompt-0.154.0-linux.bin"),
+    ];
+    let size = TerminalSize::new(80, 24).unwrap();
+    for (agent, file) in captures {
+        let stream = std::fs::read(dir(agent).join(file)).unwrap();
+        if agent == "claude-code" {
+            let query = b"\x1b]7501;?";
+            assert!(
+                stream.windows(query.len()).any(|w| w == query),
+                "{file}: the capture no longer holds the query it proves"
+            );
+        }
+        for chunk in [stream.len(), 1, 2, 3, 7, 64] {
+            let mut pane = PaneScreen::new(size, agent, Arc::new(Sequence::new(1)));
+            let mut out = Vec::new();
+            for part in stream.chunks(chunk) {
+                pane.feed(part, HostTime(1), &mut out);
+            }
+            assert!(out.is_empty(), "{file} in {chunk}-byte chunks: {out:?}");
+            let state = applied(AgentState::discovered(HostTime(0)), &out);
+            assert_eq!(state.activity(), Activity::Unknown, "{file}");
+
+            // The same bytes from a pane the observer found the agent in.
+            let producer = FakeProducer::new();
+            let generation = producer.attach(1);
+            producer.found(1, generation, agent, 7).unwrap();
+            let mut scanner = OscScanner::new();
+            let mut seq = 0;
+            for part in stream.chunks(chunk) {
+                for signal in scanner.feed(part) {
+                    if let OscSignal::Status(report) = signal {
+                        seq += 1;
+                        producer
+                            .status_report(1, generation, 7, &report, seq)
+                            .unwrap();
+                    }
+                }
+            }
+            assert_eq!(seq, 0, "{file}: no status report");
+            let rows = producer.hub.snapshot().rows;
+            assert_eq!(rows[0].status, status(agent), "{file}");
+        }
+    }
+}
+
+/// What Codex 0.180.0 wrote on Windows 11 through short prompts (#1049),
+/// `prompts-0.180.0-windows.bin`: an answer, a command its automatic review
+/// refused, and a task interrupted with Escape. Each turn is reported with
+/// OSC 7501 of the root record: working, then done and idle, and an
+/// interrupted turn goes from working straight to idle. Read whole and in
+/// every split it gives the same reports, and a run the observer found
+/// follows them.
+#[test]
+fn codex_reports_each_turn_with_osc_7501() {
+    let stream = std::fs::read(dir("codex").join("prompts-0.180.0-windows.bin")).unwrap();
+    let want = [
+        StatusState::Idle,
+        StatusState::Working,
+        StatusState::Done,
+        StatusState::Idle,
+        StatusState::Working,
+        StatusState::Done,
+        StatusState::Idle,
+        StatusState::Working,
+        StatusState::Idle,
+        StatusState::Clear,
+    ];
+    for chunk in [stream.len(), 1, 2, 3, 7, 64] {
+        let mut scanner = OscScanner::new();
+        let mut reports = Vec::new();
+        for part in stream.chunks(chunk) {
+            for signal in scanner.feed(part) {
+                if let OscSignal::Status(report) = signal {
+                    reports.push(report);
+                }
+            }
+        }
+        let states: Vec<_> = reports.iter().map(|r| r.state).collect();
+        assert_eq!(states, want, "{chunk}-byte chunks");
+        // Every one but the release names Codex and no child record.
+        for report in &reports[..reports.len() - 1] {
+            assert_eq!(report.app.as_deref(), Some("codex"), "{report:?}");
+            assert_eq!(report.id, None, "{report:?}");
+        }
+
+        // An observed run follows them: working while a turn runs.
+        let producer = FakeProducer::new();
+        let generation = producer.attach(1);
+        producer.found(1, generation, "codex", 7).unwrap();
+        let mut seen = Vec::new();
+        for (seq, report) in (1..).zip(&reports) {
+            producer
+                .status_report(1, generation, 7, report, seq)
+                .unwrap();
+            seen.push(producer.hub.snapshot().rows[0].status.activity);
+        }
+        assert_eq!(seen[1], Activity::Working, "{seen:?}");
+        assert_eq!(seen[7], Activity::Working, "{seen:?}");
+        assert_ne!(
+            seen[8],
+            Activity::Working,
+            "an interrupted turn ends: {seen:?}"
+        );
     }
 }

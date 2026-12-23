@@ -32,6 +32,8 @@
 use crate::agent_launch::AgentCli;
 use crate::agent_status::Source;
 
+pub mod evidence;
+
 /// One agent CLI product. The order is the catalog's: the first batch, then
 /// the two expansion batches of epic #1042.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -119,8 +121,8 @@ pub enum EntryKind {
 /// A file a product's install places, as a trailing path with `/`
 /// separators, matched on whole components. A [`VERSION`] component
 /// stands for one release version, as the vendor's own installer names a
-/// file after it; such an entry point implies the product's
-/// [`InstallSource::Vendor`] install.
+/// file after it, and a [`RELEASE`] component for one release folder; such
+/// an entry point implies the product's [`InstallSource::Vendor`] install.
 ///
 /// A match says the file lies where the product's install puts it, no
 /// more: how strong that is depends on the entry (a `bin/hermes` match
@@ -137,23 +139,34 @@ pub struct EntryPoint {
 /// each release.
 pub const VERSION: &str = "{version}";
 
+/// A path component naming one release folder of a vendor installer,
+/// whatever it holds besides the version: `0.154.0-x86_64-unknown-linux-musl`.
+/// Any name that is not hidden.
+pub const RELEASE: &str = "{release}";
+
 impl EntryPoint {
     /// Whether `path` ends with this entry point on a component boundary.
     /// Separators may be `/` or `\`; case matters. O(n).
     #[must_use]
     pub fn matches(&self, path: &str) -> bool {
-        self.captures(path).is_some()
+        self.captures(path, false).is_some()
+    }
+
+    /// [`Self::matches`] with ASCII case ignored, as Windows paths are. O(n).
+    #[must_use]
+    pub fn matches_ignoring_case(&self, path: &str) -> bool {
+        self.captures(path, true).is_some()
     }
 
     /// The release version a [`VERSION`] component of this entry point
     /// matched in `path`, when it has one and `path` matches. O(n).
     #[must_use]
     pub fn version<'a>(&self, path: &'a str) -> Option<&'a str> {
-        self.captures(path)?.version
+        self.captures(path, false)?.version
     }
 
     /// `Some` when `path` matches, with what a [`VERSION`] component held.
-    fn captures<'a>(&self, path: &'a str) -> Option<Captured<'a>> {
+    fn captures<'a>(&self, path: &'a str, fold: bool) -> Option<Captured<'a>> {
         let mut have = path.rsplit(['/', '\\']);
         let mut version = None;
         for want in self.path.rsplit('/') {
@@ -161,7 +174,9 @@ impl EntryPoint {
             if want == VERSION {
                 release(part).then_some(())?;
                 version = Some(part);
-            } else if part != want {
+            } else if want == RELEASE {
+                (!part.is_empty() && !part.starts_with('.')).then_some(())?;
+            } else if !(part == want || fold && part.eq_ignore_ascii_case(want)) {
                 return None;
             }
         }
@@ -489,6 +504,23 @@ pub fn candidates_on(command: &str, platform: Platform) -> impl Iterator<Item = 
 /// `bin/hermes` is not Hermes, and neither is a product whose entry points
 /// are unknown. O(n) in the catalog's entry points times the path length.
 pub fn by_entry_point(path: &str, runner: EntryKind) -> impl Iterator<Item = AgentProduct> + '_ {
+    entry_point_products(path, runner, EntryPoint::matches)
+}
+
+/// [`by_entry_point`] with ASCII case ignored, for Windows paths. O(c·n)
+/// for c catalog entry points and a path of n bytes.
+pub fn by_entry_point_ignoring_case(
+    path: &str,
+    runner: EntryKind,
+) -> impl Iterator<Item = AgentProduct> + '_ {
+    entry_point_products(path, runner, EntryPoint::matches_ignoring_case)
+}
+
+fn entry_point_products(
+    path: &str,
+    runner: EntryKind,
+    matches: fn(&EntryPoint, &str) -> bool,
+) -> impl Iterator<Item = AgentProduct> + '_ {
     CATALOG
         .iter()
         .filter(move |profile| {
@@ -497,7 +529,7 @@ pub fn by_entry_point(path: &str, runner: EntryKind) -> impl Iterator<Item = Age
                 .known()
                 .unwrap_or_default()
                 .iter()
-                .any(|e| e.kind == runner && e.matches(path))
+                .any(|e| e.kind == runner && matches(e, path))
         })
         .map(|profile| profile.product)
 }
@@ -666,6 +698,8 @@ static CATALOG: [Profile; 18] = [
             node("node_modules/@anthropic-ai/claude-code/cli.js"),
             native("node_modules/@anthropic-ai/claude-code/bin/claude.exe"),
             native(".local/share/claude/versions/{version}"),
+            // The Linux x64 package's binary (`npm pack`, 2.1.355).
+            native("node_modules/@anthropic-ai/claude-code-linux-x64/claude"),
         ]),
         installs: &[
             vendor(Fact::Known(Channel::SelfUpdate)),
@@ -692,13 +726,33 @@ static CATALOG: [Profile; 18] = [
     },
     // https://github.com/openai/codex: install script (no self-update
     // documented), npm, Homebrew cask `codex`; macOS, Linux and Windows.
-    // npm `bin`: `bin/codex.js` from 0.1.2504211509.
+    // npm `bin`: `bin/codex.js` from 0.1.2504211509. It starts the native
+    // `vendor/<target>/bin/codex.exe` of the platform package npm installs
+    // beside it (`@openai/codex-win32-x64` in 0.179.0), or of its own
+    // `vendor` folder when there is none (`bin/codex.js`,
+    // `findCodexExecutable`).
     Profile {
         product: AgentProduct::Codex,
         id: "codex",
         name: "Codex",
         aliases: &[primary("codex")],
-        entry_points: Fact::Known(&[node("node_modules/@openai/codex/bin/codex.js")]),
+        entry_points: Fact::Known(&[
+            node("node_modules/@openai/codex/bin/codex.js"),
+            native(
+                "node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe",
+            ),
+            native(
+                "node_modules/@openai/codex-win32-arm64/vendor/aarch64-pc-windows-msvc/bin/codex.exe",
+            ),
+            native("node_modules/@openai/codex/vendor/x86_64-pc-windows-msvc/bin/codex.exe"),
+            native("node_modules/@openai/codex/vendor/aarch64-pc-windows-msvc/bin/codex.exe"),
+            // The standalone installer's release (Linux, 0.154.0).
+            native(".codex/packages/standalone/releases/{release}/bin/codex"),
+            // The Linux x64 package's binary (`npm pack`, 0.154.0).
+            native(
+                "node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex",
+            ),
+        ]),
         installs: &[vendor(Fact::Unknown), npm("@openai/codex"), cask("codex")],
         platforms: ALL_THREE,
         status: Fact::Known(&[Source::Screen, Source::Osc7501]),
@@ -891,6 +945,8 @@ static CATALOG: [Profile; 18] = [
             launcher("AppData/Local/cursor-agent/cursor-agent.ps1"),
             launcher("AppData/Local/cursor-agent/agent.cmd"),
             launcher("AppData/Local/cursor-agent/agent.ps1"),
+            // The release its launchers run, with the node.exe beside it.
+            node("AppData/Local/cursor-agent/versions/{release}/index.js"),
         ]),
         &[vendor(Fact::Unknown), cask("cursor-cli")],
         platforms(Os::Unknown, Os::Supported, Os::Supported),
@@ -908,6 +964,10 @@ static CATALOG: [Profile; 18] = [
         Fact::Known(&[
             node("node_modules/@github/copilot/npm-loader.js"),
             node("node_modules/@github/copilot/index.js"),
+            // The binary `npm-loader.js` starts on Windows x64 (1.0.129).
+            native("node_modules/@github/copilot-win32-x64/copilot.exe"),
+            // And on Linux x64 (1.0.129).
+            native("node_modules/@github/copilot-linux-x64/copilot"),
         ]),
         &[
             npm("@github/copilot"),
@@ -943,7 +1003,8 @@ static CATALOG: [Profile; 18] = [
         "kiro-cli",
         "Kiro CLI",
         &[primary("kiro-cli")],
-        Fact::Unknown,
+        // The Windows installer's own folder (seen with 3.13.0).
+        Fact::Known(&[native("AppData/Local/Kiro-Cli/kiro-cli.exe")]),
         &[vendor(Fact::Unknown), cask("kiro-cli")],
         ALL_THREE,
         NO_KEYS,
@@ -961,7 +1022,11 @@ static CATALOG: [Profile; 18] = [
             AliasKind::Primary,
             "pressly goose, a database migration tool (Homebrew formula goose)",
         )],
-        Fact::Unknown,
+        // WinGet's package folder, named by its publisher's package id and
+        // source hash (seen with 1.64.0).
+        Fact::Known(&[native(
+            "WinGet/Packages/AgenticAIFoundation.gooseCLI_Microsoft.Winget.Source_8wekyb3d8bbwe/goose-package/goose.exe",
+        )]),
         &[
             vendor(Fact::Known(Channel::SelfUpdate)),
             formula("block-goose-cli"),
@@ -978,7 +1043,13 @@ static CATALOG: [Profile; 18] = [
         "aider",
         "Aider",
         &[primary("aider")],
-        Fact::Unknown,
+        // The Python of the virtual environment uv or pipx makes for the
+        // `aider-chat` package: its console script's launcher starts it
+        // (seen with uv and 0.86.2).
+        Fact::Known(&[
+            native("uv/tools/aider-chat/Scripts/python.exe"),
+            native("pipx/venvs/aider-chat/Scripts/python.exe"),
+        ]),
         &[
             Install {
                 source: InstallSource::PyPi("aider-chat"),
@@ -1008,6 +1079,8 @@ static CATALOG: [Profile; 18] = [
         Fact::Known(&[
             native("node_modules/@ampcode/cli/bin/amp.exe"),
             native(".amp/bin/amp.exe"),
+            // The package's own binary on Linux, its `bin` (0.0.1798012850).
+            native("node_modules/@ampcode/cli/bin/amp"),
         ]),
         &[
             vendor(Fact::Known(Channel::SelfUpdate)),
@@ -1028,7 +1101,13 @@ static CATALOG: [Profile; 18] = [
         "cline",
         "Cline",
         &[primary("cline")],
-        Fact::Known(&[node("node_modules/cline/bin/cline")]),
+        Fact::Known(&[
+            node("node_modules/cline/bin/cline"),
+            // The binary the script starts on Windows x64 (3.0.77).
+            native("node_modules/@cline/cli-windows-x64/bin/cline.exe"),
+            // On Linux x64 npm links `cline` to it directly (3.0.77).
+            native("node_modules/@cline/cli-linux-x64/bin/cline"),
+        ]),
         &[npm("cline")],
         platforms(Os::Unknown, Os::Unknown, Os::Unknown),
         NO_KEYS,
@@ -1040,7 +1119,13 @@ static CATALOG: [Profile; 18] = [
         "kilo",
         "Kilo CLI",
         &[primary("kilo"), alternate("kilocode")],
-        Fact::Known(&[node("node_modules/@kilocode/cli/bin/kilo")]),
+        Fact::Known(&[
+            node("node_modules/@kilocode/cli/bin/kilo"),
+            // The binary the script starts on Windows x64 (7.10.0).
+            native("node_modules/@kilocode/cli-windows-x64/bin/kilo.exe"),
+            // And on Linux x64, a hidden file beside it (7.11.2).
+            native("node_modules/@kilocode/cli/bin/.kilo"),
+        ]),
         &[npm("@kilocode/cli")],
         ALL_THREE,
         NO_KEYS,
@@ -1053,7 +1138,13 @@ static CATALOG: [Profile; 18] = [
         "crush",
         "Crush",
         &[primary("crush")],
-        Fact::Known(&[node("node_modules/@charmland/crush/run-crush.js")]),
+        Fact::Known(&[
+            node("node_modules/@charmland/crush/run-crush.js"),
+            // The binary the script starts (1.1.0 on Windows).
+            native("node_modules/@charmland/crush/bin/crush.exe"),
+            // And on Linux (1.1.0).
+            native("node_modules/@charmland/crush/bin/crush"),
+        ]),
         &[
             formula("charmbracelet/tap/crush"),
             npm("@charmland/crush"),
