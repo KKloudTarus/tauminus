@@ -45,6 +45,7 @@ import { LayoutMenu } from "./LayoutMenu.tsx";
 import { ShareMark } from "./ShareDialog.tsx";
 import { paneAgent } from "@/features/agents/pane-agent.ts";
 import { tabAgentName, tabAgentStatus } from "./AgentTabStatus.tsx";
+import { TabAttention } from "./TabAttention.tsx";
 import { AgentStatusIcon } from "@/features/agents/AgentStatusIcon.tsx";
 import { paneIds } from "./layout.ts";
 import { LIFECYCLE_LABEL, type OriginKind, tabLifecycleOf, tabOriginOf } from "./origin.ts";
@@ -410,15 +411,18 @@ function TabItem({
       const stopSpecs = subscribeSpecs(listener);
       const stopPanes = subscribePanes(listener);
       const stopStore = shell.agentSessions?.subscribe(listener);
+      const stopObserved = shell.observedRuns.subscribe(listener);
       return () => {
         stopSpecs();
         stopPanes();
         stopStore?.();
+        stopObserved();
       };
     },
     [subscribeSpecs, subscribePanes, shell],
   );
-  // An agent CLI typed in a plain local shell, which the agents list does not know.
+  // An agent CLI the legacy foreground watch saw in a plain local shell, for
+  // a pane the observer does not own; the shared selector's run comes first.
   const typedAgent = useSyncExternalStore(
     subscribePanes,
     () => workspace.terminal(tab.focused)?.foregroundAgent,
@@ -616,6 +620,15 @@ function TabItem({
         </button>
       )}
       <span className="flex shrink-0 items-center pr-1">
+        {tab.kind !== "preview" && (
+          <TabAttention
+            shell={shell}
+            tab={tab}
+            tabName={name}
+            tabIndex={selected ? 0 : -1}
+            className="size-5 [&_svg]:size-3"
+          />
+        )}
         <IconButton
           size="sm"
           tabIndex={selected ? 0 : -1}
