@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { useLayoutEffect, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 
@@ -889,4 +890,43 @@ describe("a terminal that shows a session already running", () => {
     expect(sessions.session.resize.mock.calls.at(-1)?.[0]).not.toEqual(SIZE);
     expect(sessions.attached).toEqual([ID]);
   });
+
+  it.each([
+    ["before", "dom"],
+    ["after", "dom"],
+    ["before", "webgl"],
+    ["after", "webgl"],
+  ] as const)(
+    "tells its program one size when it is shown again (view %s the screen, %s)",
+    async (order, renderer) => {
+      // The app's frame measures itself first and gives its side panels their
+      // room then. A program that is told both sizes draws its screen twice,
+      // and some clear what was above it. The cells of the two renderers differ
+      // too, and WebGL comes later.
+      function Frame() {
+        const [measured, setMeasured] = useState(false);
+        useLayoutEffect(() => setMeasured(true), []);
+        return (
+          <div style={{ width: measured ? 400 : 900, height: 300 }}>
+            <TerminalView controller={controller} className="h-full w-full" />
+          </div>
+        );
+      }
+      const sessions = new LiveSession("$ ");
+      const controller = adopt(sessions, { renderer });
+      if (order === "after") await painted(controller);
+      await render(<Frame />);
+      await painted(controller);
+      // Its own size again is no change for the program.
+      const changes = () =>
+        sessions.session.resize.mock.calls
+          .map(([size]) => size.cols)
+          .filter((cols) => cols !== SIZE.cols);
+      await expect.poll(() => controller.rendererKind).toBe(renderer);
+      await vi.waitFor(() => expect(changes()).not.toEqual([]));
+      await new Promise((settled) => setTimeout(settled, 200));
+      expect(new Set(changes()).size).toBe(1);
+      expect(changes()[0]).toBeLessThan(SIZE.cols);
+    },
+  );
 });

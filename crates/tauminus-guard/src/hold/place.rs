@@ -242,6 +242,17 @@ impl Files {
     /// Replaces the record, so a reader never sees half of one, also after a
     /// power cut. With no room for another file it is written over.
     pub(super) fn write_record(&self, record: &Record) -> io::Result<()> {
+        self.replace_record(record, true)
+    }
+
+    /// The same without waiting for the disk, which can take long when others
+    /// write a lot. For what means nothing after a power cut.
+    pub(super) fn note_record(&self, record: &Record) -> io::Result<()> {
+        self.replace_record(record, false)
+    }
+
+    fn replace_record(&self, record: &Record, durable: bool) -> io::Result<()> {
+        let keep = |file: &fs::File| if durable { file.sync_data() } else { Ok(()) };
         let mut bytes = serde_json::to_vec(record)?;
         bytes.resize(bytes.len().max(RECORD), b' ');
         let temporary = self.path("new");
@@ -249,7 +260,7 @@ impl Files {
             let _ = fs::remove_file(&temporary);
             let mut file = sys::open_private(&temporary, false)?;
             file.write_all(&bytes)?;
-            file.sync_data()?;
+            keep(&file)?;
             fs::rename(&temporary, self.path("json"))
         };
         replace().or_else(|error| {
@@ -260,7 +271,7 @@ impl Files {
                 .open(self.path("json"))
                 .map_err(|_| error)?;
             file.write_all_at(&bytes, 0)?;
-            file.sync_data()
+            keep(&file)
         })
     }
 

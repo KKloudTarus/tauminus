@@ -1034,7 +1034,12 @@ fn a_program_nobody_knows_does_not_run() {
             .stderr(std::os::fd::OwnedFd::from(child))
             .spawn()
             .unwrap();
-        // Long enough to get as far as it can.
+        // It is found by its number as the leader of its session.
+        let mut ready = [0];
+        holder.read_exact(&mut ready).unwrap();
+        assert_eq!(ready, [1]);
+        let pid = nix::unistd::Pid::from_raw(child.id().cast_signed());
+        assert_eq!(nix::unistd::getsid(Some(pid)), Ok(pid));
         std::thread::sleep(Duration::from_millis(300));
         assert!(!ran.exists());
         if goes {

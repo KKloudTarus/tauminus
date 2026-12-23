@@ -1240,6 +1240,40 @@ fn a_host_that_is_removed_takes_its_sessions_along() {
     });
 }
 
+/// Three are ended at once, and three that cannot end must not keep the rest
+/// from it.
+#[test]
+fn sessions_that_do_not_end_hold_up_no_other_on_a_removed_host() {
+    let Some(host) = Host::start(&[]) else { return };
+    let guard = host.home.join("stuck");
+    let stuck: Vec<_> = (1..=3_u128)
+        .map(|id| HeldId::from_bytes(id.to_be_bytes()).to_string())
+        .collect();
+    let script = format!(
+        "#!/bin/sh\ncase \"$1 $2\" in \"hold-stop {}\") exit 1;; esac\nexec {} \"$@\"\n",
+        stuck.join("\" | \"hold-stop "),
+        host.helper.display(),
+    );
+    std::fs::write(&guard, script).unwrap();
+    std::fs::set_permissions(&guard, std::fs::Permissions::from_mode(0o755)).unwrap();
+    runtime().block_on(async {
+        let run = host.run_with(guard.to_str().unwrap());
+        for id in 1..=7 {
+            let opened = run
+                .open(SessionId::new(id), &SessionOptions::default())
+                .await;
+            let mut one = screen(opened.unwrap());
+            one.type_in("echo up\n").await;
+            one.until("up").await;
+        }
+        assert_eq!(run.shells.host_removed(&run.saved.id).await, 3);
+        let left = host.sessions();
+        assert_eq!(left.lines().count(), 3, "{left}");
+        assert!(stuck.iter().all(|id| left.contains(id)), "{left}");
+        assert_eq!(run.files.load().unwrap(), []);
+    });
+}
+
 #[test]
 fn a_session_without_its_key_is_shown_and_not_forgotten() {
     let Some(host) = Host::start(&[]) else { return };

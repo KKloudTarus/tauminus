@@ -1048,8 +1048,9 @@ fn stall_the_first(folder: impl Fn() -> PathBuf) -> i32 {
 #[test]
 fn a_program_whose_holder_stands_still_never_runs_twice() {
     for (note, agent) in [(HeldNote::default(), false), (agent_note(), true)] {
-        // The holder may have answered before it was stopped.
-        let stalled = (0..5).any(|_| {
+        // It takes a few milliseconds to start a program, so the holder has
+        // often answered before it was stopped.
+        let stalled = (0..40).any(|_| {
             let home = Home::new();
             let app = App::start(&home);
             let log = home.0.join("ran");
@@ -1184,6 +1185,72 @@ fn a_program_that_goes_on_is_told_while_the_app_runs() {
     assert!(!view.0.lock().unwrap().text.contains("still runs"));
 }
 
+/// A holder that is gone, and what the place where it was says of its program.
+struct Left {
+    there: Arc<Breaking>,
+    program: Result<Option<u32>, String>,
+    cleared: AtomicBool,
+}
+
+impl HolderDial for Left {
+    fn dial(&self) -> BoxFuture<'_, Result<Dialled, DialError>> {
+        if self.there.cut.load(Ordering::Relaxed) {
+            return Box::pin(std::future::ready(Err(DialError::Gone)));
+        }
+        self.there.dial()
+    }
+
+    fn patience(&self) -> Duration {
+        self.there.patience()
+    }
+
+    fn nonce(&self) -> Result<Nonce, DialError> {
+        self.there.nonce()
+    }
+
+    fn orphan(&self) -> BoxFuture<'_, Result<Option<u32>, String>> {
+        Box::pin(std::future::ready(self.program.clone()))
+    }
+
+    fn clear(&self) -> BoxFuture<'_, ()> {
+        self.cleared.store(true, Ordering::Relaxed);
+        Box::pin(std::future::ready(()))
+    }
+}
+
+/// The next start of the app tells then.
+#[test]
+fn what_is_left_stays_while_nobody_can_tell_whether_its_program_runs() {
+    let home = Home::new();
+    let app = App::start(&home);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for (program, kept) in [(Ok(None), false), (Err("no answer".to_owned()), true)] {
+        let (id, view) = app.open("echo up; read a");
+        view.wait("up");
+        let there = Breaking::new(&home, id, usize::MAX);
+        let dial = Arc::new(Left {
+            there: Arc::clone(&there),
+            program,
+            cleared: AtomicBool::new(false),
+        });
+        runtime.block_on(async {
+            let mut held = attach(dial.clone(), session_of(id)).await.unwrap();
+            let input = held.stream.input.clone();
+            there.cut.store(true, Ordering::Relaxed);
+            let _ = input.send(TerminalInput::Data(b"x".to_vec())).await;
+            loop {
+                let event = tokio::time::timeout(SOON, held.stream.events.recv()).await;
+                if matches!(event.unwrap(), Some(TerminalEvent::Lost) | None) {
+                    break;
+                }
+            }
+            drop(held);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        });
+        assert_eq!(dial.cleared.load(Ordering::Relaxed), !kept);
+    }
+}
+
 /// The scrollback comes on the connection that is there, and every byte of
 /// output once.
 #[test]
@@ -1289,7 +1356,15 @@ fn a_password_is_not_typed_late() {
 /// A program that knows the secret and never stops painting.
 struct Endless {
     given: Arc<AtomicUsize>,
-    raw: bool,
+    what: Paints,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Paints {
+    Rows,
+    /// Nothing but the word that rows are missing.
+    Missing,
+    Output,
 }
 
 impl Endless {
@@ -1297,7 +1372,7 @@ impl Endless {
         mut stream: tokio::io::DuplexStream,
         id: HeldId,
         given: &AtomicUsize,
-        raw: bool,
+        what: Paints,
     ) {
         let mut frames = Decoder::default();
         let mut next = async |stream: &mut tokio::io::DuplexStream| {
@@ -1331,7 +1406,11 @@ impl Endless {
             mac: key.proof(Side::Holder, Role::Control, &greeting),
         };
         let attached = Frame::Attached(Attached {
-            resume: if raw { Resume::Raw } else { Resume::Fresh },
+            resume: if what == Paints::Output {
+                Resume::Raw
+            } else {
+                Resume::Fresh
+            },
             control: true,
             size: TerminalSize::default(),
             pid: 1,
@@ -1358,14 +1437,19 @@ impl Endless {
         let mut offset = 0;
         loop {
             let bytes = vec![b'x'; MAX_CHUNK];
-            let frame = if raw {
-                Frame::Data { offset, bytes }
-            } else {
-                Frame::History {
-                    last: false,
+            let last = false;
+            let frame = match what {
+                Paints::Output => Frame::Data { offset, bytes },
+                Paints::Rows => Frame::History {
+                    last,
                     skipped: 0,
                     bytes,
-                }
+                },
+                Paints::Missing => Frame::History {
+                    last,
+                    skipped: u64::MAX,
+                    bytes: Vec::new(),
+                },
             };
             if stream.write_all(&frame.encode()).await.is_err() {
                 return;
@@ -1382,8 +1466,8 @@ impl HolderDial for Endless {
             let (ours, theirs) = tokio::io::duplex(64 * 1024);
             let given = Arc::clone(&self.given);
             let id = session_of(SessionId::new(5)).id;
-            let raw = self.raw;
-            tokio::spawn(async move { Self::answer(theirs, id, &given, raw).await });
+            let what = self.what;
+            tokio::spawn(async move { Self::answer(theirs, id, &given, what).await });
             Ok(Dialled {
                 stream: Box::new(ours),
                 process: 5,
@@ -1405,15 +1489,19 @@ fn an_app_takes_only_as_much_as_a_holder_can_keep() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
         let history = 2 * Launch::MAX_HISTORY as usize;
-        for (raw, most) in [(false, history), (true, RING)] {
+        for (what, most) in [
+            (Paints::Rows, history),
+            (Paints::Missing, history),
+            (Paints::Output, RING),
+        ] {
             let given = Arc::new(AtomicUsize::new(0));
-            let dial = Arc::new(Endless { given, raw });
+            let dial = Arc::new(Endless { given, what });
             let held = attach(dial, session_of(SessionId::new(5))).await.unwrap();
             let mut events = held.stream.events;
             let mut taken = 0;
             // One connection's worth: the next one starts over.
             let mut starts = 0;
-            while starts < 2 {
+            while starts < 2 && taken <= 2 * most {
                 match tokio::time::timeout(SOON, events.recv()).await.unwrap() {
                     Some(TerminalEvent::Repaint(Repaint::Start { .. })) => starts += 1,
                     Some(TerminalEvent::Repaint(Repaint::Rows(bytes) | Repaint::Bytes(bytes))) => {
@@ -1423,7 +1511,10 @@ fn an_app_takes_only_as_much_as_a_holder_can_keep() {
                     Some(_) => {}
                 }
             }
-            assert!(taken > 0 && taken <= most + 4 * MAX_CHUNK, "{raw}: {taken}");
+            assert!(
+                taken > 0 && taken <= most + 4 * MAX_CHUNK,
+                "{what:?}: {taken}"
+            );
         }
     });
 }

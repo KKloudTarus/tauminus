@@ -540,19 +540,18 @@ impl HolderDial for SocketDial {
         })
     }
 
-    fn orphan(&self) -> BoxFuture<'_, Option<u32>> {
+    fn orphan(&self) -> BoxFuture<'_, Result<Option<u32>, String>> {
         let (holders, id) = (self.holders.clone(), self.id);
         Box::pin(async move {
-            let find = move || {
-                let session = SessionId::new(u128::from_be_bytes(*id.as_bytes()));
-                let all = holders.list().ok()?;
-                let state = all.into_iter().find(|one| one.id == session)?.state;
-                match state {
-                    KeptState::Orphaned { pid } => pid,
-                    _ => None,
-                }
-            };
-            tokio::task::spawn_blocking(find).await.ok().flatten()
+            let session = SessionId::new(u128::from_be_bytes(*id.as_bytes()));
+            let all = tokio::task::spawn_blocking(move || holders.list())
+                .await
+                .map_err(|error| error.to_string())??;
+            let mut states = all.into_iter().filter(|one| one.id == session);
+            Ok(match states.next().map(|one| one.state) {
+                Some(KeptState::Orphaned { pid }) => pid,
+                _ => None,
+            })
         })
     }
 

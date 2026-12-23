@@ -727,8 +727,14 @@ impl HostShells {
             let (shells, turns) = (self.clone(), Arc::clone(&turns));
             ends.spawn(async move {
                 let ending = async {
-                    let _turn = turns.acquire().await;
-                    while let Err(why) = holders.end(id, record.socket.as_deref()).await {
+                    loop {
+                        // Given back before the wait, so that one that cannot
+                        // end yet does not hold up the others.
+                        let turn = turns.acquire().await;
+                        let Err(why) = holders.end(id, record.socket.as_deref()).await else {
+                            break;
+                        };
+                        drop(turn);
                         debug!(%id, why, "a session on a removed host is not ended yet");
                         tokio::time::sleep(AGAIN).await;
                     }
@@ -903,7 +909,7 @@ impl HolderDial for Kept {
         })
     }
 
-    fn orphan(&self) -> BoxFuture<'_, Option<u32>> {
+    fn orphan(&self) -> BoxFuture<'_, Result<Option<u32>, String>> {
         self.dial.orphan()
     }
 

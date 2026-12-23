@@ -67,10 +67,17 @@ pub(crate) fn is_same(pid: u32, noted: Option<u64>) -> bool {
     if cfg!(target_os = "linux") {
         return start_ticks(pid) == Some(noted);
     }
-    // It ran when that was noted, so one that got its number since started
-    // later. The system tells whole seconds.
-    let age = age_seconds(pid).zip(now_seconds());
-    age.is_some_and(|(age, now)| now.saturating_sub(age) <= noted + 1)
+    // Asked twice, for one failure must not make it another process.
+    let started = now_seconds().zip(age_seconds(pid).or_else(|| age_seconds(pid)));
+    started.is_some_and(|(now, age)| started_near(now.saturating_sub(age), noted))
+}
+
+/// Whether a process that started at `started` is the one that was noted soon
+/// after its start. The system keeps the clock's time of the start, in whole
+/// seconds, so it stays the same when the clock is set. One that seems to be
+/// older got the number after the clock was set back.
+fn started_near(started: u64, noted: u64) -> bool {
+    (noted.saturating_sub(60)..=noted + 1).contains(&started)
 }
 
 /// Ticks from the start of the machine to that of the process.
@@ -263,6 +270,11 @@ mod tests {
         assert!(!is_same(me, None));
         // A tick, or on macOS more than what `ps` rounds away.
         assert!(!is_same(me, Some(1)));
+        assert!(started_near(1_000_000, 1_000_000));
+        assert!(started_near(1_000_001, 1_000_000));
+        // One that got the number later, also when the clock was set back.
+        assert!(!started_near(1_000_002, 1_000_000));
+        assert!(!started_near(1_000_000 - 3600, 1_000_000));
         assert_eq!(age("00:07"), Some(7));
         assert_eq!(age("01:02:03"), Some(3723));
         assert_eq!(age("2-01:02:03"), Some(2 * 86_400 + 3723));

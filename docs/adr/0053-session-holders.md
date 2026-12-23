@@ -175,7 +175,9 @@ becomes another release when the user asks for it, one after another:
 The state holds what the terminal shows and the keys of the session. Another
 program of the same user with the right to debug could read it in either process
 for that moment. On Linux both forbid that to programs without special rights.
-The new release does so before it asks for the state.
+The new release does so before it asks for the state. Where the system lets
+programs of one user debug each other, a very short gap stays after each start
+of the new release, before it can forbid it.
 
 If anything fails before step 4, the old release goes on and the app is told why.
 If the state does not come back in step 4, the new release still has the

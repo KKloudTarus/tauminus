@@ -316,20 +316,13 @@ impl HolderDial for HostDial {
         Box::pin(self.holders.forget(self.id))
     }
 
-    fn orphan(&self) -> BoxFuture<'_, Option<u32>> {
+    fn orphan(&self) -> BoxFuture<'_, Result<Option<u32>, String>> {
         Box::pin(async move {
-            match self
-                .holders
-                .listed()
-                .await
-                .ok()?
-                .find(self.id)?
-                .session
-                .state
-            {
-                KeptState::Orphaned { pid } => pid,
+            let there = self.holders.listed().await?;
+            Ok(match there.find(self.id).map(|one| one.session.state) {
+                Some(KeptState::Orphaned { pid }) => pid,
                 _ => None,
-            }
+            })
         })
     }
 }

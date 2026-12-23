@@ -552,7 +552,7 @@ pub(super) fn go_on(
     let mut record = core.record;
     record.version = env!("CARGO_PKG_VERSION").into();
     record.fault = last_fault();
-    let _ = place.files.write_record(&record);
+    let _ = place.files.note_record(&record);
     let now = Instant::now();
     let mut holder = Holder {
         session: session.id,
@@ -1285,7 +1285,7 @@ impl Holder {
         let (record, files) = (&mut self.record, &self.place.files);
         let pty = Pty::start(launch, self.output.size(), self.core, |pid| {
             (record.pid, record.pid_start) = (Some(pid), sys::noted_start(pid));
-            files.write_record(record)
+            files.note_record(record)
         })?;
         // This also drops the environment, which can hold keys.
         self.program = Program::Running(pty);

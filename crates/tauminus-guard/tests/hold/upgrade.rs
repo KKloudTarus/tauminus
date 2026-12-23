@@ -129,10 +129,14 @@ impl Held {
 #[test]
 fn a_running_program_does_not_notice() {
     let installed = Installed::new();
-    // Counts without a pause, and says what it reads.
+    // Counts without a pause, and writes down what it reads: in the terminal
+    // that would come between the numbers. The count must outlast the updates.
+    // A connection that closes still holds some 200 KB on Linux, and nothing
+    // more would come once it had everything.
+    let heard = installed.place.root.join("heard");
     let launch = installed.place.sh(
-        "stty -echo; (i=0; while [ $i -lt 60000 ]; do i=$((i+1)); echo \"n$i.\"; done; echo all) & \
-         while read -r word; do echo \"got $word.\"; [ \"$word\" = end ] && break; done; wait; exit 7",
+        "stty -echo; (i=0; while [ $i -lt 200000 ]; do i=$((i+1)); echo \"n$i.\"; done; echo all) & \
+         while read -r word; do echo \"$word.\" >> heard; [ \"$word\" = end ] && break; done; wait; exit 7",
     );
     let held = installed.start(&launch);
     let next = installed.next();
@@ -177,11 +181,9 @@ fn a_running_program_does_not_notice() {
         let at = text.find(&format!("n{}.", want - 1)).unwrap_or(0);
         text[at..].chars().take(80).collect::<String>()
     });
-    assert_eq!((numbers.len(), near), (60_000, None));
-    let words: Vec<&str> = text
-        .lines()
-        .filter_map(|l| l.strip_prefix("got "))
-        .collect();
+    assert_eq!((numbers.len(), near), (200_000, None));
+    let words = std::fs::read_to_string(heard).unwrap();
+    let words: Vec<&str> = words.lines().collect();
     let typed: Vec<String> = (0..4)
         .flat_map(|n| [format!("before{n}."), format!("after{n}.")])
         .chain(["end.".to_owned()])

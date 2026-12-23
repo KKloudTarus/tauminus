@@ -64,6 +64,10 @@ pub(super) fn nonblocking(fd: impl AsFd) -> io::Result<()> {
     Ok(())
 }
 
+/// The child leads its session and waits for the word to go on. No reason for
+/// a failure starts like this: they are small numbers, highest byte first.
+const READY: [u8; 1] = [1];
+
 /// Tells the program which session it is in.
 const SESSION: &str = "TAUMINUS_SESSION";
 
@@ -112,6 +116,13 @@ impl Pty {
             _ => StartFailure::Folder,
         })?;
         let pid = Pid::from_raw(i32::try_from(child.id()).map_err(|_| StartFailure::Other)?);
+        // Whoever finds the number written down knows the process as the
+        // leader of its session, so it must be that by then.
+        let mut ready = [0];
+        if status.read_exact(&mut ready).is_err() || ready != READY {
+            let _ = waitpid(pid, None);
+            return Err(StartFailure::Other);
+        }
         // The child ends when nothing comes.
         known(child.id()).map_err(|_| StartFailure::Storage)?;
         let _ = status.write_all(&[1]);
@@ -267,7 +278,7 @@ fn read_report(status: &mut UnixStream) -> Option<Errno> {
 /// Becomes the program: `args` is its limit for core files, its `argv[0]`,
 /// its path and its arguments.
 /// Standard input and output are the terminal, standard error the socket that
-/// brings the word to go on and takes the reason for a failure.
+/// takes [`READY`], brings the word to go on and takes the reason for a failure.
 pub(super) fn child(args: &[OsString]) -> ExitCode {
     let Ok(report) = io::stderr().as_fd().try_clone_to_owned() else {
         return ExitCode::FAILURE;
@@ -294,7 +305,12 @@ fn become_program(args: &[OsString], holder: &mut UnixStream) -> io::Error {
         Ok(())
     };
     // Its holder may be gone by now. Then nobody knows this process.
-    if let Err(error) = prepare().and_then(|()| holder.read_exact(&mut [0])) {
+    let mut wait = || {
+        holder
+            .write_all(&READY)
+            .and_then(|()| holder.read_exact(&mut [0]))
+    };
+    if let Err(error) = prepare().and_then(|()| wait()) {
         return error;
     }
     Command::new(program).arg0(name).args(rest).exec()

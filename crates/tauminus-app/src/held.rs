@@ -199,9 +199,9 @@ pub trait HolderDial: Send + Sync + 'static {
     }
 
     /// The program of a holder that is gone, if it goes on without a
-    /// terminal.
-    fn orphan(&self) -> BoxFuture<'_, Option<u32>> {
-        Box::pin(std::future::ready(None))
+    /// terminal. An error when nobody can tell now.
+    fn orphan(&self) -> BoxFuture<'_, Result<Option<u32>, String>> {
+        Box::pin(std::future::ready(Ok(None)))
     }
 
     /// Called once the holder was told that the end of its program is known.
@@ -406,13 +406,16 @@ impl Ends {
             return;
         }
         let gone = matches!(why, Stop::Gone);
-        let mut orphan = if gone { dial.orphan().await } else { None };
-        if orphan.is_some() {
+        let mut left = if gone { dial.orphan().await } else { Ok(None) };
+        if matches!(left, Ok(Some(_))) {
             // Its terminal just closed, and most programs end with that.
             tokio::time::sleep(Duration::from_secs(1)).await;
-            orphan = dial.orphan().await;
+            left = dial.orphan().await.or(left);
         }
-        if orphan.is_some() && self.ended() && dial.end_later().await {
+        // What is left of it stays then, and the next start of the app tells.
+        let unsure = left.is_err();
+        let orphan = left.ok().flatten();
+        if (unsure || orphan.is_some()) && self.ended() && dial.end_later().await {
             waiting.push_back(TerminalEvent::Closed);
             self.flush(&mut waiting).await;
             return;
@@ -434,7 +437,7 @@ impl Ends {
             TerminalEvent::Lost
         });
         let told = self.flush(&mut waiting).await;
-        if gone && (told || self.ended()) {
+        if gone && !unsure && (told || self.ended()) {
             // If the app dies before that, its next start tells.
             self.events.closed().await;
             dial.clear().await;
@@ -1167,18 +1170,19 @@ impl Driver {
                 let Some(painting) = &mut self.painting else {
                     return Some(self.too_much());
                 };
-                painting.rows += bytes.len();
-                if painting.rows > MOST_ROWS {
-                    return Some(self.too_much());
-                }
-                if skipped > 0 {
+                let say = (skipped > 0).then(|| {
                     let end = if self.row_open == Some(true) {
                         "\r\n"
                     } else {
                         ""
                     };
-                    let say =
-                        format!("{end}\x1b[0;2m{skipped} earlier lines were not kept\x1b[0m\r\n");
+                    format!("{end}\x1b[0;2m{skipped} earlier lines were not kept\x1b[0m\r\n")
+                });
+                painting.rows += bytes.len() + say.as_ref().map_or(0, String::len);
+                if painting.rows > MOST_ROWS {
+                    return Some(self.too_much());
+                }
+                if let Some(say) = say {
                     self.repaint(Repaint::Rows(say.into_bytes()));
                 }
                 self.row_open = Some(self.row_open.is_some() && !bytes.ends_with(b"\n"));

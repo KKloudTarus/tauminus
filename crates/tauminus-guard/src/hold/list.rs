@@ -172,10 +172,14 @@ fn left_program(record: &Record, boot: &str) -> Option<Pid> {
     let pid = Pid::from_raw(i32::try_from(number).ok()?);
     let there = pid.as_raw() > 1
         && place::same_boot(&record.boot, boot)
-        && nix::unistd::getsid(Some(pid)) == Ok(pid)
-        && alive(pid)
+        && leads(pid)
         && sys::is_same(number, record.pid_start);
     there.then_some(pid)
+}
+
+/// Whether it runs and leads a session.
+fn leads(pid: Pid) -> bool {
+    nix::unistd::getsid(Some(pid)) == Ok(pid) && alive(pid)
 }
 
 fn alive(pid: Pid) -> bool {
@@ -343,13 +347,20 @@ fn end_left(files: &Files) -> io::Result<()> {
         return Ok(());
     };
     let boot = place::boot();
-    let over = || Ok(record.exit.is_some() || !orphaned(&record, &boot));
+    let left = || {
+        let runs = record.exit.is_none();
+        runs.then(|| left_program(&record, &boot)).flatten()
+    };
+    let Some(pid) = left() else { return Ok(()) };
+    let over = || Ok(!leads(pid));
     if within(Duration::from_secs(1), over)? {
         return Ok(());
     }
-    if let Some(pid) = left_program(&record, &boot) {
-        let _ = nix::sys::signal::killpg(pid, Signal::SIGKILL);
+    // Another process may have the number by now.
+    if left() != Some(pid) {
+        return Ok(());
     }
+    let _ = nix::sys::signal::killpg(pid, Signal::SIGKILL);
     within(Duration::from_secs(1), over)?
         .then_some(())
         .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "its program did not end"))

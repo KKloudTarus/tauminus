@@ -471,6 +471,8 @@ function encodedFor(raw: string, modes: Terminal["modes"]): string {
 
 /** Characters of scrollback written at once: a few frames' work. */
 const ROWS_PIECE = 256 * 1024;
+/** The most scrollback that waits to be painted, in characters. */
+const MOST_ROWS = 32 * 1024 * 1024;
 
 /** The rows for a checkpoint that takes the place of `last`, painted or not. */
 function joinAbove(
@@ -478,7 +480,11 @@ function joinAbove(
   next: ScreenAbove | undefined,
 ): ScreenAbove | undefined {
   if (!next || next.fresh || !last?.above || last.writing) return next;
-  return { fresh: last.above.fresh, rows: last.above.rows + next.rows };
+  const rows = last.above.rows + next.rows;
+  if (rows.length <= MOST_ROWS) return { fresh: last.above.fresh, rows };
+  // A host sends pictures faster than they are painted: the newest lines stay.
+  const cut = rows.length - MOST_ROWS;
+  return { fresh: last.above.fresh, rows: rows.slice(rows.indexOf("\n", cut) + 1 || cut) };
 }
 
 /**
@@ -4074,7 +4080,14 @@ export class TerminalController {
     this.#acquireWebgl();
     this.#highlighter?.wake();
     this.#fitGrid();
-    this.#resizeSession();
+    // The app's frame may still be laid out in this task and give its side
+    // panels their room. A session that runs must not hear of the size before
+    // that: its program would draw twice, and some clear what was above.
+    queueMicrotask(() => {
+      if (this.#disposed || this.#host !== host) return;
+      this.#fitGrid();
+      this.#resizeSession();
+    });
     this.#observer = new ResizeObserver(() => this.#scheduleFit());
     this.#observer.observe(host);
     if (!this.#started) {
@@ -4825,6 +4838,12 @@ export class TerminalController {
         this.#webglLoading = false;
         this.#webglRetired = true;
         console.warn("WebGL renderer unavailable; using the DOM renderer", error);
+      })
+      .finally(() => {
+        // The size was not told while the renderer, and its cells, could change.
+        if (this.#disposed || !this.#host) return;
+        this.#fitGrid();
+        this.#resizeSession();
       });
   }
 
@@ -4894,7 +4913,9 @@ export class TerminalController {
 
   /** Tells the session the grid size, once per change. */
   #resizeSession(proposed?: GridSize): void {
-    if (this.#screenGap) return;
+    // The cells of the renderer that is on its way have another width. A program
+    // that is told both sizes draws twice, and some clear what was above.
+    if (this.#screenGap || this.#webglLoading) return;
     const session = this.#session;
     const { cols, rows } =
       this.#orderedGrid && this.#host
