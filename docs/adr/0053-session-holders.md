@@ -33,7 +33,8 @@ nothing is left over when the last session ends.
   modes), from what the app said about its terminals. A program that asks while
   no app is there gets an answer.
 - It starts the program only when an app attaches for the first time, and
-  records that it did before it does. A program that may have started is never
+  records that it did before it does. The program waits for that record: if the
+  holder is killed first, it never runs. A program that may have started is never
   started twice. This matters for agents, which would otherwise repeat work.
 - It reads no further ahead than the app that controls the session, for at most
   2 seconds without progress. Other viewers never slow the program.
@@ -47,7 +48,9 @@ At most 128 holders run in one folder.
 `~/.tauminus/hold`, with a folder for each machine below it on Linux, where home
 folders are shared. A session has three files: a lock the holder keeps for its
 whole life, a socket, and a record. The record says when the program started and
-how it ended. It holds no secret and nothing the terminal showed. Terminal
+how it ended. It names both processes by number and start time, so that a number
+the system has given to another process is never taken for one of them, and never
+killed. It holds no secret and nothing the terminal showed. Terminal
 content is never written to a disk.
 
 The folder and its files are for their owner only, and a holder accepts only
@@ -66,8 +69,8 @@ compares it with the number in the proof. Over SSH the app cannot see that and
 takes the number it is told. A program of the same user on the host that put its
 own socket in place of the holder's could then pass everything on, and read it.
 
-This protects a session from other accounts and from a program that listens in
-its place. It does not protect it from another program of the same user: that one
+This protects a session from other accounts and, on this computer, from a program
+that listens in its place. It does not protect it from another program of the same user: that one
 can read the user's memory and files in any case.
 
 ### Coming back
@@ -99,8 +102,10 @@ the default amount the whole comes in a few milliseconds.
 Keys are numbered by each device. The app sends again what the holder did not
 confirm, and the holder drops what it already has. A password that the app typed
 is the exception. After 5 seconds without a confirmation it is not sent again,
-because what asked for it may be gone and a shell may read it instead. Nothing is
-filled while the host is out of reach.
+because what asked for it may be gone and a shell may read it instead. The same
+holds for one that was typed while the connection was broken, once the break
+lasted that long. The app offers to fill no password once it knows that the host
+is out of reach, which takes half a second after a break is noticed.
 
 ### When something is wrong
 
@@ -111,13 +116,15 @@ The app says that a session is over only when it knows. These are different:
   silent holder before it opens an ordinary terminal instead. An agent is not
   started again at all, and the user is asked to try again.
 - **The holder is gone and its program is not.** The tab says so, with the number
-  of the process.
+  of the process. If the tab was being closed, the program is ended.
+- **The app starts while a local holder is silent.** Its tab shows the session as
+  ended in this run of the app. The next start finds it again.
 - **The same host name leads to another machine, or the home folder is not
   mounted.** The app compares the folder and the socket with its record. The
   session counts as out of reach.
 - **The keychain cannot be read.** The tab says that the session may still run.
 - **A saved host is deleted.** Its sessions are ended first, for at most 10
-  seconds. What cannot be reached by then goes on on the host, where
+  seconds, three at a time. What cannot be reached by then goes on on the host, where
   `tauminus-guard hold-list` and `hold-stop` find it.
 
 ### On SSH hosts
@@ -167,7 +174,8 @@ becomes another release when the user asks for it, one after another:
 
 The state holds what the terminal shows and the keys of the session. Another
 program of the same user with the right to debug could read it in either process
-for that moment, as it can read the holder's memory at any time.
+for that moment. On Linux both forbid that to programs without special rights.
+The new release does so before it asks for the state.
 
 If anything fails before step 4, the old release goes on and the app is told why.
 If the state does not come back in step 4, the new release still has the
@@ -188,12 +196,12 @@ macOS counts for the process.
 
 | What | Value |
 |---|---|
-| Holder without output | 1.55 MB footprint |
+| Holder without output | 1.52 MiB |
 | Holder of an agent with 1 MiB of scrollback | 4.2 MiB |
-| Holder with 8 MiB of scrollback | 14 MiB |
+| Holder with 8 MiB of scrollback | 14 MiB, 22 MiB after an update |
 | 64 sessions | 255 MiB |
-| Echo of a key, median | 0.19 ms idle, 0.05 ms while output floods |
-| Coming back, 1 MiB and 8 MiB | 2.4 to 3.5 ms, 19 ms |
+| The holder confirms a key, median | 0.19 ms idle, 0.05 ms while output floods |
+| Coming back, 1 MiB and 8 MiB, without the app and its page | 2.4 to 3.5 ms, 19 ms |
 | Start of a session | 6.4 to 7.1 ms |
 | Update of a holder, 1 MiB and 8 MiB | 37 ms, 75 ms |
 
@@ -205,8 +213,10 @@ macOS counts for the process.
   ([#1143](https://github.com/KKloudTarus/tauminus/issues/1143)), on a
   host with agent forwarding or another charset, on a host without the helper,
   and the first one on a host that was never connected before.
-- On a Linux desktop, signing out ends the sessions of that computer when logind
-  is set to end a user's processes and lingering is off. Restarting any computer ends them, and the tab says so.
+- On a Linux desktop, signing out ends the sessions of that computer when
+  lingering is off and logind is set to end a user's processes, or when they run
+  under the user's service manager, which stops then. Restarting any computer
+  ends them, and the tab says so.
   What signing out of macOS does to them was not checked.
 - A kept shell on a host shows no message of the day and no "Last login" line,
   since it does not start through the SSH server.

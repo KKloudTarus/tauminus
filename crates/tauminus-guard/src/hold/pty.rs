@@ -9,9 +9,10 @@
 //! then becomes the program.
 
 use std::ffi::{OsStr, OsString};
-use std::io::{self, PipeReader, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -67,10 +68,14 @@ pub(super) fn nonblocking(fd: impl AsFd) -> io::Result<()> {
 const SESSION: &str = "TAUMINUS_SESSION";
 
 impl Pty {
+    /// Starts the program once `known` has written its number down. If this
+    /// process ends before that, the program never runs, however slow its
+    /// start is.
     pub(super) fn start(
         launch: &Launch,
         size: TerminalSize,
         core: u64,
+        known: impl FnOnce(u32) -> io::Result<()>,
     ) -> Result<Self, StartFailure> {
         let other = |_| StartFailure::Other;
         let pair = nix::pty::openpty(None, None).map_err(other)?;
@@ -82,7 +87,7 @@ impl Pty {
 
         let ready = account::ready(launch, std::env::vars_os());
         let folder = Path::new(OsStr::from_bytes(&ready.cwd));
-        let (mut status, report) = io::pipe().map_err(|_| StartFailure::Other)?;
+        let (mut status, report) = UnixStream::pair().map_err(|_| StartFailure::Other)?;
         let slave = || pair.slave.try_clone().map_err(|_| StartFailure::Other);
         let mut command = Command::new(own_program().map_err(|_| StartFailure::Other)?);
         command
@@ -98,7 +103,7 @@ impl Pty {
             .current_dir(folder)
             .stdin(slave()?)
             .stdout(slave()?)
-            .stderr(report);
+            .stderr(OwnedFd::from(report));
         let spawned = command.spawn();
         // Closes this side's copies, or the report below would never end.
         drop(command);
@@ -107,6 +112,9 @@ impl Pty {
             _ => StartFailure::Folder,
         })?;
         let pid = Pid::from_raw(i32::try_from(child.id()).map_err(|_| StartFailure::Other)?);
+        // The child ends when nothing comes.
+        known(child.id()).map_err(|_| StartFailure::Storage)?;
+        let _ = status.write_all(&[1]);
         if let Some(errno) = read_report(&mut status) {
             let _ = waitpid(pid, None);
             return Err(match errno {
@@ -248,9 +256,9 @@ fn set_size(master: &OwnedFd, size: TerminalSize) -> io::Result<()> {
     Ok(tcsetwinsize(master, size)?)
 }
 
-/// Waits until the program runs, which closes the pipe, or for the reason it
+/// Waits until the program runs, which closes the socket, or for the reason it
 /// does not.
-fn read_report(status: &mut PipeReader) -> Option<Errno> {
+fn read_report(status: &mut UnixStream) -> Option<Errno> {
     let mut report = Vec::new();
     let _ = status.take(4).read_to_end(&mut report);
     Some(Errno::from_raw(i32::from_be_bytes(report.try_into().ok()?)))
@@ -258,19 +266,20 @@ fn read_report(status: &mut PipeReader) -> Option<Errno> {
 
 /// Becomes the program: `args` is its limit for core files, its `argv[0]`,
 /// its path and its arguments.
-/// Standard input and output are the terminal, standard error the pipe that
-/// takes the reason for a failure.
+/// Standard input and output are the terminal, standard error the socket that
+/// brings the word to go on and takes the reason for a failure.
 pub(super) fn child(args: &[OsString]) -> ExitCode {
     let Ok(report) = io::stderr().as_fd().try_clone_to_owned() else {
         return ExitCode::FAILURE;
     };
-    let error = become_program(args);
+    let mut report = UnixStream::from(report);
+    let error = become_program(args, &mut report);
     let errno = error.raw_os_error().unwrap_or(Errno::EINVAL as i32);
-    let _ = nix::unistd::write(&report, &errno.to_be_bytes());
+    let _ = report.write_all(&errno.to_be_bytes());
     ExitCode::FAILURE
 }
 
-fn become_program(args: &[OsString]) -> io::Error {
+fn become_program(args: &[OsString], holder: &mut UnixStream) -> io::Error {
     let [core, name, program, rest @ ..] = args else {
         return Errno::EINVAL.into();
     };
@@ -284,7 +293,8 @@ fn become_program(args: &[OsString]) -> io::Error {
         SigSet::empty().thread_set_mask()?;
         Ok(())
     };
-    if let Err(error) = prepare() {
+    // Its holder may be gone by now. Then nobody knows this process.
+    if let Err(error) = prepare().and_then(|()| holder.read_exact(&mut [0])) {
         return error;
     }
     Command::new(program).arg0(name).args(rest).exec()

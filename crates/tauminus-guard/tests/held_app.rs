@@ -27,8 +27,8 @@ use tauminus_app::{FIRST_VIEW, LocalShells, ScreenSnapshot, SessionConfig, Sessi
 use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
 use tauminus_domain::agent_status::HostTime;
 use tauminus_domain::hold::{
-    Attached, Decoder, Frame, Greeting, HeldId, Hello, Launch, MAX_CHUNK, Nonce, Resume, Role,
-    Secret, Side, VERSIONS,
+    Attached, Decoder, Details, Frame, Greeting, HeldId, Hello, Info, Launch, MAX_CHUNK, Nonce,
+    RING, Resume, Role, Secret, SessionState, Side, VERSIONS,
 };
 use tauminus_domain::{HostRef, LocalShell, SessionId, TerminalSize};
 use tauminus_pty::held::HeldPtyLauncher;
@@ -1052,7 +1052,8 @@ fn a_holder_that_stands_still_for_a_while_loses_nothing() {
     home.signal(id, SIGSTOP);
     let view = app.show(id);
     app.write(id, "it\n");
-    std::thread::sleep(Duration::from_secs(7));
+    // Longer than the app waits for a new connection.
+    std::thread::sleep(Duration::from_secs(12));
     assert!(app.sessions.list().iter().all(|one| one.end.is_none()));
     home.signal(id, SIGCONT);
     view.wait("got=it");
@@ -1089,6 +1090,46 @@ fn a_program_that_outlives_its_holder_is_told_with_its_process() {
     assert!(view.0.lock().unwrap().lost);
     let program = nix::unistd::Pid::from_raw(pid);
     nix::sys::signal::kill(program, nix::sys::signal::Signal::SIGKILL).unwrap();
+}
+
+/// The holder dies in front of the user.
+#[test]
+fn a_program_that_goes_on_is_told_while_the_app_runs() {
+    let home = Home::new();
+    let app = App::start(&home);
+    let script = "trap '' HUP; echo \"pid=$$.\"; while :; do sleep 0.1; done 2>/dev/null";
+    let mut pids = Vec::new();
+    for closed in [false, true] {
+        let (id, view) = app.open(script);
+        let pid = eventually("the program", || {
+            let text = view.0.lock().unwrap().text.clone();
+            let pid = text.split_once("pid=")?.1.split_once('.')?.0;
+            pid.parse::<i32>().ok()
+        });
+        let pid = nix::unistd::Pid::from_raw(pid);
+        pids.push(pid);
+        home.signal(id, nix::sys::signal::Signal::SIGKILL);
+        if closed {
+            // Whoever closes the tab does not want it to go on.
+            app.sessions.close(id).unwrap();
+            eventually("the end of the program", || {
+                // A container without a real init keeps what is left of it.
+                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+                let ended = stat.is_ok_and(|stat| stat.contains(") Z "));
+                (ended || nix::sys::signal::kill(pid, None).is_err()).then_some(())
+            });
+        } else {
+            view.wait(&format!("still runs (process {pid})"));
+            eventually("word", || view.0.lock().unwrap().lost.then_some(()));
+            nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).unwrap();
+        }
+    }
+    // One that ends with its terminal is just lost.
+    let (id, view) = app.open("echo up; read a");
+    view.wait("up");
+    home.signal(id, nix::sys::signal::Signal::SIGKILL);
+    eventually("word", || view.0.lock().unwrap().lost.then_some(()));
+    assert!(!view.0.lock().unwrap().text.contains("still runs"));
 }
 
 /// The scrollback comes on the connection that is there, and every byte of
@@ -1174,13 +1215,19 @@ fn a_password_is_not_typed_late() {
             }
             text.clone()
         };
-        for (away, late) in [(1, false), (7, true)] {
+        for (away, late, noticed) in [(1, false, false), (7, true, false), (7, true, true)] {
             dial.cut.store(true, Ordering::Relaxed);
+            if noticed {
+                // The link is known to be broken when it is typed.
+                input.send(line("lost\n")).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
             input.send(secret("hush\n")).await.unwrap();
-            input.send(line(&format!("after {away}\n"))).await.unwrap();
+            let after = format!("after {away} {noticed}");
+            input.send(line(&format!("{after}\n"))).await.unwrap();
             tokio::time::sleep(Duration::from_secs(away)).await;
             dial.cut.store(false, Ordering::Relaxed);
-            let text = until(&format!("<after {away}>")).await;
+            let text = until(&format!("<{after}>")).await;
             // The first one arrived, and the second did not.
             assert_eq!(text.matches("<hush>").count(), 1, "{late}: {text:?}");
         }
@@ -1190,10 +1237,16 @@ fn a_password_is_not_typed_late() {
 /// A program that knows the secret and never stops painting.
 struct Endless {
     given: Arc<AtomicUsize>,
+    raw: bool,
 }
 
 impl Endless {
-    async fn answer(mut stream: tokio::io::DuplexStream, id: HeldId, given: &AtomicUsize) {
+    async fn answer(
+        mut stream: tokio::io::DuplexStream,
+        id: HeldId,
+        given: &AtomicUsize,
+        raw: bool,
+    ) {
         let mut frames = Decoder::default();
         let mut next = async |stream: &mut tokio::io::DuplexStream| {
             loop {
@@ -1226,23 +1279,46 @@ impl Endless {
             mac: key.proof(Side::Holder, Role::Control, &greeting),
         };
         let attached = Frame::Attached(Attached {
-            resume: Resume::Fresh,
+            resume: if raw { Resume::Raw } else { Resume::Fresh },
             control: true,
             size: TerminalSize::default(),
             pid: 1,
             input: 0,
             failure: None,
         });
-        for frame in [ours, proof, attached] {
+        // The output that came before would never end.
+        let info = Frame::Info(Info {
+            session: id,
+            state: SessionState::Running,
+            holder: "0.0.7".into(),
+            details: Some(Details {
+                pid: 1,
+                size: TerminalSize::default(),
+                started: 0,
+                full_access: false,
+                offset: u64::MAX,
+                note: Vec::new(),
+            }),
+        });
+        for frame in [ours, proof, info, attached] {
             let _ = stream.write_all(&frame.encode()).await;
         }
-        let rows = Frame::History {
-            last: false,
-            skipped: 0,
-            bytes: vec![b'x'; MAX_CHUNK],
-        };
-        let rows = rows.encode();
-        while stream.write_all(&rows).await.is_ok() {
+        let mut offset = 0;
+        loop {
+            let bytes = vec![b'x'; MAX_CHUNK];
+            let frame = if raw {
+                Frame::Data { offset, bytes }
+            } else {
+                Frame::History {
+                    last: false,
+                    skipped: 0,
+                    bytes,
+                }
+            };
+            if stream.write_all(&frame.encode()).await.is_err() {
+                return;
+            }
+            offset += MAX_CHUNK as u64;
             given.fetch_add(MAX_CHUNK, Ordering::Relaxed);
         }
     }
@@ -1254,7 +1330,8 @@ impl HolderDial for Endless {
             let (ours, theirs) = tokio::io::duplex(64 * 1024);
             let given = Arc::clone(&self.given);
             let id = session_of(SessionId::new(5)).id;
-            tokio::spawn(async move { Self::answer(theirs, id, &given).await });
+            let raw = self.raw;
+            tokio::spawn(async move { Self::answer(theirs, id, &given, raw).await });
             Ok(Dialled {
                 stream: Box::new(ours),
                 process: 5,
@@ -1275,24 +1352,26 @@ impl HolderDial for Endless {
 fn an_app_takes_only_as_much_as_a_holder_can_keep() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
-        let given = Arc::new(AtomicUsize::new(0));
-        let dial = Arc::new(Endless {
-            given: Arc::clone(&given),
-        });
-        let held = attach(dial, session_of(SessionId::new(5))).await.unwrap();
-        let mut events = held.stream.events;
-        let mut taken = 0;
-        // One connection's worth: the next one starts over.
-        let mut starts = 0;
-        while starts < 2 {
-            match tokio::time::timeout(SOON, events.recv()).await.unwrap() {
-                Some(TerminalEvent::Repaint(Repaint::Start { .. })) => starts += 1,
-                Some(TerminalEvent::Repaint(Repaint::Rows(bytes))) => taken += bytes.len(),
-                Some(TerminalEvent::Lost) | None => break,
-                Some(_) => {}
+        let history = 2 * Launch::MAX_HISTORY as usize;
+        for (raw, most) in [(false, history), (true, RING)] {
+            let given = Arc::new(AtomicUsize::new(0));
+            let dial = Arc::new(Endless { given, raw });
+            let held = attach(dial, session_of(SessionId::new(5))).await.unwrap();
+            let mut events = held.stream.events;
+            let mut taken = 0;
+            // One connection's worth: the next one starts over.
+            let mut starts = 0;
+            while starts < 2 {
+                match tokio::time::timeout(SOON, events.recv()).await.unwrap() {
+                    Some(TerminalEvent::Repaint(Repaint::Start { .. })) => starts += 1,
+                    Some(TerminalEvent::Repaint(Repaint::Rows(bytes) | Repaint::Bytes(bytes))) => {
+                        taken += bytes.len();
+                    }
+                    Some(TerminalEvent::Lost) | None => break,
+                    Some(_) => {}
+                }
             }
+            assert!(taken > 0 && taken <= most + 4 * MAX_CHUNK, "{raw}: {taken}");
         }
-        let most = 2 * Launch::MAX_HISTORY as usize + 4 * MAX_CHUNK;
-        assert!(taken > 0 && taken <= most, "{taken}");
     });
 }

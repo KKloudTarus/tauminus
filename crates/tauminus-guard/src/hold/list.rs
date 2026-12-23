@@ -161,15 +161,21 @@ fn answer(files: &Files, id: HeldId, until: Instant) -> State {
     }
 }
 
-/// Whether the program of a dead holder ignored the end of its terminal. It
-/// led a session of its own, which another process that got its number since
-/// hardly does.
+/// Whether the program of a dead holder ignored the end of its terminal.
 fn orphaned(record: &Record, boot: &str) -> bool {
-    let Some(pid) = record.pid.and_then(|pid| i32::try_from(pid).ok()) else {
-        return false;
-    };
-    let pid = Pid::from_raw(pid);
-    place::same_boot(&record.boot, boot) && nix::unistd::getsid(Some(pid)) == Ok(pid) && alive(pid)
+    left_program(record, boot).is_some()
+}
+
+/// That program, if it runs. It leads a session of its own.
+fn left_program(record: &Record, boot: &str) -> Option<Pid> {
+    let number = record.pid?;
+    let pid = Pid::from_raw(i32::try_from(number).ok()?);
+    let there = pid.as_raw() > 1
+        && place::same_boot(&record.boot, boot)
+        && nix::unistd::getsid(Some(pid)) == Ok(pid)
+        && alive(pid)
+        && sys::is_same(number, record.pid_start);
+    there.then_some(pid)
 }
 
 fn alive(pid: Pid) -> bool {
@@ -286,7 +292,13 @@ pub(crate) fn stop(folder: &Path, id: HeldId) -> io::Result<()> {
     let listener = place::dial(&files.socket())
         .and_then(|stream| sys::peer_pid(&stream))
         .ok();
-    let recorded = || i32::try_from(record.as_ref()?.holder).ok();
+    // Someone else may have the lock for a moment, and the holder's number.
+    let recorded = || {
+        let record = record.as_ref()?;
+        let same = place::same_boot(&record.boot, &place::boot())
+            && sys::is_same(record.holder, record.holder_start);
+        same.then(|| i32::try_from(record.holder).ok())?
+    };
     let holder = listener.or_else(recorded).filter(|&pid| pid > 1);
     // While it has the lock, the number is its own. Without the file that
     // cannot be asked, and the socket gave the number just now.
@@ -335,8 +347,8 @@ fn end_left(files: &Files) -> io::Result<()> {
     if within(Duration::from_secs(1), over)? {
         return Ok(());
     }
-    if let Some(pid) = record.pid.and_then(|pid| i32::try_from(pid).ok()) {
-        let _ = nix::sys::signal::killpg(Pid::from_raw(pid), Signal::SIGKILL);
+    if let Some(pid) = left_program(&record, &boot) {
+        let _ = nix::sys::signal::killpg(pid, Signal::SIGKILL);
     }
     within(Duration::from_secs(1), over)?
         .then_some(())

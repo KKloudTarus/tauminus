@@ -31,6 +31,11 @@ pub(super) struct Record {
     /// The program, once it runs. It leads a session of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) pid: Option<u32>,
+    /// The starts of those two, by which they are known again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) holder_start: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pid_start: Option<u64>,
     /// Milliseconds since 1970.
     pub(super) started: u64,
     /// Which start of the machine this belongs to.
@@ -443,6 +448,8 @@ mod tests {
         Record {
             holder: 7,
             pid: None,
+            holder_start: None,
+            pid_start: None,
             started: 1,
             boot: boot(),
             version: "1".into(),

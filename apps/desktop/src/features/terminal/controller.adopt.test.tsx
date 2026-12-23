@@ -17,6 +17,7 @@ import type { HostLinkClient, LinkView } from "@/ipc/host-links.ts";
 import type { AttachedState, ScreenAbove, ShellMarkView, ShellStateView } from "@/ipc/sessions.ts";
 
 import { isLive } from "../workspace/close-tab.ts";
+import type { AutomaticAdmission } from "./auto-input.ts";
 import { DEFAULT_TERMINAL_CONFIG, fixedFeed } from "./config.ts";
 import { TerminalController } from "./controller.ts";
 import type { RecordedCommand } from "./recorder.ts";
@@ -315,6 +316,64 @@ describe("a terminal that shows a session already running", () => {
     await vi.waitFor(() =>
       expect(written(sessions)).toBe("make all!\x1bOA\x1b[200~one\rtwo\x1b[201~"),
     );
+  });
+
+  it("keeps what comes from elsewhere behind the keys typed before it", async () => {
+    const sessions = new LiveSession("$ ");
+    const config = fixedFeed({ ...DEFAULT_TERMINAL_CONFIG, paste: "always" });
+    const controller = adopt(sessions, { config });
+    await painted(controller);
+    const above = scrollback();
+    sessions.events.onScreenSnapshot?.(SIZE, "\x1b[?2004h$ ", [], sessions.at, above);
+    controller.terminal.input("a", true);
+    controller.typeShared("b");
+    controller.type("c");
+    const finish = vi.fn<(sent: boolean) => void>();
+    const write = vi.fn<AutomaticAdmission["write"]>(async (session, data) => {
+      await session.write(data);
+      return true;
+    });
+    controller.withAutomaticInput({ finish, write }, () => controller.type("d"));
+    controller.typeShared("\x1b[200~e\rf\x1b[201~");
+    controller.terminal.input("g", true);
+    expect(written(sessions)).toBe("");
+    expect(finish).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(written(sessions)).toBe("abcd\x1b[200~e\rf\x1b[201~g"));
+    expect(finish.mock.calls).toEqual([[true]]);
+  });
+
+  it("does not run a paste that starts with an escape while its scrollback comes", async () => {
+    const sessions = new LiveSession("$ ");
+    const config = fixedFeed({ ...DEFAULT_TERMINAL_CONFIG, paste: "always" });
+    const controller = adopt(sessions, { config });
+    await painted(controller);
+    const above = scrollback();
+    sessions.events.onScreenSnapshot?.(SIZE, "\x1b[?2004h$ ", [], sessions.at, above);
+    controller.terminal.input("\x1b[31mone\rtwo\r", true);
+    controller.terminal.input("\x1b\r", true);
+    await vi.waitFor(() =>
+      expect(written(sessions)).toBe("\x1b[200~[31mone\rtwo\r\x1b[201~\x1b\r"),
+    );
+  });
+
+  it("drops what waits when more output came than it can keep", async () => {
+    const sessions = new LiveSession("$ ");
+    const recoverScreen = vi.fn<() => Promise<void>>(async () => {});
+    sessions.extra = { recoverScreen };
+    const controller = adopt(sessions);
+    await painted(controller);
+    sessions.events.onScreenSnapshot?.(SIZE, "$ ", [], sessions.at, scrollback());
+    controller.terminal.input("x", true);
+    const finish = vi.fn<(sent: boolean) => void>();
+    controller.withAutomaticInput({ finish, write: async () => true }, () => controller.type("y"));
+    for (let n = 0; n < 9; n += 1) sessions.print("z".repeat(64 * 1024));
+    expect(controller.inputLocked).toBe(true);
+    expect(finish.mock.calls).toEqual([[false]]);
+    expect(recoverScreen).toHaveBeenCalled();
+    sessions.events.onScreenSnapshot?.(SIZE, "password: ", [], sessions.at);
+    await painted(controller);
+    controller.terminal.input("w", true);
+    await vi.waitFor(() => expect(written(sessions)).toBe("w"));
   });
 
   it("sends Ctrl+C at once while its scrollback comes", async () => {

@@ -1203,7 +1203,8 @@ fn a_host_that_is_removed_takes_its_sessions_along() {
     runtime().block_on(async {
         let run = host.run();
         let mut screens = Vec::new();
-        for id in 1..=3 {
+        // More than the server lets one connection do at once.
+        for id in 1..=14 {
             let opened = run
                 .open(SessionId::new(id), &SessionOptions::default())
                 .await;
@@ -1213,9 +1214,9 @@ fn a_host_that_is_removed_takes_its_sessions_along() {
             screens.push(one);
         }
         let other = HostId::parse("other").unwrap();
-        run.shells.host_removed(&other).await;
-        assert_eq!(run.files.load().unwrap().len(), 3);
-        run.shells.host_removed(&run.saved.id).await;
+        assert_eq!(run.shells.host_removed(&other).await, 0);
+        assert_eq!(run.files.load().unwrap().len(), 14);
+        assert_eq!(run.shells.host_removed(&run.saved.id).await, 0);
         assert_eq!(host.sessions(), "");
         assert_eq!(run.files.load().unwrap(), []);
 
@@ -1229,7 +1230,7 @@ fn a_host_that_is_removed_takes_its_sessions_along() {
         run.app.down.store(true, Ordering::Relaxed);
         host.sshd.kill_sessions();
         let began = std::time::Instant::now();
-        run.shells.host_removed(&run.saved.id).await;
+        assert_eq!(run.shells.host_removed(&run.saved.id).await, 1);
         assert!(began.elapsed() < Duration::from_secs(12));
         assert_eq!(run.files.load().unwrap(), []);
         // Its tab closes at once, though nobody can end it any more.

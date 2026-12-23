@@ -21,7 +21,7 @@ use tauminus_domain::SessionId;
 use tauminus_domain::hold::{HeldId, Launch, Launched, Nonce};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::time::timeout;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use crate::held::{DialError, Dialled, Duplex, HolderDial};
 use crate::ports::{BoxFuture, KeptSession, KeptState, SocketError, SshConnection};
@@ -260,9 +260,7 @@ impl HostDial {
         };
         match here.session.state {
             KeptState::Here | KeptState::Unreachable => {}
-            KeptState::Ended { .. } | KeptState::Lost { .. } => return Err(DialError::Gone),
-            KeptState::Orphaned { pid } => {
-                warn!(id = %self.id, ?pid, "a lost session's program still runs on its host");
+            KeptState::Ended { .. } | KeptState::Lost { .. } | KeptState::Orphaned { .. } => {
                 return Err(DialError::Gone);
             }
         }
@@ -316,6 +314,23 @@ impl HolderDial for HostDial {
 
     fn clear(&self) -> BoxFuture<'_, ()> {
         Box::pin(self.holders.forget(self.id))
+    }
+
+    fn orphan(&self) -> BoxFuture<'_, Option<u32>> {
+        Box::pin(async move {
+            match self
+                .holders
+                .listed()
+                .await
+                .ok()?
+                .find(self.id)?
+                .session
+                .state
+            {
+                KeptState::Orphaned { pid } => pid,
+                _ => None,
+            }
+        })
     }
 }
 

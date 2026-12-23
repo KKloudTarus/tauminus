@@ -50,6 +50,68 @@ pub(crate) fn peer_pid(stream: &UnixStream) -> io::Result<i32> {
     pid.map_err(io::Error::from)
 }
 
+/// When `pid` started, as it is noted while it runs, to know it again: a
+/// number is used for another process later.
+pub(crate) fn noted_start(pid: u32) -> Option<u64> {
+    if cfg!(target_os = "linux") {
+        return start_ticks(pid);
+    }
+    let _ = pid;
+    now_seconds()
+}
+
+/// Whether the process that has the number `pid` now is the one whose start
+/// was noted. False when nobody can tell.
+pub(crate) fn is_same(pid: u32, noted: Option<u64>) -> bool {
+    let Some(noted) = noted else { return false };
+    if cfg!(target_os = "linux") {
+        return start_ticks(pid) == Some(noted);
+    }
+    // It ran when that was noted, so one that got its number since started
+    // later. The system tells whole seconds.
+    let age = age_seconds(pid).zip(now_seconds());
+    age.is_some_and(|(age, now)| now.saturating_sub(age) <= noted + 1)
+}
+
+/// Ticks from the start of the machine to that of the process.
+fn start_ticks(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The name before the third field may hold any character.
+    let rest = stat.rsplit_once(") ")?.1;
+    rest.split(' ').nth(19)?.trim().parse().ok()
+}
+
+fn now_seconds() -> Option<u64> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.ok().map(|now| now.as_secs())
+}
+
+/// How long the process has run. There is no safe call for it.
+fn age_seconds(pid: u32) -> Option<u64> {
+    #[expect(clippy::disallowed_methods, reason = "no async runtime in the helper")]
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-o", "etime=", "-p", &pid.to_string()])
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    age(std::str::from_utf8(&out.stdout).ok()?.trim())
+}
+
+/// `[[days-]hours:]minutes:seconds`.
+fn age(text: &str) -> Option<u64> {
+    let (days, time) = text.split_once('-').unwrap_or(("0", text));
+    let parts = time.split(':').collect::<Vec<_>>();
+    if !(2..=3).contains(&parts.len()) {
+        return None;
+    }
+    let time = parts.iter().try_fold(0_u64, |sum, part| {
+        sum.checked_mul(60)?.checked_add(part.parse().ok()?)
+    })?;
+    let days = days.parse::<u64>().ok()?.checked_mul(24 * 60 * 60)?;
+    days.checked_add(time)
+}
+
 /// Why a folder or a socket fails its rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Unsafe {
@@ -192,6 +254,29 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use crate::testdir::TestDir;
+
+    #[test]
+    fn a_process_is_known_by_its_start() {
+        let me = std::process::id();
+        let noted = noted_start(me);
+        assert!(is_same(me, noted));
+        assert!(!is_same(me, None));
+        // A tick, or on macOS more than what `ps` rounds away.
+        assert!(!is_same(me, Some(1)));
+        assert_eq!(age("00:07"), Some(7));
+        assert_eq!(age("01:02:03"), Some(3723));
+        assert_eq!(age("2-01:02:03"), Some(2 * 86_400 + 3723));
+        for wrong in [
+            "",
+            "7",
+            "a:b",
+            "1:2:3:4",
+            "x-01:02",
+            "99999999999999999999:1",
+        ] {
+            assert_eq!(age(wrong), None, "{wrong}");
+        }
+    }
 
     #[test]
     fn folder_rule_refuses_links_modes_and_other_owners() {

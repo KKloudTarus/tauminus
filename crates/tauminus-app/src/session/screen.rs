@@ -378,6 +378,9 @@ impl ScreenHistory {
             let shell = same.then(|| self.shell());
             snapshot.above = Some(ScreenAbove::new(fresh, rows, shell));
         } else {
+            // It may wait there for as long as the app runs.
+            let mut rows = rows;
+            rows.shrink_to_fit();
             self.above = Some(rows);
         }
         Ok(snapshot)

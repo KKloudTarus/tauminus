@@ -28,6 +28,7 @@ use super::server::{self, Waits};
 use super::signals::Signals;
 use super::stay::{self, Stay};
 use super::upgrade;
+use crate::sys;
 
 /// The argument that selects [`run`].
 pub(super) const RUN: &str = "hold-run";
@@ -241,6 +242,8 @@ fn prepare() -> Result<Prepared, String> {
     let record = Record {
         holder: std::process::id(),
         pid: None,
+        holder_start: sys::noted_start(std::process::id()),
+        pid_start: None,
         started: place::now_ms(),
         boot: place::boot(),
         version: env!("CARGO_PKG_VERSION").into(),

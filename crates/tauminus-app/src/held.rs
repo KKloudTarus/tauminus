@@ -12,13 +12,13 @@
 use std::collections::VecDeque;
 use std::io;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use tauminus_domain::TerminalSize;
 use tauminus_domain::hold::{
     Attach, Attached, Decoder, Details, Exit, Frame, FrameError, Greeting, HeldId, Hello,
-    INPUT_QUEUE, Launch, MAX_CHUNK, Nonce, Profile, Resume, Rgb, Role, Secret, Side, StartFailure,
-    Upgrade, VERSIONS, WINDOW, feature,
+    INPUT_QUEUE, Launch, MAX_CHUNK, Nonce, Profile, RING, Resume, Rgb, Role, Secret, Side,
+    StartFailure, Upgrade, VERSIONS, WINDOW, feature,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -54,6 +54,8 @@ const SECRET: Duration = Duration::from_secs(5);
 /// Scrollback a holder may send at once. It keeps at most the half of it, and
 /// ends what it began.
 const MOST_ROWS: usize = 2 * Launch::MAX_HISTORY as usize + 2 * MAX_CHUNK;
+/// The largest screen a holder paints.
+const MOST_SCREEN: usize = 32 * 1024 * 1024;
 /// How long a holder may take to end its session: a few seconds more than its
 /// program gets.
 const ENDING: Duration = Duration::from_secs(12);
@@ -196,6 +198,12 @@ pub trait HolderDial: Send + Sync + 'static {
         Box::pin(std::future::ready(()))
     }
 
+    /// The program of a holder that is gone, if it goes on without a
+    /// terminal.
+    fn orphan(&self) -> BoxFuture<'_, Option<u32>> {
+        Box::pin(std::future::ready(None))
+    }
+
     /// Called once the holder was told that the end of its program is known.
     fn over(&self) -> BoxFuture<'_, ()> {
         Box::pin(std::future::ready(()))
@@ -218,6 +226,15 @@ pub trait HolderDial: Send + Sync + 'static {
     fn foreground(&self, _pid: u32) -> Foreground {
         Foreground::Idle
     }
+}
+
+/// What the user is told of such a program.
+pub(crate) fn orphan_words(pid: Option<u32>) -> String {
+    let process = pid.map_or_else(String::new, |pid| format!(" (process {pid})"));
+    format!(
+        "This session was lost: the process that kept it is gone. Its program still \
+         runs{process}, without a terminal."
+    )
 }
 
 /// What the app knows of a session it attaches to.
@@ -307,7 +324,12 @@ pub async fn attach_under(
     }
     let attached = timeout(GREETING, link.attached())
         .await
-        .map_err(|_| HeldError::Silent)??;
+        .map_err(|_| HeldError::Silent)?
+        .map_err(|error| match error {
+            // It was asked by now, and may have started the program.
+            HeldError::Refused => HeldError::Silent,
+            error => error,
+        })?;
     if let Some(failure) = attached.failure {
         return Err(HeldError::Start(failure));
     }
@@ -377,13 +399,36 @@ impl Ends {
         if matches!(why, Stop::Left) {
             return;
         }
+        let gone = matches!(why, Stop::Gone);
+        let mut orphan = if gone { dial.orphan().await } else { None };
+        if orphan.is_some() {
+            // Its terminal just closed, and most programs end with that.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            orphan = dial.orphan().await;
+        }
+        if orphan.is_some() && self.ended() && dial.end_later().await {
+            waiting.push_back(TerminalEvent::Closed);
+            self.flush(&mut waiting).await;
+            return;
+        }
+        if let Some(pid) = orphan.filter(|_| !self.ended()) {
+            let words = format!("\x1b[0m\r\n{}\r\n", orphan_words(Some(pid)));
+            waiting.extend(
+                [
+                    Repaint::Start { fresh: false },
+                    Repaint::Bytes(words.into_bytes()),
+                    Repaint::End { same: false },
+                ]
+                .map(TerminalEvent::Repaint),
+            );
+        }
         waiting.push_back(if self.ended() {
             TerminalEvent::Closed
         } else {
             TerminalEvent::Lost
         });
         let told = self.flush(&mut waiting).await;
-        if matches!(why, Stop::Gone) && (told || self.ended()) {
+        if gone && (told || self.ended()) {
             // If the app dies before that, its next start tells.
             self.events.closed().await;
             dial.clear().await;
@@ -672,13 +717,27 @@ impl Link {
     }
 }
 
+/// A time whose age also counts what a computer slept.
+#[derive(Debug, Clone, Copy)]
+struct Moment(Instant, SystemTime);
+
+impl Moment {
+    fn now() -> Self {
+        Self(Instant::now(), SystemTime::now())
+    }
+
+    fn age(self) -> Duration {
+        self.0.elapsed().max(self.1.elapsed().unwrap_or_default())
+    }
+}
+
 struct Sent {
     seq: u64,
     bytes: zeroize::Zeroizing<Vec<u8>>,
     /// Reports the write when the last part of it reached the program.
     delivery: Option<InputDelivery>,
     /// When it came, for a password.
-    secret: Option<Instant>,
+    secret: Option<Moment>,
 }
 
 /// Runs one held session until its program ends or its holder is gone.
@@ -713,6 +772,8 @@ struct Driver {
     asked: bool,
     /// Output before this was there before the app was.
     live_from: u64,
+    /// The bytes of it that came.
+    early: usize,
     /// What the user asked for and was not told about yet.
     renewal: Option<Renewal>,
     /// The last frame of rows ended in the middle of one. `None` before the
@@ -781,6 +842,7 @@ impl Driver {
             painting: None,
             asked: false,
             live_from: 0,
+            early: 0,
             renewal: None,
             row_open: None,
         };
@@ -797,7 +859,7 @@ impl Driver {
         self.ends.program.send_replace(attached.pid);
         let release = self.link.renews.then(|| self.link.release.clone());
         self.ends.release.send_replace(release);
-        self.row_open = None;
+        (self.row_open, self.early) = (None, 0);
         let paint = |fresh| {
             Some(Painting {
                 fresh,
@@ -1070,6 +1132,10 @@ impl Driver {
                     return None;
                 }
                 if offset < self.live_from {
+                    self.early += bytes.len();
+                    if self.early > RING + MAX_CHUNK {
+                        return Some(self.too_much());
+                    }
                     self.repaint(Repaint::Bytes(bytes));
                     self.heard = Some(end);
                     if end >= self.live_from {
@@ -1084,11 +1150,13 @@ impl Driver {
             Frame::Resized { size, .. } => self.resized(size),
             Frame::History { bytes, skipped, .. } => {
                 self.bulk += bytes.len() as u64;
-                if let Some(painting) = &mut self.painting {
-                    painting.rows += bytes.len();
-                    if painting.rows > MOST_ROWS {
-                        return Some(self.too_much());
-                    }
+                // It comes only with a picture that was announced.
+                let Some(painting) = &mut self.painting else {
+                    return Some(self.too_much());
+                };
+                painting.rows += bytes.len();
+                if painting.rows > MOST_ROWS {
+                    return Some(self.too_much());
                 }
                 if skipped > 0 {
                     let end = if self.row_open == Some(true) {
@@ -1112,13 +1180,13 @@ impl Driver {
             } => {
                 self.resized(size);
                 self.bulk += bytes.len() as u64;
-                let mut fresh = false;
-                if let Some(painting) = &mut self.painting {
-                    fresh = painting.fresh;
-                    painting.screen += bytes.len();
-                    if painting.screen > crate::ScreenSnapshot::MAX_BYTES {
-                        return Some(self.too_much());
-                    }
+                let Some(painting) = &mut self.painting else {
+                    return Some(self.too_much());
+                };
+                let fresh = painting.fresh;
+                painting.screen += bytes.len();
+                if painting.screen > MOST_SCREEN {
+                    return Some(self.too_much());
                 }
                 self.repaint(Repaint::Bytes(bytes));
                 if last {
@@ -1188,6 +1256,30 @@ impl Driver {
         }
     }
 
+    /// Reads what was typed while the connection was broken, for `away`.
+    fn catch_up(&mut self, away: Duration) {
+        while let Ok(input) = self.ends.inputs.try_recv() {
+            if away <= SECRET {
+                self.type_in(input);
+                continue;
+            }
+            // Nobody knows when it was typed, or what reads it now.
+            let (input, delivery) = input.split_delivery();
+            match (input, delivery) {
+                (TerminalInput::Secret(_) | TerminalInput::SecretBytes(_), delivery) => {
+                    debug!(id = %self.session.id, "a password came too late");
+                    if let Some(delivery) = delivery {
+                        delivery.failed();
+                    }
+                }
+                (input, None) => self.type_in(input),
+                (input, Some(delivery)) => {
+                    self.type_in(TerminalInput::Pending(Box::new(input), delivery));
+                }
+            }
+        }
+    }
+
     fn type_in(&mut self, input: TerminalInput) {
         // Once it is in the holder's hands it cannot be taken back, so this
         // is where a guarded write is decided.
@@ -1198,7 +1290,7 @@ impl Driver {
             input,
             TerminalInput::Secret(_) | TerminalInput::SecretBytes(_)
         );
-        let secret = secret.then(Instant::now);
+        let secret = secret.then(Moment::now);
         let bytes = match input {
             TerminalInput::Resize(size) => {
                 self.size = Some(size);
@@ -1250,6 +1342,7 @@ impl Driver {
 
     /// Connects again after a break, and goes on where the output stopped.
     async fn reconnect(&mut self) -> Result<(), Stop> {
+        let broke = Moment::now();
         // What the session was not given yet stays in order before the rest.
         let all = self.painting.is_some()
             || std::mem::take(&mut self.asked)
@@ -1271,7 +1364,7 @@ impl Driver {
         // What it has already counts until it says that the program took it.
         for mut sent in std::mem::take(&mut self.unwritten) {
             if sent.seq > attached.input {
-                if sent.secret.is_some_and(|came| came.elapsed() > SECRET) {
+                if sent.secret.is_some_and(|came| came.age() > SECRET) {
                     // Its number is still used, or those after it would wait.
                     self.unwritten_bytes -= sent.bytes.len();
                     (sent.bytes, sent.delivery) = (zeroize::Zeroizing::default(), None);
@@ -1280,6 +1373,7 @@ impl Driver {
             }
             self.unwritten.push_back(sent);
         }
+        self.catch_up(broke.age());
         Ok(())
     }
 }
@@ -1300,13 +1394,22 @@ async fn connect(
         if ends.events.is_closed() && !ends.ended() {
             return Err(Stop::Left);
         }
-        let opened = timeout(GREETING, async {
+        let opening = timeout(GREETING, async {
             let mut link = Link::open(dial, session).await?;
             link.queue(&Frame::Attach(ask.clone()));
             let attached = link.attached().await?;
             Ok::<_, HeldError>((link, attached))
-        })
-        .await;
+        });
+        tokio::pin!(opening);
+        let opened = tokio::select! {
+            opened = &mut opening => opened,
+            // Before that nobody needs to know.
+            () = tokio::time::sleep_until(began + SHORT), if !ends.away => {
+                ends.away = true;
+                let _ = ends.events.send(TerminalEvent::Away(true)).await;
+                opening.await
+            }
+        };
         refusals = match &opened {
             Ok(Err(HeldError::Refused)) => refusals + 1,
             _ => 0,

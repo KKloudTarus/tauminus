@@ -181,11 +181,7 @@ impl LocalShells {
                 true,
             ),
             KeptState::Orphaned { pid } => {
-                let process = pid.map_or_else(String::new, |pid| format!(" (process {pid})"));
-                orphan = format!(
-                    "This session was lost: the process that kept it is gone. Its program \
-                     still runs{process}, without a terminal."
-                );
+                orphan = crate::held::orphan_words(pid);
                 (&*orphan, None, true)
             }
             KeptState::Lost { restarted: false } => (

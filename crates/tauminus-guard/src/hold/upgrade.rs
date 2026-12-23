@@ -178,7 +178,10 @@ pub(super) fn check(next: &Next, version: &str, whole: &[u8]) -> Result<UnixStre
         stream: &mut ours,
         until,
     };
-    let verdict = put(&mut within, whole)
+    // It keeps others out before it gets anything.
+    let verdict = within
+        .read_exact(&mut [0])
+        .and_then(|()| put(&mut within, whole))
         .and_then(|()| take(&mut within, 4096))
         .and_then(|answer| Ok(serde_json::from_slice::<Verdict>(&answer)?));
     let reason = match verdict {
@@ -200,7 +203,7 @@ pub(crate) fn checker() -> ExitCode {
     let Ok(mut old) = own_input() else {
         return ExitCode::FAILURE;
     };
-    let Ok(whole) = take(&mut old, MOST) else {
+    let Ok(whole) = old.write_all(&[1]).and_then(|()| take(&mut old, MOST)) else {
         return ExitCode::FAILURE;
     };
     let read = std::panic::catch_unwind(|| super::server::try_load(&whole));

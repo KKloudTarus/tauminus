@@ -417,8 +417,9 @@ permission, unsupported platform. Each class has its own message and action.
   fetched before changes are followed. When events are lost, the full state is
   fetched again. A command that may already have changed the host is never
   sent again by itself.
-- No status, dialog or notice claims that a session survives a lost connection,
-  a logout or a reboot of its host.
+- No status, dialog or notice claims that a session survives a logout or a
+  reboot of its host, nor that it survives a lost connection unless the host
+  keeps it (section 10).
 
 ## 5 Projects
 

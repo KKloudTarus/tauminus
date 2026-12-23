@@ -398,6 +398,8 @@ enum Program {
         until: Instant,
         /// At the latest.
         end: Instant,
+        /// That time is over, and what waited for the model is read once.
+        last: bool,
     },
     Ended(Exit),
 }
@@ -862,13 +864,21 @@ impl Holder {
             self.quiet = None;
         }
         if let Program::Draining {
-            pty, until, end, ..
-        } = &self.program
+            pty,
+            until,
+            end,
+            last,
+            ..
+        } = &mut self.program
             && *until <= now
-            // What was read and is not in the model yet makes the rest wait.
-            && (*end <= now && self.output.has_room() || !pty.has_output())
         {
-            self.ended();
+            // What was read and is not in the model yet makes the rest wait.
+            let over = *end <= now && self.output.has_room();
+            if over && *last || !pty.has_output() {
+                self.ended();
+            } else {
+                *last = over;
+            }
         }
         for client in &mut self.clients {
             if client.role().is_none() && client.since + GREETING <= now {
@@ -915,6 +925,7 @@ impl Holder {
                         exit,
                         until: now + DRAIN,
                         end: now + LONGEST_DRAIN,
+                        last: false,
                     };
                 }
             }
@@ -1271,10 +1282,11 @@ impl Holder {
             .files
             .write_record(&self.record)
             .map_err(|_| StartFailure::Storage)?;
-        let pty = Pty::start(launch, self.output.size(), self.core)?;
-        self.record.pid = Some(pty.pid());
-        // Only tells a lost program from one that ended.
-        let _ = self.place.files.write_record(&self.record);
+        let (record, files) = (&mut self.record, &self.place.files);
+        let pty = Pty::start(launch, self.output.size(), self.core, |pid| {
+            (record.pid, record.pid_start) = (Some(pid), sys::noted_start(pid));
+            files.write_record(record)
+        })?;
         // This also drops the environment, which can hold keys.
         self.program = Program::Running(pty);
         self.deadline = None;

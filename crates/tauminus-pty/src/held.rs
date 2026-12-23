@@ -23,7 +23,7 @@ use tauminus_app::held::{
 };
 use tauminus_app::held_host::kept_sessions;
 use tauminus_app::ports::{
-    BoxFuture, Foreground, HeldNote, KeptSession, KeptShells, LaunchError, PtyLauncher,
+    BoxFuture, Foreground, HeldNote, KeptSession, KeptShells, KeptState, LaunchError, PtyLauncher,
     TerminalStream,
 };
 use tauminus_domain::hold::{
@@ -81,6 +81,21 @@ impl Holders {
     fn end(&self, id: HeldId) -> bool {
         let stopped = self.run("hold-stop", id);
         self.forget(id) || stopped
+    }
+
+    fn list(&self) -> Result<Vec<KeptSession>, String> {
+        let mut command = self
+            .command("hold-list", None)
+            .ok_or("this build has no helper")?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "callers run this off the async workers"
+        )]
+        let out = command.output().map_err(|error| error.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+        }
+        Ok(kept_sessions(&String::from_utf8_lossy(&out.stdout)))
     }
 
     fn run(&self, mode: &str, id: HeldId) -> bool {
@@ -281,19 +296,7 @@ impl KeptShells for HeldPtyLauncher {
         if !self.holders.folder.exists() {
             return Ok(Vec::new());
         }
-        let mut command = self
-            .holders
-            .command("hold-list", None)
-            .ok_or("this build has no helper")?;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "callers run this off the async workers"
-        )]
-        let out = command.output().map_err(|error| error.to_string())?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
-        }
-        Ok(kept_sessions(&String::from_utf8_lossy(&out.stdout)))
+        self.holders.list()
     }
 
     fn attach(&self, id: SessionId) -> Result<(HeldNote, TerminalSize, TerminalStream), String> {
@@ -519,6 +522,22 @@ impl HolderDial for SocketDial {
         let (holders, id) = (self.holders.clone(), self.id);
         Box::pin(async move {
             let _ = tokio::task::spawn_blocking(move || holders.forget(id)).await;
+        })
+    }
+
+    fn orphan(&self) -> BoxFuture<'_, Option<u32>> {
+        let (holders, id) = (self.holders.clone(), self.id);
+        Box::pin(async move {
+            let find = move || {
+                let session = SessionId::new(u128::from_be_bytes(*id.as_bytes()));
+                let all = holders.list().ok()?;
+                let state = all.into_iter().find(|one| one.id == session)?.state;
+                match state {
+                    KeptState::Orphaned { pid } => pid,
+                    _ => None,
+                }
+            };
+            tokio::task::spawn_blocking(find).await.ok().flatten()
         })
     }
 

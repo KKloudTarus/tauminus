@@ -37,6 +37,10 @@ const SOONEST: Duration = Duration::from_secs(2);
 const LATEST: Duration = Duration::from_secs(60);
 /// How long the removal of a host waits for its sessions to end.
 const REMOVAL: Duration = Duration::from_secs(10);
+/// How many it ends at once: each takes up to two of the ten channels that a
+/// server allows one connection by default.
+const AT_ONCE: usize = 3;
+const AGAIN: Duration = Duration::from_millis(300);
 
 /// What this computer knows of one session on a host. No secret is in it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -703,8 +707,8 @@ impl HostShells {
 impl HostShells {
     /// The user removes `host` from the app, which cannot reach it any more
     /// afterwards. Ends what it keeps there, as far as the host answers
-    /// soon, and forgets it.
-    pub async fn host_removed(&self, host: &HostId) {
+    /// soon, and forgets it. Returns how many may still run.
+    pub async fn host_removed(&self, host: &HostId) -> usize {
         let of_host = |one: &HostSession| one.host == host.as_str();
         let there: Vec<_> = self
             .known()
@@ -713,23 +717,32 @@ impl HostShells {
             .cloned()
             .collect();
         let mut ends = tokio::task::JoinSet::new();
+        let turns = Arc::new(tokio::sync::Semaphore::new(AT_ONCE));
+        let until = tokio::time::Instant::now() + REMOVAL;
         for record in there {
             let Ok(id) = record.id.parse::<HeldId>() else {
                 continue;
             };
             let holders = HostHolders::new(self.way(host, None, record.helper));
-            let shells = self.clone();
+            let (shells, turns) = (self.clone(), Arc::clone(&turns));
             ends.spawn(async move {
-                match tokio::time::timeout(REMOVAL, holders.end(id, record.socket.as_deref())).await
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(why)) => warn!(%id, why, "a session stays on a removed host"),
-                    Err(_) => warn!(%id, "a session stays on a removed host"),
+                let ending = async {
+                    let _turn = turns.acquire().await;
+                    while let Err(why) = holders.end(id, record.socket.as_deref()).await {
+                        debug!(%id, why, "a session on a removed host is not ended yet");
+                        tokio::time::sleep(AGAIN).await;
+                    }
+                };
+                let ended = tokio::time::timeout_at(until, ending).await.is_ok();
+                if !ended {
+                    warn!(%id, "a session may still run on a removed host");
                 }
                 shells.forget(id).await;
+                ended
             });
         }
-        while ends.join_next().await.is_some() {}
+        let ended = ends.join_all().await;
+        ended.into_iter().filter(|ended| !ended).count()
     }
 }
 
@@ -888,6 +901,10 @@ impl HolderDial for Kept {
             self.dial.clear().await;
             self.over().await;
         })
+    }
+
+    fn orphan(&self) -> BoxFuture<'_, Option<u32>> {
+        self.dial.orphan()
     }
 
     fn over(&self) -> BoxFuture<'_, ()> {

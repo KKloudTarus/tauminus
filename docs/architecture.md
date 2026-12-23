@@ -897,8 +897,9 @@ to a holder: a process of the helper, one per session, that outlives the app
 - `tauminus-pty`, `held`: starts holders on this computer and lists them.
 
 The driver connects again after any break and gives up only when the holder is
-surely gone: its lock is free, or its host lists the same folder without it. Until
-then the session is out of reach. The session never sees the connection: it gets output, a repaint,
+surely gone (its lock is free, or its host lists the same folder without it),
+when ten answers in a row were refused, or after an hour on this computer and 30
+days on a host. Until then the session is out of reach. The session never sees the connection: it gets output, a repaint,
 or word that the holder is out of reach.
 
 ### Views and sessions

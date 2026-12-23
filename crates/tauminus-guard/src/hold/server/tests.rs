@@ -14,6 +14,8 @@ fn record() -> Record {
     Record {
         holder: 1,
         pid: Some(2),
+        holder_start: None,
+        pid_start: None,
         started: 3,
         boot: boot(),
         version: "0.0.7".into(),

@@ -1319,7 +1319,10 @@ pub(crate) async fn host_delete(
     if let Some(shells) = kept.on_hosts()
         && book.snapshot().await.host(&id).is_some()
     {
-        shells.host_removed(&id).await;
+        let left = shells.host_removed(&id).await;
+        if left > 0 {
+            tracing::warn!(left, "terminals may still run on a deleted host");
+        }
     }
     let (removed, saved) = book
         .remove_host(&id, || {

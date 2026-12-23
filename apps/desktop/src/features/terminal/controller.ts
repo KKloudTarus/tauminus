@@ -458,9 +458,12 @@ function encodedFor(raw: string, modes: Terminal["modes"]): string {
   // oxlint-disable-next-line no-control-regex -- a cursor key starts with one
   const key = /^\u001b[[O]([A-DFH])$/u.exec(raw)?.[1];
   if (key) return `\u001b${modes.applicationCursorKeysMode ? "O" : "["}${key}`;
-  // No key sends a line break and more: it was pasted, and must not run.
-  if (raw.length > 1 && /[\r\n]/u.test(raw) && !raw.startsWith("\u001b"))
-    return asPaste(raw, modes.bracketedPasteMode);
+  const pasted = pastedText(raw);
+  if (pasted !== undefined) return asPaste(pasted, modes.bracketedPasteMode);
+  // Only Alt+Enter sends a line break and more: the rest was pasted, and must
+  // not run, whatever it starts with.
+  if (raw.length > 1 && /[\r\n]/u.test(raw) && raw !== "\u001b\r")
+    return defusePaste(asPaste(raw, modes.bracketedPasteMode));
   return raw;
 }
 
@@ -644,12 +647,8 @@ export class TerminalController {
   #lateMarks: { shell: ShellStateView; placed: boolean } | undefined;
   /** The checkpoint on its way only adds the scrollback: typing goes on. */
   #adding = false;
-  /** What the user typed while it was painted. */
-  #typedMeanwhile: {
-    raw: string;
-    phone: { accepted: (() => void) | undefined } | undefined;
-    pointer: boolean;
-  }[] = [];
+  /** What was typed while it was painted, here or from elsewhere, in order. */
+  #typedMeanwhile: { type: () => void; drop?: () => void }[] = [];
   /** The session that ended here. The backend keeps its screen until this closes it. */
   #ended: TerminalSession | undefined;
   /** The offset after the last output received, in all the session printed. */
@@ -1290,11 +1289,11 @@ export class TerminalController {
         if (raw !== "\u0003") {
           // What they do depends on the screen, which is whole in a moment.
           const [phone, pointer] = [this.#phoneInput, this.#fromPointer];
-          this.#typedMeanwhile.push({ raw, phone, pointer });
+          this.#typedMeanwhile.push({ type: () => this.#typeAgain(raw, phone, pointer) });
           return;
         }
         // Ctrl+C goes ahead of what waits, as before a paste question.
-        this.#typedMeanwhile = [];
+        this.#dropWaiting();
       }
       // While files come, keys would go into the protocol; the backend
       // refuses them too. Ctrl+C stops the transfer.
@@ -2414,11 +2413,35 @@ export class TerminalController {
    * this pane's shell asked, whatever the other one did.
    */
   typeShared(data: string): void {
-    const pasted = pastedText(data);
-    this.#typeInput(
-      pasted === undefined ? data : asPaste(pasted, this.terminal.modes.bracketedPasteMode),
-      { checkPaste: true },
-    );
+    this.#whenWhole(data, () => {
+      const pasted = pastedText(data);
+      this.#typeInput(
+        pasted === undefined ? data : asPaste(pasted, this.terminal.modes.bracketedPasteMode),
+        { checkPaste: true },
+      );
+    });
+  }
+
+  /**
+   * Runs `type`, which types `data`, behind the keys that wait while
+   * scrollback is painted.
+   */
+  #whenWhole(data: string, type: () => void): void {
+    if (!this.#adding || this.inputLocked || TERMINAL_REPLY.test(data)) {
+      type();
+      return;
+    }
+    const operation = this.#automatic;
+    if (!operation) {
+      this.#typedMeanwhile.push({ type });
+      return;
+    }
+    if (operation.claimed) return;
+    operation.claimed = true;
+    this.#typedMeanwhile.push({
+      type: () => this.withAutomaticInput(operation.admission, type),
+      drop: () => operation.admission.finish(false),
+    });
   }
 
   /**
@@ -2500,6 +2523,7 @@ export class TerminalController {
     if (!this.#automatic) this.#accepting = undefined;
     const delivery = this.#claimDelivery();
     this.#used = true;
+    this.#dropWaiting();
     this.#clearPasteQueue();
     this.#deliver("\u0003", delivery);
   }
@@ -2519,11 +2543,13 @@ export class TerminalController {
       broadcast?: boolean;
     },
   ): void {
-    this.#typeInput(data, {
-      checkPaste: options?.paste === true,
-      ...(options?.pasteConfirmed ? { pasteConfirmed: true } : {}),
-      ...(options?.broadcast ? { broadcast: true } : {}),
-    });
+    this.#whenWhole(data, () =>
+      this.#typeInput(data, {
+        checkPaste: options?.paste === true,
+        ...(options?.pasteConfirmed ? { pasteConfirmed: true } : {}),
+        ...(options?.broadcast ? { broadcast: true } : {}),
+      }),
+    );
   }
 
   #typeInput(
@@ -3106,7 +3132,7 @@ export class TerminalController {
   /** Nobody can know what keys would do on a screen that is not right. */
   #stopInput(): void {
     this.#adding = false;
-    this.#typedMeanwhile = [];
+    this.#dropWaiting();
     this.#clearPasteQueue();
     this.#accepting = undefined;
     this.#input.clear();
@@ -3116,16 +3142,26 @@ export class TerminalController {
 
   /** Types what waited for the screen, as it was typed. */
   #typeWaiting(): void {
-    for (const { raw, phone, pointer } of this.#typedMeanwhile.splice(0)) {
-      this.#phoneInput = phone;
-      this.#fromPointer = pointer;
-      try {
-        this.terminal.input(encodedFor(raw, this.terminal.modes), true);
-      } finally {
-        this.#phoneInput = undefined;
-        this.#fromPointer = false;
-      }
+    for (const { type } of this.#typedMeanwhile.splice(0)) type();
+  }
+
+  #typeAgain(
+    raw: string,
+    phone: { accepted: (() => void) | undefined } | undefined,
+    pointer: boolean,
+  ): void {
+    this.#phoneInput = phone;
+    this.#fromPointer = pointer;
+    try {
+      this.terminal.input(encodedFor(raw, this.terminal.modes), true);
+    } finally {
+      this.#phoneInput = undefined;
+      this.#fromPointer = false;
     }
+  }
+
+  #dropWaiting(): void {
+    for (const { drop } of this.#typedMeanwhile.splice(0)) drop?.();
   }
 
   #requestScreen(): void {
@@ -3136,6 +3172,7 @@ export class TerminalController {
           return;
         if (error instanceof SessionCommandError && error.code === "unavailable") {
           this.#checkpointUnavailable = true;
+          if (this.#adding) this.#stopInput();
           this.#notify();
         } else {
           ignoreEndedSession(error);
@@ -4553,6 +4590,11 @@ export class TerminalController {
         if (frame instanceof Uint8Array) replay.bytes += frame.byteLength;
         if (replay.following.length > 512 || replay.bytes > 512 * 1024) {
           this.#screenReplay = undefined;
+          if (this.#adding) {
+            // Output is missing now.
+            this.#stopInput();
+            this.#notify();
+          }
           this.#ackDiscarded(replay.bytes);
           this.#requestScreen();
           this.#settleExit();

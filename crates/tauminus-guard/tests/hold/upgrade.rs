@@ -165,7 +165,9 @@ fn a_running_program_does_not_notice() {
     let exit = client.exit();
     assert_eq!((exit.code, exit.signal), (Some(7), None));
     all.append(&mut client.seen);
-    let text = String::from_utf8(all).unwrap();
+    // When a terminal's queue is full, macOS writes the return of a line break
+    // twice, also without a holder.
+    let text = String::from_utf8(all).unwrap().replace("\r\r\n", "\r\n");
     let numbers: Vec<u32> = text
         .lines()
         .filter_map(|line| line.rsplit_once('n')?.1.strip_suffix('.')?.parse().ok())
@@ -368,7 +370,7 @@ fn a_state_that_is_lost_costs_only_the_screen() {
     let len = format!("\\{:03o}", verdict.len());
     let guard = GUARD;
     let script = format!(
-        "#!/bin/sh\nif [ \"$1\" = hold-check ]; then printf '\\0\\0\\0\\0\\0\\0\\0{len}{verdict}' >&0; exec sleep 0.2; fi\nsleep 0.5; exec -a hold-resume '{guard}' \"$@\"\n"
+        "#!/bin/sh\nif [ \"$1\" = hold-check ]; then printf '\\1\\0\\0\\0\\0\\0\\0\\0{len}{verdict}' >&0; exec sleep 0.2; fi\nsleep 0.5; exec -a hold-resume '{guard}' \"$@\"\n"
     );
     let forgetful = installed.release(script.as_bytes());
     held.upgrade(&forgetful).unwrap();

@@ -318,7 +318,13 @@ impl Client {
                 Ok(0) => return None,
                 Ok(n) => self.frames.push(&buffer[..n]),
                 Err(error) if error.kind() == ErrorKind::ConnectionReset => return None,
-                Err(error) => panic!("nothing came: {error}"),
+                Err(error) => panic!(
+                    "nothing came: {error}, at {}, keys {} of {}, last {:?}",
+                    self.offset,
+                    self.input_done,
+                    self.seq,
+                    String::from_utf8_lossy(&self.seen[self.seen.len().saturating_sub(80)..])
+                ),
             }
         }
     }
@@ -978,6 +984,66 @@ fn whatever_is_left_of_a_session_can_be_stopped() {
     signal(held.pid, nix::sys::signal::Signal::SIGSTOP);
     assert!(place.stop(&held));
     eventually("the end of the holder", || (!alive(held.pid)).then_some(()));
+}
+
+/// The record is older than the process that has the number now.
+#[test]
+fn a_process_that_got_the_number_of_a_lost_program_is_left_alone() {
+    let place = Place::new();
+    let held = place.start(&place.sh("echo up; read a")).unwrap();
+    let (mut client, attached) = held.attach();
+    client.until("up");
+    signal(held.pid, nix::sys::signal::Signal::SIGKILL);
+    eventually("the end of both", || {
+        (!alive(held.pid) && !alive(attached.pid)).then_some(())
+    });
+    // The start is known to a second where the system tells no more.
+    std::thread::sleep(Duration::from_millis(2500));
+    // A holder leads a session of its own, as a program does.
+    let other = place.start(&place.sh("echo up; read a")).unwrap();
+    let file = place.folder().join(format!("{}.json", held.session));
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    record["pid"] = other.pid.into();
+    record["holder"] = other.pid.into();
+    std::fs::write(&file, record.to_string()).unwrap();
+    assert_eq!(place.state(&held).as_deref(), Some("lost"));
+    assert!(!place.stop(&held));
+    assert!(alive(other.pid));
+    // Not even when someone else has the lock.
+    let lock = place.folder().join(format!("{}.lock", held.session));
+    let lock = std::fs::File::create(lock).unwrap();
+    lock.lock().unwrap();
+    assert!(!place.stop(&held));
+    assert!(alive(other.pid));
+}
+
+/// The holder was killed before it noted the program's number.
+#[test]
+fn a_program_nobody_knows_does_not_run() {
+    let place = Place::new();
+    let ran = place.root.join("ran");
+    let script = format!("echo > {}", ran.display());
+    for goes in [false, true] {
+        let pair = nix::pty::openpty(None, None).unwrap();
+        let (mut holder, child) = UnixStream::pair().unwrap();
+        let mut child = Command::new(GUARD)
+            .args(["hold-child", "0", "sh", "/bin/sh", "-c", &script])
+            .stdin(pair.slave.try_clone().unwrap())
+            .stdout(pair.slave)
+            .stderr(std::os::fd::OwnedFd::from(child))
+            .spawn()
+            .unwrap();
+        // Long enough to get as far as it can.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!ran.exists());
+        if goes {
+            holder.write_all(&[1]).unwrap();
+        }
+        drop(holder);
+        assert_eq!(child.wait().unwrap().success(), goes);
+        assert_eq!(ran.exists(), goes);
+    }
 }
 
 #[test]
