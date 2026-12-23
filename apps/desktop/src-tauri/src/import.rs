@@ -119,21 +119,32 @@ pub(crate) async fn key_file_pick<R: tauri::Runtime>(
     let picked = picked
         .map_err(|e| CommandError::new(ErrorCode::Internal, e.to_string()))?
         .and_then(|path| path.into_path().ok());
-    Ok(picked.map(|path| home_relative(&path, home.as_deref())))
+    picked
+        .map(|path| {
+            home_relative(&path, home.as_deref()).ok_or_else(|| {
+                CommandError::new(
+                    ErrorCode::InvalidArgument,
+                    "the chosen file's name is not valid Unicode, so it cannot be saved as written",
+                )
+            })
+        })
+        .transpose()
 }
 
 /// `path` as `~/…` when it is under `home`, else as it is. The part after
 /// `~` uses `/` on every system, as the field's `~/.ssh/id_ed25519` does.
-fn home_relative(path: &Path, home: Option<&Path>) -> String {
+/// `None` when the path is not valid Unicode: a lossy spelling would name
+/// another file, or none.
+fn home_relative(path: &Path, home: Option<&Path>) -> Option<String> {
     match home.and_then(|h| path.strip_prefix(h).ok()) {
         Some(rest) if !rest.as_os_str().is_empty() => {
-            let names: Vec<_> = rest
+            let names = rest
                 .components()
-                .map(|name| name.as_os_str().to_string_lossy())
-                .collect();
-            format!("~/{}", names.join("/"))
+                .map(|name| name.as_os_str().to_str())
+                .collect::<Option<Vec<_>>>()?;
+            Some(format!("~/{}", names.join("/")))
         }
-        _ => path.display().to_string(),
+        _ => path.to_str().map(str::to_owned),
     }
 }
 

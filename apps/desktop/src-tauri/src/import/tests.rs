@@ -255,24 +255,44 @@ fn a_picked_key_under_home_reads_as_the_form_writes_it() {
     let home = Path::new("/Users/ana");
     assert_eq!(
         home_relative(Path::new("/Users/ana/.ssh/id_ed25519"), Some(home)),
-        "~/.ssh/id_ed25519"
+        Some("~/.ssh/id_ed25519".to_owned())
     );
     assert_eq!(
         home_relative(Path::new("/Users/ana/.ssh/work/id_rsa"), Some(home)),
-        "~/.ssh/work/id_rsa"
+        Some("~/.ssh/work/id_rsa".to_owned())
     );
     // Outside home, or with no home known, the path stays as picked.
     assert_eq!(
         home_relative(Path::new("/Volumes/keys/ops"), Some(home)),
-        "/Volumes/keys/ops"
+        Some("/Volumes/keys/ops".to_owned())
     );
     assert_eq!(
         home_relative(Path::new("/Users/ana2/k"), Some(home)),
-        "/Users/ana2/k"
+        Some("/Users/ana2/k".to_owned())
     );
     assert_eq!(
         home_relative(Path::new("/Users/ana/k"), None),
-        "/Users/ana/k"
+        Some("/Users/ana/k".to_owned())
+    );
+}
+
+/// A name that is not valid Unicode is refused, never saved lossily.
+#[cfg(unix)]
+#[test]
+fn a_picked_key_with_a_name_that_is_not_unicode_is_refused() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+    let home = Path::new("/Users/ana");
+    let odd = Path::new(OsStr::from_bytes(b"/Users/ana/.ssh/id_\xff"));
+    assert_eq!(home_relative(odd, Some(home)), None);
+    let outside = Path::new(OsStr::from_bytes(b"/keys/\xffops"));
+    assert_eq!(home_relative(outside, Some(home)), None);
+    assert_eq!(home_relative(outside, None), None);
+    // Only the part that is written counts: `~` stands for any home.
+    let odd_home = Path::new(OsStr::from_bytes(b"/Users/\xff"));
+    assert_eq!(
+        home_relative(&odd_home.join(".ssh/k"), Some(odd_home)),
+        Some("~/.ssh/k".to_owned())
     );
 }
 
@@ -285,6 +305,6 @@ fn a_picked_key_under_a_windows_home_uses_forward_slashes() {
             Path::new(r"C:\Users\ana\.ssh\id_ed25519"),
             Some(Path::new(r"C:\Users\ana"))
         ),
-        "~/.ssh/id_ed25519"
+        Some("~/.ssh/id_ed25519".to_owned())
     );
 }
