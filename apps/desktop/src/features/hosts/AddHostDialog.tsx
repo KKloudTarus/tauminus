@@ -494,7 +494,12 @@ export function AddHostDialog({
     body = environment.body;
     footer = environment.footer;
   } else if (step === "verify" && verify?.kind === "new") {
-    body = <FirstKey prompt={verify.prompt} />;
+    body = (
+      <FirstKey
+        prompt={verify.prompt}
+        copy={(text) => shell.terminalTools.writeClipboardText(text)}
+      />
+    );
     footer = (
       <>
         <Button variant="ghost" icon={<ArrowLeft />} className="tm-step-back" onClick={back}>
@@ -922,7 +927,7 @@ function InfoList({ rows }: { rows: readonly (readonly [string, ReactNode])[] })
   );
 }
 
-function FirstKey({ prompt }: { prompt: NewKey }) {
+function FirstKey({ prompt, copy }: { prompt: NewKey; copy: (text: string) => Promise<void> }) {
   return (
     <>
       <p className="mt-0 mb-3 text-sm">
@@ -938,26 +943,37 @@ function FirstKey({ prompt }: { prompt: NewKey }) {
           why.
         </p>
       )}
-      <KeyCard algorithm={prompt.algorithm} fingerprint={prompt.fingerprint} />
+      <KeyCard algorithm={prompt.algorithm} fingerprint={prompt.fingerprint} copy={copy} />
     </>
   );
 }
 
-/** A host key as one soft card: its type, a copy button, and the fingerprint. */
-function KeyCard({ algorithm, fingerprint }: { algorithm: string; fingerprint: string }) {
-  const [copied, setCopied] = useState(false);
+/**
+ * A host key as one soft card: its type, a copy button, and the fingerprint.
+ * A copy that fails says so, so the person does not paste an old clipboard.
+ */
+function KeyCard({
+  algorithm,
+  fingerprint,
+  copy,
+}: {
+  algorithm: string;
+  fingerprint: string;
+  copy: (text: string) => Promise<void>;
+}) {
+  const [copied, setCopied] = useState<"copied" | "failed">();
   return (
     <div className="add-host-key">
       <div className="add-host-key-head">
         <span>{algorithm.replace(/^ssh-/u, "").toUpperCase()}</span>
         <IconButton
           size="sm"
-          label={copied ? "Copied" : "Copy fingerprint"}
-          icon={copied ? <Check /> : <Copy />}
+          label={copied === "copied" ? "Copied" : "Copy fingerprint"}
+          icon={copied === "copied" ? <Check /> : <Copy />}
           onClick={() =>
-            void navigator.clipboard?.writeText(fingerprint).then(
-              () => setCopied(true),
-              () => undefined,
+            void copy(fingerprint).then(
+              () => setCopied("copied"),
+              () => setCopied("failed"),
             )
           }
         />
@@ -965,6 +981,11 @@ function KeyCard({ algorithm, fingerprint }: { algorithm: string; fingerprint: s
       <code className="font-mono" data-testid="host-key-fingerprint">
         {fingerprint}
       </code>
+      {copied === "failed" && (
+        <p role="alert" className="mt-2 mb-0 text-sm text-danger">
+          The fingerprint could not be copied. Select it and copy it by hand.
+        </p>
+      )}
     </div>
   );
 }
