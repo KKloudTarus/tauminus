@@ -11,6 +11,7 @@ import {
   useState,
 } from "react";
 
+import { ReturnFocus } from "@/design/focus.ts";
 import type { AnswerSpec, PromptKind } from "@/ipc/index.ts";
 
 import { serverText } from "./server-text.ts";
@@ -27,13 +28,16 @@ const CANCEL: AnswerSpec = { kind: "cancel" };
 
 /**
  * A question from an SSH connect, shown over its pane. Not a page-wide modal:
- * other panes stay usable while one connect waits. Escape cancels.
+ * other panes stay usable while one connect waits. Escape cancels. Focus goes
+ * back to where it was once the question closes.
  */
 export function PromptDialog({ prompt, onAnswer }: PromptDialogProps) {
   const titleId = useId();
+  const dialog = useRef<HTMLDialogElement>(null);
   return (
     <div className="@container absolute inset-0 z-10 flex items-center justify-center bg-terminal/80 p-2 @xs:p-4">
       <dialog
+        ref={dialog}
         open
         aria-labelledby={titleId}
         onKeyDown={(event) => {
@@ -44,6 +48,7 @@ export function PromptDialog({ prompt, onAnswer }: PromptDialogProps) {
         }}
         className="rounded-xl border border-line-strong bg-surface-3 text-sm text-foreground shadow-elev-3 static m-0 max-h-full w-[min(520px,100%)] overflow-y-auto p-3 @xs:p-4"
       >
+        <ReturnFocus panel={dialog} />
         <PromptBody prompt={prompt} titleId={titleId} onAnswer={onAnswer} />
       </dialog>
     </div>

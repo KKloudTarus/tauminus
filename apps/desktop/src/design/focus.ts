@@ -1,7 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { type RefObject, useEffect, useEffectEvent, useState } from "react";
+import {
+  type RefObject,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 
 /** Text inputs match :focus-visible even after a pointer press, including through a label. */
 export function useFieldFocus() {
@@ -122,6 +129,38 @@ const layers: HTMLElement[] = [];
 function captureOpener(): HTMLElement | null {
   const active = document.activeElement;
   return active instanceof HTMLElement && active !== document.body ? active : null;
+}
+
+/**
+ * Focus for a panel that is not modal. Render it inside `panel`, before anything
+ * that takes focus. When the panel goes with focus still in it, the control
+ * that had focus before gets it back, or the main landmark when that control is
+ * no longer on screen. Focus the user moved elsewhere is left alone.
+ */
+export function ReturnFocus({ panel }: { panel: RefObject<HTMLElement | null> }): null {
+  const root = useRef<HTMLElement>(null);
+  const held = useRef(false);
+  // Read while the panel is still in the document: removing it drops focus.
+  useLayoutEffect(
+    () => () => {
+      held.current = !!root.current?.isConnected && root.current.contains(document.activeElement);
+    },
+    [],
+  );
+  useEffect(() => {
+    // `panel` is set only after this component's layout effects have run, and
+    // cleared before their cleanup, so the element is kept here.
+    root.current = panel.current;
+    // Read here, not while rendering: a panel this one replaces has given its
+    // focus back by now, so the opener is never a field that is gone.
+    const opener = captureOpener();
+    return () => {
+      if (!held.current || !focusFellBack()) return;
+      if (opener && shown(opener)) opener.focus();
+      if (document.activeElement !== opener) fallbackTarget()?.focus();
+    };
+  }, [panel]);
+  return null;
 }
 
 /** Where focus goes when the opener has been removed: the main landmark. */

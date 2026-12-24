@@ -302,19 +302,21 @@ export function Inspector({
   }, [askedFor]);
   // One sign-in prompt for both panes, from a Reconnect in either: it stays
   // while a pane goes (a cd, Project root, a project switch). Only the
-  // Inspector going, or hidden behind an overlay where no dialog shows,
-  // answers it with `cancel`.
+  // Inspector going, closed, or hidden behind an overlay, where no dialog
+  // shows, answers it with `cancel`: a question nobody sees would hold the
+  // host's sign-in lock.
   const [prompt, setPrompt] = useState<OpenPrompt>();
   const promptRef = useRef<OpenPrompt>(undefined);
   const promptId = useRef(0);
-  const mounted = useRef(true);
-  useEffect(() => {
-    mounted.current = true;
+  const onScreen = useRef(false);
+  useLayoutEffect(() => {
+    if (!active) return undefined;
+    onScreen.current = true;
     return () => {
-      mounted.current = false;
+      onScreen.current = false;
       promptRef.current?.answer({ kind: "cancel" });
     };
-  }, []);
+  }, [active]);
   const ask = useCallback(
     (question: PromptKind, withdrawn?: AbortSignal) =>
       new Promise<AnswerSpec>((resolve) => {
@@ -324,7 +326,7 @@ export function Inspector({
         // connect fails as usual and Reconnect can be pressed again. A second
         // factor in the same connect comes after the first answer closed
         // its question.
-        if (!mounted.current || withdrawn?.aborted || promptRef.current) {
+        if (!onScreen.current || withdrawn?.aborted || promptRef.current) {
           resolve({ kind: "cancel" });
           return;
         }
@@ -1063,11 +1065,11 @@ function TreePane({
     }
     if (shell.workspace.openDiff(tree.project, repoPath, "head", file)) phone?.showDiff();
   };
-  // View diff from the editor before this pane checked Git, as when it
-  // just came back from behind a folder outside the project: the diff opens
-  // once the check answers, instead of on a second click.
+  // View diff from the editor while this pane checks Git, as when it just
+  // came back from behind a folder outside the project: the diff opens once
+  // the check answers, instead of on a second click.
   const diffAfterCheck = useRef<string>(undefined);
-  const gitUnchecked = !!gitClient && !repository && changesError === CHECKING_GIT;
+  const gitUnchecked = !!gitClient && changesError === CHECKING_GIT;
   const openCheckedDiff = useEffectEvent((file: string) => openDiff(file));
   // Hidden again before the check answered: the click is too old to act on.
   useEffect(() => {
@@ -1115,7 +1117,13 @@ function TreePane({
       state.changes.some((c) => c.path === row.path && c.status !== "??") &&
       row.entry.kind !== "dir"
         ? { run: () => openDiff(row.path) }
-        : { reason: state.git === "ready" ? "No tracked change for this file." : state.gitReason }),
+        : {
+            reason: readOnly
+              ? "Git is shown for projects only."
+              : state.git === "ready"
+                ? "No tracked change for this file."
+                : state.gitReason,
+          }),
     },
     // A file on a host: bring it here, read it there, or do more in SFTP.
     ...(tree.project.host && !readOnly
