@@ -408,7 +408,7 @@ export class HostActions {
       closes,
       panes: panes.map((paneId) => {
         const pane = this.#app.tabs.closingPane(paneId);
-        return { spec: pane.spec, live: pane.live };
+        return { spec: pane.spec, live: pane.live, kept: pane.kept };
       }),
     }));
     const rules = this.#app.hosts.getSnapshot().view.hosts.find((host) => host.id === id)?.forwards;

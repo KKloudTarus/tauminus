@@ -103,6 +103,19 @@ describe("computeHostImpact", () => {
     });
   });
 
+  it("counts the live sessions that are kept on the host", () => {
+    const panes = [
+      pane(plain("db"), { kept: true }),
+      pane(plain("db")),
+      pane(plain("db"), { kept: true, live: false }),
+      pane(plain("web"), { kept: true }),
+    ];
+    expect(impact({ tabs: [tab("deploy", ...panes)] })).toMatchObject({
+      sessions: ["db", "db"],
+      kept: 1,
+    });
+  });
+
   it("lists each tab by name, and each live session of the host by its label", () => {
     const result = impact({
       tabs: [

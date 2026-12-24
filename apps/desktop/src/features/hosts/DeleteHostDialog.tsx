@@ -30,9 +30,14 @@ function rows(impact: HostImpact): readonly { kind: string; names: readonly stri
 /** The sentences that say what deleting the host ends. */
 function notes(impact: HostImpact, host: string): readonly string[] {
   const lines: string[] = [];
-  if (impact.sessions.length > 0) {
+  if (impact.kept > 0) {
     lines.push(
-      `Its open sessions end, and the remote process is unverified: Tauminus does not check what is left on ${host} afterwards.`,
+      `Terminals kept on ${host} are ended first. If it cannot be reached, they go on there.`,
+    );
+  }
+  if (impact.sessions.length > impact.kept) {
+    lines.push(
+      `Its ${impact.kept > 0 ? "other " : ""}open sessions end, and the remote process is unverified: Tauminus does not check what is left on ${host} afterwards.`,
     );
   }
   if (impact.tunnels.length > 0 || impact.transfers.length > 0) {

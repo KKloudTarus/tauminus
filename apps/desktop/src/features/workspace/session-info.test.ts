@@ -137,6 +137,27 @@ describe("buildSessionInfo", () => {
     expect(info.panes[0]?.status).toBe("Not answering");
   });
 
+  it("does not say that a terminal kept on a host ends with its connection", () => {
+    const info = buildSessionInfo({
+      tabName: "web",
+      hostId: "h",
+      hostLabel: "web",
+      project: undefined,
+      projectId: null,
+      panes: [
+        {
+          id: "p1",
+          label: "web",
+          spec: { kind: "host", hostId: "h", label: "web", target: null },
+          status: { kind: "running" },
+          outlivesApp: true,
+        },
+      ],
+    });
+    expect(info.lifecycle).toBe("Ends with its process");
+    expect(info.survival).toEqual(survivalRows("kept"));
+  });
+
   it("uses controller cwd for local panes when provided", () => {
     const info = buildSessionInfo({
       tabName: "Shell",

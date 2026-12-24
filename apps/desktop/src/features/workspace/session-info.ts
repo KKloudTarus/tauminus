@@ -165,7 +165,8 @@ export function buildSessionInfo(input: SessionInfoInput): SessionInfoModel {
 
   const { runtime, survivalKind: plain } = runtimeClassification(primarySpec);
   const survivalKind = plain && primary?.outlivesApp ? "kept" : plain;
-  const lifecycle = tabLifecycleOf(specs);
+  // Kept on a host, it does not end with the connection.
+  const lifecycle = survivalKind === "kept" ? "process" : tabLifecycleOf(specs);
 
   return {
     title: input.tabName,

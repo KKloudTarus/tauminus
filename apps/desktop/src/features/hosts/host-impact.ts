@@ -12,6 +12,8 @@ export interface ImpactPane {
   readonly spec: SessionSpec | undefined;
   /** A session runs, or starts, in it. */
   readonly live: boolean;
+  /** A holder on the host keeps it, and ends it when the host is deleted. */
+  readonly kept?: boolean | undefined;
 }
 
 /** A tab placed on the host, with the panes it holds. */
@@ -38,6 +40,8 @@ export interface HostImpact {
   readonly tabs: readonly string[];
   /** One name per live session of the host in those tabs. */
   readonly sessions: readonly string[];
+  /** How many of these sessions are kept on the host. */
+  readonly kept: number;
   readonly tunnels: readonly string[];
   /** File names of the transfers that wait, run or are paused. */
   readonly transfers: readonly string[];
@@ -63,10 +67,12 @@ function labelOf(spec: SessionSpec | undefined, fallback: string): string {
  */
 export function computeHostImpact(input: HostImpactInput): HostImpact {
   const sessions: string[] = [];
+  let kept = 0;
   for (const tab of input.tabs) {
     for (const pane of tab.panes) {
       if (!pane.live || input.hostOf(pane.spec) !== input.host) continue;
       sessions.push(labelOf(pane.spec, tab.name));
+      if (pane.kept) kept += 1;
     }
   }
   const transfers =
@@ -79,6 +85,7 @@ export function computeHostImpact(input: HostImpactInput): HostImpact {
   return {
     tabs,
     sessions,
+    kept,
     tunnels: input.tunnels,
     transfers,
     transfersStatus: input.transfers.kind,

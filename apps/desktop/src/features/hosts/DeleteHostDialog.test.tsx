@@ -15,7 +15,7 @@ import { fakeForwards } from "@/ipc/fake-forwards.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import type { FilesClient } from "@/ipc/files.ts";
-import type { ForwardState, HostsClient } from "@/ipc/index.ts";
+import type { ForwardState, HostsClient, SessionEvents } from "@/ipc/index.ts";
 import "@/app/styles.css";
 
 const PATIENT = { timeout: 5000 };
@@ -47,11 +47,11 @@ function listening(host: string, rule: string): ForwardState {
   };
 }
 
-async function setup(options: { tunnel?: boolean } = {}) {
+async function setup(options: { tunnel?: boolean; address?: string } = {}) {
   const hosts = fakeHosts();
   await hosts.saveHost({
     label: "work",
-    address: "work.test",
+    address: options.address ?? "work.test",
     forwards: [
       {
         id: "pg",
@@ -89,8 +89,15 @@ async function setup(options: { tunnel?: boolean } = {}) {
       return files.change(id, change);
     },
   };
+  const events: SessionEvents[] = [];
   const app = new Workbench({
-    sessions: fakeSessions,
+    sessions: {
+      ...fakeSessions,
+      open: (spec, size, on) => {
+        if (spec.kind === "host") events.push(on);
+        return fakeSessions.open(spec, size, on);
+      },
+    },
     hosts: saved,
     vault: fakeVault(),
     files: watched,
@@ -117,6 +124,8 @@ async function setup(options: { tunnel?: boolean } = {}) {
     host,
     files: watched,
     touched,
+    /** What each terminal on a host listens with. */
+    events,
     hosts: {
       /** The next delete fails with `message` and leaves the host saved. */
       failNextDelete(message: string) {
@@ -227,6 +236,26 @@ describe("the question before a host is deleted", () => {
     expect(dialog.getByText(/detach|keep/iu).elements()).toHaveLength(0);
     await expect.element(dialog.getByRole("button", { name: "Cancel" })).toBeVisible();
     await expect.element(dialog.getByRole("button", { name: "Delete host" })).toBeVisible();
+  });
+
+  it("says of a terminal kept on the host that it is ended there", async () => {
+    const { app, host, events } = await setup({ address: "reconnect.test" });
+    app.tabs.connectHost(host);
+    const paneId = paneIds(app.workspace.activeTab!.root)[0]!;
+    await waitFor(() => expect(app.workspace.terminal(paneId)?.getStatus().kind).toBe("running"));
+    expect(app.tabs.closingPane(paneId)).toMatchObject({ live: true, kept: false });
+    events[0]!.onAnswered!();
+    expect(app.tabs.closingPane(paneId)).toMatchObject({ live: true, kept: true, away: false });
+    app.hostActions.askDeleteHost(host.id);
+    const dialog = question();
+    await expect
+      .element(dialog.getByText(/Terminals kept on work are ended first\. .* go on there\./u))
+      .toBeVisible();
+    expect(dialog.getByText(/unverified/u).elements()).toHaveLength(0);
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+
+    events[0]!.onAway!(true);
+    expect(app.tabs.closingPane(paneId)).toMatchObject({ live: true, kept: true, away: true });
   });
 
   it("deletes with one button when nothing is open on the host", async () => {
