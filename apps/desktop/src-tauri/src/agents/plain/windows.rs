@@ -2523,12 +2523,17 @@ mod tests {
         ));
         let enter = first.open(
             &shells,
+            None,
             &preflight,
             &HostRef::Local,
             None,
             Some(pin.clone()),
             None,
             size,
+            (
+                tauminus_domain::SessionId::new(2),
+                tauminus_app::ports::HeldNote::default(),
+            ),
         );
         let change_branch = async {
             let deadline = std::time::Duration::from_secs(15);
@@ -2576,6 +2581,7 @@ mod tests {
             launcher()
                 .open(
                     &shells,
+                    None,
                     &preflight,
                     &HostRef::Local,
                     None,
