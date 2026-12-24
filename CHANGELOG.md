@@ -24,6 +24,9 @@ and this project adheres to
 
 ### Fixed
 
+- Closing an SSH, Mosh or Telnet tab says that the connection ends and the
+  remote process is unverified, instead of promising that the process ends
+  ([#1159](https://github.com/KKloudTarus/tauminus/issues/1159)).
 - Command-block copy waits for the clipboard write and reports a copy that
   failed, instead of announcing a copy that left older text on the clipboard
   ([#892](https://github.com/KKloudTarus/tauminus/pull/892)).
