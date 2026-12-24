@@ -112,6 +112,7 @@ import {
 import { hardenParser } from "./repeat-guard.ts";
 import { TextareaPin } from "./textarea-pin.ts";
 import { webglBudget } from "./webgl-budget.ts";
+import { syncViewport } from "./viewport-sync.ts";
 import { optimizeWebKitScrollback } from "./webkit-scrollback.ts";
 import { type HighlightSource, Highlighter } from "./highlighter.ts";
 
@@ -4066,6 +4067,7 @@ export class TerminalController {
       host.append(this.terminal.element);
     } else {
       this.terminal.open(host);
+      syncViewport(this.terminal);
       if (isWebKitGtk(globalThis.navigator?.userAgent ?? "")) {
         optimizeWebKitScrollback(this.terminal);
       }
