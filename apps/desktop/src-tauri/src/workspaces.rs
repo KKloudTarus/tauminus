@@ -259,6 +259,10 @@ pub(crate) struct WorkspaceSpec {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LoadedWorkspaceView {
     pub(crate) workspace: WorkspaceSpec,
+    /// It was saved since the app started: a page before this one had it open.
+    pub(crate) current: bool,
+    /// A page of this run of the app loaded it before.
+    pub(crate) again: bool,
     /// Saved hosts that panes name but that are gone. Show those panes in
     /// an error state; never open a local shell in their place.
     pub(crate) missing_hosts: Vec<String>,
@@ -594,6 +598,8 @@ fn workspace_spec(doc: WorkspaceDoc) -> WorkspaceSpec {
 fn loaded_view(loaded: LoadedWorkspace) -> LoadedWorkspaceView {
     LoadedWorkspaceView {
         workspace: workspace_spec(loaded.doc),
+        current: loaded.current,
+        again: loaded.again,
         missing_hosts: loaded.missing_hosts,
         unreadable_tabs: loaded.unreadable_tabs,
         failed_tabs: loaded

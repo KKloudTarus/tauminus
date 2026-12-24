@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauminus_app::agents::AgentRow;
 use tauminus_app::{
@@ -22,7 +22,7 @@ use crate::ipc::{
     ChannelSink, CommandError, ErrorCode, GridSize, SessionExit, SessionHandle, TerminalFrame,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum SessionKindView {
     Local,
@@ -40,6 +40,18 @@ impl From<SessionKind> for SessionKindView {
             SessionKind::Telnet => Self::Telnet,
             SessionKind::Serial => Self::Serial,
             SessionKind::Mosh => Self::Mosh,
+        }
+    }
+}
+
+impl From<SessionKindView> for SessionKind {
+    fn from(kind: SessionKindView) -> Self {
+        match kind {
+            SessionKindView::Local => Self::Local,
+            SessionKindView::Ssh => Self::Ssh,
+            SessionKindView::Telnet => Self::Telnet,
+            SessionKindView::Serial => Self::Serial,
+            SessionKindView::Mosh => Self::Mosh,
         }
     }
 }
@@ -248,7 +260,7 @@ pub(crate) async fn session_list(
     agents: State<'_, AgentsState>,
     kept: State<'_, Arc<crate::held::Kept>>,
 ) -> Result<Vec<LiveSessionView>, CommandError> {
-    if !kept.known().await {
+    if !kept.known(None).await {
         return Err(unlisted());
     }
     let rows = agents.sessions.rows();
@@ -269,7 +281,8 @@ pub(crate) async fn session_list(
 /// screen and then every byte after it; `on_exit` fires once, at once for a
 /// session that ended. The view before gets nothing more. An id with no
 /// session fails as `not_found`, or as `unavailable` while it is not known
-/// which run, and never starts one.
+/// which of its `kind` run, and never starts one. `kind` is `null` when the
+/// tab does not say it.
 #[tauri::command]
 #[specta::specta]
 #[expect(
@@ -283,12 +296,13 @@ pub(crate) async fn session_attach(
     links: State<'_, Arc<crate::host_links::SavedLinks>>,
     kept: State<'_, Arc<crate::held::Kept>>,
     id: SessionHandle,
+    kind: Option<SessionKindView>,
     on_output: Channel<TerminalFrame>,
     on_exit: Channel<SessionExit>,
 ) -> Result<AttachedSessionView, CommandError> {
     let sink = ChannelSink::new(on_output, on_exit, sessions.page());
     let id = SessionId::from(id);
-    let known = sessions.meta(id).is_ok() || kept.known().await;
+    let known = sessions.meta(id).is_ok() || kept.known(kind.map(Into::into)).await;
     let attached = match sessions.attach_view(id, sink).await {
         Err(SessionError::NotFound(_)) if !known => return Err(unlisted()),
         attached => attached?,

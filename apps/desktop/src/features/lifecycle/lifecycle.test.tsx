@@ -38,7 +38,7 @@ import type {
 } from "@/ipc/index.ts";
 
 import { QuitDialog } from "./QuitDialog.tsx";
-import { computeQuitImpact } from "./quit-impact.ts";
+import { computeQuitImpact, type QuitImpact } from "./quit-impact.ts";
 
 const shells: Workbench[] = [];
 afterEach(() => {
@@ -730,7 +730,7 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
       transfers: [],
     });
     expect(impact.localTabs).toBe(1);
-    const quit = vi.fn<(endKept: boolean) => void>();
+    const quit = vi.fn<(end: QuitImpact["kept"]) => void>();
     const view = await render(
       <QuitDialog impact={impact} onKeepRunning={() => {}} onConfirmQuit={quit} />,
     );
@@ -744,7 +744,7 @@ describe("window lifecycle, tray, Close and Quit (#145)", () => {
     await expect.element(leave).toHaveClass("tm-btn-danger");
     await leave.click();
     await end.click();
-    expect(quit.mock.calls).toEqual([[false], [true]]);
+    expect(quit.mock.calls).toEqual([[[]], [impact.kept]]);
 
     // Nothing stops: the dialog names no loss.
     await view.rerender(

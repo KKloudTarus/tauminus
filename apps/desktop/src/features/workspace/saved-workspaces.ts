@@ -31,6 +31,11 @@ import { serialDevice, specFor, plainSshSpec } from "@/features/workspace/sessio
 import type { Workbench } from "@/app/workbench.ts";
 import { LiveSessions } from "@/features/workspace/live-sessions.ts";
 
+/** Whether the terminal was told what became of its session. */
+function hasAnswered(terminal: TerminalController): boolean {
+  return ["running", "away", "exited"].includes(terminal.getStatus().kind);
+}
+
 function keepTerminalOnSwitch(terminal: TerminalController): boolean {
   return terminal.keepsProcessOnSwitch;
 }
@@ -224,18 +229,25 @@ export class SavedWorkspaces {
     this.#stopSaving?.();
     this.#stopSaving = undefined;
     this.#heldWorkspace = undefined;
-    // "New terminal at launch" is for a new launch. A tab whose session runs
-    // on was open a moment ago, in this same launch.
-    if (!restore && loaded !== undefined && saved && !live.anyIn(loaded.workspace)) {
-      let launched: string | undefined;
+    // "New terminal at launch" is for a new launch. A page that loads again
+    // had these tabs open a moment ago.
+    if (!restore && loaded !== undefined && saved && !loaded.current) {
+      // Restore session shows those its tabs were kept with.
+      const waiting = live.leaveTo(loaded.workspace);
       this.openingSaved = true;
       this.#openUnclaimed(live);
       this.openingSaved = false;
-      if (this.#app.workspace.getSnapshot().tabs.length === 0) {
+      let launched: string | undefined;
+      // The one from before a page that loads again is among the others.
+      if (!loaded.again || this.#app.workspace.getSnapshot().tabs.length === 0) {
         this.#app.workspace.newTab(HOME_TERMINAL, { kind: "local", project: HOME_PROJECT });
         launched = this.#app.workspace.getSnapshot().activeTabId;
       }
       this.#heldWorkspace = { client, launched };
+      if (waiting > 0)
+        this.#app.hosts.notify(
+          `${String(waiting)} terminal${waiting === 1 ? "" : "s"} of the last workspace still run${waiting === 1 ? "s" : ""}. Restore session on Start shows ${waiting === 1 ? "it" : "them"}`,
+        );
       this.#app.start.setRestore({ kind: "held" });
       void this.#app.terminalTools.resumeRecordings();
       return;
@@ -664,7 +676,20 @@ export class SavedWorkspaces {
           running.runsAgent && launch.kind === "unavailable"
             ? this.#liveAgent(running, placement, launch)
             : undefined;
-        return { spec: agent ?? open(launch, placement, tab.folder), session: session.id };
+        const spec = agent ?? open(launch, placement, tab.folder);
+        // Its session went over SSH, whatever the host speaks now. Nobody
+        // knows whether that runs, so nothing else may open in its place.
+        const other =
+          session.view === undefined &&
+          launch.kind === "host" &&
+          (launch.transport === "ssh" || launch.transport === "plainSsh") &&
+          (spec.kind === "telnet" || spec.kind === "mosh");
+        return {
+          spec: other
+            ? unavailablePane(spec.label, "This host is not connected over SSH any more.", launch)
+            : spec,
+          session: session.id,
+        };
       });
       if (
         this.#app.workspace.openTemplate(
@@ -778,6 +803,31 @@ export class SavedWorkspaces {
     return live;
   }
 
+  /**
+   * The same while panes open sessions of their own: one that runs already
+   * and whose pane was not told its id yet would look like it had none.
+   */
+  async #settledSessions(): Promise<LiveSessions> {
+    const creating = this.#creating();
+    if (creating.length > 0) {
+      await Promise.all(creating.map((terminal) => terminal.waitForOpenOrPrompt()));
+      return this.#settledSessions();
+    }
+    const live = await this.#liveSessions();
+    return this.#creating().length > 0 ? this.#settledSessions() : live;
+  }
+
+  /** The panes that wait for a new session. One that asks something has none yet. */
+  #creating(): TerminalController[] {
+    const found: TerminalController[] = [];
+    const add = (terminal: TerminalController) => {
+      if (terminal.creating && !terminal.getPrompt()) found.push(terminal);
+    };
+    this.#app.workspace.forEachTerminal(add);
+    for (const { terminal } of this.#app.workspace.getRetainedTerminals()) add(terminal);
+    return found;
+  }
+
   /** What the pane of a running agent opens: nothing new, since the agent runs. */
   #liveAgent(
     live: Pick<LiveSessionView, "agent" | "hostId">,
@@ -808,6 +858,10 @@ export class SavedWorkspaces {
    * another workspace. O(sessions).
    */
   #openUnclaimed(live: LiveSessions): void {
+    if (live.unknown) {
+      this.#lookAgain();
+      return;
+    }
     let left = 0;
     for (const one of live.unclaimed()) {
       const opened = this.#app.workspace.openTemplate(
@@ -827,6 +881,65 @@ export class SavedWorkspaces {
       this.#app.hosts.notify(
         `${String(left)} running session${left === 1 ? " does" : "s do"} not fit under the pane limit. Close some panes, then reload the window to show ${left === 1 ? "it" : "them"}`,
       );
+  }
+
+  /**
+   * The sessions could not be listed. Once a pane that asked for its own got
+   * an answer they can be, so those without a tab are shown then. O(panes).
+   */
+  #lookAgain(): void {
+    const asking = new Map<object, () => void>();
+    let shownAll = false;
+    const look = async (answered: object): Promise<void> => {
+      // Each pane is a reason to look once.
+      asking.get(answered)?.();
+      asking.delete(answered);
+      const live = await this.#settledSessions();
+      if (shownAll) return;
+      if (live.unknown) {
+        if (asking.size === 0) this.#sayUnlisted();
+        return;
+      }
+      shownAll = true;
+      for (const stop of asking.values()) stop();
+      asking.clear();
+      if (!this.#heldWorkspace) this.#openBehind(live);
+    };
+    let first: TerminalController | undefined;
+    this.#app.workspace.forEachTerminal((terminal) => {
+      if (terminal.keptSession === undefined) return;
+      if (hasAnswered(terminal)) {
+        // It may say nothing more. One look does for all of these.
+        first ??= terminal;
+        return;
+      }
+      const stop = terminal.subscribe(() => {
+        if (asking.has(terminal) && hasAnswered(terminal)) void look(terminal);
+      });
+      asking.set(terminal, stop);
+    });
+    if (first) void look(first);
+    else if (asking.size === 0) this.#sayUnlisted();
+  }
+
+  /** Opens tabs for sessions that have none, and leaves what is in front there. */
+  #openBehind(live: LiveSessions): void {
+    const shown = this.#app.workspace.activeTab?.id;
+    this.openingSaved = true;
+    this.#keepStart = true;
+    try {
+      this.#openUnclaimed(live);
+      if (shown !== undefined) this.#app.workspace.activateTab(shown);
+    } finally {
+      this.openingSaved = false;
+      this.#keepStart = false;
+    }
+  }
+
+  #sayUnlisted(): void {
+    this.#app.hosts.notify(
+      "The terminals that go on without the app could not be listed. Reload the window to look again",
+    );
   }
 
   /** What a pane of `live` opens if the person starts it again later. */
@@ -940,6 +1053,7 @@ export class SavedWorkspaces {
       }
       const reuse = this.#planNamedSwitch(loaded);
       this.#stopSaving?.();
+      const held = this.#heldWorkspace !== undefined;
       this.#heldWorkspace = undefined;
       this.#app.workspace.leaveLayout(keepTerminalOnSwitch);
       this.#app.workspace.restoreNamedRatios(loaded.workspace.tabs);
@@ -948,6 +1062,12 @@ export class SavedWorkspaces {
       if (result.saving) this.#startSaving(client);
       this.#app.start.setRestore({ kind: "open" });
       this.closeStart(false);
+      // The held workspace is gone, and with it the way to what it had running.
+      // Not waited for: a host that does not answer would hold the dialog.
+      if (held)
+        void this.#settledSessions().then((live) => {
+          if (!this.#heldWorkspace) this.#openBehind(live);
+        });
       return true;
     } finally {
       this.#switchingNamed = false;

@@ -52,13 +52,26 @@ export class LiveSessions {
     return view ? { id, view } : { id };
   }
 
-  /** Whether a pane of `workspace` was kept with a session that is here. O(P). */
-  anyIn(workspace: WorkspaceSpec): boolean {
-    const has = (tree: PaneTreeSpec): boolean =>
-      tree.kind === "pane"
-        ? tree.session != null && this.#waiting.has(tree.session)
-        : tree.children.some(has);
-    return workspace.tabs.some((tab) => has(tab.tree));
+  /** The list could not be read. */
+  get unknown(): boolean {
+    return this.#unknown;
+  }
+
+  /**
+   * Leaves the sessions that panes of `workspace` were kept with to whoever
+   * opens it later. Returns how many of them go on. O(P).
+   */
+  leaveTo(workspace: WorkspaceSpec): number {
+    let left = 0;
+    const visit = (tree: PaneTreeSpec): void => {
+      if (tree.kind !== "pane") return tree.children.forEach(visit);
+      const view = tree.session == null ? undefined : this.#waiting.get(tree.session);
+      if (!view) return;
+      this.forget(view.id);
+      if (!isOver(view)) left += 1;
+    };
+    for (const tab of workspace.tabs) visit(tab.tree);
+    return left;
   }
 
   /** Those no pane took that have something to show. */

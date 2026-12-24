@@ -15,7 +15,8 @@ interface QuitDialogProps {
   impact: QuitImpact;
   onKeepRunning: () => void;
   /** `endKept` also ends the terminals that would go on. */
-  onConfirmQuit: (endKept: boolean) => void;
+  /** Quits, and ends the terminals given, which go on without the app. */
+  onConfirmQuit: (end: QuitImpact["kept"]) => void;
 }
 
 /**
@@ -57,7 +58,7 @@ export function QuitDialog({ impact, onKeepRunning, onConfirmQuit }: QuitDialogP
             icon={<Power />}
             disabled={transfersLoading}
             {...waiting}
-            onClick={() => onConfirmQuit(false)}
+            onClick={() => onConfirmQuit([])}
           >
             Quit tauminus
           </Button>
@@ -66,7 +67,7 @@ export function QuitDialog({ impact, onKeepRunning, onConfirmQuit }: QuitDialogP
               variant="danger"
               disabled={transfersLoading}
               {...waiting}
-              onClick={() => onConfirmQuit(true)}
+              onClick={() => onConfirmQuit(impact.kept)}
             >
               Quit and end terminals
             </Button>

@@ -85,9 +85,10 @@ export const commands = {
 	 *  screen and then every byte after it; `on_exit` fires once, at once for a
 	 *  session that ended. The view before gets nothing more. An id with no
 	 *  session fails as `not_found`, or as `unavailable` while it is not known
-	 *  which run, and never starts one.
+	 *  which of its `kind` run, and never starts one. `kind` is `null` when the
+	 *  tab does not say it.
 	 */
-	sessionAttach: (id: SessionHandle, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { answered: true } | { away: boolean } | { screenSnapshot: string, at: number, size: GridSize, utf8Prefix: number[], above: { rows: string, fresh: boolean, shell: ShellStateView | null } | null }>, onExit: Channel<SessionExit>) => typedError<AttachedSessionView, CommandError>(__TAURI_INVOKE("session_attach", { id, onOutput, onExit })),
+	sessionAttach: (id: SessionHandle, kind: "local" | "ssh" | "telnet" | "serial" | "mosh" | null, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { answered: true } | { away: boolean } | { screenSnapshot: string, at: number, size: GridSize, utf8Prefix: number[], above: { rows: string, fresh: boolean, shell: ShellStateView | null } | null }>, onExit: Channel<SessionExit>) => typedError<AttachedSessionView, CommandError>(__TAURI_INVOKE("session_attach", { id, kind, onOutput, onExit })),
 	/**
 	 *  The sessions there are, so a restored workspace can match its tabs to
 	 *  them and find those no tab knows. Fails when that is not known.
@@ -1160,7 +1161,7 @@ export const commands = {
 	appWindowCloseRequest: () => typedError<null, CommandError>(__TAURI_INVOKE("app_window_close_request")),
 	appWindowRestore: () => __TAURI_INVOKE<void>("app_window_restore"),
 	appQuitRequest: () => __TAURI_INVOKE<void>("app_quit_request"),
-	appQuitConfirm: (endKept: boolean) => __TAURI_INVOKE<void>("app_quit_confirm", { endKept }),
+	appQuitConfirm: (end: SessionHandle[]) => __TAURI_INVOKE<void>("app_quit_confirm", { end }),
 };
 
 /* Types */
@@ -3234,6 +3235,10 @@ export type LoadedWorkspaceView = LoadedWorkspaceView_Serialize | LoadedWorkspac
 
 export type LoadedWorkspaceView_Deserialize = {
 	workspace: WorkspaceSpec_Deserialize,
+	/**  It was saved since the app started: a page before this one had it open. */
+	current: boolean,
+	/**  A page of this run of the app loaded it before. */
+	again: boolean,
 	/**
 	 *  Saved hosts that panes name but that are gone. Show those panes in
 	 *  an error state; never open a local shell in their place.
@@ -3252,6 +3257,10 @@ export type LoadedWorkspaceView_Deserialize = {
 
 export type LoadedWorkspaceView_Serialize = {
 	workspace: WorkspaceSpec_Serialize,
+	/**  It was saved since the app started: a page before this one had it open. */
+	current: boolean,
+	/**  A page of this run of the app loaded it before. */
+	again: boolean,
 	/**
 	 *  Saved hosts that panes name but that are gone. Show those panes in
 	 *  an error state; never open a local shell in their place.

@@ -18,7 +18,7 @@ import type { HostLinkClient, LinkView } from "@/ipc/host-links.ts";
 import type { AttachedState, ScreenAbove, ShellMarkView, ShellStateView } from "@/ipc/sessions.ts";
 
 import { isLive } from "../workspace/close-tab.ts";
-import type { AutomaticAdmission } from "./auto-input.ts";
+import { type AutomaticAdmission, AutomaticInput } from "./auto-input.ts";
 import { DEFAULT_TERMINAL_CONFIG, fixedFeed } from "./config.ts";
 import { TerminalController } from "./controller.ts";
 import type { RecordedCommand } from "./recorder.ts";
@@ -99,6 +99,21 @@ class LiveSession implements SessionClient {
 
   async end(id: string): Promise<void> {
     this.ended.push(id);
+  }
+
+  /** The scrollback comes, with the screen once more. */
+  scrollback(older: string): void {
+    const shell = {
+      title: null,
+      folder: null,
+      program: null,
+      firstFolder: null,
+      prompted: false,
+      numbered: 0,
+      marks: [],
+    };
+    const rows = `\u0018\u001bc${older}\r\n${"\n".repeat(SIZE.rows - 1)}\u001b[H`;
+    this.events.onScreenSnapshot?.(SIZE, "$ ", [], this.at, { rows, fresh: true, shell });
   }
 
   /** The program prints `text` now. */
@@ -610,14 +625,152 @@ describe("a terminal that shows a session already running", () => {
     expect(screen(controller)).toEqual(["still here"]);
   });
 
-  it("ends a session it could not show when its tab closes", async () => {
+  it("leaves a session that may still run when its tab closes, since nobody was asked", async () => {
     const sessions = new LiveSession("");
     sessions.failures = [new SessionCommandError({ code: "internal", message: "try later" })];
     const controller = adopt(sessions);
-    await vi.waitFor(() => expect(controller.status.kind).toBe("failed"));
+    await vi.waitFor(() => expect(controller.mayStillRun).toBe(true));
     controller.dispose();
     await controller.closed;
+    expect(sessions.ended).toEqual([]);
+  });
+
+  it("ends a session that was still on its way when its tab closed", async () => {
+    const sessions = new LiveSession("");
+    let release!: () => void;
+    const slow = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const attach = sessions.attach.bind(sessions);
+    vi.spyOn(sessions, "attach").mockImplementation(async (...args) => {
+      await slow;
+      return attach(...args);
+    });
+    const controller = adopt(sessions);
+    // Closing it asks first.
+    expect(isLive(controller.status.kind)).toBe(true);
+    controller.dispose();
+    release();
+    await controller.closed;
     expect(sessions.ended).toEqual([ID]);
+  });
+
+  it("types what was typed before a session was shown into it, once and in order", async () => {
+    const sessions = new LiveSession("$ ");
+    let release!: () => void;
+    const slow = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const attach = sessions.attach.bind(sessions);
+    vi.spyOn(sessions, "attach").mockImplementation(async (...args) => {
+      await slow;
+      return attach(...args);
+    });
+    const controller = adopt(sessions);
+    await render(<TerminalView controller={controller} />);
+    for (const key of "ls\r") controller.terminal.input(key);
+    expect(written(sessions)).toBe("");
+    release();
+    await vi.waitFor(() => expect(written(sessions)).toBe("ls\r"));
+    controller.terminal.input("x");
+    await vi.waitFor(() => expect(written(sessions)).toBe("ls\rx"));
+    expect(screen(controller)).toEqual(["$ "]);
+  });
+
+  it("gives what was typed to the new shell when there is no session any more", async () => {
+    const sessions = new LiveSession("$ ");
+    let fail!: () => void;
+    const attach = vi
+      .spyOn(sessions, "attach")
+      .mockImplementation(() => new Promise((_resolve, reject) => (fail = () => reject(gone()))));
+    const controller = adopt(sessions);
+    controller.terminal.input("l");
+    controller.terminal.input("s");
+    // Ctrl+C drops what waits, as it would in the shell.
+    controller.terminal.input("\u0003");
+    controller.terminal.input("w");
+    await vi.waitFor(() => expect(attach).toHaveBeenCalled());
+    fail();
+    await vi.waitFor(() => expect(written(sessions)).toBe("\u0003w"));
+    expect(sessions.opened).toHaveLength(1);
+  });
+
+  it.each([
+    ["its scrollback", (sessions: LiveSession) => sessions.scrollback("older")],
+    [
+      "the control of another device",
+      (sessions: LiveSession) => sessions.events.onControl?.(true, 2, SIZE),
+    ],
+  ])("loses no key when %s comes before the session itself", async (_name, meanwhile) => {
+    const sessions = new LiveSession("$ ");
+    let reply!: () => void;
+    const slow = new Promise<void>((resolve) => {
+      reply = resolve;
+    });
+    const attach = sessions.attach.bind(sessions);
+    vi.spyOn(sessions, "attach").mockImplementation(async (...args) => {
+      const session = await attach(...args);
+      await slow;
+      return session;
+    });
+    const controller = adopt(sessions);
+    controller.terminal.input("l");
+    controller.terminal.input("s");
+    await vi.waitFor(() => expect(screen(controller)).toEqual(["$ "]));
+    controller.terminal.input("X");
+    expect(written(sessions)).toBe("");
+    meanwhile(sessions);
+    reply();
+    await vi.waitFor(() => expect(written(sessions)).toBe("lsX"));
+    controller.terminal.input("Z");
+    await vi.waitFor(() => expect(written(sessions)).toBe("lsXZ"));
+  });
+
+  it("answers a broadcast Ctrl+C once the session took it", async () => {
+    const sessions = new LiveSession("$ ");
+    const begin = sessions.begin;
+    let paint!: () => void;
+    sessions.begin = (events) => {
+      const later = events.onScreenSnapshot!;
+      begin({
+        ...events,
+        onScreenSnapshot: (...args) => {
+          paint = () => later(...args);
+        },
+      });
+    };
+    const typed: string[] = [];
+    sessions.extra = {
+      writeAutomatic: async (data) => {
+        typed.push(data);
+        return { kind: "allowed" };
+      },
+    };
+    const controller = adopt(sessions);
+    await vi.waitFor(() => expect(controller.sessionId).toBe(ID));
+    const input = new AutomaticInput(async () => ({ kind: "allowed" }));
+    let answer: boolean | undefined;
+    const sending = input
+      .interrupt(controller, "Broadcast interrupt", () => controller.interrupt())
+      .then((sent) => (answer = sent));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(answer).toBeUndefined();
+    paint();
+    await sending;
+    expect(answer).toBe(true);
+    expect(typed.join("") + written(sessions)).toBe("\u0003");
+  });
+
+  it("types nothing later when a session could not be shown", async () => {
+    const sessions = new LiveSession("$ ");
+    sessions.failures = [unlisted()];
+    const controller = adopt(sessions);
+    controller.terminal.input("rm");
+    await vi.waitFor(() => expect(controller.mayStillRun).toBe(true));
+    controller.retry();
+    await painted(controller);
+    controller.terminal.input("x");
+    await vi.waitFor(() => expect(written(sessions)).toBe("x"));
   });
 
   it("shows how a session ended unwatched, and closes it with the tab", async () => {

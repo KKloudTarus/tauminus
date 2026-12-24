@@ -14,10 +14,10 @@ use tauminus_app::held::{HistoryLimit, Looks, Renewed, is_older, renew_older};
 use tauminus_app::held_host::{HostShells, NoHelper};
 use tauminus_app::ports::{KeptShells, PtyLauncher, ScreenModel};
 use tauminus_app::{LocalShells, SessionManager, SessionSummary};
-use tauminus_domain::HostId;
 use tauminus_domain::agent_journal::HELPER_VERSION;
 use tauminus_domain::hold::{Launch, Rgb, Secret, Upgrade};
 use tauminus_domain::settings::Value;
+use tauminus_domain::{HostId, SessionKind};
 use tauminus_pty::{IntegratedPtyLauncher, NativeShellFinder, ShellIntegration};
 use tokio::sync::watch;
 
@@ -34,8 +34,9 @@ pub(crate) struct Kept {
     helpers: Option<PathBuf>,
     looked: watch::Sender<bool>,
     search: OnceLock<Search>,
-    /// Where nothing could be listed yet.
-    left: tokio::sync::Mutex<Left>,
+    /// Whether those of this computer, and those on hosts, could be listed.
+    here: tokio::sync::Mutex<Listed>,
+    on_hosts: tokio::sync::Mutex<Listed>,
 }
 
 /// Where the sessions that are found go.
@@ -45,12 +46,26 @@ struct Search {
     screens: Arc<dyn ScreenModel>,
 }
 
-#[derive(Clone, Copy)]
-struct Left {
-    here: bool,
-    hosts: bool,
+#[derive(Clone, Copy, Default)]
+struct Listed {
+    all: bool,
     /// When the last look ended.
     looked: Option<Instant>,
+}
+
+impl Listed {
+    /// Whether to look, for one who asked then. A look that ended after that
+    /// counts: every tab of a page asks, and one look may take long.
+    fn wants_look(&self, asked: Instant) -> bool {
+        !self.all && self.looked.is_none_or(|at| at < asked)
+    }
+
+    fn set(&mut self, all: bool) {
+        *self = Self {
+            all,
+            looked: Some(Instant::now()),
+        };
+    }
 }
 
 /// Looks for the sessions before a page is told that they cannot be listed.
@@ -76,52 +91,58 @@ impl Kept {
             helpers,
             looked: watch::Sender::new(false),
             search: OnceLock::new(),
-            left: tokio::sync::Mutex::new(Left {
-                here: true,
-                hosts: true,
-                looked: None,
-            }),
+            here: tokio::sync::Mutex::default(),
+            on_hosts: tokio::sync::Mutex::default(),
         }
     }
 
-    /// Waits until every session there is to go on with is known. A page that
-    /// asked before would open new shells in place of those. `false` when they
-    /// could not be listed, now either.
-    pub(crate) async fn known(&self) -> bool {
+    /// Waits until every session there is to go on with is known, or those of
+    /// one `kind`. A page that asked before would open new shells in place of
+    /// those. `false` when they could not be listed, now either.
+    pub(crate) async fn known(&self, kind: Option<SessionKind>) -> bool {
+        let (here, hosts) = match kind {
+            None => (true, true),
+            Some(SessionKind::Local) => (true, false),
+            Some(SessionKind::Ssh) => (false, true),
+            // Nothing keeps these, so one that is not here is gone.
+            Some(SessionKind::Telnet | SessionKind::Serial | SessionKind::Mosh) => return true,
+        };
         let asked = Instant::now();
         let _ = self.looked.subscribe().wait_for(|looked| *looked).await;
-        self.find(asked).await
+        // Those on hosts first: none of them waits for an answer.
+        let hosts = !hosts || self.find_on_hosts(asked).await;
+        let here = !here || self.find_here(asked).await;
+        hosts && here
     }
 
-    /// Looks where nothing could be listed yet, and says whether all is known.
-    /// A look that ended after `asked` counts: every tab of a page asks, and
-    /// one look may take long.
-    async fn find(&self, asked: Instant) -> bool {
-        let Some(search) = self.search.get() else {
+    /// Looks for those on hosts if they could not be listed yet, and says
+    /// whether they are known.
+    async fn find_on_hosts(&self, asked: Instant) -> bool {
+        let (Some(search), Some(hosts)) = (self.search.get(), self.hosts.get()) else {
             return true;
         };
-        let mut left = self.left.lock().await;
-        if left.looked.is_none_or(|at| at < asked) {
-            self.look_once(search, &mut left).await;
-            left.looked = Some(Instant::now());
+        let mut listed = self.on_hosts.lock().await;
+        if listed.wants_look(asked) {
+            let agents = Some((&search.agents, &*search.screens));
+            listed.set(hosts.restore(search.shells.sessions(), agents).await);
         }
-        let hosts = left.hosts && self.hosts.get().is_some();
-        !(hosts || (left.here && self.shells.is_some()))
+        listed.all
     }
 
-    async fn look_once(&self, search: &Search, left: &mut Left) {
-        // Those on hosts first: none of them waits for an answer.
-        if let Some(hosts) = self.hosts.get().filter(|_| left.hosts) {
-            let agents = Some((&search.agents, &*search.screens));
-            left.hosts = !hosts.restore(search.shells.sessions(), agents).await;
-        }
-        if let Some(local) = self.shells.clone().filter(|_| left.here) {
+    /// The same for those of this computer.
+    async fn find_here(&self, asked: Instant) -> bool {
+        let (Some(search), Some(local)) = (self.search.get(), self.shells.clone()) else {
+            return true;
+        };
+        let mut listed = self.here.lock().await;
+        if listed.wants_look(asked) {
             let (shells, agents) = (search.shells.clone(), Arc::clone(&search.agents));
             let screens = Arc::clone(&search.screens);
             let work = move || shells.restore(&*local, Some((&agents, &*screens)));
-            let listed = tauri::async_runtime::spawn_blocking(work).await;
-            left.here = !listed.unwrap_or(false);
+            let all = tauri::async_runtime::spawn_blocking(work).await;
+            listed.set(all.unwrap_or(false));
         }
+        listed.all
     }
 
     /// What keeps terminals on saved hosts.
@@ -161,7 +182,8 @@ impl Kept {
         tauri::async_runtime::spawn(async move {
             for look in 1..=LOOKS {
                 let start = Instant::now();
-                let known = looked.0.find(start).await;
+                let hosts = looked.0.find_on_hosts(start).await;
+                let known = looked.0.find_here(start).await && hosts;
                 if known || look == LOOKS || start.elapsed() > SLOW_LOOK {
                     break;
                 }
@@ -573,6 +595,7 @@ mod tests {
     use tauminus_app::held::Looks;
     use tauminus_app::ports::{HeldNote, KeptSession, KeptShells, KeptState, TerminalStream};
     use tauminus_app::{LocalShells, SessionConfig, SessionManager, SessionSummary};
+    use tauminus_domain::SessionKind;
     use tauminus_domain::agent_journal::HELPER_VERSION;
     use tauminus_domain::hold::{Rgb, Upgrade};
     use tauminus_domain::{SessionId, SessionMeta, TerminalSize};
@@ -697,12 +720,22 @@ mod tests {
                     crate::agents::now,
                 ));
                 kept.look(shells, agents, screens);
-                assert_eq!(kept.known().await, first, "{fails} failures");
+                assert_eq!(kept.known(None).await, first, "{fails} failures");
+                // Nothing keeps these, and nobody has to look for them.
+                for kind in [SessionKind::Telnet, SessionKind::Serial, SessionKind::Mosh] {
+                    assert!(kept.known(Some(kind)).await);
+                }
                 assert_eq!(shaky.asked.load(Ordering::Relaxed), asked);
                 assert_eq!(sessions.list().len(), usize::from(first));
                 // Asked again, it looks again, and only until it knows.
-                assert!(kept.known().await);
-                assert!(kept.known().await);
+                if !first {
+                    // The hosts are not what could not be listed, and nobody
+                    // looks here again for them.
+                    assert!(kept.known(Some(SessionKind::Ssh)).await);
+                    assert_eq!(sessions.list().len(), 0);
+                }
+                assert!(kept.known(Some(SessionKind::Local)).await);
+                assert!(kept.known(None).await);
                 let last = if first { asked } else { asked + 1 };
                 assert_eq!(shaky.asked.load(Ordering::Relaxed), last);
                 assert_eq!(sessions.list().len(), 1);

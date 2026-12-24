@@ -47,6 +47,7 @@ interface OpenDocument extends UnsavedFileImpact {
 /** A terminal that goes on when the app quits, and comes back with it. */
 export interface KeptTerminal {
   readonly paneId: string;
+  readonly session?: string | undefined;
   readonly title: string;
   /** It runs an agent that may do anything without asking. */
   readonly fullAccess: boolean;
@@ -71,6 +72,10 @@ export interface QuitImpact {
 export interface DetachedTerminal {
   readonly spec: SessionSpec;
   readonly outlivesApp?: boolean;
+  /** Nobody could tell whether its session runs, and quitting changes nothing about that. */
+  readonly mayStillRun?: boolean;
+  readonly seeking?: boolean;
+  readonly sessionId?: string | undefined;
   readonly title?: string;
   readonly defaultTitle?: string;
 }
@@ -78,6 +83,8 @@ export interface DetachedTerminal {
 interface QuitImpactInput {
   readonly tabs: readonly Tab[];
   readonly specOf: (paneId: string) => SessionSpec | undefined;
+  /** Whether a pane shows nothing yet and its session, if there is one, goes on. */
+  readonly unknownOf?: (paneId: string) => boolean;
   /** Says how a pane goes on without the app; `undefined` for one that stops. */
   readonly keptOf?: (
     paneId: string,
@@ -116,7 +123,8 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
   const plainSshCounts = new Map<string, { hostName: string; count: number }>();
 
   const kept: KeptTerminal[] = [];
-  function countSession(spec: SessionSpec): void {
+  /** Counts an SSH session under its host; says whether it is one. */
+  function countSession(spec: SessionSpec): boolean {
     // A saved-host agent on a plain PTY holds an SSH channel as a shell does.
     if (spec.kind === "plain-agent" && spec.hostId !== null) {
       const entry = plainSshCounts.get(spec.hostId);
@@ -126,14 +134,15 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
           hostName: hostById.get(spec.hostId)?.label ?? spec.hostId,
           count: 1,
         });
-      return;
+      return true;
     }
-    if (spec.kind !== "host") return;
+    if (spec.kind !== "host") return false;
     const key = spec.hostId;
     const fallback = spec.label;
     const entry = plainSshCounts.get(key);
     if (entry) entry.count++;
     else plainSshCounts.set(key, { hostName: hostById.get(key)?.label ?? fallback, count: 1 });
+    return true;
   }
 
   for (const tab of input.tabs) {
@@ -146,17 +155,20 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
         kept.push(goesOn);
         continue;
       }
-      stops = true;
+      if (input.unknownOf?.(paneId)) continue;
       const spec = input.specOf(paneId);
-      if (spec) countSession(spec);
+      // What its host's line counts is not counted again as a local tab.
+      if (!spec || !countSession(spec)) stops = true;
     }
     if (local && stops) localTabs.add(tab);
   }
   for (const { tab, terminal, paneId = tab.focused } of input.retained ?? []) {
+    if (terminal.mayStillRun || terminal.seeking) continue;
     if (terminal.outlivesApp) {
       kept.push(
         input.keptOf?.(paneId, tab, terminal) ?? {
           paneId,
+          session: terminal.sessionId,
           title: tab.name ?? "Terminal",
           fullAccess: false,
         },

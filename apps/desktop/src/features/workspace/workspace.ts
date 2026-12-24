@@ -37,6 +37,8 @@ import {
 export interface PaneTerminal {
   /** An agent pane stays available for an explicit conversation resume. */
   readonly keepAfterExit?: boolean;
+  /** It failed to show a session that may go on, so it is not over. */
+  readonly mayStillRun?: boolean;
   getStatus(): { kind: string; code?: unknown };
   subscribe(listener: () => void): () => void;
   focus(): void;
@@ -926,7 +928,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
       const terminal = entry.terminal;
       const unsubscribe = terminal.subscribe(() => {
         const kind = terminal.getStatus().kind;
-        if (kind === "exited" || kind === "failed") {
+        if (kind === "exited" || (kind === "failed" && !terminal.mayStillRun)) {
           this.#releaseBackground(id);
           this.#update(this.#snapshot);
         }

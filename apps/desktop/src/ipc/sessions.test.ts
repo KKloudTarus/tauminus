@@ -74,7 +74,7 @@ function outputFrame(at: number, text: string): ArrayBuffer {
   return frame;
 }
 
-const { calibrateBenchmarkEcho, promptChannel, SessionCommandError, tauriSessions } =
+const { calibrateBenchmarkEcho, promptChannel, SessionCommandError, sessionKind, tauriSessions } =
   await import("./sessions.ts");
 
 it("delivers committed grids on the same channel as the surrounding terminal bytes", async () => {
@@ -144,8 +144,8 @@ describe("a session that runs already", () => {
 
   it("hears its state first, although the checkpoint, the output and the exit came before the reply", async () => {
     let answer: (() => void) | undefined;
-    commands.sessionAttach.mockImplementationOnce((id, output, exit) => {
-      expect(id).toBe(ID);
+    commands.sessionAttach.mockImplementationOnce((id, kind, output, exit) => {
+      expect([id, kind]).toEqual([ID, "local"]);
       output.onmessage({
         screenSnapshot: "$ ",
         at: attached.at,
@@ -160,7 +160,7 @@ describe("a session that runs already", () => {
       });
     });
     const { heard, events } = listener();
-    const attaching = tauriSessions.attach!(ID, events);
+    const attaching = tauriSessions.attach!(ID, events, "local");
     await Promise.resolve();
     expect(heard).toEqual([]);
     answer!();
@@ -178,14 +178,14 @@ describe("a session that runs already", () => {
   });
 
   it("hears of the exit after a large checkpoint that comes later on the other channel", async () => {
-    let output: Parameters<typeof wireCommands.sessionAttach>[1]["onmessage"] | undefined;
-    commands.sessionAttach.mockImplementationOnce(async (_id, frames, exit) => {
+    let output: Parameters<typeof wireCommands.sessionAttach>[2]["onmessage"] | undefined;
+    commands.sessionAttach.mockImplementationOnce(async (_id, _kind, frames, exit) => {
       output = frames.onmessage;
       exit.onmessage({ exitCode: 1, lost: false, outputBytes: 0, checkpoints: 1 });
       return { status: "ok", data: attached };
     });
     const { heard, events } = listener();
-    await tauriSessions.attach!(ID, events);
+    await tauriSessions.attach!(ID, events, "local");
     expect(heard).toEqual([size, ["attached", attached.at, 7, "vim"]]);
     output!({ screenSnapshot: "last", at: attached.at, size, utf8Prefix: [], above: null });
     expect(heard.slice(2)).toEqual([
@@ -196,7 +196,7 @@ describe("a session that runs already", () => {
 
   it("acknowledges what this view read, not what the view before did", async () => {
     commands.sessionAttach.mockResolvedValueOnce({ status: "ok", data: attached });
-    const session = await tauriSessions.attach!(ID, listener().events);
+    const session = await tauriSessions.attach!(ID, listener().events, "ssh");
     await session.acknowledge(12);
     expect(commands.sessionAcknowledge).toHaveBeenLastCalledWith(ID, 4, 12);
     const first = await tauriSessions.open(
@@ -218,23 +218,33 @@ describe("a session that runs already", () => {
         agent: { key, cli: "codex", project: null, conversation: "c1" },
       },
     });
-    const session = await tauriSessions.attach!(ID, listener().events);
+    const session = await tauriSessions.attach!(ID, listener().events, "ssh");
     expect(session.agentKey).toEqual(key);
     expect(session.conversation).toEqual({ id: "c1", cli: "codex", hostId: "web" });
     expect("fillPassword" in session).toBe(true);
   });
 
   it("is not found once it ended, and starts nothing in its place", async () => {
-    commands.sessionAttach.mockImplementationOnce(async (_id, output) => {
+    commands.sessionAttach.mockImplementationOnce(async (_id, _kind, output) => {
       output.onmessage({ screenSnapshot: "$ ", at: 0, size, utf8Prefix: [], above: null });
       return { status: "error", error: { code: "not_found", message: "no such session" } };
     });
     const opens = shells.length;
     const { heard, events } = listener();
-    await expect(tauriSessions.attach!(ID, events)).rejects.toMatchObject({ code: "not_found" });
+    await expect(tauriSessions.attach!(ID, events, "local")).rejects.toMatchObject({
+      code: "not_found",
+    });
     expect(heard).toEqual([]);
     expect(shells.length).toBe(opens);
   });
+});
+
+it("says what kind of session a pane is for", () => {
+  const agent = { kind: "plain-agent", label: "Codex", hostLabel: "" } as const;
+  expect(sessionKind({ kind: "local", project: "home" })).toBe("local");
+  expect(sessionKind({ kind: "telnet", hostId: "sw", label: "sw" })).toBe("telnet");
+  expect(sessionKind({ ...agent, hostId: null })).toBe("local");
+  expect(sessionKind({ ...agent, hostId: "web" })).toBe("ssh");
 });
 
 it("watches and claims only the opened handle at the revision the user saw", async () => {

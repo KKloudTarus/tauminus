@@ -1315,15 +1315,14 @@ pub(crate) async fn host_delete(
 ) -> Result<HostsView, CommandError> {
     let id = HostId::parse(&id).map_err(invalid)?;
     let book = hosts.book()?;
-    // Nothing could end these once the host is not known any more.
-    if let Some(shells) = kept.on_hosts()
-        && book.snapshot().await.host(&id).is_some()
-    {
-        let left = shells.host_removed(&id).await;
-        if left > 0 {
-            tracing::warn!(left, "terminals may still run on a deleted host");
+    // Nothing finds a way to these once the host is not known any more, and
+    // none of them ends if it stays.
+    let kept = match kept.on_hosts() {
+        Some(shells) if book.snapshot().await.host(&id).is_some() => {
+            Some(shells.removing(&id).await)
         }
-    }
+        _ => None,
+    };
     let (removed, saved) = book
         .remove_host(&id, || {
             forwards.stop_host(&id);
@@ -1331,6 +1330,12 @@ pub(crate) async fn host_delete(
         })
         .await;
     if removed {
+        if let Some(kept) = kept {
+            let left = kept.end().await;
+            if left > 0 {
+                tracing::warn!(left, "terminals may still run on a deleted host");
+            }
+        }
         // The install rows an older build kept for the host go with it (ADR 0042).
         if let Ok(store) = &state.store
             && let Err(error) = store.delete_install_runs(format!("ssh:{id}")).await

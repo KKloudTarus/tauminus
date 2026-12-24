@@ -126,11 +126,26 @@ export class BroadcastInput {
    * and drops what did.
    */
   #broadcastFrom(from: PaneId, data: string): void {
-    if (!typedByUser(data)) return;
+    if (typedByUser(data)) this.#route(from, data, this.#typedRoute(from));
+  }
+
+  #typedRoute(from: PaneId): Route {
     const { reached, paused } = this.#reachOf(from);
     // Panes a maximised tab hides miss this key: the restore says so.
     if (paused) for (const pane of reached) this.#missed.add(pane);
-    this.#route(from, data, this.#inputRoute(from, paused ? [] : reached));
+    return this.#inputRoute(from, paused ? [] : reached);
+  }
+
+  /**
+   * For a key that `from` types only once its session is shown: sends it then,
+   * to the panes it could reach when it was typed.
+   */
+  #broadcastLater(from: PaneId): (data: string) => void {
+    const route = this.#typedRoute(from);
+    return (data) => {
+      const sourceSession = this.#app.workspace.terminal(from)?.sessionId;
+      this.#route(from, data, { ...route, sourceSession });
+    };
   }
 
   #inputRoute(from: PaneId, peers: readonly PaneId[], acceptance = false): Route {
@@ -529,6 +544,7 @@ export class BroadcastInput {
         this.#route(paneId, data, { ...route, sourceAdmission: validated });
         return sourceAdmission;
       },
+      () => this.#broadcastLater(paneId),
     );
   }
 

@@ -224,6 +224,7 @@ export {
   type ObservedAgentView,
   type SessionClient,
   SessionCommandError,
+  sessionKind,
   type SessionEvents,
   type SessionSpec,
   type TerminalSession,

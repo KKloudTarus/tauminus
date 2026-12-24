@@ -23,6 +23,7 @@ import {
   type KeptReleasesView,
   type KeptRenewedView,
   type LiveSessionView,
+  type SessionKindView,
   type LocalShellView,
   type ObservedAgentChangeView,
   type ObservedAgentEventView,
@@ -311,6 +312,24 @@ export interface TerminalSession {
   fillPassword?(seen: number): Promise<void>;
 }
 
+/** What runs in a pane of `spec`, `null` when it does not say. */
+export function sessionKind(spec: SessionSpec): SessionKindView | null {
+  switch (spec.kind) {
+    case "local":
+    case "telnet":
+    case "serial":
+    case "mosh":
+      return spec.kind;
+    case "host":
+      return "ssh";
+    case "plain-agent":
+      return spec.hostId === null ? "local" : "ssh";
+    case "unavailable":
+    default:
+      return null;
+  }
+}
+
 /** Opens terminal sessions. Components depend on this, never on Tauri. */
 export interface SessionClient {
   open(spec: SessionSpec, size: GridSize, events: SessionEvents): Promise<TerminalSession>;
@@ -318,9 +337,14 @@ export interface SessionClient {
    * Shows the session `id`, which runs already or ended unwatched: a
    * checkpoint of its screen, then its output from there. The view before
    * hears nothing more. Fails with `not_found` when there is no such
-   * session, and never starts one.
+   * session, and with `unavailable` while nobody can tell which of its `kind`
+   * run. Never starts one.
    */
-  attach?(id: string, events: SessionEvents): Promise<TerminalSession>;
+  attach?(
+    id: string,
+    events: SessionEvents,
+    kind: SessionKindView | null,
+  ): Promise<TerminalSession>;
   /** The sessions `attach` takes. */
   list?(): Promise<LiveSessionView[]>;
   /** Whether terminals on a host go on without the app, `null` while that is not known. */
@@ -627,11 +651,11 @@ export const tauriSessions: SessionClient = {
       ...(benchmark ? { benchmarkChannel: stream.channels[0].id } : {}),
     };
   },
-  async attach(id, events) {
+  async attach(id, events, kind) {
     const stream = sessionStream(events, false, true);
     let attached: AttachedSessionView;
     try {
-      attached = await unwrap(commands.sessionAttach(id, ...stream.channels));
+      attached = await unwrap(commands.sessionAttach(id, kind, ...stream.channels));
       // The checkpoint can come before the reply that says what it is of.
       events.onGrid?.(attached.size);
       events.onAttached?.({
