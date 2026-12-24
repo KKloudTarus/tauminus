@@ -914,6 +914,9 @@ fn an_agent_on_a_host_outlives_the_app() {
         assert_eq!(rows[0].cli, Some(AgentCli::Codex));
         let shown = sessions.list();
         assert!(shown.len() == 1 && shown[0].outlives && shown[0].meta.agent);
+        // Its host is known by name only: the vault types nothing for it.
+        assert_eq!(shown[0].meta.host, None);
+        assert_eq!(shown[0].meta.saved_host(), Some(&run.saved.id));
         run.app.down.store(false, Ordering::Relaxed);
         let id = SessionId::new(3);
         // Typed while its host is still on the way back.

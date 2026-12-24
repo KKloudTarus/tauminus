@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use tauminus_app::agents::AgentSessions;
 use tauminus_app::guard_broker::{HelperSource as _, Target};
@@ -32,7 +33,27 @@ pub(crate) struct Kept {
     /// Where this app has the helpers for hosts.
     helpers: Option<PathBuf>,
     looked: watch::Sender<bool>,
+    search: OnceLock<Search>,
+    /// Where nothing could be listed yet.
+    left: tokio::sync::Mutex<Left>,
 }
+
+/// Where the sessions that are found go.
+struct Search {
+    shells: LocalShells,
+    agents: Arc<AgentSessions>,
+    screens: Arc<dyn ScreenModel>,
+}
+
+#[derive(Clone, Copy)]
+struct Left {
+    here: bool,
+    hosts: bool,
+}
+
+/// Looks for the sessions before a page is told that they cannot be listed.
+const LOOKS: u32 = 3;
+const BETWEEN_LOOKS: Duration = Duration::from_millis(300);
 
 impl std::fmt::Debug for Kept {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -43,10 +64,49 @@ impl std::fmt::Debug for Kept {
 }
 
 impl Kept {
+    fn new(shells: Option<Arc<dyn KeptShells>>, key: OwnKey, helpers: Option<PathBuf>) -> Self {
+        Self {
+            shells,
+            hosts: OnceLock::new(),
+            key,
+            helpers,
+            looked: watch::Sender::new(false),
+            search: OnceLock::new(),
+            left: tokio::sync::Mutex::new(Left {
+                here: true,
+                hosts: true,
+            }),
+        }
+    }
+
     /// Waits until every session there is to go on with is known. A page that
-    /// asked before would open new shells in place of those.
-    pub(crate) async fn known(&self) {
+    /// asked before would open new shells in place of those. `false` when they
+    /// could not be listed, now either.
+    pub(crate) async fn known(&self) -> bool {
         let _ = self.looked.subscribe().wait_for(|looked| *looked).await;
+        self.find().await
+    }
+
+    /// Looks where nothing could be listed yet, and says whether all is known.
+    async fn find(&self) -> bool {
+        let Some(search) = self.search.get() else {
+            return true;
+        };
+        let mut left = self.left.lock().await;
+        // Those on hosts first: none of them waits for an answer.
+        if let Some(hosts) = self.hosts.get().filter(|_| left.hosts) {
+            let agents = Some((&search.agents, &*search.screens));
+            left.hosts = !hosts.restore(search.shells.sessions(), agents).await;
+        }
+        if let Some(local) = self.shells.clone().filter(|_| left.here) {
+            let (shells, agents) = (search.shells.clone(), Arc::clone(&search.agents));
+            let screens = Arc::clone(&search.screens);
+            let work = move || shells.restore(&*local, Some((&agents, &*screens)));
+            let listed = tauri::async_runtime::spawn_blocking(work).await;
+            left.here = !listed.unwrap_or(false);
+        }
+        let hosts = left.hosts && self.hosts.get().is_some();
+        !(hosts || (left.here && self.shells.is_some()))
     }
 
     /// What keeps terminals on saved hosts.
@@ -78,16 +138,17 @@ impl Kept {
             }
         }
         let looked = Looked(Arc::clone(self));
-        let (local, hosts) = (self.shells.clone(), self.hosts.get().cloned());
+        let _ = self.search.set(Search {
+            shells,
+            agents,
+            screens,
+        });
         tauri::async_runtime::spawn(async move {
-            // Those on hosts first: none of them waits for an answer.
-            if let Some(hosts) = hosts {
-                let agents = Some((&agents, &*screens));
-                hosts.restore(shells.sessions(), agents).await;
-            }
-            if let Some(local) = local {
-                let work = move || shells.restore(&*local, Some((&agents, &*screens)));
-                let _ = tauri::async_runtime::spawn_blocking(work).await;
+            for look in 1..=LOOKS {
+                if looked.0.find().await || look == LOOKS {
+                    break;
+                }
+                tokio::time::sleep(BETWEEN_LOOKS).await;
             }
             drop(looked);
         });
@@ -291,13 +352,8 @@ pub(crate) fn local_shells<R: tauri::Runtime>(
     let shells =
         LocalShells::new(launcher, Arc::clone(sessions)).with_finder(Arc::new(NativeShellFinder));
     let resources = tauri::Manager::path(app).resource_dir().ok();
-    let kept = Arc::new(Kept {
-        helpers: resources.map(|dir| dir.join(crate::guard::BUNDLE_DIR)),
-        shells: kept,
-        hosts: OnceLock::new(),
-        key,
-        looked: watch::Sender::new(false),
-    });
+    let helpers = resources.map(|dir| dir.join(crate::guard::BUNDLE_DIR));
+    let kept = Arc::new(Kept::new(kept, key, helpers));
     (shells, kept)
 }
 
@@ -492,14 +548,20 @@ fn key_in_file(path: &Path) -> std::io::Result<Secret> {
 #[cfg(all(unix, test))]
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
-    use tauminus_app::SessionSummary;
+    use tauminus_app::agents::AgentSessions;
     use tauminus_app::held::Looks;
+    use tauminus_app::ports::{HeldNote, KeptSession, KeptShells, KeptState, TerminalStream};
+    use tauminus_app::{LocalShells, SessionConfig, SessionManager, SessionSummary};
     use tauminus_domain::agent_journal::HELPER_VERSION;
-    use tauminus_domain::hold::Rgb;
-    use tauminus_domain::{SessionId, SessionMeta};
+    use tauminus_domain::hold::{Rgb, Upgrade};
+    use tauminus_domain::{SessionId, SessionMeta, TerminalSize};
+    use tauminus_pty::{IntegratedPtyLauncher, ShellIntegration};
 
-    use super::{TerminalLooks, key_in_file, release, releases};
+    use super::{Kept, TerminalLooks, key_in_file, release, releases};
 
     #[test]
     fn kept_terminals_are_counted_by_release_and_the_old_ones_come_first() {
@@ -561,6 +623,74 @@ mod tests {
             (bytes(-1), bytes(i64::MAX)),
             (Launch::HISTORY, Launch::HISTORY)
         );
+    }
+
+    /// Cannot say which sessions there are for the first `fails` times.
+    struct Shaky {
+        fails: u32,
+        asked: AtomicU32,
+    }
+
+    impl KeptShells for Shaky {
+        fn list(&self) -> Result<Vec<KeptSession>, String> {
+            let asked = self.asked.fetch_add(1, Ordering::Relaxed);
+            if asked < self.fails {
+                return Err("no list".into());
+            }
+            let id = SessionId::new(7);
+            let state = KeptState::Ended { code: Some(3) };
+            Ok(vec![KeptSession { id, state }])
+        }
+
+        fn attach(&self, _: SessionId) -> Result<(HeldNote, TerminalSize, TerminalStream), String> {
+            Err("nothing runs".into())
+        }
+
+        fn forget(&self, _: SessionId) {}
+
+        fn set_looks(&self, _: &Looks) {}
+
+        fn release(&self) -> Result<Upgrade, String> {
+            Err("no release".into())
+        }
+    }
+
+    #[test]
+    fn a_page_is_not_told_that_there_are_no_sessions_when_nobody_could_look() {
+        tauri::async_runtime::block_on(async {
+            for (fails, first, asked) in [(0, true, 1), (2, true, 3), (4, false, 4)] {
+                let shaky = Arc::new(Shaky {
+                    fails,
+                    asked: AtomicU32::new(0),
+                });
+                let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
+                let plain = IntegratedPtyLauncher::new(ShellIntegration::new(PathBuf::new()));
+                let shells = LocalShells::new(Arc::new(plain), Arc::clone(&sessions));
+                let kept = Arc::new(Kept::new(
+                    Some(Arc::clone(&shaky) as _),
+                    Arc::new(|| Err("no key".into())),
+                    None,
+                ));
+                let screens = Arc::new(tauminus_agents::AgentScreens::new(
+                    tauminus_agents::rules::RuleBook::built_in(),
+                    tauri::async_runtime::handle().inner().clone(),
+                ));
+                let agents = Arc::new(AgentSessions::new(
+                    Arc::clone(&sessions),
+                    crate::agents::now,
+                ));
+                kept.look(shells, agents, screens);
+                assert_eq!(kept.known().await, first, "{fails} failures");
+                assert_eq!(shaky.asked.load(Ordering::Relaxed), asked);
+                assert_eq!(sessions.list().len(), usize::from(first));
+                // Asked again, it looks again, and only until it knows.
+                assert!(kept.known().await);
+                assert!(kept.known().await);
+                let last = if first { asked } else { asked + 1 };
+                assert_eq!(shaky.asked.load(Ordering::Relaxed), last);
+                assert_eq!(sessions.list().len(), 1);
+            }
+        });
     }
 
     #[test]

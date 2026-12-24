@@ -660,9 +660,18 @@ export class SavedWorkspaces {
       const template = templateOf(tab.tree, (launch, id) => {
         const session = id === undefined ? undefined : live.claim(id, launch);
         if (session === undefined) return { spec: open(launch, placement, tab.folder) };
+        // Without a view nobody knows whether it runs; its pane asks.
+        const running = session.view ?? {
+          runsAgent: true,
+          agent: null,
+          hostId:
+            launch.kind === "unavailable" && launch.conversation
+              ? launch.conversation.hostId
+              : placement.host,
+        };
         const agent =
-          session.view?.runsAgent && launch.kind === "unavailable"
-            ? this.#liveAgent(session.view, placement, launch)
+          running.runsAgent && launch.kind === "unavailable"
+            ? this.#liveAgent(running, placement, launch)
             : undefined;
         return { spec: agent ?? open(launch, placement, tab.folder), session: session.id };
       });
@@ -780,7 +789,7 @@ export class SavedWorkspaces {
 
   /** What the pane of a running agent opens: nothing new, since the agent runs. */
   #liveAgent(
-    live: LiveSessionView,
+    live: Pick<LiveSessionView, "agent" | "hostId">,
     placement: Placement | undefined,
     saved?: Extract<PaneLaunchSpec, { kind: "unavailable" }>,
   ): SessionSpec {

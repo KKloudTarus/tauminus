@@ -41,6 +41,8 @@ class Backend {
   started = 0;
   /** What reading the list fails with. */
   listError: unknown;
+  /** What showing a session fails with. */
+  attachError: unknown;
 
   /** A session as an earlier page left it. */
   run(part: Partial<LiveSessionView> = {}, spec?: SessionSpec): Running {
@@ -96,6 +98,7 @@ class Backend {
     const client: SessionClient = {
       open: async (spec, _size, events) => shown(this.run({}, spec), events),
       attach: async (id, events) => {
+        if (this.attachError) throw this.attachError;
         const one = this.sessions.get(id);
         if (!one) throw new SessionCommandError({ code: "not_found", message: "no session" });
         one.attaches += 1;
@@ -310,6 +313,43 @@ describe("a page that loads while sessions run", () => {
     expect(backend.started).toBe(1);
   });
 
+  it("does not call an agent ended while nobody knows whether it runs", async () => {
+    const backend = new Backend();
+    const store = fakeWorkspace();
+    const conversation = { id: "c1", cli: "codex", hostId: null } as const;
+    const agent = backend.run({
+      outlives: true,
+      runsAgent: true,
+      agent: {
+        key: { hostId: null, runtimeId: "pty", instance: "i" },
+        cli: "codex",
+        project: null,
+        conversation: "c1",
+      },
+    });
+    await load(backend, store);
+    await settle();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const unavailable = new SessionCommandError({ code: "unavailable", message: "It may run." });
+    backend.listError = unavailable;
+    backend.attachError = unavailable;
+    const app = await load(backend, store);
+    const [pane] = terminals(app);
+    await vi.waitFor(() => expect(pane!.status.kind).toBe("failed"));
+    expect(pane!.mayStillRun).toBe(true);
+    expect(pane!.keptSession).toBe(agent.view.id);
+    expect(pane!.lostConversation).toBeUndefined();
+    await settle();
+    expect(JSON.stringify(store.saved)).toContain(agent.view.id);
+    // It is known again, and gone: only now its conversation can go on.
+    backend.attachError = undefined;
+    backend.sessions.clear();
+    pane!.retry();
+    await vi.waitFor(() => expect(pane!.status.kind).toBe("exited"));
+    expect(pane!.lostConversation).toEqual(conversation);
+    expect(backend.started).toBe(1);
+  });
+
   it("gives a session to one pane only, and a named workspace none", async () => {
     const backend = new Backend();
     const store = fakeWorkspace();
@@ -350,5 +390,10 @@ describe("a page that loads while sessions run", () => {
     const [shown] = terminals(app);
     expect(shown!.keptSession).toBe(recorded.view.id);
     await vi.waitFor(() => expect(shown!.getRecording()?.id).toBe(id));
+    // It can be stopped too while its holder does not answer.
+    recorded.viewer!.onAway?.(true);
+    await vi.waitFor(() => expect(shown!.status.kind).toBe("away"));
+    await app.terminalTools.toggleRecording();
+    expect(shown!.getRecording()).toBeUndefined();
   });
 });

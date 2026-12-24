@@ -1725,7 +1725,8 @@ export class TerminalController {
     return (
       (this.#screenGap && !this.#adding) ||
       this.#desktopControl?.local === false ||
-      this.#afterLoss ||
+      // What is typed for a new shell on this computer waits for it.
+      (this.#afterLoss && this.#spec.kind !== "local") ||
       this.#waitsForHost
     );
   }
@@ -3856,6 +3857,39 @@ export class TerminalController {
     if (options?.focus !== false) this.focus();
   }
 
+  /**
+   * Whether this pane is left without its shell on this computer: the session
+   * was lost, or could not be found and may still run.
+   */
+  get offersNewShell(): boolean {
+    if (this.#spec.kind !== "local") return false;
+    const status = this.#status;
+    return (status.kind === "exited" && status.lost === true) || this.mayStillRun;
+  }
+
+  /** Nobody could tell whether the session of this pane runs. A retry asks again. */
+  get mayStillRun(): boolean {
+    return this.#status.kind === "failed" && this.#adopt !== undefined;
+  }
+
+  /**
+   * Opens a new shell in the folder and the place of the one that was lost,
+   * below what it showed. Only the person asks for it.
+   */
+  startNewShell(): void {
+    if (this.#disposed || this.#opening || !this.offersNewShell) return;
+    this.terminal.write(`${plainModes(this.terminal)}\r\n\u001b[2m[new shell]\u001b[0m\r\n`);
+    this.#clearPasteQueue();
+    this.#clipboardBlocked = undefined;
+    this.#closeCompletion();
+    this.#input.clear();
+    this.#adopt = undefined;
+    this.#afterLoss = true;
+    this.#setStatus({ kind: "starting" });
+    this.#open();
+    this.focus();
+  }
+
   /** The project picker confirmed a new path. Let the opener resolve it from the project. */
   retryInProjectFolder(): void {
     this.#folderTrial = undefined;
@@ -4484,7 +4518,9 @@ export class TerminalController {
         this.#settleOpened?.(opened);
         this.#watchLink();
         if (this.#afterLoss) {
-          this.terminal.write("\u001b[2m[connected again]\u001b[0m\r\n");
+          // A new shell on this computer said so before its prompt came.
+          if (this.#spec.kind !== "local")
+            this.terminal.write("\u001b[2m[connected again]\u001b[0m\r\n");
           this.#afterLoss = false;
         }
         this.#setStatus(this.#runningStatus());
@@ -4503,6 +4539,12 @@ export class TerminalController {
         this.#settleOpened?.(undefined);
         // Questions the connect left unanswered no longer matter.
         for (const pending of this.#prompts.splice(0)) pending.resolve(CANCEL);
+        if (error instanceof AgentGone && this.#spec.kind === "plain-agent") {
+          this.#setSpec({ ...this.#spec, exited: true });
+          this.#specChanged?.();
+          this.#setStatus({ kind: "exited", code: null, lost: true });
+          return undefined;
+        }
         const code = error instanceof SessionCommandError ? error.code : undefined;
         const errorClass = error instanceof SessionCommandError ? error.errorClass : undefined;
         const message = errorMessage(error);
@@ -4537,6 +4579,8 @@ export class TerminalController {
       if (!(error instanceof SessionCommandError && error.code === "not_found")) throw error;
     }
     if (this.#adopt === id) this.#adopt = undefined;
+    // Nothing starts an agent again but the person, and not from here.
+    if (this.#spec.kind === "plain-agent" && !this.#agentRequest) throw new AgentGone();
     return undefined;
   }
 
@@ -4953,8 +4997,8 @@ export class TerminalController {
     }
     this.terminal.options.disableStdin = this.#screenLocked;
     // A recording ends with the session it records.
+    if (status.kind !== "running" && status.kind !== "away") this.#recording = undefined;
     if (status.kind !== "running") {
-      this.#recording = undefined;
       this.#fill = undefined;
       this.#offered = undefined;
       clearTimeout(this.#offerTimer);
@@ -4971,6 +5015,9 @@ export class TerminalController {
     }
   }
 }
+
+/** The session of an agent is known to be gone, and its pane starts no other. */
+class AgentGone extends Error {}
 
 /**
  * A shell mark names a cell. xterm tracks the first row of a wrapped

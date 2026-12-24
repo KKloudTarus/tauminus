@@ -8,8 +8,9 @@ import {
   effectiveCloseBehavior,
   effectiveMinimizeBehavior,
 } from "@/features/settings-dialog/readers.ts";
-import { paneAgent } from "@/features/agents/pane-agent.ts";
+import { specAgent } from "@/features/agents/pane-agent.ts";
 import {
+  type DetachedTerminal,
   type KeptTerminal,
   type QuitImpact,
   type QuitTransfersState,
@@ -276,13 +277,13 @@ export class WindowLifecycle {
   }
 
   /** How the terminal in a pane goes on without the app, if it does. */
-  keptOf(paneId: string, tab: Tab): KeptTerminal | undefined {
-    const terminal = this.#app.workspace.terminal(paneId);
+  keptOf(paneId: string, tab: Tab, detached?: DetachedTerminal): KeptTerminal | undefined {
+    const terminal = detached ?? this.#app.workspace.terminal(paneId);
     if (!terminal?.outlivesApp) return undefined;
     return {
       paneId,
-      title: tab.name ?? (terminal.title || terminal.defaultTitle),
-      fullAccess: paneAgent(this.#app, paneId, "last-known")?.launchMode === "yolo",
+      title: tab.name ?? (terminal.title || terminal.defaultTitle || "Terminal"),
+      fullAccess: specAgent(this.#app, terminal.spec)?.launchMode === "yolo",
     };
   }
 
@@ -302,7 +303,7 @@ export class WindowLifecycle {
       tabs: this.#app.workspace.getSnapshot().tabs,
       retained: this.#app.workspace.getRetainedTerminals(),
       specOf: (paneId) => this.#app.workspace.terminal(paneId)?.spec,
-      keptOf: (paneId, tab) => this.keptOf(paneId, tab),
+      keptOf: (paneId, tab, detached) => this.keptOf(paneId, tab, detached),
       hosts: this.#app.hosts.getSnapshot().view.hosts,
       activeForwards,
       transfers: this.#state.quitTransfers,

@@ -207,7 +207,7 @@ export function AppUpdateSection({
                       <li>{plural(impact.localTabs, "local terminal and agent tab")} stop</li>
                     )}
                     {impact.kept.length > 0 && (
-                      <li>{plural(impact.kept.length, "local terminal")} go on and come back</li>
+                      <li>{plural(impact.kept.length, "terminal")} go on and come back</li>
                     )}
                     {impact.transfersStatus.kind === "loading" && (
                       <li>Checking active SFTP transfers…</li>

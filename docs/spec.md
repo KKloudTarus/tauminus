@@ -860,7 +860,8 @@ What a session survives (the expected defaults):
   Unverifiable until its host confirms what happened.
 - The exception is a plain local terminal that is not kept, restored after a
   quit. The table says its process always ends there, so the tab opens a new
-  shell in the same folder and shows no notice.
+  shell in the same folder and shows no notice. A kept one that was lost, as
+  after a reboot, says so and offers **Start new shell** in the same folder.
 - A tab whose folder no longer exists when restored stays in place with an
   error; it never moves to the home folder by itself.
 - **Agent sleep** (optional, off by default): stops an agent session that

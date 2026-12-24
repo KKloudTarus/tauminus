@@ -15,6 +15,7 @@ import {
   unconfirmedText,
 } from "@/features/hosts/host-status.ts";
 import { sizeText } from "@/features/files/transfer-text.ts";
+import type { SessionSpec } from "@/ipc/index.ts";
 import type { CompletionState, TerminalController, TerminalStatus } from "./controller.ts";
 import { BlockLayer } from "./BlockLayer.tsx";
 import { FindBar } from "./FindBar.tsx";
@@ -82,9 +83,7 @@ export function TerminalView({
   const fill = useSyncExternalStore(controller.subscribe, controller.getFill);
   const completion = useSyncExternalStore(controller.subscribe, controller.getCompletion);
   const receive = useSyncExternalStore(controller.subscribe, controller.getZmodem);
-  const remote =
-    controller.spec.kind !== "local" &&
-    !(controller.spec.kind === "plain-agent" && controller.spec.hostId === null);
+  const remote = isRemote(controller.spec);
 
   // Handle application zoom over the terminal before the webview can also
   // zoom. Scrolling elsewhere never waits on this non-passive listener.
@@ -204,13 +203,12 @@ export function TerminalView({
       {(status.kind === "cached" || status.kind === "away") && (
         <CachedPane status={status} controller={controller} />
       )}
-      {status.kind === "exited" && (
+      {status.kind === "exited" && controller.offersNewShell && (
+        <LostSession text="This session was lost." controller={controller} />
+      )}
+      {status.kind === "exited" && !controller.offersNewShell && (
         <output className="block border-t border-line px-3 py-1.5 text-xs text-muted">
-          {remote
-            ? "Connection closed"
-            : status.lost
-              ? "This session was lost: what kept it running does not answer"
-              : "Process exited"}
+          {remote ? "Connection closed" : status.lost ? "This session was lost" : "Process exited"}
           {status.code === null ? "" : ` with code ${status.code}`}
         </output>
       )}
@@ -229,7 +227,13 @@ export function TerminalView({
       )}
       {status.kind === "failed" &&
         !refusal &&
-        (status.projectFolder ? (
+        (controller.mayStillRun ? (
+          <LostSession
+            text={status.message}
+            controller={controller}
+            onRetry={() => controller.retry()}
+          />
+        ) : status.projectFolder ? (
           <div
             role="alert"
             className="flex flex-wrap items-center gap-2 border-t border-line p-2 text-sm"
@@ -576,7 +580,11 @@ function CachedPane({
 }) {
   const removed = status.link?.kind === "removed";
   const connection = connectionOf(status.link);
-  const notice = status.error ?? cachedConnectionText(status);
+  // A session on this computer waits for no host.
+  const notice =
+    status.kind === "away" && !isRemote(controller.spec)
+      ? ""
+      : (status.error ?? cachedConnectionText(status));
   const canOpen = !removed && connection?.kind !== "disabled";
   const retrying =
     connection?.kind === "connecting" ||
@@ -635,6 +643,42 @@ function CachedPane({
 const CACHED_BAR =
   "flex flex-wrap items-center gap-x-1 gap-y-1.5 border-t border-line px-3 py-2 text-xs leading-relaxed text-muted";
 const CACHED_TEXT = "min-w-0 basis-full";
+
+/** Whether what a pane shows runs on another machine, or is a device. */
+function isRemote(spec: SessionSpec): boolean {
+  return spec.kind !== "local" && !(spec.kind === "plain-agent" && spec.hostId === null);
+}
+
+/** A pane whose session is gone, or of which nobody knows whether it runs. */
+function LostSession({
+  text,
+  controller,
+  onRetry,
+}: {
+  text: string;
+  controller: TerminalController;
+  onRetry?: () => void;
+}) {
+  return (
+    <div className={CACHED_BAR}>
+      <output className={CACHED_TEXT}>{text}</output>
+      {onRetry && (
+        <button type="button" className="tm-btn tm-btn-sm" onClick={onRetry}>
+          Retry
+        </button>
+      )}
+      {controller.offersNewShell && (
+        <button
+          type="button"
+          className="tm-btn tm-btn-ghost tm-btn-sm"
+          onClick={() => controller.startNewShell()}
+        >
+          Start new shell
+        </button>
+      )}
+    </div>
+  );
+}
 
 /** A terminal whose host is not connected to it. */
 type WaitingStatus = Extract<TerminalStatus, { kind: "cached" | "away" }>;

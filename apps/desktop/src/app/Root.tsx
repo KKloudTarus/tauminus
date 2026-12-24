@@ -494,7 +494,7 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
     tabs,
     retained,
     specOf: (paneId) => workspace.terminal(paneId)?.spec,
-    keptOf: (paneId, tab) => shell.windowLifecycle.keptOf(paneId, tab),
+    keptOf: (paneId, tab, detached) => shell.windowLifecycle.keptOf(paneId, tab, detached),
     hosts: hostSnapshot.view.hosts,
     activeForwards: forwardsSnapshot
       ? Array.from(forwardsSnapshot.running.values()).filter((f) => f.port !== null).length

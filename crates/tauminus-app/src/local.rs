@@ -107,24 +107,37 @@ impl LocalShells {
     /// among them are in `agents` again. Blocks, on a blocking thread of a tokio runtime.
     ///
     /// A session that cannot be reached is shown as such and never started
-    /// again: it may still run.
+    /// again: it may still run. `false` when nothing could be listed, so that
+    /// nobody takes that for no sessions.
     pub fn restore(
         &self,
         kept: &dyn KeptShells,
         agents: Option<(&Arc<AgentSessions>, &dyn ScreenModel)>,
-    ) {
-        let mut found = match kept.list() {
+    ) -> bool {
+        let found = match kept.list() {
             Ok(found) => found,
             Err(why) => {
                 tracing::warn!(%why, "the kept sessions could not be listed");
-                return;
+                return false;
             }
         };
-        // One that does not answer takes a while, and must not hide the rest.
-        found.sort_by_key(|one| one.state == KeptState::Unreachable);
-        for one in found {
+        let (silent, here): (Vec<_>, Vec<_>) =
+            (found.into_iter()).partition(|one| one.state == KeptState::Unreachable);
+        for one in here {
             self.restore_one(kept, one, agents);
         }
+        // Each is given its time to answer, and the window waits for the last.
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::scope(|scope| {
+            for one in silent {
+                let runtime = &runtime;
+                scope.spawn(move || {
+                    let _runtime = runtime.enter();
+                    self.restore_one(kept, one, agents);
+                });
+            }
+        });
+        true
     }
 
     fn restore_one(

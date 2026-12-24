@@ -504,21 +504,22 @@ impl HostShells {
 
     /// Shows the sessions from before this run of the app again. Those whose
     /// host is away wait for it. The agents among them are in `agents` again.
+    /// `false` when the records could not be read.
     pub async fn restore(
         &self,
         sessions: &SessionManager,
         agents: Option<(&Arc<AgentSessions>, &dyn ScreenModel)>,
-    ) {
+    ) -> bool {
         let store = Arc::clone(&self.0.store);
         let found = match blocking(move || store.load()).await {
             Ok(Ok(found)) => found,
             Ok(Err(error)) => {
                 warn!(%error, "the sessions kept on hosts are not known");
-                return;
+                return false;
             }
             Err(why) => {
                 warn!(why, "the sessions kept on hosts are not known");
-                return;
+                return false;
             }
         };
         for record in found {
@@ -544,8 +545,10 @@ impl HostShells {
             let at = HostRef::Saved(host.id.clone());
             let meta = SessionMeta {
                 kind: SessionKind::Ssh,
-                host: Some(host.clone()),
-                opened_from: None,
+                // An agent names its host only, as when it was opened: nothing
+                // from the vault is typed into it.
+                host: agent.is_none().then(|| host.clone()),
+                opened_from: agent.is_some().then(|| host.id.clone()),
                 transfers: agent.is_none(),
                 agent: agent.is_some(),
                 software_flow: false,
@@ -580,6 +583,7 @@ impl HostShells {
                 list.returned(one, shown, screens, TerminalSize::default(), sessions);
             }
         }
+        true
     }
 
     async fn helped(&self, host: &HostId) -> bool {

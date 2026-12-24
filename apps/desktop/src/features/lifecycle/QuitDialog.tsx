@@ -84,7 +84,7 @@ export function QuitDialog({ impact, onKeepRunning, onConfirmQuit }: QuitDialogP
             <h3 className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted">
               Goes on without the app
             </h3>
-            <ul className="max-h-40 space-y-1.5 overflow-y-auto">
+            <ul className="space-y-1.5">
               {impact.kept.map((terminal) => (
                 <li key={terminal.paneId} className="flex items-center gap-2">
                   <TerminalMark className="shrink-0 text-muted" />

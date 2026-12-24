@@ -113,8 +113,14 @@ The app says that a session is over only when it knows. These are different:
 
 - **The holder does not answer.** The session stays, its input is locked, and the
   app tries again. If this happens while a session starts, the app ends the
-  silent holder before it opens an ordinary terminal instead. An agent is not
-  started again at all, and the user is asked to try again.
+  silent holder before it opens an ordinary terminal instead. On a host, which
+  may not answer just then either, it opens the terminal at once and ends the
+  silent holder as soon as it can. An agent is not started again at all, and the
+  user is asked to try again.
+- **The app cannot tell which sessions there are.** It looks three times. After
+  that a tab says that its session may still run, and offers to look again. A tab
+  of this computer also offers a new shell. None opens by itself, and an agent's
+  conversation is not offered to resume.
 - **The holder is gone and its program is not.** The tab says so, with the number
   of the process. If the tab was being closed, the program is ended.
 - **The app starts while a local holder is silent.** Its tab shows the session as
@@ -244,6 +250,9 @@ macOS counts for the process.
 - After a reload of the page, new output waits until the scrollback has arrived.
   On a link of 1 MB/s that is about 1 s with 1 MiB and 8.5 s with 8 MiB
   (calculated).
+- **Clear scrollback** clears what the page shows. The holder keeps those lines,
+  and they come back when the app starts again. A program that clears it, as
+  `clear` does in most terminals, clears both.
 - The app keeps up to 64 rows above each screen, for a window that grows. That is
   at most 1 MiB per session, and about 0.1 MiB at 80 columns.
 - When several sessions start to flood one slow link at the same moment, a key

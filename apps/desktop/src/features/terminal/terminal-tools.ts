@@ -390,11 +390,12 @@ export class TerminalTools {
     const controller = pane ? this.#app.workspace.terminal(pane) : undefined;
     if (!client || !controller || !pane) return;
     const session = controller.sessionId;
-    if (session === undefined || controller.getStatus().kind !== "running") {
+    const recorded = controller.getRecording();
+    if (session === undefined || (!recorded && controller.getStatus().kind !== "running")) {
       this.#app.hosts.notify("Only a running session can be recorded");
       return;
     }
-    if (controller.getRecording()) {
+    if (recorded) {
       try {
         await client.stop(session);
         if (controller.sessionId === session) controller.setRecording(undefined);

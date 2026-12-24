@@ -43,9 +43,11 @@ export class LiveSessions {
   claim(id: string, launch: PaneLaunchSpec): ClaimedSession | undefined {
     if (this.#taken.has(id)) return undefined;
     const view = this.#waiting.get(id);
-    // A pane that opens nothing by itself, as an agent's, has nothing to fall
-    // back to, so it asks only for a session known to run.
-    if (!view && (!this.#unknown || launch.kind === "unavailable")) return undefined;
+    // A pane that opens nothing by itself has nothing to fall back to, so it
+    // asks only for a session known to run. An agent's asks: called ended while
+    // it may run, it would offer to resume its conversation in a second one.
+    const asks = launch.kind !== "unavailable" || launch.reason === "plainAgent";
+    if (!view && (!this.#unknown || !asks)) return undefined;
     this.forget(id);
     return view ? { id, view } : { id };
   }

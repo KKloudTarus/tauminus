@@ -112,6 +112,20 @@ describe("ObservedRuns", () => {
     });
   });
 
+  it("keeps the run of a pane whose session goes on out of reach", () => {
+    const a = new FakeTerminal("4");
+    const source = new FakeObservedAgents();
+    const runs = new ObservedRuns(source, workspaceOf({ a }));
+    runs.subscribe(() => {});
+    source.put(row({ sessionId: "4" }));
+    a.set("4", "away");
+    expect(runs.getSnapshot().runs.map((run) => [run.pane, run.live])).toEqual([["a", false]]);
+    source.put(row({ sessionId: "4", stale: true, revision: 2 }));
+    expect(runs.getSnapshot().runs).toHaveLength(1);
+    a.set("4", "running");
+    expect(runs.getSnapshot().runs[0]?.live).toBe(true);
+  });
+
   it("binds no stale run to a pane that ended", () => {
     const a = new FakeTerminal("4");
     const source = new FakeObservedAgents();

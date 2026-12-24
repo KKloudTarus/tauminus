@@ -97,6 +97,22 @@ describe("terminals a host keeps", () => {
   );
 });
 
+it("says that a kept agent of a workspace that is not shown has full access", () => {
+  const asked = { paneId: "p7", title: "Codex", fullAccess: true };
+  const terminal = { spec: agent(null), outlivesApp: true };
+  const result = computeQuitImpact({
+    tabs: [],
+    specOf: () => undefined,
+    keptOf: (paneId, _tab, detached) =>
+      paneId === "p7" && detached === terminal ? asked : undefined,
+    retained: [{ paneId: "p7", tab: agentTab("local1", null), terminal }],
+    hosts: [],
+    activeForwards: 0,
+    transfers: [],
+  });
+  expect(result.kept).toEqual([asked]);
+});
+
 const doc = (projectId: string, dirty: boolean, saving = false) => ({
   projectId,
   projectName: `Project ${projectId}`,

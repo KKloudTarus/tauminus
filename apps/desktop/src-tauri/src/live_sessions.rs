@@ -9,14 +9,18 @@ use std::sync::Arc;
 use serde::Serialize;
 use specta::Type;
 use tauminus_app::agents::AgentRow;
-use tauminus_app::{SessionEnd, SessionManager, SessionSummary, ShellMark, ShellState};
+use tauminus_app::{
+    SessionEnd, SessionError, SessionManager, SessionSummary, ShellMark, ShellState,
+};
 use tauminus_domain::shell_marks::Mark;
 use tauminus_domain::{HostId, SessionId, SessionKind, TerminalSize};
 use tauri::State;
 use tauri::ipc::Channel;
 
 use crate::agents::{AgentKeyView, AgentsState};
-use crate::ipc::{ChannelSink, CommandError, GridSize, SessionExit, SessionHandle, TerminalFrame};
+use crate::ipc::{
+    ChannelSink, CommandError, ErrorCode, GridSize, SessionExit, SessionHandle, TerminalFrame,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -226,8 +230,17 @@ fn agent_of(rows: &[AgentRow], id: SessionId) -> Option<LiveAgentView> {
     })
 }
 
+/// A page that took this for no sessions would open a shell beside each one
+/// that runs.
+fn unlisted() -> CommandError {
+    CommandError::new(
+        ErrorCode::Unavailable,
+        "The terminals that go on without the app could not be listed. This one may still run.",
+    )
+}
+
 /// The sessions there are, so a restored workspace can match its tabs to
-/// them and find those no tab knows.
+/// them and find those no tab knows. Fails when that is not known.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn session_list(
@@ -235,7 +248,9 @@ pub(crate) async fn session_list(
     agents: State<'_, AgentsState>,
     kept: State<'_, Arc<crate::held::Kept>>,
 ) -> Result<Vec<LiveSessionView>, CommandError> {
-    kept.known().await;
+    if !kept.known().await {
+        return Err(unlisted());
+    }
     let rows = agents.sessions.rows();
     let view = |one: SessionSummary| LiveSessionView {
         id: one.id.into(),
@@ -253,21 +268,31 @@ pub(crate) async fn session_list(
 /// Shows session `id` in this page. `on_output` gets a checkpoint of the
 /// screen and then every byte after it; `on_exit` fires once, at once for a
 /// session that ended. The view before gets nothing more. An id with no
-/// session fails as `not_found`, and never starts one.
+/// session fails as `not_found`, or as `unavailable` while it is not known
+/// which run, and never starts one.
 #[tauri::command]
 #[specta::specta]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a command takes each state and channel by itself"
+)]
 pub(crate) async fn session_attach(
     sessions: State<'_, Arc<SessionManager>>,
     agents: State<'_, AgentsState>,
     hosts: State<'_, crate::hosts::Hosts>,
     links: State<'_, Arc<crate::host_links::SavedLinks>>,
+    kept: State<'_, Arc<crate::held::Kept>>,
     id: SessionHandle,
     on_output: Channel<TerminalFrame>,
     on_exit: Channel<SessionExit>,
 ) -> Result<AttachedSessionView, CommandError> {
     let sink = ChannelSink::new(on_output, on_exit, sessions.page());
     let id = SessionId::from(id);
-    let attached = sessions.attach_view(id, sink).await?;
+    let known = sessions.meta(id).is_ok() || kept.known().await;
+    let attached = match sessions.attach_view(id, sink).await {
+        Err(SessionError::NotFound(_)) if !known => return Err(unlisted()),
+        attached => attached?,
+    };
     // One that is kept on its host needs the way there. It asks nothing: a
     // host that needs an answer says so in the terminal.
     if attached.end.is_none()

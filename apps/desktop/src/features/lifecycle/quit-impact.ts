@@ -67,16 +67,25 @@ export interface QuitImpact {
   readonly plainSshByHost: readonly PlainSshHostImpact[];
 }
 
+/** What the impact reads of a terminal whose tab was detached. */
+export interface DetachedTerminal {
+  readonly spec: SessionSpec;
+  readonly outlivesApp?: boolean;
+  readonly title?: string;
+  readonly defaultTitle?: string;
+}
+
 interface QuitImpactInput {
   readonly tabs: readonly Tab[];
   readonly specOf: (paneId: string) => SessionSpec | undefined;
   /** Says how a pane goes on without the app; `undefined` for one that stops. */
-  readonly keptOf?: (paneId: string, tab: Tab) => KeptTerminal | undefined;
+  readonly keptOf?: (
+    paneId: string,
+    tab: Tab,
+    detached?: DetachedTerminal,
+  ) => KeptTerminal | undefined;
   /** Live processes whose tabs were detached during a workspace switch. */
-  readonly retained?: readonly {
-    tab: Tab;
-    terminal: { readonly spec: SessionSpec; readonly outlivesApp?: boolean };
-  }[];
+  readonly retained?: readonly { paneId?: string; tab: Tab; terminal: DetachedTerminal }[];
   readonly hosts: readonly HostView[];
   readonly activeForwards: number;
   readonly transfers: readonly TransferView[] | QuitTransfersState;
@@ -143,9 +152,15 @@ export function computeQuitImpact(input: QuitImpactInput): QuitImpact {
     }
     if (local && stops) localTabs.add(tab);
   }
-  for (const { tab, terminal } of input.retained ?? []) {
+  for (const { tab, terminal, paneId = tab.focused } of input.retained ?? []) {
     if (terminal.outlivesApp) {
-      kept.push({ paneId: tab.focused, title: tab.name ?? "Terminal", fullAccess: false });
+      kept.push(
+        input.keptOf?.(paneId, tab, terminal) ?? {
+          paneId,
+          title: tab.name ?? "Terminal",
+          fullAccess: false,
+        },
+      );
     } else if (
       terminal.spec.kind === "local" ||
       terminal.spec.kind === "serial" ||

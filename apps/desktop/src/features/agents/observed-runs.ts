@@ -63,6 +63,7 @@ function paneBindings(
         pane,
         sessionId,
         live,
+        away: status === "away",
         lastSessionId:
           terminal && status !== undefined && RECONNECTING.has(status)
             ? last.get(terminal)

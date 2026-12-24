@@ -25,6 +25,8 @@ export interface PaneBinding {
   readonly sessionId: string | undefined;
   /** The session is running: only a running session is a target. */
   readonly live: boolean;
+  /** The same session goes on, out of reach for now. */
+  readonly away?: boolean;
   /**
    * While the pane reconnects, the session it ran last: a stale run there
    * stays on screen, last known, until the observer rebinds it.
@@ -75,7 +77,8 @@ export function observedRuns(
   const bySession = new Map<string, PaneBinding>();
   const reconnecting = new Map<string, PaneBinding>();
   for (const pane of panes) {
-    if (pane.live && pane.sessionId !== undefined) bySession.set(pane.sessionId, pane);
+    if ((pane.live || pane.away) && pane.sessionId !== undefined)
+      bySession.set(pane.sessionId, pane);
     else if (!pane.live && pane.lastSessionId !== undefined)
       reconnecting.set(pane.lastSessionId, pane);
   }

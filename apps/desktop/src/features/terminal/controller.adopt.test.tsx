@@ -29,6 +29,9 @@ const SIZE: GridSize = { cols: 60, rows: 12 };
 const encoder = new TextEncoder();
 const gone = () => new SessionCommandError({ code: "not_found", message: "no such session" });
 
+const unlisted = () =>
+  new SessionCommandError({ code: "unavailable", message: "It may still run." });
+
 const controllers: TerminalController[] = [];
 afterEach(() => {
   for (const controller of controllers.splice(0)) controller.dispose();
@@ -752,9 +755,92 @@ describe("a terminal that shows a session already running", () => {
     expect(controller.inputLocked).toBe(true);
     const bar = view.getByTestId("cached-terminal");
     expect(bar.element().textContent).toContain("Input is locked until this session answers");
+    expect(bar.element().textContent).not.toContain("host");
     expect(view.getByRole("button", { name: "Reconnect host" }).query()).toBeNull();
     sessions.events.onAway?.(false);
     await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+  });
+
+  it("offers a new shell where one was lost, below what it showed", async () => {
+    const sessions = new LiveSession("$ make\r\ndone\r\n");
+    const specChanged = vi.fn<() => void>();
+    const spec: SessionSpec = { kind: "local", project: "home", folder: "/work" };
+    const controller = adopt(sessions, { spec, specChanged });
+    const view = await render(<TerminalView controller={controller} />);
+    await painted(controller);
+    expect(view.getByRole("button", { name: "Start new shell" }).query()).toBeNull();
+    sessions.events.onExit(null, true);
+    const button = view.getByRole("button", { name: "Start new shell" });
+    await button.click();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    // The same folder, and never the old session again.
+    expect(sessions.opened).toEqual([spec]);
+    expect(sessions.attached).toEqual([ID]);
+    expect(controller.keptSession).toBe("f".repeat(32));
+    await print(controller, sessions, "$ ");
+    const shown = screen(controller);
+    expect(shown.slice(0, 2)).toEqual(["$ make", "done"]);
+    expect(shown.filter((line) => line !== "").slice(2)).toEqual(["[new shell]", "$ "]);
+    expect(button.query()).toBeNull();
+  });
+
+  it("asks before it opens a shell beside one that may still run", async () => {
+    const sessions = new LiveSession("$ ");
+    sessions.failures = [unlisted(), unlisted()];
+    const controller = adopt(sessions);
+    const view = await render(<TerminalView controller={controller} />);
+    const retry = view.getByRole("button", { name: "Retry" });
+    await retry.click();
+    await vi.waitFor(() => expect(sessions.attached).toHaveLength(2));
+    await expect.element(view.getByText("It may still run.")).toBeVisible();
+    expect(sessions.opened).toEqual([]);
+    await retry.click();
+    await painted(controller);
+    expect(sessions.opened).toEqual([]);
+    expect(controller.status.kind).toBe("running");
+  });
+
+  it("offers only to look again for a shell on a host that may still run", async () => {
+    const sessions = new LiveSession("$ ");
+    sessions.failures = [unlisted()];
+    const controller = adopt(sessions, {
+      spec: { kind: "host", hostId: "db", label: "db", target: null },
+    });
+    const view = await render(<TerminalView controller={controller} />);
+    await expect.element(view.getByText("It may still run.")).toBeVisible();
+    expect(view.getByRole("button", { name: "Start new shell" }).query()).toBeNull();
+    await view.getByRole("button", { name: "Retry" }).click();
+    await painted(controller);
+    expect(sessions.opened).toEqual([]);
+    expect(controller.status.kind).toBe("running");
+  });
+
+  it("goes on saying that it records while its host is out of reach", async () => {
+    const sessions = new LiveSession("$ ");
+    const controller = adopt(sessions);
+    await painted(controller);
+    const recording = {
+      id: "r1",
+      title: "Terminal",
+      host: null,
+      project: null,
+      session: ID,
+      startedMs: 1,
+      durationMs: null,
+      bytes: null,
+      truncated: false,
+      complete: false,
+    };
+    controller.setRecording(recording);
+    sessions.events.onAway?.(true);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("away"));
+    expect(controller.getRecording()).toBe(recording);
+    sessions.events.onAway?.(false);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    expect(controller.getRecording()).toBe(recording);
+    sessions.events.onExit(0, false);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("exited"));
+    expect(controller.getRecording()).toBeUndefined();
   });
 
   it("waits with its session for a host that is out of reach, and goes on", async () => {

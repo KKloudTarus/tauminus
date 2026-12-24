@@ -93,12 +93,13 @@ export const commands = {
 	 *  Shows session `id` in this page. `on_output` gets a checkpoint of the
 	 *  screen and then every byte after it; `on_exit` fires once, at once for a
 	 *  session that ended. The view before gets nothing more. An id with no
-	 *  session fails as `not_found`, and never starts one.
+	 *  session fails as `not_found`, or as `unavailable` while it is not known
+	 *  which run, and never starts one.
 	 */
 	sessionAttach: (id: SessionHandle, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { answered: true } | { away: boolean } | { screenSnapshot: string, at: number, size: GridSize, utf8Prefix: number[], above: { rows: string, fresh: boolean, shell: ShellStateView | null } | null }>, onExit: Channel<SessionExit>) => typedError<AttachedSessionView, CommandError>(__TAURI_INVOKE("session_attach", { id, onOutput, onExit })),
 	/**
 	 *  The sessions there are, so a restored workspace can match its tabs to
-	 *  them and find those no tab knows.
+	 *  them and find those no tab knows. Fails when that is not known.
 	 */
 	sessionList: () => typedError<LiveSessionView[], CommandError>(__TAURI_INVOKE("session_list")),
 	/**
