@@ -135,7 +135,7 @@ fn a_client_that_asks_and_does_not_read_is_dropped() {
 #[test]
 fn a_device_queues_only_so_much_and_takes_nothing_from_another() {
     let mut input = Input::default();
-    let bytes = vec![b'x'; 64 * 1024 - INPUT_COST];
+    let bytes = vec![b'x'; 64 * 1024 - input_cost(0)];
     let fit = INPUT_QUEUE / (64 * 1024);
     for number in 1..=fit as u64 {
         assert!(input.push(DEVICE, number, bytes.clone()));
@@ -227,7 +227,7 @@ fn goes_on(whole: &[u8], full_screen: bool) {
     assert_eq!(wanted, Some(size(30, 9)));
     let sender = input.sender(DEVICE).unwrap();
     assert_eq!((sender.taken, sender.done), (6, 0));
-    assert_eq!(sender.queued, "halffirstsecond".len() + 3 * INPUT_COST);
+    assert_eq!(sender.queued, "halffirstsecond".len() + 3 * input_cost(0));
     assert_eq!((&input.current[..], input.at), (b"half".as_slice(), 2));
     assert_eq!(input.number, Some((DEVICE, 4)));
     assert_eq!(input.replies, "\x1b[0n");

@@ -18,7 +18,7 @@ use tauminus_domain::TerminalSize;
 use tauminus_domain::hold::{
     Attach, Attached, Decoder, Details, Exit, Frame, FrameError, Greeting, HeldId, Hello,
     INPUT_QUEUE, Launch, MAX_CHUNK, Nonce, Profile, RING, Resume, Rgb, Role, Secret, Side,
-    StartFailure, Upgrade, VERSIONS, WINDOW, feature,
+    StartFailure, Upgrade, VERSIONS, WINDOW, feature, input_cost,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -45,8 +45,8 @@ const EVENTS: usize = 4;
 const WAITING: usize = 4;
 /// Input messages waiting to be sent.
 const INPUTS: usize = 64;
-/// Input the holder has not written to the program yet. Below what it keeps,
-/// so a connection made again can send all of it once more.
+/// Input the holder has not written to the program yet, by [`input_cost`]. Below
+/// what it keeps, so a connection made again can send all of it once more.
 const UNWRITTEN: usize = INPUT_QUEUE / 2;
 /// A password that did not arrive within this is not sent again: whatever
 /// asked for it may be gone.
@@ -143,7 +143,6 @@ pub fn profile(looks: &Looks) -> Profile {
             1047, 1048, 1049, 2004, 2026,
         ],
         cell: None,
-        keyboard: false,
     }
 }
 
@@ -767,7 +766,7 @@ struct Driver {
     /// Nobody will type any more.
     untyped: bool,
     unwritten: VecDeque<Sent>,
-    unwritten_bytes: usize,
+    unwritten_cost: usize,
     /// The number of the last input.
     sent: u64,
     /// The size the session wants, and the one its screen has.
@@ -852,7 +851,7 @@ impl Driver {
             waiting: VecDeque::new(),
             untyped: false,
             unwritten: VecDeque::new(),
-            unwritten_bytes: 0,
+            unwritten_cost: 0,
             sent: attached.input,
             offset: None,
             heard: None,
@@ -1031,7 +1030,7 @@ impl Driver {
                 self.acknowledge();
             }
             let room = self.waiting.len() < WAITING;
-            let typing = self.unwritten_bytes < UNWRITTEN && self.link.out.len() < UNWRITTEN;
+            let typing = self.unwritten_cost < UNWRITTEN && self.link.out.len() < UNWRITTEN;
             // While the session is painted, those who ask are served by that.
             // An update ends with a new connection of its own.
             let whole = self.offset.is_some() && self.painting.is_none() && self.live_from == 0;
@@ -1267,7 +1266,7 @@ impl Driver {
             && first.seq <= seq
         {
             if let Some(sent) = self.unwritten.pop_front() {
-                self.unwritten_bytes -= sent.bytes.len();
+                self.unwritten_cost -= input_cost(sent.bytes.len());
                 if let Some(delivery) = sent.delivery {
                     delivery.finished();
                 }
@@ -1347,7 +1346,7 @@ impl Driver {
                 secret,
             };
             self.send_input(&sent);
-            self.unwritten_bytes += sent.bytes.len();
+            self.unwritten_cost += input_cost(sent.bytes.len());
             self.unwritten.push_back(sent);
         }
     }
@@ -1385,7 +1384,7 @@ impl Driver {
             if sent.seq > attached.input {
                 if sent.secret.is_some_and(|came| came.age() > SECRET) {
                     // Its number is still used, or those after it would wait.
-                    self.unwritten_bytes -= sent.bytes.len();
+                    self.unwritten_cost -= sent.bytes.len();
                     (sent.bytes, sent.delivery) = (zeroize::Zeroizing::default(), None);
                 }
                 self.send_input(&sent);

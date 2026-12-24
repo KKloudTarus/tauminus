@@ -18,7 +18,7 @@ use tauminus_domain::TerminalSize;
 use tauminus_domain::hold::{
     Attach, Attached, Control, Decoder, Details, Exit, Frame, Greeting, HeldId, Hello, INPUT_QUEUE,
     Info, Launch, Nonce, Resume, Role, Secret, SessionState, Side, Signal, StartFailure, Upgrade,
-    VERSIONS, feature,
+    VERSIONS, feature, input_cost,
 };
 
 use super::carry::{
@@ -48,8 +48,6 @@ const NO_ROOM: Duration = Duration::from_secs(1);
 /// Connections that did not prove themselves yet. More than this replace the
 /// oldest, so they cannot keep the app out.
 const UNPROVEN: usize = 8;
-/// What an input costs besides its bytes, so that empty ones count too.
-const INPUT_COST: usize = 64;
 /// How long a program may take to end when it is told to.
 const GRACE: Duration = Duration::from_secs(1);
 /// How long the last screen waits for the user.
@@ -238,7 +236,7 @@ impl Input {
         if number <= sender.taken {
             return true;
         }
-        let cost = bytes.len() + INPUT_COST;
+        let cost = input_cost(bytes.len());
         if sender.queued + cost > INPUT_QUEUE {
             return false;
         }
@@ -258,9 +256,7 @@ impl Input {
                     && let Some(sender) = self.senders.iter_mut().find(|s| s.device == device)
                 {
                     sender.done = number;
-                    sender.queued = sender
-                        .queued
-                        .saturating_sub(self.current.len() + INPUT_COST);
+                    sender.queued = sender.queued.saturating_sub(input_cost(self.current.len()));
                     done = true;
                 }
                 self.at = 0;

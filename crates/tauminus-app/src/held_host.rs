@@ -431,3 +431,58 @@ fn listed(text: &str) -> Listing {
         .collect();
     Listing { place, all }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What `hold-list` of the first release prints. An app reads it from hosts
+    /// for as long as a helper of that release is there.
+    #[test]
+    fn a_list_of_the_first_release_is_still_read() {
+        let id = |n: u8| format!("{n:032x}");
+        let record = r#""holder":7,"started":1700000000000,"boot":"b","version":"0.0.7","full_access":false"#;
+        let entry = |n, state: &str, restarted, more: &str| {
+            let id = id(n);
+            format!(
+                r#"{{"id":"{id}","state":"{state}","restarted":{restarted},"socket":"/h/{id}.sock","record":{{{record}{more}}}}}"#
+            )
+        };
+        let text = [
+            r#"{"folder":"/h","missing":false}"#.to_owned(),
+            entry(1, "waiting", false, ""),
+            entry(2, "running", false, r#","pid":42"#),
+            entry(3, "exited", false, ""),
+            entry(
+                4,
+                "ended",
+                false,
+                r#","exit":{"code":3,"signal":null,"at":5}"#,
+            ),
+            entry(5, "lost", true, ""),
+            entry(6, "orphaned", false, r#","pid":42"#),
+            entry(7, "unreachable", false, ""),
+            // A state of a newer release: it may run.
+            entry(8, "resting", false, ""),
+            r#"{"more":true}"#.to_owned(),
+        ]
+        .join("\n");
+        let states: Vec<_> = kept_sessions(&text)
+            .into_iter()
+            .map(|one| (one.id.get(), one.state))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                (2, KeptState::Here),
+                (3, KeptState::Here),
+                (4, KeptState::Ended { code: Some(3) }),
+                (5, KeptState::Lost { restarted: true }),
+                (6, KeptState::Orphaned { pid: Some(42) }),
+                (7, KeptState::Unreachable),
+                (8, KeptState::Unreachable),
+            ]
+        );
+        assert_eq!(listed(&text).place, Some(("/h".to_owned(), false)));
+    }
+}

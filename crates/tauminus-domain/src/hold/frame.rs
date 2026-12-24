@@ -241,7 +241,7 @@ pub enum FrameError {
 fn limit(kind: u8) -> usize {
     match kind {
         // Unknown types stay skippable.
-        6..=8 | 11 | 24.. => MAX_PAYLOAD,
+        6..=8 | 11 | 23.. => MAX_PAYLOAD,
         1 | 3 | 4 | 5 | 15 => 8 * 1024,
         _ => 512,
     }

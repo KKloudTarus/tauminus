@@ -31,8 +31,6 @@ pub struct Profile {
     pub modes: Vec<u16>,
     /// The size of a cell in pixels.
     pub cell: Option<(u16, u16)>,
-    /// Whether the terminal reports keys by the progressive keyboard protocol.
-    pub keyboard: bool,
 }
 
 impl Profile {
@@ -55,7 +53,6 @@ impl Profile {
         if let Some((width, height)) = self.cell {
             out.put(9, &words(&[width, height]));
         }
-        out.put(10, &[u8::from(self.keyboard)]);
         out.finish()
     }
 
@@ -114,7 +111,6 @@ impl Profile {
                     };
                     profile.cell = Some((width, height));
                 }
-                10 => profile.keyboard = bool_of(value)?,
                 _ => {}
             }
         }

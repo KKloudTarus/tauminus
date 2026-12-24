@@ -19,7 +19,6 @@ fn profile() -> Profile {
         palette: (0..=255).map(|n| Rgb(n, 0, 255 - n)).collect(),
         modes: vec![1, 2004, 65_535],
         cell: Some((9, 18)),
-        keyboard: true,
     }
 }
 
@@ -137,6 +136,145 @@ fn frames() -> Vec<Frame> {
     ]
 }
 
+/// What a holder of the first release sends and understands. One may still run
+/// when this fails, so a change here strands it: add a field or a type instead.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one sample of every frame that matters"
+)]
+fn the_first_release_is_still_understood() {
+    let session = HeldId::from_bytes([0xab; 16]);
+    let frames = [
+        (
+            Frame::Hello(Hello {
+                versions: (1, 1),
+                features: vec!["upgrade".into()],
+                nonce: [5; 32],
+            }),
+            "010000003f010000000200010200000002000103000000200505050505050505050505050505050505050505050505050505050505050505040000000775706772616465",
+        ),
+        (
+            Frame::Proof {
+                role: Role::Control,
+                mac: [6; 32],
+            },
+            "0200000021020606060606060606060606060606060606060606060606060606060606060606",
+        ),
+        (
+            Frame::Info(Info {
+                session,
+                state: SessionState::Running,
+                holder: "0.0.7".into(),
+                details: Some(Details {
+                    pid: 42,
+                    size: size(200, 50),
+                    started: 1_700_000_000_000,
+                    full_access: true,
+                    offset: 1 << 40,
+                    note: b"{}".to_vec(),
+                }),
+            }),
+            "030000005e0100000010abababababababababababababababab0200000001010300000005302e302e3704000000040000002a050000000400c8003206000000080000018bcfe5680007000000010109000000027b7d08000000080000010000000000",
+        ),
+        (
+            Frame::Attach(Attach {
+                client: [9; 16],
+                control: true,
+                size: Some(size(80, 24)),
+                resume: Some(77),
+                window: 65_536,
+                all: true,
+                screen_first: true,
+                shared: true,
+                profile: Some(Profile {
+                    primary: vec![1, 2],
+                    palette: vec![Rgb(1, 2, 3)],
+                    modes: vec![2004],
+                    cell: Some((9, 18)),
+                    ..Profile::default()
+                }),
+            }),
+            "040000007c0100000010090909090909090909090909090909090200000001010500000004000100000600000001010800000001010900000001010300000004005000180400000008000000000000004d070000002b010000000400010002020000000003000000000700000003010203080000000207d4090000000400090012",
+        ),
+        (
+            Frame::Attached(Attached {
+                resume: Resume::CatchUp,
+                control: true,
+                size: size(80, 24),
+                pid: 42,
+                input: 3,
+                failure: Some(StartFailure::Folder),
+            }),
+            "050000003101000000010102000000010103000000040050001804000000040000002a05000000080000000000000003060000000103",
+        ),
+        (
+            Frame::Input {
+                seq: 1,
+                bytes: b"ls\r".to_vec(),
+            },
+            "0b0000000b00000000000000016c730d",
+        ),
+        (
+            Frame::Exit(Exit {
+                code: Some(-1),
+                signal: Some(9),
+                offset: 5,
+                at: 6,
+            }),
+            "110000002c0100000004ffffffff0200000004000000090300000008000000000000000504000000080000000000000006",
+        ),
+        (Frame::ExitAck, "1200000000"),
+        (Frame::Kill, "1300000000"),
+        (
+            Frame::Upgrade(Upgrade {
+                version: "0.0.8".into(),
+                sha256: [1; 32],
+            }),
+            "150000002f0100000005302e302e3802000000200101010101010101010101010101010101010101010101010101010101010101",
+        ),
+        (
+            Frame::UpgradeFailed("missing".into()),
+            "160000000c01000000076d697373696e67",
+        ),
+    ];
+    for (frame, bytes) in frames {
+        let sent = data_encoding::HEXLOWER.encode(&frame.encode());
+        assert_eq!(sent, bytes, "{frame:?}");
+        let mut decoder = Decoder::default();
+        decoder.push(&data_encoding::HEXLOWER.decode(bytes.as_bytes()).unwrap());
+        assert_eq!(decoder.next_frame(), Ok(Some(frame)));
+    }
+}
+
+/// As above, for the secret of a session and what proves that a side has it.
+#[test]
+fn the_proofs_of_the_first_release_still_hold() {
+    let secret = Secret::from_bytes([4; 32]).of_session(HeldId::from_bytes([0xab; 16]));
+    let greeting = Greeting {
+        session: HeldId::from_bytes([0xab; 16]),
+        client: [2; 32],
+        holder: [3; 32],
+        process: 4,
+    };
+    let proof = |side, role| {
+        let proof = secret.key(role).proof(side, role, &greeting);
+        data_encoding::HEXLOWER.encode(&proof)
+    };
+    assert_eq!(
+        proof(Side::Client, Role::Control),
+        "b1b24294e97c491012fa2a5b7a2ca08b4498a8e41638f25a0a06225b83541a66"
+    );
+    assert_eq!(
+        proof(Side::Holder, Role::Control),
+        "3b8a97edbffbdf6dc0443cc917f61d168b15cd720e47c4fd749b21d607117139"
+    );
+    assert_eq!(
+        proof(Side::Client, Role::Watch),
+        "584221440138f0ce38ddc7142e8ac527bff05c3efa9a1e55c4336174f5d9f4d2"
+    );
+}
+
 /// A small repeatable generator, so a failure names its seed.
 struct Random(u64);
 
@@ -206,6 +344,8 @@ fn a_long_frame_is_refused_before_its_payload_arrives() {
         (8, MAX_PAYLOAD + 1),
         (10, 513),
         (1, 9000),
+        // The first type that is free, which a newer release may use.
+        (23, MAX_PAYLOAD + 1),
         (99, MAX_PAYLOAD + 1),
     ] {
         let mut decoder = Decoder::default();

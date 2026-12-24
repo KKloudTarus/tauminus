@@ -9,9 +9,11 @@
 //! frames travel over a local socket and over an SSH channel.
 //!
 //! Everything here is pure: bytes in, values out. Holders of different
-//! releases stay alive side by side, so `HELLO`, `PROOF`, `INFO`, `KILL` and
-//! `EXIT` never change, unknown frame types and unknown fields are skipped,
-//! and the version number moves only when the framing does.
+//! releases stay alive side by side, and one may run for months, so `HELLO`,
+//! `PROOF`, `INFO`, `KILL`, `EXIT`, `UPGRADE` and `UPGRADE_FAILED` never change,
+//! unknown frame types and unknown fields are skipped, and the version number
+//! moves only when the framing does. The tests hold the bytes of the first
+//! release.
 
 mod fields;
 mod frame;
@@ -29,7 +31,8 @@ pub use proof::{Greeting, Nonce, Role, Secret, Side};
 use std::fmt;
 use std::str::FromStr;
 
-/// The oldest and newest framing this build speaks.
+/// The oldest and newest framing this build speaks. The oldest stays 1: a
+/// holder that speaks no other could not even be told to update.
 pub const VERSIONS: (u16, u16) = (1, 1);
 
 /// Named abilities a peer may have. A peer uses one only after the other side
@@ -69,8 +72,15 @@ pub const WINDOW: u32 = 256 * 1024;
 pub const MIN_WINDOW: u32 = 16 * 1024;
 /// The newest output a holder keeps, for a viewer that returns shortly.
 pub const RING: usize = 512 * 1024;
-/// Input waiting for the program to read it.
+/// Input waiting for the program to read it, by [`input_cost`]. A holder drops
+/// a client that sends more, so this is fixed for all that speak framing 1.
 pub const INPUT_QUEUE: usize = 1024 * 1024;
+
+/// What an input of `len` bytes counts there: many small ones cost memory too.
+#[must_use]
+pub const fn input_cost(len: usize) -> usize {
+    len + 64
+}
 
 /// Names one session for its whole life, on every machine and in every run of
 /// the app: 128 random bits, chosen by the app before the holder starts.
