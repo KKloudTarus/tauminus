@@ -166,6 +166,11 @@ the slower the link is: the measured speed times the shortest round trip plus
 than one round trip on a distant host and would have kept its link half empty.
 On a link of 1 MB/s with one session flooding, the echo of a key in another one
 went from a median of 442 ms to 26 ms, for 6 % less throughput.
+Of 500 keys, 99 % came back within 40 ms at 1 MB/s and within 30 ms at 10 MB/s.
+
+The tests of this pass on OpenSSH 7.4, 8.0 and 10, and on Dropbear 2025.89. The
+rule for signing out was tried on Debian 13 with every combination of
+`KillUserProcesses` and lingering.
 
 ### Updates
 

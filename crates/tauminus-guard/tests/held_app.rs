@@ -114,11 +114,20 @@ struct Exit(Option<u32>);
 #[derive(Default)]
 struct Seen {
     text: String,
+    /// All bytes that came, also those a new screen replaced.
+    came: usize,
     answered: bool,
     exit: Option<Exit>,
     lost: bool,
     /// Whole screens, each in place of what the view showed.
     screens: usize,
+}
+
+impl Seen {
+    fn push(&mut self, text: &str) {
+        self.text.push_str(text);
+        self.came += text.len();
+    }
 }
 
 #[derive(Clone, Default)]
@@ -135,7 +144,7 @@ impl View {
 impl OutputSink for View {
     fn send_output(&self, _at: u64, batch: Vec<u8>) -> Result<(), SinkClosed> {
         let text = String::from_utf8_lossy(&batch).into_owned();
-        self.0.lock().unwrap().text.push_str(&text);
+        self.0.lock().unwrap().push(&text);
         Ok(())
     }
 
@@ -154,9 +163,9 @@ impl OutputSink for View {
                 seen.text.clear();
                 seen.screens += 1;
             }
-            seen.text.push_str(&above.rows);
+            seen.push(&above.rows);
         }
-        seen.text.push_str(&snapshot.contents);
+        seen.push(&snapshot.contents);
         true
     }
 
@@ -282,11 +291,13 @@ impl App {
     fn read_until(&self, id: SessionId, view: &View, number: u32, words: &str) -> String {
         let mut shown = 0;
         eventually(words, || {
-            let text = view.0.lock().unwrap().text.clone();
-            let new = text.len() - shown;
-            if new > 0 {
-                self.sessions.acknowledge(id, number, new).unwrap();
-                shown = text.len();
+            let (text, came) = {
+                let seen = view.0.lock().unwrap();
+                (seen.text.clone(), seen.came)
+            };
+            if came > shown {
+                self.sessions.acknowledge(id, number, came - shown).unwrap();
+                shown = came;
             }
             text.contains(words).then_some(text)
         })
@@ -944,6 +955,130 @@ fn nothing_is_lost_or_doubled_over_broken_connections() {
         dial.dials.load(Ordering::Relaxed) > 3,
         "no connection broke"
     );
+}
+
+/// The app runs, and its page takes nothing any more: no agent waits for it.
+#[test]
+fn a_page_that_hangs_holds_a_program_up_only_for_a_moment() {
+    let home = Home::new();
+    let app = App::start(&home);
+    let done = home.0.join("done");
+    let (id, view) = app.open(&format!(
+        "stty -echo; echo ready; read a; awk 'BEGIN {{ for (n = 1; n <= 300000; n++) \
+         printf \"n%06d-abcdefghij\\n\", n }}'; touch {}; echo all out; read b; echo got=$b; read c",
+        done.display()
+    ));
+    view.wait("ready");
+    // This view never says that it showed anything.
+    let start = Instant::now();
+    app.write(id, "go\n");
+    eventually("the program going on", || done.exists().then_some(()));
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(6), "{took:?}");
+    let shown = view.0.lock().unwrap().text.clone();
+    assert!(!shown.contains("all out"), "the page got everything");
+
+    // The page comes back, reads on and goes on to the end.
+    let text = app.read_until(id, &view, FIRST_VIEW, "all out");
+    assert!(text.contains("n300000-abcdefghij"));
+    app.write(id, "hello\n");
+    app.read_until(id, &view, FIRST_VIEW, "got=hello");
+    assert!(!view.0.lock().unwrap().lost);
+}
+
+/// More than anything here keeps, printed as fast as the app takes it.
+#[test]
+fn a_hundred_megabytes_arrive_whole() {
+    const LINES: u32 = 1_000_000;
+    let home = Home::new();
+    let app = App::start(&home);
+    let file = home.0.join("big");
+    // 100 bytes with its line end, which the terminal makes one longer.
+    let rest = "0123456789".repeat(9);
+    let lines: Vec<String> = (0..LINES).map(|n| format!("{n:08} {rest}\n")).collect();
+    let lines = lines.concat();
+    std::fs::write(&file, &lines).unwrap();
+    assert_eq!(lines.len(), 100_000_000);
+    drop(lines);
+    let (id, view) = app.open(&format!(
+        "stty -echo; echo ready; read a; cat {}; echo end",
+        file.display()
+    ));
+    view.wait("ready");
+    drop(app);
+    let dial = Breaking::new(&home, id, usize::MAX);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (next, left) = runtime.block_on(async {
+        let mut held = attach(dial, session_of(id)).await.unwrap();
+        let go = TerminalInput::Data(b"go\n".to_vec());
+        held.stream.input.send(go).await.unwrap();
+        let (mut text, mut next) = (Vec::new(), 0);
+        loop {
+            match tokio::time::timeout(SOON, held.stream.events.recv()).await {
+                Ok(Some(TerminalEvent::Output(bytes))) => text.extend_from_slice(&bytes),
+                Ok(Some(TerminalEvent::Exited { code })) => {
+                    assert_eq!(code, Some(0));
+                    return (next, text);
+                }
+                Ok(Some(_)) => {}
+                other => panic!("{other:?} after line {next}"),
+            }
+            let whole = text.iter().rposition(|&byte| byte == b'\n');
+            let Some(whole) = whole else { continue };
+            for line in text.drain(..=whole).as_slice().split(|&byte| byte == b'\n') {
+                // A macOS terminal repeats the CR when its queue is full.
+                let line = std::str::from_utf8(line).unwrap().trim_end_matches('\r');
+                if let Some(number) = line.strip_suffix(&rest) {
+                    assert_eq!(number, format!("{next:08} "));
+                    next += 1;
+                }
+            }
+        }
+    });
+    assert_eq!(next, LINES, "{}", String::from_utf8_lossy(&left));
+}
+
+/// Editors and shells ask the terminal when they start, and wait for seconds
+/// if nobody answers.
+#[test]
+fn programs_that_ask_the_terminal_start_at_once_with_nobody_there() {
+    let mut tried = 0;
+    for program in [
+        "vim --clean -c q",
+        "nvim --clean -c q",
+        "fish --no-config -i -C exit",
+    ] {
+        let name = program.split(' ').next().unwrap();
+        let there = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .any(|folder| folder.join(name).is_file());
+        if !there {
+            continue;
+        }
+        tried += 1;
+        let home = Home::new();
+        let app = App::start(&home);
+        let (alone, done) = (home.0.join("alone"), home.0.join("done"));
+        let (_, view) = app.open(&format!(
+            "echo ready; while [ ! -e {} ]; do sleep 0.02; done; {program}; echo $? > {}; read a",
+            alone.display(),
+            done.display()
+        ));
+        view.wait("ready");
+        drop((app, view));
+        std::thread::sleep(Duration::from_millis(300));
+        let start = Instant::now();
+        std::fs::write(&alone, "").unwrap();
+        eventually(name, || done.exists().then_some(()));
+        let took = start.elapsed();
+        eventually(name, || {
+            std::fs::read_to_string(&done)
+                .ok()
+                .filter(|code| code == "0\n")
+        });
+        assert!(took < Duration::from_millis(1500), "{name}: {took:?}");
+    }
+    // CI has them.
+    assert!(tried > 0 || std::env::var_os("TAUMINUS_REQUIRE_SHELLS").is_none());
 }
 
 /// Two copies of the helper, each in a folder of its own as an install makes

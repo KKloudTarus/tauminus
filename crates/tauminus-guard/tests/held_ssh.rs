@@ -979,7 +979,9 @@ async fn slow_link(port: u16, speed: u32) -> u16 {
                 let mut free = tokio::time::Instant::now();
                 while let Ok(n @ 1..) = from.read(&mut bytes).await {
                     let takes = Duration::from_secs(1) * u32::try_from(n).unwrap() / speed;
-                    free = free.max(tokio::time::Instant::now()) + takes;
+                    // A timer that fires late makes the link no slower.
+                    let late = tokio::time::Instant::now() - Duration::from_millis(10);
+                    free = free.max(late) + takes;
                     tokio::time::sleep_until(free).await;
                     if shown.write_all(&bytes[..n]).await.is_err() {
                         break;
@@ -1044,8 +1046,7 @@ fn a_flood_in_one_session_does_not_hold_up_the_keys_of_another() {
             waits[50] <= Duration::from_millis(50) && waits[98] <= Duration::from_millis(150),
             "{waits:?}, {speed} B/s"
         );
-        // The timer of a test's link is too coarse to fill it.
-        assert!(speed > 0.4 * f64::from(SPEED), "{speed} B/s");
+        assert!(speed > 0.7 * f64::from(SPEED), "{speed} B/s");
     });
 }
 
