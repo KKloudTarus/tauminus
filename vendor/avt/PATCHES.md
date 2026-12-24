@@ -72,7 +72,8 @@ Resizing:
   default tab stops from the last one.
 - The saved cursor counts its row from the top of the scrollback, so leaving
   the alternate screen after a resize finds the prompt again. It keeps the
-  column of a glyph that waited to wrap, for a screen that gets wider. ED 2 does
+  column of a glyph that waited to wrap, for a screen that gets wider. Rows that
+  were evicted count too, up to `Terminal::count_scrollback`. ED 2 does
   not move it when it puts the screen into history.
 
 Wrapped lines:

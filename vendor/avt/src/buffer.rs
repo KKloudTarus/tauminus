@@ -16,6 +16,10 @@ pub(crate) struct Buffer {
     pub cols: usize,
     pub rows: usize,
     scrollback_limit: Option<usize>,
+    // Rows above the screen, kept here or not, that a saved cursor counts.
+    counted: usize,
+    // How many of them were evicted.
+    gone: usize,
     trim_needed: bool,
     // Rows a resize took off the top before it reflowed the rest.
     trimmed: VecDeque<Line>,
@@ -71,6 +75,8 @@ impl Buffer {
             cols,
             rows,
             scrollback_limit,
+            counted: 0,
+            gone: 0,
             trim_needed: false,
             trimmed: VecDeque::new(),
             front_wrapped: false,
@@ -400,6 +406,7 @@ impl Buffer {
         // shows: a cursor report from this model must name the cell the user
         // sees the cursor in.
         self.finish_edit();
+        self.gone = self.gone();
         let old_cols = self.cols;
         let old_rows = self.rows;
         cursor.0 = cursor.0.min(new_cols - 1);
@@ -419,7 +426,11 @@ impl Buffer {
 
                 // History shrinks before the reflow, not after it: rows that
                 // join would otherwise make room for some of it.
-                *saved_row = saved_row.saturating_sub(self.trim_history(new_rows));
+                let above = self.gone + self.lines.len() - new_rows;
+                self.trim_history(new_rows);
+                self.gone = self.gone_above(new_rows);
+                let base = self.gone + self.kept(self.lines.len() - new_rows);
+                *saved_row = saved_row.saturating_sub(above - base);
             }
 
             Ordering::Greater => {
@@ -442,7 +453,16 @@ impl Buffer {
         }
 
         if new_cols != old_cols && reflow_enabled {
-            match self.reflow(new_cols, new_rows, cursor.1, saved_row) {
+            // The rows that are not kept cannot be wrapped again. A saved row
+            // among them stays where it was.
+            let gone = self.gone;
+            let above = *saved_row < gone;
+            let mut row = saved_row.saturating_sub(gone);
+            let done = self.reflow(new_cols, new_rows, cursor.1, &mut row);
+            if !above {
+                *saved_row = gone + row;
+            }
+            match done {
                 Some(row) => cursor.1 = row,
                 None => {
                     *saved_row = 0;
@@ -488,6 +508,7 @@ impl Buffer {
         }
 
         let budget = self.budget.clone();
+        let counted = self.counted;
         let mut base = self.lines.len() - rows;
         let narrower = cols < self.cols;
         // Rows of the finished buffer, last first.
@@ -546,6 +567,7 @@ impl Buffer {
                             Pen::default(),
                             Some(budget.clone()),
                         );
+                        self.counted = counted;
                         return None;
                     }
                 }
@@ -626,7 +648,33 @@ impl Buffer {
     /// Where the screen starts for a saved cursor, whose row counts from the
     /// top of the scrollback.
     pub fn saved_row_base(&self) -> usize {
-        self.kept(self.view_offset())
+        self.gone() + self.kept(self.view_offset())
+    }
+
+    pub fn counted(&self) -> usize {
+        self.counted
+    }
+
+    /// How many counted rows are not kept. Under a higher limit rows are kept
+    /// again, and then fewer of these count.
+    pub fn gone(&self) -> usize {
+        self.gone_above(self.rows)
+    }
+
+    /// The same for a screen of `rows`.
+    fn gone_above(&self, rows: usize) -> usize {
+        let kept = self.kept(self.lines.len() - rows);
+        self.gone.min(self.counted.saturating_sub(kept))
+    }
+
+    pub fn set_gone(&mut self, rows: usize) {
+        self.gone = rows.min(self.counted);
+    }
+
+    /// Counts up to `rows` rows above the screen for a saved cursor, though
+    /// fewer are kept.
+    pub fn count_scrollback(&mut self, rows: usize) {
+        self.counted = rows;
     }
 
     /// Forgets the rows above the screen; `pop_evicted` never returns them.
@@ -635,21 +683,25 @@ impl Buffer {
         if let Some(last) = self.lines.drain(..self.view_offset()).next_back() {
             self.front_wrapped = last.wrapped;
         }
+        self.gone = 0;
     }
 
     /// The rows over a lower limit stay until `pop_evicted` takes them.
-    /// Returns how many rows went over the new limit.
+    /// Returns how many rows count no more, which moves a saved row.
     pub fn set_scrollback_limit(&mut self, limit: usize) -> usize {
+        self.gone = self.gone();
+        let base = self.saved_row_base();
         self.scrollback_limit = Some(limit);
         self.trim_needed = true;
-        self.trim_history(self.rows)
+        self.trim_history(self.rows);
+        base.saturating_sub(self.saved_row_base())
     }
 
     /// Takes the rows over the limit off a screen of `rows`, for
     /// `pop_evicted` to return first.
-    fn trim_history(&mut self, rows: usize) -> usize {
+    fn trim_history(&mut self, rows: usize) {
         let Some(limit) = self.scrollback_limit else {
-            return 0;
+            return;
         };
         let over = self.lines.len().saturating_sub(rows.saturating_add(limit));
         if over > 0 {
@@ -657,8 +709,8 @@ impl Buffer {
             self.finish_edit();
             self.front_wrapped = self.lines[over - 1].wrapped;
             self.trimmed.extend(self.lines.drain(..over));
+            self.gone += over.min(self.counted.saturating_sub(self.gone + limit));
         }
-        over
     }
 
     pub fn pop_evicted(&mut self) -> Option<Line> {
@@ -674,6 +726,9 @@ impl Buffer {
                 self.finish_edit();
                 let line = self.lines.pop_front()?;
                 self.front_wrapped = line.wrapped;
+                if self.saved_row_base() < self.counted {
+                    self.gone += 1;
+                }
 
                 return Some(line);
             }

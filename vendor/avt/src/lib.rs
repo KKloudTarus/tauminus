@@ -330,6 +330,24 @@ impl Terminal {
         self.engine.set_scrollback_limit(limit);
     }
 
+    /// How many rows above the primary screen a saved cursor counts. A client
+    /// whose own terminal keeps more of them than this one restores the cursor
+    /// further up after more output. The kept rows always count.
+    pub fn count_scrollback(&mut self, rows: usize) {
+        self.engine.count_scrollback(rows);
+    }
+
+    /// How many of the counted rows this terminal does not keep.
+    pub fn evicted_scrollback(&self) -> usize {
+        self.engine.evicted_scrollback()
+    }
+
+    /// Goes on for a terminal that had `rows` such rows. For a blank one,
+    /// after [`count_scrollback`](Self::count_scrollback).
+    pub fn set_evicted_scrollback(&mut self, rows: usize) {
+        self.engine.set_evicted_scrollback(rows);
+    }
+
     /// Returns which screen is active.
     pub fn active_screen_kind(&self) -> ScreenKind {
         self.engine.active_screen_kind()
@@ -628,6 +646,70 @@ mod tests {
                 restored.feed(input);
                 assert_eq!(original.cursor().position(), Some((1, 1)));
                 assert_dump_equivalent(&original, &restored);
+            }
+        }
+    }
+
+    #[test]
+    fn a_lower_limit_leaves_a_saved_cursor_that_counts_what_is_gone() {
+        for (counts, limits, row) in [
+            (true, &[][..], 1),
+            (true, &[2][..], 1),
+            (true, &[0, 5][..], 1),
+            // Alone, it counts what it keeps.
+            (false, &[2][..], 1),
+        ] {
+            let mut term = Terminal::new(8, 4).unwrap();
+            term.set_scrollback_limit(5);
+            if counts {
+                term.count_scrollback(100);
+            }
+            term.feed("\r\n".repeat(20));
+            term.feed("\x1b[2;3H\x1b7");
+            for limit in limits {
+                term.set_scrollback_limit(*limit);
+            }
+            term.feed("\x1b[4;1H\x1b8");
+            assert_eq!(term.cursor().position(), Some((2, row)), "{limits:?}");
+        }
+    }
+
+    #[test]
+    fn a_saved_cursor_keeps_its_row_while_a_higher_limit_fills_again() {
+        for more in [0, 10, 64, 200] {
+            let mut term = Terminal::new(8, 24).unwrap();
+            term.count_scrollback(100);
+            term.set_scrollback_limit(0);
+            // More rows are gone than count.
+            term.feed("\r\n".repeat(300));
+            term.set_scrollback_limit(64);
+            term.feed("\x1b[20;3H\x1b7\x1b[24;1H");
+            term.feed("\r\n".repeat(more));
+            term.feed("\x1b8");
+            assert_eq!(term.cursor().position(), Some((2, 19)), "{more} rows");
+            term.resize(8, 40);
+            let row = term.cursor().position();
+            term.feed("\x1b7\x1b[1;1H\x1b8");
+            assert_eq!(term.cursor().position(), row, "{more} rows");
+        }
+    }
+
+    #[test]
+    fn a_saved_cursor_moves_with_a_full_scrollback_when_the_screen_shrinks() {
+        for (counted, limit) in [(100, 64), (0, 64)] {
+            for kept in [0, 30, 60, 64, 90] {
+                let mut term = Terminal::new(8, 40).unwrap();
+                term.count_scrollback(counted);
+                term.set_scrollback_limit(0);
+                term.feed("\r\n".repeat(300));
+                term.set_scrollback_limit(limit);
+                term.feed("\r\n".repeat(kept));
+                term.feed("\x1b[20;3H\x1b7\x1b[40;1H");
+                term.resize(8, 30);
+                term.feed("\x1b8");
+                // Ten rows leave at the top. Without counted ones they stay in
+                // the scrollback until that is full, and the row is the same.
+                assert_eq!(term.cursor().position(), Some((2, 9)), "{counted} {kept}");
             }
         }
     }

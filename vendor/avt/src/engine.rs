@@ -674,9 +674,11 @@ impl Engine {
             // Preserve the parser until RIS. No geometry change can make the
             // discarded cells recoverable.
             let (keep_erased, new_line_mode) = (self.keep_erased, self.new_line_mode);
+            let counted = self.primary_buffer.counted();
             let resized = (cols, rows) != self.size();
             *self =
                 Self::with_buffer_limit((cols, rows), self.scrollback_limit, self.budget.clone());
+            self.count_scrollback(counted);
             self.keep_erased = keep_erased;
             self.new_line_mode = new_line_mode;
             if resized {
@@ -762,7 +764,9 @@ impl Engine {
             .as_ref()
             .map(|budget| CellBudget::new(budget.limit()));
         let (keep_erased, new_line_mode) = (self.keep_erased, self.new_line_mode);
+        let counted = self.primary_buffer.counted();
         *self = Self::with_buffer_limit(self.size(), self.scrollback_limit, budget);
+        self.count_scrollback(counted);
         self.keep_erased = keep_erased;
         // An option in xterm.js, which RIS leaves alone.
         self.new_line_mode = new_line_mode;
@@ -788,6 +792,18 @@ impl Engine {
 
     pub fn scrollback_len(&self) -> usize {
         self.primary_buffer.scrollback_len()
+    }
+
+    pub fn count_scrollback(&mut self, rows: usize) {
+        self.primary_buffer.count_scrollback(rows);
+    }
+
+    pub fn evicted_scrollback(&self) -> usize {
+        self.primary_buffer.gone()
+    }
+
+    pub fn set_evicted_scrollback(&mut self, rows: usize) {
+        self.primary_buffer.set_gone(rows);
     }
 
     pub fn set_scrollback_limit(&mut self, limit: usize) {
