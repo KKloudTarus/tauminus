@@ -19,8 +19,11 @@ and this project adheres to
     create stay.
   - Sessions already on your hosts keep running. Open a terminal on the host and
     run `tmux attach` to reach a tmux session.
-  - A saved tab that showed such a session stays, says so and offers a new
-    terminal on that host.
+  - A saved tab that showed such a session stays and opens a new terminal on
+    that host.
+  - The notice about dropped tmux settings, the tmux command completions and
+    the Herdr project origin are gone
+    ([#1159](https://github.com/KKloudTarus/tauminus/issues/1159)).
 
 ### Fixed
 

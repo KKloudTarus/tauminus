@@ -69,7 +69,7 @@ test("the close dialog focuses Cancel, and closing ends the session", async ({ p
     await expect(dialog.getByRole("button", { name: confirm })).toHaveClass(/tm-btn-danger/u);
     await expect(dialog.getByText(text, { exact: true })).toBeVisible();
     // Nothing is kept on the host, so nothing offers it.
-    await expect(dialog).not.toContainText(/tmux|herdr|detach|reattach|keep/iu);
+    await expect(dialog).not.toContainText(/detach|reattach|keep/iu);
     return dialog;
   };
   const ssh = await closes(
@@ -117,7 +117,7 @@ test("session info from the tab menu shows what an SSH and a local session survi
   await expect(close).toHaveClass(/tm-btn-secondary/u);
   await expect(close).toBeFocused();
   await expect(info).toContainText(/ends with its connection/iu);
-  await expect(info).not.toContainText(/tmux|herdr|keeps running/iu);
+  await expect(info).not.toContainText(/keeps running/iu);
   await page.keyboard.press("Escape");
   await expect(info).toHaveCount(0);
 

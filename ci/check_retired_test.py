@@ -49,7 +49,7 @@ class DeletionMapTest(unittest.TestCase):
                 "apps/desktop/src/ipc/bindings.ts:3: retired identifier tmux_pane_attach",
             ])
 
-    def test_runtime_commands_and_types_but_not_the_words_tmux_and_herdr(self):
+    def test_runtime_commands_and_types_and_the_words_tmux_and_herdr(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             subprocess.run(["git", "init", "--quiet", str(root)], check=True)
@@ -61,9 +61,10 @@ class DeletionMapTest(unittest.TestCase):
                 "apps/desktop/src/features/workspace/Grid.tsx": ("<WindowBar />", "WindowBar"),
                 "crates/tauminus-app/src/lib.rs": ("pub struct TmuxAgentRuntime;", "TmuxAgentRuntime"),
                 "crates/tauminus-domain/src/runtime.rs": (
-                    'text.starts_with("tmux:") || text.starts_with("herdr:")', None,
+                    'text.starts_with("herdr:")', "herdr",
                 ),
-                "apps/desktop/src/features/complete/specs/tmux.json": ('{ "n": ["tmux"] }', None),
+                # Its wire format has the word.
+                "crates/tauminus-domain/src/trzsz.rs": ("pub tmux_control: bool,", None),
             }
             expected = []
             for name, (source, identifier) in files.items():
@@ -113,10 +114,10 @@ class DeletionMapTest(unittest.TestCase):
                     "const MAX_RECONNECTS = 25;", ["MAX_RECONNECTS"],
                 ),
                 "crates/tauminus-domain/src/hosts.rs": (
-                    "    pub(crate) tmux_tabs: Option<bool>,", ["tmux_tabs"],
+                    "    pub(crate) ai_output: Option<bool>,", ["ai_output"],
                 ),
                 "crates/tauminus-domain/src/ssh.rs": (
-                    "pub struct TmuxSession(String);", ["TmuxSession"],
+                    "pub struct TmuxSession(String);", ["Tmux"],
                 ),
                 "apps/desktop/src-tauri/src/ai_preferences.rs": (
                     'std::fs::write(dir.join("ai.json"), b"{}");', ["ai.json"],

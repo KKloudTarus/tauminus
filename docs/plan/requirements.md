@@ -10,7 +10,7 @@ commit `0ac58f0`.
 - Where the spec and an ADR disagree, the ADR records the decision and the spec is corrected.
 - Part 2 lists the rules every change must respect, with ids such as `H3` and `S1`.
 - "Deferred to #N" marks a requirement, or the named part of one, that is out of release 0.1.0 and tracked by that issue: #807 worker limits, #808 automations, #809 GitHub and Linear workflows, #810 relay, phone and several devices (split on 2026-12-15 into #986 to #991), #811 chat view, Design Mode and the emulator view, #814 the prod guard.
-- [ADR 0052](../adr/0052-remove-tmux-and-herdr.md) removes the tmux and Herdr runtimes. "Withdrawn by ADR 0052" keeps the id and the old text of a requirement that no longer holds. "Deferred until a runtime exists" keeps one that needs a replacement runtime. No id is reused.
+- [ADR 0052](../adr/0052-remove-tmux-and-herdr.md) removes the session runtimes on a host. "Withdrawn by ADR 0052" keeps the id and the old text of a requirement that no longer holds. "Deferred until a runtime exists" keeps one that needs a replacement runtime. No id is reused.
 
 # Part 1. Spec requirements by section
 
@@ -30,11 +30,11 @@ Spec header (spec:1-20): the spec defines features, behaviour and business rules
 Fixed structure: **Host → Project → Tab → Pane**.
 
 - 1-R1 Host: This computer or a remote machine; has connection settings, an identity, a default shell, projects.
-- 1-R2 Project: a working directory on one host; holds tabs and the context of files, Git and services; has an origin: *Added manually*. A profile can still hold projects saved as *Discovered via Herdr* or *Created from Assign session*. They keep that record and look and behave like a project added manually.
+- 1-R2 Project: a working directory on one host; holds tabs and the context of files, Git and services; has an origin: *Added manually*. A project that an earlier version found or assigned on a host looks and behaves like one added manually.
 - 1-R3 Tab: a terminal, a coding agent, a web preview or a file diff, in exactly one project.
 - 1-R4 Pane: an area inside a tab attached to its own session or process.
 - 1-R5 Session: a terminal or agent session on a host; lives as long as its process or connection and never outlives them; has a stable identity, a link to a project, its own connection state.
-- 1-R6 Runtime: *Plain terminal* (shell or SSH directly) is the only one. Tauminus manages no tmux or Herdr session.
+- 1-R6 Runtime: *Plain terminal* (shell or SSH directly) is the only one.
 - 1-R7 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* Discovered session: a tmux or Herdr session already on the host, seen before it is assigned to a project or opened as a tab.
 - 1-R8 Worktree: a Git worktree of a project with its own branch and folder, used for one task (section 26).
 - 1-R9 Identity: reusable sign-in data for many hosts.
@@ -99,7 +99,7 @@ The sets are independent; one never stands in for another. An agent session alwa
 - 3-R1 The desktop names the machine in use **This computer**.
 - 3-R2 Launch opens work, never a menu. With a saved workspace and **Restore last workspace** on (default), the app restores it. Otherwise it opens a local terminal on This computer at once, default shell, home folder. The start screen never appears at launch.
 - 3-R3 Startup choice in Settings: **Restore last workspace** (default) or **New local terminal**.
-- 3-R4 A restore that cannot fully happen never blocks the screen. A tab whose folder is gone keeps its place with an error (10). A pane saved with a tmux or Herdr session keeps its place and says: "This pane showed a {runtime} session on {host}. Tauminus no longer attaches to it, but it may still be running there. Open a terminal on the host to attach to it." `{runtime}` is tmux or Herdr, as the saved record says, and `{host}` is the saved host's name. The pane offers **New terminal** on that host and no Resume conversation, and its record is saved back unchanged. The other panes of the tab restore as usual.
+- 3-R4 A restore that cannot fully happen never blocks the screen. A tab whose folder is gone keeps its place with an error (10). A session pane that v0.1.0 saved keeps its place and opens a new terminal on its host. The other panes of the tab restore as usual.
 - 3-R5 **Start** opens from the app menu or the palette ("Open start screen"). Four ways in: **Open local terminal**, **Connect host**, **Open project**, **Restore session**.
 - 3-R6 On Start, recent projects show host and path; recent agent sessions show host, status and time of last update.
 - 3-R7 Choosing an item opens the exact context: the project, or the pane that holds the session.
@@ -176,7 +176,7 @@ The sets are independent; one never stands in for another. An agent session alwa
 - 5-R1 Add a project by its path on a host; the path is checked for existence and access.
 - 5-R2 Name it, change its path, open recent projects, remove it from the workspace. Removing deletes no folder or repository.
 - 5-R3 Finds the Git root and branch. A folder without Git still works; the Inspector opens on **Files**.
-- 5-R4 Origin: Added manually. A project saved as Discovered via Herdr or created in Assign session keeps that record and is shown like one added manually. Nothing found on a host creates a project by itself.
+- 5-R4 Origin: Added manually. A project that an earlier version found or assigned on a host is shown like one added manually. Nothing found on a host creates a project by itself.
 - 5-R5 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* A host loads the Herdr projects that exist on that same host. A project can hold at once: tabs loaded from Herdr, tabs opened fresh in Tauminus, tmux tabs opened in it.
 - 5-R6 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* The project row shows a Herdr marker when the project comes from Herdr and a tmux marker when it holds at least one tmux tab; it can show both.
 - 5-R7 A project with no tab shows an empty state with its host and path, plus **Open terminal** and **New tab**.
@@ -185,7 +185,7 @@ The sets are independent; one never stands in for another. An agent session alwa
 - 5-R10 A folder that moved, was deleted or lost permissions is reported with the cause; the user can choose the path again.
 - 5-R11 A shell can open in any folder on the host, not only a repository.
 
-## 6 Session discovery: tmux and Herdr (spec:426-480)
+## 6 Session discovery (spec:426-480)
 
 ### 6.1 Inventory (spec:428-436)
 
@@ -695,7 +695,7 @@ Each rule lists its source. Treat these as acceptance criteria on every issue.
 
 ## 2.3 Nothing happens on a host by itself
 
-- N1 Nothing is installed, upgraded or reconfigured on a host, and no session is ended, by itself (25.7, 4.5, 22.3). Tauminus never ends, restarts or replaces a tmux or Herdr session that runs on a host.
+- N1 Nothing is installed, upgraded or reconfigured on a host, and no session is ended, by itself (25.7, 4.5, 22.3). Tauminus never ends, restarts or replaces a session it did not open.
 - N2 A background connection never answers a prompt (4.6).
 - N3 The only preflight change is an agent hook entry after the user's yes, listed in host settings for removal (4.5, ADR 0037). Tauminus does not write user config on the host without asking.
 - N4 Import and export never connect, run commands or install software (20). A port-scan suggestion never creates a tunnel (14.2). Deleting a host or removing a project deletes nothing on the machine (4.1, 5).
