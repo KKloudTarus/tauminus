@@ -52,6 +52,24 @@ pub const MAX_SOCKET_PATH: usize = 100;
 /// share.
 pub const FOLDER: &str = ".tauminus/hold";
 
+/// The rows above its screen that a user's terminal keeps, unless the setting
+/// says something else. A restored cursor depends on it.
+pub const SCROLLBACK: usize = 10_000;
+
+/// Where a machine's id is written, the best first. An image that many
+/// machines start from has an empty one, or the word `uninitialized`.
+pub const MACHINE_IDS: [&str; 3] = [
+    "/etc/machine-id",
+    "/var/lib/dbus/machine-id",
+    "/proc/sys/kernel/hostname",
+];
+
+/// The first of `ids` that tells one machine from another, else nothing.
+pub fn machine_id(ids: impl IntoIterator<Item = Vec<u8>>) -> Vec<u8> {
+    let says = |id: &Vec<u8>| !matches!(id.trim_ascii(), b"" | b"uninitialized");
+    ids.into_iter().find(says).unwrap_or_default()
+}
+
 /// The name of a machine's folder below [`FOLDER`], from the machine's `id`:
 /// a digest, since the id itself is private.
 pub fn machine_folder(id: &[u8]) -> String {

@@ -677,11 +677,18 @@ impl Link {
     }
 
     fn queue(&mut self, frame: &Frame) {
-        if self.out_at == self.out.len() {
-            self.out.clear();
+        // What is sent goes once it is half of it, so each byte moves at most
+        // once on average.
+        if self.out_at >= self.unsent() {
+            self.out.drain(..self.out_at);
             self.out_at = 0;
         }
         frame.encode_into(&mut self.out);
+    }
+
+    /// Bytes that wait to be sent.
+    fn unsent(&self) -> usize {
+        self.out.len() - self.out_at
     }
 
     /// Writes some of what is queued, or reads some of what came. Safe to
@@ -785,6 +792,8 @@ struct Driver {
     /// `HISTORY` and `SNAPSHOT` bytes taken since `ATTACHED`, and the output
     /// that came before a screen.
     bulk: u64,
+    /// The offset and the `bulk` that the holder was told last.
+    acked: (u64, u64),
     painting: Option<Painting>,
     /// Everything was asked for on this connection. What comes until
     /// `ATTACHED` still belongs to what was before.
@@ -859,6 +868,7 @@ impl Driver {
             offset: None,
             heard: None,
             bulk: 0,
+            acked: (0, 0),
             painting: None,
             asked: false,
             live_from: 0,
@@ -915,6 +925,8 @@ impl Driver {
                 None
             }
         };
+        // What it counts from now on.
+        self.acked = self.taken();
         if attached.resume == Resume::Raw {
             self.live_from = self
                 .link
@@ -1020,6 +1032,11 @@ impl Driver {
                 }
             }
             self.renewed();
+            // Output the session had already gives it nothing, and still
+            // takes room in what the holder may send.
+            if self.taken() != self.acked {
+                self.acknowledge();
+            }
             let ended = self.ends.ended();
             if ended && !killed {
                 killed = true;
@@ -1033,7 +1050,7 @@ impl Driver {
                 self.acknowledge();
             }
             let room = self.waiting.len() < WAITING;
-            let typing = self.unwritten_cost < UNWRITTEN && self.link.out.len() < UNWRITTEN;
+            let typing = self.unwritten_cost < UNWRITTEN && self.link.unsent() < UNWRITTEN;
             // While the session is painted, those who ask are served by that.
             // An update ends with a new connection of its own.
             let whole = self.offset.is_some() && self.painting.is_none() && self.live_from == 0;
@@ -1075,6 +1092,8 @@ impl Driver {
                 Turn::Input(None) => self.untyped = true,
                 Turn::Profile(Some(profile)) => self.link.queue(&Frame::Profile(profile)),
                 Turn::Profile(None) => self.session.profile = None,
+                // Whoever asked was told by now that it did not work.
+                Turn::Renew(renewal) if renewal.reply.is_closed() => {}
                 Turn::Renew(renewal) => {
                     self.renewal = Some(renewal);
                     self.ask_to_renew("no release is known");
@@ -1104,6 +1123,9 @@ impl Driver {
         let Some(mut renewal) = self.renewal.take() else {
             return;
         };
+        if renewal.reply.is_closed() {
+            return;
+        }
         let Some(next) = renewal.to.pop_front() else {
             return renewal.end(Err(refused.to_owned()));
         };
@@ -1130,11 +1152,15 @@ impl Driver {
     /// everything that came.
     fn acknowledge(&mut self) {
         if self.waiting.is_empty() && !self.asked {
-            self.link.queue(&Frame::Ack {
-                offset: self.offset.unwrap_or(0),
-                bulk: self.bulk,
-            });
+            self.acked = self.taken();
+            let (offset, bulk) = self.acked;
+            self.link.queue(&Frame::Ack { offset, bulk });
         }
+    }
+
+    /// How far the output came, and the bytes of pictures.
+    fn taken(&self) -> (u64, u64) {
+        (self.offset.unwrap_or(0), self.bulk)
     }
 
     fn take(&mut self, frame: Frame) -> Option<Stop> {
@@ -1411,6 +1437,7 @@ async fn connect(
     let until = began + dial.patience();
     let mut wait = FIRST_WAIT;
     let mut refusals = 0;
+    let (mut wish, mut noted) = (ends.ending.clone(), false);
     loop {
         if ends.events.is_closed() && !ends.ended() {
             return Err(Stop::Left);
@@ -1422,13 +1449,19 @@ async fn connect(
             Ok::<_, HeldError>((link, attached))
         });
         tokio::pin!(opening);
-        let opened = tokio::select! {
-            opened = &mut opening => opened,
-            // Before that nobody needs to know.
-            () = tokio::time::sleep_until(began + SHORT), if !ends.away => {
-                ends.away = true;
-                let _ = ends.events.send(TerminalEvent::Away(true)).await;
-                opening.await
+        let opened = loop {
+            tokio::select! {
+                opened = &mut opening => break opened,
+                // Before that nobody needs to know.
+                () = tokio::time::sleep_until(began + SHORT), if !ends.away => {
+                    ends.away = true;
+                    let _ = ends.events.send(TerminalEvent::Away(true)).await;
+                }
+                // The app may be gone before this is over.
+                Ok(()) = async { wish.wait_for(|ended| *ended).await.map(drop) }, if !noted => {
+                    noted = true;
+                    dial.ending().await;
+                }
             }
         };
         refusals = match &opened {

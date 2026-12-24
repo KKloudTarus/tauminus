@@ -37,6 +37,8 @@ const SOONEST: Duration = Duration::from_secs(2);
 const LATEST: Duration = Duration::from_secs(60);
 /// How long the removal of a host waits for its sessions to end.
 const REMOVAL: Duration = Duration::from_secs(10);
+/// How long the way to it may take before that.
+const REACHING: Duration = Duration::from_secs(5);
 /// How many it ends at once: each takes up to two of the ten channels that a
 /// server allows one connection by default.
 const AT_ONCE: usize = 3;
@@ -718,17 +720,67 @@ impl HostShells {
 }
 
 impl HostShells {
-    /// The user removes `host` from the app, which cannot reach it any more
-    /// afterwards. Ends what it keeps there, as far as the host answers
-    /// soon, and forgets it. Returns how many may still run.
-    pub async fn host_removed(&self, host: &HostId) -> usize {
-        let of_host = |one: &HostSession| one.host == host.as_str();
-        let there: Vec<_> = self
-            .known()
-            .iter()
-            .filter(|one| of_host(one))
-            .cloned()
-            .collect();
+    /// The user removes `host` from the app, which finds no way there any
+    /// more once it did. Takes hold of the way to what it keeps there, and
+    /// ends nothing yet: the removal may fail.
+    pub async fn removing(&self, host: &HostId) -> Removing {
+        let until = tokio::time::Instant::now() + REACHING;
+        // One look for each release that keeps some of them.
+        let releases: HashSet<_> = self.on(host).into_iter().map(|one| one.helper).collect();
+        let mut looks = tokio::task::JoinSet::new();
+        for release in releases {
+            let way = self.way(host, None, release.clone());
+            let nonce = Arc::clone(&self.0.nonce);
+            looks.spawn(async move {
+                let reach = async {
+                    loop {
+                        match way.helper().await {
+                            Ok(reached) => return reached,
+                            Err(why) => debug!(why, "a host that is removed is not reached yet"),
+                        }
+                        tokio::time::sleep(AGAIN).await;
+                    }
+                };
+                let reached = tokio::time::timeout_at(until, reach).await.ok();
+                let holders = reached.map(|Reached { connection, helper }| {
+                    HostHolders::new(Arc::new(Open {
+                        connection,
+                        helper,
+                        nonce,
+                    }))
+                });
+                (release, holders)
+            });
+        }
+        Removing {
+            shells: self.clone(),
+            host: host.clone(),
+            ways: looks.join_all().await.into_iter().collect(),
+        }
+    }
+
+    fn on(&self, host: &HostId) -> Vec<HostSession> {
+        let of_host = |one: &&HostSession| one.host == host.as_str();
+        self.known().iter().filter(of_host).cloned().collect()
+    }
+}
+
+/// What the app keeps on a host that the user removes from it.
+#[derive(Debug)]
+#[must_use = "nothing ends before the host is gone from the app"]
+pub struct Removing {
+    shells: HostShells,
+    host: HostId,
+    ways: HashMap<Option<String>, Option<HostHolders>>,
+}
+
+impl Removing {
+    /// The host is gone from the app. Ends what it keeps there, as far as
+    /// the host answers soon, and forgets it. Returns how many may still run.
+    pub async fn end(self) -> usize {
+        let Self { shells, host, ways } = self;
+        // Also those that were opened until the host was gone.
+        let there = shells.on(&host);
         let mut ends = tokio::task::JoinSet::new();
         let turns = Arc::new(tokio::sync::Semaphore::new(AT_ONCE));
         let until = tokio::time::Instant::now() + REMOVAL;
@@ -736,23 +788,27 @@ impl HostShells {
             let Ok(id) = record.id.parse::<HeldId>() else {
                 continue;
             };
-            let holders = HostHolders::new(self.way(host, None, record.helper));
-            let (shells, turns) = (self.clone(), Arc::clone(&turns));
+            let holders = ways.get(&record.helper).cloned().flatten();
+            let (shells, turns) = (shells.clone(), Arc::clone(&turns));
             ends.spawn(async move {
                 let ending = async {
+                    let Some(holders) = holders else {
+                        return false;
+                    };
                     loop {
                         // Given back before the wait, so that one that cannot
                         // end yet does not hold up the others.
                         let turn = turns.acquire().await;
                         let Err(why) = holders.end(id, record.socket.as_deref()).await else {
-                            break;
+                            return true;
                         };
                         drop(turn);
                         debug!(%id, why, "a session on a removed host is not ended yet");
                         tokio::time::sleep(AGAIN).await;
                     }
                 };
-                let ended = tokio::time::timeout_at(until, ending).await.is_ok();
+                let ended = tokio::time::timeout_at(until, ending).await;
+                let ended = ended.unwrap_or(false);
                 if !ended {
                     warn!(%id, "a session may still run on a removed host");
                 }
@@ -762,6 +818,36 @@ impl HostShells {
         }
         let ended = ends.join_all().await;
         ended.into_iter().filter(|ended| !ended).count()
+    }
+}
+
+/// A connection that was open when the app forgot its host.
+struct Open {
+    connection: Arc<dyn SshConnection>,
+    helper: String,
+    nonce: NewNonce,
+}
+
+impl HostWay for Open {
+    fn link(&self) -> BoxFuture<'_, Result<Arc<dyn SshConnection>, String>> {
+        let open = self.connection.is_open();
+        let link = open.then(|| Arc::clone(&self.connection));
+        Box::pin(std::future::ready(
+            link.ok_or_else(|| "the connection closed".into()),
+        ))
+    }
+
+    fn helper(&self) -> BoxFuture<'_, Result<Reached, String>> {
+        Box::pin(async move {
+            Ok(Reached {
+                connection: self.link().await?,
+                helper: self.helper.clone(),
+            })
+        })
+    }
+
+    fn nonce(&self) -> io::Result<Nonce> {
+        (self.nonce)()
     }
 }
 

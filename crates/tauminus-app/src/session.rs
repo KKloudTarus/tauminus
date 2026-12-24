@@ -1201,14 +1201,15 @@ impl SessionManager {
         }
     }
 
-    /// Ends every session that would go on without the app, and waits as
+    /// Ends those of `ids` that would go on without the app, and waits as
     /// [`close_and_wait`](Self::close_and_wait) does, for all of them at once.
-    pub async fn close_outliving(&self) {
+    pub async fn close_outliving(&self, ids: &[SessionId]) {
         let ending: Vec<_> = {
             let sessions = lock(&self.sessions);
             let outlives =
                 |entry: &&SessionEntry| entry.terminator.upgrade().is_some_and(|t| t.outlives());
-            let controls = sessions.values().filter(outlives);
+            let named = ids.iter().filter_map(|id| sessions.get(id));
+            let controls = named.filter(outlives);
             controls.map(|entry| Arc::clone(&entry.control)).collect()
         };
         for control in &ending {

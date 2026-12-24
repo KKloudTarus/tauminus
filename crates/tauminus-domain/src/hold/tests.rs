@@ -537,6 +537,29 @@ fn an_id_has_one_spelling() {
 }
 
 #[test]
+fn machines_from_one_image_have_other_folders() {
+    let id = |ids: [&str; 3]| machine_id(ids.map(|id| id.as_bytes().to_vec()));
+    assert_eq!(id(["abc\n", "def", "host"]), b"abc\n");
+    for empty in ["", "\n", "uninitialized\n"] {
+        assert_eq!(id([empty, "def\n", "host"]), b"def\n");
+        assert_eq!(id([empty, empty, "host\n"]), b"host\n");
+        assert_eq!(id([empty, "", ""]), b"");
+    }
+    assert_eq!(machine_id([]), b"");
+}
+
+#[test]
+fn a_model_counts_the_rows_a_terminal_keeps_by_default() {
+    use crate::settings::{BUILTIN, DefaultValue};
+    let rows = BUILTIN.iter().find(|one| one.id == "terminal.scrollback");
+    let rows = rows.map(|one| &one.default);
+    assert!(
+        matches!(rows, Some(DefaultValue::Int(rows)) if usize::try_from(*rows) == Ok(SCROLLBACK)),
+        "{rows:?}"
+    );
+}
+
+#[test]
 fn the_ring_outlasts_a_full_window_and_two_reads() {
     // A client that keeps up is never sent a snapshot because of its window.
     assert!(RING >= usize::try_from(WINDOW).unwrap() + 2 * MAX_PAYLOAD);

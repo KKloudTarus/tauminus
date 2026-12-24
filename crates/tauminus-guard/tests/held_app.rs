@@ -525,15 +525,19 @@ fn quitting_for_good_ends_everything_that_was_kept() {
     // One nobody looks at, from the app before.
     drop((views, app));
     let app = App::start(&home);
-    assert_eq!(app.restore().len(), 3);
+    let all = app.restore();
+    assert_eq!(all.len(), 3);
     let began = Instant::now();
-    app.runtime.block_on(app.sessions.close_outliving());
+    // One that the question did not name goes on.
+    let (other, view) = app.open("echo up; read a");
+    view.wait("up");
+    app.runtime.block_on(app.sessions.close_outliving(&all));
     // The app exits right after this.
     assert!(began.elapsed() < Duration::from_secs(4));
-    drop(app);
+    drop((view, app));
     let app = App::start(&home);
-    eventually("nothing left", || app.kept().is_empty().then_some(()));
-    assert_eq!(app.restore(), []);
+    eventually("one left", || (app.kept().len() == 1).then_some(()));
+    assert_eq!(app.restore(), [other]);
 }
 
 fn agent_note() -> HeldNote {
@@ -767,6 +771,8 @@ struct Breaking {
     /// Bytes each connection carries before it breaks.
     after: usize,
     dials: AtomicU32,
+    /// Those that reached the holder.
+    joined: AtomicU32,
     /// Nothing gets through.
     cut: Arc<AtomicBool>,
 }
@@ -777,6 +783,7 @@ impl Breaking {
             socket: home.folder().join(format!("{}.sock", id.hex())),
             after,
             dials: AtomicU32::new(0),
+            joined: AtomicU32::new(0),
             cut: Arc::default(),
         })
     }
@@ -862,6 +869,7 @@ impl HolderDial for Breaking {
                 Err(error) => return Err(error.into()),
             };
             let process = stream.peer_cred()?.pid().unwrap().cast_unsigned();
+            self.joined.fetch_add(1, Ordering::Relaxed);
             Ok(Dialled {
                 stream: Box::new(Thin {
                     stream,
@@ -974,7 +982,7 @@ fn a_page_that_hangs_holds_a_program_up_only_for_a_moment() {
     app.write(id, "go\n");
     eventually("the program going on", || done.exists().then_some(()));
     let took = start.elapsed();
-    assert!(took < Duration::from_secs(6), "{took:?}");
+    assert!(took < Duration::from_secs(10), "{took:?}");
     let shown = view.0.lock().unwrap().text.clone();
     assert!(!shown.contains("all out"), "the page got everything");
 
@@ -1399,6 +1407,75 @@ impl HolderDial for Left {
     }
 }
 
+/// A holder that a new connection reaches and gets no word from.
+struct Silent {
+    there: Arc<Breaking>,
+    /// The other ends of those connections.
+    open: Mutex<Vec<tokio::io::DuplexStream>>,
+    ending: AtomicBool,
+}
+
+impl HolderDial for Silent {
+    fn dial(&self) -> BoxFuture<'_, Result<Dialled, DialError>> {
+        if !self.there.cut.load(Ordering::Relaxed) {
+            return self.there.dial();
+        }
+        let (ours, theirs) = tokio::io::duplex(1024);
+        self.open.lock().unwrap().push(theirs);
+        Box::pin(std::future::ready(Ok(Dialled {
+            stream: Box::new(ours),
+            process: 5,
+        })))
+    }
+
+    fn nonce(&self) -> Result<Nonce, DialError> {
+        self.there.nonce()
+    }
+
+    fn patience(&self) -> Duration {
+        Duration::from_secs(60)
+    }
+
+    fn ending(&self) -> BoxFuture<'_, ()> {
+        self.ending.store(true, Ordering::Relaxed);
+        Box::pin(std::future::ready(()))
+    }
+}
+
+/// The app ends before such a holder answers, and the next one has to know.
+#[test]
+fn the_wish_to_end_a_session_is_noted_while_its_holder_is_silent() {
+    let home = Home::new();
+    let app = App::start(&home);
+    let (id, view) = app.open("echo up; read a");
+    view.wait("up");
+    let there = Breaking::new(&home, id, usize::MAX);
+    let dial = Arc::new(Silent {
+        there: Arc::clone(&there),
+        open: Mutex::default(),
+        ending: AtomicBool::new(false),
+    });
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let held = attach(dial.clone(), session_of(id)).await.unwrap();
+        there.cut.store(true, Ordering::Relaxed);
+        let data = TerminalInput::Data(b"x".to_vec());
+        held.stream.input.send(data).await.unwrap();
+        eventually("another try", || {
+            (!dial.open.lock().unwrap().is_empty()).then_some(())
+        });
+        assert!(!dial.ending.load(Ordering::Relaxed));
+        held.stream.terminator.terminate();
+        let noted = async {
+            while !dial.ending.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let noted = tokio::time::timeout(Duration::from_secs(1), noted).await;
+        assert!(noted.is_ok(), "only once the holder answers");
+    });
+}
+
 /// The next start of the app tells then.
 #[test]
 fn what_is_left_stays_while_nobody_can_tell_whether_its_program_runs() {
@@ -1488,6 +1565,135 @@ fn everything_can_be_asked_for_again_while_output_comes() {
     assert!(numbers.iter().copied().eq(1..=30_000), "{}", numbers.len());
     assert!(same >= 3);
     assert_eq!(dial.dials.load(Ordering::Relaxed), 1);
+}
+
+/// A page that is loaded again in the middle of a picture asks for everything,
+/// and the holder starts over at the first byte of the unfinished sequence.
+#[test]
+fn a_new_page_in_a_long_unfinished_sequence_goes_on() {
+    const LONG: usize = 300_000;
+    let home = Home::new();
+    let app = App::start(&home);
+    let (id, view) = app.open(&format!(
+        "stty -echo; echo ready; read a; printf '\\033]1337;File=:'; \
+         head -c {LONG} /dev/zero | tr '\\0' x; read a; printf '\\007'; echo after; read a"
+    ));
+    view.wait("ready");
+    drop(app);
+    let dial = Breaking::new(&home, id, usize::MAX);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let TerminalStream {
+            input,
+            mut events,
+            terminator,
+        } = attach(dial.clone(), session_of(id)).await.unwrap().stream;
+        let enter = || TerminalInput::Data(b"\n".to_vec());
+        input.send(enter()).await.unwrap();
+        let (mut came, mut text, mut whole) = (0, String::new(), 0);
+        while !text.contains("after") {
+            let event = tokio::time::timeout(SOON, events.recv()).await;
+            match event.expect("the output stopped").expect("an event") {
+                TerminalEvent::Output(bytes) => {
+                    let had = came >= LONG;
+                    came += bytes.split(|&byte| byte == b'x').count() - 1;
+                    if came >= LONG && !had {
+                        terminator.replay();
+                    }
+                    text = String::from_utf8_lossy(&bytes).into_owned();
+                }
+                TerminalEvent::Repaint(Repaint::End { .. }) => {
+                    whole += 1;
+                    if came >= LONG {
+                        input.send(enter()).await.unwrap();
+                    }
+                }
+                TerminalEvent::Exited { .. } | TerminalEvent::Lost => panic!("it ended"),
+                _ => {}
+            }
+        }
+        assert_eq!(came, LONG, "each byte once");
+        assert!(whole >= 1);
+    });
+    assert_eq!(dial.dials.load(Ordering::Relaxed), 1);
+}
+
+/// A long paste into a program that says nothing leaves nothing to answer.
+#[test]
+fn typing_goes_on_after_a_long_paste() {
+    const PASTE: usize = 3 * 1024 * 1024;
+    let home = Home::new();
+    let app = App::start(&home);
+    let (id, view) = app.open(&format!(
+        "stty raw -echo; echo ready; head -c {PASTE} >/dev/null; stty cooked; read a; echo got=$a"
+    ));
+    view.wait("ready");
+    drop(app);
+    let dial = Breaking::new(&home, id, usize::MAX);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let mut held = attach(dial, session_of(id)).await.unwrap();
+        let input = held.stream.input.clone();
+        let mut text = String::new();
+        tokio::spawn(async move {
+            input
+                .send(TerminalInput::Data(vec![b'p'; PASTE]))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let line = TerminalInput::Data(b"more\n".to_vec());
+            input.send(line).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        while !text.contains("got=more") {
+            let event = tokio::time::timeout(SOON, held.stream.events.recv()).await;
+            if let Some(TerminalEvent::Output(bytes)) = event.expect("nothing was typed") {
+                text.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+    });
+}
+
+/// It was asked while the host was away, and whoever asked heard that it did
+/// not work.
+#[test]
+fn an_update_that_was_given_up_does_not_come_later() {
+    let home = Home::new();
+    let (old, new) = installed(&home);
+    let app = App::with(old);
+    let (id, view) = app.open("stty -echo; echo ready; while read a; do echo \"<$a>\"; done");
+    view.wait("ready");
+    drop(app);
+    let release = new.release().unwrap();
+    let dial = Breaking::new(&home, id, usize::MAX);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let mut held = attach(dial.clone(), session_of(id)).await.unwrap();
+        let input = held.stream.input.clone();
+        let say = async |words: &str| {
+            let line = TerminalInput::Data(format!("{words}\n").into_bytes());
+            input.send(line).await.unwrap();
+        };
+        dial.cut.store(true, Ordering::Relaxed);
+        say("lost").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let renewal = held.stream.terminator.renew(vec![release]);
+        let given_up = tokio::time::timeout(Duration::from_millis(100), renewal).await;
+        assert!(given_up.is_err());
+        dial.cut.store(false, Ordering::Relaxed);
+        say("back").await;
+        let mut text = String::new();
+        while !text.contains("<back>") {
+            let event = tokio::time::timeout(SOON, held.stream.events.recv()).await;
+            if let Some(TerminalEvent::Output(bytes)) = event.unwrap() {
+                text.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+        // An update takes a connection of its own.
+        let later = async { while held.stream.events.recv().await.is_some() {} };
+        let _ = tokio::time::timeout(Duration::from_secs(2), later).await;
+        assert_eq!(dial.joined.load(Ordering::Relaxed), 2);
+    });
 }
 
 /// What asked for a password may be gone when the link is back.

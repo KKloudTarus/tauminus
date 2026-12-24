@@ -190,6 +190,9 @@ pub(super) struct ModelState {
     resized_at: Option<u64>,
     /// The first row of the screen goes on from the one above.
     continues: bool,
+    /// The rows above the screen that a saved cursor counts and no part has.
+    #[serde(default)]
+    gone: usize,
 }
 
 /// Rows of the scrollback, ready to be written.
@@ -259,6 +262,8 @@ impl Model {
         let mut terminal = terminal.expect("a size with cells");
         // The user's terminal erases the screen in place, too.
         terminal.keep_erased_screen(false);
+        // And has more rows above it than this one.
+        terminal.count_scrollback(tauminus_domain::hold::SCROLLBACK);
         Self {
             terminal,
             state: State {
@@ -305,6 +310,7 @@ impl Model {
                 clears: self.state.clears,
                 resized_at: self.resized_at,
                 continues: self.terminal.first_row_continues(),
+                gone: self.terminal.evicted_scrollback(),
             },
             text,
             lines,
@@ -323,6 +329,7 @@ impl Model {
         let Saved { state, .. } = saved;
         let history = History::load(&state.history, saved.text, &saved.lines)?;
         let mut model = Self::new(size, profile, 0, 0);
+        model.terminal.set_evicted_scrollback(state.gone);
         model.feed(&saved.paint);
         model.release();
         if !model.prefix.is_empty() || !model.sees() {
@@ -579,7 +586,8 @@ impl Model {
     /// scrollback, otherwise the rows are added there.
     pub(super) fn prepare(&self, fresh: bool) -> String {
         if fresh {
-            return format!("\x18\x1bc{COLOURS}");
+            // xterm.js keeps the new-line mode over a reset.
+            return format!("\x18\x1bc\x1b[20l{COLOURS}");
         }
         // Leaves the alternate screen and every mode, then clears the screen.
         let mut out = format!(
@@ -749,7 +757,7 @@ mod tests {
             always.write(&all);
 
             let mut fresh = User(blank(20, 8));
-            fresh.write("rubbish \x1b[?1049h\x1b[4;5rmore \x1b[");
+            fresh.write("rubbish \x1b[20h\x1b[?1049h\x1b[4;5rmore \x1b[");
             attach(&mut fresh, &held, None, &all);
             assert_eq!(
                 fresh.screen(),
@@ -781,6 +789,33 @@ mod tests {
                     near(&want)
                 );
             }
+        }
+    }
+
+    /// The user's terminal keeps far more rows, and the saved one among them.
+    #[test]
+    fn a_restored_cursor_is_where_the_users_terminal_has_it() {
+        let mut model = blank(20, 8);
+        model.feed(b"\x1b[5;4H\x1b7");
+        model.feed("\r\n".repeat(200).as_bytes());
+        model.feed(b"\x1b8\x1b[6n");
+        assert_eq!(model.replies(), "\x1b[1;4R");
+    }
+
+    /// xterm.js counts no further once it is full, so the screen scrolls away
+    /// under the saved cursor, before and after a resize or an update.
+    #[test]
+    fn a_full_scrollback_stays_full_over_a_resize_and_an_update() {
+        let mut all = "\r\n".repeat(10_100).into_bytes();
+        let mut model = blank(20, 8);
+        model.feed(&all);
+        let move_on = b"\x1b[5;4H\x1b7\x1b[8;1H\r\n\r\n\r\n\x1b8\x1b[6n";
+        for wide in [20, 24] {
+            model.resize(TerminalSize::new(wide, 8).unwrap());
+            model = handed_over(&model, &all, all.len() as u64);
+            all.extend_from_slice(move_on);
+            model.feed(move_on);
+            assert_eq!(model.replies(), "\x1b[5;4R", "{wide} columns");
         }
     }
 

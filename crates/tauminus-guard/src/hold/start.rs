@@ -12,14 +12,16 @@
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd as _;
+use std::os::fd::{AsFd as _, AsRawFd as _};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Mutex, PoisonError};
 
+use nix::poll::{PollFd, PollFlags, poll};
 use nix::sys::resource::{Resource, getrlimit, setrlimit};
 use nix::sys::signal::{SigSet, Signal};
+use nix::unistd::Pid;
 use tauminus_domain::hold::{Launch, Launched};
 
 use super::place::{self, Files, Record};
@@ -33,6 +35,10 @@ use crate::sys;
 /// The argument that selects [`run`].
 pub(super) const RUN: &str = "hold-run";
 
+/// How long the user's service manager may take for a scope, in
+/// milliseconds. The app gives up on the whole start after 10 s.
+const MANAGER: u16 = 3000;
+
 /// Starts the holder with this process's standard input, and passes on what it
 /// says about itself.
 pub(crate) fn launch() -> ExitCode {
@@ -42,28 +48,18 @@ pub(crate) fn launch() -> ExitCode {
         answer(&Launched::Refused(stay::NOWHERE.into()));
         return ExitCode::FAILURE;
     }
-    let scope = stay == Stay::Scope;
-    // A link to the program that follows it would be `systemd-run`'s own.
-    let program = if scope {
-        std::env::current_exe()
-    } else {
-        own_program()
+    let answered = match stay {
+        Stay::Scope => start(true, None),
+        // The manager may have no answer. The launch is read by the holder
+        // alone, so nothing can have started before that.
+        Stay::Apart => start(true, Some(MANAGER)).or_else(|_| start(false, None)),
+        Stay::Here | Stay::Nowhere => start(false, None),
     };
-    let answered = program
-        .and_then(|program| start_clean(&program, scope))
-        .and_then(|mut said| {
-            let mut answer = Vec::new();
-            // Ends once the holder leaves its streams, or is gone.
-            let most = 4 + Launched::MAX as u64;
-            said.by_ref().take(most).read_to_end(&mut answer)?;
-            if answer.is_empty() {
-                return Err(io::Error::other("it ended without a word"));
-            }
-            let mut out = io::stdout().lock();
-            // The app is gone if this fails, and the holder ends by itself.
-            let _ = out.write_all(&answer).and_then(|()| out.flush());
-            Ok(())
-        });
+    let answered = answered.map(|answer| {
+        let mut out = io::stdout().lock();
+        // The app is gone if this fails, and the holder ends by itself.
+        let _ = out.write_all(&answer).and_then(|()| out.flush());
+    });
     match answered {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -73,12 +69,40 @@ pub(crate) fn launch() -> ExitCode {
     }
 }
 
+/// Starts the holder and gives its answer. Ends what it started if that says
+/// nothing for `patience` milliseconds.
+fn start(scope: bool, patience: Option<u16>) -> io::Result<Vec<u8>> {
+    // A link to the program that follows it would be `systemd-run`'s own.
+    let program = if scope {
+        std::env::current_exe()
+    } else {
+        own_program()
+    };
+    let mut answer = Vec::new();
+    // Ends once the holder leaves its streams, or is gone.
+    let most = 4 + Launched::MAX as u64;
+    let (pid, said) = start_clean(&program?, scope)?;
+    if let Some(patience) = patience {
+        let mut one = [PollFd::new(said.as_fd(), PollFlags::POLLIN)];
+        if poll(&mut one, patience)? == 0 {
+            nix::sys::signal::kill(pid, Signal::SIGKILL)?;
+            nix::sys::wait::waitpid(pid, None)?;
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+    }
+    said.take(most).read_to_end(&mut answer)?;
+    if answer.is_empty() {
+        return Err(io::Error::other("it ended without a word"));
+    }
+    Ok(answer)
+}
+
 /// Starts `hold-run` with every signal as the system has it at first. What a
 /// caller ignores stays ignored across an exec: Ctrl+C would do nothing in
 /// the terminal, and the holder would not hear that its program ended. Gives
 /// what it writes to its standard output. With `scope`, the user's service
 /// manager looks after it, and not the sign-in.
-fn start_clean(program: &Path, scope: bool) -> io::Result<io::PipeReader> {
+fn start_clean(program: &Path, scope: bool) -> io::Result<(Pid, io::PipeReader)> {
     use nix::spawn::{PosixSpawnAttr, PosixSpawnFileActions, PosixSpawnFlags, posix_spawnp};
     let text = |bytes: &[u8]| CString::new(bytes).map_err(io::Error::other);
     let signals: SigSet = Signal::iterator()
@@ -107,8 +131,10 @@ fn start_clean(program: &Path, scope: bool) -> io::Result<io::PipeReader> {
             args.push(text(word.as_bytes())?);
         }
         if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
-            let folder = format!("XDG_RUNTIME_DIR=/run/user/{}", nix::unistd::getuid());
-            env.push(text(folder.as_bytes())?);
+            let folder = stay::runtime_folder();
+            env.push(text(
+                &[b"XDG_RUNTIME_DIR=", folder.as_os_str().as_bytes()].concat(),
+            )?);
         }
     }
     args.push(text(program.as_os_str().as_bytes())?);
@@ -116,8 +142,8 @@ fn start_clean(program: &Path, scope: bool) -> io::Result<io::PipeReader> {
     let (said, says) = io::pipe()?;
     let mut actions = PosixSpawnFileActions::init()?;
     actions.add_dup2(says.as_raw_fd(), io::stdout().as_raw_fd())?;
-    posix_spawnp(&args[0], &actions, &attributes, &args, &env)?;
-    Ok(said)
+    let pid = posix_spawnp(&args[0], &actions, &attributes, &args, &env)?;
+    Ok((pid, said))
 }
 
 /// Closes what the caller left open. The holder would keep it for as long as

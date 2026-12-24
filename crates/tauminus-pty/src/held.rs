@@ -593,11 +593,11 @@ impl HolderDial for SocketDial {
 /// Tells machines that share a home folder apart, as the helper does.
 #[cfg(not(target_os = "macos"))]
 fn machine() -> String {
-    let id = std::fs::read("/etc/machine-id")
-        .or_else(|_| std::fs::read("/var/lib/dbus/machine-id"))
-        .or_else(|_| std::fs::read("/proc/sys/kernel/hostname"))
-        .unwrap_or_default();
-    tauminus_domain::hold::machine_folder(&id)
+    use tauminus_domain::hold::{MACHINE_IDS, machine_folder, machine_id};
+    let ids = MACHINE_IDS
+        .iter()
+        .filter_map(|path| std::fs::read(path).ok());
+    machine_folder(&machine_id(ids))
 }
 
 fn random<const N: usize>() -> io::Result<[u8; N]> {

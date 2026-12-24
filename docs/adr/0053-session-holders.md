@@ -99,6 +99,11 @@ that sends more.
 The design would have sent the screen before the scrollback. It is not done: with
 the default amount the whole comes in a few milliseconds.
 
+What is typed in a tab of this computer before its session is shown waits, and
+goes to that session once it is, or to the new shell if there is no session any
+more. It is dropped if the app cannot tell. A tab of a host takes no keys until
+then.
+
 Keys are numbered by each device. The app sends again what the holder did not
 confirm, and the holder drops what it already has. A password that the app typed
 is the exception. After 5 seconds without a confirmation it is not sent again,
@@ -125,6 +130,9 @@ The app says that a session is over only when it knows. These are different:
   opens by itself, and an agent's conversation is not offered to resume. A later
   look takes up only what this run does not have. Closing such a tab does not end
   its program, which comes back in a tab of its own once the list can be read.
+  Sessions that no tab names are shown as soon as one of these tabs gets an
+  answer. Where no tab asks, the app says that they could not be listed. A
+  Telnet, Mosh or serial tab never ran without the app, so it opens anew.
 - **The record of one session on a host cannot be read.** The app goes on without
   it, and its tab opens a new shell. The session goes on on the host, where
   `tauminus-guard hold-list` finds it.
@@ -138,8 +146,39 @@ The app says that a session is over only when it knows. These are different:
 - **The keychain cannot be read.** The tab says that the session may still run.
 - **A saved host is deleted.** Its sessions are ended first, for at most 10
   seconds, three at a time. What cannot be reached by then goes on on the host, where
-  `tauminus-guard hold-list` and `hold-stop` find it. A host that sync removes,
-  since it was deleted on another device, keeps its sessions running.
+  `tauminus-guard hold-list` and `hold-stop` find it. The app connects to the host
+  before it deletes it and ends the sessions after, so a host that could not be
+  deleted keeps them. A host that sync removes, since it was deleted on another
+  device, keeps its sessions running.
+
+### At launch and when a tab closes
+
+- With **New local terminal** chosen, a launch opens one new terminal. The
+  sessions that the last workspace was saved with stay with it: the app says how
+  many run, and **Restore session** shows them. A session that no saved tab names
+  gets a tab at once. A page that loads again in the same run of the app is not a
+  launch and shows its tabs.
+- Closing a tab ends its shell or agent. The holder sends the program and its
+  group in front `SIGHUP`, and `SIGKILL` if the program stays. A job in it that
+  ignores `SIGHUP`, as one started with `nohup` does, goes on after the shell is
+  gone. Any terminal does the same.
+- A tab that closes while it still looks for its session ends it too. If the
+  session cannot be reached by then, the app says that its process may still run,
+  and it gets a tab again once the window reloads.
+- "Quit and end terminals" ends the terminals that the question names, and waits
+  for that 10 seconds at most before the app is gone. One that a tab could not
+  show, or that waits behind **Restore session**, was not named and goes on. What
+  cannot be reached in time is written down, and ended once its host is connected
+  again.
+
+### On a Linux desktop
+
+A desktop may start the app in a unit of the user's service manager. Stopping
+that unit, or running out of memory in it, ends every process there. So the
+holder starts in a scope of its own then (`systemd-run --user --scope`). It starts
+beside the app if there is no such unit, no `systemd-run`, or no answer within
+3 s. An app that belongs to the sign-in itself keeps its holders there, since a
+scope of the service manager would end when the user signs out.
 
 ### On SSH hosts
 
@@ -257,6 +296,11 @@ macOS counts for the process.
   keyring on Linux asks too.
 - The holder does not implement the kitty keyboard protocol or `modifyOtherKeys`.
   Neither does the terminal of the app.
+- `ESC 8` puts the cursor in the row that `ESC 7` saved, counted from the top of
+  the scrollback, and the limit of that decides how far. The models count 10,000
+  rows. With another limit for the view, or after a reload that brought back less,
+  a program that saves the cursor, scrolls and restores it can be told another row
+  than the one shown.
 - A row that ended in front of a wide character gets a space there when it is
   painted again. It shows only if the window's width changes later.
 - After a reload of the page, new output waits until the scrollback has arrived.

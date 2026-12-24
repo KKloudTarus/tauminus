@@ -136,11 +136,9 @@ pub(super) fn default_folder(home: &Path) -> PathBuf {
 /// Tells machines that share a home folder apart.
 #[cfg(not(target_os = "macos"))]
 fn machine() -> String {
-    let id = fs::read("/etc/machine-id")
-        .or_else(|_| fs::read("/var/lib/dbus/machine-id"))
-        .or_else(|_| fs::read("/proc/sys/kernel/hostname"))
-        .unwrap_or_default();
-    tauminus_domain::hold::machine_folder(&id)
+    use tauminus_domain::hold::{MACHINE_IDS, machine_folder, machine_id};
+    let ids = MACHINE_IDS.iter().filter_map(|path| fs::read(path).ok());
+    machine_folder(&machine_id(ids))
 }
 
 /// A name for this start of the machine.

@@ -938,7 +938,9 @@ are kept until their tabs close.
 A checkpoint is a replay. It goes to xterm.js and nowhere else: triggers,
 recordings, history, password fill, notifications and the clipboard see live
 output only, and xterm.js answers terminal queries only for live output. A
-checkpoint has the screen and the modes, not the scrollback.
+checkpoint has the screen and the modes. For a session that goes on without the
+app ([ADR 0053](adr/0053-session-holders.md)) it also has the scrollback, as far
+as the holder keeps it. For any other session it has none.
 
 ### Agent screens
 

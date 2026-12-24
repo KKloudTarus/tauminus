@@ -1291,11 +1291,37 @@ fn a_host_that_is_removed_takes_its_sessions_along() {
             screens.push(one);
         }
         let other = HostId::parse("other").unwrap();
-        assert_eq!(run.shells.host_removed(&other).await, 0);
+        assert_eq!(run.shells.removing(&other).await.end().await, 0);
         assert_eq!(run.files.load().unwrap().len(), 14);
-        assert_eq!(run.shells.host_removed(&run.saved.id).await, 0);
+        // The app could not write that the host is gone.
+        drop(run.shells.removing(&run.saved.id).await);
+        assert_eq!(host.sessions().lines().count(), 14);
+        assert_eq!(run.files.load().unwrap().len(), 14);
+        // Once it is, nothing leads there any more.
+        let removing = run.shells.removing(&run.saved.id).await;
+        run.app.down.store(true, Ordering::Relaxed);
+        assert_eq!(removing.end().await, 0);
+        run.app.down.store(false, Ordering::Relaxed);
         assert_eq!(host.sessions(), "");
         assert_eq!(run.files.load().unwrap(), []);
+
+        // The link may just be coming back.
+        let opened = run
+            .open(SessionId::new(3), &SessionOptions::default())
+            .await;
+        let mut one = screen(opened.unwrap());
+        one.type_in("echo up\n").await;
+        one.until("up").await;
+        drop(one);
+        run.app.down.store(true, Ordering::Relaxed);
+        host.sshd.kill_sessions();
+        let back = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            run.app.down.store(false, Ordering::Relaxed);
+        };
+        let (removing, ()) = tokio::join!(run.shells.removing(&run.saved.id), back);
+        assert_eq!(removing.end().await, 0);
+        assert_eq!(host.sessions(), "");
 
         // One that cannot be reached is forgotten, and holds up nothing.
         let opened = run
@@ -1307,7 +1333,7 @@ fn a_host_that_is_removed_takes_its_sessions_along() {
         run.app.down.store(true, Ordering::Relaxed);
         host.sshd.kill_sessions();
         let began = std::time::Instant::now();
-        assert_eq!(run.shells.host_removed(&run.saved.id).await, 1);
+        assert_eq!(run.shells.removing(&run.saved.id).await.end().await, 1);
         assert!(began.elapsed() < Duration::from_secs(12));
         assert_eq!(run.files.load().unwrap(), []);
         // Its tab closes at once, though nobody can end it any more.
@@ -1343,7 +1369,7 @@ fn sessions_that_do_not_end_hold_up_no_other_on_a_removed_host() {
             one.type_in("echo up\n").await;
             one.until("up").await;
         }
-        assert_eq!(run.shells.host_removed(&run.saved.id).await, 3);
+        assert_eq!(run.shells.removing(&run.saved.id).await.end().await, 3);
         let left = host.sessions();
         assert_eq!(left.lines().count(), 3, "{left}");
         assert!(stuck.iter().all(|id| left.contains(id)), "{left}");

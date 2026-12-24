@@ -190,6 +190,8 @@ impl ScreenHistory {
         .expect("TerminalSize guarantees nonzero dimensions");
         // The view's terminal erases the screen in place, too.
         emulator.keep_erased_screen(false);
+        // And has more rows above it than this one.
+        emulator.count_scrollback(tauminus_domain::hold::SCROLLBACK);
         for (frame, came, untouched) in std::mem::take(&mut self.journal) {
             match frame {
                 ScreenFrame::Grid(grid) => {

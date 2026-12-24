@@ -254,7 +254,8 @@ third, the runtime on the host, is withdrawn ([ADR 0052](adr/0052-remove-tmux-an
   local terminal on This computer at once, with the default shell in the home
   folder. The start screen never appears at launch.
 - **Startup choice** in Settings: **Restore last workspace** (the default) or
-  **New local terminal**.
+  **New local terminal**. With the second, terminals of the last workspace that
+  still run stay behind **Restore session**, and the app says how many.
 - **A restore that cannot fully happen** never blocks the screen. A tab whose
   folder is gone keeps its place with an error (10).
 - **A session pane that v0.1.0 saved** keeps its place and opens a new terminal
