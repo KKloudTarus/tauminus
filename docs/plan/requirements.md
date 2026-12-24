@@ -223,7 +223,7 @@ The sets are independent; one never stands in for another. An agent session alwa
 - 7.1-R1 Create, select, rename, reorder, close tabs; each tab belongs to exactly one host and project.
 - 7.1-R2 One shared tab row; panes live inside a tab. Split horizontally or vertically, resize, move focus, maximise and restore, close one pane.
 - 7.1-R3 Maximise then restore keeps the split ratio, selected tab, content and focus.
-- 7.1-R4 Closing a tab or pane ends what runs in it. The question before it says so for each kind of session and offers no way to keep one running.
+- 7.1-R4 Closing a tab or pane ends a local process, or the connection to a host, whose remote process is then unverified. The question before it says so for each kind of session and offers no way to keep one running.
 - 7.1-R5 Duplicate tab names are told apart the way terminals do ("pwsh", "pwsh (2)").
 - 7.1-R6 A terminal pane shows only what the shell or CLI prints. No pane title bar; nothing injected into the terminal area. Pane-header actions (maximise, close pane, share, cancel the agent's task, connection state) live in the tab's menu, shortcuts and the status bar.
 - 7.1-R7 In a split, panes without focus are slightly dimmed; no frame is drawn around the focused pane.
@@ -252,7 +252,7 @@ The sets are independent; one never stands in for another. An agent session alwa
 - 7.4-R4 A collapsible **Agents** region below Hosts (9.2), and a contextual **Inspector** with **Files**, **Changes**, **Ports**.
 - 7.4-R5 The sidebar takes two forms, the **full tree** or an **icon rail**, and never disappears. Dragging it below a threshold switches to the rail. The toggle shortcut (`Ctrl+Shift+H`, `⌘⇧H` on macOS) switches between the two forms.
 - 7.4-R6 The rail holds: expand the sidebar; frequent hosts (tooltip with name and state); Agents (badge with the Needs input count); Host tools; Settings; Add host. Choosing a host on the rail opens a flyout with its projects and tabs.
-- 7.4-R7 Separate actions: collapse one host, collapse one project, collapse the sidebar. **Collapse all**, **Expand all**, **Reveal active tab**. Collapsing the tree never closes or detaches a session.
+- 7.4-R7 Separate actions: collapse one host, collapse one project, collapse the sidebar. **Collapse all**, **Expand all**, **Reveal active tab**. Collapsing the tree never closes a session.
 - 7.4-R8 Going to a tab from the palette opens the branch that holds it. Going to a session from Agents switches to it without expanding its project in the tree (9.2).
 
 ### 7.5 Saving the layout (spec:549-557)
@@ -319,7 +319,7 @@ The sets are independent; one never stands in for another. An agent session alwa
 
 - 10-R1 A local shell and an SSH session live as long as their process or connection. No session that Tauminus opens on a host outlives its connection: a remote process left behind is unverified and cannot be attached again.
 - 10-R2 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* After reconnecting, verify the stored runtime instance and session ID before attaching. If either differs or the session is gone, keep the old tab and offer an explicit action to open a new session. If verification fails, keep the cached tab and show the error so the user can retry.
-- 10-R3 A session can continue from another device, as rights and the runtime's multi-client support allow. Restoring a layout is separate from checking, attaching or starting processes. Deferred to #987.
+- 10-R3 Once a runtime that keeps sessions exists, a session can continue from another device, as rights and its multi-client support allow. Restoring a layout is separate from checking, attaching or starting processes. Deferred to #987.
 - 10-R4 One user, several devices, one session: one device **controls** (sends input, sets size); the others **watch** until control moves. Deferred to #987.
 - 10-R5 A watching device takes control with **Take control**. Once control transfers, the runtime accepts input and resize only from the new holder. Deferred to #987.
 - 10-R6 Moving focus on one device never changes another device's view. Deferred to #987.
@@ -570,7 +570,7 @@ The sets are independent; one never stands in for another. An agent session alwa
 - 23-R5 Hosts tab: hosts with their connection state, projects as cards with their markers and tabs; a project's menu opens its Files and Changes; Add host at the end.
 - 23-R6 More tab: Files, Changes, Ports and forwarding, transfers, preview, Host tools, Settings, session sharing (deferred to #988), Start.
 - 23-R7 Extra terminal keys and an area for writing long prompts; that area shows the target host and project before sending to the selected pane. Copy and paste, picking files and images, voice input where the device supports them. Picking files from the device and voice input are deferred to #990.
-- 23-R8 When the OS suspends the app: state is kept, and the app reconnects and reattaches on return. Processes on a host are told apart from tasks that need the client running (a transfer from the device, a local forward). Deferred to #990.
+- 23-R8 When the OS suspends the app: state is kept, and the app reconnects on return. Processes on a host are told apart from tasks that need the client running (a transfer from the device, a local forward). Deferred to #990.
 - 23-R9 A push message carries only a wake-up (31). By setting, the notification shown can hold no details, only "a session needs you", so project names and agent output never show on the lock screen. Deferred to #991.
 - 23-R10 Opening a session also open on the desktop follows the control and watch rules of section 10. Deferred to #987.
 - 23-R11 Nothing works only on hover. Landscape works; the on-screen keyboard never covers an input or the continue button.

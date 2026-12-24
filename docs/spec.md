@@ -496,8 +496,9 @@ changes them.
   shows the PowerShell mark.
 - Maximise then restore keeps the split ratio, the selected tab, the content
   and the focus.
-- Closing a tab or pane ends what runs in it. The question before it says so for
-  each kind of session and offers no way to keep one running.
+- Closing a tab or pane ends a local process, or the connection to a host, whose
+  remote process is then unverified. The question before it says so for each kind
+  of session and offers no way to keep one running.
 - Duplicate tab names are told apart the way terminals do ("pwsh", "pwsh (2)").
 - A terminal pane shows what the shell or CLI prints. There is no pane title
   bar. The actions a pane header would hold (maximise, close pane, share,
@@ -821,9 +822,9 @@ rebound.
 - After a lost link a terminal pane keeps its screen, says that the connection
   was lost, and connects to a new shell when the host is back. An agent is
   never started again by itself.
-- A session can continue from another device, as rights and the runtime's
-  multi-client support allow. Restoring a layout is separate from checking,
-  attaching or starting processes. Deferred to #810.
+- Once a runtime that keeps sessions exists, a session can continue from another
+  device, as rights and its multi-client support allow. Restoring a layout is
+  separate from checking, attaching or starting processes. Deferred to #810.
 - **One user, several devices on one session** (deferred to #810):
   - One device **controls** (sends input, sets the size); the others **watch**
     until control moves.
