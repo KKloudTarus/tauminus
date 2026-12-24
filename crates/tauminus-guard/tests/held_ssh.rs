@@ -25,10 +25,10 @@ use tauminus_app::held_host::{
     NotKept, Reached,
 };
 use tauminus_app::ports::{
-    AdmissionFence, BoxFuture, ConnectError, HeldAgent, HeldNote, KeptState, Repaint,
-    SshConnection, SshConnector as _, TerminalEvent, TerminalInput, TerminalStream,
+    AdmissionFence, BoxFuture, ConnectError, HeldAgent, HeldNote, KeptState, OutputSink, Repaint,
+    SinkClosed, SshConnection, SshConnector as _, TerminalEvent, TerminalInput, TerminalStream,
 };
-use tauminus_app::{SessionConfig, SessionManager};
+use tauminus_app::{ScreenSnapshot, SessionConfig, SessionManager};
 use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
 use tauminus_domain::agent_status::HostTime;
 use tauminus_domain::hold::{HeldId, Launch, Launched, Nonce, Profile, Secret};
@@ -665,6 +665,61 @@ fn the_app_finds_its_shells_on_a_host_again() {
         assert_eq!(sessions.list().len(), 0);
         eventually("ending it", || host.sessions().is_empty()).await;
         eventually("forgetting it", || run.files.load().unwrap().is_empty()).await;
+    });
+}
+
+/// The screens a page was given.
+#[derive(Clone, Default)]
+struct Page(Arc<Mutex<Vec<ScreenSnapshot>>>);
+
+impl OutputSink for Page {
+    fn send_output(&self, _: u64, _: Vec<u8>) -> Result<(), SinkClosed> {
+        Ok(())
+    }
+
+    fn send_exit(&self, _: Option<u32>) {}
+
+    fn send_screen(&self, _: u64, snapshot: ScreenSnapshot) -> bool {
+        self.0.lock().unwrap().push(snapshot);
+        true
+    }
+}
+
+/// Until the host answers nobody knows the size its terminal has. A screen
+/// drawn for another one lacks rows.
+#[test]
+fn a_session_found_on_a_host_has_the_size_it_had() {
+    let Some(host) = Host::start(&[]) else { return };
+    runtime().block_on(async {
+        let run = host.run();
+        let id = SessionId::new(1);
+        let opened = run.open(id, &SessionOptions::default()).await.unwrap();
+        let mut first = screen(opened);
+        let size = TerminalSize::new(90, 38).unwrap();
+        let input = &first.stream.input;
+        input.send(TerminalInput::Resize(size)).await.unwrap();
+        let count = "i=0; while [ $i -lt 50 ]; do i=$((i+1)); echo \"line $i.\"; done\n";
+        first.type_in(count).await;
+        first.until("line 50.").await;
+        drop((first, run));
+
+        let run = host.run();
+        let sessions = SessionManager::new(SessionConfig::default());
+        run.shells.restore(&sessions, None).await;
+        let grid = sessions.watch_local_control(id).unwrap();
+        eventually("its size", || grid.borrow().2 == size).await;
+        // A page that loads now gets the whole screen.
+        let page = Page::default();
+        sessions.attach_view(id, page.clone()).await.unwrap();
+        eventually("its screen", || {
+            page.0.lock().unwrap().iter().any(|shot| {
+                let whole = (14..=50).all(|n| shot.contents.contains(&format!("line {n}.")));
+                shot.size == size && whole
+            })
+        })
+        .await;
+        sessions.close(id).unwrap();
+        eventually("ending it", || host.sessions().is_empty()).await;
     });
 }
 

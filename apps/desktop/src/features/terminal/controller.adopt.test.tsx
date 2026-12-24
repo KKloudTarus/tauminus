@@ -930,6 +930,39 @@ describe("a terminal that shows a session already running", () => {
     },
   );
 
+  it.each(["shown", "not shown", "in no layout"] as const)(
+    "never tells a size of its own making to a host that answers late (%s)",
+    async (where) => {
+      // The session of a host starts with a size nobody chose, until the host
+      // says what its terminal has. The program must not hear of that one.
+      const sessions = new LiveSession("");
+      const controller = adopt(sessions, { renderer: "dom" });
+      if (where !== "not shown")
+        await render(
+          <div
+            style={{
+              width: 800,
+              height: 300,
+              ...(where === "in no layout" && { display: "none" }),
+            }}
+          >
+            <TerminalView controller={controller} className="h-full w-full" />
+          </div>,
+        );
+      await painted(controller);
+      const real = { cols: 90, rows: 38 };
+      sessions.events.onGrid?.(real);
+      sessions.events.onScreenSnapshot?.(real, "one\r\ntwo", [], sessions.at, {
+        fresh: true,
+        rows: "\u001bc",
+      });
+      await expect.poll(() => controller.terminal.rows).toBe(real.rows);
+      await new Promise((settled) => setTimeout(settled, 200));
+      const told = sessions.session.resize.mock.calls.map(([size]) => size);
+      expect(told).not.toContainEqual(SIZE);
+    },
+  );
+
   it("fits its columns again when the WebGL renderer goes", { timeout: 10_000 }, async () => {
     const sessions = new LiveSession("$ ");
     const controller = adopt(sessions, { renderer: "webgl" });

@@ -343,7 +343,7 @@ pub async fn attach_under(
     let note = details.map_or_else(Vec::new, |details| std::mem::take(&mut details.note));
     let (stream, ends) = ends(&dial);
     let size = attached.size;
-    tokio::spawn(Driver::new(dial, session, ends, link, &attached).run());
+    tokio::spawn(Driver::new(dial, session, ends, link, &attached, Some(size)).run());
     Ok(HeldTerminal { stream, note, size })
 }
 
@@ -359,7 +359,8 @@ pub fn attach_later(dial: Arc<dyn HolderDial>, session: HeldSession) -> Terminal
                 let _ = ends.events.send(TerminalEvent::Lost).await;
             }
             Ok((link, attached)) => {
-                Driver::new(dial, session, ends, link, &attached)
+                // Nobody could say its size before.
+                Driver::new(dial, session, ends, link, &attached, None)
                     .run()
                     .await;
             }
@@ -771,7 +772,7 @@ struct Driver {
     sent: u64,
     /// The size the session wants, and the one its screen has.
     size: Option<TerminalSize>,
-    shown: TerminalSize,
+    shown: Option<TerminalSize>,
     /// The end of the output the session has. `None` until its screen is
     /// whole: before that a new connection must begin again.
     offset: Option<u64>,
@@ -839,10 +840,11 @@ impl Driver {
         ends: Ends,
         link: Link,
         attached: &Attached,
+        shown: Option<TerminalSize>,
     ) -> Self {
         let mut driver = Self {
             size: session.size,
-            shown: attached.size,
+            shown,
             session,
             dial,
             link,
@@ -936,8 +938,8 @@ impl Driver {
     }
 
     fn resized(&mut self, size: TerminalSize) {
-        if self.shown != size {
-            self.shown = size;
+        if self.shown != Some(size) {
+            self.shown = Some(size);
             self.waiting.push_back(TerminalEvent::Resized(size));
         }
     }

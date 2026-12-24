@@ -988,6 +988,56 @@ async fn no_empty_rows_come_between_the_scrollback_and_the_screen() {
     }
 }
 
+/// As the view's terminal does. A page that loads again would lack the rows
+/// that came back, and have empty ones below the prompt.
+#[tokio::test(start_paused = true)]
+async fn a_taller_screen_shows_the_rows_above_it_again() {
+    let h = Harness::new(config());
+    let (id, remote) = h.open_ok();
+    let resize = async |cols, rows| {
+        let size = TerminalSize::new(cols, rows).unwrap();
+        let event = TerminalEvent::Resized(size);
+        remote.events.send(event).await.unwrap();
+        flushed().await;
+    };
+    let shown = async || {
+        let view = RecordingSink::default();
+        h.sessions.attach_view(id, view.clone()).await.unwrap();
+        let shot = lock(&view.screens).last().unwrap().clone();
+        let (cols, rows) = (usize::from(shot.size.cols()), usize::from(shot.size.rows()));
+        let mut page = avt::Terminal::new(cols, rows).unwrap();
+        page.feed(shot.contents.chars());
+        let lines = page.screen().visible_lines().map(avt::Line::text);
+        lines
+            .map(|line| line.trim_end().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let lines = |from, to| (from..=to).map(|n| format!("line {n}"));
+    resize(80, 24).await;
+    let text: String = lines(1, 50).map(|line| line + "\r\n").collect();
+    output(&remote, format!("{text}$ ").as_bytes()).await;
+    flushed().await;
+    let bottom = |from| lines(from, 50).chain(["$".to_owned()]).collect::<Vec<_>>();
+    assert_eq!(shown().await, bottom(28));
+    resize(90, 38).await;
+    assert_eq!(shown().await, bottom(14));
+
+    // Also where the rows came from the keeper, while nobody looked.
+    lock(&h.sessions.sessions)[&id]
+        .control
+        .views_gone
+        .store(FIRST_VIEW, Ordering::Relaxed);
+    resize(80, 24).await;
+    let rows: Vec<_> = lines(1, 27).map(|line| line + "\r\n").collect();
+    let mut rows: Vec<_> = rows.iter().map(String::as_str).collect();
+    let settle = "\n".repeat(23);
+    rows.push(&settle);
+    let screen = format!("\x1b[H\x1b[2J{}", bottom(28).join("\r\n"));
+    repaint_as(&remote, true, false, &rows, &screen).await;
+    resize(90, 38).await;
+    assert_eq!(shown().await, bottom(14));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_session_that_ended_while_away_still_has_its_rows() {
     let h = Harness::new(config());

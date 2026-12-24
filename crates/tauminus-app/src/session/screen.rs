@@ -22,6 +22,28 @@ fn fits_dense(cols: u16, rows: u16) -> bool {
     2 * usize::from(rows) * row <= DENSE_BUDGET
 }
 
+/// Rows the model keeps above the screen: a taller window shows them again, as
+/// the view's terminal does, instead of empty rows below.
+const ABOVE: usize = 64;
+const ABOVE_BYTES: usize = 1024 * 1024;
+
+fn above(size: TerminalSize) -> usize {
+    if fits_dense(size.cols(), size.rows()) {
+        (ABOVE_BYTES / (usize::from(size.cols()) * size_of::<avt::Cell>())).min(ABOVE)
+    } else {
+        0
+    }
+}
+
+/// The end of `rows` that fills what the model keeps above a screen of `size`.
+/// It is found by the line feeds, of which the last screen of them only moves
+/// the rows away.
+fn last_rows(rows: &[u8], size: TerminalSize) -> &[u8] {
+    let feeds = above(size) + usize::from(size.rows());
+    let mut ends = rows.iter().enumerate().rev().filter(|&(_, &b)| b == b'\n');
+    ends.nth(feeds).map_or(rows, |(at, _)| &rows[at + 1..])
+}
+
 // Reserve space for the old/new row deques during streaming reflow and for
 // the two writable rows and row-sized scratch. Packed spans and their headers
 // in both buffers share the remainder.
@@ -160,17 +182,21 @@ impl ScreenHistory {
         let cols = self.initial.cols();
         let rows = self.initial.rows();
         let mut emulator = if fits_dense(cols, rows) {
-            avt::Terminal::new(usize::from(cols), usize::from(rows))
+            let above = Some(above(self.initial));
+            avt::Terminal::with_scrollback(usize::from(cols), usize::from(rows), above)
         } else {
             avt::Terminal::packed_screen_model(usize::from(cols), usize::from(rows), PACKED_BYTES)
         }
         .expect("TerminalSize guarantees nonzero dimensions");
+        // The view's terminal erases the screen in place, too.
+        emulator.keep_erased_screen(false);
         for (frame, came, untouched) in std::mem::take(&mut self.journal) {
             match frame {
                 ScreenFrame::Grid(grid) => {
                     emulator.feed(self.last_glyph.as_str());
                     self.last_glyph.clear();
                     emulator.resize(usize::from(grid.cols()), usize::from(grid.rows()));
+                    emulator.set_scrollback_limit(above(grid));
                 }
                 ScreenFrame::Bytes(data) => {
                     Feed {
@@ -230,7 +256,11 @@ impl ScreenHistory {
         // buffers. This also preserves an escape sequence split by the resize.
         if !self.fits_both_buffers(size) {
             self.materialize();
-            self.emulator.as_mut().unwrap().limit_cells(PACKED_BYTES);
+            let emulator = self.emulator.as_mut().unwrap();
+            emulator.set_scrollback_limit(0);
+            // Those rows go with the next that is read.
+            emulator.feed("");
+            emulator.limit_cells(PACKED_BYTES);
         }
         self.size = size;
         if self.journal.len() >= 256 {
@@ -244,6 +274,7 @@ impl ScreenHistory {
             if fits_dense(size.cols(), size.rows()) {
                 emulator.restore_dense_rows();
             }
+            emulator.set_scrollback_limit(above(size));
         } else {
             self.journal.push((frame.clone(), Instant::now(), false));
         }
@@ -359,16 +390,19 @@ impl ScreenHistory {
         } = painting;
         let same = fresh && same && self.can_recover();
         if fresh && !same {
-            // Everything, the scrollback too. The model keeps none, so it
-            // needs only what makes the terminal new.
+            // Everything, the scrollback too. The model keeps little of it, so
+            // it needs only the end of that.
             self.output(b"\x1bc\x1b[3J");
-            let rows = if self.has_listeners() {
-                &rows[..]
+            let (start, rest) = rows.split_at(first);
+            let rest = rest.strip_prefix(HOLD).unwrap_or(rest);
+            let rest = if self.has_listeners() {
+                rest
             } else {
-                &rows[..first]
+                last_rows(rest, self.size)
             };
-            for bytes in rows
+            for bytes in start
                 .chunks(RECENT_OUTPUT)
+                .chain(rest.chunks(RECENT_OUTPUT))
                 .chain(screen.chunks(RECENT_OUTPUT))
             {
                 self.output(bytes);
