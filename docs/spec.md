@@ -71,7 +71,9 @@ many machines.
 - **Desktop:** opens a shell on the machine in use (**This computer**) at once,
   with no account, SSH host or other program to install. SSH hosts are added
   when needed.
-- **Sessions:** a terminal or agent on an SSH host ends with its connection.
+- **Sessions:** on macOS and Linux a terminal or agent goes on when the app
+  quits. On an SSH host with the guard helper it also goes on without its
+  connection; without the helper it ends with it.
 - **Mobile:** a client for sessions that run on a computer or a remote host.
   A phone has no native shell.
 - Hosts, projects, terminals, agents, files, Git changes, transfers, tunnels
