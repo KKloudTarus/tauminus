@@ -658,6 +658,8 @@ export class TerminalController {
     | undefined;
   /** A session that runs already, for the next open to show instead of starting one. */
   #adopt: string | undefined;
+  /** The session a new shell takes the place of, which may still run. */
+  #replaced: string | undefined;
   /** What the shell said before the checkpoint that is on its way. */
   #attached: AttachedState | undefined;
   /** Where the mark being read again was made; unset for a mark that arrives now. */
@@ -2848,7 +2850,7 @@ export class TerminalController {
    * running, the one that ended on this screen, or one yet to be shown.
    */
   get keptSession(): string | undefined {
-    return this.#session?.id ?? this.#ended?.id ?? this.#adopt;
+    return this.#session?.id ?? this.#ended?.id ?? this.#adopt ?? this.#replaced;
   }
 
   /** The backend's id for the session running now, if one is. */
@@ -3883,6 +3885,7 @@ export class TerminalController {
     this.#clipboardBlocked = undefined;
     this.#closeCompletion();
     this.#input.clear();
+    this.#replaced = this.mayStillRun ? this.#adopt : undefined;
     this.#adopt = undefined;
     this.#afterLoss = true;
     this.#setStatus({ kind: "starting" });
@@ -4501,6 +4504,7 @@ export class TerminalController {
           this.#specChanged?.();
         }
         this.#session = opened;
+        this.#replaced = undefined;
         this.#claim(opened);
         if (opened.id === adopt) {
           // It looks only after Enter, and an agent may run already.
@@ -4548,6 +4552,9 @@ export class TerminalController {
         const code = error instanceof SessionCommandError ? error.code : undefined;
         const errorClass = error instanceof SessionCommandError ? error.errorClass : undefined;
         const message = errorMessage(error);
+        // No new shell came: the pane can still look for the one before.
+        this.#adopt ??= this.#replaced;
+        this.#replaced = undefined;
         this.#setStatus({
           kind: "failed",
           message,

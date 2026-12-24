@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
+use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher as _;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -57,6 +57,8 @@ impl Default for SessionConfig {
 pub enum SessionError {
     #[error("{0} does not exist or has ended")]
     NotFound(SessionId),
+    #[error("{0} is already here")]
+    Here(SessionId),
     #[error("cannot open more than {max} sessions")]
     LimitReached { max: usize },
     #[error("failed to start session")]
@@ -185,6 +187,8 @@ impl SessionSlot {
 pub struct SessionManager {
     config: SessionConfig,
     slots: Arc<Semaphore>,
+    /// Every id of this run, so that none is taken up a second time.
+    used: Mutex<HashSet<SessionId>>,
     sessions: Arc<Mutex<HashMap<SessionId, SessionEntry>>>,
     /// Sessions whose stream ended and whose view may still ask how. Taken
     /// after `sessions`.
@@ -515,6 +519,7 @@ impl SessionManager {
         Self {
             config,
             slots: Arc::new(Semaphore::new(config.max_sessions)),
+            used: Mutex::default(),
             sessions: Arc::default(),
             ended: Arc::new(Mutex::new(EndedSessions::new(config.max_sessions))),
             page: AtomicU64::new(0),
@@ -606,18 +611,22 @@ impl SessionManager {
     /// The same for a session from before this run of the app.
     ///
     /// # Errors
-    /// As [`reserve`](Self::reserve).
+    /// As [`reserve`](Self::reserve), and [`SessionError::Here`] when this run
+    /// had it already: taken up again, it would have two connections that
+    /// push each other out.
     pub fn reserve_as(&self, id: SessionId) -> Result<SessionSlot, SessionError> {
-        Arc::clone(&self.slots)
-            .try_acquire_owned()
-            .map(|permit| SessionSlot {
-                _permit: permit,
-                size: TerminalSize::default(),
-                id,
-            })
-            .map_err(|_| SessionError::LimitReached {
-                max: self.config.max_sessions,
-            })
+        let slots = Arc::clone(&self.slots).try_acquire_owned();
+        let permit = slots.map_err(|_| SessionError::LimitReached {
+            max: self.config.max_sessions,
+        })?;
+        if !lock(&self.used).insert(id) {
+            return Err(SessionError::Here(id));
+        }
+        Ok(SessionSlot {
+            _permit: permit,
+            size: TerminalSize::default(),
+            id,
+        })
     }
 
     /// Starts moving `stream`'s output to `sink`, the session's first view

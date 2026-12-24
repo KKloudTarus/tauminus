@@ -148,6 +148,8 @@ impl LocalShells {
     ) {
         let slot = match self.sessions.reserve_as(id) {
             Ok(slot) => slot,
+            // A later look finds those that this run opened too.
+            Err(SessionError::Here(_)) => return,
             Err(error) => {
                 // It goes on, and the next start may have a place for it.
                 tracing::warn!(%id, %error, "a kept session is not shown");

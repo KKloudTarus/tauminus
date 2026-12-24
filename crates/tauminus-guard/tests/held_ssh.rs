@@ -643,6 +643,8 @@ fn the_app_finds_its_shells_on_a_host_again() {
         assert_eq!(run.shells.outlive(&run.saved.id), None);
         run.shells.restore(&sessions, None).await;
         assert_eq!(run.shells.outlive(&run.saved.id), Some(Ok(())));
+        // Another look, as when a page asks again, takes nothing up twice.
+        run.shells.restore(&sessions, None).await;
         let shown = sessions.list();
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].id, SessionId::new(1));
@@ -810,6 +812,9 @@ fn a_session_on_a_host_goes_on_with_a_new_release() {
         let options = SessionOptions::default();
         let id = SessionId::new(1);
         drop(run.open(id, &options).await.unwrap());
+        drop(run);
+        // The next run of the app.
+        let run = host.run();
         let sessions = SessionManager::new(SessionConfig::default());
         run.shells.restore(&sessions, None).await;
         eventually("reaching it", || sessions.list()[0].keeper.is_some()).await;

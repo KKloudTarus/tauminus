@@ -334,6 +334,42 @@ fn the_next_app_goes_on_with_a_shell() {
     eventually("nothing left", || second.kept().is_empty().then_some(()));
 }
 
+/// As when the first look failed: what this app opened meanwhile, and what it
+/// went on with, is listed too.
+#[test]
+fn another_look_leaves_the_sessions_of_this_app_alone() {
+    let home = Home::new();
+    let echo = "while read a; do echo got=$a; done";
+    let first = App::start(&home);
+    let (old, view) = first.open(echo);
+    first.write(old, "one\n");
+    view.wait("got=one");
+    drop(first);
+
+    let app = App::start(&home);
+    let (new, opened) = app.open(echo);
+    let mut both = [old, new];
+    both.sort_by_key(|id| id.get());
+    let mut last = None;
+    for look in 0..3 {
+        let mut found = app.restore();
+        found.sort_by_key(|id| id.get());
+        assert_eq!(found, both);
+        let kept = app.show(old);
+        for (id, view) in [(old, &kept), (new, &opened)] {
+            app.write(id, &format!("look{look}\n"));
+            view.wait(&format!("got=look{look}"));
+        }
+        last = Some(kept);
+    }
+    // Two connections to one holder would push each other out by now.
+    std::thread::sleep(Duration::from_secs(3));
+    for (id, view) in [(old, &last.unwrap()), (new, &opened)] {
+        app.write(id, "still\n");
+        view.wait("got=still");
+    }
+}
+
 /// The numbered lines of `view` go up to `last` without a gap or a double.
 /// `whole`: from the first one. It may get more than its holder keeps, as the
 /// holder can still be reading what the program wrote.

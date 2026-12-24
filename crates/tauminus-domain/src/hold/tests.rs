@@ -224,6 +224,59 @@ fn the_first_release_is_still_understood() {
             }),
             "110000002c0100000004ffffffff0200000004000000090300000008000000000000000504000000080000000000000006",
         ),
+        (Frame::InfoRequest, "0300000000"),
+        (
+            Frame::History {
+                last: true,
+                skipped: 3,
+                bytes: b"a\r\n".to_vec(),
+            },
+            "060000000c010000000000000003610d0a",
+        ),
+        (
+            Frame::Snapshot {
+                last: true,
+                restart: true,
+                offset: 9,
+                size: size(80, 24),
+                bytes: b"b".to_vec(),
+            },
+            "070000000e0300000000000000090050001862",
+        ),
+        (
+            Frame::Data {
+                offset: 9,
+                bytes: b"c".to_vec(),
+            },
+            "0800000009000000000000000963",
+        ),
+        (
+            Frame::Resized {
+                offset: 9,
+                size: size(100, 30),
+            },
+            "090000000c00000000000000090064001e",
+        ),
+        (
+            Frame::Ack { offset: 9, bulk: 7 },
+            "0a0000001000000000000000090000000000000007",
+        ),
+        (Frame::InputAck { seq: 1 }, "0c000000080000000000000001"),
+        (Frame::Resize(size(100, 30)), "0d000000040064001e"),
+        (Frame::Control(Control::Take), "0e0000000101"),
+        (Frame::Control(Control::NotYours), "0e0000000104"),
+        (
+            Frame::Profile(Profile::default()),
+            "0f0000001901000000000200000000030000000007000000000800000000",
+        ),
+        (Frame::Signal(Signal::Terminate), "10000000010f"),
+        (
+            Frame::GoAway {
+                retry: true,
+                input: 4,
+            },
+            "140000001301000000010102000000080000000000000004",
+        ),
         (Frame::ExitAck, "1200000000"),
         (Frame::Kill, "1300000000"),
         (

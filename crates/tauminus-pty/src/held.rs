@@ -45,6 +45,9 @@ const ANSWER: Duration = Duration::from_secs(10);
 /// its lock, so one that only does not answer is stopped, or the computer is
 /// busy.
 const PATIENCE: Duration = Duration::from_hours(1);
+/// How long the list of holders may take. The helper gives all of them
+/// together less than this to answer.
+const LISTING: Duration = Duration::from_secs(20);
 
 /// Gives the helper this build carries, checked, or `None` without one.
 pub type HelperPath = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
@@ -86,15 +89,21 @@ impl Holders {
         self.forget(id) || stopped
     }
 
-    fn list(&self) -> Result<Vec<KeptSession>, String> {
-        let mut command = self
+    fn list(&self, limit: Duration) -> Result<Vec<KeptSession>, String> {
+        let command = self
             .command("hold-list", None)
             .ok_or("this build has no helper")?;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "callers run this off the async workers"
-        )]
-        let out = command.output().map_err(|error| error.to_string())?;
+        let mut command = tokio::process::Command::from(command);
+        command.kill_on_drop(true);
+        // A system that starts no programs for now must not hold up the app.
+        // The caller's runtime may be one that keeps no time while this blocks.
+        let out = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())?
+            .block_on(async { tokio::time::timeout(limit, command.output()).await })
+            .map_err(|_| "the helper does not answer")?
+            .map_err(|error| error.to_string())?;
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
         }
@@ -304,7 +313,7 @@ impl KeptShells for HeldPtyLauncher {
         if !self.holders.folder.exists() {
             return Ok(Vec::new());
         }
-        self.holders.list()
+        self.holders.list(LISTING)
     }
 
     fn attach(&self, id: SessionId) -> Result<(HeldNote, TerminalSize, TerminalStream), String> {
@@ -544,7 +553,7 @@ impl HolderDial for SocketDial {
         let (holders, id) = (self.holders.clone(), self.id);
         Box::pin(async move {
             let session = SessionId::new(u128::from_be_bytes(*id.as_bytes()));
-            let all = tokio::task::spawn_blocking(move || holders.list())
+            let all = tokio::task::spawn_blocking(move || holders.list(LISTING))
                 .await
                 .map_err(|error| error.to_string())??;
             let mut states = all.into_iter().filter(|one| one.id == session);
@@ -603,4 +612,27 @@ fn random<const N: usize>() -> io::Result<[u8; N]> {
 /// When the system gives no random bytes.
 pub fn new_key() -> io::Result<Secret> {
     random().map(Secret::from_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_helper_that_hangs_does_not_hold_up_the_app() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let folder = tempfile::tempdir().unwrap();
+        let helper = folder.path().join("helper");
+        std::fs::write(&helper, "#!/bin/sh\nexec /bin/sleep 60\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let holders = Holders {
+            helper: Arc::new(move || Some(helper.clone())),
+            folder: folder.path().to_owned(),
+        };
+        let started = std::time::Instant::now();
+        let listed = holders.list(Duration::from_millis(300));
+        assert_eq!(listed, Err("the helper does not answer".to_owned()));
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
 }

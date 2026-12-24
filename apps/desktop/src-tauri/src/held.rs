@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tauminus_app::agents::AgentSessions;
 use tauminus_app::guard_broker::{HelperSource as _, Target};
@@ -49,11 +49,15 @@ struct Search {
 struct Left {
     here: bool,
     hosts: bool,
+    /// When the last look ended.
+    looked: Option<Instant>,
 }
 
 /// Looks for the sessions before a page is told that they cannot be listed.
 const LOOKS: u32 = 3;
 const BETWEEN_LOOKS: Duration = Duration::from_millis(300);
+/// A look that took this long is not worth another before the page asks.
+const SLOW_LOOK: Duration = Duration::from_secs(5);
 
 impl std::fmt::Debug for Kept {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -75,6 +79,7 @@ impl Kept {
             left: tokio::sync::Mutex::new(Left {
                 here: true,
                 hosts: true,
+                looked: None,
             }),
         }
     }
@@ -83,16 +88,28 @@ impl Kept {
     /// asked before would open new shells in place of those. `false` when they
     /// could not be listed, now either.
     pub(crate) async fn known(&self) -> bool {
+        let asked = Instant::now();
         let _ = self.looked.subscribe().wait_for(|looked| *looked).await;
-        self.find().await
+        self.find(asked).await
     }
 
     /// Looks where nothing could be listed yet, and says whether all is known.
-    async fn find(&self) -> bool {
+    /// A look that ended after `asked` counts: every tab of a page asks, and
+    /// one look may take long.
+    async fn find(&self, asked: Instant) -> bool {
         let Some(search) = self.search.get() else {
             return true;
         };
         let mut left = self.left.lock().await;
+        if left.looked.is_none_or(|at| at < asked) {
+            self.look_once(search, &mut left).await;
+            left.looked = Some(Instant::now());
+        }
+        let hosts = left.hosts && self.hosts.get().is_some();
+        !(hosts || (left.here && self.shells.is_some()))
+    }
+
+    async fn look_once(&self, search: &Search, left: &mut Left) {
         // Those on hosts first: none of them waits for an answer.
         if let Some(hosts) = self.hosts.get().filter(|_| left.hosts) {
             let agents = Some((&search.agents, &*search.screens));
@@ -105,8 +122,6 @@ impl Kept {
             let listed = tauri::async_runtime::spawn_blocking(work).await;
             left.here = !listed.unwrap_or(false);
         }
-        let hosts = left.hosts && self.hosts.get().is_some();
-        !(hosts || (left.here && self.shells.is_some()))
     }
 
     /// What keeps terminals on saved hosts.
@@ -145,7 +160,9 @@ impl Kept {
         });
         tauri::async_runtime::spawn(async move {
             for look in 1..=LOOKS {
-                if looked.0.find().await || look == LOOKS {
+                let start = Instant::now();
+                let known = looked.0.find(start).await;
+                if known || look == LOOKS || start.elapsed() > SLOW_LOOK {
                     break;
                 }
                 tokio::time::sleep(BETWEEN_LOOKS).await;
@@ -658,7 +675,7 @@ mod tests {
     #[test]
     fn a_page_is_not_told_that_there_are_no_sessions_when_nobody_could_look() {
         tauri::async_runtime::block_on(async {
-            for (fails, first, asked) in [(0, true, 1), (2, true, 3), (4, false, 4)] {
+            for (fails, first, asked) in [(0, true, 1), (2, true, 3), (3, false, 3)] {
                 let shaky = Arc::new(Shaky {
                     fails,
                     asked: AtomicU32::new(0),

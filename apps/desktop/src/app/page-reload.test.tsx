@@ -350,6 +350,36 @@ describe("a page that loads while sessions run", () => {
     expect(backend.started).toBe(1);
   });
 
+  it("keeps the session of an agent with no conversation while nobody knows", async () => {
+    const backend = new Backend();
+    const store = fakeWorkspace();
+    const agent = backend.run({
+      outlives: true,
+      runsAgent: true,
+      agent: {
+        key: { hostId: null, runtimeId: "pty", instance: "i" },
+        cli: "codex",
+        project: null,
+        conversation: null,
+      },
+    });
+    await load(backend, store);
+    await settle();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const unavailable = new SessionCommandError({ code: "unavailable", message: "It may run." });
+    backend.listError = unavailable;
+    backend.attachError = unavailable;
+    const app = await load(backend, store);
+    const [pane] = terminals(app);
+    await vi.waitFor(() => expect(pane!.mayStillRun).toBe(true));
+    await settle();
+    expect(JSON.stringify(store.saved)).toContain(agent.view.id);
+    backend.attachError = undefined;
+    pane!.retry();
+    await vi.waitFor(() => expect(pane!.status.kind).toBe("running"));
+    expect(backend.started).toBe(1);
+  });
+
   it("gives a session to one pane only, and a named workspace none", async () => {
     const backend = new Backend();
     const store = fakeWorkspace();

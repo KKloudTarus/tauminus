@@ -278,6 +278,8 @@ impl From<SessionError> for CommandError {
                 ErrorCode::FolderUnavailable
             }
             SessionError::Launch(_) => ErrorCode::LaunchFailed,
+            // Never shown: only taking up kept sessions meets it.
+            SessionError::Here(_) => ErrorCode::Internal,
             SessionError::Transferring | SessionError::Watching | SessionError::ControlBusy => {
                 ErrorCode::NotAllowed
             }

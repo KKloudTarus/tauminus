@@ -117,10 +117,16 @@ The app says that a session is over only when it knows. These are different:
   may not answer just then either, it opens the terminal at once and ends the
   silent holder as soon as it can. An agent is not started again at all, and the
   user is asked to try again.
-- **The app cannot tell which sessions there are.** It looks three times. After
-  that a tab says that its session may still run, and offers to look again. A tab
-  of this computer also offers a new shell. None opens by itself, and an agent's
-  conversation is not offered to resume.
+- **The app cannot tell which sessions there are.** It looks three times, or once
+  if the list takes longer than a few seconds, and never waits longer than 20
+  seconds for it. After that a tab says that its session may still run, and
+  offers to look again. A tab of this computer also offers a new shell. None
+  opens by itself, and an agent's conversation is not offered to resume. A later
+  look takes up only what this run does not have. Closing such a tab does not end
+  its program, which comes back in a tab of its own once the list can be read.
+- **The record of one session on a host cannot be read.** The app goes on without
+  it, and its tab opens a new shell. The session goes on on the host, where
+  `tauminus-guard hold-list` finds it.
 - **The holder is gone and its program is not.** The tab says so, with the number
   of the process. If the tab was being closed, the program is ended.
 - **The app starts while a local holder is silent.** Its tab shows the session as

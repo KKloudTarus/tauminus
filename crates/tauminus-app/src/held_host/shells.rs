@@ -30,7 +30,7 @@ use crate::ports::{
     AdmissionFence, BoxFuture, ConnectError, HeldNote, KeptState, QueueFence, ScreenModel,
     SshConnection, TerminalStream,
 };
-use crate::{SessionEnd, SessionManager};
+use crate::{SessionEnd, SessionError, SessionManager};
 
 /// Between two tries to end a session whose host was away, at first and later.
 const SOONEST: Duration = Duration::from_secs(2);
@@ -527,13 +527,22 @@ impl HostShells {
                 warn!(id = record.id, "a session's record says nothing useful");
                 continue;
             };
-            self.known().push(record.clone());
+            // A later look finds those that this run opened too.
+            if self.known().iter().any(|one| one.id == record.id) {
+                continue;
+            }
             if record.ending {
+                self.known().push(record);
                 self.end_later(id, &host.id).await;
                 continue;
             }
             let shown = SessionId::new(u128::from_be_bytes(*id.as_bytes()));
-            let slot = match sessions.reserve_as(shown) {
+            let slot = sessions.reserve_as(shown);
+            if matches!(slot, Err(SessionError::Here(_))) {
+                continue;
+            }
+            self.known().push(record.clone());
+            let slot = match slot {
                 Ok(slot) => slot,
                 Err(error) => {
                     // It goes on, and the next start may have a place for it.

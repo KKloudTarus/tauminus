@@ -800,6 +800,25 @@ describe("a terminal that shows a session already running", () => {
     expect(controller.status.kind).toBe("running");
   });
 
+  it("still knows the session that may run when no new shell opens", async () => {
+    const sessions = new LiveSession("$ ");
+    sessions.failures = [unlisted()];
+    const controller = adopt(sessions);
+    const view = await render(<TerminalView controller={controller} />);
+    const open = vi.spyOn(sessions, "open").mockImplementation(async () => {
+      expect(controller.keptSession).toBe(ID);
+      throw new SessionCommandError({ code: "folder_unavailable", message: "no such folder" });
+    });
+    await view.getByRole("button", { name: "Start new shell" }).click();
+    await expect.element(view.getByText("no such folder")).toBeVisible();
+    expect(controller.keptSession).toBe(ID);
+    open.mockRestore();
+    await view.getByRole("button", { name: "Retry" }).click();
+    await painted(controller);
+    expect(sessions.opened).toEqual([]);
+    expect(controller.status.kind).toBe("running");
+  });
+
   it("offers only to look again for a shell on a host that may still run", async () => {
     const sessions = new LiveSession("$ ");
     sessions.failures = [unlisted()];
