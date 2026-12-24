@@ -463,8 +463,10 @@ fn a_program_runs_once_someone_is_there_and_its_end_is_told() {
 #[test]
 fn the_program_has_its_own_terminal_and_only_the_given_environment() {
     let place = Place::new();
+    // macOS does not always find the name while other terminals come and go.
     let mut launch = place.sh(
-        "echo \"zero=$0\"; tty; stty size; pwd; env | sort | tr '\\n' ' '; echo; \
+        "echo \"zero=$0\"; \
+         for i in 1 2 3 4 5 6 7 8 9; do tty && break; sleep 0.05; done; stty size; pwd; env | sort | tr '\\n' ' '; echo; \
          ls -l /proc/self/fd 2>/dev/null | grep -c -- '->' ; \
          grep Sig /proc/self/status 2>/dev/null | tr '\\n' ' '; \
          trap 'echo interrupted; exit 3' INT; echo ready; while :; do sleep 0.05; done",

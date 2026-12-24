@@ -119,7 +119,8 @@ The app says that a session is over only when it knows. These are different:
   user is asked to try again.
 - **The app cannot tell which sessions there are.** It looks three times, or once
   if the list takes longer than a few seconds, and never waits longer than 20
-  seconds for it. After that a tab says that its session may still run, and
+  seconds for it. The tabs then ask once more, all of them together. If that fails
+  too, a tab says that its session may still run, and
   offers to look again. A tab of this computer also offers a new shell. None
   opens by itself, and an agent's conversation is not offered to resume. A later
   look takes up only what this run does not have. Closing such a tab does not end

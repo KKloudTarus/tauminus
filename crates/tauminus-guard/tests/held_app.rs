@@ -339,7 +339,8 @@ fn the_next_app_goes_on_with_a_shell() {
 #[test]
 fn another_look_leaves_the_sessions_of_this_app_alone() {
     let home = Home::new();
-    let echo = "while read a; do echo got=$a; done";
+    let echo = "while read a; do echo got=$a; \
+                [ $a = flood ] && seq 1 300000 && echo over; done";
     let first = App::start(&home);
     let (old, view) = first.open(echo);
     first.write(old, "one\n");
@@ -351,22 +352,24 @@ fn another_look_leaves_the_sessions_of_this_app_alone() {
     let mut both = [old, new];
     both.sort_by_key(|id| id.get());
     let mut last = None;
-    for look in 0..3 {
+    for look in 0..2 {
         let mut found = app.restore();
         found.sort_by_key(|id| id.get());
         assert_eq!(found, both);
-        let kept = app.show(old);
+        let (kept, number) = app.show_numbered(old);
         for (id, view) in [(old, &kept), (new, &opened)] {
             app.write(id, &format!("look{look}\n"));
             view.wait(&format!("got=look{look}"));
         }
-        last = Some(kept);
+        last = Some((kept, number));
     }
-    // Two connections to one holder would push each other out by now.
-    std::thread::sleep(Duration::from_secs(3));
-    for (id, view) in [(old, &last.unwrap()), (new, &opened)] {
-        app.write(id, "still\n");
-        view.wait("got=still");
+    app.restore();
+    // Taken up twice, the page would confirm to one connection what the other
+    // had sent it, and the other would stop.
+    let (kept, number) = last.unwrap();
+    for (id, view, number) in [(old, &kept, number), (new, &opened, FIRST_VIEW)] {
+        app.write(id, "flood\n");
+        app.read_until(id, view, number, "over");
     }
 }
 

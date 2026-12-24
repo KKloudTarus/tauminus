@@ -819,6 +819,27 @@ describe("a terminal that shows a session already running", () => {
     expect(controller.status.kind).toBe("running");
   });
 
+  it("opens the new shell in another folder when its own is gone", async () => {
+    const sessions = new LiveSession("$ ");
+    sessions.failures = [unlisted()];
+    const controller = adopt(sessions, {
+      spec: { kind: "local", project: "home", folder: "/gone" },
+    });
+    await vi.waitFor(() => expect(controller.mayStillRun).toBe(true));
+    const open = vi.spyOn(sessions, "open").mockImplementation(async () => {
+      throw new SessionCommandError({ code: "folder_unavailable", message: "no such folder" });
+    });
+    controller.startNewShell();
+    await vi.waitFor(() => expect(controller.status).toMatchObject({ projectFolder: true }));
+    open.mockRestore();
+    const confirmed = vi.fn<() => void>();
+    expect(controller.retryInFolder("/there", confirmed)).toBeUndefined();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    expect(confirmed).toHaveBeenCalledOnce();
+    expect(sessions.opened).toMatchObject([{ kind: "local", folder: "/there" }]);
+    expect(sessions.attached).toEqual([ID]);
+  });
+
   it("offers only to look again for a shell on a host that may still run", async () => {
     const sessions = new LiveSession("$ ");
     sessions.failures = [unlisted()];

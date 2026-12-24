@@ -658,7 +658,7 @@ export class SavedWorkspaces {
         continue;
       }
       const template = templateOf(tab.tree, (launch, id) => {
-        const session = id === undefined ? undefined : live.claim(id);
+        const session = id === undefined ? undefined : live.claim(id, launch);
         if (session === undefined) return { spec: open(launch, placement, tab.folder) };
         // Without a view nobody knows whether it runs; its pane asks.
         const running = session.view ?? {

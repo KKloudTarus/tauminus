@@ -672,10 +672,11 @@ fn the_app_finds_its_shells_on_a_host_again() {
 
 /// The screens a page was given.
 #[derive(Clone, Default)]
-struct Page(Arc<Mutex<Vec<ScreenSnapshot>>>);
+struct Page(Arc<Mutex<Vec<ScreenSnapshot>>>, Arc<Mutex<Vec<u8>>>);
 
 impl OutputSink for Page {
-    fn send_output(&self, _: u64, _: Vec<u8>) -> Result<(), SinkClosed> {
+    fn send_output(&self, _: u64, bytes: Vec<u8>) -> Result<(), SinkClosed> {
+        self.1.lock().unwrap().extend(bytes);
         Ok(())
     }
 
@@ -720,6 +721,18 @@ fn a_session_found_on_a_host_has_the_size_it_had() {
             })
         })
         .await;
+        // Another look leaves it alone: the page still hears it.
+        run.shells.restore(&sessions, None).await;
+        for n in 1..=3 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let words = format!("echo again$(({n}*11))\n").into_bytes();
+            sessions.write(id, words).await.unwrap();
+            let answer = format!("again{}", n * 11);
+            eventually("its answer", || {
+                String::from_utf8_lossy(&page.1.lock().unwrap()).contains(&answer)
+            })
+            .await;
+        }
         sessions.close(id).unwrap();
         eventually("ending it", || host.sessions().is_empty()).await;
     });

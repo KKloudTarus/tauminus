@@ -227,7 +227,7 @@ export function TerminalView({
       )}
       {status.kind === "failed" &&
         !refusal &&
-        (controller.mayStillRun ? (
+        (controller.mayStillRun && !status.projectFolder ? (
           <LostSession
             text={status.message}
             controller={controller}

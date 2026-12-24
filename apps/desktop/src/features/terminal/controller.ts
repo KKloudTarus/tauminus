@@ -3830,6 +3830,9 @@ export class TerminalController {
     )
       return undefined;
     this.#folderTrial = { spec: { ...this.#spec, folder }, confirmed };
+    // The folder is for a new shell, not for the one that may still run.
+    this.#replaced = this.#adopt;
+    this.#adopt = undefined;
     this.retry();
     return undefined;
   }
