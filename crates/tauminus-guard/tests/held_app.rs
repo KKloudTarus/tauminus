@@ -117,6 +117,8 @@ struct Seen {
     answered: bool,
     exit: Option<Exit>,
     lost: bool,
+    /// Whole screens, each in place of what the view showed.
+    screens: usize,
 }
 
 #[derive(Clone, Default)]
@@ -150,6 +152,7 @@ impl OutputSink for View {
         if let Some(above) = snapshot.above {
             if above.fresh {
                 seen.text.clear();
+                seen.screens += 1;
             }
             seen.text.push_str(&above.rows);
         }
@@ -318,6 +321,8 @@ fn the_next_app_goes_on_with_a_shell() {
     first.write(id, "one\n");
     view.wait("got=one");
     assert!(view.0.lock().unwrap().answered);
+    // A pane may show what came before this shell, which a screen replaces.
+    assert_eq!(view.0.lock().unwrap().screens, 0);
     drop(first);
 
     let second = App::start(&home);

@@ -247,7 +247,7 @@ pub(crate) fn orphan_words(pid: Option<u32>) -> String {
 pub struct HeldSession {
     pub id: HeldId,
     pub secret: Secret,
-    /// `None` until a window says one.
+    /// The window's, for a session that starts now. `None` for one from before.
     pub size: Option<TerminalSize>,
     /// Random, one for each run of the app.
     pub client: [u8; 16],
@@ -320,7 +320,10 @@ pub async fn attach_under(
     let mut link = timeout(GREETING, Link::open(&*dial, &session))
         .await
         .map_err(|_| HeldError::Silent)??;
-    let start = Frame::Attach(session.ask(session.size, None, dial.shared()));
+    // One that starts now has nothing to draw. A screen would replace what a
+    // pane shows from before this session.
+    let nothing = session.size.map(|_| 0);
+    let start = Frame::Attach(session.ask(session.size, nothing, dial.shared()));
     match fence {
         None => link.queue(&start),
         Some(fence) => fence
