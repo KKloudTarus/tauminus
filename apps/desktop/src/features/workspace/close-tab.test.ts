@@ -134,12 +134,13 @@ describe("closeImpact", () => {
     expect(closeImpact([{ spec: remoteAgent, live: false }]).ask).toBe(false);
   });
 
-  it.each<SessionSpec>([
-    { kind: "host", hostId: "h", label: "web" },
+  const remote: SessionSpec[] = [
+    { kind: "host", hostId: "h", label: "web", target: null },
     { kind: "plain-agent", label: "Codex", hostId: "h", hostLabel: "web" },
     mosh,
     { kind: "telnet", hostId: "h", label: "switch" },
-  ])("never says that closing a $kind session ends what runs on the host", (spec) => {
+  ];
+  it.each(remote)("never says that closing a $kind session ends what runs on the host", (spec) => {
     const impact = closeImpact([{ spec, live: true }]);
     expect(impact).toMatchObject({ ask: true, ends: false, endsSession: true });
     expect(impact.lines).toEqual([expect.stringMatching(/ends the connection; .* unverified\.$/u)]);
