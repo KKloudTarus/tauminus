@@ -72,9 +72,9 @@ class DeletionMapTest(unittest.TestCase):
                 path.write_text(source, encoding="utf-8")
                 if identifier:
                     expected.append(f"{name}:1: retired identifier {identifier}")
-            retired = "crates/tauminus-app/src/tmux"
-            (root / retired).mkdir()
-            expected.append(f"{retired}: retired path is present")
+            for retired in ("crates/tauminus-app/src/tmux", "fuzz/corpus/tmux_listing"):
+                (root / retired).mkdir(parents=True)
+                expected.append(f"{retired}: retired path is present")
             self.assertCountEqual(findings(root), expected)
 
     def test_retired_app_paths(self):
