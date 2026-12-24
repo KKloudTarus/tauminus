@@ -102,7 +102,7 @@ fn saved_credentials_stay_private_when_clipboard_access_changes() {
                 "public terminal copy"
             );
             assert_eq!(read(first.hex()), denied);
-            assert_eq!(write(second.get()), denied);
+            assert_eq!(write(second.hex()), denied);
 
             let allowed = call(
                 &app,
@@ -116,10 +116,10 @@ fn saved_credentials_stay_private_when_clipboard_access_changes() {
                 json!({"text":"both"})
             );
             assert_eq!(
-                read(second.get()),
+                read(second.hex()),
                 json!({"kind":"allowed","payload":payload})
             );
-            assert_eq!(write(second.get()), json!({"kind":"allowed"}));
+            assert_eq!(write(second.hex()), json!({"kind":"allowed"}));
             assert_eq!(os.get_text().unwrap(), "public terminal copy");
         },
     );
