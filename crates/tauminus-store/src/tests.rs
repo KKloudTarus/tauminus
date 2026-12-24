@@ -406,6 +406,29 @@ async fn a_file_with_settings_of_an_older_version_loads_and_saves_without_them()
 }
 
 #[tokio::test]
+async fn an_unknown_setting_in_a_current_file_is_reported_and_never_overwritten() {
+    let dir = Dir::new();
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let path = dir.0.join("hosts.json");
+    let bad = r#"{"rout": {"kind": "direct"}}"#;
+    for (group, host) in [(bad, "{}"), ("{}", bad)] {
+        let text = old_file(format::VERSION, group, host);
+        std::fs::write(&path, &text).unwrap();
+        let store = dir.store();
+        let error = store.load().await.unwrap_err();
+        assert!(
+            matches!(&error, StoreError::Corrupt(e) if e.contains("rout")),
+            "{error}"
+        );
+        assert!(store.save(&rich()).await.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        // The version before this one may hold a setting that is gone.
+        let older = old_file(format::VERSION - 1, group, host);
+        assert!(format::from_json(older.as_bytes()).is_ok());
+    }
+}
+
+#[tokio::test]
 async fn a_host_s_origin_loads_back_at_the_current_version() {
     let dir = Dir::new();
     let store = dir.store();

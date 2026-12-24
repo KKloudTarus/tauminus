@@ -135,8 +135,6 @@ enum ForwardKindRecord {
     Dynamic,
 }
 
-/// A setting this build does not have, from an older version, is ignored and
-/// not written back.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SettingsRecord {
@@ -172,6 +170,9 @@ struct SettingsRecord {
     /// Highlight and trigger set ids, nearest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     triggers: Vec<String>,
+    /// Settings this build does not have, never written back. See [`parts`].
+    #[serde(flatten, skip_serializing)]
+    unknown: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -283,7 +284,7 @@ pub(crate) fn from_json(bytes: &[u8]) -> Result<Inventory, String> {
         groups,
         hosts,
         order,
-    } = parts(bytes)?;
+    } = parts(bytes, true)?;
     Inventory::new_with_order(groups, hosts, order).map_err(|e| e.to_string())
 }
 
@@ -297,8 +298,11 @@ pub(crate) struct Parts {
 /// The groups, hosts, and order a file holds, each checked on its own, before
 /// the checks across them. Host names read as saved names
 /// ([`HostName::parse_stored`]), so an address an earlier build accepted
-/// still loads and can be corrected. O(n).
-pub(crate) fn parts(bytes: &[u8]) -> Result<Parts, String> {
+/// still loads and can be corrected. A setting this build does not have is
+/// dropped, but `strict` refuses it in a file of this version, where it is a
+/// mistake. Sync is not strict: a merge keeps the settings of an older peer.
+/// O(n).
+pub(crate) fn parts(bytes: &[u8], strict: bool) -> Result<Parts, String> {
     let file: File = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     if !(VERSION_OLDEST..=VERSION).contains(&file.version) {
         return Err(format!(
@@ -306,6 +310,7 @@ pub(crate) fn parts(bytes: &[u8]) -> Result<Parts, String> {
             file.version
         ));
     }
+    let strict = strict && file.version == VERSION;
     let err = |what: &str, e: &dyn std::fmt::Display| format!("{what}: {e}");
     if file.host_order.len() > MAX_HOSTS {
         return Err(format!("host order holds at most {MAX_HOSTS} ids"));
@@ -328,7 +333,7 @@ pub(crate) fn parts(bytes: &[u8]) -> Result<Parts, String> {
                     .map(|p| GroupId::parse(&p))
                     .transpose()
                     .map_err(|e| err("group parent", &e))?,
-                settings: settings(g.settings)?,
+                settings: settings(g.settings, strict)?,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -360,7 +365,7 @@ pub(crate) fn parts(bytes: &[u8]) -> Result<Parts, String> {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| err("tag", &e))?;
             host.set_tags(tags).map_err(|e| err("tags", &e))?;
-            host.settings = settings(h.settings)?;
+            host.settings = settings(h.settings, strict)?;
             host.forwards = h.forwards.iter().map(forward).collect::<Result<_, _>>()?;
             host.protocol = match h.protocol {
                 None => Protocol::Ssh,
@@ -432,6 +437,7 @@ fn settings_record(s: &Settings) -> SettingsRecord {
                 value: v.value().to_owned(),
             })
             .collect(),
+        unknown: serde_json::Map::new(),
     }
 }
 
@@ -449,7 +455,10 @@ fn env(records: &[EnvRecord]) -> Result<Vec<EnvVar>, String> {
     Ok(sorted)
 }
 
-fn settings(r: SettingsRecord) -> Result<Settings, String> {
+fn settings(r: SettingsRecord, strict: bool) -> Result<Settings, String> {
+    if strict && let Some(name) = r.unknown.keys().next() {
+        return Err(format!("unknown setting `{name}`"));
+    }
     let err = |what: &str, e: &dyn std::fmt::Display| format!("{what}: {e}");
     let host = |h: &str| HostName::parse_stored(h).map_err(|e| err("proxy host", &e));
     Ok(Settings {

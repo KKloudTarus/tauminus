@@ -245,14 +245,15 @@ def findings(root):
 
     listed = subprocess.check_output(
         ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard",
-         "--", "apps/desktop/src", "apps/desktop/src-tauri", "apps/desktop/e2e", "crates"],
+         "--", "apps/desktop/src", "apps/desktop/src-tauri", "apps/desktop/e2e",
+         "apps/desktop/scripts", "crates"],
         cwd=root,
     )
     for raw in listed.split(b"\0"):
         if not raw:
             continue
         path = Path(os.fsdecode(raw))
-        if path.suffix not in {".rs", ".ts", ".tsx", ".json"}:
+        if path.suffix not in {".rs", ".ts", ".tsx", ".json", ".js", ".mjs", ".css", ".toml", ".py", ".sh"}:
             continue
         file = root / path
         if not file.is_file() or file.is_symlink():

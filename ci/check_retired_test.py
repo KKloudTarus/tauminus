@@ -63,6 +63,8 @@ class DeletionMapTest(unittest.TestCase):
                 "crates/tauminus-domain/src/runtime.rs": (
                     'text.starts_with("herdr:")', "herdr",
                 ),
+                "crates/tauminus-agents/rules/claude-code.toml": ("# in tmux", "tmux"),
+                "apps/desktop/scripts/fig-to-json.mjs": ('  "tmux",', "tmux"),
                 # Its wire format has the word.
                 "crates/tauminus-domain/src/trzsz.rs": ("pub tmux_control: bool,", None),
             }
