@@ -246,7 +246,8 @@ impl Files {
     }
 
     /// The same without waiting for the disk, which can take long when others
-    /// write a lot. For what means nothing after a power cut.
+    /// write a lot. A power cut may then leave an empty record, which counts as
+    /// a lost session: nothing runs twice, only the reason is not known.
     pub(super) fn note_record(&self, record: &Record) -> io::Result<()> {
         self.replace_record(record, false)
     }

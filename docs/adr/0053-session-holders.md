@@ -199,6 +199,7 @@ macOS counts for the process.
 | What | Value |
 |---|---|
 | Holder without output | 1.52 MiB |
+| Holder of a shell on a Linux host (aarch64), 2,000 lines of output | 1.3 MiB of its own share (PSS) |
 | Holder of an agent with 1 MiB of scrollback | 4.2 MiB |
 | Holder with 8 MiB of scrollback | 14 MiB, 22 MiB after an update |
 | 64 sessions | 255 MiB |

@@ -854,7 +854,7 @@ const CLEAR: &str = "\x18\x1bc";
 
 /// What a view gets for `rows`: it draws nothing before the last of them.
 fn held(rows: &str) -> String {
-    format!("{CLEAR}\x1b[?2026h{rows}\x1b[?2026l")
+    format!("{CLEAR}\x1b[?2026h{rows}\x1b[H\x1b[?2026l")
 }
 
 /// What the keeper of a session sends to paint it: rows, then the screen.
@@ -946,6 +946,46 @@ async fn the_rows_alone_change_nothing_on_the_screen() {
         "{shown:?}"
     );
     assert_eq!(shown.above.unwrap().shell, None);
+}
+
+/// The holder moves the rows off the screen with a screen of line feeds, which
+/// leaves the cursor at the bottom. The picture must start at the top again:
+/// it would push empty rows into the scrollback otherwise.
+#[tokio::test(start_paused = true)]
+async fn no_empty_rows_come_between_the_scrollback_and_the_screen() {
+    let h = Harness::new(config());
+    let (id, remote) = h.open_ok();
+    let view = RecordingSink::default();
+    h.sessions.attach_view(id, view.clone()).await.unwrap();
+    for (fresh, same) in [(true, false), (false, false), (true, true)] {
+        let rows = usize::from(lock(&view.screens)[0].size.rows());
+        let settle = "\n".repeat(rows - 1);
+        let screen = "\x1b[H\x1b[2Jtop\r\nnext";
+        repaint_as(
+            &remote,
+            fresh,
+            same,
+            &["one\r\n", "two\r\n", &settle],
+            screen,
+        )
+        .await;
+
+        let shown = lock(&view.screens).last().unwrap().clone();
+        let cols = usize::from(shown.size.cols());
+        let mut page = avt::Terminal::with_scrollback(cols, rows, None).unwrap();
+        // As xterm.js: what it erases does not go into the scrollback.
+        page.keep_erased_screen(false);
+        page.feed(shown.above.unwrap().rows.chars());
+        page.feed(shown.contents.chars());
+        let all: Vec<_> = page
+            .primary_screen()
+            .all_lines()
+            .map(avt::Line::text)
+            .collect();
+        let all: Vec<_> = all.iter().map(|line| line.trim_end()).collect();
+        assert_eq!(all[..4], ["one", "two", "top", "next"], "{fresh} {same}");
+        assert_eq!(all.len(), rows + 2, "{fresh} {same}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

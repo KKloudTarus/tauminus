@@ -4878,7 +4878,12 @@ export class TerminalController {
     this.#webglRetired = true;
     const webgl = this.#webgl;
     this.#webgl = undefined;
-    webgl?.dispose();
+    if (!webgl) return;
+    webgl.dispose();
+    if (this.#disposed || !this.#host) return;
+    // Its cells had another width: the last columns would be out of sight.
+    this.#fitGrid();
+    this.#resizeSession();
   }
 
   /** Resize events arrive in bursts while a window is dragged; apply one per frame. */
@@ -4921,6 +4926,8 @@ export class TerminalController {
       this.#orderedGrid && this.#host
         ? (proposed ?? this.#fit.proposeDimensions() ?? this.terminal)
         : this.terminal;
+    // A pane that is not shown has none.
+    if (!Number.isFinite(cols) || !Number.isFinite(rows)) return;
     if (
       !session ||
       this.#desktopControl?.local === false ||

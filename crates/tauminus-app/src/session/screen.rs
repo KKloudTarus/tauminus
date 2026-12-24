@@ -81,7 +81,9 @@ const PLAIN: &str = "\x1b[?45;1004;2004l\x1b>\x1b[0 q";
 /// Has a view keep what it draws until the screen is there: thousands of rows
 /// would run through it otherwise.
 const HOLD: &[u8] = b"\x1b[?2026h";
-const DRAW: &str = "\x1b[?2026l";
+/// What moved the rows off the screen left the cursor at the bottom, and the
+/// screen that follows is written from the top.
+const DRAW: &str = "\x1b[H\x1b[?2026l";
 
 impl ScreenSnapshot {
     /// Maximum serialized paint accepted by the watch transport.

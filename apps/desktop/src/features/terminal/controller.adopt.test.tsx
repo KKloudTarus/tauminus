@@ -929,4 +929,47 @@ describe("a terminal that shows a session already running", () => {
       expect(changes()[0]).toBeLessThan(SIZE.cols);
     },
   );
+
+  it("fits its columns again when the WebGL renderer goes", { timeout: 10_000 }, async () => {
+    const sessions = new LiveSession("$ ");
+    const controller = adopt(sessions, { renderer: "webgl" });
+    const view = await render(
+      <div style={{ width: 800, height: 300 }}>
+        <TerminalView controller={controller} className="h-full w-full" />
+      </div>,
+    );
+    await expect.poll(() => controller.rendererKind).toBe("webgl");
+    const told = () => sessions.session.resize.mock.lastCall?.[0];
+    await vi.waitFor(() => expect(told()).toBeDefined());
+    const before = told();
+    const gl = [...view.container.querySelectorAll("canvas")]
+      .map((canvas) => canvas.getContext("webgl2"))
+      .find((context) => context !== null);
+    gl?.getExtension("WEBGL_lose_context")?.loseContext();
+    // The addon waits 3 s for the context to come back before giving it up.
+    await expect.poll(() => controller.rendererKind, { timeout: 5000 }).toBe("dom");
+    await vi.waitFor(() => expect(told()).not.toEqual(before));
+
+    // The program's terminal follows, and nothing is out of sight.
+    const size = told()!;
+    sessions.events.onGrid?.(size);
+    await expect.poll(() => controller.terminal.cols).toBe(size.cols);
+    const rows = view.container.querySelector(".xterm-screen")!.getBoundingClientRect();
+    const pane = view.container.firstElementChild!.getBoundingClientRect();
+    expect(rows.right).toBeLessThanOrEqual(pane.right);
+  });
+
+  it("tells its program no size while its pane is not displayed", async () => {
+    const sessions = new LiveSession("$ ");
+    const controller = adopt(sessions, { renderer: "webgl" });
+    await render(
+      <div style={{ display: "none" }}>
+        <TerminalView controller={controller} className="h-full w-full" />
+      </div>,
+    );
+    await expect.poll(() => controller.rendererKind).toBe("webgl");
+    await new Promise((settled) => setTimeout(settled, 200));
+    for (const [size] of sessions.session.resize.mock.calls)
+      expect([size.cols, size.rows].every(Number.isFinite)).toBe(true);
+  });
 });
