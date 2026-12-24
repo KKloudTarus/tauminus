@@ -1303,6 +1303,8 @@ export class TerminalController {
       // terminal answers while it paints one is not an answer to anything.
       if (this.#checkpointWriting && !userInput) return;
       if (this.#answered && tracksUserInput && !userInput && !isFocusReport(raw)) return;
+      // Asked for by the program that was lost, not by the one that starts.
+      if (this.#afterLoss && isFocusReport(raw)) return;
       this.#lastInteractionAt = Date.now();
       const fromUser = userInput;
       userInput = false;
@@ -3898,7 +3900,13 @@ export class TerminalController {
 
   /** The project picker confirmed a new path. Let the opener resolve it from the project. */
   retryInProjectFolder(): void {
+    if (this.#disposed || this.#status.kind !== "failed" || this.#opening) return;
     this.#folderTrial = undefined;
+    if (this.#status.projectFolder) {
+      // The folder is for a new shell, not for the one that may still run.
+      this.#replaced = this.#adopt;
+      this.#adopt = undefined;
+    }
     this.retry();
   }
 
@@ -4338,6 +4346,8 @@ export class TerminalController {
         ? undefined
         : this.#checkRestoreFolder;
     const adopt = this.#adopt;
+    /** A new session, not one that ran already. */
+    let starts = adopt === undefined;
     const sessions: Pick<SessionClient, "open"> =
       gate || checkFolder || adopt !== undefined
         ? {
@@ -4350,6 +4360,7 @@ export class TerminalController {
                 const running = await this.#attachTo(adopt, args[2]);
                 if (running) return running;
                 if (!current()) throw new Error("the pane was replaced before it opened");
+                starts = true;
               }
               await checkFolder?.();
               if (!current()) throw new Error("the pane was replaced before it opened");
@@ -4366,7 +4377,9 @@ export class TerminalController {
           if (current() && !ended) this.#loseScreen();
         },
         onAnswered: () => {
-          if (current()) this.#answered = true;
+          if (!current()) return;
+          this.#answered = true;
+          if (starts && this.#afterLoss) this.#beginBelow();
         },
         onAway: (away) => {
           if (current() && !ended) this.#receiveAway(away);
@@ -4500,8 +4513,9 @@ export class TerminalController {
           this.#settleOpened?.(undefined);
           return undefined;
         }
-        if (trial) {
-          this.#folderTrial = undefined;
+        if (trial) this.#folderTrial = undefined;
+        // The old session was found after all: it is in its own folder.
+        if (trial && opened.id !== adopt) {
           this.#setSpec(trial.spec);
           trial.confirmed();
           this.#specChanged?.();
@@ -4525,8 +4539,9 @@ export class TerminalController {
         this.#settleOpened?.(opened);
         this.#watchLink();
         if (this.#afterLoss) {
-          // A new shell on this computer said so before its prompt came.
-          if (this.#spec.kind !== "local")
+          // One that is kept said so before its prompt came, as did a new
+          // shell on this computer.
+          if (this.#spec.kind !== "local" && !this.#answered)
             this.terminal.write("\u001b[2m[connected again]\u001b[0m\r\n");
           this.#afterLoss = false;
         }
@@ -4610,6 +4625,18 @@ export class TerminalController {
     return this.#awaySince === undefined
       ? { kind: "running" }
       : { kind: "away", since: this.#awaySince, link: this.#link, error: this.#linkError };
+  }
+
+  /**
+   * Moves what the lost session showed into the scrollback, before the first
+   * output of the new one. Its holder answers where the cursor is, and counts
+   * the rows from an empty screen.
+   */
+  #beginBelow(): void {
+    const said = this.#spec.kind === "local" ? "" : "\u001b[2m[connected again]\u001b[0m\r\n";
+    // From row n, this many line feeds scroll the n rows above it away.
+    const feeds = "\n".repeat(this.terminal.rows - 1);
+    this.terminal.write(`${said}${feeds}\u001b[H\u001b[J`);
   }
 
   /** Nothing of the session ends: it stands still until its host is back. */

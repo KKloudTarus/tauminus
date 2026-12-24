@@ -784,6 +784,128 @@ describe("a terminal that shows a session already running", () => {
     expect(button.query()).toBeNull();
   });
 
+  it.each([1, SIZE.rows - 3, 3 * SIZE.rows])(
+    "starts a kept shell on an empty screen below %i lines of the lost one",
+    async (count) => {
+      const lines = Array.from({ length: count }, (_, n) => `old ${n}`);
+      const sessions = new LiveSession(`${lines.join("\r\n")}\r\n`);
+      const controller = adopt(sessions);
+      await painted(controller);
+      const kept = screen(controller);
+      sessions.events.onExit(null, true);
+      await vi.waitFor(() => expect(controller.offersNewShell).toBe(true));
+      const open = sessions.open.bind(sessions);
+      vi.spyOn(sessions, "open").mockImplementation(async (spec, size, events) => {
+        const opened = await open(spec, size, events);
+        events.onAnswered?.();
+        sessions.at = 0;
+        // Its holder counts the rows from the top of an empty screen.
+        sessions.print("$ ");
+        return opened;
+      });
+      controller.startNewShell();
+      await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+      await vi.waitFor(() => expect(controller.outputSettled).toBe(true));
+      const { active } = controller.terminal.buffer;
+      expect([active.cursorY, active.cursorX]).toEqual([0, 2]);
+      // Every old line is above, once, with no gap before the new shell.
+      expect(screen(controller).filter((line) => line !== "")).toEqual([
+        ...kept,
+        "[new shell]",
+        "$ ",
+      ]);
+      expect(active.baseY).toBe(screen(controller).length - 1);
+    },
+  );
+
+  it("leaves the screen alone when the session is found again", async () => {
+    const sessions = new LiveSession("$ make\r\ndone\r\n");
+    const begin = sessions.begin;
+    sessions.begin = (events) => {
+      events.onAnswered?.();
+      begin(events);
+    };
+    sessions.failures = [unlisted()];
+    const controller = adopt(sessions);
+    await vi.waitFor(() => expect(controller.mayStillRun).toBe(true));
+    controller.retry();
+    await painted(controller);
+    expect(screen(controller)).toEqual(["$ make", "done"]);
+    expect(controller.terminal.buffer.active.baseY).toBe(0);
+  });
+
+  it("sends what is typed while the new shell starts to it alone, in order", async () => {
+    const sessions = new LiveSession("\u001b[?1004h$ ");
+    const controller = adopt(sessions);
+    await render(<TerminalView controller={controller} />);
+    await painted(controller);
+    sessions.events.onExit(null, true);
+    await vi.waitFor(() => expect(controller.offersNewShell).toBe(true));
+    sessions.session.write.mockClear();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const open = sessions.open.bind(sessions);
+    const writes: string[] = [];
+    vi.spyOn(sessions, "open").mockImplementation(async (...args) => {
+      const opened = await open(...args);
+      await held;
+      return {
+        ...opened,
+        write: async (data: string) => {
+          writes.push(data);
+        },
+      };
+    });
+    controller.startNewShell();
+    controller.terminal.input("l");
+    controller.terminal.input("s");
+    controller.terminal.input("\r");
+    expect(writes).toEqual([]);
+    release();
+    await vi.waitFor(() => expect(writes.join("")).toBe("ls\r"));
+    expect(written(sessions)).toBe("");
+  });
+
+  it("opens the new shell in the folder that its project has now", async () => {
+    const sessions = new LiveSession("$ ");
+    sessions.failures = [unlisted()];
+    const controller = adopt(sessions, { spec: { kind: "local", project: "home" } });
+    await vi.waitFor(() => expect(controller.mayStillRun).toBe(true));
+    const open = vi.spyOn(sessions, "open").mockImplementation(async () => {
+      throw new SessionCommandError({ code: "folder_unavailable", message: "no such folder" });
+    });
+    controller.startNewShell();
+    await vi.waitFor(() => expect(controller.status).toMatchObject({ projectFolder: true }));
+    open.mockRestore();
+    controller.retryInProjectFolder();
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    expect(sessions.attached).toEqual([ID]);
+    expect(sessions.opened).toHaveLength(1);
+  });
+
+  it("keeps the folder of the old session when it is found after all", async () => {
+    const sessions = new LiveSession("$ ");
+    sessions.failures = [unlisted()];
+    const spec: SessionSpec = { kind: "local", project: "home", folder: "/gone" };
+    const controller = adopt(sessions, { spec });
+    await vi.waitFor(() => expect(controller.mayStillRun).toBe(true));
+    vi.spyOn(sessions, "open").mockImplementation(async () => {
+      throw new SessionCommandError({ code: "folder_unavailable", message: "no such folder" });
+    });
+    controller.startNewShell();
+    await vi.waitFor(() => expect(controller.status).toMatchObject({ projectFolder: true }));
+    const confirmed = vi.fn<() => void>();
+    controller.retryInFolder("/also-gone", confirmed);
+    await vi.waitFor(() => expect(controller.status).toMatchObject({ projectFolder: true }));
+    controller.retry();
+    await painted(controller);
+    expect(controller.keptSession).toBe(ID);
+    expect(controller.spec).toEqual(spec);
+    expect(confirmed).not.toHaveBeenCalled();
+  });
+
   it("asks before it opens a shell beside one that may still run", async () => {
     const sessions = new LiveSession("$ ");
     sessions.failures = [unlisted(), unlisted()];

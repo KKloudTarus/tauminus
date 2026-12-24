@@ -474,7 +474,9 @@ fn a_shell_that_ended_meanwhile_says_how() {
     std::thread::sleep(Duration::from_millis(1500));
 
     let second = App::start(&home);
-    assert_eq!(second.restore().len(), 1);
+    // Its end may be known before anyone asks.
+    second.restore();
+    assert_eq!(second.sessions.list().len(), 1);
     let view = second.show(id);
     view.wait("last words");
     let code = eventually("the exit", || view.0.lock().unwrap().exit);
@@ -775,13 +777,13 @@ struct Thin {
     cut: Arc<AtomicBool>,
 }
 
-/// A session of [`App`] as another client knows it.
+/// A session that an [`App`] started, as another client knows it.
 fn session_of(id: SessionId) -> HeldSession {
     let id = HeldId::from_bytes(id.get().to_be_bytes());
     HeldSession {
         id,
         secret: Secret::from_bytes(KEY).of_session(id),
-        size: Some(TerminalSize::default()),
+        size: None,
         client: [9; 16],
         profile: None,
     }

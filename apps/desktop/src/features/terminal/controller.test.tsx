@@ -1730,6 +1730,46 @@ describe("TerminalController with TerminalView", () => {
       expect(sessions.opened).toHaveLength(3);
     });
 
+    it("starts a kept agent on an empty screen, with the lost one above", async () => {
+      const { sessions, controller } = setup({
+        spec: {
+          kind: "plain-agent",
+          label: "Codex",
+          hostId: "web",
+          hostLabel: "web",
+          takeRequest: () => ({
+            hostId: "web",
+            cli: "codex",
+            args: [],
+            projectId: null,
+            folder: "/srv/app",
+            executable: null,
+          }),
+        },
+      });
+      const view = await mount(controller);
+      sessions.events.onAnswered?.();
+      sessions.resolveOpen();
+      await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+      sessions.events.onOutput(new TextEncoder().encode("old work\r\n"));
+      await vi.waitFor(() => expect(controller.outputSettled).toBe(true));
+      sessions.events.onExit(null, true);
+      await view.getByRole("button", { name: "Start new agent" }).click();
+      sessions.events.onAnswered?.();
+      sessions.events.onOutput(new TextEncoder().encode("> "));
+      sessions.resolveOpen();
+      await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+      const shown = (await wholeScreen(controller)).split("\n").filter((line) => line.trim());
+      expect(shown.map((line) => line.trim())).toEqual([
+        "old work",
+        "[session lost]",
+        "[connected again]",
+        ">",
+      ]);
+      const { active } = controller.terminal.buffer;
+      expect([active.cursorY, active.cursorX]).toEqual([0, 2]);
+    });
+
     it("keeps the screen and drops keys typed before an explicit retry is running", async () => {
       const { sessions, controller } = await running("a5", "telnet");
       sessions.events.onExit(null, true);

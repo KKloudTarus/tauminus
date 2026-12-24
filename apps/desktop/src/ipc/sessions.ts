@@ -359,7 +359,7 @@ type OutputFrame =
 const FRAME_HEADER = 8;
 
 /** The offset and the bytes of one output frame, without a copy. O(1). */
-export function readOutputFrame(frame: ArrayBuffer): { at: number; data: Uint8Array } {
+function readOutputFrame(frame: ArrayBuffer): { at: number; data: Uint8Array } {
   const header = new DataView(frame, 0, FRAME_HEADER);
   return {
     // Exact up to 2^53 bytes.

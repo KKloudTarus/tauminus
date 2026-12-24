@@ -154,7 +154,7 @@ export function workspaceSpecOf(
 }
 
 /** What a kept pane opens, and the running session it shows instead when there is one. */
-export interface OpenedPane {
+interface OpenedPane {
   readonly spec: SessionSpec;
   readonly session?: string;
 }

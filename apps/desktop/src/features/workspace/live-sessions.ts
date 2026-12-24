@@ -4,7 +4,7 @@
 import type { LiveSessionView, PaneLaunchSpec, PaneTreeSpec, WorkspaceSpec } from "@/ipc/index.ts";
 
 /** A session a kept pane shows again. `view` is missing when the list could not be read. */
-export interface ClaimedSession {
+interface ClaimedSession {
   readonly id: string;
   readonly view?: LiveSessionView;
 }
