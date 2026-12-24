@@ -963,6 +963,36 @@ describe("a terminal that shows a session already running", () => {
     },
   );
 
+  it.each([
+    ["alone", undefined],
+    ["with rows above", { fresh: true, rows: "\u001bc" }],
+    ["with missed rows", { fresh: false, rows: "missed\r\n" }],
+  ] as const)(
+    "tells its program nothing when its screen comes again in the same size (%s)",
+    async (_, above) => {
+      // The notice that the screen is out of sync takes a row from the pane
+      // until the new screen is painted.
+      const sessions = new LiveSession("$ ");
+      const controller = adopt(sessions, { renderer: "dom" });
+      await render(
+        <div style={{ width: 800, height: 300 }}>
+          <TerminalView controller={controller} className="h-full w-full" />
+        </div>,
+      );
+      await painted(controller);
+      await vi.waitFor(() => expect(sessions.session.resize).toHaveBeenCalled());
+      const size = sessions.session.resize.mock.lastCall![0];
+      sessions.events.onGrid?.(size);
+      await expect.poll(() => controller.terminal.rows).toBe(size.rows);
+      sessions.session.resize.mockClear();
+
+      sessions.events.onScreenSnapshot?.(size, "again", [], sessions.at, above);
+      await expect.poll(() => screen(controller).join("\n")).toContain("again");
+      await new Promise((settled) => setTimeout(settled, 200));
+      expect(sessions.session.resize).not.toHaveBeenCalled();
+    },
+  );
+
   it("fits its columns again when the WebGL renderer goes", { timeout: 10_000 }, async () => {
     const sessions = new LiveSession("$ ");
     const controller = adopt(sessions, { renderer: "webgl" });

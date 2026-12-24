@@ -3293,8 +3293,10 @@ export class TerminalController {
       this.terminal.options.disableStdin = this.#screenLocked;
       this.#notify();
       this.#typeWaiting();
-      // The pane may have another size than the page the session came from.
-      this.#resizeSession();
+      // The pane may have another size than the page the session came from. It
+      // is measured once the notice about the old screen is gone.
+      if (this.#host) this.#scheduleFit();
+      else this.#resizeSession();
       this.#settleExit();
     });
   }
