@@ -90,6 +90,9 @@ fn a_saved_host_agent_delivers_its_key_and_screen_to_the_webview() {
     let session = opened["session"].as_str().unwrap().to_owned();
     assert_eq!(opened["key"]["hostId"], host);
     assert_eq!(opened["key"]["runtimeId"], "pty");
+    // What brings a kept session back to its host finds it by this.
+    let sessions = call(&app, "session_list", json!({})).unwrap();
+    assert_eq!(sessions[0]["hostId"], host, "{sessions}");
     let commands = remote.record(|host| host.agents.clone());
     assert_eq!(commands.len(), 1);
     canaries.check("agent command", commands[0].as_bytes());

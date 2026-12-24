@@ -828,9 +828,9 @@ rebound.
   of reach, locks input, and goes on with the same session when the host is
   back, with what was printed meanwhile. It says that the session was running
   then, and not that it still does. Deleting a saved host ends the kept
-  terminals on it that can be reached. Another pane keeps its screen, says
-  that the connection was lost, and connects to a new shell. An agent is never
-  started again by itself.
+  terminals on it that can be reached, on the device where it is deleted.
+  Another pane keeps its screen, says that the connection was lost, and
+  connects to a new shell. An agent is never started again by itself.
 - A kept terminal shows its screen, its colours and its scrollback again.
   **History after a restart** sets how much scrollback a new one keeps, and a
   line says how many older lines are gone.

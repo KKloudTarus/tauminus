@@ -222,7 +222,12 @@ impl Start {
                     .open_agent_kept(host, link, size, how, kept)
                     .await
                     .map_err(AgentError::Runtime)?;
-                (stream, SessionMeta::of(SessionKind::Ssh))
+                // The host only: nothing from the vault is typed into an agent.
+                let mut meta = SessionMeta::of(SessionKind::Ssh);
+                if let HostRef::Saved(host) = host {
+                    meta.opened_from = Some(host.clone());
+                }
+                (stream, meta)
             }
         })
     }

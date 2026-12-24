@@ -125,7 +125,8 @@ The app says that a session is over only when it knows. These are different:
 - **The keychain cannot be read.** The tab says that the session may still run.
 - **A saved host is deleted.** Its sessions are ended first, for at most 10
   seconds, three at a time. What cannot be reached by then goes on on the host, where
-  `tauminus-guard hold-list` and `hold-stop` find it.
+  `tauminus-guard hold-list` and `hold-stop` find it. A host that sync removes,
+  since it was deleted on another device, keeps its sessions running.
 
 ### On SSH hosts
 
@@ -228,12 +229,23 @@ macOS counts for the process.
 - A local shell keeps `SSH_AUTH_SOCK` of the app that started it. On a host,
   `SSH_CONNECTION` and what belongs to it are removed, since they would name a
   connection that is gone.
+- A version from before this decision cannot read a tab with a kept session. It
+  leaves the tabs as they are stored and shows an error in their place, and the
+  sessions go on unseen. The newer version finds both again. Until then
+  `tauminus-guard hold-list` and `hold-stop` reach the sessions.
+- A host's "Disabled" mark is kept in memory only. After a restart of the app a
+  kept session connects to its host again.
 - An unsigned build asks for the keychain once after each update. A locked
   keyring on Linux asks too.
 - The holder does not implement the kitty keyboard protocol or `modifyOtherKeys`.
   Neither does the terminal of the app.
 - A row that ended in front of a wide character gets a space there when it is
   painted again. It shows only if the window's width changes later.
+- After a reload of the page, new output waits until the scrollback has arrived.
+  On a link of 1 MB/s that is about 1 s with 1 MiB and 8.5 s with 8 MiB
+  (calculated).
+- The app keeps up to 64 rows above each screen, for a window that grows. That is
+  at most 1 MiB per session, and about 0.1 MiB at 80 columns.
 - When several sessions start to flood one slow link at the same moment, a key
   can wait about 110 ms (four sessions, 1 MB/s) until their windows have shrunk.
 
