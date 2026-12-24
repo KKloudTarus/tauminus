@@ -27,8 +27,8 @@ each release changes.
   from SSH config, PuTTY, MobaXterm, SecureCRT, CSV or a cloud. Keys,
   certificates, agents, FIDO2, ProxyJump, ProxyCommand and proxies. After a
   network drop Tauminus reconnects. With the guard helper on the host, the same
-  shell or agent goes on; without it, a new shell opens. Tauminus manages no
-  tmux or Herdr session ([ADR 0052](docs/adr/0052-remove-tmux-and-herdr.md)).
+  shell or agent goes on; without it, a new shell opens
+  ([ADR 0053](docs/adr/0053-session-holders.md)).
 - **Agents.** Start Claude Code, Codex, OpenCode, Gemini CLI or a command you
   set up, on this computer or on a saved SSH host. One Agents list shows each
   session's status and the evidence for it. Task worktrees come with a review

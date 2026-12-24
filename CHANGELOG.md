@@ -34,14 +34,21 @@ and this project adheres to
     create stay.
   - Sessions already on your hosts keep running. Open a terminal on the host and
     run `tmux attach` to reach a tmux session.
-  - A saved tab that showed such a session stays, says so and offers a new
-    terminal on that host.
+  - A saved tab that showed such a session stays and opens a new terminal on
+    that host.
+  - The notice about dropped tmux settings, the tmux command completions and
+    the Herdr project origin are gone
+    ([#1159](https://github.com/KKloudTarus/tauminus/issues/1159)).
 
 ### Fixed
 
 - Reloading the window no longer ends the terminals in it. Each tab shows its
   running session again, with its screen, title, folder and command blocks.
   The scrollback above the screen comes back only in a terminal that is kept.
+- Closing an SSH, Mosh or Telnet tab says that the connection ends and the
+  remote process is unverified, instead of promising that the process ends.
+  For a terminal that is kept on its host it says that the process ends
+  ([#1159](https://github.com/KKloudTarus/tauminus/issues/1159)).
 - Command-block copy waits for the clipboard write and reports a copy that
   failed, instead of announcing a copy that left older text on the clipboard
   ([#892](https://github.com/KKloudTarus/tauminus/pull/892)).

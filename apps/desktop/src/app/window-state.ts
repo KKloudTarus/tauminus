@@ -33,7 +33,6 @@ import type {
   SerialClient,
   SnippetsClient,
   SyncClient,
-  MigrationNoticeClient,
   TriggersClient,
   UpdatesClient,
   ClipboardGateClient,
@@ -279,8 +278,6 @@ export interface WorkbenchOptions {
   deviceView?: LocalDeviceViewClient;
   serial?: SerialClient;
   recordings?: RecordingsClient;
-  /** The notice for settings this build dropped, shown once at start. */
-  migrationNotice?: MigrationNoticeClient;
   zmodem?: ZmodemClient;
   renderer?: RendererPreference;
   /** Where each terminal's Find searches; a worker per pane without it. */

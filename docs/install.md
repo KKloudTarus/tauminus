@@ -75,10 +75,10 @@ accepts Codex 0.175.0 only. On a saved host, agents run in supervised mode only.
 Full access is available on This computer only, after you confirm it in a
 system dialog.
 
-A host needs no session manager. Tauminus does not find, attach to or install tmux
-or Herdr ([ADR 0052](adr/0052-remove-tmux-and-herdr.md)). An SSH terminal or
-remote agent ends with its connection. To keep work running, start tmux yourself
-in a terminal and use `tmux attach` after you reconnect.
+A host needs no extra software for terminals. Without the guard helper on the
+host, an SSH terminal or remote agent ends with its connection. With it, most of
+them go on when the connection is lost or the app quits
+([ADR 0053](adr/0053-session-holders.md)).
 
 ## Install
 

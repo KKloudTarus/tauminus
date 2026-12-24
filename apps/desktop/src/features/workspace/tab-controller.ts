@@ -324,6 +324,8 @@ export class TabController {
       spec: terminal?.spec,
       live: isLive(status?.kind),
       cached: status?.kind === "cached" || (status?.kind === "failed" && status.afterLoss === true),
+      kept: terminal?.outlivesApp === true,
+      away: status?.kind === "away",
     };
   }
 
@@ -792,13 +794,6 @@ export class TabController {
         if (!ssh) return this.#app.say({ ok: false, reason: "The saved SSH host is unavailable." });
         sibling = { ...ssh, ...(project !== HOME_PROJECT && { project }), ...folder };
       }
-    } else if (spec?.kind === "unavailable" && spec.saved.kind === "session") {
-      // The saved session record is never copied: the split opens a terminal on its host.
-      const { hostId } = spec.saved;
-      const host = this.#app.hosts.getSnapshot().view.hosts.find((item) => item.id === hostId);
-      const terminal = host ? specFor(host) : "The saved host is gone";
-      if (typeof terminal === "string") return this.#app.say({ ok: false, reason: terminal });
-      sibling = terminal;
     }
     // The new pane shows beside the others, so a maximised pane gives way.
     if (this.#state.maximized !== undefined)
