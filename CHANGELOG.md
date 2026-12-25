@@ -8,6 +8,15 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Security
+
+- YOLO starts the exact program you granted, such as Codex's native binary,
+  instead of the npm launcher that finds it, and checks its contents right
+  before it starts. On Windows nothing can swap it in between. Grants from
+  earlier versions need a new review, and a tool started by a wrapper script,
+  a version manager's shim or a mapped network drive is no longer offered YOLO
+  ([#1144](https://github.com/KKloudTarus/tauminus/issues/1144)).
+
 ### Removed
 
 - The tmux and Herdr integrations

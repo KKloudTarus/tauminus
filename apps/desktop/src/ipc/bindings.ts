@@ -4458,7 +4458,8 @@ export type YoloExclusionView =
 "unverifiedVersion" | 
 /**
  *  The scan could not read which file its path leads to, so a grant
- *  could not tell when a shim starts leading elsewhere (#1042 W7).
+ *  could not tell when a shim starts leading elsewhere (#1042 W7), or
+ *  the program that file starts could not be found and read (#1144).
  */
 "unknownTarget";
 
