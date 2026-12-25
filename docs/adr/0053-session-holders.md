@@ -144,12 +144,13 @@ The app says that a session is over only when it knows. These are different:
   mounted.** The app compares the folder and the socket with its record. The
   session counts as out of reach.
 - **The keychain cannot be read.** The tab says that the session may still run.
-- **A saved host is deleted.** Its sessions are ended first, for at most 10
-  seconds, three at a time. What cannot be reached by then goes on on the host, where
-  `tauminus-guard hold-list` and `hold-stop` find it. The app connects to the host
-  before it deletes it and ends the sessions after, so a host that could not be
-  deleted keeps them. A host that sync removes, since it was deleted on another
-  device, keeps its sessions running.
+- **A saved host is deleted.** The question before that also counts the kept
+  terminals that have no tab. The app connects to the host, deletes it, and only
+  then ends its sessions, so a host that could not be deleted keeps them. That
+  takes at most 10 seconds, three at a time. What cannot be reached by then goes
+  on on the host, where `tauminus-guard hold-list` and `hold-stop` find it. A host
+  that sync removes, since it was deleted on another device, keeps its sessions
+  running.
 
 ### At launch and when a tab closes
 
@@ -176,8 +177,8 @@ The app says that a session is over only when it knows. These are different:
 A desktop may start the app in a unit of the user's service manager. Stopping
 that unit, or running out of memory in it, ends every process there. So the
 holder starts in a scope of its own then (`systemd-run --user --scope`). It starts
-beside the app if there is no such unit, no `systemd-run`, or no answer within
-3 s. An app that belongs to the sign-in itself keeps its holders there, since a
+beside the app if there is no such unit, no `systemd-run`, or no holder in a scope
+within 3 s. An app that belongs to the sign-in itself keeps its holders there, since a
 scope of the service manager would end when the user signs out.
 
 ### On SSH hosts

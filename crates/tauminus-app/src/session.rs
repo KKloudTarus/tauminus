@@ -305,6 +305,9 @@ struct SessionControl {
     /// The session's host cannot be reached for now.
     away: AtomicBool,
     closed: Notify,
+    /// The app ends after this close, so the session gets [`RELEASE_WAIT`]
+    /// and not the close grace: nobody would see to it later.
+    last_wait: AtomicBool,
     /// The agent slot of the taps was set: the pump of an agent's session
     /// stops holding its output.
     agent_tap_set: Notify,
@@ -1203,6 +1206,8 @@ impl SessionManager {
 
     /// Ends those of `ids` that would go on without the app, and waits as
     /// [`close_and_wait`](Self::close_and_wait) does, for all of them at once.
+    /// The app ends after this, so none is let go after the close grace: a
+    /// keeper that is slow to answer has all of [`RELEASE_WAIT`].
     pub async fn close_outliving(&self, ids: &[SessionId]) {
         let ending: Vec<_> = {
             let sessions = lock(&self.sessions);
@@ -1213,6 +1218,7 @@ impl SessionManager {
             controls.map(|entry| Arc::clone(&entry.control)).collect()
         };
         for control in &ending {
+            control.last_wait.store(true, Ordering::Release);
             control.closed.notify_one();
         }
         let ended = async {
@@ -1604,7 +1610,12 @@ impl Pump {
                     self.closing = true;
                     self.awaiting_tap = false;
                     self.terminator.terminate();
-                    grace.as_mut().reset(Instant::now() + self.close_grace);
+                    let wait = if self.control.last_wait.load(Ordering::Acquire) {
+                        RELEASE_WAIT
+                    } else {
+                        self.close_grace
+                    };
+                    grace.as_mut().reset(Instant::now() + wait);
                     Step::Continue
                 }
                 () = self.control.agent_tap_set.notified(), if self.awaiting_tap => {

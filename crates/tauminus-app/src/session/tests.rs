@@ -3920,6 +3920,66 @@ async fn closing_a_session_that_is_not_open_says_so() {
     ));
 }
 
+/// A session whose keeper goes on without the app.
+struct Kept;
+
+impl Terminator for Kept {
+    fn terminate(&self) {}
+
+    fn outlives(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_last_close_waits_longer_than_the_grace_for_a_kept_session() {
+    let h = Harness::new(config());
+    let open = || {
+        let (events_tx, events) = mpsc::channel(64);
+        let (input, _) = mpsc::channel(64);
+        let stream = TerminalStream {
+            input,
+            events,
+            terminator: Box::new(Kept),
+        };
+        let slot = h.sessions.reserve().unwrap();
+        let id = h
+            .sessions
+            .attach(slot, stream, h.sink.clone(), SessionMeta::local());
+        (id, events_tx)
+    };
+    let near = |began: Instant, secs| {
+        let took = began.elapsed();
+        let due = Duration::from_secs(secs);
+        assert!(
+            took >= due && took < due + Duration::from_millis(100),
+            "{took:?}"
+        );
+    };
+
+    // Closing a tab does not wait for a keeper that says nothing.
+    let (id, _silent) = open();
+    let began = Instant::now();
+    h.sessions.close_and_wait(id).await.unwrap();
+    near(began, 2);
+
+    // One that answers after the grace is waited for.
+    let (id, slow) = open();
+    let began = Instant::now();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let _ = slow.send(TerminalEvent::Exited { code: Some(0) }).await;
+    });
+    h.sessions.close_outliving(&[id]).await;
+    near(began, 5);
+
+    // The app ends all the same if there is no answer.
+    let (id, _silent) = open();
+    let began = Instant::now();
+    h.sessions.close_outliving(&[id]).await;
+    near(began, RELEASE_WAIT.as_secs());
+}
+
 /// An agent's session made by hand: the harness opens local shells only.
 fn open_agent(h: &Harness) -> (SessionId, Remote) {
     let (events_tx, events) = mpsc::channel(64);

@@ -12,7 +12,7 @@
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd as _, AsRawFd as _};
+use std::os::fd::{AsFd, AsRawFd as _};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -39,6 +39,10 @@ pub(super) const RUN: &str = "hold-run";
 /// milliseconds. The app gives up on the whole start after 10 s.
 const MANAGER: u16 = 3000;
 
+/// What `hold-run` writes before it reads the launch. Without this the launch
+/// is still there for another holder.
+const HERE: u8 = 1;
+
 /// Starts the holder with this process's standard input, and passes on what it
 /// says about itself.
 pub(crate) fn launch() -> ExitCode {
@@ -50,18 +54,16 @@ pub(crate) fn launch() -> ExitCode {
     }
     let answered = match stay {
         Stay::Scope => start(true, None),
-        // The manager may have no answer. The launch is read by the holder
-        // alone, so nothing can have started before that.
+        // The manager may have no answer. An error says that no holder came
+        // to read the launch, so this one can have it.
         Stay::Apart => start(true, Some(MANAGER)).or_else(|_| start(false, None)),
         Stay::Here | Stay::Nowhere => start(false, None),
     };
-    let answered = answered.map(|answer| {
-        let mut out = io::stdout().lock();
-        // The app is gone if this fails, and the holder ends by itself.
-        let _ = out.write_all(&answer).and_then(|()| out.flush());
-    });
     match answered {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(answer) => {
+            say(&answer);
+            ExitCode::SUCCESS
+        }
         Err(error) => {
             answer(&Launched::Refused(format!("the holder: {error}")));
             ExitCode::FAILURE
@@ -69,8 +71,7 @@ pub(crate) fn launch() -> ExitCode {
     }
 }
 
-/// Starts the holder and gives its answer. Ends what it started if that says
-/// nothing for `patience` milliseconds.
+/// Starts the holder and gives its answer, as [`hear`] does.
 fn start(scope: bool, patience: Option<u16>) -> io::Result<Vec<u8>> {
     // A link to the program that follows it would be `systemd-run`'s own.
     let program = if scope {
@@ -78,21 +79,37 @@ fn start(scope: bool, patience: Option<u16>) -> io::Result<Vec<u8>> {
     } else {
         own_program()
     };
-    let mut answer = Vec::new();
-    // Ends once the holder leaves its streams, or is gone.
-    let most = 4 + Launched::MAX as u64;
     let (pid, said) = start_clean(&program?, scope)?;
-    if let Some(patience) = patience {
+    hear(pid, said, patience)
+}
+
+/// Gives the answer of the holder that `pid` is or becomes. Ends it if no
+/// holder is [`HERE`] after `patience` milliseconds. An error means that none
+/// came, so the launch is unread. Once one did, every failure is an answer,
+/// or a second holder would find half a launch or none.
+fn hear(pid: Pid, mut said: impl Read + AsFd, patience: Option<u16>) -> io::Result<Vec<u8>> {
+    let late = patience.is_some_and(|patience| {
         let mut one = [PollFd::new(said.as_fd(), PollFlags::POLLIN)];
-        if poll(&mut one, patience)? == 0 {
-            nix::sys::signal::kill(pid, Signal::SIGKILL)?;
-            nix::sys::wait::waitpid(pid, None)?;
-            return Err(io::ErrorKind::TimedOut.into());
-        }
+        // A wait that fails is over too: the child must not stay.
+        !matches!(poll(&mut one, patience), Ok(1..))
+    });
+    if late {
+        // The read below waits for its end whatever these say, and finds out
+        // whether the holder came just before that.
+        let _ = nix::sys::signal::kill(pid, Signal::SIGKILL);
+        let _ = nix::sys::wait::waitpid(pid, None);
     }
-    said.take(most).read_to_end(&mut answer)?;
+    let silent = "it ended without a word";
+    said.read_exact(&mut [0])
+        .map_err(|_| io::Error::other(silent))?;
+    let mut answer = Vec::new();
+    if !late {
+        // Ends once the holder leaves its streams, or is gone.
+        let most = 4 + Launched::MAX as u64;
+        let _ = said.take(most).read_to_end(&mut answer);
+    }
     if answer.is_empty() {
-        return Err(io::Error::other("it ended without a word"));
+        return Ok(Launched::Refused(format!("the holder: {silent}")).encode());
     }
     Ok(answer)
 }
@@ -163,13 +180,18 @@ fn close_inherited() {
 }
 
 fn answer(launched: &Launched) {
+    say(&launched.encode());
+}
+
+fn say(bytes: &[u8]) {
     // Nobody reads it when the app has gone. The holder then ends by itself.
     let mut out = io::stdout().lock();
-    let _ = out.write_all(&launched.encode()).and_then(|()| out.flush());
+    let _ = out.write_all(bytes).and_then(|()| out.flush());
 }
 
 /// Holds one session until it is over.
 pub(crate) fn run() -> ExitCode {
+    say(&[HERE]);
     match prepare() {
         Ok((launch, place, signals, record, core)) => {
             answer(&Launched::Ready {
@@ -337,4 +359,41 @@ pub(super) fn leave_streams() -> io::Result<()> {
     nix::unistd::dup2_stdout(&null)?;
     nix::unistd::dup2_stderr(&null)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::{Command, Stdio};
+
+    use super::*;
+
+    fn heard(script: &str, patience: u16) -> io::Result<Vec<u8>> {
+        let mut child = Command::new("sh")
+            .args(["-c", script])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = Pid::from_raw(child.id().cast_signed());
+        let said = child.stdout.take().unwrap();
+        let heard = hear(pid, said, Some(patience));
+        // Fails if it was collected already.
+        let _ = child.wait();
+        heard
+    }
+
+    #[test]
+    fn another_holder_may_start_only_if_none_came_to_read_the_launch() {
+        // A manager that hangs, and one that cannot be reached.
+        assert!(heard("exec sleep 1000", 200).is_err());
+        assert!(heard("exit 1", MANAGER).is_err());
+        // A holder that came takes as long as it needs.
+        let slow = r"printf '\001'; sleep 2; printf word";
+        assert_eq!(heard(slow, 1000).unwrap(), b"word");
+        // One that came and ended had the launch.
+        let refused = heard(r"printf '\001'", MANAGER).unwrap();
+        assert!(matches!(
+            Launched::decode(&refused[4..]),
+            Ok(Launched::Refused(_))
+        ));
+    }
 }

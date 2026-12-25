@@ -902,8 +902,8 @@ async fn a_view_gets_the_rows_above_the_screen() {
     let view = RecordingSink::default();
     h.sessions.attach_view(id, view.clone()).await.unwrap();
     assert_eq!((above(&view), replays()), (None, 1));
-    repaint(&remote, true, &["ba\r\n"], "$ ").await;
-    assert_eq!(above(&view).unwrap().rows, held("ba\r\n"));
+    repaint(&remote, true, &["hi\r\n"], "$ ").await;
+    assert_eq!(above(&view).unwrap().rows, held("hi\r\n"));
 
     // After a loss the view has the rest, and a later one does not.
     repaint(&remote, false, &["b\u{1ed1}n\r\n"], "$ ").await;
