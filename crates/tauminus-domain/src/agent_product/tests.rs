@@ -642,6 +642,14 @@ fn windows_vendor_layouts_identify_their_product() {
             AgentProduct::OhMyPi,
         ),
         (r"C:\Users\dev\.amp\bin\amp.exe", AgentProduct::Amp),
+        (
+            r"C:\Users\dev\.codex\packages\standalone\releases\0.175.0-x86_64-pc-windows-msvc\bin\codex.exe",
+            AgentProduct::Codex,
+        ),
+        (
+            r"C:\Users\dev\.codex\packages\standalone\releases\0.175.0-x86_64-pc-windows-msvc\codex.exe",
+            AgentProduct::Codex,
+        ),
     ] {
         assert_eq!(native(path), [product], "{path}");
     }
@@ -650,6 +658,9 @@ fn windows_vendor_layouts_identify_their_product() {
         r"C:\Users\dev\AppData\Local\other\omp.exe",
         r"C:\Users\dev\AppData\Local\hermes\hermes.exe",
         r"C:\Program Files\amp\bin\amp.exe",
+        r"C:\Users\dev\.codex\packages\standalone\releases\codex.exe",
+        r"C:\Users\dev\.codex\packages\standalone\releases\.staging\codex.exe",
+        r"C:\Users\dev\.codex\packages\standalone\releases\x\other\codex.exe",
         r"C:\Users\dev\.local\bin\aider.exe",
     ] {
         assert_eq!(native(path).len(), 0, "{path}");
