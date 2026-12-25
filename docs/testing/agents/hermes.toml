@@ -26,6 +26,6 @@ os = "Ubuntu 24.04 LTS on WSL2, Linux 6.18.58.1"
 date = "2026-12-25"
 version = "Hermes Agent v1.1.1"
 source = "install.sh, ~/.hermes"
-inventory = { outcome = "blocked", detail = "not run yet: a test now runs the host check without the desktop app (the_installed_agent_clis, #1130), and its run on this install is still to come" }
+inventory = { outcome = "unsupported", detail = "found, but only its name speaks for it, so the check says inconclusive, with version and source unknown: ~/.local/bin/hermes is a shell script that execs the launcher in ~/.hermes, which the check does not follow, so no Python, SDK or package version is mistaken for its own; the host check's own script, run on Linux without the desktop app (the_installed_agent_clis, 2026-12-25)" }
 presence = { outcome = "blocked", detail = "not measured in a pane yet (#1130). Seen in /proc on this install, with no prompt sent: ~/.local/bin/hermes execs ~/.hermes/tools/python-<release>/bin/python3 -I -c with the launcher as inline code, which imports hermes_cli.main; the adapter now asks for both" }
 activity = { outcome = "blocked", detail = "no status report from start to Ctrl+C with no prompt sent in 45 s, which ended on its question about sharing usage data" }

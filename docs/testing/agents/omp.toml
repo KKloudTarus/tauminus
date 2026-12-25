@@ -26,6 +26,6 @@ os = "Ubuntu 24.04 LTS on WSL2, Linux 6.18.58.1"
 date = "2026-12-25"
 version = "omp/19.8.14"
 source = "install script, ~/.local/bin/omp"
-inventory = { outcome = "blocked", detail = "not run yet: a test now runs the host check without the desktop app (the_installed_agent_clis, #1130), and its run on this install is still to come" }
+inventory = { outcome = "unsupported", detail = "found, but only its name speaks for it, so the check says inconclusive, with version and source unknown: ~/.local/bin/omp is a plain binary in a folder other programs share, and the check has no version resource to read on Linux; the host check's own script, run on Linux without the desktop app (the_installed_agent_clis, 2026-12-25)" }
 presence = { outcome = "blocked", detail = "not measured in a pane yet (#1130). Seen in /proc on this install, with no prompt sent: ~/.omp/agent/agent.db is open from 0.5 s after a warm start and from 4.5 s after the first one; the adapter now asks for it. omp join with a link opens the same session" }
 activity = { outcome = "blocked", detail = "OSC 7501 reports idle natively under app=omp once the session is up, and nothing on the first-run setup screen; working, needs-input, done and error need a prompt, so not every state has passed (#1130)" }

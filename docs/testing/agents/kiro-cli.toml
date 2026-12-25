@@ -26,6 +26,6 @@ os = "Ubuntu 24.04 LTS on WSL2, Linux 6.18.58.1"
 date = "2026-12-25"
 version = "kiro-cli 3.14.0"
 source = "install script, ~/.local/bin/kiro-cli"
-inventory = { outcome = "blocked", detail = "not run yet: a test now runs the host check without the desktop app (the_installed_agent_clis, #1130), and its run on this install is still to come" }
+inventory = { outcome = "unsupported", detail = "found, but only its name speaks for it, so the check says inconclusive, with version and source unknown: ~/.local/bin/kiro-cli is a plain binary in a folder other programs share, and the check has no version resource to read on Linux; the host check's own script, run on Linux without the desktop app (the_installed_agent_clis, 2026-12-25)" }
 presence = { outcome = "blocked", detail = "not measured in a pane yet (#1130). Seen in /proc on this install, with no prompt sent: ~/.local/share/kiro-cli/data.sqlite3 is open from 0.25 to 0.46 s after a start; the adapter now asks for it. Its first screen asks to sign in and turns on no terminal mode, so no row is expected before signing in" }
 activity = { outcome = "blocked", detail = "no status report from start to Ctrl+C with no prompt sent; the session needs an account" }
