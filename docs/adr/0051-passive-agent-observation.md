@@ -482,6 +482,28 @@ product, as Gemini CLI restarting Node with more memory or Oh My Pi's
 supervised worker, are part of its run: Windows stops at the first agent it
 meets, and Linux counts only the outermost agent of a product.
 
+A one-shot command counts behind options too (#1154): the options a slot
+lists as taking a value are skipped with it, and one not listed is read with
+and without a value, where a command found either way makes the run one-shot.
+A prompt that Cline or Qwen Code answers counts only as the first argument,
+since behind an unlisted option it cannot be told from a value.
+
+On Windows an unverified program with a product's file name may be a shim,
+as Scoop's is. The walk looks below it for that product only, and reads
+another process when it finds none. Bun is not walked, and the process trees
+of real Scoop, Volta and Bun shims were not checked.
+
+`Start-Process claude` leaves the agent a child of the pane's shell with its
+screen in another window. The walk skips a child whose console is hosted by
+another process than the shell's
+(`NtQueryInformationProcess(ProcessConsoleHostProcess)`). The host of a
+PowerShell background job (`Start-Job`, `&`) is skipped the same way, with
+what runs in it: it has a hidden console of its own, as measured with
+PowerShell 7.7.1 and Windows PowerShell 5.1. Limits: a child with no console,
+as a graphical program has, or whose console cannot be read is still taken as
+the pane's. So is a program run by `Start-ThreadJob`, which has no host: it
+is a direct child of the shell on the shell's console.
+
 ### WSL
 
 A WSL pane is unsupported, with `Remote` (#1053). On Windows the only
