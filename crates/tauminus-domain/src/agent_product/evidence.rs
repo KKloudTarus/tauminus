@@ -54,7 +54,8 @@ pub struct Presence {
 
 /// Arguments that run a command which does not open the interactive
 /// session, from the product's own `--help`. A command counts only as the
-/// first argument; a flag anywhere before `--`, with or without `=value`.
+/// first argument that is no option or option's value; a flag anywhere
+/// before `--`, with or without `=value`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OneShot {
     /// Where the lists come from: the help text of one version.
@@ -65,6 +66,13 @@ pub struct OneShot {
     /// beside an interactive `--mode text`: the flag, then those values.
     /// The value follows as `--mode=json` or as the next argument.
     pub values: &'static [(&'static str, &'static [&'static str])],
+    /// Options whose next argument is their value, required or optional, so
+    /// it is never the command: `--profile review`. One not listed is read
+    /// both ways, and a command after it counts.
+    pub takes_value: &'static [&'static str],
+    /// The letters of the short flags that take no value: `cp` reads
+    /// `-cp` as `-c -p`. A letter not listed ends a group.
+    pub switches: &'static str,
     /// What a prompt given as the first argument starts.
     pub prompt: Prompt,
 }
@@ -84,21 +92,18 @@ impl OneShot {
     /// Anything not listed is interactive, as the product's default is.
     #[must_use]
     pub fn matches(&self, arguments: &[String]) -> bool {
-        if arguments
-            .first()
-            .is_some_and(|first| self.commands.contains(&first.as_str()))
-        {
-            return true;
-        }
         let options: Vec<&str> = arguments
             .iter()
             .map(String::as_str)
             .take_while(|a| *a != "--")
             .collect();
+        if self.runs_command(&options) {
+            return true;
+        }
         let name = |a: &str| a.split('=').next().unwrap_or(a).to_owned();
         if options
             .iter()
-            .any(|a| self.flags.contains(&name(a).as_str()))
+            .any(|a| self.flags.contains(&name(a).as_str()) || self.groups_flag(a))
         {
             return true;
         }
@@ -124,6 +129,37 @@ impl OneShot {
                         .any(|a| interactive.contains(&name(a).as_str()))
             }
         }
+    }
+
+    /// Whether the first positional argument is a one-shot command.
+    fn runs_command(&self, arguments: &[&str]) -> bool {
+        let mut rest = arguments.iter().peekable();
+        while let Some(argument) = rest.next() {
+            if !argument.starts_with('-') {
+                return self.commands.contains(argument);
+            }
+            // `--model=opus` holds its own value.
+            if argument.contains('=') {
+                continue;
+            }
+            if let Some(next) = rest.next_if(|next| !next.starts_with('-'))
+                && !self.takes_value.contains(argument)
+                && self.commands.contains(next)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether `argument` is a group of short flags with a one-shot one.
+    fn groups_flag(&self, argument: &str) -> bool {
+        argument.strip_prefix('-').is_some_and(|letters| {
+            letters
+                .chars()
+                .take_while(|&letter| self.switches.contains(letter))
+                .any(|letter| self.flags.contains(&format!("-{letter}").as_str()))
+        })
     }
 }
 

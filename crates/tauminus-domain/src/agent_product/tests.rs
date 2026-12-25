@@ -793,12 +793,61 @@ mod evidence_slots {
         assert!(claude.matches(&words("--model sonnet -p hello")));
         assert!(claude.matches(&words("--print=json")));
         assert!(!claude.matches(&words("--model sonnet")));
-        // A command counts only first; a flag only before `--`.
+        // An option's value is no command; a flag counts only before `--`.
         assert!(!claude.matches(&words("--model mcp")));
         assert!(!claude.matches(&words("-- --help")));
         let codex = of(AgentProduct::Codex).unwrap().presence.unwrap().one_shot;
         assert!(!codex.matches(&words("-p work")));
         assert!(codex.matches(&words("exec fix it")));
+    }
+
+    #[test]
+    fn a_one_shot_command_counts_behind_options() {
+        let reads = |product, line: &str| {
+            let arguments: Vec<String> = line.split(' ').map(str::to_owned).collect();
+            of(product)
+                .unwrap()
+                .presence
+                .unwrap()
+                .one_shot
+                .matches(&arguments)
+        };
+        for (product, line) in [
+            (AgentProduct::Codex, "-m gpt-5 exec fix"),
+            (AgentProduct::Codex, "--profile work exec x"),
+            (AgentProduct::Codex, "-c k=v app-server"),
+            (AgentProduct::Codex, "--sandbox read-only review"),
+            (AgentProduct::Codex, "--model=gpt-5 --search exec x"),
+            // Unknown options, without and with a value.
+            (AgentProduct::Codex, "--new exec x"),
+            (AgentProduct::Codex, "--new value exec x"),
+            (AgentProduct::ClaudeCode, "--model opus mcp serve"),
+            (AgentProduct::ClaudeCode, "-cp query"),
+            (AgentProduct::QwenCode, "--model x mcp list"),
+            (AgentProduct::QwenCode, "fix"),
+            (AgentProduct::Cline, "fix"),
+        ] {
+            assert!(reads(product, line), "{product:?} {line}");
+        }
+        for (product, line) in [
+            (AgentProduct::Codex, "-m gpt-5 resume"),
+            (AgentProduct::Codex, "--profile review"),
+            (AgentProduct::Codex, "-- exec"),
+            (AgentProduct::Codex, "-m gpt-5 -- exec"),
+            (AgentProduct::Codex, "resume exec"),
+            (AgentProduct::ClaudeCode, "-c"),
+            (AgentProduct::ClaudeCode, "--resume update"),
+            // The group ends at `-n`, whose value is the rest.
+            (AgentProduct::ClaudeCode, "-cnp"),
+            // A model's name is no group of flags.
+            (AgentProduct::GeminiCli, "-mgemini-pro"),
+            // A value cannot be told from a prompt behind an option.
+            (AgentProduct::QwenCode, "--model x"),
+            (AgentProduct::QwenCode, "-i review"),
+            (AgentProduct::Cline, "-i fix"),
+        ] {
+            assert!(!reads(product, line), "{product:?} {line}");
+        }
     }
 
     #[test]

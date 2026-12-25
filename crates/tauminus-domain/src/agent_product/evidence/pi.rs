@@ -54,6 +54,8 @@ pub(super) static EVIDENCE: Evidence = Evidence {
                 "mcp",
             ],
             values: &[("--mode", &["json", "rpc"])],
+            takes_value: &[],
+            switches: "",
             prompt: Prompt::Interactive,
         },
         signer: None,

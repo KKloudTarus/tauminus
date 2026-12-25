@@ -64,6 +64,8 @@ pub(super) static EVIDENCE: Evidence = Evidence {
                 "update",
             ],
             values: &[],
+            takes_value: &["-i", "--prompt-interactive"],
+            switches: "",
             prompt: Prompt::OneShotUnless(&["-i", "--prompt-interactive"]),
         },
         signer: None,

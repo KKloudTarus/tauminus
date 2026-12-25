@@ -101,6 +101,8 @@ pub(super) static EVIDENCE: Evidence = Evidence {
                 "zsh",
             ],
             values: &[("--mode", &["json", "rpc", "acp"])],
+            takes_value: &[],
+            switches: "",
             prompt: Prompt::Interactive,
         },
         signer: None,

@@ -52,6 +52,8 @@ pub(super) static EVIDENCE: Evidence = Evidence {
                 "hook", "schedule", "hub", "update", "version", "kanban",
             ],
             values: &[],
+            takes_value: &[],
+            switches: "",
             prompt: Prompt::OneShotUnless(&["-i", "--tui"]),
         },
         signer: None,

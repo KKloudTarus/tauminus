@@ -53,6 +53,8 @@ pub(super) static EVIDENCE: Evidence = Evidence {
                 "usage",
             ],
             values: &[],
+            takes_value: &["--prompt"],
+            switches: "",
             prompt: Prompt::Interactive,
         },
         signer: None,
