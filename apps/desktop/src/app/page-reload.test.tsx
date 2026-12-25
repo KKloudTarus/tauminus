@@ -386,6 +386,115 @@ describe("a page that loads while sessions run", () => {
     expect(app.start.getSnapshot().open).toBe(true);
   });
 
+  it("shows a session without a tab after Restore session when launch could not list them", async () => {
+    const backend = new Backend();
+    const store = fakeWorkspace();
+    const kept = backend.run({ outlives: true });
+    await load(backend, store);
+    await settle();
+    const hidden = backend.run({ outlives: true });
+    store.relaunch();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    backend.listError = new Error("busy");
+    const app = await load(backend, store, false);
+    expect(terminals(app).map((one) => one.keptSession)).toEqual([undefined]);
+    backend.listError = undefined;
+    await app.savedWorkspaces.restoreSession();
+    await vi.waitFor(() =>
+      expect(terminals(app).map((one) => one.keptSession)).toEqual([kept.view.id, hidden.view.id]),
+    );
+    expect(app.workspace.activeTab?.id).toBe(app.workspace.getSnapshot().tabs[0]!.id);
+    await vi.waitFor(() => expect([kept.attaches, hidden.attaches]).toEqual([2, 1]));
+    expect(backend.started).toBe(2);
+  });
+
+  it("shows a session without a tab once the pane it waited for is closed", async () => {
+    const backend = new Backend();
+    const store = fakeWorkspace();
+    const kept = backend.run({ outlives: true });
+    await load(backend, store);
+    await settle();
+    const hidden = backend.run({ outlives: true });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    let answer: (() => void) | undefined;
+    const answered = new Promise<void>((resolve) => (answer = resolve));
+    const page = backend.page.bind(backend);
+    backend.page = () => {
+      const made = page();
+      const attach = made.client.attach!.bind(made.client);
+      made.client.attach = async (...args) => {
+        await answered;
+        return attach(...args);
+      };
+      return made;
+    };
+    backend.listError = new Error("busy");
+    const app = await load(backend, store);
+    backend.listError = undefined;
+    app.workspace.closeTab(app.workspace.getSnapshot().tabs[0]!.id);
+    await settle();
+    // The closed one still runs, and gets no tab again.
+    expect(backend.sessions.has(kept.view.id)).toBe(true);
+    expect(terminals(app)).toEqual([]);
+    answer?.();
+    await vi.waitFor(() =>
+      expect(terminals(app).map((one) => one.keptSession)).toEqual([hidden.view.id]),
+    );
+    expect(backend.sessions.has(kept.view.id)).toBe(false);
+  });
+
+  it("does not bring back a closed tab whose session is still on its way", async () => {
+    const backend = new Backend();
+    const store = fakeWorkspace();
+    const kept = [backend.run({ outlives: true }), backend.run({ outlives: true })];
+    await load(backend, store);
+    await settle();
+    const hidden = backend.run({ outlives: true });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const answers = new Map<string, () => void>();
+    const page = backend.page.bind(backend);
+    backend.page = () => {
+      const made = page();
+      const attach = made.client.attach!.bind(made.client);
+      made.client.attach = async (...args) => {
+        const id = args[0];
+        if (id !== hidden.view.id) await new Promise<void>((done) => answers.set(id, done));
+        return attach(...args);
+      };
+      return made;
+    };
+    backend.listError = new Error("busy");
+    const app = await load(backend, store);
+    backend.listError = undefined;
+    await vi.waitFor(() => expect(answers.size).toBe(2));
+    for (const tab of app.workspace.getSnapshot().tabs) app.workspace.closeTab(tab.id);
+    // Only the first gets to its session, and ends it. The other still runs.
+    answers.get(kept[0]!.view.id)!();
+    await vi.waitFor(() =>
+      expect(terminals(app).map((one) => one.keptSession)).toEqual([hidden.view.id]),
+    );
+    expect(backend.sessions.has(kept[1]!.view.id)).toBe(true);
+    answers.get(kept[1]!.view.id)!();
+    await vi.waitFor(() => expect(backend.sessions.has(kept[1]!.view.id)).toBe(false));
+  });
+
+  it("says so when the list still fails once the pane it waited for is closed", async () => {
+    const backend = new Backend();
+    const store = fakeWorkspace();
+    backend.run({ outlives: true });
+    await load(backend, store);
+    await settle();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const unavailable = new SessionCommandError({ code: "unavailable", message: "It may run." });
+    backend.listError = unavailable;
+    backend.attachError = unavailable;
+    const app = await load(backend, store);
+    await vi.waitFor(() => expect(terminals(app)[0]!.mayStillRun).toBe(true));
+    expect(app.hosts.getSnapshot().notice ?? "").not.toContain("could not be listed");
+    app.workspace.closeTab(app.workspace.getSnapshot().tabs[0]!.id);
+    await vi.waitFor(() => expect(app.hosts.getSnapshot().notice).toContain("could not be listed"));
+  });
+
   it("asks before a tab closes whose session is still on its way", async () => {
     const backend = new Backend();
     const store = fakeWorkspace();
@@ -680,10 +789,13 @@ describe("a page that loads while sessions run", () => {
       app.terminalInput.broadcast.set(both);
       await vi.waitUntil(() => app.terminalInput.broadcast.targets(both[0]!).length === 1);
     }
+    // A mouse report waits as well, and is for its own pane only.
+    waiting!.terminal.input("\x1b[<35;1;1M", true);
     waiting!.terminal.input("x", true);
     if (!before) app.terminalInput.broadcast.set(both);
     answer?.();
-    await vi.waitFor(() => expect(written).toContainEqual([held.view.id, "x"]));
+    const own = () => written.filter(([id]) => id === held.view.id).map(([, data]) => data);
+    await vi.waitFor(() => expect(own().join("")).toBe("\x1b[<35;1;1Mx"));
     await settle();
     await settle();
     const shared = () => written.filter(([id]) => id === peer!.sessionId);

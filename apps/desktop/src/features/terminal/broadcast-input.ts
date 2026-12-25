@@ -125,8 +125,8 @@ export class BroadcastInput {
    * shows, and broadcast may come on before it does. Ctrl+C never waits,
    * and drops what did.
    */
-  #broadcastFrom(from: PaneId, data: string): void {
-    if (typedByUser(data)) this.#route(from, data, this.#typedRoute(from));
+  #broadcastFrom(from: PaneId, data: string, route?: Route): void {
+    if (typedByUser(data)) this.#route(from, data, route ?? this.#typedRoute(from));
   }
 
   #typedRoute(from: PaneId): Route {
@@ -144,7 +144,8 @@ export class BroadcastInput {
     const route = this.#typedRoute(from);
     return (data) => {
       const sourceSession = this.#app.workspace.terminal(from)?.sessionId;
-      this.#route(from, data, { ...route, sourceSession });
+      // Mouse reports wait like keys do, and belong to this pane only.
+      this.#broadcastFrom(from, data, { ...route, sourceSession });
     };
   }
 

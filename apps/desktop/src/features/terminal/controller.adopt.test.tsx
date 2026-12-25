@@ -368,10 +368,10 @@ describe("a terminal that shows a session already running", () => {
     await painted(controller);
     const above = scrollback();
     sessions.events.onScreenSnapshot?.(SIZE, "\x1b[?2004h$ ", [], sessions.at, above);
-    controller.terminal.input("\x1b[31mone\rtwo\r", true);
+    controller.terminal.input("\x1b[31m one\rtwo\r", true);
     controller.terminal.input("\x1b\r", true);
     await vi.waitFor(() =>
-      expect(written(sessions)).toBe("\x1b[200~[31mone\rtwo\r\x1b[201~\x1b\r"),
+      expect(written(sessions)).toBe("\x1b[200~[31m one\rtwo\r\x1b[201~\x1b\r"),
     );
   });
 
