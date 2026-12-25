@@ -57,6 +57,11 @@ pub(super) static EVIDENCE: Evidence = Evidence {
             prompt: Prompt::Interactive,
         },
         signer: None,
+        // Its store (seen with 3.14.0 on Linux).
+        process: Some(ProcessEvidence::OpenFile {
+            image: "kiro-cli",
+            file: "kiro-cli/data.sqlite3",
+        }),
         node: NodeRole::None,
         launchers: &[],
         retitles: false,

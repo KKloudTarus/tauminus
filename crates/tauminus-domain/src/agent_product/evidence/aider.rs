@@ -66,6 +66,12 @@ pub(super) static EVIDENCE: Evidence = Evidence {
             prompt: Prompt::Interactive,
         },
         signer: None,
+        // The environment uv or pipx makes for the `aider-chat` package (seen
+        // with uv and 0.86.2 on Linux, where its Python is the system's).
+        process: Some(ProcessEvidence::PythonScript(&[
+            "uv/tools/aider-chat/bin/aider",
+            "pipx/venvs/aider-chat/bin/aider",
+        ])),
         node: NodeRole::None,
         launchers: &["aider.exe"],
         retitles: false,

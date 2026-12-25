@@ -37,6 +37,10 @@ pub struct Presence {
     /// A native binary whose version resource names the product and its
     /// vendor, for an install the catalog has no path for.
     pub signer: Option<Signer>,
+    /// What tells a Linux process of the product whose executable is at no
+    /// catalog path: a binary in a folder other programs share, or a Python
+    /// interpreter.
+    pub process: Option<ProcessEvidence>,
     /// What Node running one of the product's scripts is.
     pub node: NodeRole,
     /// File names, lowercase, of launchers that start the product's run as
@@ -170,6 +174,30 @@ pub struct Signer {
     pub image: &'static str,
     pub product_name: &'static str,
     pub company: &'static str,
+}
+
+/// Evidence a Linux process carries beyond its executable's name. Each path is
+/// written as an [`EntryPoint`](super::EntryPoint) path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessEvidence {
+    /// A binary of the file name `image` that keeps `file` open, a file of
+    /// the product's own such as its session store. Another program of that
+    /// name opens its own files; until this one is open the process is no
+    /// run.
+    OpenFile {
+        image: &'static str,
+        file: &'static str,
+    },
+    /// Python running one of these console scripts, links followed. Each
+    /// lies in an environment made for the product's package alone.
+    PythonScript(&'static [&'static str]),
+    /// The product's own Python, at `interpreter`, running the installer's
+    /// launcher with `-I -c`: a text that holds the whole line `line`. The
+    /// product's arguments follow it.
+    PythonInline {
+        interpreter: &'static str,
+        line: &'static str,
+    },
 }
 
 /// What Node is when it runs one of the product's scripts.

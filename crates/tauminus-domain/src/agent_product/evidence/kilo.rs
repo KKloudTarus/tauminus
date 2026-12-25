@@ -33,8 +33,7 @@ pub(super) static EVIDENCE: Evidence = Evidence {
     presence: Some(Presence {
         one_shot: OneShot {
             // `--prompt` and `--mini` still open the session, and `attach`
-            // opens it on a running kilo server (`kilo attach --help` on
-            // 7.10.0).
+            // opens it on a running kilo server (run on 7.11.3 on Linux).
             source: "`kilo --help` on 7.10.0",
             flags: &["-h", "--help", "-v", "--version"],
             commands: &[
@@ -74,6 +73,7 @@ pub(super) static EVIDENCE: Evidence = Evidence {
             prompt: Prompt::Interactive,
         },
         signer: None,
+        process: None,
         node: NodeRole::Launcher,
         launchers: &[],
         retitles: false,

@@ -351,9 +351,11 @@ settings and grants are untouched, since the observer never writes them.
 On Linux the probe reads the terminal's foreground process group. PowerShell
 has no job control, so what `pwsh` runs stays in the shell's own group; there
 the probe reads the processes in that group below the shell instead (#1152).
-As on Windows, an agent beside a background job of that shell (`&`) then
-reads as another process and gets no new row. So does an agent inside such a
-job, which runs below a `pwsh -s` host.
+As on Windows, an agent beside a background job of that shell (`&`,
+`Start-Job` or a program in a `Start-ThreadJob`) then reads as another process
+and gets no new row. So does an agent inside a `&` or `Start-Job` job, which
+runs below a `pwsh -s` host. `Start-ThreadJob` has no such host, so an agent
+in one reads as in front and can get the badge.
 
 The observer reads only after evidence: an attach, a reconnect, an accepted
 submit, an OSC 133 boundary or a fresh interactive mode change, within a
@@ -475,6 +477,15 @@ slot can say, each still read from the product's own `--help`:
 - **Positional prompts.** Qwen Code answers a prompt given as its first
   argument and exits unless `-i` asks for the session. Every other product
   seeds its session with one.
+- **Linux process evidence** (#1130). A Linux process whose executable is at
+  no catalog path says less: omp, goose and Kiro sit in `~/.local/bin`, which
+  other programs share, and Hermes and Aider run as Python. A slot names what
+  the adapter must see beside the file name: a file of the product's own the
+  process keeps open (`/proc/<pid>/fd`, by path; no file is opened), the
+  console script Python runs, links followed, in an environment made for that
+  package alone, or, for Hermes, its installer's own Python running the
+  installer's inline launcher. A binary without its file open yet is another
+  program, and a later probe of the burst reads it again.
 
 Windows paths ignore case, so the Windows adapter matches entry points with
 ASCII case folded; Linux keeps case. A product's own children of the same

@@ -57,6 +57,7 @@ pub(super) static EVIDENCE: Evidence = Evidence {
             prompt: Prompt::OneShotUnless(&["-i", "--tui"]),
         },
         signer: None,
+        process: None,
         node: NodeRole::Launcher,
         launchers: &[],
         retitles: false,

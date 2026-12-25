@@ -34,8 +34,8 @@ pub(super) static EVIDENCE: Evidence = Evidence {
         one_shot: OneShot {
             // Its help names no version flag. `shell`, `git`, `play`, `predict` and
             // `gallery` are interactive but not the agent's session. `join`
-            // joins a shared collab session, the agent's own (`omp join
-            // --help`).
+            // with a link opens the same full screen session (run on 19.8.14
+            // on Linux).
             source: "`omp --help` and `omp -h` on 19.8.9",
             flags: &["-h", "--help", "-p", "--print", "--export", "--alias"],
             commands: &[
@@ -106,6 +106,11 @@ pub(super) static EVIDENCE: Evidence = Evidence {
             prompt: Prompt::Interactive,
         },
         signer: None,
+        // Its settings and sign-in store (seen with 19.8.14 on Linux).
+        process: Some(ProcessEvidence::OpenFile {
+            image: "omp",
+            file: ".omp/agent/agent.db",
+        }),
         node: NodeRole::Agent,
         launchers: &[],
         retitles: false,
