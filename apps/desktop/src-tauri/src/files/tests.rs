@@ -114,15 +114,23 @@ fn a_local_file_copies_between_paths_returned_by_native_listings() {
         let path = Path::new(&source.path).join(&source.entries[0].name);
         let grants = app.state::<TransferGrants>();
         let plan = grants.selected_plan(&path, &into);
-        let id = local::transfer_local(
+        let id = transfer_sftp_file(
             app.state(),
             app.state(),
             app.state(),
-            path.to_str().unwrap().into(),
-            destination.path,
+            app.state(),
+            SftpCopySpec {
+                from: None,
+                to: None,
+                path: path.to_str().unwrap().into(),
+                into: destination.path,
+                name: path.file_name().unwrap().to_str().unwrap().into(),
+                replace: None,
+            },
             plan,
             Some(37),
         )
+        .await
         .unwrap();
         assert!(matches!(grants.plan(plan).unwrap().receipt(37, false),
             Some(grants::TransferReceipt::File { id: queued }) if queued == id));
@@ -654,15 +662,23 @@ fn a_nonempty_readonly_folder_finishes_after_its_child_retries() {
         assert_eq!(mode(work), 0o700);
         // Reserve the child's final name to exercise a real failure followed by a retry.
         std::fs::write(work.join(r"work\notes"), b"occupied").unwrap();
-        let file = local::transfer_local(
+        let file = transfer_sftp_file(
             app.state(),
             app.state(),
             app.state(),
-            child.to_str().unwrap().into(),
-            work.to_str().unwrap().into(),
+            app.state(),
+            SftpCopySpec {
+                from: None,
+                to: None,
+                path: child.to_str().unwrap().into(),
+                into: work.to_str().unwrap().into(),
+                name: child.file_name().unwrap().to_str().unwrap().into(),
+                replace: None,
+            },
             plan,
             None,
         )
+        .await
         .unwrap();
         files.pause(u64::from(folder)).unwrap();
         local::local_change(
