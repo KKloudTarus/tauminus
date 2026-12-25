@@ -351,9 +351,11 @@ settings and grants are untouched, since the observer never writes them.
 On Linux the probe reads the terminal's foreground process group. PowerShell
 has no job control, so what `pwsh` runs stays in the shell's own group; there
 the probe reads the processes in that group below the shell instead (#1152).
-As on Windows, an agent beside a background job of that shell (`&`) then
-reads as another process and gets no new row. So does an agent inside such a
-job, which runs below a `pwsh -s` host.
+As on Windows, an agent beside a background job of that shell (`&`,
+`Start-Job` or a program in a `Start-ThreadJob`) then reads as another process
+and gets no new row. So does an agent inside a `&` or `Start-Job` job, which
+runs below a `pwsh -s` host. `Start-ThreadJob` has no such host, so an agent
+in one reads as in front and can get the badge.
 
 The observer reads only after evidence: an attach, a reconnect, an accepted
 submit, an OSC 133 boundary or a fresh interactive mode change, within a

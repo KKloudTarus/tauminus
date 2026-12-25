@@ -24,7 +24,8 @@
 //! processes in that group below the shell; none is the prompt. A
 //! background job it started is one of them, so an agent beside it cannot
 //! be told apart, as in the Windows walk, and one below the job's host
-//! (`pwsh -s`) is not in front.
+//! (`pwsh -s`) is not in front. `Start-ThreadJob` has no host, so an agent
+//! in one reads as in front.
 //!
 //! A member is an agent only by evidence beyond its name: its executable
 //! is where the catalog says a vendor's installer or package puts the
