@@ -18,6 +18,7 @@
 //!   (default `claude-code=claude,codex=codex`; on Windows `codex.cmd`).
 //! - `TAUMINUS_OBSERVER_RUNS`: normal and delayed starts per CLI (10).
 //! - `TAUMINUS_OBSERVER_INTEGRATION`: `on`, `off` or `both` (`both`).
+//! - `TAUMINUS_OBSERVER_SHELL`: on Linux, `bash` or `pwsh` (`bash`).
 //! - `TAUMINUS_OBSERVER_CYCLES`: open and close cycles (100).
 //!
 //! A second test, `the_observer_costs_little`, measures what the switch
@@ -50,7 +51,7 @@ use tauminus_app::ports::{
     ExitCallback, ExitWatch, ExitWatchError, ForegroundProbe, ForegroundRead, ObserverCapability,
     OutputSink, ProbeRoot, ProcessIdentity, PtyLauncher, SinkClosed,
 };
-use tauminus_app::{SessionConfig, SessionManager};
+use tauminus_app::{FIRST_VIEW, SessionConfig, SessionManager};
 use tauminus_domain::agent_status::Activity;
 use tauminus_domain::{HostRef, LocalShell, SessionId, SessionMeta, TerminalSize};
 use tauminus_pty::{IntegratedPtyLauncher, NativePtyLauncher, ShellIntegration};
@@ -125,7 +126,7 @@ struct Sink {
 }
 
 impl OutputSink for Sink {
-    fn send_output(&self, batch: Vec<u8>) -> Result<(), SinkClosed> {
+    fn send_output(&self, _at: u64, batch: Vec<u8>) -> Result<(), SinkClosed> {
         let asks = batch.windows(4).filter(|w| *w == b"\x1b[6n").count();
         let bytes = batch.len();
         let mut output = self.output.lock().unwrap_or_else(PoisonError::into_inner);
@@ -210,14 +211,18 @@ impl Lab {
             vec!["-NoLogo".to_owned(), "-NoProfile".to_owned()],
         );
         #[cfg(target_os = "linux")]
-        let (program, args) = (
-            "bash",
-            vec![
-                "--noprofile".to_owned(),
-                "--norc".to_owned(),
-                "-i".to_owned(),
-            ],
-        );
+        let (program, args) = match std::env::var("TAUMINUS_OBSERVER_SHELL").as_deref() {
+            Ok("pwsh") => ("pwsh", vec!["-NoLogo".to_owned(), "-NoProfile".to_owned()]),
+            Ok("bash") | Err(_) => (
+                "bash",
+                vec![
+                    "--noprofile".to_owned(),
+                    "--norc".to_owned(),
+                    "-i".to_owned(),
+                ],
+            ),
+            Ok(other) => panic!("TAUMINUS_OBSERVER_SHELL: bash or pwsh, not {other}"),
+        };
         // The system's own shell, with an empty profile of the lab's.
         #[cfg(target_os = "macos")]
         let (program, args) = ("zsh", vec!["-i".to_owned()]);
@@ -273,7 +278,7 @@ impl Lab {
         let sessions = Arc::clone(&self.sessions);
         tokio::spawn(async move {
             while let Some(Shown { bytes, asks }) = seen.recv().await {
-                let _ = sessions.acknowledge(id, bytes);
+                let _ = sessions.acknowledge(id, FIRST_VIEW, bytes);
                 for _ in 0..asks {
                     let _ = sessions.write(id, b"\x1b[1;1R".to_vec()).await;
                 }
@@ -283,8 +288,14 @@ impl Lab {
         // The shell's prompt, and nothing in front of it.
         let start = Instant::now();
         loop {
-            let ready = !pane.output.lock().unwrap().is_empty()
-                && self.read(&pane) == ForegroundRead::NoForeground;
+            // `pwsh` drops keys typed before its first prompt.
+            let shown = {
+                let output = pane.output.lock().unwrap();
+                !output.is_empty()
+                    && (shell.program.as_deref() != Some("pwsh")
+                        || output.windows(3).any(|w| w == b"PS "))
+            };
+            let ready = shown && self.read(&pane) == ForegroundRead::NoForeground;
             if ready {
                 break;
             }

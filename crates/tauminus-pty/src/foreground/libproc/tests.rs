@@ -98,8 +98,19 @@ fn a_process_reads_its_stat_executable_and_arguments() {
 /// The record's offsets, against what libproc says of the same processes.
 #[test]
 fn a_record_has_the_fields_libproc_reports() {
+    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+
     let mut child = sleeper();
-    for pid in [std::process::id(), child.id()] {
+    // One in front of a terminal of its own: this test may have none.
+    let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+    let mut command = CommandBuilder::new("/bin/sleep");
+    command.arg("30");
+    let mut shown = pair.slave.spawn_command(command).unwrap();
+    let front = shown.process_id().unwrap();
+    let stat = read_stat(front).unwrap();
+    assert_ne!(stat.tty, 0);
+    assert_eq!(stat.foreground.cast_unsigned(), front);
+    for pid in [std::process::id(), child.id(), front] {
         let stat = read_stat(pid).unwrap();
         let (group, foreground, tty, started) = macos::facts(pid.cast_signed()).unwrap();
         assert_eq!(stat.group.cast_unsigned(), group);
@@ -112,6 +123,10 @@ fn a_record_has_the_fields_libproc_reports() {
         }
     }
     end(&mut child);
+    shown.kill().unwrap();
+    // It ends only once nobody holds its terminal.
+    drop(pair);
+    shown.wait().unwrap();
 }
 
 #[test]
