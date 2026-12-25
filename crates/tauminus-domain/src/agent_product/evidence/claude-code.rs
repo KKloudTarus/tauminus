@@ -84,6 +84,7 @@ pub(super) static EVIDENCE: Evidence = Evidence {
             company: "Anthropic PBC",
         }),
         // The npm package before 2.1.113 runs in Node itself.
+        process: None,
         node: NodeRole::Agent,
         launchers: &[],
         retitles: false,

@@ -57,6 +57,7 @@ pub(super) static EVIDENCE: Evidence = Evidence {
             prompt: Prompt::Interactive,
         },
         signer: None,
+        process: None,
         node: NodeRole::Agent,
         launchers: &[],
         retitles: true,

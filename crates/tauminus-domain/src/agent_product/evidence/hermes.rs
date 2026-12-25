@@ -45,6 +45,8 @@ pub(super) static EVIDENCE: Evidence = Evidence {
                 "--oneshot",
                 "-Q",
                 "--quiet",
+                // Its launcher's own: another module, as `hermes-agent` runs.
+                "--run-module",
             ],
             commands: &[
                 "model",
@@ -127,6 +129,13 @@ pub(super) static EVIDENCE: Evidence = Evidence {
             prompt: Prompt::Interactive,
         },
         signer: None,
+        // `~/.local/bin/hermes` execs the installer's Python with its launcher
+        // inline; `hermes-acp`'s ends in another import (seen with 1.1.1 on
+        // Linux).
+        process: Some(ProcessEvidence::PythonInline {
+            interpreter: ".hermes/tools/{release}/bin/{release}",
+            line: "from hermes_cli.main import main",
+        }),
         node: NodeRole::None,
         launchers: &[],
         retitles: false,

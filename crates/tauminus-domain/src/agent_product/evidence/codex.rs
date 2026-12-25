@@ -80,6 +80,7 @@ pub(super) static EVIDENCE: Evidence = Evidence {
         // The native binary has no version resource: only its catalog path
         // names it.
         signer: None,
+        process: None,
         node: NodeRole::Launcher,
         launchers: &[],
         retitles: false,

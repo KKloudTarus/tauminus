@@ -62,6 +62,11 @@ pub(super) static EVIDENCE: Evidence = Evidence {
             prompt: Prompt::Interactive,
         },
         signer: None,
+        // Its log of this run (seen with 1.64.0 on Linux).
+        process: Some(ProcessEvidence::OpenFile {
+            image: "goose",
+            file: "goose/logs/cli/{release}/{release}",
+        }),
         node: NodeRole::None,
         launchers: &[],
         retitles: false,

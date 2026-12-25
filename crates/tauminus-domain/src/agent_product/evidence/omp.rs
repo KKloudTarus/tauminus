@@ -104,6 +104,11 @@ pub(super) static EVIDENCE: Evidence = Evidence {
             prompt: Prompt::Interactive,
         },
         signer: None,
+        // Its settings and sign-in store (seen with 19.8.14 on Linux).
+        process: Some(ProcessEvidence::OpenFile {
+            image: "omp",
+            file: ".omp/agent/agent.db",
+        }),
         node: NodeRole::Agent,
         launchers: &[],
         retitles: false,
