@@ -27,6 +27,10 @@ and this project adheres to
 
 ### Fixed
 
+- Tauminus now shows Aider, goose, Hermes Agent, Kiro CLI and Oh My Pi started
+  by hand in a local terminal on Linux. Another program of the same name in
+  `~/.local/bin` is not taken for one
+  ([#1130](https://github.com/KKloudTarus/tauminus/issues/1130)).
 - Tauminus now shows an agent CLI started from `pwsh` in a local terminal on
   Linux. An agent inside a background job of that shell is not shown
   ([#1152](https://github.com/KKloudTarus/tauminus/issues/1152)).
