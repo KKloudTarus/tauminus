@@ -49,23 +49,32 @@ pub(crate) struct Libproc {
 #[derive(Debug, Clone)]
 struct Program {
     path: String,
-    /// The kernel's short name for it, which only `exec` changes.
-    name: [u8; NAME_LEN],
+    image: Image,
     /// Its file's device and inode, which a rename keeps.
     file: Option<(u64, u64)>,
+}
+
+/// What the kernel says of the program a process runs without its file: only
+/// `exec` changes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Image {
+    /// Its short name.
+    name: [u8; NAME_LEN],
+    /// The path it was started by; `None` for another user's process.
+    started_by: Option<Vec<u8>>,
 }
 
 impl Program {
     /// The program now read at `path`. npm renames a package's folder
     /// before it deletes it: the same file under such a name is still the
     /// program read before, whose path says what it is.
-    fn updated(had: Option<&Self>, path: String, name: [u8; NAME_LEN]) -> Self {
+    fn updated(had: Option<&Self>, path: String, image: Image) -> Self {
         let file = fs::metadata(&path).ok().map(|m| (m.dev(), m.ino()));
         let path = match had {
             Some(had) if file.is_some() && had.file == file && retired(&path) => had.path.clone(),
             _ => path,
         };
-        Self { path, name, file }
+        Self { path, image, file }
     }
 }
 
@@ -105,21 +114,24 @@ impl ProcFs for Libproc {
     fn executable(&self, pid: u32) -> Result<String, Refused> {
         let record = read_record(pid)?;
         let process = (pid, parse(&record).ok_or(Refused::Gone)?.start);
-        let name = short_name(&record).ok_or(Refused::Failed)?;
+        let image = Image {
+            name: short_name(&record).ok_or(Refused::Failed)?,
+            started_by: macos::started_by(raw(pid)?),
+        };
         let read = macos::executable(raw(pid)?);
         let mut paths = self.paths.lock().unwrap_or_else(PoisonError::into_inner);
         match read {
             Ok(path) => {
-                let program = Program::updated(paths.get(&process), path, name);
+                let program = Program::updated(paths.get(&process), path, image);
                 let path = program.path.clone();
                 paths.insert(process, program);
                 Ok(path)
             }
-            // The file is gone. Under another name the process has run
-            // another program since, which was never read.
+            // The file is gone. Another image is another program run since,
+            // which was never read.
             Err(Errno::ENOENT) => paths
                 .get(&process)
-                .filter(|program| program.name == name)
+                .filter(|program| program.image == image)
                 .map(|program| program.path.clone())
                 .ok_or(Refused::Failed),
             Err(error) => Err(refused(error)),

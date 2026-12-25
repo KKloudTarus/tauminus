@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use super::*;
 
 fn sleeper() -> Child {
-    Command::new("sleep")
+    Command::new("/bin/sleep")
         .arg("30")
         .stdin(Stdio::null())
         .spawn()
@@ -85,7 +85,7 @@ fn a_process_reads_its_stat_executable_and_arguments() {
     let record = read_record(child.id()).unwrap();
     assert!(short_name(&record).unwrap().starts_with(b"sleep\0"));
     assert_eq!(system.executable(child.id()).unwrap(), "/bin/sleep");
-    assert_eq!(system.arguments(child.id()).unwrap(), ["sleep", "30"]);
+    assert_eq!(system.arguments(child.id()).unwrap(), ["/bin/sleep", "30"]);
     assert!(!system.starts_in_order(), "the clock can be set back");
     let listed = system.processes().unwrap();
     assert!(listed.contains(&stat), "{stat:?}");
@@ -232,28 +232,35 @@ fn only_npms_name_for_a_retired_folder_is_one() {
 }
 
 /// After `exec` a process is what it runs now, never what it ran before,
-/// also when the new program's file is already gone.
+/// also when the new program's file is already gone and has the same name.
 #[test]
 fn a_program_run_by_exec_replaces_the_path() {
     let dir = tempfile::tempdir().unwrap();
-    let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+    let first = dir.path().join("agent");
     crate::foreground::native_tests::copy_program("/bin/bash", &first);
-    crate::foreground::native_tests::copy_program("/bin/bash", &second);
-    let then = format!(
-        "echo; read -r go; exec '{}' -c '{WAITING}'",
-        second.display()
-    );
-    for gone in [false, true] {
+    fs::create_dir(dir.path().join("other")).unwrap();
+    for (name, gone) in [("second", false), ("second", true), ("other/agent", true)] {
+        let second = dir.path().join(name);
+        crate::foreground::native_tests::copy_program("/bin/bash", &second);
+        let then = format!(
+            "echo; read -r go; exec '{}' -c '{WAITING}'",
+            second.display()
+        );
         let system = Libproc::default();
         let mut child = started(&first, &then);
-        assert!(system.executable(child.id()).unwrap().ends_with("/first"));
+        let path = system.executable(child.id()).unwrap();
+        assert!(path.ends_with("/agent"), "{path}");
         std::io::Write::write_all(child.stdin.as_mut().unwrap(), b"\n").unwrap();
         told(&mut child);
         if gone {
             fs::remove_file(&second).unwrap();
-            assert_eq!(system.executable(child.id()), Err(Refused::Failed));
+            assert_eq!(
+                system.executable(child.id()),
+                Err(Refused::Failed),
+                "{name}"
+            );
         } else {
-            assert!(system.executable(child.id()).unwrap().ends_with("/second"));
+            assert!(system.executable(child.id()).unwrap().ends_with(name));
         }
         end(&mut child);
     }

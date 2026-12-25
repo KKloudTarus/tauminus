@@ -613,7 +613,9 @@ mod native {
     /// a fresh pane at once and behind a one-second `sleep`, then left with
     /// Ctrl+C; its `--help` must never be a run. A product whose Linux
     /// process carries no evidence the catalog accepts must never be a run
-    /// either. Needs the CLIs on `PATH` and `TAUMINUS_NATIVE_AGENTS=1`;
+    /// either; which those are on macOS, where Homebrew's folders are
+    /// evidence, is not measured yet (#1130). Needs the CLIs on `PATH` and
+    /// `TAUMINUS_NATIVE_AGENTS=1`;
     /// `TAUMINUS_PRODUCTS` limits the ids. Sends no prompt.
     #[tokio::test]
     #[ignore = "runs the installed agent CLIs; set TAUMINUS_NATIVE_AGENTS=1"]
@@ -622,7 +624,7 @@ mod native {
         reason = "the measurements are the output, read with --nocapture"
     )]
     async fn every_expansion_product_is_found_and_its_exit_seen() {
-        // (command, id, found on Linux; not measured on macOS yet)
+        // (command, id, found on Linux)
         const PRODUCTS: [(&str, &str, bool); 16] = [
             ("hermes", "hermes", false),
             ("pi", "pi", false),
@@ -651,6 +653,10 @@ mod native {
                 .as_deref()
                 .is_some_and(|ids| !ids.split(',').any(|id| id == cli))
             {
+                continue;
+            }
+            if !found && cfg!(target_os = "macos") {
+                println!("PRODUCT {cli}: no expectation on macOS yet");
                 continue;
             }
             if !found {

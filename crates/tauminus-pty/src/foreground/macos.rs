@@ -280,11 +280,24 @@ pub(super) fn process_records(which: &[libc::c_int]) -> Option<Vec<u8>> {
 }
 
 /// The process's arguments, NUL-terminated from `argv[0]`, as Linux's `cmdline` has them.
+pub(super) fn arguments(pid: i32) -> Option<Vec<u8>> {
+    argv(&procargs(pid)?).map(<[u8]>::to_vec)
+}
+
+/// The path the process's program was started by, as `exec` was given it:
+/// the kernel keeps it when the file goes. `None` for another user's process.
+pub(super) fn started_by(pid: i32) -> Option<Vec<u8>> {
+    let procargs = procargs(pid)?;
+    let path = procargs.get(4..)?.split(|&b| b == 0).next()?;
+    (!path.is_empty()).then(|| path.to_vec())
+}
+
+/// The kernel's `KERN_PROCARGS2` answer, whose shape [`argv`] says.
 #[expect(
     unsafe_code,
     reason = "sysctl has no safe wrapper in nix; each call writes into an owned value of the given size"
 )]
-pub(super) fn arguments(pid: i32) -> Option<Vec<u8>> {
+fn procargs(pid: i32) -> Option<Vec<u8>> {
     let mut most: libc::c_int = 0;
     let mut size = size_of::<libc::c_int>();
     let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
@@ -320,7 +333,7 @@ pub(super) fn arguments(pid: i32) -> Option<Vec<u8>> {
         return None;
     }
     buffer.truncate(size);
-    argv(&buffer).map(<[u8]>::to_vec)
+    Some(buffer)
 }
 
 /// `KERN_PROCARGS2` holds `argc`, the executable path, NUL padding up to the

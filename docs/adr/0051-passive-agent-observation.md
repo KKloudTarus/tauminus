@@ -491,9 +491,9 @@ macOS runs the Linux rules (`foreground/group.rs`) over its own calls
 - **The executable** comes from `proc_pidpath`, which has no answer once
   the file is gone, as after `npm update` or `brew upgrade` under a running
   agent. The adapter keeps the path it read before, also
-  while npm renames the folder to delete it, until the process runs a
-  program of another short name. A file gone before the first read is a
-  failed read, never an exit.
+  while npm renames the folder to delete it, until the process runs another
+  program: the kernel still has the path that one was started by. A file
+  gone before the first read is a failed read, never an exit.
 - **A parent may read as younger than its child**: start times are the
   clock's, which can be set back. So macOS does not take that for a reused
   id, as Linux does; its list comes from one call, too short for an id to
