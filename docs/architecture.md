@@ -1041,7 +1041,7 @@ root, what a read means for the pane's run, and when to stop. Only local
 panes ever have `ForegroundWatch`: one the observer or the managed path
 claims drops it, and a local pane the observer does not claim keeps it (a
 stream with no probe root, such as a WSL shell, and every pane on a host
-whose probe is unsupported, macOS until #1052). Remote panes have neither.
+whose probe is unsupported). Remote panes have neither.
 
 ### Concurrency
 

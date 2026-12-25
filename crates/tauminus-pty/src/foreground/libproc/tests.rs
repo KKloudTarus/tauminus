@@ -1,0 +1,388 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Against this machine's own processes and kqueues.
+
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use super::*;
+
+fn sleeper() -> Child {
+    Command::new("sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .spawn()
+        .expect("sleep runs")
+}
+
+/// A copy of bash at `program`, once it runs its script: macOS ends a
+/// program whose file is deleted while it is still starting. It ends when
+/// its input does.
+fn started(program: &Path, script: &str) -> Child {
+    let mut child = Command::new(program)
+        .args(["-c", script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    told(&mut child);
+    child
+}
+
+/// Waits for a line from `child`.
+fn told(child: &mut Child) {
+    let mut byte = [0];
+    let output = child.stdout.as_mut().unwrap();
+    std::io::Read::read_exact(output, &mut byte).unwrap();
+}
+
+/// Says that it runs, then waits.
+const WAITING: &str = "echo; read -r x";
+
+fn identity_of(child: &Child) -> ProcessIdentity {
+    let stat = read_stat(child.id()).expect("the child is readable");
+    ProcessIdentity::new(child.id(), stat.start)
+}
+
+/// Waits up to two seconds for `done` to hold.
+fn eventually(done: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if done() {
+            return true;
+        }
+        pause(Duration::from_millis(5));
+    }
+    done()
+}
+
+#[expect(clippy::disallowed_methods, reason = "a test thread waits")]
+fn pause(time: Duration) {
+    std::thread::sleep(time);
+}
+
+fn counted(fired: &Arc<AtomicUsize>) -> ExitCallback {
+    let count = Arc::clone(fired);
+    Box::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    })
+}
+
+fn end(child: &mut Child) {
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[test]
+fn a_process_reads_its_stat_executable_and_arguments() {
+    let system = Libproc::default();
+    let mut child = sleeper();
+    let stat = system.stat(child.id()).unwrap();
+    assert_eq!(stat.pid, child.id());
+    assert_eq!(stat.parent, std::process::id());
+    let record = read_record(child.id()).unwrap();
+    assert!(short_name(&record).unwrap().starts_with(b"sleep\0"));
+    assert_eq!(system.executable(child.id()).unwrap(), "/bin/sleep");
+    assert_eq!(system.arguments(child.id()).unwrap(), ["sleep", "30"]);
+    assert!(!system.starts_in_order(), "the clock can be set back");
+    let listed = system.processes().unwrap();
+    assert!(listed.contains(&stat), "{stat:?}");
+    end(&mut child);
+    assert_eq!(system.stat(child.id()), Err(Refused::Gone));
+    assert_eq!(system.executable(child.id()), Err(Refused::Gone));
+    assert_eq!(system.arguments(child.id()), Err(Refused::Gone));
+}
+
+/// The record's offsets, against what libproc says of the same processes.
+#[test]
+fn a_record_has_the_fields_libproc_reports() {
+    let mut child = sleeper();
+    for pid in [std::process::id(), child.id()] {
+        let stat = read_stat(pid).unwrap();
+        let (group, foreground, tty, started) = macos::facts(pid.cast_signed()).unwrap();
+        assert_eq!(stat.group.cast_unsigned(), group);
+        assert_eq!(stat.start, started.0 * 1_000_000 + started.1);
+        if stat.tty == 0 {
+            assert_eq!(tty, u32::MAX);
+        } else {
+            assert_eq!(stat.tty.cast_unsigned(), tty);
+            assert_eq!(stat.foreground.cast_unsigned(), foreground);
+        }
+    }
+    end(&mut child);
+}
+
+#[test]
+fn malformed_records_and_zombies_are_no_process() {
+    let good =
+        macos::process_records(&[libc::KERN_PROC_PID, std::process::id().cast_signed()]).unwrap();
+    assert_eq!(good.len(), RECORD);
+    assert!(parse(&good).is_some());
+    assert_eq!(parse(&good[..RECORD - 1]), None);
+    assert_eq!(parse(&[]), None);
+    let mut zombie = good.clone();
+    zombie[STATE] = u8::try_from(libc::SZOMB).unwrap();
+    assert_eq!(parse(&zombie), None);
+    let mut stopped = good;
+    stopped[STATE] = u8::try_from(libc::SSTOP).unwrap();
+    assert!(parse(&stopped).unwrap().stopped);
+}
+
+/// launchd is root's: listed, as a `sudo` in a job must be, and its
+/// arguments refused rather than missing.
+#[test]
+fn another_users_process_is_listed_and_its_arguments_are_denied() {
+    let system = Libproc::default();
+    assert!(system.processes().unwrap().iter().any(|p| p.pid == 1));
+    assert_eq!(system.executable(1).unwrap(), "/sbin/launchd");
+    if macos::readable(1) == Err(Errno::EPERM) {
+        assert_eq!(system.arguments(1), Err(Refused::Denied));
+    }
+}
+
+#[test]
+fn a_program_whose_file_is_gone_keeps_the_path_it_had() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("agent");
+    crate::foreground::native_tests::copy_program("/bin/bash", &program);
+    let mut child = started(&program, WAITING);
+    let system = Libproc::default();
+    let path = system.executable(child.id()).unwrap();
+    assert!(path.ends_with("/agent"), "{path}");
+    fs::remove_file(&program).unwrap();
+    assert_eq!(system.executable(child.id()).unwrap(), path);
+    // Never read before its file went: unknown, and not taken for an exit.
+    assert_eq!(
+        Libproc::default().executable(child.id()),
+        Err(Refused::Failed)
+    );
+    end(&mut child);
+    system.processes().unwrap();
+    assert!(system.paths.lock().unwrap().is_empty());
+}
+
+/// npm renames a package's folder, then deletes it or, when the update
+/// fails, puts it back, while its program runs.
+#[test]
+fn a_program_npm_retires_keeps_the_path_it_had() {
+    let dir = tempfile::tempdir().unwrap();
+    let (package, retired) = (dir.path().join("agent"), dir.path().join(".agent-Ab3dE9xY"));
+    fs::create_dir(&package).unwrap();
+    crate::foreground::native_tests::copy_program("/bin/bash", &package.join("run"));
+    let mut child = started(&package.join("run"), WAITING);
+    let system = Libproc::default();
+    let path = system.executable(child.id()).unwrap();
+    assert!(path.ends_with("/agent/run"), "{path}");
+    fs::rename(&package, &retired).unwrap();
+    assert_eq!(system.executable(child.id()).unwrap(), path);
+    // First read while renamed: the restored name replaces that one.
+    let late = Libproc::default();
+    assert_ne!(late.executable(child.id()).unwrap(), path);
+    fs::rename(&retired, &package).unwrap();
+    assert_eq!(late.executable(child.id()).unwrap(), path);
+    fs::rename(&package, &retired).unwrap();
+    assert_eq!(system.executable(child.id()).unwrap(), path);
+    fs::remove_dir_all(&retired).unwrap();
+    assert_eq!(system.executable(child.id()).unwrap(), path);
+    end(&mut child);
+}
+
+/// The file at the program's path was replaced, and the program ran it: a
+/// later rename is of the new file.
+#[test]
+fn a_program_that_runs_its_own_update_is_still_known_when_retired() {
+    let dir = tempfile::tempdir().unwrap();
+    let (package, retired) = (dir.path().join("agent"), dir.path().join(".agent-Ab3dE9xY"));
+    let (program, update) = (package.join("run"), package.join("update"));
+    fs::create_dir(&package).unwrap();
+    crate::foreground::native_tests::copy_program("/bin/bash", &program);
+    crate::foreground::native_tests::copy_program("/bin/bash", &update);
+    let then = format!(
+        "echo; read -r go; exec '{}' -c '{WAITING}'",
+        program.display()
+    );
+    let mut child = started(&program, &then);
+    let system = Libproc::default();
+    let path = system.executable(child.id()).unwrap();
+    fs::rename(&update, &program).unwrap();
+    std::io::Write::write_all(child.stdin.as_mut().unwrap(), b"\n").unwrap();
+    told(&mut child);
+    assert_eq!(system.executable(child.id()).unwrap(), path);
+    fs::rename(&package, &retired).unwrap();
+    assert_eq!(system.executable(child.id()).unwrap(), path);
+    end(&mut child);
+}
+
+#[test]
+fn only_npms_name_for_a_retired_folder_is_one() {
+    assert!(retired(
+        "/lib/node_modules/@a/.claude-code-Ab3dE9xY/bin/claude.exe"
+    ));
+    for path in [
+        "/Users/me/.local/share/claude/versions/2.1.358",
+        "/Users/me/.oh-my-zsh/run",
+        "/lib/claude-code-Ab3dE9xY/run",
+        "/lib/.-Ab3dE9xY/run",
+        "",
+    ] {
+        assert!(!retired(path), "{path}");
+    }
+}
+
+/// After `exec` a process is what it runs now, never what it ran before,
+/// also when the new program's file is already gone.
+#[test]
+fn a_program_run_by_exec_replaces_the_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+    crate::foreground::native_tests::copy_program("/bin/bash", &first);
+    crate::foreground::native_tests::copy_program("/bin/bash", &second);
+    let then = format!(
+        "echo; read -r go; exec '{}' -c '{WAITING}'",
+        second.display()
+    );
+    for gone in [false, true] {
+        let system = Libproc::default();
+        let mut child = started(&first, &then);
+        assert!(system.executable(child.id()).unwrap().ends_with("/first"));
+        std::io::Write::write_all(child.stdin.as_mut().unwrap(), b"\n").unwrap();
+        told(&mut child);
+        if gone {
+            fs::remove_file(&second).unwrap();
+            assert_eq!(system.executable(child.id()), Err(Refused::Failed));
+        } else {
+            assert!(system.executable(child.id()).unwrap().ends_with("/second"));
+        }
+        end(&mut child);
+    }
+}
+
+#[test]
+fn a_relative_script_resolves_from_the_process_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = fs::canonicalize(dir.path()).unwrap();
+    fs::write(real.join("cli.js"), "").unwrap();
+    std::os::unix::fs::symlink("cli.js", real.join("agent")).unwrap();
+    let mut child = Command::new("sleep")
+        .arg("30")
+        .current_dir(&real)
+        .spawn()
+        .unwrap();
+    let system = Libproc::default();
+    let script = real.join("cli.js").display().to_string();
+    assert_eq!(
+        system.resolve(child.id(), "agent").as_deref(),
+        Some(script.as_str())
+    );
+    assert_eq!(system.resolve(child.id(), "missing"), None);
+    end(&mut child);
+    assert_eq!(system.resolve(child.id(), "agent"), None);
+}
+
+#[test]
+fn arguments_split_on_nul_and_keep_empty_ones() {
+    assert_eq!(split(b"claude\0--resume\0"), ["claude", "--resume"]);
+    assert_eq!(split(b"a\0\0b\0"), ["a", "", "b"]);
+    assert_eq!(split(b""), Vec::<String>::new());
+}
+
+#[test]
+fn the_exit_wait_fires_once_when_the_process_ends() {
+    let mut child = sleeper();
+    let fired = Arc::new(AtomicUsize::new(0));
+    let watch = Libproc::default()
+        .watch(identity_of(&child), counted(&fired))
+        .unwrap();
+    assert_eq!(fired.load(Ordering::SeqCst), 0);
+    // Not reaped yet: the exit counts, not the reaping.
+    child.kill().unwrap();
+    assert!(eventually(|| fired.load(Ordering::SeqCst) == 1));
+    child.wait().unwrap();
+    drop(watch);
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_wait_dropped_before_the_exit_never_fires() {
+    let mut child = sleeper();
+    let fired = Arc::new(AtomicUsize::new(0));
+    let watch = Libproc::default()
+        .watch(identity_of(&child), counted(&fired))
+        .unwrap();
+    drop(watch);
+    end(&mut child);
+    assert!(!eventually(|| fired.load(Ordering::SeqCst) != 0));
+}
+
+/// The callback takes a while, so a drop that did not wait for it would
+/// return with it still running.
+#[test]
+fn no_callback_runs_once_a_racing_drop_returns() {
+    let running = Arc::new(AtomicUsize::new(0));
+    let fired = Arc::new(AtomicUsize::new(0));
+    for turn in 0..40 {
+        let mut child = sleeper();
+        let (now, count) = (Arc::clone(&running), Arc::clone(&fired));
+        let slow = Box::new(move || {
+            now.fetch_add(1, Ordering::SeqCst);
+            count.fetch_add(1, Ordering::SeqCst);
+            pause(Duration::from_millis(5));
+            now.fetch_sub(1, Ordering::SeqCst);
+        });
+        let watch = Libproc::default().watch(identity_of(&child), slow).unwrap();
+        let before = fired.load(Ordering::SeqCst);
+        child.kill().unwrap();
+        // Some drops come before the exit is told, some during the callback.
+        pause(Duration::from_micros(100 * (turn % 10)));
+        drop(watch);
+        assert_eq!(running.load(Ordering::SeqCst), 0);
+        let after = fired.load(Ordering::SeqCst);
+        assert!(after - before <= 1);
+        child.wait().unwrap();
+        assert_eq!(fired.load(Ordering::SeqCst), after);
+    }
+}
+
+/// A drop whose cancel fails cannot join the thread, and still silences it.
+#[test]
+fn a_drop_that_cannot_cancel_leaves_nothing_to_call() {
+    let mut child = sleeper();
+    let fired = Arc::new(AtomicUsize::new(0));
+    let watch = KqueueWatch::start(identity_of(&child), counted(&fired)).unwrap();
+    let remove = KEvent::new(
+        CANCEL,
+        EventFilter::EVFILT_USER,
+        EventFlag::EV_DELETE,
+        FilterFlag::empty(),
+        0,
+        0,
+    );
+    watch.queue.kevent(&[remove], &mut [], None).unwrap();
+    drop(watch);
+    end(&mut child);
+    assert!(!eventually(|| fired.load(Ordering::SeqCst) != 0));
+}
+
+#[test]
+fn a_gone_reused_or_zombie_process_cannot_be_watched() {
+    let system = Libproc::default();
+    let mut child = sleeper();
+    let identity = identity_of(&child);
+    let gone = |identity| {
+        matches!(
+            system.watch(identity, Box::new(|| {})),
+            Err(ExitWatchError::Gone)
+        )
+    };
+    assert!(gone(ProcessIdentity::new(
+        identity.pid(),
+        identity.started() + 1
+    )));
+    child.kill().unwrap();
+    assert!(eventually(|| read_stat(child.id()) == Err(Refused::Gone)));
+    assert!(gone(identity), "a zombie");
+    child.wait().unwrap();
+    assert!(gone(identity), "reaped");
+}

@@ -1,12 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The passive observer's process adapter for Linux (ADR 0051, #1051):
-//! which agent CLI runs in front of a local shell, and when it exits.
+//! The passive observer's process adapter for Linux and macOS (ADR 0051,
+//! #1051, #1052): which agent CLI runs in front of a local shell, and when
+//! it exits.
 //!
 //! The rules here do no I/O. They read the system through [`ProcFs`], which
-//! `super::linux` implements over `/proc` and pidfds, and which tests
-//! replace with a fixed process table.
+//! `super::linux` implements over `/proc` and pidfds and `super::libproc`
+//! over sysctl, libproc and kqueue, and which tests replace with a fixed
+//! process table. The text below names Linux's sources.
 //!
 //! # A read
 //!
@@ -21,7 +23,8 @@
 //!
 //! A member is an agent only by evidence beyond its name: its executable
 //! is where the catalog says a vendor's installer or package puts the
-//! product's native binary, or Node runs a catalog script that is the session. A one-shot
+//! product's native binary, or the command in the product's own Homebrew
+//! folder, or Node runs a catalog script that is the session. A one-shot
 //! invocation is another process. Exactly one agent, with every other
 //! member running below it (its tools) or a wrapper it runs below (a shell
 //! script, Node starting Codex), is a [`ForegroundRead::Candidate`]. Any
@@ -48,6 +51,7 @@ use tauminus_app::ports::{
     ExitCallback, ExitWatch, ExitWatchError, ForegroundProbe, ForegroundRead, ObserverCapability,
     ProbeRoot, ProcessIdentity, ReadFailure, Unavailable,
 };
+use tauminus_domain::agent_inventory::homebrew_program;
 use tauminus_domain::agent_product::evidence;
 use tauminus_domain::agent_product::{AgentProduct, EntryKind, by_entry_point};
 
@@ -57,7 +61,8 @@ use super::roots::{RootLease, Roots, Shell};
 /// How many processes one root's read may inspect.
 const MAX_INSPECTED: usize = 32;
 
-/// One process's `/proc/<pid>/stat`, the fields a read uses.
+/// One process's `/proc/<pid>/stat` or its macOS record, the fields a read
+/// uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Stat {
     pub pid: u32,
@@ -71,14 +76,15 @@ pub(crate) struct Stat {
     pub foreground: i32,
     /// State `T` or `t`: stopped by a signal or a tracer.
     pub stopped: bool,
-    /// Its start time after boot, in clock ticks: with the pid, it
-    /// survives pid reuse.
+    /// Its start time, in clock ticks after boot on Linux and microseconds
+    /// of the clock on macOS: with the pid, it survives pid reuse.
     pub start: u64,
 }
 
 impl Stat {
-    /// Parses a `/proc/<pid>/stat` line. The command name may hold spaces
+    /// Parses a Linux `/proc/<pid>/stat` line. The command name may hold spaces
     /// and parentheses, so the fields start after the last `)`.
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn parse(line: &str) -> Option<Self> {
         let (head, rest) = line.rsplit_once(") ")?;
         let pid = head.split_once(" (")?.0.trim().parse().ok()?;
@@ -119,6 +125,13 @@ pub(crate) trait ProcFs: Send + Sync + 'static {
     /// Every process's stat, from one pass. `None` when `/proc` could not
     /// be listed.
     fn processes(&self) -> Option<Vec<Stat>>;
+
+    /// Whether a later start always reads as a later time. Linux counts from
+    /// boot; macOS reads the clock, which may be set back between a parent's
+    /// start and its child's.
+    fn starts_in_order(&self) -> bool {
+        true
+    }
 
     /// One process's stat, read now.
     fn stat(&self, pid: u32) -> Result<Stat, Refused>;
@@ -297,7 +310,7 @@ impl<P: ProcFs> ForegroundProbe for GroupProbe<P> {
                 })
                 .collect();
         };
-        let table = Table::new(list);
+        let table = Table::new(list, self.fs.starts_in_order());
         shells
             .into_iter()
             .map(|shell| match shell {
@@ -319,11 +332,14 @@ impl<P: ProcFs> ForegroundProbe for GroupProbe<P> {
 /// One `/proc` pass, indexed by pid once per batch.
 struct Table {
     by_pid: HashMap<u32, Stat>,
+    /// [`ProcFs::starts_in_order`].
+    in_order: bool,
 }
 
 impl Table {
-    fn new(list: Vec<Stat>) -> Self {
+    fn new(list: Vec<Stat>, in_order: bool) -> Self {
         Self {
+            in_order,
             by_pid: list.into_iter().map(|stat| (stat.pid, stat)).collect(),
         }
     }
@@ -340,7 +356,8 @@ impl Table {
     }
 
     /// `pid`'s parents, nearest first, as far as the table goes. A parent
-    /// that started after its child is a reused id, where the chain stops.
+    /// that started after its child is a reused id, where the chain stops,
+    /// if start times tell the order at all.
     fn ancestors(&self, pid: u32) -> Vec<u32> {
         let mut chain = Vec::new();
         let mut at = self.by_pid.get(&pid);
@@ -348,7 +365,7 @@ impl Table {
             let Some(parent) = self.by_pid.get(&child.parent) else {
                 break;
             };
-            if parent.start > child.start || chain.contains(&parent.pid) {
+            if (self.in_order && parent.start > child.start) || chain.contains(&parent.pid) {
                 break;
             }
             chain.push(parent.pid);
@@ -366,9 +383,10 @@ fn identify(
     resolve: impl FnOnce(&str) -> Option<String>,
 ) -> Result<Kind, Refused> {
     let name = executable.rsplit('/').next().unwrap_or_default();
-    // A catalog native entry point: a vendor installer's release or a
-    // package's binary.
-    let native = observed(by_entry_point(executable, EntryKind::Native));
+    // A catalog native entry point, a vendor installer's release or a
+    // package's binary, or the command of a Homebrew keg or cask.
+    let native =
+        observed(by_entry_point(executable, EntryKind::Native).chain(homebrew_program(executable)));
     if let Some((product, _)) = native {
         let arguments = arguments()?;
         return Ok(agent(product, arguments.get(1..).unwrap_or_default()));

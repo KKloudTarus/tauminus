@@ -6,17 +6,21 @@
 //! foreground group leader's executable and, for known interpreters only,
 //! its script entry point. Only the closed set of badge identifiers leaves here.
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(crate) mod group;
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 pub(crate) mod identity;
+#[cfg(target_os = "macos")]
+pub(crate) mod libproc;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod native_tests;
 #[cfg(any(windows, test))]
 pub(crate) mod probe;
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 pub(crate) mod roots;
 #[cfg(windows)]
 pub(crate) mod windows;
@@ -65,15 +69,20 @@ pub(crate) fn in_front(leader: Option<i32>, shell: Option<i32>) -> Foreground {
 
 /// Classifies a process by its resolved executable path. Claude Code's own
 /// installer runs a binary named after its version, reached through a
-/// `claude` symlink, so the name alone would miss it.
+/// `claude` symlink, and its npm package one named `claude.exe` on every
+/// system, so the name alone would miss them.
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn classify_executable<R: Read>(exe: &Path, cmdline: impl FnOnce() -> Option<R>) -> Foreground {
-    if native_claude(exe) {
+    if native_claude(exe) || exe.ends_with(NPM_CLAUDE) {
         return Foreground::Agent(ForegroundAgent::ClaudeCode);
     }
     let name = exe.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     classify(name, cmdline)
 }
+
+/// The binary of Claude Code's npm package from 2.1.113 on.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+const NPM_CLAUDE: &str = "node_modules/@anthropic-ai/claude-code/bin/claude.exe";
 
 /// `~/.local/share/claude/versions/<version>`, where the native installer
 /// keeps each release.
@@ -133,8 +142,9 @@ fn classify<R: Read>(name: &str, cmdline: impl FnOnce() -> Option<R>) -> Foregro
     if let Some(found) = agent(name) {
         return Foreground::Agent(found);
     }
-    let python = name == "python"
-        || name == "python3"
+    // A framework build of Python on macOS runs as
+    // `Python.app/Contents/MacOS/Python`.
+    let python = matches!(name, "python" | "python3" | "Python")
         || name
             .strip_prefix("python3.")
             .is_some_and(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()));
@@ -385,6 +395,7 @@ mod tests {
             "/Users/test/.local/share/claude/versions/2.1.354",
             "/home/test/.local/share/claude/versions/10.0.1",
             "/usr/local/bin/claude",
+            "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe",
         ] {
             assert_eq!(classify_executable(Path::new(exe), none), claude, "{exe}");
         }
@@ -395,6 +406,7 @@ mod tests {
             "/Users/test/.local/share/other/versions/2.1.354",
             "/Users/test/claude/versions/2.1.354",
             "/opt/bin/2.1.354",
+            "/opt/bin/claude.exe",
         ] {
             assert_eq!(
                 classify_executable(Path::new(exe), none),
@@ -434,6 +446,7 @@ mod tests {
             ),
             ("bun", "bun\0/home/test/.local/bin/omp\0", "omp"),
             ("python3.12", "python\0/test/venv/bin/hermes\0", "hermes"),
+            ("Python", "python\0/test/venv/bin/hermes\0", "hermes"),
         ] {
             assert_eq!(
                 classify(exe, || Some(argv.as_bytes())),

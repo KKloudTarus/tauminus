@@ -57,8 +57,8 @@ use crate::ipc::{CommandError, ErrorCode, SessionHandle};
 
 /// The observer's composition switch (ADR 0051): a constant, never a
 /// setting. Passive since the producer was measured on real panes on
-/// Windows and Linux (#1050, #1051). A host whose probe is unsupported, as
-/// macOS still is (#1052), claims its panes for the legacy path.
+/// Windows, Linux and macOS (#1050, #1051, #1052). A host whose probe is
+/// unsupported claims its panes for the legacy path.
 pub(crate) const OBSERVER_MODE: ObserverMode = ObserverMode::Passive;
 
 /// Starts the producer on this machine's probe when the switch is on:
