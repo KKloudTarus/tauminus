@@ -20,3 +20,12 @@ source = "install.sh, ~/.hermes"
 inventory = { outcome = "blocked", detail = "not run on Linux: the host check runs in the desktop app, which this measurement did not start (#1130)" }
 presence = { outcome = "unsupported", detail = "never a run on Linux: it runs as python3 -I -c with an inline launcher, which names no entry point the catalog can verify (#1130)" }
 activity = { outcome = "blocked", detail = "no activity source has passed the shared checks yet (#1047, #1050); shown as Unknown" }
+
+[[run]]
+os = "Ubuntu 24.04 LTS on WSL2, Linux 6.18.58.1"
+date = "2026-12-25"
+version = "Hermes Agent v1.1.1"
+source = "install.sh, ~/.hermes"
+inventory = { outcome = "blocked", detail = "not run yet: a test now runs the host check without the desktop app (the_installed_agent_clis, #1130), and its run on this install is still to come" }
+presence = { outcome = "blocked", detail = "not measured in a pane yet (#1130). Seen in /proc on this install, with no prompt sent: ~/.local/bin/hermes execs ~/.hermes/tools/python-<release>/bin/python3 -I -c with the launcher as inline code, which imports hermes_cli.main; the adapter now asks for both" }
+activity = { outcome = "blocked", detail = "no status report from start to Ctrl+C with no prompt sent in 45 s, which ended on its question about sharing usage data" }
