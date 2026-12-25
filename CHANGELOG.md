@@ -30,6 +30,11 @@ and this project adheres to
 - Tauminus now shows an agent CLI started from `pwsh` in a local terminal on
   Linux. An agent inside a background job of that shell is not shown
   ([#1152](https://github.com/KKloudTarus/tauminus/issues/1152)).
+- On Windows, Tauminus now shows Codex installed by its own installer, and an
+  agent CLI started from Nushell or through a launcher of the same name. An
+  agent opened in a window of its own (`Start-Process`) no longer marks the
+  pane it was started from
+  ([#1154](https://github.com/KKloudTarus/tauminus/issues/1154)).
 - Closing an SSH, Mosh or Telnet tab says that the connection ends and the
   remote process is unverified, instead of promising that the process ends
   ([#1159](https://github.com/KKloudTarus/tauminus/issues/1159)).

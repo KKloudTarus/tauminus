@@ -60,6 +60,8 @@ pub(super) static EVIDENCE: Evidence = Evidence {
                 "models",
             ],
             values: &[],
+            takes_value: &["-i", "--prompt-interactive"],
+            switches: "",
             prompt: Prompt::Interactive,
         },
         signer: None,
