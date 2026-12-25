@@ -1588,6 +1588,15 @@ impl Pump {
         }
     }
 
+    /// How long a session that is closed may take to end.
+    fn closing_wait(&self) -> Duration {
+        if self.control.last_wait.load(Ordering::Acquire) {
+            RELEASE_WAIT
+        } else {
+            self.close_grace
+        }
+    }
+
     /// Runs until the stream ends, and says how it did.
     async fn run(&mut self) -> SessionEnd {
         // One timer, re-armed with `reset`, instead of a new future per loop.
@@ -1610,12 +1619,7 @@ impl Pump {
                     self.closing = true;
                     self.awaiting_tap = false;
                     self.terminator.terminate();
-                    let wait = if self.control.last_wait.load(Ordering::Acquire) {
-                        RELEASE_WAIT
-                    } else {
-                        self.close_grace
-                    };
-                    grace.as_mut().reset(Instant::now() + wait);
+                    grace.as_mut().reset(Instant::now() + self.closing_wait());
                     Step::Continue
                 }
                 () = self.control.agent_tap_set.notified(), if self.awaiting_tap => {
