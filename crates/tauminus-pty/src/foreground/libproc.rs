@@ -64,6 +64,14 @@ struct Image {
     started_by: Option<Vec<u8>>,
 }
 
+impl Image {
+    /// Whether this is surely the image `had` was: a path the kernel did not
+    /// give says nothing.
+    fn is_still(&self, had: &Self) -> bool {
+        self.started_by.is_some() && self == had
+    }
+}
+
 impl Program {
     /// The program now read at `path`. npm renames a package's folder
     /// before it deletes it: the same file under such a name is still the
@@ -131,7 +139,7 @@ impl ProcFs for Libproc {
             // which was never read.
             Err(Errno::ENOENT) => paths
                 .get(&process)
-                .filter(|program| program.image == image)
+                .filter(|program| image.is_still(&program.image))
                 .map(|program| program.path.clone())
                 .ok_or(Refused::Failed),
             Err(error) => Err(refused(error)),

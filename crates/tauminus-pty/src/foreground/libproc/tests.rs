@@ -216,6 +216,20 @@ fn a_program_that_runs_its_own_update_is_still_known_when_retired() {
 }
 
 #[test]
+fn an_image_is_the_same_only_with_a_known_and_equal_start() {
+    let image = |name: u8, started_by: Option<&str>| Image {
+        name: [name; NAME_LEN],
+        started_by: started_by.map(|path| path.as_bytes().to_vec()),
+    };
+    let had = image(1, Some("/a/codex"));
+    assert!(image(1, Some("/a/codex")).is_still(&had));
+    assert!(!image(1, Some("/b/codex")).is_still(&had));
+    assert!(!image(2, Some("/a/codex")).is_still(&had));
+    assert!(!image(1, None).is_still(&had));
+    assert!(!image(1, None).is_still(&image(1, None)));
+}
+
+#[test]
 fn only_npms_name_for_a_retired_folder_is_one() {
     assert!(retired(
         "/lib/node_modules/@a/.claude-code-Ab3dE9xY/bin/claude.exe"
