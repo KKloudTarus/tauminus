@@ -55,6 +55,10 @@ and this project adheres to
   ([#918](https://github.com/KKloudTarus/tauminus/pull/918)).
 - The Broadcast paused badge stays readable beside the pane controls
   ([#936](https://github.com/KKloudTarus/tauminus/pull/936)).
+- When the saved workspace file is damaged, Tauminus says so, keeps the file and
+  shows its folder until you dismiss the notice. If the file cannot be set
+  aside, it says why and offers to start empty, without deleting anything
+  ([#1168](https://github.com/KKloudTarus/tauminus/issues/1168)).
 
 ## [0.1.0] - 2026-12-13
 

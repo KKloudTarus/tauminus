@@ -565,7 +565,9 @@ storage for `tauminus.*` keys. [ADR 0042](adr/0042-device-state.md)
 O(log n), where rewriting a JSON file per layout change would be O(file size).
 It holds no secret and has no cipher. The schema version is in `user_version`.
 A newer version is refused in place, and a corrupt file moves to
-`state.db.broken-<time>` with a notice. `projects.json` and `settings.json` keep
+`state.db.broken-<time>` with a notice at each start until the user dismisses
+it. If the file cannot be used or set aside, the window says why. Where only the
+user can decide, it offers to start empty from the next launch. `projects.json` and `settings.json` keep
 the `hosts.json` pattern: versioned, atomic write, conflict check before each
 write. Device layout, seen marks, agent modes and session records stay on the device.
 
