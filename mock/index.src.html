@@ -1,0 +1,89 @@
+<!doctype html>
+<!-- SPDX-FileCopyrightText: 2026 Tauminus contributors -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent status mock</title>
+<style>
+:root{--bg:oklch(.985 .002 250);--rail:oklch(.965 .004 250);--pane:#fff;--elev:#fff;--text:oklch(.22 .015 250);--muted:oklch(.45 .015 250);--faint:oklch(.485 .015 250);--line:oklch(.89 .006 250);--hover:oklch(.25 .02 250/.055);--select:oklch(.94 .0168 255);--accent:oklch(.5 .14 255);
+--attention:#c01c28;--done:#0f766e;--working:#855800;--idle:#1f7a3a;--unknown:#5c6470;color-scheme:light}
+:root.dark{--bg:oklch(.145 0 0);--rail:oklch(.165 0 0);--pane:oklch(.18 0 0);--elev:oklch(.225 0 0);--text:oklch(.93 0 0);--muted:oklch(.7 0 0);--faint:oklch(.68 0 0);--line:oklch(.265 0 0);--hover:oklch(1 0 0/.055);--select:oklch(.255 0 0);--accent:oklch(.77 .07 250);
+--attention:#f38ba8;--done:#94e2d5;--working:#f9e2af;--idle:#a6e3a1;--unknown:#9aa1ad;color-scheme:dark}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:13px/1.45 "Geist Variable","Segoe UI",system-ui,sans-serif}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}button:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.page{display:grid;grid-template-columns:minmax(0,1fr) 380px;gap:20px;max-width:1360px;margin:0 auto;padding:20px}
+.app{display:grid;grid-template:32px 1fr 24px/44px 232px minmax(0,1fr);height:620px;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--pane);position:relative}
+.rail{grid-row:1/3;background:var(--rail);border-right:1px solid var(--line);display:flex;flex-direction:column;align-items:center;padding-top:8px}
+.railbtn{position:relative;width:32px;height:32px;border-radius:6px;display:grid;place-items:center;color:var(--muted)}.railbtn:hover{background:var(--hover)}
+.badge{position:absolute;top:0;right:-2px;min-width:15px;height:15px;padding:0 4px;border-radius:8px;background:var(--attention);color:var(--bg);font:600 10px/15px "JetBrains Mono Variable",ui-monospace,monospace;text-align:center}
+.side{grid-row:1/3;grid-column:2;background:var(--bg);border-right:1px solid var(--line);overflow:auto}
+.head{display:flex;align-items:center;height:32px;padding:0 10px;font:600 12px ui-monospace,monospace;letter-spacing:.06em;color:var(--faint);text-transform:uppercase}.head b{font-weight:400;margin-left:8px;letter-spacing:0}
+h3{display:flex;margin:0 4px;padding:4px 8px;font-size:12px;line-height:16px;font-weight:600}h3 span{margin-left:auto;font-weight:400;color:var(--faint)}
+.row{display:flex;align-items:center;gap:8px;width:calc(100% - 8px);min-height:42px;margin:0 4px;padding:0 8px;border-radius:5px;text-align:left;line-height:17px}.row:hover{background:var(--hover)}.row[aria-current=true]{background:var(--select)}
+.row img,.tab img{width:16px;height:16px;flex:none}.row .t{flex:1;min-width:0}.row .t *{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.row small{font-size:11px;color:var(--muted)}.row strong{font-weight:500}.row.unseen strong{font-weight:600}
+.ic{display:inline-grid;place-items:center;width:14px;height:14px;flex:none}.ic svg{width:12px;height:12px}.spin{animation:s 1s linear infinite}@keyframes s{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.spin{animation:none}}
+.tabs{grid-column:3;display:flex;background:var(--bg);border-bottom:1px solid var(--line);overflow:hidden}.tab{display:flex;align-items:center;gap:7px;padding:0 12px;border-right:1px solid var(--line);color:var(--muted);min-width:0;white-space:nowrap}.tab[aria-selected=true]{background:var(--pane);color:var(--text)}
+.term{grid-column:3;grid-row:2;padding:14px;font:12.5px/1.6 "JetBrains Mono Variable",ui-monospace,Consolas,monospace;overflow:auto;white-space:pre-wrap}.term em{color:var(--muted);font-style:normal}
+.bar{grid-column:1/4;display:flex;align-items:center;gap:12px;padding:0 12px;background:var(--rail);border-top:1px solid var(--line);font-size:11px;color:var(--muted)}.bar button{padding:0;display:inline-flex;gap:5px;align-items:center}
+.toast{position:absolute;right:12px;bottom:34px;width:270px;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--elev);box-shadow:0 6px 20px rgb(0 0 0/.18)}.toast b{display:block}.toast span{color:var(--muted);font-size:12px}.toast[hidden]{display:none}
+aside h1{font-size:18px;margin:0 0 4px}aside p{margin:0 0 12px;color:var(--muted)}.ctl{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}.ctl button,.ctl select{height:28px;padding:0 10px;border:1px solid var(--line);border-radius:6px;background:var(--elev);color:var(--text);font:inherit}.ctl button:hover{background:var(--hover)}
+ol{list-style:none;margin:0;padding:0;border-top:1px solid var(--line)}ol button{display:grid;grid-template-columns:46px 1fr;gap:2px 8px;width:100%;text-align:left;padding:6px 4px;border-bottom:1px solid var(--line)}ol button:hover{background:var(--hover)}ol .now{background:var(--select)}ol code{font:12px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}ol time{color:var(--muted);font:12px/1.5 ui-monospace,monospace}ol small{grid-column:2;color:var(--muted)}
+table{grid-column:1/-1;border-collapse:collapse;width:100%;margin-top:6px}th,td{text-align:left;padding:8px 10px 8px 0;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--muted);font-weight:500}td .ic{vertical-align:-2px;margin-right:7px}
+.phone .app{grid-template:44px 1fr 0/minmax(0,1fr);width:360px;margin:0 auto}.phone .rail,.phone .tabs,.phone .term,.phone .bar{display:none}.phone .side{grid-column:1;grid-row:1/3}.phone .row{min-height:56px}.phone .head{height:44px}.word{display:none;font-size:12px;color:var(--muted)}.phone .word{display:inline}.need{display:none}.phone .need{display:inline;margin-left:auto;text-transform:none;letter-spacing:0;color:var(--attention)}
+@media(max-width:1000px){.page{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:620px){.page{padding:12px}.app{grid-template-columns:0 150px minmax(0,1fr)}.rail{display:none}}
+</style></head><body><div class="page">
+<main class="app" aria-label="Tauminus window, mock"><nav class="rail"><button class="railbtn" id="rail"></button></nav>
+<section class="side" aria-label="Agents"><div class="head">Agents<b id="count"></b><span class="need" id="need"></span></div><div id="list"></div></section>
+<div class="tabs" role="tablist" id="tabs"></div><div class="term" id="term"></div>
+<div class="toast" id="toast" role="status" hidden></div>
+<footer class="bar"><span>This computer</span><button id="bar"></button></footer></main>
+<aside><h1>Agent status mock</h1><p>Replays what real CLIs reported through OSC 7501. Step with the buttons or pick a line. Click a row or a tab to view that agent.</p>
+<div class="ctl"><select id="rec" aria-label="Recording"></select><button id="prev">Back</button><button id="next">Next</button><button id="play">Play</button><button id="all">All states</button><button id="theme">Dark</button><button id="phone">Phone</button></div><ol id="steps"></ol></aside>
+<table><thead><tr><th>Status</th><th>Means</th><th>Notification</th></tr></thead><tbody id="legend"></tbody></table>
+</div><script>
+/*INLINE*/
+const $=(id)=>document.getElementById(id), LOGO=/*LOGOS*/;
+const svg=(body,cls="")=>`<svg viewBox="0 0 24 24" class="${cls}" fill="none" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+const DISC='<circle cx="12" cy="12" r="11" fill="currentColor"/>', RING='<circle cx="12" cy="12" r="7" stroke="currentColor"';
+const ICON={"Needs input":svg('<circle cx="12" cy="12" r="8" fill="currentColor"/>'),Failed:svg(DISC+'<path d="M8.5 8.5l7 7M15.5 8.5l-7 7" stroke="var(--bg)"/>'),Done:svg(DISC+'<path d="M7.5 12.5l3 3L16.5 9" stroke="var(--bg)"/>'),Working:svg('<path d="M12 4a8 8 0 1 1-8 8" stroke="currentColor"/>',"spin"),Idle:svg(RING+'/>'),Unknown:svg(RING+' stroke-dasharray="4 4.8"/>')};
+const icon=(s)=>`<span class="ic" role="img" title="${s.tip}" aria-label="${s.tip}" style="color:var(--${s.group})">${ICON[s.word]}</span>`;
+const AGENT=svg('<rect x="5" y="8" width="14" height="11" rx="3" stroke="currentColor" stroke-width="1.7"/><path d="M12 8V4M9 13h.01M15 13h.01" stroke="currentColor" stroke-width="1.7"/>'), ASK=svg('<path d="M4 5h16v11H9l-5 4z" stroke="currentColor" stroke-width="1.8"/>');
+let rec=0, at=0, all=false, viewing=1, runs=[], timer, toastTimer, last=new Map();
+const run=(cli,logo,name,sub,steps=[],extra)=>{const r=Object.assign(newRun(cli,extra),{logo,name,sub});steps.forEach((s)=>report(r,s));return r;};
+function build(){
+  const other=run("Claude Code","claude","Update the docs","Claude Code, found in terminal",[{state:"idle"}]);
+  if(all) return [run("Claude Code","claude","Create hello.txt","shop",[{state:"working"},{state:"blocked",kind:"permission"}]),run("Codex","codex","Fix the build","shop",[{state:"working"},{state:"error"}]),run("OpenCode","opencode","Ping 127.0.0.1 13 times","OpenCode, found in terminal",[{state:"working"},{state:"idle"}]),run("Claude Code","claude","Loopback ping test","Claude Code, found in terminal",[{state:"working"}]),run("Codex","codex","Release notes","Codex, found in terminal",[{state:"idle"}]),run("Aider","","aider","Aider, found in terminal",[],{noRules:true})];
+  const {cli,logo,steps}=RECORDINGS[rec], name=cli.replace(/ [\d.]+$/,"");
+  const main=run(name,logo,"Cart total",`${name}, found in terminal`);
+  steps.slice(0,at).forEach((s,i)=>{report(main,s.r); if(viewing===0&&i===at-1) view(main);});
+  return [main,other];
+}
+function draw(quiet){
+  runs=build(); if(viewing>=0&&runs[viewing]) view(runs[viewing]);
+  const shown=runs.map(displayStatus), n=attentionCount(runs);
+  $("count").textContent=runs.length; $("need").textContent=n?`${n} need${n===1?"s":""} attention`:"";
+  $("list").innerHTML=GROUPS.map((g)=>{const rows=runs.map((r,i)=>i).filter((i)=>shown[i].group===g.id);return rows.length?`<h3 style="color:var(--${g.id})">${g.heading}<span>${rows.length}</span></h3>`+rows.map((i)=>`<button class="row ${unseen(runs[i])?"unseen":""}" data-i="${i}" aria-current="${i===viewing}">${mark(runs[i])}<span class="t"><strong>${runs[i].name}</strong><small>${runs[i].sub}</small></span><span class="word">${shown[i].word}</span>${icon(shown[i])}</button>`).join(""):"";}).join("");
+  $("tabs").innerHTML=runs.slice(0,3).map((r,i)=>`<button class="tab" role="tab" aria-selected="${i===viewing}" data-i="${i}">${mark(r)}${r.name}${icon(shown[i])}</button>`).join("");
+  $("rail").innerHTML=AGENT+(n?`<span class="badge">${n}</span>`:""); $("rail").setAttribute("aria-label",`Agents, ${n} need attention`);
+  $("bar").innerHTML=`<span class="ic" style="color:${n?"var(--attention)":"inherit"}">${ASK}</span>${n} need${n===1?"s":""} attention`;
+  const v=runs[viewing]; $("term").innerHTML=v?`<em>${v.cli}, ${v.name}</em>\n\n`+text(displayStatus(v)):"<em>No agent in view</em>";
+  const s=shown[0], old=last.get("k"); last.set("k",s.word+runs[0].serial);
+  if(quiet||old===s.word+runs[0].serial||viewing===0||!["Needs input","Failed","Done"].includes(s.word)){clearTimeout(toastTimer);$("toast").hidden=true;}
+  else{clearTimeout(toastTimer);$("toast").hidden=true;toastTimer=setTimeout(()=>{$("toast").innerHTML=`<b>${runs[0].name}</b><span>${runs[0].cli}: ${s.tip}</span>`;$("toast").hidden=false;},s.word==="Done"?1500:0);}
+  $("steps").innerHTML=all?"":RECORDINGS[rec].steps.map((s,i)=>`<li><button class="${i===at-1?"now":""}" data-s="${i+1}"><time>${s.at.toFixed(1)}s</time><code>${Object.entries(s.r).map(([k,v])=>`${k}=${v}`).join(":")}</code><small>${s.note}</small></button></li>`).join("");
+}
+const mark=(r)=>r.logo?`<img alt="" src="${LOGO[r.logo]}">`:`<span class="ic" style="width:16px;height:16px;color:var(--muted)">${AGENT}</span>`;
+const text=(s)=>({"Needs input":"Run this command?\n  npm test\n\n&gt; 1. Yes\n  2. No",Working:"Running npm test…",Idle:"&gt; ",Done:"All tests pass.\n\n&gt; ",Failed:"The model request failed.\n\n&gt; ",Unknown:"<em>The CLI has not said what it is doing.</em>"})[s.word];
+const go=(n)=>{all=false;at=Math.max(0,Math.min(RECORDINGS[rec].steps.length,n));draw();}, stop=()=>{clearInterval(timer);timer=undefined;$("play").textContent="Play";};
+$("rec").innerHTML=RECORDINGS.map((r,i)=>`<option value="${i}">${r.cli}</option>`).join("");
+$("rec").onchange=(e)=>{rec=+e.target.value;stop();viewing=1;last.clear();go(1);};
+$("next").onclick=()=>{stop();go(at+1);};$("prev").onclick=()=>{stop();go(at-1);};
+$("play").onclick=()=>{if(timer)return stop();$("play").textContent="Pause";if(at>=RECORDINGS[rec].steps.length)go(1);timer=setInterval(()=>{at>=RECORDINGS[rec].steps.length?stop():go(at+1);},2200);};
+$("all").onclick=()=>{stop();all=true;viewing=-1;draw(true);};
+$("theme").onclick=(e)=>{e.target.textContent=document.documentElement.classList.toggle("dark")?"Light":"Dark";};
+$("phone").onclick=(e)=>{e.target.textContent=document.querySelector(".page").classList.toggle("phone")?"Desktop":"Phone";};
+document.addEventListener("click",(e)=>{const row=e.target.closest("[data-i]"),s=e.target.closest("[data-s]");if(row){viewing=+row.dataset.i;draw(true);}if(s){stop();go(+s.dataset.s);}});
+const M={"Needs input":["The agent stopped and waits for you: permission, question or sign-in","At once"],Failed:["The last turn failed or stopped unexpectedly, and you have not looked","At once"],Done:["The last turn ended and you have not looked. Viewing the pane makes it Idle","After 1.5 s, so a turn that goes on sends none"],Working:["A turn runs. Starting and cancelling count too","None"],Idle:["Ready, and you have seen the last result","None"],Unknown:["The CLI runs but nothing says what it does","None"]};
+$("legend").innerHTML=Object.entries(M).map(([w,[a,b]])=>`<tr><td style="white-space:nowrap">${icon({word:w,tip:w,group:{"Needs input":"attention",Failed:"attention"}[w]??w.toLowerCase()})}${w}</td><td>${a}</td><td>${b}</td></tr>`).join("");
+const q=new URLSearchParams(location.search);if(q.has("dark"))$("theme").click();if(q.has("phone"))$("phone").click();q.has("step")?(rec=+(q.get("rec")??0),$("rec").value=rec,go(+q.get("step"))):$("all").click();
+</script></body></html>

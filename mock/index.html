@@ -1,0 +1,208 @@
+<!doctype html>
+<!-- SPDX-FileCopyrightText: 2026 Tauminus contributors -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent status mock</title>
+<style>
+:root{--bg:oklch(.985 .002 250);--rail:oklch(.965 .004 250);--pane:#fff;--elev:#fff;--text:oklch(.22 .015 250);--muted:oklch(.45 .015 250);--faint:oklch(.485 .015 250);--line:oklch(.89 .006 250);--hover:oklch(.25 .02 250/.055);--select:oklch(.94 .0168 255);--accent:oklch(.5 .14 255);
+--attention:#c01c28;--done:#0f766e;--working:#855800;--idle:#1f7a3a;--unknown:#5c6470;color-scheme:light}
+:root.dark{--bg:oklch(.145 0 0);--rail:oklch(.165 0 0);--pane:oklch(.18 0 0);--elev:oklch(.225 0 0);--text:oklch(.93 0 0);--muted:oklch(.7 0 0);--faint:oklch(.68 0 0);--line:oklch(.265 0 0);--hover:oklch(1 0 0/.055);--select:oklch(.255 0 0);--accent:oklch(.77 .07 250);
+--attention:#f38ba8;--done:#94e2d5;--working:#f9e2af;--idle:#a6e3a1;--unknown:#9aa1ad;color-scheme:dark}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:13px/1.45 "Geist Variable","Segoe UI",system-ui,sans-serif}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}button:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.page{display:grid;grid-template-columns:minmax(0,1fr) 380px;gap:20px;max-width:1360px;margin:0 auto;padding:20px}
+.app{display:grid;grid-template:32px 1fr 24px/44px 232px minmax(0,1fr);height:620px;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--pane);position:relative}
+.rail{grid-row:1/3;background:var(--rail);border-right:1px solid var(--line);display:flex;flex-direction:column;align-items:center;padding-top:8px}
+.railbtn{position:relative;width:32px;height:32px;border-radius:6px;display:grid;place-items:center;color:var(--muted)}.railbtn:hover{background:var(--hover)}
+.badge{position:absolute;top:0;right:-2px;min-width:15px;height:15px;padding:0 4px;border-radius:8px;background:var(--attention);color:var(--bg);font:600 10px/15px "JetBrains Mono Variable",ui-monospace,monospace;text-align:center}
+.side{grid-row:1/3;grid-column:2;background:var(--bg);border-right:1px solid var(--line);overflow:auto}
+.head{display:flex;align-items:center;height:32px;padding:0 10px;font:600 12px ui-monospace,monospace;letter-spacing:.06em;color:var(--faint);text-transform:uppercase}.head b{font-weight:400;margin-left:8px;letter-spacing:0}
+h3{display:flex;margin:0 4px;padding:4px 8px;font-size:12px;line-height:16px;font-weight:600}h3 span{margin-left:auto;font-weight:400;color:var(--faint)}
+.row{display:flex;align-items:center;gap:8px;width:calc(100% - 8px);min-height:42px;margin:0 4px;padding:0 8px;border-radius:5px;text-align:left;line-height:17px}.row:hover{background:var(--hover)}.row[aria-current=true]{background:var(--select)}
+.row img,.tab img{width:16px;height:16px;flex:none}.row .t{flex:1;min-width:0}.row .t *{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.row small{font-size:11px;color:var(--muted)}.row strong{font-weight:500}.row.unseen strong{font-weight:600}
+.ic{display:inline-grid;place-items:center;width:14px;height:14px;flex:none}.ic svg{width:12px;height:12px}.spin{animation:s 1s linear infinite}@keyframes s{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.spin{animation:none}}
+.tabs{grid-column:3;display:flex;background:var(--bg);border-bottom:1px solid var(--line);overflow:hidden}.tab{display:flex;align-items:center;gap:7px;padding:0 12px;border-right:1px solid var(--line);color:var(--muted);min-width:0;white-space:nowrap}.tab[aria-selected=true]{background:var(--pane);color:var(--text)}
+.term{grid-column:3;grid-row:2;padding:14px;font:12.5px/1.6 "JetBrains Mono Variable",ui-monospace,Consolas,monospace;overflow:auto;white-space:pre-wrap}.term em{color:var(--muted);font-style:normal}
+.bar{grid-column:1/4;display:flex;align-items:center;gap:12px;padding:0 12px;background:var(--rail);border-top:1px solid var(--line);font-size:11px;color:var(--muted)}.bar button{padding:0;display:inline-flex;gap:5px;align-items:center}
+.toast{position:absolute;right:12px;bottom:34px;width:270px;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--elev);box-shadow:0 6px 20px rgb(0 0 0/.18)}.toast b{display:block}.toast span{color:var(--muted);font-size:12px}.toast[hidden]{display:none}
+aside h1{font-size:18px;margin:0 0 4px}aside p{margin:0 0 12px;color:var(--muted)}.ctl{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}.ctl button,.ctl select{height:28px;padding:0 10px;border:1px solid var(--line);border-radius:6px;background:var(--elev);color:var(--text);font:inherit}.ctl button:hover{background:var(--hover)}
+ol{list-style:none;margin:0;padding:0;border-top:1px solid var(--line)}ol button{display:grid;grid-template-columns:46px 1fr;gap:2px 8px;width:100%;text-align:left;padding:6px 4px;border-bottom:1px solid var(--line)}ol button:hover{background:var(--hover)}ol .now{background:var(--select)}ol code{font:12px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}ol time{color:var(--muted);font:12px/1.5 ui-monospace,monospace}ol small{grid-column:2;color:var(--muted)}
+table{grid-column:1/-1;border-collapse:collapse;width:100%;margin-top:6px}th,td{text-align:left;padding:8px 10px 8px 0;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--muted);font-weight:500}td .ic{vertical-align:-2px;margin-right:7px}
+.phone .app{grid-template:44px 1fr 0/minmax(0,1fr);width:360px;margin:0 auto}.phone .rail,.phone .tabs,.phone .term,.phone .bar{display:none}.phone .side{grid-column:1;grid-row:1/3}.phone .row{min-height:56px}.phone .head{height:44px}.word{display:none;font-size:12px;color:var(--muted)}.phone .word{display:inline}.need{display:none}.phone .need{display:inline;margin-left:auto;text-transform:none;letter-spacing:0;color:var(--attention)}
+@media(max-width:1000px){.page{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:620px){.page{padding:12px}.app{grid-template-columns:0 150px minmax(0,1fr)}.rail{display:none}}
+</style></head><body><div class="page">
+<main class="app" aria-label="Tauminus window, mock"><nav class="rail"><button class="railbtn" id="rail"></button></nav>
+<section class="side" aria-label="Agents"><div class="head">Agents<b id="count"></b><span class="need" id="need"></span></div><div id="list"></div></section>
+<div class="tabs" role="tablist" id="tabs"></div><div class="term" id="term"></div>
+<div class="toast" id="toast" role="status" hidden></div>
+<footer class="bar"><span>This computer</span><button id="bar"></button></footer></main>
+<aside><h1>Agent status mock</h1><p>Replays what real CLIs reported through OSC 7501. Step with the buttons or pick a line. Click a row or a tab to view that agent.</p>
+<div class="ctl"><select id="rec" aria-label="Recording"></select><button id="prev">Back</button><button id="next">Next</button><button id="play">Play</button><button id="all">All states</button><button id="theme">Dark</button><button id="phone">Phone</button></div><ol id="steps"></ol></aside>
+<table><thead><tr><th>Status</th><th>Means</th><th>Notification</th></tr></thead><tbody id="legend"></tbody></table>
+</div><script>
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The rules of the plan as plain functions. mock/index.html and check.mjs run them.
+
+const MAX_WAITING = 16;
+
+function newRun(cli, extra = {}) {
+  return {
+    cli, activity: "unknown", kind: null, result: null, serial: 0, seen: 0, turn: false,
+    stale: false, cancelling: false, root: null, waiting: [], ...extra,
+  };
+}
+
+function finish(run, result, activity) {
+  run.turn = false;
+  run.activity = activity;
+  run.kind = null;
+  run.result = result;
+  run.serial += 1;
+}
+
+/** One root-level state, from OSC 7501 or a screen rule. */
+function step(run, state, kind) {
+  run.stale = false;
+  if (state === "working") Object.assign(run, { activity: "working", kind: null, turn: true });
+  else if (state === "blocked") Object.assign(run, { activity: "needsInput", kind: kind ?? null });
+  else if (state === "done") finish(run, "completed", "idle");
+  else if (state === "error") finish(run, "failed", "idle");
+  else if (state === "idle") run.turn ? finish(run, "unconfirmed", "idle") : Object.assign(run, { activity: "idle", kind: null });
+  else if (state === "clear") run.turn ? finish(run, "unconfirmed", "unknown") : Object.assign(run, { activity: "unknown", kind: null });
+}
+
+/** One OSC 7501 record. A child (with an id) only counts while it waits. */
+function report(run, { state, kind, id }) {
+  if (id !== undefined) {
+    const had = run.waiting.length;
+    run.waiting = run.waiting.filter((child) => child.id !== id);
+    if (state === "blocked" && run.waiting.length < MAX_WAITING) run.waiting.push({ id, kind: kind ?? null });
+    if (run.waiting.length > 0) step(run, "blocked", run.waiting[0].kind);
+    else if (had > 0) step(run, run.root?.state ?? "clear", run.root?.kind);
+    return run;
+  }
+  // The same state again is not a change, so a repeated `done` is not a second result.
+  if (state !== "clear" && run.root?.state === state && run.root.kind === kind) return run;
+  run.root = state === "clear" ? null : { state, kind };
+  if (run.waiting.length === 0 || state === "clear") step(run, state, kind);
+  if (state === "clear") run.waiting = [];
+  return run;
+}
+
+const screen = (run, state, kind) => (step(run, state, kind), run);
+const view = (run) => ((run.seen = run.serial), run);
+const unseen = (run) => run.result !== null && run.result !== "cancelled" && run.serial > run.seen;
+
+const GROUPS = [
+  { id: "attention", heading: "Needs input" },
+  { id: "done", heading: "Done" },
+  { id: "working", heading: "Working" },
+  { id: "idle", heading: "Idle" },
+  { id: "unknown", heading: "Unknown" },
+];
+const KIND = { permission: "permission", question: "question", auth: "sign-in" };
+
+/** First matching row wins; the numbers are the rows of the table in the plan. */
+function displayStatus(run) {
+  const { activity, result } = run;
+  if (activity === "needsInput" && run.stale) return { group: "unknown", word: "Unknown", tip: "Needs input (last known)" }; // 1
+  if (activity === "needsInput") return { group: "attention", word: "Needs input", tip: run.kind ? `Needs input: ${KIND[run.kind]}` : "Needs input" }; // 2
+  if (run.cancelling) return { group: "working", word: "Working", tip: "Cancelling…" }; // 3
+  if (activity === "starting" || activity === "working") return { group: "working", word: "Working", tip: activity === "starting" ? "Starting" : "Working" }; // 4
+  if (unseen(run) && (result === "failed" || result === "interrupted")) return { group: "attention", word: "Failed", tip: result === "failed" ? "Failed" : "Stopped unexpectedly" }; // 5
+  if (unseen(run) && (result === "completed" || result === "unconfirmed")) return { group: "done", word: "Done", tip: result === "completed" ? "Completed" : "Finished. The CLI did not report a result" }; // 6
+  if (activity === "idle") return { group: "idle", word: "Idle", tip: "Idle" }; // 7
+  return { group: "unknown", word: "Unknown", tip: run.noRules ? "No status rules for this CLI" : "No status report yet" }; // 8
+}
+
+/** The one number every surface shows. */
+const attentionCount = (runs) => runs.filter((run) => displayStatus(run).group === "attention").length;
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+// OSC 7501 records as real CLIs sent them on Windows after a terminal answered the query,
+// in order, with seconds from the start. Texts (msg, title) and session ids are removed;
+// `want` is the word the Agents list must show when the pane is not in view.
+const RECORDINGS = [
+  { cli: "Claude Code 2.1.355", logo: "claude", steps: [
+    { at: 1.5, r: { state: "blocked", kind: "permission" }, note: "Asks to trust the folder", want: "Needs input" },
+    { at: 7.5, r: { state: "clear" }, note: "Trust answered", want: "Unknown" },
+    { at: 9.1, r: { state: "idle" }, note: "Ready. No turn has run, so this is not Done", want: "Idle" },
+    { at: 26.3, r: { state: "working" }, note: "Prompt sent", want: "Working" },
+    { at: 31.4, r: { state: "blocked", kind: "permission" }, note: "Asks to run a command", want: "Needs input" },
+    { at: 36.3, r: { state: "working" }, note: "Allowed", want: "Working" },
+    { at: 56.4, r: { state: "done" }, note: "Turn ended", want: "Done" },
+    { at: 61.0, r: { state: "working" }, note: "Next prompt", want: "Working" },
+    { at: 63.5, r: { state: "blocked", kind: "permission" }, note: "Asks to write a file", want: "Needs input" },
+    { at: 67.7, r: { state: "idle" }, note: "Refused: the CLI says idle, not done", want: "Done" },
+  ] },
+  { cli: "Codex 0.179.0", logo: "codex", steps: [
+    { at: 3.1, r: { state: "blocked", kind: "permission", id: "startup/trust" }, note: "Trust question, sent as a child", want: "Needs input" },
+    { at: 7.1, r: { state: "clear", id: "startup/trust" }, note: "Trust answered", want: "Unknown" },
+    { at: 10.3, r: { state: "working" }, note: "Prompt sent", want: "Working" },
+    { at: 18.6, r: { state: "done" }, note: "Turn ended", want: "Done" },
+    { at: 22.2, r: { state: "idle" }, note: "Idle after done keeps the result", want: "Done" },
+    { at: 89.1, r: { state: "working" }, note: "Next prompt", want: "Working" },
+    { at: 97.7, r: { state: "blocked", kind: "permission" }, note: "Asks to run a command", want: "Needs input" },
+    { at: 101.9, r: { state: "working" }, note: "Allowed", want: "Working" },
+    { at: 104.2, r: { state: "idle" }, note: "Turn ended without a result", want: "Done" },
+  ] },
+  { cli: "OpenCode 2.6.3", logo: "opencode", steps: [
+    { at: 5.2, r: { state: "idle" }, note: "Ready", want: "Idle" },
+    { at: 31.7, r: { state: "working" }, note: "Prompt sent, root record", want: "Working" },
+    { at: 31.8, r: { state: "working", id: "ses_1" }, note: "The same turn again, as a child", want: "Working" },
+    { at: 34.1, r: { state: "blocked", kind: "permission" }, note: "Asks to run a command", want: "Needs input" },
+    { at: 34.1, r: { state: "blocked", kind: "permission", id: "ses_1" }, note: "The child waits too", want: "Needs input" },
+    { at: 38.4, r: { state: "working" }, note: "Allowed; the child still counts as waiting", want: "Needs input" },
+    { at: 38.4, r: { state: "working", id: "ses_1" }, note: "17 ms later the child works again", want: "Working" },
+    { at: 55.4, r: { state: "clear", id: "ses_1" }, note: "Child closed. The run must not become Unknown", want: "Working" },
+    { at: 55.4, r: { state: "idle" }, note: "Turn ended. OpenCode never says done", want: "Done" },
+  ] },
+];
+
+const $=(id)=>document.getElementById(id), LOGO={"claude":"data:image/svg+xml,%3Csvg%20viewBox%3D%220%200%2024%2024%22%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%3Ctitle%3EClaude%3C%2Ftitle%3E%3Cpath%20d%3D%22M4.709%2015.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0%2011.784l.055-.352.48-.321.686.06%201.52.103%202.278.158%201.652.097%202.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686%201.908%201.476%202.491%201.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97%202.97%200%2001-.104-.729L6.283.134%206.696%200l.996.134.42.364.62%201.414%201.002%202.229%201.555%203.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286%201.851-.559%202.903-.364%201.942h.212l.243-.242.985-1.306%201.652-2.064.73-.82.85-.904.547-.431h1.033l.76%201.129-.34%201.166-1.064%201.347-.881%201.142-1.264%201.7-.79%201.36.073.11.188-.02%202.856-.606%201.543-.28%201.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061%201.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093%201.068%202.006%201.81%202.509%202.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649%202.345%203.521.122%201.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674%207.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434%201.967-2.18%202.945-1.726%201.845-.414.164-.717-.37.067-.662.401-.589%202.388-3.036%201.44-1.882.93-1.086-.006-.158h-.055L4.132%2018.56l-1.13.146-.487-.456.061-.746.231-.243%201.908-1.312-.006.006z%22%20fill%3D%22%23D97757%22%20fill-rule%3D%22nonzero%22%3E%3C%2Fpath%3E%3C%2Fsvg%3E","codex":"data:image/svg+xml,%3Csvg%20viewBox%3D%220%200%2024%2024%22%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%3Ctitle%3ECodex%3C%2Ftitle%3E%3Cpath%20d%3D%22M19.503%200H4.496A4.496%204.496%200%20000%204.496v15.007A4.496%204.496%200%20004.496%2024h15.007A4.496%204.496%200%200024%2019.503V4.496A4.496%204.496%200%200019.503%200z%22%20fill%3D%22%23fff%22%3E%3C%2Fpath%3E%3Cpath%20d%3D%22M9.064%203.344a4.578%204.578%200%20012.285-.312c1%20.115%201.891.54%202.673%201.275.01.01.024.017.037.021a.09.09%200%2000.043%200%204.55%204.55%200%20013.046.275l.047.022.116.057a4.581%204.581%200%20012.188%202.399c.209.51.313%201.041.315%201.595a4.24%204.24%200%2001-.134%201.223.123.123%200%2000.03.115c.594.607.988%201.33%201.183%202.17.289%201.425-.007%202.71-.887%203.854l-.136.166a4.548%204.548%200%2001-2.201%201.388.123.123%200%2000-.081.076c-.191.551-.383%201.023-.74%201.494-.9%201.187-2.222%201.846-3.711%201.838-1.187-.006-2.239-.44-3.157-1.302a.107.107%200%2000-.105-.024c-.388.125-.78.143-1.204.138a4.441%204.441%200%2001-1.945-.466%204.544%204.544%200%2001-1.61-1.335c-.152-.202-.303-.392-.414-.617a5.81%205.81%200%2001-.37-.961%204.582%204.582%200%2001-.014-2.298.124.124%200%2000.006-.056.085.085%200%2000-.027-.048%204.467%204.467%200%2001-1.034-1.651%203.896%203.896%200%2001-.251-1.192%205.189%205.189%200%2001.141-1.6c.337-1.112.982-1.985%201.933-2.618.212-.141.413-.251.601-.33.215-.089.43-.164.646-.227a.098.098%200%2000.065-.066%204.51%204.51%200%2001.829-1.615%204.535%204.535%200%20011.837-1.388zm3.482%2010.565a.637.637%200%20000%201.272h3.636a.637.637%200%20100-1.272h-3.636zM8.462%209.23a.637.637%200%2000-1.106.631l1.272%202.224-1.266%202.136a.636.636%200%20101.095.649l1.454-2.455a.636.636%200%2000.005-.64L8.462%209.23z%22%20fill%3D%22url(%23lobe-icons-codex-_R_0_)%22%3E%3C%2Fpath%3E%3Cdefs%3E%3ClinearGradient%20gradientUnits%3D%22userSpaceOnUse%22%20id%3D%22lobe-icons-codex-_R_0_%22%20x1%3D%2212%22%20x2%3D%2212%22%20y1%3D%223%22%20y2%3D%2221%22%3E%3Cstop%20stop-color%3D%22%23B1A7FF%22%3E%3C%2Fstop%3E%3Cstop%20offset%3D%22.5%22%20stop-color%3D%22%237A9DFF%22%3E%3C%2Fstop%3E%3Cstop%20offset%3D%221%22%20stop-color%3D%22%233941FF%22%3E%3C%2Fstop%3E%3C%2FlinearGradient%3E%3C%2Fdefs%3E%3C%2Fsvg%3E","opencode":"data:image/svg+xml,%3Csvg%20viewBox%3D%220%200%20512%20512%22%20fill%3D%22none%22%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%0A%3Crect%20width%3D%22512%22%20height%3D%22512%22%20fill%3D%22%23131010%22%3E%3C%2Frect%3E%0A%3Cpath%20d%3D%22M320%20224V352H192V224H320Z%22%20fill%3D%22%235A5858%22%3E%3C%2Fpath%3E%0A%3Cpath%20fill-rule%3D%22evenodd%22%20clip-rule%3D%22evenodd%22%20d%3D%22M384%20416H128V96H384V416ZM320%20160H192V352H320V160Z%22%20fill%3D%22white%22%3E%3C%2Fpath%3E%0A%3C%2Fsvg%3E%0A"};
+const svg=(body,cls="")=>`<svg viewBox="0 0 24 24" class="${cls}" fill="none" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+const DISC='<circle cx="12" cy="12" r="11" fill="currentColor"/>', RING='<circle cx="12" cy="12" r="7" stroke="currentColor"';
+const ICON={"Needs input":svg('<circle cx="12" cy="12" r="8" fill="currentColor"/>'),Failed:svg(DISC+'<path d="M8.5 8.5l7 7M15.5 8.5l-7 7" stroke="var(--bg)"/>'),Done:svg(DISC+'<path d="M7.5 12.5l3 3L16.5 9" stroke="var(--bg)"/>'),Working:svg('<path d="M12 4a8 8 0 1 1-8 8" stroke="currentColor"/>',"spin"),Idle:svg(RING+'/>'),Unknown:svg(RING+' stroke-dasharray="4 4.8"/>')};
+const icon=(s)=>`<span class="ic" role="img" title="${s.tip}" aria-label="${s.tip}" style="color:var(--${s.group})">${ICON[s.word]}</span>`;
+const AGENT=svg('<rect x="5" y="8" width="14" height="11" rx="3" stroke="currentColor" stroke-width="1.7"/><path d="M12 8V4M9 13h.01M15 13h.01" stroke="currentColor" stroke-width="1.7"/>'), ASK=svg('<path d="M4 5h16v11H9l-5 4z" stroke="currentColor" stroke-width="1.8"/>');
+let rec=0, at=0, all=false, viewing=1, runs=[], timer, toastTimer, last=new Map();
+const run=(cli,logo,name,sub,steps=[],extra)=>{const r=Object.assign(newRun(cli,extra),{logo,name,sub});steps.forEach((s)=>report(r,s));return r;};
+function build(){
+  const other=run("Claude Code","claude","Update the docs","Claude Code, found in terminal",[{state:"idle"}]);
+  if(all) return [run("Claude Code","claude","Create hello.txt","shop",[{state:"working"},{state:"blocked",kind:"permission"}]),run("Codex","codex","Fix the build","shop",[{state:"working"},{state:"error"}]),run("OpenCode","opencode","Ping 127.0.0.1 13 times","OpenCode, found in terminal",[{state:"working"},{state:"idle"}]),run("Claude Code","claude","Loopback ping test","Claude Code, found in terminal",[{state:"working"}]),run("Codex","codex","Release notes","Codex, found in terminal",[{state:"idle"}]),run("Aider","","aider","Aider, found in terminal",[],{noRules:true})];
+  const {cli,logo,steps}=RECORDINGS[rec], name=cli.replace(/ [\d.]+$/,"");
+  const main=run(name,logo,"Cart total",`${name}, found in terminal`);
+  steps.slice(0,at).forEach((s,i)=>{report(main,s.r); if(viewing===0&&i===at-1) view(main);});
+  return [main,other];
+}
+function draw(quiet){
+  runs=build(); if(viewing>=0&&runs[viewing]) view(runs[viewing]);
+  const shown=runs.map(displayStatus), n=attentionCount(runs);
+  $("count").textContent=runs.length; $("need").textContent=n?`${n} need${n===1?"s":""} attention`:"";
+  $("list").innerHTML=GROUPS.map((g)=>{const rows=runs.map((r,i)=>i).filter((i)=>shown[i].group===g.id);return rows.length?`<h3 style="color:var(--${g.id})">${g.heading}<span>${rows.length}</span></h3>`+rows.map((i)=>`<button class="row ${unseen(runs[i])?"unseen":""}" data-i="${i}" aria-current="${i===viewing}">${mark(runs[i])}<span class="t"><strong>${runs[i].name}</strong><small>${runs[i].sub}</small></span><span class="word">${shown[i].word}</span>${icon(shown[i])}</button>`).join(""):"";}).join("");
+  $("tabs").innerHTML=runs.slice(0,3).map((r,i)=>`<button class="tab" role="tab" aria-selected="${i===viewing}" data-i="${i}">${mark(r)}${r.name}${icon(shown[i])}</button>`).join("");
+  $("rail").innerHTML=AGENT+(n?`<span class="badge">${n}</span>`:""); $("rail").setAttribute("aria-label",`Agents, ${n} need attention`);
+  $("bar").innerHTML=`<span class="ic" style="color:${n?"var(--attention)":"inherit"}">${ASK}</span>${n} need${n===1?"s":""} attention`;
+  const v=runs[viewing]; $("term").innerHTML=v?`<em>${v.cli}, ${v.name}</em>\n\n`+text(displayStatus(v)):"<em>No agent in view</em>";
+  const s=shown[0], old=last.get("k"); last.set("k",s.word+runs[0].serial);
+  if(quiet||old===s.word+runs[0].serial||viewing===0||!["Needs input","Failed","Done"].includes(s.word)){clearTimeout(toastTimer);$("toast").hidden=true;}
+  else{clearTimeout(toastTimer);$("toast").hidden=true;toastTimer=setTimeout(()=>{$("toast").innerHTML=`<b>${runs[0].name}</b><span>${runs[0].cli}: ${s.tip}</span>`;$("toast").hidden=false;},s.word==="Done"?1500:0);}
+  $("steps").innerHTML=all?"":RECORDINGS[rec].steps.map((s,i)=>`<li><button class="${i===at-1?"now":""}" data-s="${i+1}"><time>${s.at.toFixed(1)}s</time><code>${Object.entries(s.r).map(([k,v])=>`${k}=${v}`).join(":")}</code><small>${s.note}</small></button></li>`).join("");
+}
+const mark=(r)=>r.logo?`<img alt="" src="${LOGO[r.logo]}">`:`<span class="ic" style="width:16px;height:16px;color:var(--muted)">${AGENT}</span>`;
+const text=(s)=>({"Needs input":"Run this command?\n  npm test\n\n&gt; 1. Yes\n  2. No",Working:"Running npm test…",Idle:"&gt; ",Done:"All tests pass.\n\n&gt; ",Failed:"The model request failed.\n\n&gt; ",Unknown:"<em>The CLI has not said what it is doing.</em>"})[s.word];
+const go=(n)=>{all=false;at=Math.max(0,Math.min(RECORDINGS[rec].steps.length,n));draw();}, stop=()=>{clearInterval(timer);timer=undefined;$("play").textContent="Play";};
+$("rec").innerHTML=RECORDINGS.map((r,i)=>`<option value="${i}">${r.cli}</option>`).join("");
+$("rec").onchange=(e)=>{rec=+e.target.value;stop();viewing=1;last.clear();go(1);};
+$("next").onclick=()=>{stop();go(at+1);};$("prev").onclick=()=>{stop();go(at-1);};
+$("play").onclick=()=>{if(timer)return stop();$("play").textContent="Pause";if(at>=RECORDINGS[rec].steps.length)go(1);timer=setInterval(()=>{at>=RECORDINGS[rec].steps.length?stop():go(at+1);},2200);};
+$("all").onclick=()=>{stop();all=true;viewing=-1;draw(true);};
+$("theme").onclick=(e)=>{e.target.textContent=document.documentElement.classList.toggle("dark")?"Light":"Dark";};
+$("phone").onclick=(e)=>{e.target.textContent=document.querySelector(".page").classList.toggle("phone")?"Desktop":"Phone";};
+document.addEventListener("click",(e)=>{const row=e.target.closest("[data-i]"),s=e.target.closest("[data-s]");if(row){viewing=+row.dataset.i;draw(true);}if(s){stop();go(+s.dataset.s);}});
+const M={"Needs input":["The agent stopped and waits for you: permission, question or sign-in","At once"],Failed:["The last turn failed or stopped unexpectedly, and you have not looked","At once"],Done:["The last turn ended and you have not looked. Viewing the pane makes it Idle","After 1.5 s, so a turn that goes on sends none"],Working:["A turn runs. Starting and cancelling count too","None"],Idle:["Ready, and you have seen the last result","None"],Unknown:["The CLI runs but nothing says what it does","None"]};
+$("legend").innerHTML=Object.entries(M).map(([w,[a,b]])=>`<tr><td style="white-space:nowrap">${icon({word:w,tip:w,group:{"Needs input":"attention",Failed:"attention"}[w]??w.toLowerCase()})}${w}</td><td>${a}</td><td>${b}</td></tr>`).join("");
+const q=new URLSearchParams(location.search);if(q.has("dark"))$("theme").click();if(q.has("phone"))$("phone").click();q.has("step")?(rec=+(q.get("rec")??0),$("rec").value=rec,go(+q.get("step"))):$("all").click();
+</script></body></html>

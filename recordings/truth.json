@@ -1,0 +1,468 @@
+{
+ "claude-silent": {
+  "cols": 120,
+  "rows": 40,
+  "truth": [
+   [
+    1.6,
+    "needs input"
+   ],
+   [
+    7.42,
+    "idle"
+   ],
+   [
+    17.09,
+    "working"
+   ],
+   [
+    21.1,
+    "idle"
+   ],
+   [
+    25.8,
+    "working"
+   ],
+   [
+    30.0,
+    "needs input"
+   ],
+   [
+    34.3,
+    "working"
+   ],
+   [
+    56.6,
+    "idle"
+   ],
+   [
+    61.3,
+    "working"
+   ],
+   [
+    63.8,
+    "needs input"
+   ],
+   [
+    67.8,
+    "idle"
+   ],
+   [
+    77.4,
+    "working"
+   ],
+   [
+    82.7,
+    "idle"
+   ],
+   [
+    87.3,
+    "working"
+   ],
+   [
+    88.9,
+    "idle"
+   ],
+   [
+    92.9,
+    "exit"
+   ]
+  ]
+ },
+ "claude-answer": {
+  "cols": 120,
+  "rows": 40,
+  "truth": [
+   [
+    1.5,
+    "needs input"
+   ],
+   [
+    7.48,
+    "idle"
+   ],
+   [
+    17.1,
+    "working"
+   ],
+   [
+    21.4,
+    "idle"
+   ],
+   [
+    26.2,
+    "working"
+   ],
+   [
+    31.5,
+    "needs input"
+   ],
+   [
+    35.65,
+    "working"
+   ],
+   [
+    56.3,
+    "idle"
+   ],
+   [
+    61.0,
+    "working"
+   ],
+   [
+    63.6,
+    "needs input"
+   ],
+   [
+    67.6,
+    "idle"
+   ],
+   [
+    77.2,
+    "working"
+   ],
+   [
+    82.5,
+    "idle"
+   ],
+   [
+    87.1,
+    "working"
+   ],
+   [
+    88.7,
+    "idle"
+   ],
+   [
+    92.7,
+    "exit"
+   ]
+  ]
+ },
+ "codex-answer": {
+  "cols": 120,
+  "rows": 40,
+  "truth": [
+   [
+    3.07,
+    "needs input"
+   ],
+   [
+    7.09,
+    "idle"
+   ],
+   [
+    10.3,
+    "working"
+   ],
+   [
+    18.5,
+    "idle"
+   ],
+   [
+    23.8,
+    "working"
+   ],
+   [
+    47.5,
+    "idle"
+   ],
+   [
+    89.2,
+    "working"
+   ],
+   [
+    97.75,
+    "needs input"
+   ],
+   [
+    101.9,
+    "working"
+   ],
+   [
+    104.0,
+    "idle"
+   ],
+   [
+    112.6,
+    "working"
+   ],
+   [
+    119.9,
+    "idle"
+   ],
+   [
+    132.1,
+    "working"
+   ],
+   [
+    138.7,
+    "idle"
+   ],
+   [
+    143.4,
+    "exit"
+   ]
+  ]
+ },
+ "opencode-silent": {
+  "cols": 120,
+  "rows": 40,
+  "truth": [
+   [
+    9.2,
+    "idle"
+   ],
+   [
+    63.2,
+    "working"
+   ],
+   [
+    67.6,
+    "needs input"
+   ],
+   [
+    71.96,
+    "working"
+   ],
+   [
+    87.6,
+    "idle"
+   ],
+   [
+    92.5,
+    "working"
+   ],
+   [
+    95.8,
+    "needs input"
+   ],
+   [
+    100.3,
+    "idle"
+   ],
+   [
+    109.8,
+    "working"
+   ],
+   [
+    115.2,
+    "idle"
+   ],
+   [
+    120.8,
+    "working"
+   ],
+   [
+    124.9,
+    "idle"
+   ],
+   [
+    128.9,
+    "exit"
+   ]
+  ]
+ },
+ "opencode-answer": {
+  "cols": 120,
+  "rows": 40,
+  "truth": [
+   [
+    8.9,
+    "idle"
+   ],
+   [
+    20.1,
+    "working"
+   ],
+   [
+    26.43,
+    "idle"
+   ],
+   [
+    31.9,
+    "working"
+   ],
+   [
+    34.06,
+    "needs input"
+   ],
+   [
+    38.26,
+    "working"
+   ],
+   [
+    55.15,
+    "idle"
+   ],
+   [
+    60.4,
+    "working"
+   ],
+   [
+    62.8,
+    "needs input"
+   ],
+   [
+    67.3,
+    "idle"
+   ],
+   [
+    76.8,
+    "working"
+   ],
+   [
+    82.15,
+    "idle"
+   ],
+   [
+    87.7,
+    "working"
+   ],
+   [
+    92.34,
+    "idle"
+   ],
+   [
+    96.4,
+    "exit"
+   ]
+  ]
+ },
+ "opencode-narrow": {
+  "cols": 60,
+  "rows": 24,
+  "truth": [
+   [
+    4.2,
+    "idle"
+   ],
+   [
+    12.108,
+    "working"
+   ],
+   [
+    17.0,
+    "idle"
+   ],
+   [
+    21.67,
+    "working"
+   ],
+   [
+    24.509,
+    "needs input"
+   ],
+   [
+    28.51,
+    "working"
+   ],
+   [
+    43.0,
+    "idle"
+   ],
+   [
+    47.654,
+    "working"
+   ],
+   [
+    53.73,
+    "needs input"
+   ],
+   [
+    57.7,
+    "idle"
+   ],
+   [
+    67.335,
+    "working"
+   ],
+   [
+    72.6,
+    "idle"
+   ],
+   [
+    78.238,
+    "working"
+   ],
+   [
+    82.3,
+    "idle"
+   ],
+   [
+    86.296,
+    "exit"
+   ]
+  ]
+ },
+ "claude-narrow": {
+  "cols": 60,
+  "rows": 24,
+  "truth": [
+   [
+    1.0,
+    "needs input"
+   ],
+   [
+    7.457,
+    "idle"
+   ],
+   [
+    17.062,
+    "working"
+   ],
+   [
+    20.0,
+    "idle"
+   ],
+   [
+    24.619,
+    "working"
+   ],
+   [
+    26.663,
+    "needs input"
+   ],
+   [
+    30.666,
+    "working"
+   ],
+   [
+    45.5,
+    "idle"
+   ],
+   [
+    50.147,
+    "working"
+   ],
+   [
+    52.174,
+    "needs input"
+   ],
+   [
+    56.2,
+    "idle"
+   ],
+   [
+    65.779,
+    "working"
+   ],
+   [
+    71.1,
+    "idle"
+   ],
+   [
+    76.682,
+    "working"
+   ],
+   [
+    79.2,
+    "idle"
+   ],
+   [
+    83.24,
+    "exit"
+   ]
+  ]
+ }
+}

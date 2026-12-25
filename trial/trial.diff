@@ -1,0 +1,733 @@
+diff --git a/crates/tauminus-agents/src/pane.rs b/crates/tauminus-agents/src/pane.rs
+index df296611..0a1ad840 100644
+--- a/crates/tauminus-agents/src/pane.rs
++++ b/crates/tauminus-agents/src/pane.rs
+@@ -52,6 +52,7 @@ struct Outcome {
+ /// the pane's width.
+ #[derive(Debug)]
+ pub struct PaneScreen {
++    pub(crate) ordered: bool,
+     /// The agent this pane runs, which an OSC 7501 report must name.
+     agent: Box<str>,
+     screen: Screen,
+@@ -68,6 +69,7 @@ impl PaneScreen {
+     /// A pane running `agent`, the id its OSC 7501 reports carry in `app`.
+     pub fn new(size: TerminalSize, agent: &str, sequence: Arc<Sequence>) -> Self {
+         Self {
++            ordered: cfg!(windows),
+             agent: agent.into(),
+             screen: Screen::new(size),
+             osc: OscScanner::new(),
+@@ -109,6 +111,7 @@ impl PaneScreen {
+         self.screen.feed(bytes);
+         self.dirty = true;
+         let mut weak = false;
++        let mut ordered = std::collections::VecDeque::new();
+         // The last turn end, and the last report when it came after that.
+         let mut end = None;
+         let mut last = None;
+@@ -118,17 +121,24 @@ impl PaneScreen {
+                 OscSignal::Status(report)
+                     if report.id.is_none() && report.app.as_deref() == Some(&*self.agent) =>
+                 {
+-                    if matches!(report.state, StatusState::Done | StatusState::Error) {
++                    if self.ordered {
++                        if ordered.back() != Some(&report) {
++                            if ordered.len() == 32 {
++                                ordered.pop_front();
++                            }
++                            ordered.push_back(report);
++                        }
++                    } else if matches!(report.state, StatusState::Done | StatusState::Error) {
+                         end = Some(report);
+                         last = None;
+                     } else {
+                         last = Some(report);
+                     }
+                 }
+-                OscSignal::Status(_) => {}
++                OscSignal::Status(_) | OscSignal::StatusQuery => {}
+             }
+         }
+-        for report in [end, last].into_iter().flatten() {
++        for report in ordered.into_iter().chain([end, last].into_iter().flatten()) {
+             let evidence = Evidence::Osc7501(self.stamp(at), report.state);
+             out.push(match report.question {
+                 Some(question) => PaneSignal::Question { evidence, question },
+diff --git a/crates/tauminus-agents/src/tap.rs b/crates/tauminus-agents/src/tap.rs
+index 86ea7b7d..3ea5e67a 100644
+--- a/crates/tauminus-agents/src/tap.rs
++++ b/crates/tauminus-agents/src/tap.rs
+@@ -134,8 +134,10 @@ impl AgentScreens {
+             }),
+             wake: Notify::new(),
+         });
++        let mut pane = PaneScreen::new(size, agent, Arc::clone(&self.sequence));
++        pane.ordered &= *host == HostRef::Local;
+         let worker = Worker {
+-            pane: PaneScreen::new(size, agent, Arc::clone(&self.sequence)),
++            pane,
+             host: host.clone(),
+             agent: agent.to_owned(),
+             book: Arc::clone(&self.book),
+diff --git a/crates/tauminus-app/src/agents.rs b/crates/tauminus-app/src/agents.rs
+index a87b798e..ab42dc32 100644
+--- a/crates/tauminus-app/src/agents.rs
++++ b/crates/tauminus-app/src/agents.rs
+@@ -80,7 +80,10 @@ use thiserror::Error;
+ use tokio::sync::broadcast;
+ use tokio::time::Instant;
+ 
+-use crate::ports::{AgentRuntimeError, CancelKey, OutputSink, PaneSignal, ScreenModel, SinkClosed};
++use crate::ports::{
++    AgentRuntimeError, CancelKey, Clock, OutputSink, PaneSignal, ScreenModel, SinkClosed,
++    SystemClock,
++};
+ use crate::session::{SessionManager, TapKind};
+ 
+ /// Agent sessions attached at once (plan D52: 52 MiB in the worst case).
+@@ -691,9 +694,10 @@ impl AgentSessions {
+             .current_stream_key(session)
+             .ok_or(AgentError::NotFound)?;
+         if let Some(record) = book.records.get_mut(&key) {
++            let local = key.host == HostRef::Local;
+             let mut state = match signal {
+                 PaneSignal::Evidence { evidence, rule } => {
+-                    let state = record.state.apply(*evidence);
++                    let state = record.state.apply_for_pane(*evidence, local);
+                     if state != record.state && matches!(evidence, Evidence::Screen(..)) {
+                         if state.confirmed_evidence() == Some(*evidence)
+                             || state.screen_prompt_evidence() == Some(*evidence)
+@@ -708,7 +712,9 @@ impl AgentSessions {
+                     }
+                     state
+                 }
+-                PaneSignal::Question { evidence, .. } => record.state.apply(*evidence),
++                PaneSignal::Question { evidence, .. } => {
++                    record.state.apply_for_pane(*evidence, local)
++                }
+                 PaneSignal::Gap => record.state.mark_gap(Source::Screen),
+             };
+             if record
+@@ -740,6 +746,9 @@ impl AgentSessions {
+                 }
+             }
+             record.accept_evidence(state);
++            if cfg!(windows) && local {
++                tracing::info!(target: "spike7501", ms = SystemClock.unix_ms(), %session, activity = ?state.activity(), kind = ?state.input_kind(), result = ?state.result(), "status published");
++            }
+         }
+         self.publish(&mut book, &key);
+         Ok(())
+diff --git a/crates/tauminus-app/src/observer.rs b/crates/tauminus-app/src/observer.rs
+index 16100209..8a700abc 100644
+--- a/crates/tauminus-app/src/observer.rs
++++ b/crates/tauminus-app/src/observer.rs
+@@ -136,8 +136,8 @@ use tokio::sync::broadcast;
+ use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+ 
+ use crate::ports::{
+-    CliId, ObserverCapability, PaneBinding, ProbeRoot, ProcessIdentity, RunGeneration,
+-    UnsupportedReason,
++    CliId, Clock, ObserverCapability, PaneBinding, ProbeRoot, ProcessIdentity, RunGeneration,
++    SystemClock, UnsupportedReason,
+ };
+ 
+ pub mod driver;
+@@ -1068,6 +1068,7 @@ fn publish(
+                 state.published.remove(id);
+             }
+             ChangeKind::Upsert(row) => {
++                tracing::info!(target: "spike7501", ms = SystemClock.unix_ms(), session = %row.session, activity = ?row.status.activity, kind = ?row.status.input_kind, result = ?row.status.result, "status published");
+                 state.published.insert(row.id, row.clone());
+             }
+             ChangeKind::Badge { session, cli } => match cli {
+diff --git a/crates/tauminus-app/src/observer/driver.rs b/crates/tauminus-app/src/observer/driver.rs
+index f8d292b0..41cbce1e 100644
+--- a/crates/tauminus-app/src/observer/driver.rs
++++ b/crates/tauminus-app/src/observer/driver.rs
+@@ -154,6 +154,7 @@ impl Driver {
+                     }
+                 }, if reading.is_some() => {
+                     if let Some((probes, _)) = reading.take() {
++                        self.drain_before_binding();
+                         self.applied(probes, reads.ok());
+                     }
+                 }
+@@ -172,6 +173,17 @@ impl Driver {
+         self.shutdown();
+     }
+ 
++    fn drain_before_binding(&mut self) {
++        // Only drain the existing backlog so output cannot starve a bind or exit.
++        if cfg!(windows) {
++            for _ in 0..self.queues.evidence.len() {
++                if let Ok(item) = self.queues.evidence.try_recv() {
++                    self.observed(item);
++                }
++            }
++        }
++    }
++
+     fn now(&self) -> u64 {
+         self.ms(Instant::now())
+     }
+@@ -241,22 +253,25 @@ impl Driver {
+             Observed::Status {
+                 session,
+                 report,
++                live,
+                 at,
+             } => {
+                 let at = self.ms(at);
+-                let Some((generation, process)) = report_target(self.tracker.bound(session), at)
+-                else {
+-                    return;
+-                };
+                 self.reports += 1;
+                 let stamp = Stamp {
+                     seq: self.reports,
+                     at: HostTime(self.wall(at)),
+                 };
+-                // A refused report changes nothing.
+-                let _ = self.hub.batch(|batch| {
+-                    batch.status_report(session, generation, process, &report, stamp)
+-                });
++                if live {
++                    self.hub
++                        .batch(|batch| self.tracker.status(batch, session, report, stamp, at));
++                } else if let Some((generation, process)) =
++                    report_target(self.tracker.bound(session), at)
++                {
++                    let _ = self.hub.batch(|batch| {
++                        batch.status_report(session, generation, process, &report, stamp)
++                    });
++                }
+             }
+         }
+     }
+@@ -296,6 +311,7 @@ impl Driver {
+ 
+     /// Takes every wait whose process exited and applies the exits.
+     fn collect_exits(&mut self) {
++        self.drain_before_binding();
+         let fired: Vec<SessionId> = self
+             .watches
+             .iter()
+diff --git a/crates/tauminus-app/src/observer/engine.rs b/crates/tauminus-app/src/observer/engine.rs
+index c542039b..30ccd50b 100644
+--- a/crates/tauminus-app/src/observer/engine.rs
++++ b/crates/tauminus-app/src/observer/engine.rs
+@@ -109,10 +109,13 @@
+ use std::collections::{BTreeMap, HashMap};
+ 
+ use tauminus_domain::SessionId;
++use tauminus_domain::agent_status::Stamp;
++use tauminus_domain::osc_status::{StatusRecords, StatusReport};
+ 
+ use super::{Batch, Rebound, Rejected, RunStatus};
+ use crate::ports::{
+-    Candidate, CliId, ExitWatchError, ForegroundRead, ProbeRoot, ProcessIdentity, RunGeneration,
++    Candidate, CliId, Clock, ExitWatchError, ForegroundRead, ProbeRoot, ProcessIdentity,
++    RunGeneration, SystemClock,
+ };
+ 
+ /// How often a pane with a badge is read again, in milliseconds.
+@@ -207,6 +210,7 @@ pub enum Action {
+ #[derive(Debug)]
+ struct Pane {
+     root: ProbeRoot,
++    records: StatusRecords,
+     generation: RunGeneration,
+     /// The product recognized in front with no interactive evidence: the
+     /// pane shows its badge, not a run, until a read finds it gone or its
+@@ -276,9 +280,10 @@ struct Window {
+ }
+ 
+ impl Pane {
+-    const fn new(root: ProbeRoot, generation: RunGeneration) -> Self {
++    fn new(root: ProbeRoot, generation: RunGeneration) -> Self {
+         Self {
+             root,
++            records: StatusRecords::default(),
+             generation,
+             badge: None,
+             due: Vec::new(),
+@@ -304,6 +309,18 @@ impl Pane {
+         }
+     }
+ 
++    fn publish_records(
++        &mut self,
++        batch: &mut Batch<'_>,
++        session: SessionId,
++        process: ProcessIdentity,
++    ) -> Result<(), Rejected> {
++        for (stamp, report) in self.records.drain() {
++            batch.status_report(session, self.generation, process, &report, stamp)?;
++        }
++        Ok(())
++    }
++
+     /// Asks for a read at `time`. One due within [`COALESCE_MS`] of it
+     /// already serves both, at the earlier of the two times. Returns whether
+     /// this added a read.
+@@ -464,6 +481,7 @@ impl Pane {
+     /// A read issued at `issued` saw the command end: the evidence that
+     /// came before it goes, and later evidence stays for the next command.
+     fn forget_before(&mut self, issued: u64) {
++        self.records = StatusRecords::default();
+         self.interactive = self.interactive.filter(|&at| at >= issued);
+         self.last_edge = self.last_edge.filter(|&at| at >= issued);
+         self.pending = None;
+@@ -491,6 +509,7 @@ impl Pane {
+ 
+     /// A new generation: everything looked for under the old one goes.
+     fn advance(&mut self, generation: RunGeneration) {
++        self.records = StatusRecords::default();
+         self.generation = generation;
+         // The hub drops the badge with the generation.
+         self.badge = None;
+@@ -704,6 +723,7 @@ impl RunTracker {
+                 }
+             }
+             Evidence::PromptReturn => {
++                pane.records = StatusRecords::default();
+                 // The command ended: its evidence binds nothing after it.
+                 // A command typed ahead and waiting starts now, when the
+                 // shell runs it: Bash before 4.4 sends no `C` mark for it.
+@@ -760,6 +780,39 @@ impl RunTracker {
+         }
+     }
+ 
++    pub(super) fn status(
++        &mut self,
++        batch: &mut Batch<'_>,
++        session: SessionId,
++        report: StatusReport,
++        stamp: Stamp,
++        now: u64,
++    ) {
++        let Some(pane) = self.panes.get_mut(&session) else {
++            return;
++        };
++        if let Some((process, _)) = pane.bound {
++            let Some(run) = batch.state.panes.get(&session).and_then(|p| p.run.as_ref()) else {
++                return;
++            };
++            if report
++                .app
++                .as_deref()
++                .is_some_and(|app| app != run.status.cli.as_str())
++            {
++                return;
++            }
++            pane.records.update(report, stamp);
++            let _ = pane.publish_records(batch, session, process);
++        } else {
++            pane.records.update(report, stamp);
++            if pane.records.effective().is_some() && !pane.planning() {
++                pane.open(now);
++                tracing::info!(target: "spike7501", ms = SystemClock.unix_ms(), %session, "probe window opened by report");
++            }
++        }
++    }
++
+     /// The pane's bound run, stale or not, the generation it is bound
+     /// under, and when it was found: what a status report from the pane's
+     /// output is checked against. A report from before it was found is
+@@ -864,6 +917,11 @@ impl RunTracker {
+                     return self.lost(session, rejected);
+                 }
+                 if pane.bound.is_none() {
++                    if let Some(cli) = &badge
++                        && pane.records.app.as_deref() != Some(cli.as_str())
++                    {
++                        pane.records = StatusRecords::default();
++                    }
+                     pane.badge = badge;
+                 }
+                 if pane.stale_run() {
+@@ -952,13 +1010,24 @@ impl RunTracker {
+         }
+         // The second read must have sampled at least MIN_APART_MS after
+         // the first was applied: a slow first read may have sampled late.
++        if pane
++            .records
++            .app
++            .as_deref()
++            .is_some_and(|app| app != candidate.cli.as_str())
++        {
++            pane.records = StatusRecords::default();
++        }
++        let interactive = pane.interactive.is_some() || pane.records.effective().is_some();
+         let confirmed = pane
+             .pending
+             .as_ref()
+             .is_some_and(|(first, at)| *first == candidate && issued >= *at + MIN_APART_MS);
+-        if confirmed && pane.interactive.is_some() {
++        if confirmed && interactive {
+             let status = RunStatus::found(candidate.cli.clone());
+             batch.report(session, pane.generation, candidate.process, status)?;
++            tracing::info!(target: "spike7501", ms = SystemClock.unix_ms(), %session, cli = candidate.cli.as_str(), "run bound");
++            pane.publish_records(batch, session, candidate.process)?;
+             // The run replaces the badge in the hub.
+             pane.badge = None;
+             pane.bound = Some((candidate.process, false));
+@@ -1007,7 +1076,8 @@ impl RunTracker {
+             .due
+             .iter()
+             .any(|&t| t >= first + MIN_APART_MS && t <= confirm);
+-        if !confirmed && !soon && pane.interactive.is_some() {
++        if !confirmed && !soon && (pane.interactive.is_some() || pane.records.effective().is_some())
++        {
+             let allowed = match &mut pane.window {
+                 Some(window) if window.done => !std::mem::replace(&mut window.late_confirm, true),
+                 Some(_) => true,
+diff --git a/crates/tauminus-app/src/observer/feed.rs b/crates/tauminus-app/src/observer/feed.rs
+index 25817a3e..1b7fee9e 100644
+--- a/crates/tauminus-app/src/observer/feed.rs
++++ b/crates/tauminus-app/src/observer/feed.rs
+@@ -120,6 +120,7 @@ pub enum Observed {
+     Status {
+         session: SessionId,
+         report: StatusReport,
++        live: bool,
+         at: Instant,
+     },
+ }
+@@ -410,6 +411,10 @@ impl PaneState {
+ impl PaneFeed {
+     /// The view is shown `bytes`. Called on the session's pump.
+     pub fn output(&self, bytes: &[u8]) {
++        self.output_for(bytes, cfg!(windows));
++    }
++
++    pub(crate) fn output_for(&self, bytes: &[u8], live: bool) {
+         let mut state = self.lock();
+         let state = &mut *state;
+         // A report held for room goes first: it is older than this chunk.
+@@ -445,7 +450,7 @@ impl PaneFeed {
+                 .found_reports
+                 .drain(..)
+                 .filter_map(|(end, signal)| match signal {
+-                    OscSignal::Status(report) if report.id.is_none() => {
++                    OscSignal::Status(report) if live || report.id.is_none() => {
+                         Some((end, Found::Report(report)))
+                     }
+                     _ => None,
+@@ -458,8 +463,14 @@ impl PaneFeed {
+                 Found::Mark(mark) => mark_evidence(state, mark, &mut batch),
+                 Found::Switch(switch) => switch_evidence(state, switch, &mut batch),
+                 Found::Report(mut report) => {
++                    if live {
++                        state.at_prompt = false;
++                    }
+                     // No text is kept.
+                     report.question = None;
++                    if matches!(batch.last(), Some(Pending::Report(last)) if last == &report) {
++                        continue;
++                    }
+                     batch.push(Pending::Report(report));
+                 }
+             }
+@@ -467,8 +478,14 @@ impl PaneFeed {
+         // Of each kind only the last counts: a flood of marks or reports
+         // in one batch is one item each, so no pane fills the shared queue.
+         let mut kept: Vec<Pending> = Vec::new();
++        let mut reports = 0;
+         for item in batch.into_iter().rev() {
+-            if !kept.iter().any(|k| k.same_kind(&item)) {
++            if live && matches!(item, Pending::Report(_)) {
++                if reports < 64 {
++                    kept.push(item);
++                    reports += 1;
++                }
++            } else if !kept.iter().any(|k| k.same_kind(&item)) {
+                 kept.push(item);
+             }
+         }
+@@ -479,6 +496,7 @@ impl PaneFeed {
+                     let item = Observed::Status {
+                         session: self.session,
+                         report,
++                        live,
+                         at,
+                     };
+                     self.queue(state, item, at);
+@@ -518,6 +536,9 @@ impl PaneFeed {
+     }
+ 
+     fn send(&self, state: &mut PaneState, evidence: Evidence, at: Instant) {
++        if evidence == Evidence::PromptReturn {
++            state.held = None;
++        }
+         // The resync stands for the evidence it replaced, this item
+         // included: the running command's modes are what it reports.
+         let edge = matches!(evidence, Evidence::ModeEdge { .. });
+diff --git a/crates/tauminus-app/src/session.rs b/crates/tauminus-app/src/session.rs
+index f4a74f1a..4e79fa82 100644
+--- a/crates/tauminus-app/src/session.rs
++++ b/crates/tauminus-app/src/session.rs
+@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+ use std::time::Duration;
+ 
+ use tauminus_domain::agent_gate::Refusal;
++use tauminus_domain::osc_status::{OscScanner, OscSignal, QUERY_ANSWER};
+ use tauminus_domain::{
+     FlowControl, FlowSignal, OutputBatcher, PROMPT_TAIL, SessionId, SessionMeta, TerminalSize,
+     Wants, Watermarks, at_secret_prompt,
+@@ -20,8 +21,9 @@ use tokio::time::Instant;
+ use tracing::{debug, warn};
+ 
+ use crate::ports::{
+-    Foreground, InputDelivery, LaunchError, OutputSink, OutputTap, Repaint, Secret, TerminalEvent,
+-    TerminalInput, TerminalStream, Terminator, TransferAnswer, TransferHost,
++    Clock, Foreground, InputDelivery, LaunchError, OutputSink, OutputTap, Repaint, Secret,
++    SystemClock, TerminalEvent, TerminalInput, TerminalStream, Terminator, TransferAnswer,
++    TransferHost,
+ };
+ 
+ /// Limits and timings for terminal sessions.
+@@ -724,6 +726,10 @@ impl SessionManager {
+             _ => None,
+         };
+         let (views, view_requests) = mpsc::channel(1);
++        let queries = (cfg!(windows)
++            && meta.kind == tauminus_domain::SessionKind::Local
++            && !terminator.outlives())
++        .then(|| (OscScanner::new(), input.downgrade()));
+         {
+             let mut sessions = lock(&self.sessions);
+             if page.is_none_or(|page| page == self.page.load(Ordering::Relaxed)) {
+@@ -746,6 +752,7 @@ impl SessionManager {
+         }
+ 
+         let mut pump = Pump {
++            queries,
+             view_requests,
+             id,
+             meta,
+@@ -1536,6 +1543,7 @@ impl Close {
+ /// Moves one session's output from the stream to the view, and into the
+ /// screen model whether or not there is one.
+ struct Pump {
++    queries: Option<(OscScanner, mpsc::WeakSender<TerminalInput>)>,
+     view_requests: mpsc::Receiver<ViewRequest>,
+     id: SessionId,
+     meta: SessionMeta,
+@@ -1901,6 +1909,26 @@ impl Pump {
+             Some(transfer) if !transfer.idle() => return,
+             _ => chunk,
+         };
++        if let Some((scanner, input)) = &mut self.queries {
++            let mut queried = false;
++            for signal in scanner.feed(&chunk) {
++                match signal {
++                    OscSignal::StatusQuery => queried = true,
++                    OscSignal::Status(report) => {
++                        tracing::info!(target: "spike7501", ms = SystemClock.unix_ms(), session = %self.id, state = ?report.state, has_id = report.id.is_some(), "report received");
++                    }
++                    _ => {}
++                }
++            }
++            if queried
++                && let Some(input) = input.upgrade()
++                && input
++                    .try_send(TerminalInput::Data(QUERY_ANSWER.to_vec()))
++                    .is_ok()
++            {
++                tracing::info!(target: "spike7501", ms = SystemClock.unix_ms(), session = %self.id, "query answered");
++            }
++        }
+         self.show(chunk);
+     }
+ 
+@@ -1970,7 +1998,7 @@ impl Pump {
+             tap.output(batch);
+         }
+         if let Some(observed) = &self.control.observed {
+-            observed.output(batch);
++            observed.output_for(batch, self.queries.is_some());
+         }
+     }
+ 
+diff --git a/crates/tauminus-domain/src/agent_status.rs b/crates/tauminus-domain/src/agent_status.rs
+index 149bfe74..f44d2b53 100644
+--- a/crates/tauminus-domain/src/agent_status.rs
++++ b/crates/tauminus-domain/src/agent_status.rs
+@@ -759,7 +759,11 @@ impl AgentState {
+ 
+     /// Applies `evidence`. See the module documentation for the rules. O(1).
+     #[must_use]
+-    pub fn apply(mut self, evidence: Evidence) -> Self {
++    pub fn apply(self, evidence: Evidence) -> Self {
++        self.apply_for_pane(evidence, true)
++    }
++
++    pub fn apply_for_pane(mut self, evidence: Evidence, local: bool) -> Self {
+         let source = evidence.source();
+         let stamp = evidence.stamp();
+         // After a verified break in the journal the next hook report is the new
+@@ -786,7 +790,7 @@ impl AgentState {
+         let before = (self.activity(), self.input_kind(), self.source());
+         let visible_before = (self.activity(), self.input_kind(), self.result());
+         let revision = self.confirmation_revision;
+-        self.take(evidence);
++        self.take(evidence, cfg!(windows) && local);
+         if self.confirmation_revision != revision {
+             self.confirmed_evidence = Some(evidence);
+         }
+@@ -804,7 +808,7 @@ impl AgentState {
+     }
+ 
+     /// Takes a report whose number was accepted.
+-    fn take(&mut self, evidence: Evidence) {
++    fn take(&mut self, evidence: Evidence, prefer_osc: bool) {
+         let source = evidence.source();
+         let stamp = evidence.stamp();
+         if let Evidence::Process(_, report) = evidence {
+@@ -818,6 +822,14 @@ impl AgentState {
+             self.late(ended, source, step, stamp.at);
+             return;
+         }
++        if prefer_osc
++            && source == Source::Hook
++            && self.live & Source::Osc7501.bit() != 0
++            && matches!(step, Step::Idle | Step::Working | Step::NeedsInput(_))
++        {
++            self.outranked = Some(evidence);
++            return;
++        }
+ 
+         if source == Source::Screen {
+             self.screen_danger = match step {
+@@ -829,7 +841,13 @@ impl AgentState {
+         let holds = match step {
+             // A withdrawn record says nothing about a status the source did
+             // not hold.
+-            Step::Release => holder == Some(source),
++            Step::Release => {
++                holder == Some(source)
++                    || (prefer_osc
++                        && self.source() == Some(source)
++                        && self.live & source.bit() != 0)
++            }
++            _ if prefer_osc && source == Source::Osc7501 && self.screen_danger.is_none() => true,
+             _ => holder.is_none_or(|holder| source >= holder),
+         };
+         let releases = matches!(step, Step::Release | Step::SessionEnd);
+diff --git a/crates/tauminus-domain/src/osc_status.rs b/crates/tauminus-domain/src/osc_status.rs
+index eceded41..97dee0fc 100644
+--- a/crates/tauminus-domain/src/osc_status.rs
++++ b/crates/tauminus-domain/src/osc_status.rs
+@@ -57,6 +57,9 @@ const ESC: u8 = 0x1b;
+ const CAN: u8 = 0x18;
+ const SUB: u8 = 0x1a;
+ 
++pub const QUERY_ANSWER: &[u8] =
++    b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\";
++
+ /// An OSC 7501 state. `kind` exists only with `blocked`, as the protocol
+ /// says.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+@@ -92,6 +95,74 @@ pub struct StatusReport {
+     pub id: Option<String>,
+ }
+ 
++#[derive(Debug, Default)]
++pub struct StatusRecords {
++    pub app: Option<String>,
++    root: Option<StatusState>,
++    waiting: Vec<(String, StatusState)>,
++    transitions: std::collections::VecDeque<(Stamp, StatusState)>,
++}
++
++impl StatusRecords {
++    pub fn effective(&self) -> Option<StatusState> {
++        match self.root {
++            Some(state @ StatusState::Blocked(_)) => Some(state),
++            root => self.waiting.last().map(|&(_, state)| state).or(root),
++        }
++    }
++
++    pub fn update(&mut self, report: StatusReport, stamp: Stamp) {
++        let StatusReport { app, id, state, .. } = report;
++        if state != StatusState::Clear && app.is_none() {
++            return;
++        }
++        if let Some(app) = app
++            && self.app.as_ref() != Some(&app)
++        {
++            if state == StatusState::Clear
++                || (id.is_some() && !matches!(state, StatusState::Blocked(_)))
++            {
++                return;
++            }
++            *self = Self {
++                app: Some(app),
++                ..Self::default()
++            };
++        }
++        let before = self.effective();
++        if let Some(id) = id {
++            self.waiting.retain(|(key, _)| *key != id);
++            if matches!(state, StatusState::Blocked(_)) && self.waiting.len() < 16 {
++                self.waiting.push((id, state));
++            }
++        } else {
++            self.root = (state != StatusState::Clear).then_some(state);
++        }
++        let after = self.effective();
++        if before != after {
++            if self.transitions.len() == 32 {
++                self.transitions.pop_front();
++            }
++            self.transitions
++                .push_back((stamp, after.unwrap_or(StatusState::Clear)));
++        }
++    }
++
++    pub fn drain(&mut self) -> impl Iterator<Item = (Stamp, StatusReport)> {
++        self.transitions.drain(..).map(|(stamp, state)| {
++            (
++                stamp,
++                StatusReport {
++                    app: self.app.clone(),
++                    id: None,
++                    question: None,
++                    state,
++                },
++            )
++        })
++    }
++}
++
+ /// Which notification sequence an agent wrote.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+ pub enum Notifier {
+@@ -104,6 +175,7 @@ pub enum Notifier {
+ /// What the scanner found in the output.
+ #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+ pub enum OscSignal {
++    StatusQuery,
+     Status(StatusReport),
+     /// A desktop notification. Its text is not kept.
+     Notification(Notifier),
+@@ -126,7 +198,7 @@ impl OscSignal {
+             Self::Status(report) if report.id.is_none() => {
+                 Some(Evidence::Osc7501(stamp, report.state))
+             }
+-            Self::Status(_) => None,
++            Self::Status(_) | Self::StatusQuery => None,
+             Self::Notification(_) | Self::Bell => Some(Evidence::Weak(stamp)),
+         }
+     }
+@@ -308,6 +380,7 @@ pub fn parse_osc(payload: &[u8]) -> Option<OscSignal> {
+     let split = memchr(b';', payload)?;
+     let (code, rest) = (&payload[..split], &payload[split + 1..]);
+     match code {
++        b"7501" if rest == b"?" => Some(OscSignal::StatusQuery),
+         b"7501" => parse_status(rest).map(OscSignal::Status),
+         b"9" if !is_conemu(rest) => Some(OscSignal::Notification(Notifier::Osc9)),
+         b"777" if rest.split(|&byte| byte == b';').next() == Some(b"notify") => {
