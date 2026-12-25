@@ -184,7 +184,7 @@ describe("the question before a host is deleted", () => {
   it.each([false, true])(
     "deletes only the matching pane of a shared tab (host project: %s)",
     async (anchored) => {
-      const { app, host } = await setup();
+      const { app, host } = await setup({ address: "reconnect.test" });
       const other = app.hosts.getSnapshot().view.hosts.find((item) => item.label === "other")!;
       if (!host.target || !other.target) throw new Error("missing SSH target");
       app.workspace.newTab(
@@ -224,7 +224,7 @@ describe("the question before a host is deleted", () => {
   );
 
   it("lists what is open by count and name, and puts Cancel first", async () => {
-    const { app, host, files } = await setup({ tunnel: true });
+    const { app, host, files } = await setup({ tunnel: true, address: "reconnect.test" });
     expect(app.tabs.connectHost(host).ok).toBe(true);
     const session = await files.open(host.id, () => Promise.resolve({ kind: "cancel" }));
     await files.download(session.id, "/home/ops/app.log", "/home/me", true);
@@ -244,7 +244,7 @@ describe("the question before a host is deleted", () => {
   });
 
   it("says its open sessions end, and that the remote process is unverified", async () => {
-    const { app, host } = await setup();
+    const { app, host } = await setup({ address: "reconnect.test" });
     app.tabs.connectHost(host);
     app.hostActions.askDeleteHost(host.id);
     const dialog = question();
