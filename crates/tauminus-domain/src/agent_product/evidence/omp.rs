@@ -216,14 +216,28 @@ pub(super) static EVIDENCE: Evidence = Evidence {
             ),
         ],
     }),
-    results: &[Outcome {
-        os: Platform::Windows,
-        os_version: "11 Pro 10.0.26300",
-        version: "19.8.9",
-        inventory: Verdict::Native("found by the app's host scan (#1099)"),
-        presence: Verdict::Native(
-            "found in real PowerShell panes on ConPTY in 372 ms, and after a delayed start; never for --help; exit seen on Ctrl+C and Ctrl+C twice (#1064)",
-        ),
-        activity: Verdict::Blocked("activity evidence is #1049's; Unknown until then"),
-    }],
+    results: &[
+        Outcome {
+            os: Platform::Windows,
+            os_version: "11 Pro 10.0.26300",
+            version: "19.8.9",
+            inventory: Verdict::Native("found by the app's host scan (#1099)"),
+            presence: Verdict::Native(
+                "found in real PowerShell panes on ConPTY in 372 ms, and after a delayed start; never for --help; exit seen on Ctrl+C and Ctrl+C twice (#1064)",
+            ),
+            activity: Verdict::Blocked("activity evidence is #1049's; Unknown until then"),
+        },
+        Outcome {
+            os: Platform::Linux,
+            os_version: "Ubuntu 24.04 on WSL2",
+            version: "19.8.14",
+            inventory: Verdict::Unsupported("found by name only: a plain binary in ~/.local/bin"),
+            presence: Verdict::Native(
+                "found in 20 of 20 starts in real bash panes, 10 of them delayed; typed starts p50 876 ms; never for --help or --version; exit seen each time (#1130)",
+            ),
+            activity: Verdict::Blocked(
+                "reports idle by OSC 7501 with no prompt sent; the other states need one, which needs an account (#1130)",
+            ),
+        },
+    ],
 };
