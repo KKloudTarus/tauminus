@@ -3,7 +3,7 @@
 
 //! The probe roots a native adapter mints (ADR 0051): each stands for one
 //! shell, bound to its start time so a reused process id never reads as
-//! the shell. Shared by the Windows walk and the Linux group reader.
+//! the shell. Shared by the Windows walk and the group reader.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,7 +15,7 @@ use tauminus_app::ports::ProbeRoot;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Shell {
     pub pid: u32,
-    /// Its creation (Windows) or start (Linux) time.
+    /// Its creation (Windows) or start (Linux, macOS) time.
     pub created: u64,
 }
 

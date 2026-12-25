@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tauminus_domain::agent_product::AgentProduct;
 
@@ -49,6 +49,8 @@ struct Fake {
     changes_on_reread: Mutex<Option<(u32, Stat)>>,
     /// Paths and the files they link to.
     links: Mutex<HashMap<String, String>>,
+    /// Starts are the clock's, as on macOS.
+    clock: AtomicBool,
 }
 
 impl Fake {
@@ -129,6 +131,10 @@ impl ProcFs for Arc<Fake> {
                 .map(|p| p.stat)
                 .collect(),
         )
+    }
+
+    fn starts_in_order(&self) -> bool {
+        !self.clock.load(Ordering::Relaxed)
     }
 
     fn stat(&self, pid: u32) -> Result<Stat, Refused> {
@@ -249,6 +255,16 @@ fn the_prompt_reads_no_foreground_and_each_install_reads_as_its_product() {
             "/home/me/.npm-global/lib/node_modules/@anthropic-ai/claude-code-linux-x64/claude",
             "claude-code",
         ),
+        (
+            "/opt/homebrew/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex",
+            "codex",
+        ),
+        (
+            "/opt/homebrew/Caskroom/claude-code/2.1.352/claude",
+            "claude-code",
+        ),
+        ("/Users/me/.opencode/bin/opencode", "opencode"),
+        ("/usr/local/Caskroom/codex/0.180.0/bin/codex", "codex"),
     ] {
         fake.job(300, SHELL, 300, executable, "agent");
         fake.front(300);
@@ -391,6 +407,19 @@ fn only_the_shells_terminal_and_session_count() {
     fake.job(300, SHELL, 300, "/usr/bin/vim", "vim");
     fake.job(400, SHELL, 400, CLAUDE, "claude");
     assert_eq!(read(&probe, &lease), ForegroundRead::OtherProcess);
+}
+
+/// The clock was set back between an agent's start and its tool's.
+#[test]
+fn a_tool_older_than_its_agent_by_the_clock_is_still_its_child() {
+    let fake = Fake::new();
+    fake.clock.store(true, Ordering::Relaxed);
+    let (probe, lease) = probe(&fake);
+    fake.job(300, SHELL, 300, CLAUDE, "claude");
+    fake.job(301, 300, 300, RG, "rg needle");
+    fake.edit(301, |stat| stat.start = 15);
+    fake.front(300);
+    assert_eq!(read(&probe, &lease), candidate("claude-code", 300));
 }
 
 #[test]

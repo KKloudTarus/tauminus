@@ -712,6 +712,31 @@ fn install_path(
     }
 }
 
+/// The product whose command the program at `path` is, when it lies in the
+/// keg or cask of that product's catalog formula or cask under a trusted
+/// Homebrew prefix: `/opt/homebrew/Caskroom/claude-code/2.1.352/claude`.
+/// Another program in the same folder, as a helper, is none. The process
+/// adapters read a running program with it, as [`install_path`] reads an
+/// installed one.
+#[must_use]
+pub fn homebrew_program(path: &str) -> Option<AgentProduct> {
+    if !in_brew_room(path) {
+        return None;
+    }
+    let command = path.rsplit('/').next()?;
+    let names: Vec<_> = candidates(command)
+        .map(|candidate| candidate.product)
+        .collect();
+    match install_path(path, &names)? {
+        (
+            product,
+            Fact::Known(InstallSource::HomebrewFormula(_) | InstallSource::HomebrewCask(_)),
+            _,
+        ) => Some(product),
+        _ => None,
+    }
+}
+
 /// The version directory when `target` lies in `<prefix><room>/<name>/<version>/`,
 /// where `name` is the last component of the formula or cask (`tap/omp`
 /// installs `omp`).

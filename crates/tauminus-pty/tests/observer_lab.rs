@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Real panes through the whole passive observer (#1050 on Windows, #1051
-//! and #1125 on Linux): the native PTY, the session manager's feed, the
+//! and #1125 on Linux, #1052 on macOS): the native PTY, the session manager's feed, the
 //! observer task and this machine's probe, as the desktop composes them
 //! with the switch on. Agent CLIs are started by typing their command at
 //! the shell, and exited with Ctrl+C; no prompt is ever sent, so nothing is
@@ -32,7 +32,7 @@
 //! or in a managed pane, no read at idle prompts, and nothing left after
 //! the cycles. Latencies are reported against the 2 s and 3 s targets.
 
-#![cfg(any(windows, target_os = "linux"))]
+#![cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #![expect(
     clippy::print_stdout,
     reason = "the measurements are the output, read with --nocapture"
@@ -218,11 +218,20 @@ impl Lab {
                 "-i".to_owned(),
             ],
         );
+        // The system's own shell, with an empty profile of the lab's.
+        #[cfg(target_os = "macos")]
+        let (program, args) = ("zsh", vec!["-i".to_owned()]);
+        let env = if cfg!(target_os = "macos") {
+            std::fs::write(self.dir.join(".zshrc"), "").unwrap();
+            vec![("ZDOTDIR".to_owned(), self.dir.display().to_string())]
+        } else {
+            Vec::new()
+        };
         LocalShell {
             program: Some(program.into()),
             args,
             cwd: Some(self.dir.clone()),
-            env: Vec::new(),
+            env,
             integration,
             typed: true,
         }
@@ -706,7 +715,7 @@ async fn the_observer_on_real_panes() {
 }
 
 /// This process's CPU time, memory and open handles (file descriptors on
-/// Linux).
+/// Linux and macOS).
 #[derive(Clone, Copy)]
 struct Usage {
     cpu: Duration,
@@ -733,6 +742,29 @@ fn usage() -> Usage {
         cpu: Duration::from_millis(ticks * 10),
         memory: rss_kib * 1024,
         handles,
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[expect(clippy::disallowed_methods, reason = "a test waits for a short tool")]
+fn usage() -> Usage {
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-o", "time=,rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .unwrap();
+    let line = String::from_utf8(output.stdout).unwrap();
+    let mut fields = line.split_whitespace();
+    // `minutes:seconds.hundredths`, then KiB.
+    let cpu = fields
+        .next()
+        .unwrap()
+        .split(':')
+        .fold(0.0, |sum, part| sum * 60.0 + part.parse::<f64>().unwrap());
+    let rss_kib: u64 = fields.next().unwrap().parse().unwrap();
+    Usage {
+        cpu: Duration::from_secs_f64(cpu),
+        memory: rss_kib * 1024,
+        handles: std::fs::read_dir("/dev/fd").unwrap().count() as u64,
     }
 }
 

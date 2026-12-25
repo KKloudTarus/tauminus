@@ -40,7 +40,7 @@ use std::thread;
 use std::time::Duration;
 
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 use tauminus_app::ports::{
     ExitCallback, ExitWatch, ExitWatchError, ForegroundRead, ObserverCapability, ProcessIdentity,
     Unavailable, UnsupportedReason,
@@ -175,14 +175,14 @@ fn spawn(
     let read_ready = readiness.clone();
     let master = Arc::new(Mutex::new(pair.master));
     let guard = Arc::new(process::ProcessGuard::default());
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     let root = observable(shell)
         .then(|| child.process_id())
         .flatten()
         .and_then(register_root);
     let terminator = PtyTerminator {
         guard: Arc::clone(&guard),
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         root,
         killer: Mutex::new(child.clone_killer()),
         #[cfg(unix)]
@@ -256,7 +256,7 @@ struct PtyTerminator {
     #[cfg(windows)]
     shell_pid: Option<u32>,
     /// The passive observer's root for this shell, forgotten with the session.
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     root: Option<foreground::roots::RootLease>,
     /// Read for the terminal's foreground process group, which only Unix has.
     #[cfg(unix)]
@@ -322,11 +322,11 @@ impl Terminator for PtyTerminator {
     }
 
     fn probe_root(&self) -> Option<ProbeRoot> {
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         {
             self.root.as_ref().map(foreground::roots::RootLease::root)
         }
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         {
             None
         }
@@ -347,7 +347,7 @@ impl Terminator for PtyTerminator {
 /// identity would need a reader inside the distro, which the observer never
 /// starts, so a WSL pane has no root and stays on the legacy path with
 /// [`UnsupportedReason::Remote`].
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 fn observable(shell: &LocalShell) -> bool {
     if !shell.typed {
         return false;
@@ -370,20 +370,20 @@ fn observable(shell: &LocalShell) -> bool {
 }
 
 /// The process adapter for This computer's shells (ADR 0051): the one the
-/// observer reads the roots of [`Terminator::probe_root`] with. Windows and
-/// Linux have one; elsewhere it reports [`UnsupportedReason::Platform`]
-/// until its native adapter lands.
+/// observer reads the roots of [`Terminator::probe_root`] with. Windows,
+/// Linux and macOS have one; elsewhere it reports
+/// [`UnsupportedReason::Platform`].
 #[must_use]
 pub fn local_probe() -> Arc<dyn ForegroundProbe> {
     #[cfg(windows)]
     {
         windows_probe().clone()
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        linux_probe().clone()
+        group_probe().clone()
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         Arc::new(NoProbe)
     }
@@ -395,22 +395,23 @@ fn register_root(pid: u32) -> Option<foreground::roots::RootLease> {
     windows_probe().register(pid)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn register_root(pid: u32) -> Option<foreground::roots::RootLease> {
-    linux_probe().register(pid)
+    group_probe().register(pid)
 }
 
 #[cfg(target_os = "linux")]
-type LinuxProbe = foreground::group::GroupProbe<foreground::linux::Procfs>;
+type Processes = foreground::linux::Procfs;
+#[cfg(target_os = "macos")]
+type Processes = foreground::libproc::Libproc;
 
-#[cfg(target_os = "linux")]
-fn linux_probe() -> &'static Arc<LinuxProbe> {
-    static PROBE: std::sync::OnceLock<Arc<LinuxProbe>> = std::sync::OnceLock::new();
-    PROBE.get_or_init(|| {
-        Arc::new(foreground::group::GroupProbe::new(
-            foreground::linux::Procfs,
-        ))
-    })
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+type LocalGroupProbe = foreground::group::GroupProbe<Processes>;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn group_probe() -> &'static Arc<LocalGroupProbe> {
+    static PROBE: std::sync::OnceLock<Arc<LocalGroupProbe>> = std::sync::OnceLock::new();
+    PROBE.get_or_init(|| Arc::new(foreground::group::GroupProbe::new(Processes::default())))
 }
 
 #[cfg(windows)]
@@ -427,10 +428,10 @@ fn windows_probe() -> &'static Arc<WindowsProbe> {
 }
 
 /// A platform with no native adapter yet: no root is ever minted.
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 struct NoProbe;
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 impl ForegroundProbe for NoProbe {
     fn capability(&self) -> ObserverCapability {
         ObserverCapability::Unsupported(UnsupportedReason::Platform)

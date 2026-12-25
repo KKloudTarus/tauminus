@@ -626,6 +626,50 @@ fn linux_vendor_layouts_identify_their_product() {
     }
 }
 
+/// The macOS installs the passive observer accepts (#1052): each vendor
+/// installer's release and each npm package's binary, and nothing beside
+/// them. Homebrew's folders are the inventory's to read.
+#[test]
+fn macos_vendor_layouts_identify_their_product() {
+    let native = |path: &str| by_entry_point(path, EntryKind::Native).collect::<Vec<_>>();
+    for (path, product) in [
+        (
+            "/Users/me/.local/share/claude/versions/2.1.358",
+            AgentProduct::ClaudeCode,
+        ),
+        (
+            "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+            AgentProduct::ClaudeCode,
+        ),
+        (
+            "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/node_modules/@anthropic-ai/claude-code-darwin-arm64/claude",
+            AgentProduct::ClaudeCode,
+        ),
+        (
+            "/Users/me/.codex/packages/standalone/releases/0.180.0-aarch64-apple-darwin/bin/codex",
+            AgentProduct::Codex,
+        ),
+        (
+            "/Users/me/.nvm/versions/node/v25.2.1/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex",
+            AgentProduct::Codex,
+        ),
+        (
+            "/usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-x64/vendor/x86_64-apple-darwin/bin/codex",
+            AgentProduct::Codex,
+        ),
+    ] {
+        assert_eq!(native(path), [product], "{path}");
+    }
+    for path in [
+        "/opt/homebrew/bin/claude",
+        "/opt/homebrew/Caskroom/claude-code/2.1.352/claude",
+        "/opt/homebrew/lib/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex-code-mode-host",
+        "/Users/me/.local/bin/codex",
+    ] {
+        assert_eq!(native(path).len(), 0, "{path}");
+    }
+}
+
 /// The Windows install scripts put each product in a folder of its own, as
 /// they were seen on 2026-12-23; the same file name in a shared folder, or a
 /// folder of another name, is only a command name.

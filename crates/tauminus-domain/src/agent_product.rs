@@ -709,11 +709,16 @@ static CATALOG: [Profile; 18] = [
             native(".local/share/claude/versions/{version}"),
             // The Linux x64 package's binary (`npm pack`, 2.1.355).
             native("node_modules/@anthropic-ai/claude-code-linux-x64/claude"),
+            // The macOS packages' binary (`npm pack`, 2.1.358).
+            native("node_modules/@anthropic-ai/claude-code-darwin-arm64/claude"),
+            native("node_modules/@anthropic-ai/claude-code-darwin-x64/claude"),
         ]),
         installs: &[
             vendor(Fact::Known(Channel::SelfUpdate)),
             npm("@anthropic-ai/claude-code"),
             cask("claude-code"),
+            // The same cask on the latest channel (2.1.358 beside 2.1.352).
+            cask("claude-code@latest"),
             winget("Anthropic.ClaudeCode"),
         ],
         platforms: ALL_THREE,
@@ -761,6 +766,9 @@ static CATALOG: [Profile; 18] = [
             native(
                 "node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex",
             ),
+            // The macOS packages' binary (`npm pack`, 0.180.0).
+            native("node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex"),
+            native("node_modules/@openai/codex-darwin-x64/vendor/x86_64-apple-darwin/bin/codex"),
         ]),
         installs: &[vendor(Fact::Unknown), npm("@openai/codex"), cask("codex")],
         platforms: ALL_THREE,
@@ -875,6 +883,9 @@ static CATALOG: [Profile; 18] = [
             native("node_modules/@opencode/cli/bin/opencode.exe"),
             node("node_modules/opencode-ai/bin/opencode"),
             native("node_modules/opencode-ai/bin/opencode.exe"),
+            // The install script's own folder on macOS and Linux
+            // (https://opencode.ai/install, `INSTALL_DIR`).
+            native(".opencode/bin/opencode"),
         ]),
         installs: &[
             vendor(Fact::Known(Channel::SelfUpdate)),

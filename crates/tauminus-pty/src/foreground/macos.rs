@@ -10,6 +10,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 // nix has no libproc or KERN_PROCARGS2 wrapper; its re-exported libc does.
+use nix::errno::Errno;
 use nix::libc;
 use tauminus_app::ports::Foreground;
 
@@ -48,7 +49,7 @@ pub(crate) fn in_front(leader: Option<i32>, shell: Option<i32>, tty: Option<&Pat
     if !before.leads(pid, tty) || session.is_none() || session != shell.and_then(self::session) {
         return Foreground::Running;
     }
-    let Some(exe) = executable(pid) else {
+    let Ok(exe) = executable(pid) else {
         return Foreground::Running;
     };
     let found =
@@ -107,7 +108,7 @@ fn member(pid: i32) -> Option<Member> {
     unsafe_code,
     reason = "getsid takes a plain pid and returns a plain pid"
 )]
-fn session(pid: i32) -> Option<i32> {
+pub(super) fn session(pid: i32) -> Option<i32> {
     // SAFETY: no pointers; an unknown or inaccessible pid returns -1.
     let sid = unsafe { libc::getsid(pid) };
     (sid > 0).then_some(sid)
@@ -117,21 +118,186 @@ fn session(pid: i32) -> Option<i32> {
     unsafe_code,
     reason = "libproc has no safe wrapper in nix; the call writes into an owned buffer of the given size"
 )]
-fn executable(pid: i32) -> Option<String> {
-    let mut path = vec![0u8; usize::try_from(libc::PROC_PIDPATHINFO_MAXSIZE).ok()?];
-    let size = u32::try_from(path.len()).ok()?;
+pub(super) fn executable(pid: i32) -> Result<String, Errno> {
+    let size = u32::try_from(libc::PROC_PIDPATHINFO_MAXSIZE).map_err(|_| Errno::EINVAL)?;
+    let mut path = vec![0u8; size as usize];
+    Errno::clear();
     // SAFETY: `path` is writable for `size` bytes.
     let len = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), size) };
-    path.truncate(usize::try_from(len).ok().filter(|&len| len > 0)?);
-    String::from_utf8(path).ok()
+    match usize::try_from(len) {
+        Ok(len) if len > 0 => path.truncate(len),
+        _ => return Err(Errno::last()),
+    }
+    String::from_utf8(path).map_err(|_| Errno::EILSEQ)
+}
+
+/// Whether libproc lets this process look at `pid`: not at another user's.
+#[expect(
+    unsafe_code,
+    reason = "libproc has no safe wrapper in nix; the call fills one owned, correctly sized struct"
+)]
+pub(super) fn readable(pid: i32) -> Result<(), Errno> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = i32::try_from(size_of::<libc::proc_bsdinfo>()).map_err(|_| Errno::EINVAL)?;
+    Errno::clear();
+    // SAFETY: `info` is writable for `size` bytes, the size of the struct
+    // PROC_PIDTBSDINFO fills; it is not read.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if written == size {
+        Ok(())
+    } else {
+        Err(Errno::last())
+    }
+}
+
+/// The folder a process runs in, for a script path relative to it.
+#[expect(
+    unsafe_code,
+    reason = "libproc has no safe wrapper in nix; the call fills one owned, correctly sized struct"
+)]
+pub(super) fn working_directory(pid: i32) -> Option<String> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+    let size = i32::try_from(size_of::<libc::proc_vnodepathinfo>()).ok()?;
+    // SAFETY: `info` is writable for `size` bytes, the size of the struct
+    // PROC_PIDVNODEPATHINFO fills.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if written != size {
+        return None;
+    }
+    // SAFETY: proc_pidinfo wrote the whole struct, which was zeroed before.
+    let info = unsafe { info.assume_init() };
+    let path: Vec<u8> = info
+        .pvi_cdir
+        .vip_path
+        .iter()
+        .flatten()
+        .map(|&c| c.cast_unsigned())
+        .take_while(|&b| b != 0)
+        .collect();
+    String::from_utf8(path).ok().filter(|p| !p.is_empty())
+}
+
+/// A process's group, its terminal's foreground group and device, and its
+/// start, as libproc has them: for a test of the kernel record's layout.
+#[cfg(test)]
+pub(super) fn facts(pid: i32) -> Option<(u32, u32, u32, (u64, u64))> {
+    member(pid).map(|m| (m.group, m.foreground, m.tty, m.started))
+}
+
+/// How many threads a process has, for tests that count what a wait leaves.
+#[cfg(test)]
+#[expect(
+    unsafe_code,
+    reason = "libproc has no safe wrapper in nix; the call fills one owned, correctly sized struct"
+)]
+pub(super) fn threads(pid: i32) -> Option<usize> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
+    let size = i32::try_from(size_of::<libc::proc_taskinfo>()).ok()?;
+    // SAFETY: `info` is writable for `size` bytes, the size of the struct
+    // PROC_PIDTASKINFO fills.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTASKINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if written != size {
+        return None;
+    }
+    // SAFETY: proc_pidinfo wrote the whole struct, which was zeroed before.
+    usize::try_from(unsafe { info.assume_init() }.pti_threadnum).ok()
+}
+
+/// The kernel's `kinfo_proc` records for `KERN_PROC` and `which`: all
+/// processes, or one, with no record for a pid that names none. Unlike
+/// libproc it answers for other users' processes too.
+#[expect(
+    unsafe_code,
+    reason = "sysctl has no safe wrapper in nix; each call writes into an owned buffer of the given size"
+)]
+pub(super) fn process_records(which: &[libc::c_int]) -> Option<Vec<u8>> {
+    let mut mib = vec![libc::CTL_KERN, libc::KERN_PROC];
+    mib.extend_from_slice(which);
+    let names = u32::try_from(mib.len()).ok()?;
+    // Processes may start between the size and the read: try again then.
+    for _ in 0..4 {
+        let mut size = 0;
+        // SAFETY: asks only for the size; no buffer and no new value.
+        let sized = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                names,
+                std::ptr::null_mut(),
+                &raw mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if sized != 0 {
+            return None;
+        }
+        // The kernel already adds room for a few more processes.
+        let mut buffer = vec![0u8; size];
+        // SAFETY: `buffer` is writable for `size` bytes; no new value is set.
+        let read = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                names,
+                buffer.as_mut_ptr().cast(),
+                &raw mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if read == 0 {
+            buffer.truncate(size);
+            return Some(buffer);
+        }
+        if Errno::last() != Errno::ENOMEM {
+            return None;
+        }
+    }
+    None
 }
 
 /// The process's arguments, NUL-terminated from `argv[0]`, as Linux's `cmdline` has them.
+pub(super) fn arguments(pid: i32) -> Option<Vec<u8>> {
+    argv(&procargs(pid)?).map(<[u8]>::to_vec)
+}
+
+/// The path the process's program was started by, as `exec` was given it:
+/// the kernel keeps it when the file goes. `None` for another user's process.
+pub(super) fn started_by(pid: i32) -> Option<Vec<u8>> {
+    let procargs = procargs(pid)?;
+    let path = procargs.get(4..)?.split(|&b| b == 0).next()?;
+    (!path.is_empty()).then(|| path.to_vec())
+}
+
+/// The kernel's `KERN_PROCARGS2` answer, whose shape [`argv`] says.
 #[expect(
     unsafe_code,
     reason = "sysctl has no safe wrapper in nix; each call writes into an owned value of the given size"
 )]
-fn arguments(pid: i32) -> Option<Vec<u8>> {
+fn procargs(pid: i32) -> Option<Vec<u8>> {
     let mut most: libc::c_int = 0;
     let mut size = size_of::<libc::c_int>();
     let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
@@ -167,7 +333,7 @@ fn arguments(pid: i32) -> Option<Vec<u8>> {
         return None;
     }
     buffer.truncate(size);
-    argv(&buffer).map(<[u8]>::to_vec)
+    Some(buffer)
 }
 
 /// `KERN_PROCARGS2` holds `argc`, the executable path, NUL padding up to the

@@ -478,8 +478,8 @@ host and shows none that it did not open.
 - A plain local shell that runs an agent CLI typed at its prompt (`claude`,
   `codex`, …) shows that CLI's mark on its tab until the CLI exits. The app
   looks at what runs in front of the shell only after the user presses
-  Enter, and then while something runs (Windows and Linux). A PowerShell tab
-  shows the PowerShell mark.
+  Enter, and then while something runs. A PowerShell tab shows the PowerShell
+  mark.
 - Maximise then restore keeps the split ratio, the selected tab, the content
   and the focus.
 - Closing a tab or pane ends a local process, or the connection to a host, whose

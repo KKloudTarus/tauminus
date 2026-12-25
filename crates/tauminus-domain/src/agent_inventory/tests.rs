@@ -632,6 +632,50 @@ fn opencode_cli_and_opencode_ai_are_different_sources() {
     );
 }
 
+/// A program in the keg or cask of its own product's catalog entry, under a
+/// prefix Homebrew uses, and nothing else that looks like one.
+#[test]
+fn a_program_in_its_own_keg_or_cask_is_its_product() {
+    for (path, product) in [
+        (
+            "/opt/homebrew/Caskroom/claude-code/2.1.352/claude",
+            AgentProduct::ClaudeCode,
+        ),
+        (
+            "/opt/homebrew/Caskroom/claude-code@latest/2.1.358/claude",
+            AgentProduct::ClaudeCode,
+        ),
+        (
+            "/usr/local/Caskroom/codex/0.180.0/bin/codex",
+            AgentProduct::Codex,
+        ),
+        (
+            "/opt/homebrew/Cellar/omp/3.1.0/bin/omp",
+            AgentProduct::OhMyPi,
+        ),
+        (
+            "/home/linuxbrew/.linuxbrew/Cellar/opencode/1.19.6/bin/opencode",
+            AgentProduct::OpenCode,
+        ),
+    ] {
+        assert_eq!(homebrew_program(path), Some(product), "{path}");
+    }
+    for path in [
+        "/opt/homebrew/bin/claude",
+        "/opt/homebrew/Caskroom/other/2.1.352/claude",
+        "/opt/homebrew/Caskroom/codex/0.180.0/bin/codex-code-mode-host",
+        "/opt/homebrew/Caskroom/codex/0.180.0/bin/claude",
+        "/opt/homebrew/Cellar/claude-code/2.1.352/claude",
+        "/Users/me/Caskroom/claude-code/2.1.352/claude",
+        "/opt/homebrew/Caskroom/claude-code@other/2.1.358/claude",
+        // Another formula's keg, whatever lies inside it.
+        "/opt/homebrew/Cellar/other/1.0/x/uv/tools/aider-chat/bin/aider",
+        "",
+    ] {
+        assert_eq!(homebrew_program(path), None, "{path}");
+    }
+}
+
 #[test]
 fn homebrew_and_winget_installs_name_their_catalog_source() {
     let cask = link(
