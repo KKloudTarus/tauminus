@@ -1,0 +1,1724 @@
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/app/PhoneFrame.tsx b/apps/desktop/src/app/PhoneFrame.tsx
+--- a/apps/desktop/src/app/PhoneFrame.tsx	2026-12-24 22:47:15.000000000 +0700
++++ b/apps/desktop/src/app/PhoneFrame.tsx	2026-12-25 22:08:21.874711800 +0700
+@@ -129,7 +129,7 @@
+               type="button"
+               aria-label={
+                 count
+-                  ? `${t("Agents")}, ${count} ${t(count === 1 ? "needs input" : "need input")}`
++                  ? `${t("Agents")}, ${count} ${(count === 1 ? "needs attention" : "need attention")}`
+                   : t(name)
+               }
+               aria-current={active === name ? "page" : undefined}
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/app/agent-conversation.ts b/apps/desktop/src/app/agent-conversation.ts
+--- a/apps/desktop/src/app/agent-conversation.ts	2026-12-24 22:47:15.000000000 +0700
++++ b/apps/desktop/src/app/agent-conversation.ts	2026-12-25 20:19:24.862857900 +0700
+@@ -51,6 +51,7 @@
+   let pending: AgentStartView | undefined = request;
+   return {
+     kind: "plain-agent",
++    ...((request as any).existing ? { output: true } : {}),
+     hostId: request.hostId,
+     label,
+     hostLabel,
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/app/styles.css b/apps/desktop/src/app/styles.css
+--- a/apps/desktop/src/app/styles.css	2026-12-24 22:47:15.000000000 +0700
++++ b/apps/desktop/src/app/styles.css	2026-12-25 21:45:50.002850400 +0700
+@@ -41,8 +41,8 @@
+   --color-pressed: var(--tm-pressed);
+   --color-off: var(--tm-off);
+   --color-status-attention: var(--tm-status-attention);
+-  --color-status-progress: var(--tm-status-progress);
+-  --color-status-completed: var(--tm-status-completed);
++  --color-status-working: var(--tm-status-working);
++  --color-status-done: var(--tm-status-done);
+   --color-status-idle: var(--tm-status-idle);
+   --shadow-elev-1: var(--tm-elev-1);
+   --shadow-elev-2: var(--tm-elev-2);
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/design/icons.tsx b/apps/desktop/src/design/icons.tsx
+--- a/apps/desktop/src/design/icons.tsx	2026-12-24 22:47:15.000000000 +0700
++++ b/apps/desktop/src/design/icons.tsx	2026-12-25 21:45:50.002850400 +0700
+@@ -24,6 +24,7 @@
+   ArrowUpRight01Icon,
+   BubbleChatIcon,
+   Cancel01Icon,
++  CancelCircleIcon,
+   CheckmarkCircle02Icon,
+   CircleIcon,
+   CircleDashedIcon,
+@@ -151,6 +152,7 @@
+ export const ChevronDown = adapt(ArrowDown01Icon);
+ export const ChevronRight = adapt(ArrowRight01Icon);
+ export const Check = adapt(Tick02Icon);
++export const CloseCircle = adapt(CancelCircleIcon);
+ export const CheckCircle = adapt(CheckmarkCircle02Icon);
+ /** A dependency that is not installed, or not known yet. */
+ export const NotInstalled = adapt(CircleDashedIcon);
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/design/primitives.css b/apps/desktop/src/design/primitives.css
+--- a/apps/desktop/src/design/primitives.css	2026-12-24 22:47:15.000000000 +0700
++++ b/apps/desktop/src/design/primitives.css	2026-12-25 21:12:45.944747100 +0700
+@@ -1629,3 +1629,14 @@
+     min-width: 44px;
+   }
+ }
++
++/* A terminal in a window: its own header, then the terminal to the edges. */
++@layer components {
++  .tm-terminal-dialog .tm-dialog-body {
++    padding: 0;
++    overflow: hidden;
++  }
++  .tm-terminal-dialog output[data-headless] {
++    display: none !important;
++  }
++}
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/design/tokens.css b/apps/desktop/src/design/tokens.css
+--- a/apps/desktop/src/design/tokens.css	2026-12-24 22:47:15.000000000 +0700
++++ b/apps/desktop/src/design/tokens.css	2026-12-25 21:45:50.003997900 +0700
+@@ -81,11 +81,11 @@
+   --tm-git-d: oklch(0.53 0 0);
+   --tm-git-ignored: oklch(0.62 0 0);
+   --tm-git-new: oklch(0.525 0.13 40);
+-  --tm-status-attention: oklch(0.515 0.12 65);
+-  --tm-status-progress: oklch(0.5 0.14 255);
+-  --tm-status-completed: var(--tm-green);
+-  --tm-status-idle: oklch(0.51 0.015 250);
+-  --tm-status-unknown: oklch(0.48 0.15 300);
++  --tm-status-attention: #c01c28;
++  --tm-status-working: #855800;
++  --tm-status-done: #0f766e;
++  --tm-status-idle: #1f7a3a;
++  --tm-status-unknown: #5c6470;
+   /* Vendor marks drawn in one color (design/brand.ts): the brand hex. */
+   --tm-mark-ubuntu: #e95420;
+   --tm-mark-debian: #a81d33;
+@@ -212,11 +212,11 @@
+     --tm-git-d: oklch(0.62 0 0);
+     --tm-git-ignored: oklch(0.52 0 0);
+     --tm-git-new: oklch(0.72 0.11 40);
+-    --tm-status-attention: oklch(0.82 0.09 80);
+-    --tm-status-progress: oklch(0.77 0.07 250);
+-    --tm-status-completed: var(--tm-green);
+-    --tm-status-idle: oklch(0.685 0 0);
+-    --tm-status-unknown: oklch(0.78 0.08 300);
++    --tm-status-attention: #f38ba8;
++    --tm-status-working: #f9e2af;
++    --tm-status-done: #94e2d5;
++    --tm-status-idle: #a6e3a1;
++    --tm-status-unknown: #9aa1ad;
+     /* Vendor marks: a brand hex too dark to read here takes a lighter tint of
+        the same hue, so the mark keeps its color on a dark surface. */
+     --tm-mark-ubuntu: #e95420;
+@@ -343,11 +343,11 @@
+   --tm-git-d: oklch(0.62 0 0);
+   --tm-git-ignored: oklch(0.52 0 0);
+   --tm-git-new: oklch(0.72 0.11 40);
+-  --tm-status-attention: oklch(0.82 0.09 80);
+-  --tm-status-progress: oklch(0.77 0.07 250);
+-  --tm-status-completed: var(--tm-green);
+-  --tm-status-idle: oklch(0.685 0 0);
+-  --tm-status-unknown: oklch(0.78 0.08 300);
++  --tm-status-attention: #f38ba8;
++  --tm-status-working: #f9e2af;
++  --tm-status-done: #94e2d5;
++  --tm-status-idle: #a6e3a1;
++  --tm-status-unknown: #9aa1ad;
+   /* Vendor marks: a brand hex too dark to read here takes a lighter tint of
+      the same hue, so the mark keeps its color on a dark surface. */
+   --tm-mark-ubuntu: #e95420;
+@@ -473,11 +473,11 @@
+   --tm-git-d: oklch(0.53 0 0);
+   --tm-git-ignored: oklch(0.62 0 0);
+   --tm-git-new: oklch(0.525 0.13 40);
+-  --tm-status-attention: oklch(0.515 0.12 65);
+-  --tm-status-progress: oklch(0.5 0.14 255);
+-  --tm-status-completed: var(--tm-green);
+-  --tm-status-idle: oklch(0.51 0.015 250);
+-  --tm-status-unknown: oklch(0.48 0.15 300);
++  --tm-status-attention: #c01c28;
++  --tm-status-working: #855800;
++  --tm-status-done: #0f766e;
++  --tm-status-idle: #1f7a3a;
++  --tm-status-unknown: #5c6470;
+   /* Vendor marks drawn in one color (design/brand.ts): the brand hex. */
+   --tm-mark-ubuntu: #e95420;
+   --tm-mark-debian: #a81d33;
+@@ -544,7 +544,7 @@
+   --tm-phone-hairline: var(--tm-line);
+   --tm-phone-pressed: var(--tm-pressed);
+   --tm-phone-attention: var(--tm-status-attention);
+-  --tm-status-alert: color-mix(in oklch, var(--tm-status-attention) 55%, var(--tm-red));
++  --tm-status-alert: var(--tm-status-attention);
+   --tm-phone-alert: var(--tm-status-alert);
+   --tm-phone-radius-sm: 12px;
+   --tm-phone-radius: 16px;
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/features/agents/AgentStatusIcon.tsx b/apps/desktop/src/features/agents/AgentStatusIcon.tsx
+--- a/apps/desktop/src/features/agents/AgentStatusIcon.tsx	2026-12-24 22:47:15.000000000 +0700
++++ b/apps/desktop/src/features/agents/AgentStatusIcon.tsx	2026-12-25 21:45:49.989477600 +0700
+@@ -1,17 +1,7 @@
+ // SPDX-FileCopyrightText: 2026 Tauminus contributors
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ 
+-import {
+-  Cancelled,
+-  Check,
+-  Close,
+-  Dot,
+-  Interrupted,
+-  Minus,
+-  More,
+-  StatusRing,
+-  Working,
+-} from "@/design/icons.tsx";
++import { CheckCircle, CloseCircle, Dot, StatusRing } from "@/design/icons.tsx";
+ import { Spinner } from "@/design/Button.tsx";
+ import {
+   type ListedAgent,
+@@ -23,18 +13,13 @@
+ import { observedGroup } from "./live-runs.ts";
+ import type { ObservedAgentView } from "@/ipc/observed-agents.ts";
+ 
+-/** The status icon: its own shape per status, with an accessible name and tooltip (9.2-R5). */
++/** Every status is round: filled for what the user should look at, a ring for the rest. */
+ const STATUS_ICON: Record<StatusWord, React.JSX.Element> = {
+   "Needs input": <Dot size={8} weight="fill" />,
+-  Failed: <Close size={12} weight="bold" />,
+-  Interrupted: <Interrupted size={12} weight="bold" />,
+-  Starting: <Working size={12} />,
++  Failed: <CloseCircle size={12} weight="fill" />,
++  Done: <CheckCircle size={12} weight="fill" />,
+   Working: <Spinner className="size-3 [&_svg]:size-3" />,
+-  "Cancelling…": <Cancelled size={12} />,
+-  Completed: <Check size={12} weight="bold" />,
+-  Cancelled: <Minus size={12} weight="bold" />,
+-  "No result": <StatusRing size={12} />,
+-  Unconfirmed: <More size={12} />,
++  Idle: <StatusRing size={12} />,
+   Unknown: <StatusRing size={12} dashed />,
+ };
+ 
+@@ -46,16 +31,16 @@
+ 
+ export function AgentStatusIcon({ status, id }: { status: AgentStatus; id?: string | undefined }) {
+   const row = status.kind === "placeholder" ? undefined : status.row;
+-  const word = status.kind === "placeholder" ? status.word : statusWord(status.row);
+-  const description = row ? statusLabel(row) : word;
++  const word = status.kind === "placeholder" ? (status.word === "Starting" ? "Working" : "Unknown") : statusWord(status.row as any);
++  const description = row ? statusLabel(row as any) : status.kind === "placeholder" ? status.word : word;
+   const label = row?.stale ? `${description} (last known)` : description;
+   const group =
+     status.kind === "observed"
+       ? observedGroup(status.row)
+       : row
+         ? groupOf(row)
+-        : word === "Starting"
+-          ? "progress"
++        : word === "Working"
++          ? "working"
+           : "unknown";
+   return (
+     <span
+@@ -71,7 +56,7 @@
+         {
+           // An observed run on stale evidence may have ended: no spinner claims it works.
+           status.kind === "observed" && status.row.stale && word === "Working"
+-            ? STATUS_ICON.Starting
++            ? STATUS_ICON.Unknown
+             : STATUS_ICON[word]
+         }
+       </span>
+@@ -83,7 +68,7 @@
+             : "hidden text-muted any-pointer-coarse:inline"
+         }
+       >
+-        {row && row.result !== null && row.activity !== "idle" ? description : word}
++        {word}
+       </span>
+     </span>
+   );
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/features/agents/AgentsRegion.tsx b/apps/desktop/src/features/agents/AgentsRegion.tsx
+--- a/apps/desktop/src/features/agents/AgentsRegion.tsx	2026-12-24 22:47:15.000000000 +0700
++++ b/apps/desktop/src/features/agents/AgentsRegion.tsx	2026-12-25 22:05:35.969059100 +0700
+@@ -25,6 +25,7 @@
+   AgentMark,
+   AsksInput,
+   Check,
++  Close,
+   Dot,
+   Layers,
+   Server,
+@@ -50,6 +51,7 @@
+ import {
+   AGENT_GROUPS,
+   cliName,
++  familyOf,
+   groupByHost,
+   inputCountLabel,
+   inputKindText,
+@@ -60,6 +62,7 @@
+ import { AgentStatusIcon } from "./AgentStatusIcon.tsx";
+ import { type ObservedRun, type RunTarget, observedGroup } from "./live-runs.ts";
+ import { activateRun } from "./run-activation.ts";
++import { hiddenTab, workerView } from "./worker-view.ts";
+ import { ObservedAgentRow } from "./ObservedAgentRow.tsx";
+ import { RegionHead } from "@/features/sidebar/RegionHead.tsx";
+ import { cancelAgentAction, cancelReason } from "./cancel-action.tsx";
+@@ -122,7 +125,7 @@
+   row: AgentRowView,
+   plainNames: ReadonlyMap<string, string>,
+ ): string {
+-  return plainNames.get(agentKeyId(row.key)) ?? row.key.runtimeId;
++  return (row as any).call?.task ?? plainNames.get(agentKeyId(row.key)) ?? row.key.runtimeId;
+ }
+ 
+ interface Labels {
+@@ -164,6 +167,28 @@
+     (row: AgentRowView, accept?: () => boolean) => {
+       if (accept && !accept()) return;
+       const held = shell.agentActivity.agentPane(row.key);
++      const call = (row as any).call;
++      if (!held && call?.headless) {
++        const before = shell.workspace.activeTab?.id;
++        shell.tabs.openPlainAgent(
++          { hostId: null, projectId: row.projectId, folder: null, cli: row.cli, executable: null, args: [], existing: row.key, task: call.task } as any,
++          cliName(row.cli),
++          "This computer",
++        );
++        const made = shell.workspace.activeTab!;
++        workerView.output(made.id, agentKeyId(row.key));
++        if (!shell.settings.workerTabs) {
++          if (before) shell.workspace.activateTab(before);
++          workerView.open(made.id);
++        }
++        dismiss();
++        return;
++      }
++      if (held && call?.openedBy && hiddenTab(shell, held.tab)) {
++        workerView.open(held.tab.id);
++        dismiss();
++        return;
++      }
+       if (!held) {
+         shell.toast("This agent's terminal is closed.");
+         return;
+@@ -242,10 +267,16 @@
+       active = false;
+     };
+   }, [activeMenu, row.key, shell, store]);
++  const call = (row as any).call as
++    | { headless?: boolean; task?: string; startedMs?: number; stoppedMs?: number; openedByName?: string }
++    | undefined;
++  const depth = ((row as any).depth ?? 0) as number;
++  const headless = call?.headless === true;
+   const host = labels.host(row.key.hostId);
+   const project = labels.project(row);
+   const place = project === undefined ? host : `${project} on ${host}`;
+-  const subtitle = project && labels.sharedProject(project) ? place : (project ?? host);
++  const where = project && labels.sharedProject(project) ? place : (project ?? host);
++  const subtitle = headless ? `Headless \u00b7 ${where}` : (call as any)?.branch ? `${where} \u00b7 ${(call as any).branch}` : where;
+   const cli = cliName(row.cli);
+   const detail = `${cli} \u00b7 ${host}`;
+   const kind = !row.cancelling && waitingForInput(row) ? inputKindText(row.inputKind) : null;
+@@ -268,8 +299,9 @@
+     () => shell.agentActivity.agentPane(row.key)?.tab.id,
+   );
+   const plainNames = useSyncExternalStore(shell.tabNames.subscribe, shell.tabNames.getAgentNames);
+-  const session = agentSessionName(row, plainNames);
+-  const nameParts = [session, `${cli}, ${place}`, statusLabel(row)];
++  const session = headless || (call as any)?.openedBy ? (call?.task ?? cli) : agentSessionName(row, plainNames);
++  const nameParts = [session, `${cli}, ${headless ? "headless, " : ""}${place}`, statusLabel(row)];
++  if (call?.openedByName) nameParts.push(`Opened by ${call.openedByName}`);
+   if (row.unseen) nameParts.push("Not opened yet");
+   if (row.stale) nameParts.push("Last known");
+   const accessible = nameParts.join(". ");
+@@ -296,7 +328,7 @@
+       : { label: "Session info", icon: <Info />, reason: "Open the session first" };
+   const cancel = cancelAgentAction(shell, row, "Cancel task", session, unavailable);
+   const openItem: MenuItem = {
+-    label: "Open",
++    label: headless ? "Open output" : "Open",
+     icon: <TerminalMark />,
+     run: () => open(row),
+   };
+@@ -321,12 +353,21 @@
+               ? "Checking notification setting?"
+               : "Notification setting unavailable",
+         };
+-  const entries = [openItem, notifications, read, info, "sep", cancel] as const;
++  const close: MenuItem = {
++    label: "Close",
++    icon: <Close />,
++    danger: true,
++    run: () => window.dispatchEvent(new CustomEvent("mock-close", { detail: row })),
++  } as MenuItem;
++  const entries = headless
++    ? ([openItem, notifications, read, "sep", close] as const)
++    : ([openItem, notifications, read, info, "sep", cancel, ...(call ? [close] : [])] as const);
+ 
+   const content = (
+     <button
+       type="button"
+       data-flyout-row
++      data-worker={phone && depth > 0 ? "" : undefined}
+       data-tip-side={phone ? undefined : "right"}
+       onClick={openItem.run}
+       aria-label={accessible}
+@@ -343,7 +384,14 @@
+       onKeyDown={phone ? undefined : menu.triggerProps.onKeyDown}
+       className={cx(
+         "flex min-w-0 flex-1 gap-2 text-left outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus-border",
+-        !phone && "min-h-[42px] items-center rounded-(--tm-row-radius) px-2 leading-[15px]",
++        phone &&
++          depth > 0 &&
++          "relative ps-5 text-[length:var(--tm-fs-sm)] before:absolute before:inset-y-0 before:start-[7px] before:border-s before:border-line-strong",
++        !phone && depth === 0 && "min-h-[42px] items-center rounded-(--tm-row-radius) px-2 leading-[15px]",
++        !phone &&
++          depth > 0 &&
++          "my-px min-h-8 items-center gap-1.5 rounded-(--tm-radius-sm) border px-1.5 leading-[13px] hover:bg-hover",
++        !phone && depth > 0 && (headless ? "border-line-strong bg-surface-2" : "border-transparent"),
+         phone && "items-center",
+       )}
+     >
+@@ -354,20 +402,20 @@
+         data-tip={phone ? cli : detail}
+         className={cx("inline-flex shrink-0 text-muted", !phone && "mt-0.5")}
+       >
+-        <AgentIcon agent={cli} fallback={<AgentMark className="size-4" aria-hidden />} />
++        <AgentIcon agent={cli} size={depth ? (phone ? 14 : 13) : undefined} fallback={<AgentMark className="size-4" aria-hidden />} />
+       </span>
+       <span className={cx("flex min-w-0 flex-1 flex-col", !phone && "gap-px")}>
+         <span className="flex items-center gap-1.5">
+           <span
+             className={cx(
+               "truncate",
+-              row.unseen && !phone ? "font-semibold" : "font-medium",
+-              !phone && "text-[13px] text-foreground",
++              row.unseen && !phone && !depth ? "font-semibold" : "font-medium",
++              !phone && (depth ? "text-[11.5px] text-foreground" : "text-[13px] text-foreground"),
+             )}
+           >
+             {session}
+           </span>
+-          {phone && row.unseen && (
++          {false && (
+             <span
+               // oxlint-disable-next-line jsx-a11y/prefer-tag-over-role -- an inline SVG icon has no <img> src; the span carries its accessible name
+               role="img"
+@@ -381,20 +429,22 @@
+         </span>
+         {phone ? (
+           <span className="truncate text-muted">
++            {depth > 0 && kind !== null && <span className="text-status-attention">{kind}, </span>}
++            {headless && "Headless, "}
+             {place}
+             {when && `, ${when}`}
+           </span>
+         ) : (
+-          <span className="truncate text-[11px] text-muted">{subtitle}</span>
++          <span className={cx("truncate text-muted", depth ? "text-[10px]" : "text-[11px]")}>{subtitle}</span>
+         )}
+-        {phone && kind !== null && <span className="text-status-attention">{kind}</span>}
++        {phone && !depth && kind !== null && <span className="text-status-attention">{kind}</span>}
+       </span>
+       {phone && row.stale && (
+         <span className="shrink-0 text-[length:var(--tm-fs-sm)] text-muted">last known</span>
+       )}
+-      <span className="inline-flex shrink-0 flex-col items-end gap-1">
++      <span className={cx("inline-flex shrink-0 flex-col items-end", depth ? "gap-0.5" : "gap-1")}>
+         {!phone && (
+-          <span className="min-w-[30px] text-right font-mono text-[11px] leading-none text-faint pointer-fine:group-focus-within:invisible pointer-fine:group-hover:invisible">
++          <span className="min-w-[30px] text-right font-mono text-[10.5px] leading-none text-faint pointer-fine:group-focus-within:invisible pointer-fine:group-hover:invisible">
+             {when}
+           </span>
+         )}
+@@ -427,7 +477,14 @@
+   return (
+     <li
+       id={rowId}
+-      className="group relative mx-1 flex items-center rounded-(--tm-row-radius) hover:bg-hover pointer-coarse:pr-6 [content-visibility:auto] [contain-intrinsic-block-size:auto_42px]"
++      style={depth ? { paddingInlineStart: 6 + depth * 14 } : undefined}
++      className={cx(
++        "group relative mx-1 flex items-center pointer-coarse:pr-6",
++        // One line runs from the opener's icon through all its workers, as in the Hosts tree.
++        depth > 0 &&
++          "pe-0.5 before:absolute before:inset-y-0 before:start-[15px] before:w-px before:bg-line-strong",
++        depth === 0 && "rounded-(--tm-row-radius) hover:bg-hover",
++      )}
+     >
+       {content}
+       <span
+@@ -576,6 +633,10 @@
+     return <p className="px-3.5 py-1.5 text-[12px] text-muted">No agent sessions</p>;
+   // Sibling keys keep session controls mounted when a row changes group.
+   // Phone groups keep their own surface and never switch to host ordering.
++  const workersOf = (run: ObservedRun) =>
++    snapshot.rows
++      .filter((row) => (row as any).call?.openedBy === "run:" + run.row.observationId)
++      .flatMap((row) => familyOf(row, snapshot.rows, 1));
+   const groups = withObserved(
+     // A failed stream shows its error line in place of the managed rows, as before.
+     failed ? [] : byHost ? groupByHost(snapshot.rows, labels.host) : snapshot.groups,
+@@ -592,11 +653,14 @@
+         }
+       : (run) => AGENT_GROUPS.find((group) => group.id === observedGroup(run.row))!,
+   );
++  // A worker follows its opener: it never moves the family to another group or adds to a count.
++  const own = (group: (typeof groups)[number]) =>
++    group.rows.filter((row) => !(row as any).depth).length + group.observed.length;
+   const items = groups.flatMap((group) => {
+     const heading = (
+       <h3
+         id={`agents-group-${group.id}`}
+-        aria-label={`${group.heading} (${group.rows.length + group.observed.length})`}
++        aria-label={`${group.heading} (${own(group)})`}
+         className={cx(
+           "flex items-center gap-2 font-semibold",
+           phone
+@@ -608,7 +672,7 @@
+         {phone ? group.heading : <span className="truncate">{group.heading}</span>}
+         <span className="sr-only"> (</span>
+         <span className="ml-auto font-normal text-faint">
+-          {group.rows.length + group.observed.length}
++          {own(group)}
+         </span>
+         <span className="sr-only">)</span>
+       </h3>
+@@ -624,7 +688,7 @@
+           rowId={rowId}
+           row={row}
+           labels={labels}
+-          when={relativeTime(row.confirmedMs, at)}
++          when={relativeTime((row as any).call?.startedMs ?? row.confirmedMs, at)}
+           shell={shell}
+           store={store}
+           open={open}
+@@ -646,6 +710,24 @@
+           {...(openRun ? { openRun } : {})}
+         />,
+       );
++      for (const worker of workersOf(run)) {
++        const key = agentKeyId(worker.key);
++        const workerId = listId + "-" + encodeURIComponent(key);
++        ids.push(workerId);
++        rows.push(
++          <AgentRow
++            key={key}
++            rowId={workerId}
++            row={worker}
++            labels={labels}
++            when={relativeTime((worker as any).call?.startedMs ?? worker.confirmedMs, at)}
++            shell={shell}
++            store={store}
++            open={open}
++            phone={phone}
++          />,
++        );
++      }
+     }
+     if (phone)
+       return [
+@@ -691,7 +773,7 @@
+   // The count shows once the list has loaded; before that it would say 0 for a while.
+   const managedCount = useSyncExternalStore(store.subscribe, () => {
+     const snapshot = store.getSnapshot();
+-    return snapshot.loaded ? snapshot.rows.length : undefined;
++    return snapshot.loaded ? snapshot.rows.filter((row) => !(row as any).call?.openedBy).length : undefined;
+   });
+   const observedCount = useSyncExternalStore(
+     shell.observedRuns.subscribe,
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/features/agents/WorkerDialog.tsx b/apps/desktop/src/features/agents/WorkerDialog.tsx
+--- a/apps/desktop/src/features/agents/WorkerDialog.tsx	1970-01-01 07:00:00.000000000 +0700
++++ b/apps/desktop/src/features/agents/WorkerDialog.tsx	2026-12-25 21:11:44.958343700 +0700
+@@ -0,0 +1,57 @@
++import { useEffect, useSyncExternalStore } from "react";
++import type { Workbench } from "@/app/workbench.ts";
++import { AgentIcon } from "@/design/BrandMark.tsx";
++import { AgentMark, Maximize } from "@/design/icons.tsx";
++import { IconButton } from "@/design/index.ts";
++import { TerminalDialog } from "@/features/terminal/TerminalDialog.tsx";
++import { TerminalView } from "@/features/terminal/TerminalView.tsx";
++import { AgentStatusIcon } from "./AgentStatusIcon.tsx";
++import { cliName, statusLabel } from "./agents-list.ts";
++import { workerOf, workerView } from "./worker-view.ts";
++
++/** A worker's own terminal, over the workspace. Closing it only puts it away. */
++export function WorkerDialog({ shell }: { shell: Workbench }) {
++  useSyncExternalStore(workerView.subscribe, workerView.getVersion);
++  const { tabs } = useSyncExternalStore(shell.workspace.subscribe, shell.workspace.getSnapshot);
++  const projects = useSyncExternalStore(shell.projects.subscribe, shell.projects.getSnapshot);
++  const tab = tabs.find((item) => item.id === workerView.modal);
++  const controller = tab && shell.workspace.terminal(tab.focused);
++  const row = tab && workerOf(shell, tab);
++  useEffect(() => {
++    if (!controller) return undefined;
++    const timer = setTimeout(() => controller.focus(), 60);
++    return () => clearTimeout(timer);
++  }, [controller]);
++  if (!tab || !controller || !row) return null;
++  const project = projects.projects.find((item) => item.id === row.projectId)?.name;
++  const place = [cliName(row.cli), project, row.call.branch, row.call.headless && "Read-only output"];
++  return (
++    <TerminalDialog
++      icon={<AgentIcon agent={cliName(row.cli)} size={15} fallback={<AgentMark className="size-4" />} />}
++      title={row.call.task}
++      detail={place.filter(Boolean).join(" · ")}
++      closeTip="Close window, the worker keeps running"
++      onClose={() => workerView.close()}
++      aside={
++        <>
++          <span role="status" className="inline-flex shrink-0 items-center gap-1.5 text-[12px] text-muted">
++            <AgentStatusIcon status={{ kind: "row", row }} />
++            {statusLabel(row).split(":")[0]}
++          </span>
++          <span className="mx-1 h-4 w-px bg-line" aria-hidden />
++          <IconButton
++            size="sm"
++            label="Open in tab"
++            icon={<Maximize />}
++            onClick={() => {
++              workerView.keepTab(tab.id);
++              shell.tabs.showTab(tab.id);
++            }}
++          />
++        </>
++      }
++    >
++      <TerminalView controller={controller} className="min-h-0 flex-1" project={undefined} tab={row.call.task} onZoom={undefined} />
++    </TerminalDialog>
++  );
++}
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/features/agents/activity-controller.ts b/apps/desktop/src/features/agents/activity-controller.ts
+--- a/apps/desktop/src/features/agents/activity-controller.ts	2026-12-24 22:47:15.000000000 +0700
++++ b/apps/desktop/src/features/agents/activity-controller.ts	2026-12-25 21:45:50.021177500 +0700
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: 2026 Tauminus contributors
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ 
++import { workerView } from "@/features/agents/worker-view.ts";
+ import type { AgentKeyView } from "@/ipc/index.ts";
+ import type { PaneAttention } from "@/features/terminal/activity.ts";
+ import type { TerminalController } from "@/features/terminal/controller.ts";
+@@ -125,7 +126,8 @@
+     let focusUpdate = Promise.resolve();
+     /** The canonical key text of the live session the active tab shows, or `undefined`. */
+     const shownKey = (focusedOnly = false): AgentKeyView | undefined => {
+-      const tab = this.#app.workspace.activeTab;
++      const held = workerView.modal;
++      const tab = (held && this.#app.workspace.tab(held)) || this.#app.workspace.activeTab;
+       if (!tab) return undefined;
+       // The focused pane first; a tab that shows several panes falls back to
+       // the others when the focused one holds no session.
+@@ -151,7 +153,8 @@
+      * Releases the ones no longer shown and adds the new ones.
+      */
+     const followTerminals = () => {
+-      const tab = this.#app.workspace.activeTab;
++      const held = workerView.modal;
++      const tab = (held && this.#app.workspace.tab(held)) || this.#app.workspace.activeTab;
+       const wanted = new Set<TerminalController>();
+       if (tab) {
+         for (const pane of paneIds(tab.root)) {
+@@ -248,6 +251,7 @@
+       if (plain) this.#app.workspace.terminal(plain.pane)?.markAgentActivity(PANE_MARK[edge]);
+     });
+     const unsubStore = agents.subscribe(check);
++    workerView.subscribe(() => queueMicrotask(check));
+     const unsubWorkspace = this.#app.workspace.subscribe(check);
+     const unsubShell = this.#app.subscribe(check);
+     if (typeof document !== "undefined") {
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/features/agents/agents-list.ts b/apps/desktop/src/features/agents/agents-list.ts
+--- a/apps/desktop/src/features/agents/agents-list.ts	2026-12-24 22:47:15.000000000 +0700
++++ b/apps/desktop/src/features/agents/agents-list.ts	2026-12-25 22:08:21.874711800 +0700
+@@ -7,25 +7,19 @@
+ 
+ import { type AgentRowView, agentKeyId } from "@/ipc/agents.ts";
+ 
+-/** The groups of the Agents list, in the order they show (spec 9.2-R2). */
+-export type AgentGroupId = "attention" | "progress" | "completed" | "idle" | "unknown";
++/** The groups of the Agents list, in the order they show. */
++export type AgentGroupId = "attention" | "done" | "working" | "idle" | "unknown";
+ 
+-/** One group's heading and the colour token its heading uses (9.2-R3). */
+ interface AgentGroup {
+   readonly id: AgentGroupId;
+   readonly heading: string;
+-  /** A design token name; the view resolves it, so no colour is chosen here. */
+   readonly colourToken: string;
+ }
+ 
+-/**
+- * Every group, in the order they show. A session sits in the first one it
+- * matches (9.2-R2); empty groups are hidden by {@link groupRows}.
+- */
+ export const AGENT_GROUPS: readonly AgentGroup[] = [
+-  { id: "attention", heading: "Need attention", colourToken: "--tm-status-attention" },
+-  { id: "progress", heading: "In progress", colourToken: "--tm-status-progress" },
+-  { id: "completed", heading: "Completed", colourToken: "--tm-status-completed" },
++  { id: "attention", heading: "Needs input", colourToken: "--tm-status-attention" },
++  { id: "done", heading: "Done", colourToken: "--tm-status-done" },
++  { id: "working", heading: "Working", colourToken: "--tm-status-working" },
+   { id: "idle", heading: "Idle", colourToken: "--tm-status-idle" },
+   { id: "unknown", heading: "Unknown", colourToken: "--tm-status-unknown" },
+ ];
+@@ -38,7 +32,7 @@
+ type ActivityRow = Pick<AgentRowView, "activity">;
+ 
+ /** The group implied by activity alone, before results and the local pending cancel. */
+-function activityGroup(activity: AgentRowView["activity"]): Exclude<AgentGroupId, "completed"> {
++function activityGroup(activity: AgentRowView["activity"]): "attention" | "progress" | "idle" | "unknown" {
+   switch (activity) {
+     case "starting":
+     case "working":
+@@ -78,78 +72,49 @@
+   }
+ }
+ 
+-/** Every exact word a row's status icon can carry (9.2-R5). */
+-export type StatusWord =
+-  | "Needs input"
+-  | "Starting"
+-  | "Working"
+-  | "Cancelling…"
+-  | "Unknown"
+-  | "Completed"
+-  | "Failed"
+-  | "Cancelled"
+-  | "Interrupted"
+-  | "Unconfirmed"
+-  | "No result";
+-
+-/**
+- * The group `row` shows in: the first of {@link AGENT_GROUPS} it matches.
+- * Needs input, or a last result of Failed or Interrupted, comes first;
+- * then Starting or Working; then an Idle row by its result. Unknown never
+- * falls under Idle. O(1).
+- */
+-export function groupOf(row: Status): AgentGroupId {
+-  const { result } = row;
+-  if (row.activity === "needsInput" || result === "failed" || result === "interrupted")
+-    return "attention";
+-  if (row.cancelling) return "progress";
+-  const group = activityGroup(row.activity);
+-  if (group === "idle" && (result === "completed" || result === "cancelled")) return "completed";
+-  return group;
+-}
+-
+-/** The exact word a row shows for its current activity (9.2-R5). */
+-const ACTIVITY_WORD: Record<Exclude<AgentRowView["activity"], "idle">, StatusWord> = {
+-  needsInput: "Needs input",
+-  starting: "Starting",
+-  working: "Working",
+-  unknown: "Unknown",
++/** The six words a row shows. */
++export type StatusWord = "Needs input" | "Failed" | "Done" | "Working" | "Idle" | "Unknown";
++export interface DisplayStatus {
++  readonly group: AgentGroupId;
++  readonly word: StatusWord;
++  readonly tip: string;
++}
++type Shown = Status & {
++  readonly inputKind: AgentRowView["inputKind"];
++  readonly unseen?: boolean;
++  readonly stale?: boolean;
+ };
+ 
+-/** The exact word an Idle row shows for its last result (9.2-R5). */
+-const IDLE_WORD: Record<NonNullable<Result>, StatusWord> = {
++const RESULT_TEXT: Record<NonNullable<Result>, string> = {
+   completed: "Completed",
+   failed: "Failed",
+   cancelled: "Cancelled",
+-  interrupted: "Interrupted",
+-  unconfirmed: "Unconfirmed",
++  interrupted: "Stopped unexpectedly",
++  unconfirmed: "Finished. The CLI did not report a result",
+ };
+ 
+-/**
+- * The exact status word of `row`, for its icon's accessible name and
+- * tooltip (9.2-R5). The current activity wins; an Idle row shows its last
+- * result, or "No result" when there is none. A pending cancel takes precedence.
+- */
+-export function statusWord(row: Status): StatusWord {
+-  if (row.cancelling) return "Cancelling…";
+-  if (row.activity === "idle") {
+-    return row.result === null ? "No result" : IDLE_WORD[row.result];
+-  }
+-  return ACTIVITY_WORD[row.activity];
+-}
+-
+-/** The exact activity and last result for the row's tooltip and accessible name. */
+-export function statusLabel(
+-  row: Pick<ListedAgent, "activity" | "result" | "inputKind" | "cancelling">,
+-): string {
+-  const word = statusWord(row);
+-  if (row.cancelling) return word;
+-  const input = waitingForInput(row) ? inputKindText(row.inputKind) : null;
+-  const activity = input === null ? word : `${word}: ${input}`;
+-  return row.activity !== "idle" && row.result !== null
+-    ? `${activity}, last result ${IDLE_WORD[row.result]}`
+-    : activity;
+-}
++/** The one answer for every place that shows a status: the first line that fits. O(1). */
++export function displayStatus(row: Shown): DisplayStatus {
++  const { activity, result } = row;
++  const kind = inputKindText(row.inputKind);
++  if (activity === "needsInput" && row.stale)
++    return { group: "unknown", word: "Unknown", tip: "Needs input" };
++  if (activity === "needsInput")
++    return { group: "attention", word: "Needs input", tip: kind ? `Needs input: ${kind}` : "Needs input" };
++  if (row.cancelling) return { group: "working", word: "Working", tip: "Cancelling\u2026" };
++  if (activity === "starting" || activity === "working")
++    return { group: "working", word: "Working", tip: activity === "starting" ? "Starting" : "Working" };
++  if (row.unseen && (result === "failed" || result === "interrupted"))
++    return { group: "attention", word: "Failed", tip: RESULT_TEXT[result] };
++  if (row.unseen && (result === "completed" || result === "unconfirmed"))
++    return { group: "done", word: "Done", tip: RESULT_TEXT[result] };
++  if (activity === "idle")
++    return { group: "idle", word: "Idle", tip: result ? `Idle, last result ${RESULT_TEXT[result]}` : "Idle" };
++  return { group: "unknown", word: "Unknown", tip: "No status report yet" };
++}
++export const groupOf = (row: Shown): AgentGroupId => displayStatus(row).group;
++export const statusWord = (row: Shown): StatusWord => displayStatus(row).word;
++export const statusLabel = (row: Shown): string => displayStatus(row).tip;
+ 
+ const INPUT_KIND_TEXT: Record<NonNullable<AgentRowView["inputKind"]>, string> = {
+   permission: "permission",
+@@ -201,6 +166,20 @@
+   return keyA < keyB ? -1 : keyA > keyB ? 1 : 0;
+ }
+ 
++/** `row` and every worker under it, in the order they opened, with their depth. */
++export function familyOf(row: ListedAgent, all: readonly ListedAgent[], depth = 0): ListedAgent[] {
++  const id = (row as any).call?.id;
++  return [
++    { ...row, depth } as ListedAgent,
++    ...(id
++      ? all
++          .filter((item) => (item as any).call?.openedBy === id)
++          .toSorted((a, b) => (a.startOrder < b.startOrder ? -1 : 1))
++          .flatMap((item) => familyOf(item, all, depth + 1))
++      : []),
++  ];
++}
++
+ /**
+  * The non-empty groups in fixed order, each row sorted unseen first and
+  * then by oldest start (9.2-R8). A row reported again without a change of
+@@ -209,12 +188,19 @@
+ export function groupRows(rows: readonly ListedAgent[]): AgentGroupRows[] {
+   const byGroup: Record<AgentGroupId, ListedAgent[]> = {
+     attention: [],
+-    progress: [],
+-    completed: [],
++    done: [],
++    working: [],
+     idle: [],
+     unknown: [],
+   };
+-  for (const row of rows.toSorted(compareRows)) byGroup[groupOf(row)].push(row);
++  const sorted = rows.toSorted(compareRows);
++  const known = new Set(sorted.map((row) => (row as any).call?.id).filter(Boolean));
++  for (const row of sorted) {
++    const by = (row as any).call?.openedBy;
++    // A worker shows under its opener; one whose opener is a plain terminal, under that terminal.
++    if (by && (known.has(by) || String(by).startsWith("run:"))) continue;
++    byGroup[groupOf(row)].push(...familyOf(row, sorted));
++  }
+   return AGENT_GROUPS.flatMap((group) => {
+     const members = byGroup[group.id];
+     return members.length === 0 ? [] : [{ ...group, rows: members }];
+@@ -253,17 +239,17 @@
+ /** Missing times sort last. Equal times retain their order in the snapshot. */
+ export function inputRows(rows: readonly ListedAgent[]): ListedAgent[] {
+   return rows
+-    .filter(waitingForInput)
++    .filter((row) => groupOf(row) === "attention")
+     .toSorted((a, b) => (questionTime(a) ?? Infinity) - (questionTime(b) ?? Infinity));
+ }
+ 
+ /** The Needs input count in words, the same wherever it is shown or read out. */
+ export function inputCountLabel(count: number): string {
+-  if (count === 0) return "Nothing needs input";
+-  return `${count} ${count === 1 ? "needs" : "need"} input`;
++  if (count === 0) return "Nothing needs attention";
++  return `${count} ${count === 1 ? "needs" : "need"} attention`;
+ }
+ 
+ /** The number the rail badge shows: sessions waiting for input (7.4-R6). O(n). */
+ export function needsInputCount(rows: readonly ListedAgent[]): number {
+-  return rows.filter(waitingForInput).length;
++  return rows.filter((row) => groupOf(row) === "attention").length;
+ }
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/features/agents/agents-store.ts b/apps/desktop/src/features/agents/agents-store.ts
+--- a/apps/desktop/src/features/agents/agents-store.ts	2026-12-24 22:47:15.000000000 +0700
++++ b/apps/desktop/src/features/agents/agents-store.ts	2026-12-25 20:08:31.506466500 +0700
+@@ -306,9 +306,8 @@
+     }
+     this.#projectRows();
+     const rows = this.#viewRows(this.#rawRows);
+-    const groups = needsRegroup(before, rows)
+-      ? groupRows(rows)
+-      : reuseGroups(this.#snapshot.groups, rows);
++    void [needsRegroup, reuseGroups, before];
++    const groups = groupRows(rows);
+     this.#set({
+       rows,
+       groups,
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/features/agents/live-runs.ts b/apps/desktop/src/features/agents/live-runs.ts
+--- a/apps/desktop/src/features/agents/live-runs.ts	2026-12-24 22:47:15.000000000 +0700
++++ b/apps/desktop/src/features/agents/live-runs.ts	2026-12-25 21:45:49.989477600 +0700
+@@ -129,7 +129,7 @@
+  * input is silenced into Unknown; otherwise as a managed row.
+  */
+ export function observedGroup(row: ObservedAgentView): AgentGroupId {
+-  const group = groupOf(row);
++  const group = groupOf(row as any);
+   return group === "attention" && row.stale ? "unknown" : group;
+ }
+ 
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/features/agents/phone-agent-row.css b/apps/desktop/src/features/agents/phone-agent-row.css
+--- a/apps/desktop/src/features/agents/phone-agent-row.css	2026-12-24 22:47:15.000000000 +0700
++++ b/apps/desktop/src/features/agents/phone-agent-row.css	2026-12-25 20:33:29.857024700 +0700
+@@ -96,3 +96,12 @@
+ .tm-agent-action-sheet > button[data-danger] {
+   color: var(--tm-red);
+ }
++
++/* A worker belongs to the row above it: no hairline between them, and a lower row. */
++.tm-phone-agent-row:has([data-worker]) {
++  border-top: 0;
++}
++.tm-phone-agent-row [data-worker] {
++  min-height: 44px;
++  padding-block: 4px;
++}
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/features/agents/sleep-rule.ts b/apps/desktop/src/features/agents/sleep-rule.ts
+--- a/apps/desktop/src/features/agents/sleep-rule.ts	2026-12-24 22:47:15.000000000 +0700
++++ b/apps/desktop/src/features/agents/sleep-rule.ts	2026-12-25 21:45:49.989477600 +0700
+@@ -4,7 +4,7 @@
+ // Agent sleep (spec 10-R10): which agent panes may be stopped after a quiet
+ // period. Pure, so each exclusion is tested on its own.
+ 
+-import { groupOf, type ListedAgent } from "./agents-list.ts";
++import { type ListedAgent } from "./agents-list.ts";
+ 
+ /** What the rule reads about one pane. */
+ export interface SleepCandidate {
+@@ -48,7 +48,7 @@
+   if (pane.visible) return "visible";
+   if (pane.controlledElsewhere) return "controlledElsewhere";
+   if (pane.asking || pane.row?.activity === "needsInput") return "needsInput";
+-  if (!pane.row || pane.row.stale || groupOf(pane.row) !== "completed") return "notFinished";
++  if (!pane.row || pane.row.stale || pane.row.activity !== "idle" || (pane.row.result !== "completed" && pane.row.result !== "cancelled")) return "notFinished";
+   if (pane.quietMs < afterMs) return "recent";
+   return undefined;
+ }
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/features/agents/worker-view.ts b/apps/desktop/src/features/agents/worker-view.ts
+--- a/apps/desktop/src/features/agents/worker-view.ts	1970-01-01 07:00:00.000000000 +0700
++++ b/apps/desktop/src/features/agents/worker-view.ts	2026-12-25 20:28:16.594902000 +0700
+@@ -0,0 +1,79 @@
++// Mock: where a worker's terminal shows. With "Show worker tabs" off it has no tab in the
++// strip and opens in a dialog; its terminal is the same one either way.
++import type { Workbench } from "@/app/workbench.ts";
++import { agentKeyId } from "@/ipc/agents.ts";
++import { paneIds } from "@/features/workspace/layout.ts";
++
++const kept = new Set<string>();
++/** Tabs opened for a headless worker, known before their terminal starts. */
++const outputs = new Map<string, string>();
++const listeners = new Set<() => void>();
++let modal: string | undefined;
++let version = 0;
++
++const bump = () => {
++  version += 1;
++  for (const listener of listeners) listener();
++};
++export const workerView = {
++  subscribe: (listener: () => void) => {
++    listeners.add(listener);
++    return () => void listeners.delete(listener);
++  },
++  getVersion: () => version,
++  get modal() {
++    return modal;
++  },
++  output(tabId: string, agent: string) {
++    outputs.set(tabId, agent);
++  },
++  open(tabId: string) {
++    modal = tabId;
++    bump();
++  },
++  close() {
++    modal = undefined;
++    bump();
++  },
++  keepTab(tabId: string) {
++    kept.add(tabId);
++    modal = undefined;
++    bump();
++  },
++};
++
++/** The worker a tab shows, if its agent was opened by another one. */
++export function workerOf(shell: Workbench, tab: any): any {
++  const rows = (shell.agentSessions?.getSnapshot().rows ?? []) as any[];
++  const output = outputs.get(tab.id);
++  if (output) return rows.find((item) => agentKeyId(item.key) === output);
++  for (const pane of paneIds(tab.root)) {
++    const key = (shell.workspace.terminal(pane)?.spec as any)?.key;
++    const row = key && rows.find((item) => agentKeyId(item.key) === agentKeyId(key));
++    if (row?.call?.openedBy) return row;
++  }
++  return undefined;
++}
++
++export function hiddenTab(shell: Workbench, tab: any): boolean {
++  return !shell.settings.workerTabs && !kept.has(tab.id) && workerOf(shell, tab) !== undefined;
++}
++
++/** Keeps a hidden worker's tab from becoming the shown one when another tab closes. */
++export function guardHidden(shell: Workbench): void {
++  const check = () => {
++    const { activeTab } = shell.workspace;
++    if (!activeTab || !hiddenTab(shell, activeTab)) return;
++    const group = shell.workspace.groupKey(activeTab);
++    const next = shell.workspace.getSnapshot().tabs.find((tab) => shell.workspace.groupKey(tab) === group && !hiddenTab(shell, tab));
++    if (next) shell.tabs.showTab(next.id);
++    else shell.workspace.deactivate();
++  };
++  shell.workspace.subscribe(() => queueMicrotask(check));
++  shell.settings.subscribeApp(() => {
++    bump();
++    queueMicrotask(check);
++  });
++  shell.agentSessions?.subscribe(bump);
++  bump();
++}
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/features/lifecycle/QuitDialog.tsx b/apps/desktop/src/features/lifecycle/QuitDialog.tsx
+--- a/apps/desktop/src/features/lifecycle/QuitDialog.tsx	2026-12-24 22:47:15.000000000 +0700
++++ b/apps/desktop/src/features/lifecycle/QuitDialog.tsx	2026-12-25 19:57:55.647493800 +0700
+@@ -114,6 +114,14 @@
+                   <span>{plural(impact.localTabs, "local terminal and agent tab")}</span>
+                 </li>
+               )}
++              <li className="flex items-center gap-2">
++                <WarningCircle className="shrink-0 text-danger" />
++                <span>1 headless worker</span>
++              </li>
++              <li className="flex items-center gap-2">
++                <WarningCircle className="shrink-0 text-danger" />
++                <span>1 message not delivered yet</span>
++              </li>
+               {impact.activeForwards > 0 && (
+                 <li className="flex items-center gap-2">
+                   <WarningCircle className="shrink-0 text-danger" />
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/features/mobile/PhoneHeader.tsx b/apps/desktop/src/features/mobile/PhoneHeader.tsx
+--- a/apps/desktop/src/features/mobile/PhoneHeader.tsx	2026-12-24 22:47:15.000000000 +0700
++++ b/apps/desktop/src/features/mobile/PhoneHeader.tsx	2026-12-25 21:45:49.990487200 +0700
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: 2026 Tauminus contributors
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ 
++import { groupOf } from "@/features/agents/agents-list.ts";
+ import type { ReactNode } from "react";
+ import { useUiText } from "@/design/language.ts";
+ import { ArrowLeft, Plus } from "@/design/icons.tsx";
+@@ -46,12 +47,12 @@
+     };
+ 
+ function AgentSummary({ groups }: { groups: readonly AgentGroupRows[] }) {
+-  const attention = groups.find((group) => group.id === "attention")?.rows.length ?? 0;
+-  const running = groups.find((group) => group.id === "progress")?.rows.length ?? 0;
++  const attention = groups.flatMap((group) => group.rows).filter((row) => !(row as any).depth && groupOf(row) === "attention").length;
++  const running = groups.find((group) => group.id === "working")?.rows.filter((row) => !(row as any).depth).length ?? 0;
+   return (
+     <>
+       {attention > 0 && <span className="tm-phone-chip attention">{attention} need attention</span>}
+-      {running > 0 && <span className="tm-phone-chip running">{running} running</span>}
++      {running > 0 && <span className="tm-phone-chip running">{running} working</span>}
+       <span className="tm-phone-chip">all hosts</span>
+     </>
+   );
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/features/mobile/phone-header.css b/apps/desktop/src/features/mobile/phone-header.css
+--- a/apps/desktop/src/features/mobile/phone-header.css	2026-12-24 22:47:15.000000000 +0700
++++ b/apps/desktop/src/features/mobile/phone-header.css	2026-12-25 21:45:49.990487200 +0700
+@@ -71,8 +71,8 @@
+   background: color-mix(in srgb, var(--tm-status-attention) 14%, transparent);
+ }
+ .tm-phone-chip.running {
+-  color: var(--tm-status-progress);
+-  background: color-mix(in srgb, var(--tm-status-progress) 12%, transparent);
++  color: var(--tm-status-working);
++  background: color-mix(in srgb, var(--tm-status-working) 12%, transparent);
+ }
+ .tm-phone-header[data-collapsed="true"] .tm-screen-head.large,
+ .tm-screen-head.compact {
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/features/settings-dialog/AgentCalls.tsx b/apps/desktop/src/features/settings-dialog/AgentCalls.tsx
+--- a/apps/desktop/src/features/settings-dialog/AgentCalls.tsx	1970-01-01 07:00:00.000000000 +0700
++++ b/apps/desktop/src/features/settings-dialog/AgentCalls.tsx	2026-12-25 21:17:54.128425000 +0700
+@@ -0,0 +1,160 @@
++// Mock of the agent call settings: the `tauminus` command and one switch per CLI.
++import { useEffect, useState } from "react";
++import { AgentMark, Check, Connected, FileText, SendTo } from "@/design/icons.tsx";
++import { ProductIcon } from "@/design/BrandMark.tsx";
++import { Button, Switch } from "@/design/index.ts";
++import { TerminalDialog } from "@/features/terminal/TerminalDialog.tsx";
++import { Pill } from "@/design/Pill.tsx";
++
++const MARKS = [
++  { name: "Hooks report", Icon: Connected, done: "The CLI reports its state to Tauminus.", waiting: "Waiting for the CLI to report its state." },
++  { name: "Message received", Icon: SendTo, done: "The CLI received the test message.", waiting: "Waiting for the CLI to receive the test message." },
++  { name: "Answer readable", Icon: FileText, done: "Tauminus can read the CLI's answer.", waiting: "Waiting for an answer Tauminus can read." },
++];
++
++const seed = () => ((globalThis as any).tauminusSeed?.calls ?? {}) as any;
++
++export function AgentCalls({ label, local, rows }: { label: string; local: boolean; rows: any[] }) {
++  const [installed, setInstalled] = useState<boolean>(seed().installed ?? false);
++  const [on, setOn] = useState<Record<string, string | true>>(seed().on ?? {});
++  const [checking, setChecking] = useState<any>(undefined);
++  const ready = installed || !local;
++  return (
++    <>
++      {local && (
++        <section aria-label="Command line" className="tm-set-block">
++          <h3 className="tm-set-gh">
++            Command line <span className="tm-set-desc">· This computer</span>
++          </h3>
++          <div className="tm-set-rows">
++            <div className="tm-set-row">
++              <div className="tm-set-text">
++                <span className="tm-set-label">
++                  <code>tauminus</code> command
++                </span>
++                <p className="tm-set-desc">
++                  {installed
++                    ? "On your PATH. Agents use it to open and message other agents."
++                    : "Adds tauminus to your PATH, so agents can open and message other agents."}
++                </p>
++              </div>
++              <span className="inline-flex shrink-0 items-center gap-2">
++                {installed ? <Pill tone="ok">Installed</Pill> : <Pill>Not installed</Pill>}
++                <Button size="sm" {...(!installed && { variant: "primary" as const })} onClick={() => setInstalled(!installed)}>
++                  {installed ? "Remove" : "Install"}
++                </Button>
++              </span>
++            </div>
++          </div>
++        </section>
++      )}
++      <section aria-label="Agent calls" className="tm-set-block">
++        <h3 className="tm-set-gh">
++          Agent calls <span className="tm-set-desc">· {label}</span>
++        </h3>
++        <div className="tm-set-rows">
++          <p className="tm-set-desc py-2">
++            {ready
++              ? "Agents you turn on can open, read, message and stop each other. Applies to new sessions."
++              : "Install the tauminus command first."}
++          </p>
++          {rows.filter((row) => row.probe?.status === "found").map((row) => {
++            const id = row.product?.id ?? row.key;
++            const state = on[id];
++            return (
++              <div key={row.key} className="tm-set-row">
++                <div className="tm-set-text">
++                  <span className="tm-set-agent-name">
++                    <ProductIcon product={id} fallback={<AgentMark />} />
++                    <span className="tm-set-label">{row.name}</span>
++                  </span>
++                  {state && (
++                    <p className="tm-set-desc">
++                      {typeof state === "string" ? `Last successful check: ${state}` : "No successful check yet."}
++                    </p>
++                  )}
++                </div>
++                <span className="inline-flex shrink-0 items-center gap-3">
++                  {state && (
++                    <Button size="sm" onClick={() => setChecking(row)}>
++                      Check
++                    </Button>
++                  )}
++                  <Switch
++                    aria-label={`Agent calls for ${row.name} on ${label}`}
++                    checked={Boolean(state)}
++                    disabled={!ready}
++                    {...(!ready ? { reason: "Install the tauminus command first." } : {})}
++                    onChange={() => {
++                      setOn({ ...on, [id]: state ? undefined : true } as any);
++                      if (!state) setChecking(row);
++                    }}
++                  />
++                </span>
++              </div>
++            );
++          })}
++        </div>
++      </section>
++      {checking && <CheckDialog cli={checking} label={label} onClose={() => setChecking(undefined)} onChecked={() => setOn((old) => ({ ...old, [checking.product?.id ?? checking.key]: (checking.copies?.[0]?.version ?? checking.probe?.data?.[0]?.version ?? "").replace(/^[A-Za-z-]+\s+/u, "") || true }))} />}
++    </>
++  );
++}
++
++function CheckDialog({ cli, label, onClose, onChecked }: { cli: any; label: string; onClose: () => void; onChecked: () => void }) {
++  const [done, setDone] = useState<number>(seed().marks ?? 0);
++  useEffect(() => {
++    if (seed().marks !== undefined || done === 3) return undefined;
++    const timer = setTimeout(() => setDone(done + 1), 1100);
++    return () => clearTimeout(timer);
++  }, [done]);
++  useEffect(() => {
++    if (done === 3) onChecked();
++    // eslint-disable-next-line
++  }, [done]);
++  const marks = [done > 0, done > 1, done > 2];
++  return (
++    <TerminalDialog
++      icon={<ProductIcon product={cli.product?.id ?? cli.key} size={15} fallback={<AgentMark className="size-4" />} />}
++      title={`Check ${cli.name}`}
++      detail={label}
++      closeTip="End the check"
++      onClose={onClose}
++      aside={
++        <ul className="m-0 me-1 flex shrink-0 list-none gap-1 p-0">
++          {MARKS.map(({ name, Icon, done: yes, waiting }, i) => {
++            const tip = marks[i] ? yes : waiting;
++            return (
++              <li key={name}>
++                {/* Each mark has its own shape and a tick when it passed, so color is never the only sign. */}
++                <span
++                  role="img"
++                  tabIndex={0}
++                  aria-label={`${name}: ${tip}`}
++                  data-tip={tip}
++                  data-verified={marks[i] ? "" : undefined}
++                  className="relative inline-flex size-7 items-center justify-center rounded-(--tm-radius-sm) outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-focus-border"
++                  style={{ color: marks[i] ? "var(--tm-green)" : "var(--tm-muted)" }}
++                >
++                  <Icon size={15} />
++                  {marks[i] && (
++                    <span className="absolute end-0.5 bottom-0.5 inline-flex rounded-full bg-terminal">
++                      <Check size={9} weight="bold" />
++                    </span>
++                  )}
++                </span>
++              </li>
++            );
++          })}
++        </ul>
++      }
++    >
++      <pre
++        tabIndex={-1}
++        className="m-0 min-h-0 flex-1 overflow-auto px-3 py-2 font-mono text-[12.5px] leading-[1.45] outline-none"
++        style={{ color: "var(--tm-text)" }}
++        dangerouslySetInnerHTML={{ __html: (seed().screens ?? {})[cli.name] ?? "" }}
++      />
++    </TerminalDialog>
++  );
++}
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/features/settings-dialog/AgentInventory.tsx b/apps/desktop/src/features/settings-dialog/AgentInventory.tsx
+--- a/apps/desktop/src/features/settings-dialog/AgentInventory.tsx	2026-12-24 22:47:15.000000000 +0700
++++ b/apps/desktop/src/features/settings-dialog/AgentInventory.tsx	2026-12-25 19:57:55.649492700 +0700
+@@ -1,6 +1,7 @@
+ ﻿// SPDX-FileCopyrightText: 2026 Tauminus contributors
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ 
++import { AgentCalls } from "./AgentCalls.tsx";
+ import { useLocalModes } from "./LocalAgentDefault.tsx";
+ import { useEffect, useState } from "react";
+ import { ProductIcon } from "@/design/BrandMark.tsx";
+@@ -292,6 +293,7 @@
+           </details>
+         )}
+       </section>
++      <AgentCalls label={label} local={local} rows={launchable} />
+       {local && modes && (
+         <section aria-label="Launch permissions" className="tm-set-block">
+           <h3 className="tm-set-gh">
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/features/settings-dialog/catalog.ts b/apps/desktop/src/features/settings-dialog/catalog.ts
+--- a/apps/desktop/src/features/settings-dialog/catalog.ts	2026-12-24 22:47:15.000000000 +0700
++++ b/apps/desktop/src/features/settings-dialog/catalog.ts	2026-12-25 20:26:34.192876200 +0700
+@@ -143,6 +143,14 @@
+     description: "Full path to the executable on this host.",
+   },
+   {
++    id: "agents.workerTabs",
++    group: "agents",
++    label: "Show worker tabs",
++    description:
++      "Give each worker a tab in the workspace. When off, workers stay in the Agents list and open in a window.",
++    keywords: "worker tab workspace agents child",
++  },
++  {
+     id: "agents.sleepAfter",
+     group: "agents",
+     label: "Agent sleep",
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/features/settings-dialog/hub.ts b/apps/desktop/src/features/settings-dialog/hub.ts
+--- a/apps/desktop/src/features/settings-dialog/hub.ts	2026-12-24 22:47:15.000000000 +0700
++++ b/apps/desktop/src/features/settings-dialog/hub.ts	2026-12-25 20:26:34.195069500 +0700
+@@ -479,6 +479,9 @@
+     );
+   }
+ 
++  get workerTabs(): boolean {
++    return this.#views.find((view) => view.id === "agents.workerTabs")?.value.bool === true;
++  }
+   get agentsRegion() {
+     return readAgentsRegion(this.#views);
+   }
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/features/terminal/TerminalDialog.tsx b/apps/desktop/src/features/terminal/TerminalDialog.tsx
+--- a/apps/desktop/src/features/terminal/TerminalDialog.tsx	1970-01-01 07:00:00.000000000 +0700
++++ b/apps/desktop/src/features/terminal/TerminalDialog.tsx	2026-12-25 21:11:44.741008800 +0700
+@@ -0,0 +1,51 @@
++import { useRef, type ReactNode } from "react";
++import { Dialog, IconButton } from "@/design/index.ts";
++import { Close } from "@/design/icons.tsx";
++
++interface TerminalDialogProps {
++  icon: ReactNode;
++  title: string;
++  /** One muted line beside the title. */
++  detail: string;
++  /** Status, then actions, at the end of the header. */
++  aside?: ReactNode;
++  closeTip: string;
++  onClose: () => void;
++  children: ReactNode;
++}
++
++/**
++ * A terminal over the workspace: one header row, then the terminal to the edges.
++ * Esc belongs to the CLI, so the close-tab shortcut closes the window and F6
++ * moves between the terminal and the header.
++ */
++export function TerminalDialog({ icon, title, detail, aside, closeTip, onClose, children }: TerminalDialogProps) {
++  const root = useRef<HTMLDivElement>(null);
++  return (
++    <Dialog bare size="lg" label={title} onClose={onClose} className="tm-terminal-dialog">
++      <div
++        ref={root}
++        className="flex h-full flex-col bg-terminal"
++        onKeyDownCapture={(event) => {
++          const close = (event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "w";
++          if (!close && event.key !== "F6") return;
++          event.preventDefault();
++          event.stopPropagation();
++          if (close) return onClose();
++          const head = root.current!.querySelector("header")!;
++          const at = head.contains(document.activeElement) ? "[data-terminal-body] textarea, [data-terminal-body] [tabindex]" : "header button";
++          root.current!.querySelector<HTMLElement>(at)?.focus();
++        }}
++      >
++        <header className="flex h-10 shrink-0 items-center gap-2 border-b border-line ps-3 pe-1.5">
++          <span className="inline-flex shrink-0" aria-hidden>{icon}</span>
++          <h2 className="m-0 shrink-0 truncate text-[13px] font-medium text-foreground" style={{ maxWidth: "50%" }}>{title}</h2>
++          <span className="min-w-0 flex-1 truncate text-[12px] text-muted">{detail}</span>
++          {aside}
++          <IconButton size="sm" label="Close" data-tip={closeTip} icon={<Close />} onClick={onClose} />
++        </header>
++        <div data-terminal-body className="flex min-h-0 flex-1 flex-col">{children}</div>
++      </div>
++    </Dialog>
++  );
++}
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/features/terminal/TerminalView.tsx b/apps/desktop/src/features/terminal/TerminalView.tsx
+--- a/apps/desktop/src/features/terminal/TerminalView.tsx	2026-12-24 22:47:15.000000000 +0700
++++ b/apps/desktop/src/features/terminal/TerminalView.tsx	2026-12-25 21:11:44.960476700 +0700
+@@ -203,6 +203,11 @@
+       {(status.kind === "cached" || status.kind === "away") && (
+         <CachedPane status={status} controller={controller} />
+       )}
++      {(globalThis as any).tauminusSeed?.agentSessions?.some((item: any) => item.call?.headless && item.key.runtimeId === (controller.spec as any)?.key?.runtimeId) && (
++        <output data-headless className="block border-t border-line px-3 py-1.5 text-xs text-muted">
++          Headless output, read-only
++        </output>
++      )}
+       {status.kind === "exited" && controller.offersNewShell && (
+         <LostSession text="This session was lost." controller={controller} />
+       )}
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/features/workspace/TabDialogs.tsx b/apps/desktop/src/features/workspace/TabDialogs.tsx
+--- a/apps/desktop/src/features/workspace/TabDialogs.tsx	2026-12-24 22:47:15.000000000 +0700
++++ b/apps/desktop/src/features/workspace/TabDialogs.tsx	2026-12-25 20:26:34.253681700 +0700
+@@ -5,13 +5,16 @@
+ // panes, and its Session info. Both follow the shell's state, so a key, the
+ // menu, the strip's buttons and a middle click open the same ones.
+ 
+-import { useSyncExternalStore } from "react";
++import { useEffect, useState, useSyncExternalStore } from "react";
+ 
+ import { Button } from "@/design/Button.tsx";
+ import { Dialog } from "@/design/Dialog.tsx";
+ import type { TerminalController } from "@/features/terminal/controller.ts";
+ import type { Workbench } from "@/app/workbench.ts";
+ 
++import { WorkerDialog } from "@/features/agents/WorkerDialog.tsx";
++import { workerOf, workerView } from "@/features/agents/worker-view.ts";
++import { cliName } from "@/features/agents/agents-list.ts";
+ import { ShareDialog } from "./ShareDialog.tsx";
+ import { SessionInfoDialog } from "./SessionInfoDialog.tsx";
+ import "./workspace-dialogs.css";
+@@ -52,7 +55,11 @@
+                     ? "danger"
+                     : "primary"
+                 }
+-                onClick={() => shell.tabs.answerCloseTab("close")}
++                onClick={() => {
++                  const worker = closingTab && workerOf(shell, closingTab);
++                  shell.tabs.answerCloseTab("close");
++                  if (worker) endWorker(worker);
++                }}
+               >
+                 {closing.impact.ends
+                   ? "End process"
+@@ -67,17 +74,105 @@
+             </>
+           }
+         >
+-          {closing.impact.lines.map((line) => (
++          {[...closing.impact.lines, ...callLines(shell, closingTab.id)].map((line) => (
+             <p key={line}>{line}</p>
+           ))}
+         </Dialog>
+       )}
++      <WorkerDialog shell={shell} />
++      <CloseWorkerDialog shell={shell} />
+       {infoTab && <SessionInfoDialog shell={shell} tab={infoTab} />}
+       {shareTab && <ShareDialog shell={shell} tab={shareTab} />}
+     </>
+   );
+ }
+ 
++/** Mock: the worker ends and the agent that opened it is told. */
++function endWorker(row: any): void {
++  setTimeout(() => {
++    void import("@/ipc/fake-agents.ts").then(({ fakeAgents }) => {
++      try {
++        fakeAgents.remove(row.key);
++      } catch {
++        // its terminal already removed it
++      }
++    });
++  }, 0);
++  if (row.call.openedBy === "a1")
++    (globalThis as any).mockPrint?.opencode?.(
++      `\r\n\r\n \u001b[33m[tauminus from ${row.call.id}]\u001b[39m ${cliName(row.cli)} was closed by the user.`,
++    );
++}
++
++/** What closing does to the agents around this one. */
++function rowLines(shell: Workbench, row: any): string[] {
++  const call = row?.call;
++  if (!call) return [];
++  const rows = (shell.agentSessions?.getSnapshot().rows ?? []) as any[];
++  const opened = rows.filter((item) => item.call?.openedBy === call.id).length;
++  return [
++    ...(call.openedByName ? [`${call.openedByName} opened this worker and will be told when it ends.`] : []),
++    ...(opened ? [opened === 1 ? "1 worker it opened keeps running." : `${opened} workers it opened keep running.`] : []),
++    ...(call.branch ? [`Tauminus removes the worktree and branch ${call.branch} only if nothing changed.`] : []),
++  ];
++}
++
++function callLines(shell: Workbench, tabId: string): string[] {
++  const row = shell.agentSessions
++    ?.getSnapshot()
++    .rows.find((item) => shell.agentActivity.agentPane(item.key)?.tab.id === tabId);
++  return rowLines(shell, row);
++}
++
++function CloseWorkerDialog({ shell }: { shell: Workbench }) {
++  const [row, setRow] = useState<any>();
++  useEffect(() => {
++    const show = (event: Event) => {
++      setRow((event as CustomEvent).detail);
++    };
++    window.addEventListener("mock-close", show);
++    return () => window.removeEventListener("mock-close", show);
++  }, [shell]);
++  if (!row) return null;
++  return (
++    <Dialog
++      size="sm"
++      className="tm-workspace-dialog"
++      destructive
++      title={`Close ${row.call.task}?`}
++      description={`${cliName(row.cli)} · ${row.call.headless ? "headless on " : ""}This computer`}
++      onClose={() => setRow(undefined)}
++      footer={
++        <>
++          <Button data-autofocus onClick={() => setRow(undefined)}>
++            Cancel
++          </Button>
++          <Button
++            variant="danger"
++            onClick={() => {
++              const held = shell.agentActivity.agentPane(row.key);
++              if (held) shell.workspace.closeTab(held.tab.id);
++              endWorker(row);
++              setRow(undefined);
++            }}
++          >
++            End worker
++          </Button>
++        </>
++      }
++    >
++      <p>
++        {row.call.headless
++          ? "This is a headless worker. Closing it ends the worker."
++          : "This is an agent in a local terminal. Closing it ends its process."}
++      </p>
++      {rowLines(shell, row).map((line) => (
++        <p key={line}>{line}</p>
++      ))}
++    </Dialog>
++  );
++}
++
+ /** What a pane is called: its title, else what runs in it. O(1). */
+ function paneLabel(terminal: TerminalController | undefined): string {
+   return terminal ? terminal.title || terminal.defaultTitle : "Terminal";
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/features/workspace/TabStrip.tsx b/apps/desktop/src/features/workspace/TabStrip.tsx
+--- a/apps/desktop/src/features/workspace/TabStrip.tsx	2026-12-24 22:47:15.000000000 +0700
++++ b/apps/desktop/src/features/workspace/TabStrip.tsx	2026-12-25 20:26:34.196577700 +0700
+@@ -7,6 +7,7 @@
+ // sideways; the selected tab is kept in view. Tabs reorder by drag and drop
+ // within the strip, and the order is saved with the workspace (ADR 0042).
+ 
++import { hiddenTab, workerView } from "@/features/agents/worker-view.ts";
+ import { FileIcon } from "@/design/FileIcon.tsx";
+ import {
+   type KeyboardEvent,
+@@ -153,6 +154,7 @@
+ 
+ export function TabStrip({ shell, files }: TabStripProps) {
+   const { workspace } = shell;
++  useSyncExternalStore(workerView.subscribe, workerView.getVersion);
+   const { tabs: all, activeTabId } = useSyncExternalStore(
+     workspace.subscribe,
+     workspace.getSnapshot,
+@@ -163,7 +165,7 @@
+   const active = all.find((t) => t.id === activeTabId);
+   // Read from `all`, so a change to any tab of the strip renders it again.
+   const group = active ? workspace.groupKey(active) : undefined;
+-  const tabs = group === undefined ? [] : all.filter((t) => workspace.groupKey(t) === group);
++  const tabs = group === undefined ? [] : all.filter((t) => workspace.groupKey(t) === group && !hiddenTab(shell, t));
+   const [renaming, setRenaming] = useState<string | undefined>();
+   const [dragged, setDragged] = useState<string | undefined>();
+   const list = useRef<HTMLDivElement>(null);
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/features/workspace/tab-controller.ts b/apps/desktop/src/features/workspace/tab-controller.ts
+--- a/apps/desktop/src/features/workspace/tab-controller.ts	2026-12-24 22:47:15.000000000 +0700
++++ b/apps/desktop/src/features/workspace/tab-controller.ts	2026-12-25 20:26:34.360252500 +0700
+@@ -214,6 +214,10 @@
+   requestCloseTab(tabId: string): void {
+     const tab = this.#app.workspace.getSnapshot().tabs.find((t) => t.id === tabId);
+     if (!tab) return;
++    if (paneIds(tab.root).some((id) => (globalThis as any).tauminusSeed?.agentSessions?.some((item: any) => item.call?.headless && item.key.runtimeId === (this.#app.workspace.terminal(id)?.spec as any)?.key?.runtimeId))) {
++      this.#app.workspace.closeTab(tabId);
++      return;
++    }
+     if (tab.kind === "preview") {
+       const running =
+         tab.host && tab.previewRule && this.#app.forwards?.isRunning(tab.host, tab.previewRule);
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/ipc/fake-agents.ts b/apps/desktop/src/ipc/fake-agents.ts
+--- a/apps/desktop/src/ipc/fake-agents.ts	2026-12-24 22:47:15.000000000 +0700
++++ b/apps/desktop/src/ipc/fake-agents.ts	2026-12-25 19:57:20.978644700 +0700
+@@ -442,9 +442,15 @@
+ 
+ export const fakeAgents = new FakeAgents();
+ 
+-for (const { key, cli, activity, result, projectId } of readSeed()?.agentSessions ?? []) {
++for (const { key, cli, ...patch } of readSeed()?.agentSessions ?? []) {
+   fakeAgents.restore(key, cli);
+-  fakeAgents.report(key, { activity, result, projectId });
++  fakeAgents.report(key, patch);
++}
++const launches = [...((readSeed() as any)?.launches ?? [])];
++/** The seeded screen and state of the next launch of `cli`. */
++export function nextLaunch(cli: string) {
++  const at = launches.findIndex((item) => item.cli === cli);
++  return at < 0 ? undefined : launches.splice(at, 1)[0];
+ }
+ 
+ const unasked = [...(readSeed()?.agentQuestions ?? [])];
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/ipc/fake-preflight.ts b/apps/desktop/src/ipc/fake-preflight.ts
+--- a/apps/desktop/src/ipc/fake-preflight.ts	2026-12-24 22:47:15.000000000 +0700
++++ b/apps/desktop/src/ipc/fake-preflight.ts	2026-12-25 23:11:45.726889400 +0700
+@@ -61,9 +61,9 @@
+     probe("os", "found", now, [{ ...fact("Linux", "x86_64", "6.12"), distroId: "ubuntu" }]),
+     probe("shells", "found", now, shells),
+     probe("access", "found", now, [fact("dev", "1000", null)]),
+-    probe("claude", "notFound", now, [], "not installed"),
+-    probe("codex", "found", now, [fact("codex", "/usr/bin/codex", "codex 1.0", "signedIn")]),
+-    probe("opencode", "found", now, [fact("opencode", "/usr/bin/opencode", "1.0")]),
++    probe("claude", "found", now, [fact("claude", "C:\\Users\\demo\\.local\\bin\\claude.exe", "2.1.355", "signedIn")]),
++    probe("codex", "found", now, [fact("codex", "C:\\Users\\demo\\AppData\\Roaming\\npm\\codex.cmd", "codex 0.179.0", "signedIn")]),
++    probe("opencode", "found", now, [fact("opencode", "C:\\Users\\demo\\AppData\\Roaming\\npm\\opencode.cmd", "2.6.3")]),
+     probe("gemini", "notFound", now, [], "not installed"),
+   ];
+ }
+@@ -99,7 +99,7 @@
+         target: "/usr/lib/node_modules/@openai/codex/bin/codex.js",
+         state: "resolved",
+         source: { kind: "npm", name: "@openai/codex" },
+-        version: "1.0.0",
++        version: "0.179.0",
+         versionFrom: "packageMetadata",
+       }),
+       // OpenCode's bare version banner does not name it, so the backend
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/ipc/fake-settings.ts b/apps/desktop/src/ipc/fake-settings.ts
+--- a/apps/desktop/src/ipc/fake-settings.ts	2026-12-24 22:47:15.000000000 +0700
++++ b/apps/desktop/src/ipc/fake-settings.ts	2026-12-25 20:31:23.757412700 +0700
+@@ -71,6 +71,15 @@
+     device: false,
+   },
+   {
++    id: "agents.workerTabs",
++    group: "agents",
++    kind: { type: "bool" },
++    default: (globalThis as any).tauminusSeed?.workerTabs ?? false,
++    apply: "now",
++    host: false,
++    device: false,
++  },
++  {
+     id: "agents.sleepAfter",
+     group: "agents",
+     kind: { type: "choice", options: ["off", "15", "30", "60"] },
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/ipc/fake.ts b/apps/desktop/src/ipc/fake.ts
+--- a/apps/desktop/src/ipc/fake.ts	2026-12-24 22:47:15.000000000 +0700
++++ b/apps/desktop/src/ipc/fake.ts	2026-12-25 20:23:38.092927000 +0700
+@@ -180,7 +180,7 @@
+     this.#size = size;
+     this.#events = events;
+     queueMicrotask(() => {
+-      this.#print(banner + this.#prompt);
++      this.#print(banner.endsWith("[?25l") ? banner : banner + this.#prompt);
+     });
+   }
+ 
+@@ -561,10 +561,22 @@
+     if (spec.kind === "plain-agent") {
+       const request = spec.takeRequest?.();
+       if (!request) throw fail("not_allowed", "Start this agent again from New tab.");
+-      const { connectFakeQuestion, fakeAgents, nextSeedQuestion } =
++      const { connectFakeQuestion, fakeAgents, nextSeedQuestion, nextLaunch } =
+         await import("./fake-agents.ts");
++      const existing = (request as any).existing;
++      if (existing) {
++        const id = String(nextId++);
++        fakeAgents.bindSession(id, existing);
++        const text = ((globalThis as any).tauminusSeed?.outputs ?? {})[(request as any).task] ?? "";
++        const output = new FakeShell(id, size, { ...events, onExit(code, lost) { fakeAgents.unbindSession(id); events.onExit(code, lost); } },
++          `\u001b]0;${(request as any).task}\u0007${text}\u001b[?25l`);
++        output.write = async () => {};
++        return Object.assign(output, { agentKey: existing });
++      }
+       const key = fakeAgents.openPlain(request);
+       const question = nextSeedQuestion(request);
++      const launch = nextLaunch(request.cli);
++      if (launch) fakeAgents.report(key, launch.patch);
+       const ready = globalThis.tauminusSeed?.idleAgent;
+       if (
+         ready &&
+@@ -589,8 +601,49 @@
+             events.onExit(code, lost);
+           },
+         },
+-        `\u001b[?2004h${question ? `\u001b]0;${question.name}\u0007` : ""}`,
++        launch ? `\u001b]0;${launch.title}\u0007${launch.screen}\u001b[?25l` : `\u001b[?2004h${question ? `\u001b]0;${question.name}\u0007` : ""}`,
+       );
++      if (launch) {
++        const print = (text: string) => events.onOutput(new TextEncoder().encode(text));
++        const others = ((globalThis as any).mockPrint ??= {}) as Record<string, (text: string) => void>;
++        others[request.cli] = print;
++        const play = (steps: any[]) => {
++          for (const step of steps)
++            setTimeout(() => {
++              (step.to ? others[step.to] : print)?.(step.text);
++              if (!step.patch) return;
++              try {
++                fakeAgents.report(key, step.patch);
++              } catch {
++                // closed meanwhile
++              }
++            }, step.after);
++        };
++        let asked = false;
++        let typed = "";
++        // The first key answers the question; after that a line and Enter is a new message.
++        session.write = async (data) => {
++          if (!launch.reply) return;
++          if (!asked) {
++            if (!/^[1y\r]/.test(data)) return;
++            asked = true;
++            play(launch.reply);
++            return;
++          }
++          for (const char of data) {
++            if (char === "\r") {
++              if (typed.trim()) play(launch.next);
++              typed = "";
++            } else if (char === "\u007f") {
++              if (typed) print("\b \b");
++              typed = typed.slice(0, -1);
++            } else if (char >= " ") {
++              typed += char;
++              print(char);
++            }
++          }
++        };
++      }
+       session.userSendGate = (_data, _guards, confirmed, offerConfirmation) =>
+         fakeAgents.receiveUserSend(id, confirmed, offerConfirmation);
+       if (question) {
+diff -ruN --strip-trailing-cr -x node_modules -x dist -x '*.png' a/apps/desktop/src/main.tsx b/apps/desktop/src/main.tsx
+--- a/apps/desktop/src/main.tsx	2026-12-24 22:47:15.000000000 +0700
++++ b/apps/desktop/src/main.tsx	2026-12-25 21:45:50.022822600 +0700
+@@ -218,6 +218,43 @@
+   </StrictMode>,
+ );
+ 
++if ((globalThis as any).tauminusSeed?.scene) void playScene();
++
++/** Opens the sample agents, each tab shown once so its terminal starts. */
++async function playScene() {
++  const seed = (globalThis as any).tauminusSeed;
++  const { fakeInventory } = await import("@/ipc/fake-preflight.ts");
++  const { fakeObservedAgents } = await import("@/ipc/fake-observed-agents.ts");
++  await fakeInventory.run(null);
++  shell.agentSessions?.setShare(66);
++  const tabs = () => shell.workspace.getSnapshot().tabs;
++  const started = async (tab: (typeof shell.workspace)["activeTab"]) => {
++    for (let i = 0; i < 100; i += 1) {
++      const id = tab && shell.workspace.terminal(paneIds(tab.root)[0]!)?.sessionId;
++      if (id) return id;
++      await new Promise((resolve) => setTimeout(resolve, 40));
++    }
++    return undefined;
++  };
++  const release = tabs()[0]!;
++  shell.workspace.renameTab(release.id, "release");
++  const session = await started(release);
++  const project = shell.projects.getSnapshot().projects.find((item) => item.name === "shop")!;
++  const opened = [];
++  for (const { cli } of seed.launches) {
++    shell.tabs.openPlainAgent({ hostId: null, projectId: project.id, folder: "C:\\work\\shop", cli, executable: null, args: [] } as any, cli, "This computer");
++    const tab = shell.workspace.activeTab!;
++    opened.push(tab);
++    await started(tab);
++    await new Promise((resolve) => setTimeout(resolve, 80));
++  }
++  shell.tabs.showTab(opened[0]!.id);
++  fakeObservedAgents.put({ observationId: "r1", sessionId: session, cliId: "claude-code", activity: "idle", generation: 1, result: "completed", source: "osc7501", inputKind: null, stale: false, revision: 1 } as any);
++  const { guardHidden } = await import("@/features/agents/worker-view.ts");
++  guardHidden(shell);
++  document.documentElement.dataset.scene = "ready";
++}
++
+ /**
+  * The highlight sets a saved host and its groups name, nearest first, for
+  * the `e2e` build's fake. O(d·k).
