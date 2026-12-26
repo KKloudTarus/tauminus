@@ -47,6 +47,13 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Mode> {
     (mode == "version" && args.next().is_none()).then_some(Mode::Version)
 }
 
+/// What this system's helper can be started with. Windows keeps no terminals.
+const MODES: &str = if cfg!(unix) {
+    "<hold | hold-list [--folder P] | hold-forget [--folder P] ID | hold-stop [--folder P] ID | hold-connect [--folder P] ID | version>"
+} else {
+    "version"
+};
+
 /// Writes one line and ignores a failed write: `eprintln!` panics on a closed
 /// stderr, and a second panic inside the panic hook aborts.
 fn say(mut out: impl Write, line: fmt::Arguments<'_>) {
@@ -63,12 +70,7 @@ pub fn main_entry() -> ExitCode {
         );
     }));
     let Some(mode) = parse(std::env::args_os().skip(1)) else {
-        say(
-            io::stderr(),
-            format_args!(
-                "usage: tauminus-guard <hold | hold-list [--folder P] | hold-forget [--folder P] ID | hold-stop [--folder P] ID | hold-connect [--folder P] ID | version>"
-            ),
-        );
+        say(io::stderr(), format_args!("usage: tauminus-guard {MODES}"));
         return ExitCode::from(USAGE);
     };
     run(mode)
@@ -167,5 +169,6 @@ mod tests {
         ] {
             assert_eq!(args(bad), None, "{bad:?}");
         }
+        assert_eq!(MODES.contains("hold"), cfg!(unix));
     }
 }
