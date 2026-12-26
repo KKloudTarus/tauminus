@@ -214,9 +214,10 @@ The holder is the same program with the same files, in
 - The socket is an `AF_UNIX` one. The folder's access list allows its owner
   alone and passes nothing on. Each side asks the system which process is at
   the other end and checks that it runs as the same user.
-- `hold-stop` asks by setting an event named after the holder's process, which
-  only the same user can open, as `SIGTERM` asks on Unix. A holder still there
-  5 s later is ended.
+- `hold-stop` asks by setting an event named after the holder's process and
+  its start, which only the same user can open, as `SIGTERM` asks on Unix. Any
+  account may make a name in session 0 first; with the start in it, nobody can
+  make one ahead for a number. A holder still there 5 s later is ended.
 - Ctrl+C is the byte the key types. Windows cannot signal only what runs in
   front, so Interrupt and Terminate are both Ctrl+C, which the holder writes
   before typed input that is still waiting. A hang-up closes the

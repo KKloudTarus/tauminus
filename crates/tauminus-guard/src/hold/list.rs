@@ -225,7 +225,8 @@ fn end_holder(pid: i32, firmly: bool) -> io::Result<()> {
     let pid = u32::try_from(pid).map_err(io::Error::other)?;
     if !firmly {
         // A holder that cannot be asked is made to.
-        if let Ok(stop) = crate::winsys::Event::open(&super::signals::stop_event(pid)) {
+        let event = super::signals::stop_event(pid);
+        if let Some(stop) = event.and_then(|name| crate::winsys::Event::open(&name).ok()) {
             return stop.set();
         }
     }
@@ -237,18 +238,24 @@ fn end_holder(pid: i32, firmly: bool) -> io::Result<()> {
     }
 }
 
-/// Ends the program a holder left, and what it started.
+/// Ends the program a holder left, and what it started, if it is still the
+/// one that started at `start`.
 #[cfg(unix)]
-fn end_program(pid: i32) {
+fn end_program(pid: i32, _start: Option<u64>) {
     let _ = nix::sys::signal::killpg(Pid::from_raw(pid), Signal::SIGKILL);
 }
 
+/// Checks it on the handle that ends it, so the number cannot pass to
+/// another process between the two.
 #[cfg(windows)]
-fn end_program(pid: i32) {
-    if let Some(process) = u32::try_from(pid)
+fn end_program(pid: i32, start: Option<u64>) {
+    let Some(process) = u32::try_from(pid)
         .ok()
         .and_then(|pid| crate::winsys::Process::open(pid, true).ok())
-    {
+    else {
+        return;
+    };
+    if process.running() && start.is_some() && process.started().ok() == start {
         let _ = process.terminate(1);
     }
 }
@@ -420,7 +427,7 @@ fn end_left(files: &Files) -> io::Result<()> {
     if left() != Some(pid) {
         return Ok(());
     }
-    end_program(pid);
+    end_program(pid, record.pid_start);
     within(Duration::from_secs(1), over)?
         .then_some(())
         .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "its program did not end"))

@@ -510,9 +510,24 @@ fn a_session_can_be_stopped_without_its_secret() {
     let (mut client, attached) = held.attach();
     client.until("up");
     drop(client);
+    // Holds the holder's handle, to read how it ended.
+    let mut watch = Command::new("powershell.exe")
+        .args(["-NoLogo", "-NoProfile", "-Command"])
+        .arg(format!(
+            "$p = Get-Process -Id {}; $null = $p.Handle; 'watching'; $p.WaitForExit(); $p.ExitCode",
+            held.pid
+        ))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = std::io::BufRead::lines(std::io::BufReader::new(watch.stdout.take().unwrap()));
+    assert_eq!(lines.next().unwrap().unwrap(), "watching");
     let out = place.stop(&held);
     assert!(out.status.success(), "{out:?}");
     held.gone();
+    // It was asked, and ended by itself: one made to end exits with 1.
+    assert_eq!(lines.next().unwrap().unwrap().trim(), "0");
+    watch.wait().unwrap();
     // The session's job ends with its holder.
     eventually("the end of the program", || {
         (!alive(attached.pid)).then_some(())
