@@ -1010,6 +1010,21 @@ async fn the_return_to_the_prompt_ends_a_followed_run() {
     assert_ne!(world.row(1).unwrap().id, first);
 }
 
+/// The task has not run yet: the notice from before the return must not take
+/// the report of the command after it.
+#[tokio::test(start_paused = true)]
+async fn a_return_queued_behind_a_notice_keeps_the_next_commands_run() {
+    let world = World::new();
+    let pane = follows(&world, 1);
+    wait(10).await;
+    pane.submitted_lines(1);
+    says(&pane, "state=working:app=claude-code");
+    pane.output(b"\x1b]133;D\x07");
+    says(&pane, "state=working:app=codex");
+    wait(10).await;
+    assert_eq!(world.shown(1).as_deref(), Some("codex"));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_local_pane_with_no_root_is_followed() {
     let world = World::new();

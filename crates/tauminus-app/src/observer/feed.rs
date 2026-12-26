@@ -152,10 +152,12 @@ pub enum Observed {
         at: Instant,
     },
     /// The session's OSC 7501 records have a change to drain. `painted` when
-    /// a holder's picture made it rather than new output.
+    /// a holder's picture made it rather than new output. `returns` counts
+    /// the returns to the prompt before it.
     Status {
         session: SessionId,
         painted: bool,
+        returns: u64,
         at: Instant,
     },
     /// What waited in the records when a return to the prompt cleared them.
@@ -681,6 +683,7 @@ impl PaneFeed {
             let item = Observed::Status {
                 session: self.session,
                 painted: false,
+                returns: self.status.returns.load(Ordering::Acquire),
                 at,
             };
             self.queue(state, item, at);
@@ -696,6 +699,8 @@ impl PaneFeed {
             let mut records = self.status.records();
             let changes = records.drain();
             records.reset();
+            // Under the records' lock, so no drain sees one without the other.
+            self.status.returns.fetch_add(1, Ordering::AcqRel);
             changes
         };
         // What the next command reports gets a notice behind this return.
@@ -717,6 +722,7 @@ impl PaneFeed {
         let item = Observed::Status {
             session: self.session,
             painted: true,
+            returns: self.status.returns.load(Ordering::Acquire),
             at: Instant::now(),
         };
         if let Some(item) = self.try_offer(item) {

@@ -304,10 +304,16 @@ impl Driver {
             Observed::Status {
                 session,
                 painted,
+                returns,
                 at,
             } => {
-                let at = self.ms(at);
-                for change in self.tracker.reported(session, at) {
+                let changes = if self.tracker.follows(session) {
+                    self.tracker.drain_followed(session, returns)
+                } else {
+                    let at = self.ms(at);
+                    self.tracker.reported(session, at)
+                };
+                for change in changes {
                     self.apply_report(session, change, painted);
                 }
             }
