@@ -33,6 +33,10 @@ mod local_fs;
 #[cfg(unix)]
 pub use bundled_helper::{installed_helper, verified_bundled_helper};
 mod local_host;
+#[cfg(unix)]
+mod login_path;
+#[cfg(unix)]
+pub use login_path::{read_login_path, read_path_of};
 mod process;
 pub mod share_links;
 mod shells;

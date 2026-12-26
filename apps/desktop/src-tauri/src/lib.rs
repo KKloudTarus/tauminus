@@ -1426,6 +1426,13 @@ fn init_process() {
     }
 }
 
+/// Finds out where a terminal finds programs (ADR 0054). Not before the setup: a
+/// second launch has handed over and ended by then.
+fn read_login_path() {
+    #[cfg(unix)]
+    tauminus_pty::read_login_path();
+}
+
 pub fn run() -> anyhow::Result<()> {
     init_process();
 
@@ -1443,6 +1450,7 @@ pub fn run() -> anyhow::Result<()> {
         .manage(update::Updates::default())
         .invoke_handler(bounded_invoke_handler(invoke_handler()))
         .setup(|app| {
+            read_login_path();
             ipc_bounds::attach(app.handle());
             let paths = resolve_paths(app)?;
             // Before anything in the data folder is opened: another desktop

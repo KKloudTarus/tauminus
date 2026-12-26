@@ -214,6 +214,8 @@ impl Preflight {
             inventory = HostInventory::default();
         }
         inventory.host_binding = binding;
+        // Not in the time of the first group.
+        crate::search_path::ready(host).await;
         probe_inventory(
             host,
             family,

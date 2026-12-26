@@ -20,7 +20,7 @@ import { Spinner } from "@/design/Button.tsx";
 import { AgentIcon, ShellIcon } from "@/design/BrandMark.tsx";
 import { uniqueKeys } from "@/design/cx.ts";
 import { Menu, type MenuEntry, type MenuItem } from "@/design/Menu.tsx";
-import type { InventoryView, LocalShellView } from "@/ipc/index.ts";
+import type { InventoryView, LocalShellView, PreflightClient } from "@/ipc/index.ts";
 
 /** Why an unchecked agent cannot launch. */
 export const NO_AGENTS = "Agent inventory has not been checked";
@@ -103,9 +103,28 @@ export function commandName(path: string): string {
   return (path.split(/[\\/]/u).pop() ?? path).replace(/\.(exe|cmd|bat|ps1)$/iu, "");
 }
 
-/** Whether an inventory has looked for any agent CLI yet. */
-function checkedAgents(inventory: InventoryView): boolean {
-  return agentTools.some(([group]) => inventory.probes.some((probe) => probe.group === group));
+/** The scan that New tab started in this window, for every menu that opens meanwhile. */
+const scans = new WeakMap<PreflightClient, Promise<InventoryView>>();
+
+/**
+ * The agent CLIs of This computer. New tab looks for them itself when the saved
+ * scan has none, once per window: that scan can be from before an install, or from
+ * a start that did not know the user's `PATH`.
+ */
+async function localAgents(preflight: PreflightClient): Promise<InventoryView> {
+  const saved = await preflight.get(null);
+  const known = saved.probes.some(
+    (probe) => probe.status !== "notFound" && agentTools.some(([group]) => probe.group === group),
+  );
+  if (known) return saved;
+  let scan = scans.get(preflight);
+  if (!scan) {
+    scan = preflight.run(null);
+    scans.set(preflight, scan);
+    // The next menu tries again.
+    scan.catch(() => scans.delete(preflight));
+  }
+  return scan;
 }
 
 export function agentRows(
@@ -198,19 +217,17 @@ export function Launcher({
   useEffect(() => {
     let active = true;
     const preflight = shell.preflight;
-    void preflight
-      ?.get(hostId)
-      // This computer is checked on the first New tab, so its agents list at
-      // once; a saved host is checked only when the user asks (it signs in).
-      .then((value) => (hostId === null && !checkedAgents(value) ? preflight.run(null) : value))
-      .then(
-        (value) => {
-          if (active) setInventory({ host: hostId, value });
-        },
-        () => {
-          if (active) setInventory({ host: hostId, value: null });
-        },
-      );
+    // This computer is checked on the first New tab, so its agents list at
+    // once; a saved host is checked only when the user asks (it signs in).
+    const loaded = preflight && (hostId === null ? localAgents(preflight) : preflight.get(hostId));
+    void loaded?.then(
+      (value) => {
+        if (active) setInventory({ host: hostId, value });
+      },
+      () => {
+        if (active) setInventory({ host: hostId, value: null });
+      },
+    );
     return () => {
       active = false;
     };

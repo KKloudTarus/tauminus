@@ -59,6 +59,10 @@ and this project adheres to
 
 ### Fixed
 
+- On macOS Tauminus opened from Finder, the Dock or Launchpad finds the agent
+  CLIs, shells and tools that a terminal finds
+  ([ADR 0054](docs/adr/0054-path-from-the-login-shell.md),
+  [#1205](https://github.com/KKloudTarus/tauminus/issues/1205)).
 - **Transfers** says when a file's folder has not been published yet. A
   collapsed queue stays collapsed when you switch hosts or sections in
   **Host tools** ([#1158](https://github.com/KKloudTarus/tauminus/issues/1158)).

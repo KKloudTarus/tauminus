@@ -142,12 +142,17 @@ impl OpenSshConfig {
             let hosts = resolving.await.map_err(std::io::Error::other)?;
             return Ok(ConfigListing { hosts, total });
         };
+        // For what a `Match exec` line runs.
+        let path = tauminus_app::search_path::settled().await;
         let permits = Arc::new(Semaphore::new(PARALLEL));
         let mut tasks = tokio::task::JoinSet::new();
         for (index, alias) in aliases.iter().enumerate() {
             let permits = Arc::clone(&permits);
             let mut command = Command::new(ssh);
             command.arg("-G");
+            if let Some(path) = &path {
+                command.env("PATH", path);
+            }
             if self.explicit {
                 command.arg("-F").arg(&self.file);
             }

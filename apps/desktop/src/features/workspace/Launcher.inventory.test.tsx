@@ -55,6 +55,7 @@ it.each(["This computer", "web"])(
       }
     }
     vi.spyOn(preflight, "get").mockResolvedValue(inventory);
+    vi.spyOn(preflight, "run").mockResolvedValue(inventory);
     const shell = new Workbench({
       sessions: fakeSessions,
       hosts,
@@ -100,3 +101,65 @@ it.each(["This computer", "web"])(
     }
   },
 );
+
+it("looks once more on This computer when the saved scan found no CLI", async () => {
+  const preflight = new FakeInventory();
+  const found = await preflight.run(null);
+  const none = structuredClone(found);
+  for (const probe of none.probes) {
+    if (["codex", "opencode"].includes(probe.group)) {
+      probe.status = "notFound";
+      probe.data = [];
+    }
+  }
+  vi.spyOn(preflight, "get").mockResolvedValue(none);
+  let finish!: () => void;
+  const scan = new Promise<typeof found>((resolve) => {
+    finish = () => resolve(found);
+  });
+  const run = vi
+    .spyOn(preflight, "run")
+    .mockRejectedValueOnce(new Error("busy"))
+    .mockReturnValueOnce(scan);
+  const shell = new Workbench({
+    sessions: fakeSessions,
+    hosts: fakeHosts(),
+    vault: fakeVault(),
+    settings: fakeSettings(),
+    preflight,
+    userAgent: "test",
+    storage: undefined,
+    root: document.documentElement,
+    clipboard: undefined,
+  });
+  const open = () =>
+    render(
+      <Launcher
+        shell={shell}
+        launcher={{
+          at: { x: 0, y: 0, opener: document.body },
+          target: { kind: "local" },
+          menuId: undefined,
+          fromStrip: true,
+        }}
+      />,
+    );
+  try {
+    const failed = await open();
+    await expect.element(failed.getByText("Check failed", { exact: true })).toBeVisible();
+    await failed.unmount();
+    // Closed before the scan ends, and opened again: both wait for one scan.
+    const closed = await open();
+    await expect.poll(() => run.mock.calls.length).toBe(2);
+    await closed.unmount();
+    const waiting = await open();
+    finish();
+    await expect.element(waiting.getByRole("menuitem", { name: /^Codex/u })).toBeVisible();
+    await waiting.unmount();
+    const later = await open();
+    await expect.element(later.getByRole("menuitem", { name: /^Codex/u })).toBeVisible();
+    expect(run).toHaveBeenCalledTimes(2);
+  } finally {
+    shell.dispose();
+  }
+});

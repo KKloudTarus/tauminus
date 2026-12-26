@@ -55,7 +55,7 @@ impl NativeMoshClient {
         if let Some(program) = &self.program {
             return Ok(program.clone());
         }
-        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = tauminus_app::search_path::current().unwrap_or_default();
         // Relative entries (".", or an empty one) would name a file in
         // whatever directory the app was started from.
         let dirs = std::env::split_paths(&path)
