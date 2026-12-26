@@ -8,20 +8,55 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(windows)]
+use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
 use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
+#[cfg(unix)]
 use nix::sys::socket::{self, AddressFamily, SockFlag, SockType, UnixAddr};
+#[cfg(unix)]
 use nix::time::{ClockId, clock_gettime};
 use serde::{Deserialize, Serialize};
 use tauminus_domain::hold::{HeldId, MAX_SOCKET_PATH};
 
+use super::os::{Listener, Stream};
 use crate::sys::{self, Lock};
+
+/// Opens without following a link, and without waiting for a pipe.
+#[cfg(unix)]
+fn no_follow(options: &mut fs::OpenOptions) -> &mut fs::OpenOptions {
+    options.custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC).bits())
+}
+
+/// Opens a link itself, which [`sys::no_link`] then refuses.
+#[cfg(windows)]
+fn no_follow(options: &mut fs::OpenOptions) -> &mut fs::OpenOptions {
+    options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT)
+}
+
+/// Fails for a file that is a link, where opening it does not.
+#[cfg(windows)]
+fn opened(file: fs::File) -> io::Result<fs::File> {
+    sys::no_link(&file)?;
+    Ok(file)
+}
+
+/// Opening it already failed for a link.
+#[cfg(unix)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the same call as on Windows, which checks here"
+)]
+fn opened(file: fs::File) -> io::Result<fs::File> {
+    Ok(file)
+}
 
 /// What `<id>.json` holds. No secret, and nothing the terminal showed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,20 +161,29 @@ pub(super) fn now_ms() -> u64 {
 /// The system's own folder for holders.
 pub(super) fn default_folder(home: &Path) -> PathBuf {
     let folder = home.join(tauminus_domain::hold::FOLDER);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     let folder = folder.join(machine());
     folder
 }
 
 /// Tells machines that share a home folder apart.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn machine() -> String {
     use tauminus_domain::hold::{MACHINE_IDS, machine_folder, machine_id};
     let ids = MACHINE_IDS.iter().filter_map(|path| fs::read(path).ok());
     machine_folder(&machine_id(ids))
 }
 
+/// A name for this start of the machine: the time it started, in seconds.
+#[cfg(windows)]
+pub(super) fn boot() -> String {
+    let now = now_ms() / 1000;
+    let up = crate::winsys::uptime_ms() / 1000;
+    format!("at {}", now.saturating_sub(up))
+}
+
 /// A name for this start of the machine.
+#[cfg(unix)]
 pub(super) fn boot() -> String {
     #[cfg(target_os = "macos")]
     if let Some(id) = boot_session() {
@@ -187,6 +231,7 @@ pub(super) struct Files {
 }
 
 impl Files {
+    #[cfg(unix)]
     pub(super) fn folder(&self) -> &Path {
         &self.folder
     }
@@ -214,11 +259,7 @@ impl Files {
     /// that is not a plain short one is not waited for or read.
     pub(super) fn known(&self) -> Known {
         let read = || -> io::Result<Vec<u8>> {
-            let flags = OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
-            let file = fs::File::options()
-                .read(true)
-                .custom_flags(flags.bits())
-                .open(self.path("json"))?;
+            let file = opened(no_follow(fs::File::options().read(true)).open(self.path("json"))?)?;
             let meta = file.metadata()?;
             if !meta.is_file() || meta.len() > LONGEST {
                 return Err(io::ErrorKind::InvalidData.into());
@@ -262,12 +303,11 @@ impl Files {
         };
         replace().or_else(|error| {
             let _ = fs::remove_file(&temporary);
-            let file = fs::File::options()
-                .write(true)
-                .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
+            let file = no_follow(fs::File::options().write(true))
                 .open(self.path("json"))
+                .and_then(opened)
                 .map_err(|_| error)?;
-            file.write_all_at(&bytes, 0)?;
+            write_at(&file, &bytes)?;
             keep(&file)
         })
     }
@@ -292,12 +332,9 @@ impl Files {
             let Some(lock) = sys::try_lock(sys::open_private(&path, false)?)? else {
                 return Ok(None);
             };
-            let held = lock.metadata()?;
-            match fs::symlink_metadata(&path) {
-                Ok(named) if (named.dev(), named.ino()) == (held.dev(), held.ino()) => {
-                    return Ok(Some(lock));
-                }
-                Ok(_) => {}
+            match still_named(&lock, &path) {
+                Ok(true) => return Ok(Some(lock)),
+                Ok(false) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
@@ -318,9 +355,46 @@ impl Files {
     }
 }
 
+/// Writes `bytes` at the start of `file`.
+fn write_at(file: &fs::File, bytes: &[u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    return file.write_all_at(bytes, 0);
+    #[cfg(windows)]
+    {
+        let mut at = 0;
+        while at < bytes.len() {
+            at += file.seek_write(&bytes[at..], at as u64)?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether `lock` is still the file at `path`.
+#[cfg(unix)]
+fn still_named(lock: &Lock, path: &Path) -> io::Result<bool> {
+    let held = lock.metadata()?;
+    let named = fs::symlink_metadata(path)?;
+    Ok((named.dev(), named.ino()) == (held.dev(), held.ino()))
+}
+
+#[cfg(windows)]
+fn still_named(lock: &Lock, path: &Path) -> io::Result<bool> {
+    sys::same_file(lock, path)
+}
+
+/// Connects, then reads and writes without waiting. Windows connects at once
+/// or refuses.
+#[cfg(windows)]
+pub(super) fn dial(path: &Path) -> io::Result<Stream> {
+    let stream = Stream::connect(path)?;
+    stream.set_nonblocking(true)?;
+    Ok(stream)
+}
+
 /// Connects without waiting: a stopped holder with a full queue would never
 /// answer.
-pub(super) fn dial(path: &Path) -> io::Result<UnixStream> {
+#[cfg(unix)]
+pub(super) fn dial(path: &Path) -> io::Result<Stream> {
     let kind = SockFlag::empty();
     let fd = socket::socket(AddressFamily::Unix, SockType::Stream, kind, None)?;
     fcntl(&fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
@@ -355,9 +429,10 @@ pub(super) fn ids(folder: &Path, most: usize) -> io::Result<(Vec<HeldId>, bool)>
 pub(super) struct Place {
     pub(super) files: Files,
     pub(super) lock: Lock,
-    pub(super) listener: UnixListener,
+    pub(super) listener: Listener,
 }
 
+#[cfg(unix)]
 impl Place {
     /// The place this process already has, from the release before.
     pub(super) fn from_parts(files: Files, lock: OwnedFd, listener: OwnedFd) -> io::Result<Self> {
@@ -381,7 +456,7 @@ pub(super) fn claim(folder: &Path, id: HeldId) -> Result<Place, Refusal> {
     };
     let files = Files::new(folder, id);
     let socket = files.socket();
-    if socket.as_os_str().as_bytes().len() > MAX_SOCKET_PATH {
+    if socket.as_os_str().as_encoded_bytes().len() > MAX_SOCKET_PATH {
         return Err(Refusal::LongPath(socket));
     }
     sys::create_private_dir(folder).map_err(io_at(folder))?;
@@ -407,8 +482,8 @@ pub(super) fn claim(folder: &Path, id: HeldId) -> Result<Place, Refusal> {
     // Not longer than the final name, which was checked.
     let temporary = files.path("bind");
     let _ = fs::remove_file(&temporary);
-    let listen = || -> io::Result<UnixListener> {
-        let listener = sys::with_umask(0o177, || UnixListener::bind(&temporary))?;
+    let listen = || -> io::Result<Listener> {
+        let listener = sys::with_umask(0o177, || Listener::bind(&temporary))?;
         listener.set_nonblocking(true)?;
         fs::rename(&temporary, &socket)?;
         Ok(listener)
@@ -426,7 +501,7 @@ pub(super) fn claim(folder: &Path, id: HeldId) -> Result<Place, Refusal> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 

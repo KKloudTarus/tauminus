@@ -1,0 +1,526 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The app's own side of a held session on Windows against the real helper:
+//! an app starts shells, goes away without a word, and the next one finds
+//! them.
+#![cfg(windows)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "the tests wait for other processes on their own threads"
+)]
+
+use std::hash::{BuildHasher as _, RandomState};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tauminus_app::ports::{
+    HeldNote, KeptShells, KeptState, LaunchError, OutputSink, PtyLauncher, SinkClosed,
+};
+use tauminus_app::{LocalShells, ScreenSnapshot, SessionConfig, SessionManager};
+use tauminus_domain::hold::{Launch, Secret};
+use tauminus_domain::{LocalShell, SessionId, TerminalSize};
+use tauminus_pty::held::HeldPtyLauncher;
+use tauminus_pty::{IntegratedPtyLauncher, ShellIntegration};
+
+const GUARD: &str = env!("CARGO_BIN_EXE_tauminus-guard");
+const SOON: Duration = Duration::from_secs(30);
+
+fn eventually<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
+    let until = Instant::now() + SOON;
+    loop {
+        if let Some(found) = check() {
+            return found;
+        }
+        assert!(Instant::now() < until, "{what} did not happen");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn alive(pid: u32) -> bool {
+    let out = Command::new("tasklist")
+        .args(["/NH", "/FO", "CSV", "/FI"])
+        .arg(format!("PID eq {pid}"))
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
+}
+
+/// A home folder. What a failed test left running ends with it.
+struct Home(PathBuf);
+
+impl Home {
+    fn new() -> Self {
+        // Short: a socket path has at most 100 bytes.
+        let name = RandomState::new().hash_one(Instant::now()) % (1 << 32);
+        let root = std::env::temp_dir().join(format!("ta-{name:08x}"));
+        std::fs::create_dir(&root).unwrap();
+        Self(root)
+    }
+
+    /// The folder with the holders' files.
+    fn folder(&self) -> PathBuf {
+        self.0.join(".tauminus").join("hold")
+    }
+
+    fn record(&self, id: SessionId) -> serde_json::Value {
+        let record = std::fs::read(self.folder().join(format!("{}.json", id.hex()))).unwrap();
+        serde_json::from_slice(&record).unwrap()
+    }
+
+    fn holder(&self, id: SessionId) -> u32 {
+        u32::try_from(self.record(id)["holder"].as_u64().unwrap()).unwrap()
+    }
+
+    fn program(&self, id: SessionId) -> u32 {
+        u32::try_from(self.record(id)["pid"].as_u64().unwrap()).unwrap()
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        if let Ok(files) = std::fs::read_dir(self.folder()) {
+            for file in files.flatten().map(|file| file.path()) {
+                if let Some(id) = file.file_stem().and_then(|name| name.to_str())
+                    && file.extension().is_some_and(|end| end == "json")
+                {
+                    let _ = Command::new(GUARD)
+                        .args(["hold-stop", "--folder"])
+                        .arg(self.folder())
+                        .arg(id)
+                        .output();
+                }
+            }
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        while std::fs::remove_dir_all(&self.0).is_err() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Exit(Option<u32>);
+
+#[derive(Default)]
+struct Seen {
+    text: String,
+    exit: Option<Exit>,
+    lost: bool,
+}
+
+#[derive(Clone, Default)]
+struct View(Arc<Mutex<Seen>>);
+
+impl View {
+    fn wait(&self, words: &str) {
+        eventually(words, || {
+            self.0.lock().unwrap().text.contains(words).then_some(())
+        });
+    }
+
+    fn exit(&self) -> Exit {
+        eventually("the exit", || self.0.lock().unwrap().exit)
+    }
+}
+
+impl OutputSink for View {
+    fn send_output(&self, _at: u64, batch: Vec<u8>) -> Result<(), SinkClosed> {
+        let text = String::from_utf8_lossy(&batch).into_owned();
+        self.0.lock().unwrap().text.push_str(&text);
+        Ok(())
+    }
+
+    fn send_exit(&self, code: Option<u32>) {
+        self.0.lock().unwrap().exit = Some(Exit(code));
+    }
+
+    fn send_lost(&self) {
+        self.0.lock().unwrap().lost = true;
+    }
+
+    fn send_screen(&self, _at: u64, snapshot: ScreenSnapshot) -> bool {
+        let mut seen = self.0.lock().unwrap();
+        if let Some(above) = snapshot.above {
+            if above.fresh {
+                seen.text.clear();
+            }
+            seen.text.push_str(&above.rows);
+        }
+        seen.text.push_str(&snapshot.contents);
+        true
+    }
+
+    fn send_answered(&self) {}
+}
+
+/// One run of the app. Dropping it ends its tasks as a killed app's end.
+struct App {
+    runtime: tokio::runtime::Runtime,
+    launcher: Arc<HeldPtyLauncher>,
+    sessions: Arc<SessionManager>,
+    shells: LocalShells,
+}
+
+const KEY: [u8; 32] = [7; 32];
+
+fn launcher(home: &Path, helper: Option<&'static str>, key: [u8; 32]) -> HeldPtyLauncher {
+    HeldPtyLauncher::new(
+        IntegratedPtyLauncher::new(ShellIntegration::new(home.join("integration"))),
+        home,
+        Arc::new(move || helper.map(PathBuf::from)),
+        Arc::new(move || Ok(Secret::from_bytes(key))),
+        Arc::new(move |_| Launch::HISTORY),
+    )
+    .unwrap()
+}
+
+impl App {
+    fn start(home: &Home) -> Self {
+        Self::with(launcher(&home.0, Some(GUARD), KEY))
+    }
+
+    fn with(launcher: HeldPtyLauncher) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let launcher = Arc::new(launcher);
+        let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
+        let shells = LocalShells::new(launcher.clone(), Arc::clone(&sessions));
+        Self {
+            runtime,
+            launcher,
+            sessions,
+            shells,
+        }
+    }
+
+    fn blocking<T: Send + 'static>(&self, job: impl FnOnce() -> T + Send + 'static) -> T {
+        self.runtime
+            .block_on(async { tokio::task::spawn_blocking(job).await.unwrap() })
+    }
+
+    fn try_open(&self, shell: LocalShell) -> Result<(SessionId, View), LaunchError> {
+        let size = TerminalSize::default();
+        let slot = self.sessions.reserve().unwrap().with_size(size);
+        let id = slot.id();
+        let launcher = Arc::clone(&self.launcher);
+        let stream =
+            self.blocking(move || launcher.launch_kept(id, &shell, size, &HeldNote::default()))?;
+        let view = View::default();
+        let _in_runtime = self.runtime.enter();
+        let opened = self.sessions.attach(
+            slot,
+            stream,
+            view.clone(),
+            tauminus_domain::SessionMeta::local(),
+        );
+        assert_eq!(opened, id);
+        Ok((id, view))
+    }
+
+    fn open(&self, script: &str) -> (SessionId, View) {
+        self.try_open(cmd(script)).unwrap()
+    }
+
+    fn restore(&self) -> Vec<SessionId> {
+        let (shells, launcher) = (self.shells.clone(), Arc::clone(&self.launcher));
+        self.blocking(move || shells.restore(&*launcher, None));
+        let all = self.sessions.list().into_iter();
+        all.filter(|one| one.end.is_none())
+            .map(|one| one.id)
+            .collect()
+    }
+
+    fn show(&self, id: SessionId) -> View {
+        let view = View::default();
+        self.runtime
+            .block_on(self.sessions.attach_view(id, view.clone()))
+            .unwrap();
+        view
+    }
+
+    fn write(&self, id: SessionId, words: &str) {
+        self.runtime
+            .block_on(self.sessions.write(id, words.as_bytes().to_vec()))
+            .unwrap();
+    }
+
+    /// Waits for `words` and answers what the app's own terminal asks, as
+    /// the page does: `ConPTY` asks where the cursor is, and waits.
+    fn answer_until(&self, id: SessionId, view: &View, words: &str) {
+        let mut answered = 0;
+        eventually(words, || {
+            let text = view.0.lock().unwrap().text.clone();
+            let asks = text.matches("\x1b[6n").count();
+            for _ in answered..asks {
+                self.write(id, "\x1b[1;1R");
+            }
+            answered = asks;
+            text.contains(words).then_some(())
+        });
+    }
+
+    fn kept(&self) -> Vec<(SessionId, KeptState)> {
+        let launcher = Arc::clone(&self.launcher);
+        let list = self.blocking(move || launcher.list()).unwrap();
+        list.into_iter().map(|one| (one.id, one.state)).collect()
+    }
+}
+
+fn cmd(script: &str) -> LocalShell {
+    LocalShell {
+        program: Some("cmd.exe".into()),
+        args: vec!["/d".into(), "/s".into(), "/c".into(), script.into()],
+        ..LocalShell::default()
+    }
+}
+
+/// Waits without the shell's own time running on, for long enough that a
+/// program would notice.
+const AWHILE: &str = "ping -n 1000 127.0.0.1 > nul";
+
+#[test]
+fn the_next_app_goes_on_with_a_shell() {
+    let home = Home::new();
+    let first = App::start(&home);
+    let (id, view) =
+        first.open("set /p a= & call echo got=%a% & set /p b= & call echo both=%a%%b% & exit 3");
+    first.write(id, "one\r");
+    view.wait("got=one");
+    let program = home.program(id);
+    drop(first);
+    // The app is gone, its shell is not.
+    assert!(alive(program));
+
+    let second = App::start(&home);
+    assert_eq!(second.restore(), [id]);
+    let listed = second.sessions.list();
+    assert!(listed.len() == 1 && listed[0].outlives && listed[0].end.is_none());
+    let view = second.show(id);
+    view.wait("got=one");
+    second.write(id, "two\r");
+    view.wait("both=onetwo");
+    assert_eq!(view.exit(), Exit(Some(3)));
+    eventually("nothing left", || second.kept().is_empty().then_some(()));
+}
+
+#[test]
+fn a_shell_that_ended_meanwhile_says_how() {
+    let home = Home::new();
+    let first = App::start(&home);
+    let (id, view) = first.open("echo up & ping -n 2 127.0.0.1 > nul & echo last words & exit 7");
+    view.wait("up");
+    drop((first, view));
+    std::thread::sleep(Duration::from_millis(2500));
+
+    let second = App::start(&home);
+    second.restore();
+    assert_eq!(second.sessions.list().len(), 1);
+    let view = second.show(id);
+    view.wait("last words");
+    assert_eq!(view.exit(), Exit(Some(7)));
+    eventually("nothing left", || second.kept().is_empty().then_some(()));
+    drop(second);
+    assert_eq!(App::start(&home).restore(), []);
+}
+
+#[test]
+fn closing_a_tab_ends_its_program() {
+    let home = Home::new();
+    let app = App::start(&home);
+    let (id, view) = app.open(&format!("echo up & {AWHILE}"));
+    view.wait("up");
+    let program = home.program(id);
+    app.sessions.close(id).unwrap();
+    eventually("nothing left", || app.kept().is_empty().then_some(()));
+    eventually("the end of the program", || (!alive(program)).then_some(()));
+}
+
+#[test]
+fn quitting_for_good_ends_everything_that_was_kept() {
+    let home = Home::new();
+    let app = App::start(&home);
+    let views: Vec<_> = (0..2)
+        .map(|_| app.open(&format!("echo up & {AWHILE}")))
+        .collect();
+    for (_, view) in &views {
+        view.wait("up");
+    }
+    drop((views, app));
+    let app = App::start(&home);
+    let all = app.restore();
+    assert_eq!(all.len(), 2);
+    let (other, view) = app.open("echo up & set /p a=");
+    view.wait("up");
+    app.runtime.block_on(app.sessions.close_outliving(&all));
+    drop((view, app));
+    let app = App::start(&home);
+    eventually("one left", || (app.kept().len() == 1).then_some(()));
+    assert_eq!(app.restore(), [other]);
+}
+
+#[test]
+fn a_lost_holder_is_told() {
+    let home = Home::new();
+    let app = App::start(&home);
+    let (id, view) = app.open(&format!("echo up & {AWHILE}"));
+    view.wait("up");
+    let (holder, program) = (home.holder(id), home.program(id));
+    let _ = Command::new("taskkill")
+        .args(["/F", "/PID"])
+        .arg(holder.to_string())
+        .output();
+    eventually("the loss", || view.0.lock().unwrap().lost.then_some(()));
+    // The session's job ends with its holder: nothing runs unseen.
+    eventually("the end of the program", || (!alive(program)).then_some(()));
+}
+
+#[test]
+fn a_program_that_cannot_start_says_why() {
+    let home = Home::new();
+    let app = App::start(&home);
+    let missing = home.0.join("no-such-program.exe");
+    let shell = LocalShell {
+        program: Some(missing.to_str().unwrap().into()),
+        ..LocalShell::default()
+    };
+    assert!(matches!(
+        app.try_open(shell),
+        Err(LaunchError::Spawn { .. })
+    ));
+    let nowhere = LocalShell {
+        cwd: Some(home.0.join("no-such-folder")),
+        ..cmd("exit 0")
+    };
+    assert!(matches!(
+        app.try_open(nowhere),
+        Err(LaunchError::FolderUnavailable { .. })
+    ));
+    assert_eq!(app.kept(), []);
+}
+
+#[test]
+fn a_shell_starts_even_without_a_holder() {
+    let home = Home::new();
+    for helper in [None, Some(r"C:\no\such\helper.exe")] {
+        let app = App::with(launcher(&home.0, helper, KEY));
+        let (id, view) = app.open("echo here & exit 4");
+        app.answer_until(id, &view, "here");
+        assert_eq!(view.exit(), Exit(Some(4)));
+    }
+}
+
+#[test]
+fn another_key_reaches_nothing_and_ends_nothing() {
+    let home = Home::new();
+    let first = App::start(&home);
+    let (id, view) = first.open("echo up & set /p a= & call echo got=%a% & set /p b=");
+    view.wait("up");
+    drop(first);
+    let stranger = App::with(launcher(&home.0, Some(GUARD), [8; 32]));
+    assert_eq!(stranger.restore(), []);
+    stranger.show(id).wait("may still run");
+    drop(stranger);
+    let app = App::start(&home);
+    assert_eq!(app.restore().len(), 1);
+    app.write(id, "me\r");
+    app.show(id).wait("got=me");
+}
+
+#[test]
+fn the_program_gets_the_apps_terminal_and_environment() {
+    let home = Home::new();
+    let app = App::start(&home);
+    let shell = LocalShell {
+        env: vec![("OWN_WORD".into(), "a b".into())],
+        cwd: Some(home.0.clone()),
+        ..cmd("echo [%OWN_WORD%^|%TERM%^|%CD%] & set /p a=")
+    };
+    let (_, view) = app.try_open(shell).unwrap();
+    let want = format!("[a b|xterm-256color|{}]", home.0.display());
+    view.wait(&want);
+}
+
+/// Where the app that is killed keeps its home, in [`an_app_that_is_killed`].
+const KILLED_HOME: &str = "TAUMINUS_TEST_KILLED_HOME";
+
+/// A process that a failed test does not leave behind.
+struct Killed(std::process::Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The last tick a ticker wrote in `home`.
+fn last_tick(home: &Path) -> Option<u32> {
+    let text = std::fs::read_to_string(home.join("ticks.txt")).ok()?;
+    text.lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .next_back()
+}
+
+#[test]
+fn a_shell_goes_on_when_the_app_is_killed() {
+    let home = Home::new();
+    // An app in a process of its own, ended as the system ends one.
+    let app = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "an_app_that_is_killed",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(KILLED_HOME, &home.0)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut app = Killed(app);
+    eventually("ticks", || last_tick(&home.0).filter(|&tick| tick >= 3));
+    app.0.kill().unwrap();
+    app.0.wait().unwrap();
+    let then = last_tick(&home.0).unwrap();
+    // Its shell goes on printing with nobody there, for longer than the
+    // holder waits for the app that controls it.
+    eventually("ticks without the app", || {
+        last_tick(&home.0).filter(|&tick| tick >= then + 8)
+    });
+
+    let next = App::start(&home);
+    let [id] = next.restore()[..] else {
+        panic!("one session");
+    };
+    let view = next.show(id);
+    let now = last_tick(&home.0).unwrap();
+    view.wait(&format!("tick {}", now + 2));
+}
+
+/// The app of [`a_shell_goes_on_when_the_app_is_killed`], which shows a
+/// ticker until it is killed.
+#[test]
+#[ignore = "runs as the app that a_shell_goes_on_when_the_app_is_killed kills"]
+fn an_app_that_is_killed() {
+    let Some(home) = std::env::var_os(KILLED_HOME) else {
+        return;
+    };
+    let home = PathBuf::from(home);
+    let ticks = home.join("ticks.txt");
+    let app = App::with(launcher(&home, Some(GUARD), KEY));
+    let script = format!(
+        "for /l %i in (1,1,100000) do @(echo tick %i & (echo %i)>>{} & ping -n 2 127.0.0.1 > nul)",
+        ticks.display()
+    );
+    let (_id, view) = app.open(&script);
+    view.wait("tick 1");
+    loop {
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}

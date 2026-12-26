@@ -5,9 +5,12 @@
 //! on a host the app reached over SSH: the login shell, the home folder and
 //! the environment of the sign-in that started the holder.
 
+#[cfg(unix)]
 use std::borrow::Cow;
+#[cfg(unix)]
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 
 use tauminus_domain::hold::Launch;
@@ -28,6 +31,7 @@ const OF_THE_SIGN_IN: [&str; 7] = [
 const OF_ITS_SHELL: [&str; 4] = ["OLDPWD", "PWD", "SHLVL", "_"];
 
 /// A program ready to start.
+#[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Ready<'a> {
     pub(super) argv: Cow<'a, [Vec<u8>]>,
@@ -38,6 +42,7 @@ pub(super) struct Ready<'a> {
 }
 
 /// Completes `launch` from `own`, this process's environment.
+#[cfg(unix)]
 pub(super) fn ready(
     launch: &Launch,
     own: impl IntoIterator<Item = (OsString, OsString)>,
@@ -99,7 +104,103 @@ pub(super) fn ready(
     }
 }
 
-#[cfg(test)]
+/// A program ready to start on Windows: its path and arguments, its folder,
+/// and its environment sorted by name, as the system wants it.
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Ready {
+    pub(super) argv: Vec<String>,
+    pub(super) cwd: String,
+    pub(super) env: Vec<(OsString, OsString)>,
+}
+
+/// Completes `launch` from `own`, this process's environment. `None` when the
+/// launch is not text, which the app never sends on Windows.
+#[cfg(windows)]
+pub(super) fn ready(
+    launch: &Launch,
+    own: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Option<Ready> {
+    let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).ok();
+    // Names are the same whatever their case.
+    let mut env: Vec<(OsString, OsString)> = Vec::new();
+    let set = |env: &mut Vec<(OsString, OsString)>, name: OsString, value: OsString| {
+        env.retain(|(old, _)| !old.eq_ignore_ascii_case(&name));
+        env.push((name, value));
+    };
+    if launch.account {
+        for (name, value) in own {
+            let dropped = (OF_THE_SIGN_IN.iter().chain(&OF_ITS_SHELL))
+                .any(|dropped| name.eq_ignore_ascii_case(dropped));
+            if !dropped {
+                set(&mut env, name, value);
+            }
+        }
+    }
+    for (name, value) in &launch.env {
+        set(&mut env, text(name)?.into(), text(value)?.into());
+    }
+    let of = |name: &str| {
+        let found = env.iter().find(|(key, _)| key.eq_ignore_ascii_case(name));
+        found
+            .and_then(|(_, value)| value.to_str())
+            .map(str::to_owned)
+    };
+    let argv = if launch.argv.is_empty() {
+        vec![of("ComSpec").unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".into())]
+    } else {
+        launch
+            .argv
+            .iter()
+            .map(|arg| text(arg))
+            .collect::<Option<_>>()?
+    };
+    let cwd = if launch.cwd.is_empty() {
+        of("USERPROFILE").unwrap_or_else(|| r"C:\".into())
+    } else {
+        text(&launch.cwd)?
+    };
+    let mut argv = argv;
+    argv[0] = find_program(
+        &argv[0],
+        of("PATH").as_deref(),
+        of("PATHEXT").as_deref(),
+        &cwd,
+    );
+    env.sort_by_key(|(name, _)| name.to_string_lossy().to_uppercase());
+    Some(Ready { argv, cwd, env })
+}
+
+/// The file `name` starts, as a shell would find it: a path from `cwd`, or a
+/// name in a folder of `path`, with or without one of the extensions of
+/// `extensions`. `name` itself when there is none, which then fails to start.
+#[cfg(windows)]
+fn find_program(name: &str, path: Option<&str>, extensions: Option<&str>, cwd: &str) -> String {
+    use std::path::Path;
+    let extensions = extensions.unwrap_or(".COM;.EXE;.BAT;.CMD");
+    let found = |base: &Path| -> Option<String> {
+        let mut tries = vec![base.to_path_buf()];
+        for extension in extensions.split(';').filter(|e| e.starts_with('.')) {
+            let mut with = base.as_os_str().to_owned();
+            with.push(extension);
+            tries.push(with.into());
+        }
+        tries
+            .into_iter()
+            .find(|file| file.is_file())
+            .and_then(|file| file.into_os_string().into_string().ok())
+    };
+    if name.contains(['\\', '/', ':']) {
+        return found(&Path::new(cwd).join(name)).unwrap_or_else(|| name.to_owned());
+    }
+    path.unwrap_or_default()
+        .split(';')
+        .filter(|folder| !folder.is_empty())
+        .find_map(|folder| found(&Path::new(folder).join(name)))
+        .unwrap_or_else(|| name.to_owned())
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use tauminus_domain::TerminalSize;
@@ -163,5 +264,87 @@ mod tests {
         assert_eq!(*ready.name, *b"/bin/sh");
         assert_eq!(*ready.cwd, launch.cwd);
         assert_eq!(ready.env, [("A".into(), "b".into())].into());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use tauminus_domain::TerminalSize;
+    use tauminus_domain::hold::{HeldId, Profile, Secret};
+
+    fn launch(argv: &[&str], env: &[(&str, &str)]) -> Launch {
+        Launch {
+            session: HeldId::from_bytes([1; 16]),
+            secret: Secret::from_bytes([2; 32]),
+            argv: argv.iter().map(|arg| arg.as_bytes().to_vec()).collect(),
+            arg0: None,
+            cwd: Vec::new(),
+            account: false,
+            env: env
+                .iter()
+                .map(|(n, v)| (n.as_bytes().to_vec(), v.as_bytes().to_vec()))
+                .collect(),
+            size: TerminalSize::new(80, 24).unwrap(),
+            folder: Vec::new(),
+            profile: Profile::default(),
+            full_access: false,
+            history: Launch::HISTORY,
+            note: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_launch_says_what_runs_where() {
+        let env = [
+            ("Path", r"C:\bin"),
+            ("USERPROFILE", r"C:\Users\me"),
+            ("PATH", r"C:\x"),
+        ];
+        let ready = ready(&launch(&[r"C:\a b\pwsh.exe", "-NoLogo"], &env), []).unwrap();
+        assert_eq!(ready.argv, [r"C:\a b\pwsh.exe", "-NoLogo"]);
+        assert_eq!(ready.cwd, r"C:\Users\me");
+        // The later of two names that differ in case wins, and the names are sorted.
+        assert_eq!(
+            ready.env,
+            [
+                ("PATH".into(), r"C:\x".into()),
+                ("USERPROFILE".into(), r"C:\Users\me".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn an_account_launch_starts_its_shell_without_the_sign_in() {
+        let mut one = launch(&[], &[]);
+        one.account = true;
+        let own = [
+            ("ComSpec".into(), r"C:\Windows\system32\cmd.exe".into()),
+            ("SSH_CONNECTION".into(), "1 2 3 4".into()),
+            ("USERPROFILE".into(), r"C:\Users\me".into()),
+        ];
+        let ready = ready(&one, own).unwrap();
+        assert_eq!(ready.argv, [r"C:\Windows\system32\cmd.exe"]);
+        assert!(!ready.env.iter().any(|(name, _)| name == "SSH_CONNECTION"));
+    }
+
+    #[test]
+    fn a_program_is_found_as_a_shell_finds_it() {
+        let system = std::env::var("SystemRoot").unwrap();
+        let folder = format!(r"{system}\System32");
+        let cmd = format!(r"{folder}\cmd.exe");
+        let find = |name: &str| find_program(name, Some(&format!("x;{folder}")), None, &system);
+        assert!(find("cmd").eq_ignore_ascii_case(&cmd));
+        assert!(find("CMD.EXE").eq_ignore_ascii_case(&cmd));
+        assert!(find(r"System32\cmd").eq_ignore_ascii_case(&cmd));
+        assert_eq!(find("no-such-program"), "no-such-program");
+        assert_eq!(find(r"C:\nowhere\a.exe"), r"C:\nowhere\a.exe");
+    }
+
+    #[test]
+    fn a_launch_that_is_not_text_is_refused() {
+        let mut one = launch(&["a"], &[]);
+        one.argv = vec![vec![0xff]];
+        assert_eq!(ready(&one, []), None);
     }
 }

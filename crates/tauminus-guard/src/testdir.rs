@@ -12,10 +12,16 @@ use crate::sys;
 pub(crate) struct TestDir(PathBuf);
 
 impl TestDir {
-    /// `/tmp/tg-<16 hex>`, mode 0700.
+    /// `/tmp/tg-<16 hex>`, mode 0700; on Windows in the account's own
+    /// temporary folder, for this account only.
     pub(crate) fn new() -> Self {
         let name = sys::random_hex(8).expect("random");
-        let path = PathBuf::from("/tmp").join(format!("tg-{name}"));
+        let base = if cfg!(windows) {
+            std::env::temp_dir()
+        } else {
+            PathBuf::from("/tmp")
+        };
+        let path = base.join(format!("tg-{name}"));
         sys::create_private_dir(&path).expect("test folder");
         Self(path)
     }

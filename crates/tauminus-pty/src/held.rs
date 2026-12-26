@@ -8,8 +8,12 @@
 //! Where a holder cannot be used, the shell runs on the app's own terminal
 //! as before and ends with the app.
 
+#[cfg(windows)]
+mod windows;
+
 use std::ffi::OsStr;
 use std::io::{self, Read as _, Write as _};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -23,7 +27,7 @@ use tauminus_app::held::{
     attach, profile,
 };
 use tauminus_app::held_host::kept_sessions;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use tauminus_app::ports::ProbeRoot;
 use tauminus_app::ports::{
     BoxFuture, Foreground, HeldNote, KeptSession, KeptShells, KeptState, LaunchError, PtyLauncher,
@@ -33,6 +37,7 @@ use tauminus_domain::hold::{
     FOLDER, HeldId, Launch, Launched, Nonce, Profile, Secret, StartFailure, Upgrade,
 };
 use tauminus_domain::{LocalShell, SessionId, TerminalSize};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::sync::watch;
 use tracing::{debug, warn};
@@ -73,6 +78,7 @@ impl Holders {
             .current_dir("/")
             .stdin(Stdio::null())
             .stderr(Stdio::piped());
+        no_window(&mut command);
         Some(command)
     }
 
@@ -137,7 +143,7 @@ impl Holders {
             holders: self.clone(),
             id,
             observed: AtomicBool::new(false),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             root: std::sync::OnceLock::new(),
         })
     }
@@ -176,10 +182,14 @@ impl HeldPtyLauncher {
         key: OwnKey,
         history: HistoryLimit,
     ) -> io::Result<Self> {
-        // The helper adds the machine's name except on macOS.
+        // The helper adds the machine's name except on macOS and Windows,
+        // where a home folder is the machine's own.
         #[cfg(target_os = "macos")]
         let folder = home.join(FOLDER);
-        #[cfg(not(target_os = "macos"))]
+        // With the separators of the system, as the user sees the path.
+        #[cfg(windows)]
+        let folder: PathBuf = home.join(FOLDER).components().collect();
+        #[cfg(not(any(target_os = "macos", windows)))]
         let folder = home.join(FOLDER).join(machine());
         Ok(Self {
             plain,
@@ -225,10 +235,13 @@ impl HeldPtyLauncher {
         let not = |why: String| Unheld::Plain(why);
         let helper =
             (self.holders.helper)().ok_or_else(|| not("this build has no helper".into()))?;
+        #[cfg(unix)]
         crate::leave_files_free().map_err(|error| Unheld::Failed(error.into()))?;
         let id = HeldId::from_bytes(id.get().to_be_bytes());
         let session = self.session(id, Some(size)).map_err(not)?;
-        let argv = argv_of(command, shell).map_err(Unheld::Failed)?;
+        let argv = argv_of(command, shell)?;
+        let folder = text_bytes(self.holders.folder.as_os_str())
+            .ok_or_else(|| not("the folder of holders is not text".into()))?;
         let launch = Launch {
             session: id,
             secret: session.secret.clone(),
@@ -238,7 +251,7 @@ impl HeldPtyLauncher {
             account: false,
             env: argv.env,
             size,
-            folder: self.holders.folder.as_os_str().as_bytes().to_vec(),
+            folder,
             profile: (self.profile.borrow().clone()).unwrap_or_else(|| profile(&Looks::default())),
             full_access: note.full_access,
             history: (self.history)(None),
@@ -389,8 +402,84 @@ struct Program {
     env: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
+/// A word or a path as a holder reads it: its bytes on Unix, and UTF-8 on
+/// Windows, where a name that is not text keeps the shell on the app's own
+/// terminal.
+#[cfg(windows)]
+fn text_bytes(text: &OsStr) -> Option<Vec<u8>> {
+    text.to_str().map(|text| text.as_bytes().to_vec())
+}
+
+#[cfg(unix)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the same call as on Windows, which can fail"
+)]
+fn text_bytes(text: &OsStr) -> Option<Vec<u8>> {
+    Some(text.as_bytes().to_vec())
+}
+
+/// The folder a shell would start in, if it is there.
+fn folder_there(shell: &LocalShell) -> Result<(), LaunchError> {
+    if let Some(path) = &shell.cwd
+        && let Err(source) = std::fs::read_dir(path)
+    {
+        return Err(LaunchError::FolderUnavailable {
+            path: path.clone(),
+            source,
+        });
+    }
+    Ok(())
+}
+
+/// What `command` runs, as the app's own terminal would run it. The holder
+/// finds the program on the `PATH` given, as the app's terminal does.
+#[cfg(windows)]
+fn argv_of(command: &CommandBuilder, shell: &LocalShell) -> Result<Program, Unheld> {
+    folder_there(shell).map_err(Unheld::Failed)?;
+    crate::check_cmd_working_directory(command).map_err(Unheld::Failed)?;
+    let not_text = || Unheld::Plain("its command is not text".into());
+    let text = |word: &OsStr| text_bytes(word).ok_or_else(not_text);
+    Ok(Program {
+        // The default program is the one ComSpec names, which the holder
+        // reads from the same environment.
+        argv: command
+            .get_argv()
+            .iter()
+            .map(|word| text(word))
+            .collect::<Result<_, _>>()?,
+        arg0: None,
+        cwd: text(&start_folder(command).ok_or_else(not_text)?)?,
+        env: command
+            .iter_full_env_as_str()
+            // `=C:` and the like are the app's own folder on each drive, which
+            // a new shell does not start from. A launch has no such names.
+            .filter(|(name, _)| !name.starts_with('='))
+            .map(|(name, value)| (name.as_bytes().to_vec(), value.as_bytes().to_vec()))
+            .collect(),
+    })
+}
+
+/// The folder the app's own terminal would start `command` in: its own, the
+/// user's, or the app's.
+#[cfg(windows)]
+fn start_folder(command: &CommandBuilder) -> Option<std::ffi::OsString> {
+    let home = command
+        .get_env("USERPROFILE")
+        .filter(|home| Path::new(home).is_dir());
+    let folder = command.get_cwd().map(OsStr::new).or(home);
+    let folder = folder.map_or_else(std::env::current_dir, std::path::absolute);
+    folder.ok().map(PathBuf::into_os_string)
+}
+
 /// What `command` runs, as the app's own terminal would run it.
-fn argv_of(command: &CommandBuilder, shell: &LocalShell) -> Result<Program, LaunchError> {
+#[cfg(unix)]
+fn argv_of(command: &CommandBuilder, shell: &LocalShell) -> Result<Program, Unheld> {
+    argv_of_unix(command, shell).map_err(Unheld::Failed)
+}
+
+#[cfg(unix)]
+fn argv_of_unix(command: &CommandBuilder, shell: &LocalShell) -> Result<Program, LaunchError> {
     let bytes = |text: &OsStr| text.as_bytes().to_vec();
     let real = command.as_command().map_err(|error| LaunchError::Spawn {
         program: command
@@ -407,14 +496,7 @@ fn argv_of(command: &CommandBuilder, shell: &LocalShell) -> Result<Program, Laun
         bytes(&command.get_argv()[0])
     };
     let cwd = real.get_current_dir().map_or(Path::new("/"), |dir| dir);
-    if let Some(path) = &shell.cwd
-        && let Err(source) = std::fs::read_dir(path)
-    {
-        return Err(LaunchError::FolderUnavailable {
-            path: path.clone(),
-            source,
-        });
-    }
+    folder_there(shell)?;
     Ok(Program {
         argv: std::iter::once(program)
             .chain(real.get_args())
@@ -429,10 +511,23 @@ fn argv_of(command: &CommandBuilder, shell: &LocalShell) -> Result<Program, Laun
     })
 }
 
+/// Starts the helper without a console window of its own.
+fn no_window(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    #[cfg(unix)]
+    let _ = command;
+}
+
 /// Starts a holder and gives its process once it listens.
 fn start(helper: &Path, launch: &Launch) -> Result<u32, String> {
     let mut command = Command::new(helper);
+    #[cfg(unix)]
     portable_pty::unix::restore_file_limit(&mut command);
+    no_window(&mut command);
     let mut child = command
         .arg("hold")
         .env_clear()
@@ -491,7 +586,7 @@ struct SocketDial {
     id: HeldId,
     /// The passive observer may read what its program runs.
     observed: AtomicBool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     root: std::sync::OnceLock<Option<foreground::roots::RootLease>>,
 }
 
@@ -503,45 +598,75 @@ impl SocketDial {
     /// Whether the holder is dead for certain: it has its lock for as long as
     /// it lives. A refused connection alone may be a full queue.
     fn dead(&self) -> bool {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        // The program can write to this folder too.
-        let lock = std::fs::File::options()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(self.file("lock"));
+        // The program can write to this folder too: a link is not followed.
+        let mut options = std::fs::File::options();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            options.custom_flags(
+                windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+            );
+        }
+        let lock = options.open(self.file("lock"));
         lock.is_ok_and(|lock| {
             lock.metadata().is_ok_and(|meta| meta.is_file()) && lock.try_lock().is_ok()
         })
+    }
+
+    #[cfg(unix)]
+    async fn connect(&self) -> Result<Dialled, DialError> {
+        let stream = match UnixStream::connect(self.file("sock")).await {
+            Ok(stream) => stream,
+            Err(error) => return Err(self.failed(error)),
+        };
+        let peer = stream.peer_cred()?;
+        let process = peer.pid().and_then(|pid| u32::try_from(pid).ok());
+        // 0 would mean another machine, where nobody could check it.
+        let process = process.filter(|&pid| pid > 0).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::PermissionDenied, "the holder has no process")
+        })?;
+        if peer.uid() != nix::unistd::geteuid().as_raw() {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
+        }
+        Ok(Dialled {
+            stream: Box::new(stream),
+            process,
+        })
+    }
+
+    #[cfg(windows)]
+    async fn connect(&self) -> Result<Dialled, DialError> {
+        let path = self.file("sock");
+        let connected = tokio::task::spawn_blocking(move || windows::connect(&path))
+            .await
+            .map_err(io::Error::other)?;
+        let (stream, process) = connected.map_err(|error| self.failed(error))?;
+        let stream = windows::bridge(stream, &tokio::runtime::Handle::current())?;
+        Ok(Dialled {
+            stream: Box::new(stream),
+            process,
+        })
+    }
+
+    /// What a failed connection means.
+    fn failed(&self, error: io::Error) -> DialError {
+        match error.kind() {
+            io::ErrorKind::NotFound => DialError::Gone,
+            io::ErrorKind::ConnectionRefused if self.dead() => DialError::Gone,
+            _ => error.into(),
+        }
     }
 }
 
 impl HolderDial for SocketDial {
     fn dial(&self) -> BoxFuture<'_, Result<Dialled, DialError>> {
-        Box::pin(async move {
-            let stream = match UnixStream::connect(self.file("sock")).await {
-                Ok(stream) => stream,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Err(DialError::Gone);
-                }
-                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused && self.dead() => {
-                    return Err(DialError::Gone);
-                }
-                Err(error) => return Err(error.into()),
-            };
-            let peer = stream.peer_cred()?;
-            let process = peer.pid().and_then(|pid| u32::try_from(pid).ok());
-            // 0 would mean another machine, where nobody could check it.
-            let process = process.filter(|&pid| pid > 0).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::PermissionDenied, "the holder has no process")
-            })?;
-            if peer.uid() != nix::unistd::geteuid().as_raw() {
-                return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
-            }
-            Ok(Dialled {
-                stream: Box::new(stream),
-                process,
-            })
-        })
+        Box::pin(self.connect())
     }
 
     fn patience(&self) -> Duration {
@@ -582,7 +707,7 @@ impl HolderDial for SocketDial {
         })
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn probe_root(&self, pid: u32) -> Option<ProbeRoot> {
         let register = || {
             let observed = self.observed.load(Ordering::Relaxed);
@@ -592,16 +717,22 @@ impl HolderDial for SocketDial {
         root.map(foreground::roots::RootLease::root)
     }
 
+    #[cfg(unix)]
     fn foreground(&self, pid: u32) -> Foreground {
         i32::try_from(pid)
             .ok()
             .map(foreground::of_shell)
             .unwrap_or_default()
     }
+
+    #[cfg(windows)]
+    fn foreground(&self, pid: u32) -> Foreground {
+        foreground::below(pid)
+    }
 }
 
 /// Tells machines that share a home folder apart, as the helper does.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn machine() -> String {
     use tauminus_domain::hold::{MACHINE_IDS, machine_folder, machine_id};
     let ids = MACHINE_IDS
@@ -612,7 +743,10 @@ fn machine() -> String {
 
 fn random<const N: usize>() -> io::Result<[u8; N]> {
     let mut bytes = [0; N];
+    #[cfg(unix)]
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    #[cfg(windows)]
+    getrandom::fill(&mut bytes).map_err(io::Error::other)?;
     Ok(bytes)
 }
 
@@ -624,7 +758,7 @@ pub fn new_key() -> io::Result<Secret> {
     random().map(Secret::from_bytes)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -644,5 +778,44 @@ mod tests {
         let listed = holders.list(Duration::from_millis(300));
         assert_eq!(listed, Err("the helper does not answer".to_owned()));
         assert!(started.elapsed() < Duration::from_secs(20));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn a_launch_of_the_apps_own_terminal_can_be_read() {
+        let folder = tempfile::tempdir().unwrap();
+        let plain = IntegratedPtyLauncher::new(crate::ShellIntegration::new(
+            folder.path().join("integration"),
+        ));
+        let shell = LocalShell::default();
+        let mut command = plain.command(&shell);
+        // Windows gives every process these, and a launch has no such names.
+        command.env("=D:", r"D:\somewhere");
+        let Ok(program) = argv_of(&command, &shell) else {
+            panic!("the app's own command is held");
+        };
+        assert_ne!(program.cwd, Vec::<u8>::new());
+        assert!(program.env.iter().all(|(name, _)| !name.starts_with(b"=")));
+        let launch = Launch {
+            session: HeldId::from_bytes([1; 16]),
+            secret: Secret::from_bytes([2; 32]),
+            argv: program.argv,
+            arg0: program.arg0,
+            cwd: program.cwd,
+            account: false,
+            env: program.env,
+            size: TerminalSize::default(),
+            folder: b"C:\\hold".to_vec(),
+            profile: Profile::default(),
+            full_access: false,
+            history: Launch::HISTORY,
+            note: Vec::new(),
+        };
+        let bytes = launch.encode();
+        assert!(Launch::decode(&bytes[4..]).is_ok());
     }
 }

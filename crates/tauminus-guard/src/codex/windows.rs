@@ -10,12 +10,12 @@
 
 use super::{Process, Reason, invalid};
 use crate::windows_image::{PinnedImage, local_disk, pin_directories};
+use crate::winsys::{create_directory, peer_pid, user_token, verify_directory};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Write as _};
-use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::fs::MetadataExt as _;
-use std::os::windows::io::{AsRawHandle as _, AsRawSocket as _, FromRawHandle as _, OwnedHandle};
+use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::ptr;
@@ -23,14 +23,8 @@ use std::sync::{Arc, OnceLock, atomic::AtomicBool, mpsc};
 use std::time::Instant;
 use uds_windows::{UnixListener, UnixStream};
 use windows_sys::Win32::{
-    Foundation::LocalFree,
-    Networking::WinSock::{SIO_AF_UNIX_GETPEERPID, SOCKET_ERROR, WSAGetLastError, WSAIoctl},
-    Security::{self as security, Authorization as auth},
-    Storage::FileSystem::{CreateDirectoryW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT},
-    System::{
-        JobObjects as jobs,
-        Threading::{GetCurrentProcess, OpenProcessToken},
-    },
+    Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
+    System::{JobObjects as jobs, Threading::GetCurrentProcess},
 };
 
 mod standalone;
@@ -165,172 +159,6 @@ pub(super) fn signal_watcher() -> io::Result<Arc<AtomicBool>> {
 pub(super) fn peer_matches(socket: &UnixStream, child: &Child) -> io::Result<bool> {
     // The Child's live process handle keeps its PID allocated throughout this check.
     Ok(peer_pid(socket)? == child.id())
-}
-
-fn peer_pid(socket: &UnixStream) -> io::Result<u32> {
-    let mut pid = 0u32;
-    let mut returned = 0;
-    let raw_socket = usize::try_from(socket.as_raw_socket()).map_err(|_| invalid())?;
-    // SAFETY: the socket stays live and the four-byte output buffer is writable.
-    let rc = unsafe {
-        WSAIoctl(
-            raw_socket,
-            SIO_AF_UNIX_GETPEERPID,
-            ptr::null(),
-            0,
-            ptr::from_mut(&mut pid).cast(),
-            4,
-            &raw mut returned,
-            ptr::null_mut(),
-            None,
-        )
-    };
-    if rc == SOCKET_ERROR {
-        // SAFETY: reads the calling thread's Winsock error immediately after WSAIoctl failed.
-        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
-    }
-    // The Windows AF_UNIX provider can return the PID with a zero byte count.
-    // A zero-initialized PID must still be populated, and the caller matches its child.
-    if !matches!(returned, 0 | 4) || pid == 0 {
-        return Err(invalid());
-    }
-    Ok(pid)
-}
-
-struct LocalAllocation(*mut std::ffi::c_void);
-impl Drop for LocalAllocation {
-    fn drop(&mut self) {
-        // SAFETY: each allocation is returned by a Win32 API that transfers LocalFree ownership.
-        unsafe {
-            LocalFree(self.0);
-        }
-    }
-}
-
-fn user_token() -> io::Result<Vec<usize>> {
-    // SAFETY: OpenProcessToken returns a new owned handle. TOKEN_USER contains
-    // an interior SID pointer and requires aligned storage through the ACL operations.
-    unsafe {
-        let mut token = ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), security::TOKEN_QUERY, &raw mut token) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let _handle = OwnedHandle::from_raw_handle(token);
-        let mut size = 0;
-        security::GetTokenInformation(
-            token,
-            security::TokenUser,
-            ptr::null_mut(),
-            0,
-            &raw mut size,
-        );
-        if size == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut user = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
-        if security::GetTokenInformation(
-            token,
-            security::TokenUser,
-            user.as_mut_ptr().cast(),
-            size,
-            &raw mut size,
-        ) == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(user)
-    }
-}
-
-fn create_directory(path: &Path, user: &[usize]) -> io::Result<()> {
-    // SAFETY: user is the aligned live GetTokenInformation buffer. Both
-    // Win32-allocated strings/descriptors are freed after CreateDirectoryW.
-    unsafe {
-        let sid = (*user.as_ptr().cast::<security::TOKEN_USER>()).User.Sid;
-        let mut text = ptr::null_mut();
-        if auth::ConvertSidToStringSidW(sid, &raw mut text) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let _sid_text = LocalAllocation(text.cast());
-        let mut len = 0;
-        while *text.add(len) != 0 {
-            len += 1;
-        }
-        let sid =
-            String::from_utf16(std::slice::from_raw_parts(text, len)).map_err(|_| invalid())?;
-        let sddl: Vec<u16> = format!("O:{sid}D:P(A;OICI;FA;;;{sid})")
-            .encode_utf16()
-            .chain([0])
-            .collect();
-        let mut security = ptr::null_mut();
-        if auth::ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            1,
-            &raw mut security,
-            ptr::null_mut(),
-        ) == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let _security = LocalAllocation(security);
-        let attr = security::SECURITY_ATTRIBUTES {
-            nLength: u32::try_from(size_of::<security::SECURITY_ATTRIBUTES>())
-                .map_err(|_| invalid())?,
-            lpSecurityDescriptor: security,
-            bInheritHandle: 0,
-        };
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-        if CreateDirectoryW(wide.as_ptr(), &raw const attr) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-}
-
-fn verify_directory(file: &File, user: &[usize]) -> io::Result<()> {
-    // SAFETY: GetSecurityInfo returns pointers into the owned descriptor;
-    // inspect the ACE only after checking its type and the owner against TOKEN_USER.
-    unsafe {
-        let mut owner = ptr::null_mut();
-        let mut dacl = ptr::null_mut();
-        let mut sd = ptr::null_mut();
-        let rc = auth::GetSecurityInfo(
-            file.as_raw_handle(),
-            auth::SE_FILE_OBJECT,
-            security::OWNER_SECURITY_INFORMATION | security::DACL_SECURITY_INFORMATION,
-            &raw mut owner,
-            ptr::null_mut(),
-            &raw mut dacl,
-            ptr::null_mut(),
-            &raw mut sd,
-        );
-        if rc != 0 {
-            return Err(io::Error::from_raw_os_error(rc.cast_signed()));
-        }
-        let _sd = LocalAllocation(sd);
-        let sid = (*user.as_ptr().cast::<security::TOKEN_USER>()).User.Sid;
-        let mut flags = 0;
-        let mut rev = 0;
-        let mut ace = ptr::null_mut();
-        let ok = !owner.is_null()
-            && security::EqualSid(owner, sid) != 0
-            && !dacl.is_null()
-            && (*dacl).AceCount == 1
-            && security::GetSecurityDescriptorControl(sd, &raw mut flags, &raw mut rev) != 0
-            && flags & security::SE_DACL_PROTECTED != 0
-            && security::GetAce(dacl, 0, &raw mut ace) != 0
-            && (*ace.cast::<security::ACE_HEADER>()).AceType == 0
-            && (*ace.cast::<security::ACE_HEADER>()).AceFlags == 3
-            && (*ace.cast::<security::ACCESS_ALLOWED_ACE>()).Mask == FILE_ALL_ACCESS
-            && security::EqualSid(
-                ptr::addr_of_mut!((*ace.cast::<security::ACCESS_ALLOWED_ACE>()).SidStart).cast(),
-                sid,
-            ) != 0;
-        if !ok {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-    }
-    Ok(())
 }
 
 pub(super) struct SocketDir {

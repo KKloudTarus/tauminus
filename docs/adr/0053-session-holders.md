@@ -185,6 +185,54 @@ beside the app if there is no such unit, no `systemd-run`, or no holder in a sco
 within 3 s. An app that belongs to the sign-in itself keeps its holders there, since a
 scope of the service manager would end when the user signs out.
 
+### On Windows
+
+The holder is the same program with the same files, in
+`%USERPROFILE%\.tauminus\hold`, with no folder for the machine. What differs:
+
+- The terminal is a pseudoconsole of the system's console host, as the app's
+  own terminals are. The holder makes it without asking the terminal where the
+  cursor is, since its screen starts empty, so a program starts with nobody
+  there.
+- The holder starts without a console and, where the app's job allows it,
+  outside that job. It inherits only the standard input that brings the launch.
+  A job that forbids leaving keeps the holder in it for as long as the job
+  lives. `cargo run`, and with it `pnpm dev`, runs the app in a job that ends
+  every process in it when cargo exits, so the sessions of a development build
+  end with it and are lost the next time. Started directly, as from the Start
+  menu, a build keeps them.
+- The program starts suspended, in a job of its own session that ends every
+  process in it when the holder ends. The holder writes its number down, then
+  lets it run. Whatever ends the holder ends the session: nothing runs that
+  nobody can show, and a session on Windows is never orphaned.
+- The holder waits on sockets only, with `WSAPoll`. One thread reads the
+  pseudoconsole and one writes to it, each through a pair of sockets in the
+  holder's folder, and another waits for the program to end.
+- The socket is an `AF_UNIX` one. The folder's access list allows its owner
+  alone and passes nothing on. Each side asks the system which process is at
+  the other end and checks that it runs as the same user.
+- `hold-stop` asks by setting an event named after the holder's process, which
+  only the same user can open, as `SIGTERM` asks on Unix. A holder still there
+  5 s later is ended.
+- Ctrl+C is the byte the key types. A hang-up closes the pseudoconsole, which
+  tells its programs to close, and a kill ends the job. Windows cannot signal
+  only what runs in front, so Interrupt and Terminate are both Ctrl+C.
+- Windows has no `exec`, so a running holder cannot become another release. It
+  keeps its release until its session ends, and the app is told so when it asks.
+  The holders run from a copy of the helper in the app's local data folder, one
+  folder for each build, which the app keeps open while it runs. An update can
+  then replace the app's own files while the holders of the release before go on.
+- A launch is text. A program, argument, folder or environment that is not valid
+  Unicode gets an ordinary terminal. The holder finds the program on the `PATH`
+  it is given, with `PATHEXT`, and quotes the command line as the C runtime
+  splits it, as the app's own terminal does. The folder of each drive that
+  Windows keeps in the environment (`=C:`) is not passed on.
+- A process with no environment cannot open sockets without `SystemRoot`. The
+  app starts the helper with none, so the holder sets it from the system first.
+
+This was tested on Windows 11 build 26300. Windows 10 and an update through the
+signed installer were not tried.
+
 ### On SSH hosts
 
 The holder runs on the host, so a session goes on without a network and with the
@@ -275,10 +323,11 @@ macOS counts for the process.
 
 - A local terminal, a terminal on a saved host and an agent in either go on when
   the app quits, crashes or updates. Quitting asks what to do with them.
-- These still end with the app: terminals on Windows and on Windows hosts
-  ([#1143](https://github.com/KKloudTarus/tauminus/issues/1143)), on a
-  host with agent forwarding or another charset, on a host without the helper,
-  and the first one on a host that was never connected before.
+- These still end with the app: terminals on Windows hosts, on a host with
+  agent forwarding or another charset, on a host without the helper, and the
+  first one on a host that was never connected before.
+- On Windows a session ends with its holder, and an update of the helper waits
+  until the sessions of the release before have ended.
 - On a Linux desktop, signing out ends the sessions of that computer when
   lingering is off and logind is set to end a user's processes, or when they run
   under the user's service manager, which stops then. Restarting any computer

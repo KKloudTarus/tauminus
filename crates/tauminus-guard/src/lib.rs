@@ -20,7 +20,7 @@
 
 #[cfg(any(unix, windows))]
 mod codex;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod hold;
 #[cfg(unix)]
 mod journal;
@@ -30,12 +30,17 @@ mod run_receiver;
 mod status;
 #[cfg(unix)]
 mod sys;
+#[cfg(windows)]
+#[path = "sys_windows.rs"]
+mod sys;
 #[cfg(unix)]
 mod tail;
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod testdir;
 #[cfg(windows)]
 pub mod windows_image;
+#[cfg(windows)]
+mod winsys;
 
 use std::ffi::OsString;
 use std::fmt;
@@ -66,7 +71,7 @@ enum Mode {
     RunReceiver,
     #[cfg(target_os = "linux")]
     RunRequest(Vec<u8>),
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Hold(hold::Task),
     Status,
     /// `from` is the reader's stored position, `None` to read from the start.
@@ -115,7 +120,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Mode> {
         }
         _ => {}
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if hold::Task::knows(mode.to_str()?) {
         return hold::Task::parse(mode.to_str()?, args).map(Mode::Hold);
     }
@@ -304,6 +309,8 @@ fn run_journal(from: Option<Position>) -> ExitCode {
 )]
 fn run(mode: Mode) -> ExitCode {
     match mode {
+        #[cfg(windows)]
+        Mode::Hold(task) => task.run(),
         Mode::Version => {
             say(
                 io::stdout(),

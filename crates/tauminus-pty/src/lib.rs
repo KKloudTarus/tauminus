@@ -24,7 +24,6 @@
 mod bundled_helper;
 mod file_stamp;
 mod foreground;
-#[cfg(unix)]
 pub mod held;
 #[cfg(unix)]
 pub use portable_pty::unix::child_file_limit;

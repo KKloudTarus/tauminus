@@ -1,0 +1,613 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Real holders on Windows, started as the app starts them, with real
+//! programs in a real pseudoconsole.
+#![cfg(windows)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "the tests wait for other processes on their own threads"
+)]
+
+use std::hash::{BuildHasher as _, RandomState};
+use std::io::{ErrorKind, Read, Write};
+use std::os::windows::process::CommandExt as _;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use tauminus_domain::TerminalSize;
+use tauminus_domain::hold::{
+    Attach, Attached, Decoder, Exit, Frame, Greeting, HeldId, Hello, Launch, Launched, Profile,
+    Role, Secret, Side, Signal, StartFailure, VERSIONS,
+};
+use uds_windows::UnixStream;
+
+const GUARD: &str = env!("CARGO_BIN_EXE_tauminus-guard");
+const SOON: Duration = Duration::from_secs(20);
+
+fn random<const N: usize>() -> [u8; N] {
+    let mut bytes = [0; N];
+    for chunk in bytes.chunks_mut(8) {
+        let word = RandomState::new().hash_one(Instant::now()).to_ne_bytes();
+        chunk.copy_from_slice(&word[..chunk.len()]);
+    }
+    bytes
+}
+
+fn size(cols: u16, rows: u16) -> TerminalSize {
+    TerminalSize::new(cols, rows).unwrap()
+}
+
+/// Waits until `check` gives something.
+fn eventually<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
+    let until = Instant::now() + SOON;
+    loop {
+        if let Some(found) = check() {
+            return found;
+        }
+        assert!(Instant::now() < until, "{what} did not happen");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn alive(pid: u32) -> bool {
+    let out = Command::new("tasklist")
+        .args(["/NH", "/FO", "CSV", "/FI"])
+        .arg(format!("PID eq {pid}"))
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
+}
+
+fn end(pid: u32) {
+    let _ = Command::new("taskkill")
+        .args(["/F", "/PID"])
+        .arg(pid.to_string())
+        .output();
+}
+
+/// A folder of holders. What a failed test left running ends with it.
+struct Place {
+    root: PathBuf,
+    pids: std::cell::RefCell<Vec<u32>>,
+}
+
+impl Place {
+    fn new() -> Self {
+        let name = u64::from_ne_bytes(random());
+        let root = std::env::temp_dir().join(format!("th-{name:016x}"));
+        std::fs::create_dir(&root).unwrap();
+        Self {
+            root,
+            pids: std::cell::RefCell::default(),
+        }
+    }
+
+    fn folder(&self) -> PathBuf {
+        self.root.join("hold")
+    }
+
+    fn launch(&self, argv: &[&str]) -> Launch {
+        let env = |name: &str, value: String| (name.as_bytes().to_vec(), value.into_bytes());
+        let system = std::env::var("SystemRoot").unwrap();
+        Launch {
+            session: HeldId::from_bytes(random()),
+            secret: Secret::from_bytes(random()),
+            argv: argv.iter().map(|arg| arg.as_bytes().to_vec()).collect(),
+            arg0: None,
+            cwd: self.root.to_str().unwrap().as_bytes().to_vec(),
+            account: false,
+            env: vec![
+                env("SystemRoot", system.clone()),
+                env("PATH", format!(r"{system}\System32")),
+                env("PATHEXT", ".COM;.EXE;.BAT;.CMD".into()),
+            ],
+            size: size(80, 24),
+            folder: self.folder().to_str().unwrap().as_bytes().to_vec(),
+            profile: Profile::default(),
+            full_access: false,
+            history: Launch::HISTORY,
+            note: b"a note".to_vec(),
+        }
+    }
+
+    fn cmd(&self, script: &str) -> Launch {
+        let cmd = format!(r"{}\System32\cmd.exe", std::env::var("SystemRoot").unwrap());
+        self.launch(&[&cmd, "/d", "/s", "/c", script])
+    }
+
+    fn start(&self, launch: &Launch) -> Result<Held, String> {
+        // As the app starts it: with nothing of its environment, from the
+        // root, and without a window.
+        let mut child = Command::new(GUARD)
+            .arg("hold")
+            .env_clear()
+            .current_dir("/")
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&launch.encode())
+            .unwrap();
+        let mut answer = Vec::new();
+        // Ends only when the holder has left its streams.
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_end(&mut answer)
+            .unwrap();
+        let status = child.wait().unwrap();
+        let answer = Launched::decode(&answer[4..]).unwrap();
+        assert!(status.success(), "{answer:?}");
+        match answer {
+            Launched::Ready { pid, socket } => {
+                self.pids.borrow_mut().push(pid);
+                Ok(Held {
+                    pid,
+                    socket: PathBuf::from(String::from_utf8(socket).unwrap()),
+                    session: launch.session,
+                    secret: launch.secret.clone(),
+                })
+            }
+            Launched::Refused(reason) => Err(reason),
+        }
+    }
+
+    fn list(&self) -> Vec<(String, String)> {
+        let out = Command::new(GUARD)
+            .args(["hold-list", "--folder"])
+            .arg(self.folder())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| {
+                let entry: serde_json::Value = serde_json::from_str(line).unwrap();
+                let text = |name: &str| Some(entry[name].as_str()?.to_owned());
+                Some((text("id")?, text("state")?))
+            })
+            .collect()
+    }
+
+    fn state(&self, held: &Held) -> Option<String> {
+        let id = held.session.to_string();
+        let found = self.list().into_iter().find(|(other, _)| *other == id);
+        found.map(|(_, state)| state)
+    }
+
+    fn files(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self.folder())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn stop(&self, held: &Held) -> std::process::Output {
+        Command::new(GUARD)
+            .args(["hold-stop", "--folder"])
+            .arg(self.folder())
+            .arg(held.session.to_string())
+            .output()
+            .unwrap()
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        for &pid in self.pids.borrow().iter() {
+            end(pid);
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        while std::fs::remove_dir_all(&self.root).is_err() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+struct Held {
+    pid: u32,
+    socket: PathBuf,
+    session: HeldId,
+    secret: Secret,
+}
+
+impl Held {
+    fn connect(&self) -> Client {
+        Client::on(UnixStream::connect(&self.socket).unwrap(), self.pid)
+    }
+
+    fn proven(&self, role: Role) -> Client {
+        let mut client = self.connect();
+        client.prove(self.session, &self.secret.key(role), role);
+        client
+    }
+
+    /// Connects as the app does.
+    fn attach(&self) -> (Client, Attached) {
+        let mut client = self.proven(Role::Control);
+        client.send(&Frame::Attach(asks(1)));
+        let attached = client.attached();
+        (client, attached)
+    }
+
+    fn gone(&self) {
+        eventually("the end of the holder", || (!alive(self.pid)).then_some(()));
+        assert!(!self.socket.exists());
+    }
+}
+
+fn asks(device: u8) -> Attach {
+    Attach {
+        client: [device; 16],
+        control: true,
+        size: Some(size(80, 24)),
+        resume: None,
+        window: 256 * 1024,
+        all: false,
+        screen_first: false,
+        shared: false,
+        profile: None,
+    }
+}
+
+struct Client {
+    stream: UnixStream,
+    holder: u32,
+    frames: Decoder,
+    seen: Vec<u8>,
+    offset: u64,
+    bulk: u64,
+    seq: u64,
+}
+
+impl Client {
+    fn on(stream: UnixStream, holder: u32) -> Self {
+        stream.set_read_timeout(Some(SOON)).unwrap();
+        stream.set_write_timeout(Some(SOON)).unwrap();
+        Self {
+            stream,
+            holder,
+            frames: Decoder::default(),
+            seen: Vec::new(),
+            offset: 0,
+            bulk: 0,
+            seq: 0,
+        }
+    }
+
+    fn send(&mut self, frame: &Frame) {
+        self.stream.write_all(&frame.encode()).unwrap();
+    }
+
+    /// The next frame, `None` when the holder closed.
+    fn next(&mut self) -> Option<Frame> {
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            if let Some(frame) = self.frames.next_frame().unwrap() {
+                self.note(&frame);
+                return Some(frame);
+            }
+            match self.stream.read(&mut buffer) {
+                Ok(0) => return None,
+                Ok(n) => self.frames.push(&buffer[..n]),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    return None;
+                }
+                Err(error) => panic!(
+                    "nothing came: {error}, last {:?}",
+                    String::from_utf8_lossy(&self.seen[self.seen.len().saturating_sub(200)..])
+                ),
+            }
+        }
+    }
+
+    fn note(&mut self, frame: &Frame) {
+        match frame {
+            Frame::Data { offset, bytes } => {
+                self.offset = offset + u64::try_from(bytes.len()).unwrap();
+                self.seen.extend_from_slice(bytes);
+            }
+            Frame::History { bytes, .. } => {
+                self.bulk += u64::try_from(bytes.len()).unwrap();
+                self.seen.extend_from_slice(bytes);
+            }
+            Frame::Snapshot { bytes, offset, .. } => {
+                self.bulk += u64::try_from(bytes.len()).unwrap();
+                self.offset = *offset;
+                self.seen.extend_from_slice(bytes);
+            }
+            _ => return,
+        }
+        let ack = Frame::Ack {
+            offset: self.offset,
+            bulk: self.bulk,
+        };
+        // The holder may be gone already, with its last frames still here.
+        let _ = self.stream.write_all(&ack.encode());
+    }
+
+    fn prove(&mut self, session: HeldId, key: &Secret, role: Role) {
+        let nonce = random();
+        self.send(&Frame::Hello(Hello {
+            versions: VERSIONS,
+            features: Vec::new(),
+            nonce,
+        }));
+        let Some(Frame::Hello(hello)) = self.next() else {
+            panic!("no hello");
+        };
+        let greeting = Greeting {
+            session,
+            client: nonce,
+            holder: hello.nonce,
+            process: self.holder,
+        };
+        let mac = key.proof(Side::Client, role, &greeting);
+        self.send(&Frame::Proof { role, mac });
+        let Some(Frame::Proof { mac, .. }) = self.next() else {
+            panic!("refused");
+        };
+        assert!(key.verify(&mac, Side::Holder, role, &greeting));
+    }
+
+    fn attached(&mut self) -> Attached {
+        loop {
+            if let Frame::Attached(attached) = self.next().expect("attached") {
+                self.seq = attached.input;
+                return attached;
+            }
+        }
+    }
+
+    fn type_in(&mut self, text: &str) {
+        self.seq += 1;
+        let (seq, bytes) = (self.seq, text.as_bytes().to_vec());
+        self.send(&Frame::Input { seq, bytes });
+    }
+
+    fn sees(&self, text: &str) -> bool {
+        String::from_utf8_lossy(&self.seen).contains(text)
+    }
+
+    fn until(&mut self, text: &str) {
+        while !self.sees(text) {
+            let frame = self.next();
+            assert!(
+                frame.is_some(),
+                "closed before {text:?}: {:?}",
+                String::from_utf8_lossy(&self.seen)
+            );
+        }
+    }
+
+    fn exit(&mut self) -> Exit {
+        loop {
+            if let Frame::Exit(exit) = self.next().expect("the end of the program") {
+                return exit;
+            }
+        }
+    }
+
+    fn closed(&mut self) {
+        while self.next().is_some() {}
+    }
+}
+
+fn clean(place: &Place, held: &Held) {
+    held.gone();
+    assert_eq!(place.files(), Vec::<String>::new());
+}
+
+#[test]
+fn a_program_runs_once_someone_is_there_and_its_end_is_told() {
+    let place = Place::new();
+    let mark = place.root.join("ran");
+    let held = place
+        .start(
+            &place
+                .cmd("type nul > ran & echo hello & set /p line= & call echo got %line% & exit 7"),
+        )
+        .unwrap();
+    assert_eq!(place.state(&held).unwrap(), "waiting");
+    let _watcher = held.proven(Role::Watch);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!mark.exists(), "it ran before anyone could see it");
+    let (mut client, attached) = held.attach();
+    assert_eq!(attached.failure, None);
+    assert!(attached.control);
+    client.until("hello");
+    assert!(mark.exists());
+    assert_eq!(place.state(&held).unwrap(), "running");
+    client.type_in("yes\r");
+    client.until("got yes");
+    let exit = client.exit();
+    assert_eq!((exit.code, exit.signal), (Some(7), None));
+    assert_eq!(place.state(&held).unwrap(), "exited");
+    client.send(&Frame::ExitAck);
+    client.closed();
+    clean(&place, &held);
+}
+
+#[test]
+fn the_program_keeps_running_while_nobody_is_there() {
+    let place = Place::new();
+    let held = place
+        .start(&place.cmd(
+            "echo first & set /p a= & call echo second %a% & set /p b= & call echo third %b% & exit 5",
+        ))
+        .unwrap();
+    let (mut client, _) = held.attach();
+    client.until("first");
+    client.type_in("one\r");
+    client.until("second one");
+    // The app is gone; the program is not.
+    drop(client);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(place.state(&held).unwrap(), "running");
+    let (mut client, attached) = held.attach();
+    assert_eq!(attached.failure, None);
+    // The screen comes back with what was on it.
+    client.until("second one");
+    client.type_in("two\r");
+    client.until("third two");
+    assert_eq!(client.exit().code, Some(5));
+    client.send(&Frame::ExitAck);
+    client.closed();
+    clean(&place, &held);
+}
+
+#[test]
+fn ctrl_c_reaches_the_program() {
+    let place = Place::new();
+    let held = place
+        .start(&place.cmd("echo up & ping -n 1000 127.0.0.1 > nul & echo after & exit 2"))
+        .unwrap();
+    let (mut client, _) = held.attach();
+    client.until("up");
+    std::thread::sleep(Duration::from_millis(500));
+    client.send(&Frame::Signal(Signal::Interrupt));
+    client.until("after");
+    assert_eq!(client.exit().code, Some(2));
+}
+
+#[test]
+fn an_end_asked_for_closes_the_console() {
+    let place = Place::new();
+    let held = place
+        .start(&place.cmd("echo up & ping -n 1000 127.0.0.1 > nul"))
+        .unwrap();
+    let (mut client, attached) = held.attach();
+    client.until("up");
+    client.send(&Frame::Kill);
+    client.exit();
+    client.closed();
+    clean(&place, &held);
+    assert!(!alive(attached.pid));
+}
+
+#[test]
+fn a_session_can_be_stopped_without_its_secret() {
+    let place = Place::new();
+    let held = place
+        .start(&place.cmd("echo up & ping -n 1000 127.0.0.1 > nul"))
+        .unwrap();
+    let (mut client, attached) = held.attach();
+    client.until("up");
+    drop(client);
+    let out = place.stop(&held);
+    assert!(out.status.success(), "{out:?}");
+    held.gone();
+    // The session's job ends with its holder.
+    eventually("the end of the program", || {
+        (!alive(attached.pid)).then_some(())
+    });
+    let again = place.stop(&held);
+    assert!(!again.status.success());
+    assert!(String::from_utf8_lossy(&again.stderr).contains("hold-failed"));
+}
+
+#[test]
+fn a_holder_that_dies_takes_its_program_along() {
+    let place = Place::new();
+    let held = place
+        .start(&place.cmd("echo up & ping -n 1000 127.0.0.1 > nul"))
+        .unwrap();
+    let (mut client, attached) = held.attach();
+    client.until("up");
+    end(held.pid);
+    eventually("the end of the program", || {
+        (!alive(attached.pid)).then_some(())
+    });
+    eventually("a lost session", || {
+        (place.state(&held)? == "lost").then_some(())
+    });
+}
+
+#[test]
+fn a_program_that_cannot_start_leaves_nothing() {
+    let place = Place::new();
+    let missing = place.root.join("missing.exe");
+    let mut not_text = place.launch(&["cmd.exe"]);
+    not_text.argv = vec![vec![0xff, 0xfe]];
+    let mut no_folder = place.launch(&["cmd.exe"]);
+    no_folder.cwd = place
+        .root
+        .join("nowhere")
+        .to_str()
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    let cases = [
+        (
+            place.launch(&[missing.to_str().unwrap()]),
+            StartFailure::NotFound,
+        ),
+        (not_text, StartFailure::Other),
+        (no_folder, StartFailure::Folder),
+    ];
+    for (launch, failure) in cases {
+        let held = place.start(&launch).unwrap();
+        let (mut client, attached) = held.attach();
+        assert_eq!(attached.failure, Some(failure));
+        client.send(&Frame::ExitAck);
+        client.closed();
+        clean(&place, &held);
+    }
+}
+
+#[test]
+fn only_this_account_may_use_the_folder() {
+    let place = Place::new();
+    let held = place.start(&place.cmd("exit 0")).unwrap();
+    // The folder is this account's alone, and nobody else's may connect.
+    let acl = Command::new("icacls").arg(place.folder()).output().unwrap();
+    let text = String::from_utf8_lossy(&acl.stdout);
+    let lines: Vec<&str> = text.lines().filter(|line| line.contains(":(")).collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    let (mut client, _) = held.attach();
+    client.exit();
+    client.send(&Frame::ExitAck);
+    client.closed();
+    clean(&place, &held);
+}
+
+#[test]
+fn a_launch_from_a_path_needs_no_extension() {
+    let place = Place::new();
+    let launch = place.launch(&["cmd", "/d", "/c", "exit 9"]);
+    let held = place.start(&launch).unwrap();
+    let (mut client, attached) = held.attach();
+    assert_eq!(attached.failure, None);
+    assert_eq!(client.exit().code, Some(9));
+    client.send(&Frame::ExitAck);
+    client.closed();
+    clean(&place, &held);
+}
+
+#[test]
+fn the_launcher_is_gone_before_the_holder() {
+    let place = Place::new();
+    let held = place.start(&place.cmd("exit 0")).unwrap();
+    // `start` saw the launcher end; the holder still answers.
+    let (mut client, _) = held.attach();
+    assert_eq!(client.exit().code, Some(0));
+    client.send(&Frame::ExitAck);
+    client.closed();
+    clean(&place, &held);
+}

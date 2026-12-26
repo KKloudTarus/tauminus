@@ -6,14 +6,11 @@
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::fd::AsFd;
-use std::os::unix::net::UnixStream;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
 
-use nix::errno::Errno;
-use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-use nix::sys::signal::Signal as Kill;
 use tauminus_domain::TerminalSize;
 use tauminus_domain::hold::{
     Attach, Attached, Control, Decoder, Details, Exit, Frame, Greeting, HeldId, Hello, INPUT_QUEUE,
@@ -21,14 +18,21 @@ use tauminus_domain::hold::{
     VERSIONS, feature, input_cost,
 };
 
+#[cfg(unix)]
 use super::carry::{
     self, Core, InputId, InputState, Parts, QueuedState, SenderState, Session, State,
 };
-use super::place::{Ending, Files, Place, Record, now_ms};
+use super::os::{self, Act, AsSource as _, Entry, Stream};
+#[cfg(unix)]
+use super::place::Files;
+use super::place::{Ending, Place, Record, now_ms};
 use super::pty::{Pty, reap};
-use super::signals::{self, Came, Signals};
+#[cfg(unix)]
+use super::signals;
+use super::signals::{Came, Signals};
 use super::start::last_fault;
 use super::stream::{Output, READ, Sent, View};
+#[cfg(unix)]
 use super::upgrade::{self, Given, Hands};
 use crate::sys;
 
@@ -57,6 +61,7 @@ const KEEP: Duration = Duration::from_hours(7 * 24);
 const LINGER: Duration = Duration::from_secs(30);
 /// How long the program waits for the app after an update of this. Its output
 /// would otherwise push out what the app still needs.
+#[cfg(unix)]
 const RETURN: Duration = Duration::from_secs(2);
 /// The most a client is told of an update that failed.
 const REASON: usize = 256;
@@ -97,7 +102,7 @@ enum Stage {
     reason = "separate facts, true in any combination"
 )]
 struct Client {
-    stream: UnixStream,
+    stream: Stream,
     since: Instant,
     stage: Stage,
     incoming: Decoder,
@@ -283,6 +288,7 @@ impl Input {
     }
 
     /// Puts the bytes of this in `parts`.
+    #[cfg(unix)]
     fn save(&self, parts: &mut Parts) -> InputState {
         let mut bytes = self.current.clone();
         for (.., input) in &self.queue {
@@ -316,6 +322,7 @@ impl Input {
     }
 
     /// `None` when the parts do not belong together.
+    #[cfg(unix)]
     fn load(state: InputState, parts: &mut Parts) -> Option<Self> {
         let bytes = parts.take("input")?;
         let (len, at) = (state.current, state.written);
@@ -355,6 +362,7 @@ impl Input {
 
     /// What is known without the rest: the app sends again what the program
     /// did not take.
+    #[cfg(unix)]
     fn after(done: &[([u8; 16], u64)]) -> Self {
         let senders = done.iter().map(|&(device, done)| Sender {
             device,
@@ -504,6 +512,7 @@ pub(super) fn run(
 }
 
 /// Everything in `parts` but who the session is.
+#[cfg(unix)]
 fn read_parts(mut parts: Parts, history: usize) -> Option<(Output, Input, Option<TerminalSize>)> {
     let state: State = parts.json("state")?;
     if !state.is_known() {
@@ -516,6 +525,7 @@ fn read_parts(mut parts: Parts, history: usize) -> Option<(Output, Input, Option
 }
 
 /// Whether this release can go on from `whole`.
+#[cfg(unix)]
 pub(super) fn try_load(whole: &[u8]) -> Result<(), &'static str> {
     let mut parts = Parts::decode(whole).ok_or("the new version cannot read the session")?;
     let core: Core = parts
@@ -529,6 +539,7 @@ pub(super) fn try_load(whole: &[u8]) -> Result<(), &'static str> {
 
 /// Goes on with a session the release before this one held. Without `parts`
 /// the screen is lost, and the program still runs.
+#[cfg(unix)]
 pub(super) fn go_on(
     hands: Hands,
     session: Session,
@@ -616,6 +627,15 @@ impl Holder {
         self.more = true;
     }
 
+    /// A holder on Windows cannot replace itself, since Windows has no
+    /// `exec`. It keeps its release until its session ends.
+    #[cfg(windows)]
+    #[expect(clippy::unused_self, reason = "the same call as on Unix")]
+    fn try_become(&mut self, _wanted: &Upgrade) -> Result<std::convert::Infallible, String> {
+        Err("a holder on Windows keeps its version until its session ends".into())
+    }
+
+    #[cfg(unix)]
     fn try_become(&mut self, wanted: &Upgrade) -> Result<std::convert::Infallible, String> {
         let program = match &self.program {
             Program::Running(pty) if self.killing.is_none() && !self.unwanted => pty.pid(),
@@ -774,45 +794,35 @@ impl Holder {
             Program::Waiting(_) | Program::Ended(_) => None,
         };
 
-        let mut fds = Vec::with_capacity(self.clients.len() + 3);
-        fds.push(PollFd::new(self.signals.fd(), PollFlags::POLLIN));
-        let accepting = if self.full.is_none() {
-            PollFlags::POLLIN
-        } else {
-            PollFlags::empty()
-        };
-        fds.push(PollFd::new(self.place.listener.as_fd(), accepting));
+        let mut entries = Vec::with_capacity(self.clients.len() + 3);
+        entries.push(Entry::new(self.signals.fd(), true, false));
+        entries.push(Entry::new(
+            self.place.listener.source(),
+            self.full.is_none(),
+            false,
+        ));
         for client in &self.clients {
-            let mut flags = PollFlags::empty();
-            if !client.leaving {
-                flags |= PollFlags::POLLIN;
-            }
-            if client.out_at < client.out.len() {
-                flags |= PollFlags::POLLOUT;
-            }
-            fds.push(PollFd::new(client.stream.as_fd(), flags));
+            entries.push(Entry::new(
+                client.stream.source(),
+                !client.leaving,
+                client.out_at < client.out.len(),
+            ));
         }
         if let Some(pty) = pty {
-            let mut flags = PollFlags::empty();
-            if reading == Reading::Now {
-                flags |= PollFlags::POLLIN;
-            }
-            if !self.input.is_empty() {
-                flags |= PollFlags::POLLOUT;
-            }
-            fds.push(PollFd::new(pty.fd(), flags));
+            entries.push(Entry::new(
+                pty.fd(),
+                reading == Reading::Now,
+                !self.input.is_empty(),
+            ));
         }
         let timeout = if self.more {
-            PollTimeout::ZERO
+            Some(Duration::ZERO)
         } else {
-            deadline.map_or(PollTimeout::NONE, |at| {
-                // Rounded up, or the loop would spin through the last part.
-                let left = at.saturating_duration_since(now).as_millis() + 1;
-                PollTimeout::try_from(left.min(1 << 30)).unwrap_or(PollTimeout::MAX)
-            })
+            // Rounded up, or the loop would spin through the last part.
+            deadline.map(|at| at.saturating_duration_since(now) + Duration::from_millis(1))
         };
-        match poll(&mut fds, timeout) {
-            Ok(0) | Err(Errno::EINTR | Errno::EAGAIN) => return Ready::default(),
+        match os::wait(&mut entries, timeout) {
+            Ok(0) => return Ready::default(),
             Ok(_) => self.failures = 0,
             Err(_) => {
                 // The system is out of something, most likely for a moment.
@@ -825,23 +835,16 @@ impl Holder {
                 return Ready::default();
             }
         }
-        let some = |fd: &PollFd<'_>, wanted: PollFlags| {
-            let any = wanted | PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL;
-            fd.revents().is_some_and(|events| events.intersects(any))
-        };
         let clients = 2..2 + self.clients.len();
         Ready {
-            signals: some(&fds[0], PollFlags::POLLIN),
-            listener: some(&fds[1], PollFlags::POLLIN),
+            signals: entries[0].ready(),
+            listener: entries[1].ready(),
             clients: clients
                 .clone()
-                .filter(|&index| some(&fds[index], PollFlags::POLLIN))
+                .filter(|&index| entries[index].ready())
                 .map(|index| index - 2)
                 .collect(),
-            program: reading == Reading::Now
-                && fds
-                    .get(clients.end)
-                    .is_some_and(|fd| some(fd, PollFlags::POLLIN)),
+            program: reading == Reading::Now && entries.get(clients.end).is_some_and(Entry::ready),
         }
     }
 
@@ -850,7 +853,7 @@ impl Holder {
         if self.killing.is_some_and(|at| at <= now) {
             self.killing = None;
             if let Program::Running(pty) = &self.program {
-                pty.signal(Kill::SIGKILL);
+                pty.signal(Act::Kill);
             }
         }
         if self.full.is_some_and(|at| at <= now) {
@@ -904,7 +907,7 @@ impl Holder {
         if signals.child {
             // Also what the program left behind, for as long as this lives.
             let ended = reap(match &self.program {
-                Program::Running(pty) => Some(pty.pid()),
+                Program::Running(pty) => Some(pty),
                 _ => None,
             });
             if let Some(ended) = ended {
@@ -940,9 +943,9 @@ impl Holder {
         match &self.program {
             Program::Running(pty) => {
                 if self.killing.is_none() {
-                    pty.signal(Kill::SIGHUP);
+                    pty.signal(Act::HangUp);
                     // A stopped program would not see it.
-                    pty.signal(Kill::SIGCONT);
+                    pty.signal(Act::Continue);
                     self.killing = Some(now + GRACE);
                 }
                 self.deadline = Some(now + 3 * GRACE);
@@ -1154,10 +1157,10 @@ impl Holder {
             Frame::Signal(signal) if self.controls(index) => {
                 if let Program::Running(pty) = &self.program {
                     match signal {
-                        Signal::HangUp => pty.signal(Kill::SIGHUP),
-                        Signal::Interrupt => pty.signal_foreground(Kill::SIGINT),
-                        Signal::Terminate => pty.signal_foreground(Kill::SIGTERM),
-                        Signal::Kill => pty.signal(Kill::SIGKILL),
+                        Signal::HangUp => pty.signal(Act::HangUp),
+                        Signal::Interrupt => pty.signal_foreground(Act::Interrupt),
+                        Signal::Terminate => pty.signal_foreground(Act::Terminate),
+                        Signal::Kill => pty.signal(Act::Kill),
                     }
                 }
             }

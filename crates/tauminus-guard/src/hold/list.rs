@@ -8,12 +8,14 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+#[cfg(unix)]
 use nix::sys::signal::Signal;
+#[cfg(unix)]
 use nix::unistd::Pid;
 use serde::Serialize;
 use tauminus_domain::hold::{Decoder, Frame, HeldId, Hello, Nonce, SessionState, VERSIONS};
 
+use super::os::{self, AsSource as _, Entry as Wait};
 use super::place::{self, Files, Known, Record};
 use crate::sys;
 
@@ -165,10 +167,10 @@ fn orphaned(record: &Record, boot: &str) -> bool {
 }
 
 /// That program, if it runs. It leads a session of its own.
-fn left_program(record: &Record, boot: &str) -> Option<Pid> {
+fn left_program(record: &Record, boot: &str) -> Option<i32> {
     let number = record.pid?;
-    let pid = Pid::from_raw(i32::try_from(number).ok()?);
-    let there = pid.as_raw() > 1
+    let pid = i32::try_from(number).ok()?;
+    let there = pid > 1
         && place::same_boot(&record.boot, boot)
         && leads(pid)
         && sys::is_same(number, record.pid_start);
@@ -176,16 +178,84 @@ fn left_program(record: &Record, boot: &str) -> Option<Pid> {
 }
 
 /// Whether it runs and leads a session.
-fn leads(pid: Pid) -> bool {
-    nix::unistd::getsid(Some(pid)) == Ok(pid) && alive(pid)
+#[cfg(unix)]
+fn leads(pid: i32) -> bool {
+    let pid = Pid::from_raw(pid);
+    nix::unistd::getsid(Some(pid)) == Ok(pid) && alive(pid.as_raw())
 }
 
-fn alive(pid: Pid) -> bool {
+/// Whether it runs. A program of a holder has no session of its own on
+/// Windows; its start time tells it apart.
+#[cfg(windows)]
+fn leads(pid: i32) -> bool {
+    alive(pid)
+}
+
+#[cfg(unix)]
+fn alive(pid: i32) -> bool {
+    let pid = Pid::from_raw(pid);
     nix::sys::signal::kill(pid, None).is_ok() && !zombie(pid)
+}
+
+#[cfg(windows)]
+fn alive(pid: i32) -> bool {
+    u32::try_from(pid)
+        .ok()
+        .and_then(|pid| crate::winsys::Process::open(pid, false).ok())
+        .is_some_and(|process| process.running())
+}
+
+/// Asks the holder `pid` to end, and on the second step makes it. Windows
+/// has no asking: ending the holder ends its session's job with it.
+#[cfg(unix)]
+fn end_holder(pid: i32, firmly: bool) -> io::Result<()> {
+    let signal = if firmly {
+        Signal::SIGKILL
+    } else {
+        Signal::SIGTERM
+    };
+    match nix::sys::signal::kill(Pid::from_raw(pid), signal) {
+        Ok(()) | Err(nix::Error::ESRCH) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(windows)]
+fn end_holder(pid: i32, firmly: bool) -> io::Result<()> {
+    let pid = u32::try_from(pid).map_err(io::Error::other)?;
+    if !firmly {
+        // A holder that cannot be asked is made to.
+        if let Ok(stop) = crate::winsys::Event::open(&super::signals::stop_event(pid)) {
+            return stop.set();
+        }
+    }
+    match crate::winsys::Process::open(pid, true) {
+        Ok(process) => process.terminate(1),
+        // It is gone.
+        Err(error) if error.raw_os_error() == Some(87) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Ends the program a holder left, and what it started.
+#[cfg(unix)]
+fn end_program(pid: i32) {
+    let _ = nix::sys::signal::killpg(Pid::from_raw(pid), Signal::SIGKILL);
+}
+
+#[cfg(windows)]
+fn end_program(pid: i32) {
+    if let Some(process) = u32::try_from(pid)
+        .ok()
+        .and_then(|pid| crate::winsys::Process::open(pid, true).ok())
+    {
+        let _ = process.terminate(1);
+    }
 }
 
 /// Whether it ended and nobody has collected it, as in a container whose
 /// first process is not an init.
+#[cfg(unix)]
 fn zombie(pid: Pid) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat"))
         // The name before the state may hold any character.
@@ -235,12 +305,8 @@ fn ask(files: &Files, id: HeldId, until: Instant) -> Option<SessionState> {
         if left.is_zero() {
             return None;
         }
-        let mut fds = [PollFd::new(
-            std::os::fd::AsFd::as_fd(&stream),
-            PollFlags::POLLIN,
-        )];
-        let timeout = PollTimeout::try_from(left.as_millis() + 1).unwrap_or(PollTimeout::MAX);
-        let _ = poll(&mut fds, timeout);
+        let mut one = [Wait::new(stream.source(), true, false)];
+        let _ = os::wait(&mut one, Some(left + Duration::from_millis(1)));
         match stream.read(&mut buffer) {
             Ok(0) => return None,
             Ok(n) => frames.push(&buffer[..n]),
@@ -308,7 +374,7 @@ pub(crate) fn stop(folder: &Path, id: HeldId) -> io::Result<()> {
         if files.lock().exists() {
             return Ok(files.try_lock()?.is_none());
         }
-        Ok(listener.is_some_and(|pid| alive(Pid::from_raw(pid))))
+        Ok(listener.is_some_and(alive))
     };
     if !runs()? {
         let left = record
@@ -319,19 +385,15 @@ pub(crate) fn stop(folder: &Path, id: HeldId) -> io::Result<()> {
     let holder = holder
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "its record is unreadable"))?;
     let late = || io::Error::new(io::ErrorKind::TimedOut, "it did not end");
-    let ended = [Signal::SIGTERM, Signal::SIGKILL].into_iter().try_fold(
-        false,
-        |ended, signal| -> io::Result<bool> {
+    let ended = [false, true]
+        .into_iter()
+        .try_fold(false, |ended, firmly| -> io::Result<bool> {
             if ended {
                 return Ok(true);
             }
-            match nix::sys::signal::kill(Pid::from_raw(holder), signal) {
-                Ok(()) | Err(nix::Error::ESRCH) => {}
-                Err(error) => return Err(error.into()),
-            }
+            end_holder(holder, firmly)?;
             within(Duration::from_secs(5), || Ok(!runs()?))
-        },
-    )?;
+        })?;
     if !ended {
         return Err(late());
     }
@@ -358,7 +420,7 @@ fn end_left(files: &Files) -> io::Result<()> {
     if left() != Some(pid) {
         return Ok(());
     }
-    let _ = nix::sys::signal::killpg(pid, Signal::SIGKILL);
+    end_program(pid);
     within(Duration::from_secs(1), over)?
         .then_some(())
         .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "its program did not end"))

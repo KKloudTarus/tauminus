@@ -1,0 +1,865 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The Win32 calls of the Windows modes: owner-only folders, the process at
+//! the other end of a socket, processes known by number and start, and the
+//! pseudoconsole of a session holder (ADR 0045, ADR 0053).
+#![allow(
+    unsafe_code,
+    reason = "security descriptors, socket peers, processes, jobs and pseudoconsoles have only Win32 handle APIs"
+)]
+
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io;
+use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::windows::io::{
+    AsRawHandle as _, AsRawSocket as _, FromRawHandle as _, OwnedHandle, RawSocket,
+};
+use std::path::Path;
+use std::ptr;
+
+use uds_windows::UnixStream;
+use windows_sys::Win32::{
+    Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HANDLE, HANDLE_FLAG_INHERIT,
+        INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    },
+    Networking::WinSock::{
+        SIO_AF_UNIX_GETPEERPID, SOCKET_ERROR, WSAGetLastError, WSAIoctl, WSAPOLLFD, WSAPoll,
+    },
+    Security::{self as security, Authorization as auth},
+    Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, FILE_ALL_ACCESS, GetFileInformationByHandle,
+    },
+    System::{
+        Console::{
+            COORD, ClosePseudoConsole, CreatePseudoConsole, GetStdHandle, HPCON,
+            ResizePseudoConsole, STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+            SetConsoleCtrlHandler, SetStdHandle,
+        },
+        JobObjects as jobs,
+        Pipes::CreatePipe,
+        SystemInformation::{GetSystemWindowsDirectoryW, GetTickCount64},
+        Threading::{
+            self as threads, CreateEventW, EVENT_MODIFY_STATE, GetCurrentProcess,
+            GetExitCodeProcess, GetProcessTimes, OpenEventW, OpenProcess, OpenProcessToken,
+            ResumeThread, SetEvent, TerminateProcess, WaitForSingleObject,
+        },
+    },
+};
+
+fn invalid() -> io::Error {
+    io::ErrorKind::InvalidData.into()
+}
+
+fn wide(text: &OsStr) -> Vec<u16> {
+    text.encode_wide().chain([0]).collect()
+}
+
+/// Takes ownership of a handle a Win32 call returned, or its error.
+fn owned(raw: HANDLE) -> io::Result<OwnedHandle> {
+    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the caller passes a handle that a Win32 call just opened for it.
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+}
+
+pub(crate) fn peer_pid(socket: &UnixStream) -> io::Result<u32> {
+    let mut pid = 0u32;
+    let mut returned = 0;
+    let raw_socket = usize::try_from(socket.as_raw_socket()).map_err(|_| invalid())?;
+    // SAFETY: the socket stays live and the four-byte output buffer is writable.
+    let rc = unsafe {
+        WSAIoctl(
+            raw_socket,
+            SIO_AF_UNIX_GETPEERPID,
+            ptr::null(),
+            0,
+            ptr::from_mut(&mut pid).cast(),
+            4,
+            &raw mut returned,
+            ptr::null_mut(),
+            None,
+        )
+    };
+    if rc == SOCKET_ERROR {
+        // SAFETY: reads the calling thread's Winsock error immediately after WSAIoctl failed.
+        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+    }
+    // The Windows AF_UNIX provider can return the PID with a zero byte count.
+    // A zero-initialized PID must still be populated, and the caller matches its child.
+    if !matches!(returned, 0 | 4) || pid == 0 {
+        return Err(invalid());
+    }
+    Ok(pid)
+}
+
+pub(crate) struct LocalAllocation(*mut std::ffi::c_void);
+impl Drop for LocalAllocation {
+    fn drop(&mut self) {
+        // SAFETY: each allocation is returned by a Win32 API that transfers LocalFree ownership.
+        unsafe {
+            LocalFree(self.0);
+        }
+    }
+}
+
+pub(crate) fn user_token() -> io::Result<Vec<usize>> {
+    // SAFETY: OpenProcessToken returns a new owned handle. TOKEN_USER contains
+    // an interior SID pointer and requires aligned storage through the ACL operations.
+    unsafe {
+        let mut token = ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), security::TOKEN_QUERY, &raw mut token) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let _handle = OwnedHandle::from_raw_handle(token);
+        let mut size = 0;
+        security::GetTokenInformation(
+            token,
+            security::TokenUser,
+            ptr::null_mut(),
+            0,
+            &raw mut size,
+        );
+        if size == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut user = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
+        if security::GetTokenInformation(
+            token,
+            security::TokenUser,
+            user.as_mut_ptr().cast(),
+            size,
+            &raw mut size,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(user)
+    }
+}
+
+pub(crate) fn create_directory(path: &Path, user: &[usize]) -> io::Result<()> {
+    // SAFETY: user is the aligned live GetTokenInformation buffer. Both
+    // Win32-allocated strings/descriptors are freed after CreateDirectoryW.
+    unsafe {
+        let sid = (*user.as_ptr().cast::<security::TOKEN_USER>()).User.Sid;
+        let mut text = ptr::null_mut();
+        if auth::ConvertSidToStringSidW(sid, &raw mut text) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let _sid_text = LocalAllocation(text.cast());
+        let mut len = 0;
+        while *text.add(len) != 0 {
+            len += 1;
+        }
+        let sid =
+            String::from_utf16(std::slice::from_raw_parts(text, len)).map_err(|_| invalid())?;
+        let sddl: Vec<u16> = format!("O:{sid}D:P(A;OICI;FA;;;{sid})")
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let mut security = ptr::null_mut();
+        if auth::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &raw mut security,
+            ptr::null_mut(),
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let _security = LocalAllocation(security);
+        let attr = security::SECURITY_ATTRIBUTES {
+            nLength: u32::try_from(size_of::<security::SECURITY_ATTRIBUTES>())
+                .map_err(|_| invalid())?,
+            lpSecurityDescriptor: security,
+            bInheritHandle: 0,
+        };
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        if CreateDirectoryW(wide.as_ptr(), &raw const attr) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn verify_directory(file: &File, user: &[usize]) -> io::Result<()> {
+    // SAFETY: GetSecurityInfo returns pointers into the owned descriptor;
+    // inspect the ACE only after checking its type and the owner against TOKEN_USER.
+    unsafe {
+        let mut owner = ptr::null_mut();
+        let mut dacl = ptr::null_mut();
+        let mut sd = ptr::null_mut();
+        let rc = auth::GetSecurityInfo(
+            file.as_raw_handle(),
+            auth::SE_FILE_OBJECT,
+            security::OWNER_SECURITY_INFORMATION | security::DACL_SECURITY_INFORMATION,
+            &raw mut owner,
+            ptr::null_mut(),
+            &raw mut dacl,
+            ptr::null_mut(),
+            &raw mut sd,
+        );
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc.cast_signed()));
+        }
+        let _sd = LocalAllocation(sd);
+        let sid = (*user.as_ptr().cast::<security::TOKEN_USER>()).User.Sid;
+        let mut flags = 0;
+        let mut rev = 0;
+        let mut ace = ptr::null_mut();
+        let ok = !owner.is_null()
+            && security::EqualSid(owner, sid) != 0
+            && !dacl.is_null()
+            && (*dacl).AceCount == 1
+            && security::GetSecurityDescriptorControl(sd, &raw mut flags, &raw mut rev) != 0
+            && flags & security::SE_DACL_PROTECTED != 0
+            && security::GetAce(dacl, 0, &raw mut ace) != 0
+            && (*ace.cast::<security::ACE_HEADER>()).AceType == 0
+            && (*ace.cast::<security::ACE_HEADER>()).AceFlags == 3
+            && (*ace.cast::<security::ACCESS_ALLOWED_ACE>()).Mask == FILE_ALL_ACCESS
+            && security::EqualSid(
+                ptr::addr_of_mut!((*ace.cast::<security::ACCESS_ALLOWED_ACE>()).SidStart).cast(),
+                sid,
+            ) != 0;
+        if !ok {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    Ok(())
+}
+
+/// The security identifier of a token's user, as bytes that compare equal for
+/// the same account.
+fn sid_bytes(user: &[usize]) -> io::Result<Vec<u8>> {
+    // SAFETY: user is a live TOKEN_USER buffer from GetTokenInformation, and
+    // GetLengthSid reads only the SID it points to.
+    unsafe {
+        let sid = (*user.as_ptr().cast::<security::TOKEN_USER>()).User.Sid;
+        if security::IsValidSid(sid) == 0 {
+            return Err(invalid());
+        }
+        let len = security::GetLengthSid(sid) as usize;
+        Ok(std::slice::from_raw_parts(sid.cast::<u8>(), len).to_vec())
+    }
+}
+
+/// The account this process runs as.
+pub(crate) fn own_user() -> io::Result<Vec<u8>> {
+    sid_bytes(&user_token()?)
+}
+
+/// A process by its number, opened to look at it and to wait for it.
+#[derive(Debug)]
+pub(crate) struct Process(OwnedHandle);
+
+impl Process {
+    /// Opens `pid`. With `terminate`, also to end it.
+    pub(crate) fn open(pid: u32, terminate: bool) -> io::Result<Self> {
+        let mut rights = threads::PROCESS_QUERY_LIMITED_INFORMATION | threads::PROCESS_SYNCHRONIZE;
+        if terminate {
+            rights |= threads::PROCESS_TERMINATE;
+        }
+        // SAFETY: OpenProcess returns a new handle or null.
+        owned(unsafe { OpenProcess(rights, 0, pid) }).map(Self)
+    }
+
+    pub(crate) fn from_handle(handle: OwnedHandle) -> Self {
+        Self(handle)
+    }
+
+    /// When it started, in 100 ns since 1601. Its number may be given to
+    /// another process once it ended; this tells them apart.
+    pub(crate) fn started(&self) -> io::Result<u64> {
+        let mut times = [FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        }; 4];
+        let [created, exited, kernel, user] = &mut times;
+        // SAFETY: the handle is live and the four outputs are writable.
+        let ok = unsafe { GetProcessTimes(self.0.as_raw_handle(), created, exited, kernel, user) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime))
+    }
+
+    /// Whether it still runs.
+    pub(crate) fn running(&self) -> bool {
+        // SAFETY: the handle is live and opened with SYNCHRONIZE.
+        unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) == WAIT_TIMEOUT }
+    }
+
+    /// Waits until it ended.
+    pub(crate) fn wait(&self) {
+        // SAFETY: the handle is live and opened with SYNCHRONIZE.
+        unsafe { WaitForSingleObject(self.0.as_raw_handle(), threads::INFINITE) };
+    }
+
+    /// How it ended, once it did.
+    pub(crate) fn exit_code(&self) -> Option<u32> {
+        // SAFETY: the handle is live and opened with SYNCHRONIZE.
+        if unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) } != WAIT_OBJECT_0 {
+            return None;
+        }
+        let mut code = 0;
+        // SAFETY: the handle is live and the output is writable.
+        let ok = unsafe { GetExitCodeProcess(self.0.as_raw_handle(), &raw mut code) };
+        (ok != 0).then_some(code)
+    }
+
+    pub(crate) fn terminate(&self, code: u32) -> io::Result<()> {
+        // SAFETY: the handle is live; a process that already ended stays ended.
+        if unsafe { TerminateProcess(self.0.as_raw_handle(), code) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// The account it runs as.
+    pub(crate) fn user(&self) -> io::Result<Vec<u8>> {
+        // SAFETY: OpenProcessToken returns a new owned token handle; the
+        // buffer is sized by the first call and aligned for TOKEN_USER.
+        unsafe {
+            let mut token = ptr::null_mut();
+            if OpenProcessToken(
+                self.0.as_raw_handle(),
+                security::TOKEN_QUERY,
+                &raw mut token,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let token = OwnedHandle::from_raw_handle(token);
+            let mut size = 0;
+            security::GetTokenInformation(
+                token.as_raw_handle(),
+                security::TokenUser,
+                ptr::null_mut(),
+                0,
+                &raw mut size,
+            );
+            if size == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut user = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
+            if security::GetTokenInformation(
+                token.as_raw_handle(),
+                security::TokenUser,
+                user.as_mut_ptr().cast(),
+                size,
+                &raw mut size,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            sid_bytes(&user)
+        }
+    }
+}
+
+/// Which file an open handle is: its volume and its index there.
+pub(crate) fn file_id(file: &File) -> io::Result<(u32, u64)> {
+    // SAFETY: the handle is live and the output structure is writable.
+    unsafe {
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let index = u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow);
+        Ok((info.dwVolumeSerialNumber, index))
+    }
+}
+
+/// Keeps a handle from the processes this one starts.
+pub(crate) fn not_inherited(handle: &impl std::os::windows::io::AsRawHandle) -> io::Result<()> {
+    // SAFETY: the handle is live for the duration of the call.
+    if unsafe { SetHandleInformation(handle.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Closes standard input, output and error, and puts `NUL` in their place.
+pub(crate) fn leave_std_handles() -> io::Result<()> {
+    let null = File::options().read(true).write(true).open("NUL")?;
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        replace_std(which, &null)?;
+    }
+    // The three now refer to it, and it stays open for as long as they do.
+    std::mem::forget(null);
+    Ok(())
+}
+
+fn replace_std(which: STD_HANDLE, null: &File) -> io::Result<()> {
+    // SAFETY: GetStdHandle gives the handle this process owns for `which`;
+    // it is closed once nothing names it any more.
+    unsafe {
+        let old = GetStdHandle(which);
+        if SetStdHandle(which, null.as_raw_handle()) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if !old.is_null() && old != INVALID_HANDLE_VALUE {
+            CloseHandle(old);
+        }
+    }
+    Ok(())
+}
+
+/// Milliseconds since the machine started.
+pub(crate) fn uptime_ms() -> u64 {
+    // SAFETY: no arguments.
+    unsafe { GetTickCount64() }
+}
+
+/// Borrows the socket of `owner` for as long as `owner` is borrowed.
+pub(crate) fn borrow_socket<T: std::os::windows::io::AsRawSocket>(
+    owner: &T,
+) -> std::os::windows::io::BorrowedSocket<'_> {
+    // SAFETY: the socket belongs to `owner`, which outlives the borrow.
+    unsafe { std::os::windows::io::BorrowedSocket::borrow_raw(owner.as_raw_socket()) }
+}
+
+/// What [`poll`] waits for on a socket, and what came.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PollSocket {
+    pub(crate) socket: RawSocket,
+    pub(crate) events: i16,
+    pub(crate) revents: i16,
+}
+
+/// `WSAPoll` over sockets. `None` waits for ever.
+pub(crate) fn poll(sockets: &mut [PollSocket], timeout_ms: Option<u32>) -> io::Result<usize> {
+    let mut fds: Vec<WSAPOLLFD> = sockets
+        .iter()
+        .map(|one| {
+            Ok(WSAPOLLFD {
+                fd: usize::try_from(one.socket).map_err(|_| invalid())?,
+                events: one.events,
+                revents: 0,
+            })
+        })
+        .collect::<io::Result<_>>()?;
+    let timeout = timeout_ms.map_or(-1, |ms| i32::try_from(ms).unwrap_or(i32::MAX));
+    let count = u32::try_from(fds.len()).map_err(|_| invalid())?;
+    // SAFETY: fds is a live array of `count` initialized entries.
+    let ready = unsafe { WSAPoll(fds.as_mut_ptr(), count, timeout) };
+    if ready == SOCKET_ERROR {
+        // SAFETY: reads the calling thread's Winsock error at once.
+        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+    }
+    for (one, fd) in sockets.iter_mut().zip(&fds) {
+        one.revents = fd.revents;
+    }
+    Ok(usize::try_from(ready).unwrap_or(0))
+}
+
+/// An anonymous pipe that no process this one starts inherits.
+pub(crate) fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
+    let (mut read, mut write) = (ptr::null_mut(), ptr::null_mut());
+    // SAFETY: both outputs are writable; null attributes make the handles
+    // not inheritable.
+    if unsafe { CreatePipe(&raw mut read, &raw mut write, ptr::null(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((owned(read)?, owned(write)?))
+}
+
+/// A pseudoconsole of the system's console host.
+#[derive(Debug)]
+pub(crate) struct PseudoConsole(HPCON);
+
+// SAFETY: an HPCON may be used and closed from any thread.
+unsafe impl Send for PseudoConsole {}
+// SAFETY: ResizePseudoConsole may be called from several threads.
+unsafe impl Sync for PseudoConsole {}
+
+fn coord(cols: u16, rows: u16) -> COORD {
+    COORD {
+        X: i16::try_from(cols).unwrap_or(i16::MAX),
+        Y: i16::try_from(rows).unwrap_or(i16::MAX),
+    }
+}
+
+impl PseudoConsole {
+    /// Reads what is typed from `input` and writes what the programs show to
+    /// `output`. Both stay with the console, which keeps its own copies.
+    pub(crate) fn new(
+        cols: u16,
+        rows: u16,
+        input: &OwnedHandle,
+        output: &OwnedHandle,
+    ) -> io::Result<Self> {
+        let mut console: HPCON = 0;
+        // SAFETY: both pipe ends are live; the console duplicates them.
+        let result = unsafe {
+            CreatePseudoConsole(
+                coord(cols, rows),
+                input.as_raw_handle(),
+                output.as_raw_handle(),
+                0,
+                &raw mut console,
+            )
+        };
+        if result < 0 {
+            return Err(io::Error::from_raw_os_error(result));
+        }
+        Ok(Self(console))
+    }
+
+    pub(crate) fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
+        // SAFETY: the console is live until this value is dropped.
+        let result = unsafe { ResizePseudoConsole(self.0, coord(cols, rows)) };
+        if result < 0 {
+            return Err(io::Error::from_raw_os_error(result));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PseudoConsole {
+    fn drop(&mut self) {
+        // SAFETY: the console was created by this value and is closed once.
+        // It tells the programs attached to it to close.
+        unsafe { ClosePseudoConsole(self.0) };
+    }
+}
+
+/// A job whose processes end when its last handle closes.
+#[derive(Debug)]
+pub(crate) struct Job(OwnedHandle);
+
+impl Job {
+    pub(crate) fn new() -> io::Result<Self> {
+        // SAFETY: an unnamed job that is not inherited, and an initialized
+        // limits structure of the size that is passed.
+        unsafe {
+            let job = owned(jobs::CreateJobObjectW(ptr::null(), ptr::null()))?;
+            let mut limits: jobs::JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            limits.BasicLimitInformation.LimitFlags = jobs::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if jobs::SetInformationJobObject(
+                job.as_raw_handle(),
+                jobs::JobObjectExtendedLimitInformation,
+                ptr::from_ref(&limits).cast(),
+                u32::try_from(size_of_val(&limits)).map_err(|_| invalid())?,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(job))
+        }
+    }
+
+    pub(crate) fn assign(&self, process: &OwnedHandle) -> io::Result<()> {
+        // SAFETY: both handles are live.
+        if unsafe {
+            jobs::AssignProcessToJobObject(self.0.as_raw_handle(), process.as_raw_handle())
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Ends every process in it.
+    pub(crate) fn terminate(&self, code: u32) -> io::Result<()> {
+        // SAFETY: the job handle is live.
+        if unsafe { jobs::TerminateJobObject(self.0.as_raw_handle(), code) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+/// A process started suspended, so nothing of it runs before [`Started::resume`].
+#[derive(Debug)]
+pub(crate) struct Started {
+    pub(crate) process: OwnedHandle,
+    thread: OwnedHandle,
+    pub(crate) pid: u32,
+}
+
+impl Started {
+    pub(crate) fn resume(&self) -> io::Result<()> {
+        // SAFETY: the thread handle is live.
+        if unsafe { ResumeThread(self.thread.as_raw_handle()) } == u32::MAX {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+/// The attribute list of one start, freed when it is dropped.
+struct Attributes {
+    buffer: Vec<usize>,
+}
+
+impl Attributes {
+    fn new(count: u32) -> io::Result<Self> {
+        let mut size = 0;
+        // SAFETY: the first call only asks for the size.
+        unsafe {
+            threads::InitializeProcThreadAttributeList(ptr::null_mut(), count, 0, &raw mut size)
+        };
+        let mut buffer = vec![0usize; size.div_ceil(size_of::<usize>())];
+        // SAFETY: the buffer has the size the system asked for.
+        if unsafe {
+            threads::InitializeProcThreadAttributeList(
+                buffer.as_mut_ptr().cast(),
+                count,
+                0,
+                &raw mut size,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { buffer })
+    }
+
+    fn list(&mut self) -> threads::LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.buffer.as_mut_ptr().cast()
+    }
+
+    /// Sets `attribute` to `value`, which must outlive the start.
+    fn set<T>(&mut self, attribute: u32, value: *const T, size: usize) -> io::Result<()> {
+        // SAFETY: the list is initialized and `value` stays live while it is used.
+        if unsafe {
+            threads::UpdateProcThreadAttribute(
+                self.list(),
+                0,
+                attribute as usize,
+                value.cast(),
+                size,
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Attributes {
+    fn drop(&mut self) {
+        // SAFETY: the list was initialized and is deleted once.
+        unsafe { threads::DeleteProcThreadAttributeList(self.list()) };
+    }
+}
+
+/// What a process starts with.
+pub(crate) struct Start<'a> {
+    /// The program, or `None` to find it from the command line.
+    pub(crate) application: Option<&'a OsStr>,
+    pub(crate) command_line: &'a OsStr,
+    /// `NAME=value` pairs; `None` for this process's own.
+    pub(crate) env: Option<&'a [(std::ffi::OsString, std::ffi::OsString)]>,
+    pub(crate) cwd: Option<&'a Path>,
+    pub(crate) flags: u32,
+}
+
+fn environment(pairs: &[(std::ffi::OsString, std::ffi::OsString)]) -> Vec<u16> {
+    let mut block = Vec::new();
+    for (name, value) in pairs {
+        block.extend(name.encode_wide());
+        block.push(u16::from(b'='));
+        block.extend(value.encode_wide());
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+fn create(
+    start: &Start<'_>,
+    attributes: &mut Attributes,
+    inherit: bool,
+    std_handles: Option<[HANDLE; 3]>,
+) -> io::Result<Started> {
+    let application = start.application.map(wide);
+    let mut command_line = wide(start.command_line);
+    let env = start.env.map(environment);
+    let cwd = start.cwd.map(|cwd| wide(cwd.as_os_str()));
+    // SAFETY: every pointer passed is to a live, NUL-terminated buffer or an
+    // initialized structure that outlives the call.
+    unsafe {
+        let mut info: threads::STARTUPINFOEXW = std::mem::zeroed();
+        info.StartupInfo.cb =
+            u32::try_from(size_of::<threads::STARTUPINFOEXW>()).map_err(|_| invalid())?;
+        info.StartupInfo.dwFlags = threads::STARTF_USESTDHANDLES;
+        let [input, output, error] = std_handles.unwrap_or([INVALID_HANDLE_VALUE; 3]);
+        info.StartupInfo.hStdInput = input;
+        info.StartupInfo.hStdOutput = output;
+        info.StartupInfo.hStdError = error;
+        info.lpAttributeList = attributes.list();
+        let mut process: threads::PROCESS_INFORMATION = std::mem::zeroed();
+        let flags = start.flags
+            | threads::EXTENDED_STARTUPINFO_PRESENT
+            | threads::CREATE_UNICODE_ENVIRONMENT
+            | threads::CREATE_SUSPENDED;
+        if threads::CreateProcessW(
+            application.as_ref().map_or(ptr::null(), Vec::as_ptr),
+            command_line.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            i32::from(inherit),
+            flags,
+            env.as_ref().map_or(ptr::null(), |env| env.as_ptr().cast()),
+            cwd.as_ref().map_or(ptr::null(), Vec::as_ptr),
+            &raw const info.StartupInfo,
+            &raw mut process,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Started {
+            process: OwnedHandle::from_raw_handle(process.hProcess),
+            thread: OwnedHandle::from_raw_handle(process.hThread),
+            pid: process.dwProcessId,
+        })
+    }
+}
+
+/// Starts a program attached to `console`, suspended. It inherits nothing.
+pub(crate) fn start_in_console(console: &PseudoConsole, start: &Start<'_>) -> io::Result<Started> {
+    let mut attributes = Attributes::new(1)?;
+    attributes.set(
+        threads::PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+        console.0 as *const std::ffi::c_void,
+        size_of::<HPCON>(),
+    )?;
+    create(start, &mut attributes, false, None)
+}
+
+/// Starts a program, suspended, that inherits exactly the three standard
+/// handles given and nothing else this process has open.
+pub(crate) fn start_with_handles(
+    start: &Start<'_>,
+    input: &OwnedHandle,
+    output: &OwnedHandle,
+    error: &OwnedHandle,
+) -> io::Result<Started> {
+    let handles: Vec<HANDLE> = [input, output, error]
+        .iter()
+        .map(|handle| handle.as_raw_handle())
+        .collect();
+    let mut unique = handles.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    let mut attributes = Attributes::new(1)?;
+    attributes.set(
+        threads::PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+        unique.as_ptr(),
+        size_of_val(unique.as_slice()),
+    )?;
+    let std_handles = [handles[0], handles[1], handles[2]];
+    for handle in [input, output, error] {
+        // SAFETY: the handle is live; only a handle in the list above is
+        // inherited, and only by this start.
+        if unsafe {
+            SetHandleInformation(
+                handle.as_raw_handle(),
+                HANDLE_FLAG_INHERIT,
+                HANDLE_FLAG_INHERIT,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    let started = create(start, &mut attributes, true, Some(std_handles));
+    for handle in [input, output, error] {
+        let _ = not_inherited(handle);
+    }
+    started
+}
+
+/// Lets the programs this process starts hear Ctrl+C. A process started in a
+/// new group, or by one that ignores it, ignores it too, and so would every
+/// program in a held terminal.
+pub(crate) fn hear_ctrl_c() -> io::Result<()> {
+    // SAFETY: no handler is given; this only clears the inherited flag.
+    if unsafe { SetConsoleCtrlHandler(None, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// An event that other processes of this account find by its name.
+#[derive(Debug)]
+pub(crate) struct Event(OwnedHandle);
+
+fn event_name(name: &str) -> Vec<u16> {
+    wide(OsStr::new(&format!("Local\\{name}")))
+}
+
+impl Event {
+    /// A new event, never one that someone made first under that name.
+    pub(crate) fn create(name: &str) -> io::Result<Self> {
+        let name = event_name(name);
+        // SAFETY: the name is NUL-terminated and outlives the call; the
+        // default security gives this account and the system access only.
+        let raw = unsafe { CreateEventW(ptr::null(), 1, 0, name.as_ptr()) };
+        // SAFETY: read at once, before another call can change it.
+        let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        let event = Self(owned(raw)?);
+        if existed {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        Ok(event)
+    }
+
+    /// The event someone made under `name`, to set it.
+    pub(crate) fn open(name: &str) -> io::Result<Self> {
+        let name = event_name(name);
+        // SAFETY: as in `create`.
+        let raw = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
+        Ok(Self(owned(raw)?))
+    }
+
+    pub(crate) fn set(&self) -> io::Result<()> {
+        // SAFETY: the handle is open for as long as `self`.
+        if unsafe { SetEvent(self.0.as_raw_handle()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Waits until it is set.
+    pub(crate) fn wait(&self) {
+        // SAFETY: the handle is open for as long as `self`.
+        unsafe { WaitForSingleObject(self.0.as_raw_handle(), u32::MAX) };
+    }
+}
+
+/// Sets `SystemRoot` when the caller cleared it, as the app does. Without it
+/// Windows sockets do not start, and every socket call fails.
+///
+/// Call it first, while this is the only thread.
+pub(crate) fn keep_system_root() {
+    if std::env::var_os("SystemRoot").is_some() {
+        return;
+    }
+    let mut folder = [0_u16; 261];
+    let length = u32::try_from(folder.len()).unwrap_or(u32::MAX);
+    // SAFETY: the buffer is live and `length` units long.
+    let written = unsafe { GetSystemWindowsDirectoryW(folder.as_mut_ptr(), length) };
+    let Some(folder) = usize::try_from(written).ok().and_then(|n| folder.get(..n)) else {
+        return;
+    };
+    if folder.is_empty() {
+        return;
+    }
+    let folder = std::ffi::OsString::from_wide(folder);
+    // SAFETY: the caller runs this before it starts any thread, so nothing
+    // reads the environment meanwhile.
+    unsafe { std::env::set_var("SystemRoot", folder) };
+}

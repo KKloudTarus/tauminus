@@ -491,7 +491,7 @@ fn history_bytes(set: Option<&Value>) -> u32 {
 
 type Launchers = (Arc<dyn PtyLauncher>, Option<Arc<dyn KeptShells>>);
 
-#[cfg(all(unix, not(test)))]
+#[cfg(not(test))]
 fn launchers<R: tauri::Runtime>(
     app: &tauri::App<R>,
     plain: IntegratedPtyLauncher,
@@ -511,10 +511,18 @@ fn launchers<R: tauri::Runtime>(
         return (Arc::new(plain), None);
     };
     let folder = local_data_dir.join("holder");
+    #[cfg(unix)]
+    let installed: tauminus_pty::held::HelperPath =
+        Arc::new(move || tauminus_pty::installed_helper(&path, digest, &folder));
+    #[cfg(windows)]
+    let installed: tauminus_pty::held::HelperPath = {
+        let pinned = OnceLock::new();
+        Arc::new(move || installed_helper(&path, digest, &folder, &pinned))
+    };
     let held = tauminus_pty::held::HeldPtyLauncher::new(
         plain.clone(),
         home,
-        Arc::new(move || tauminus_pty::installed_helper(&path, digest, &folder)),
+        installed,
         key,
         history_limit(app),
     );
@@ -530,8 +538,45 @@ fn launchers<R: tauri::Runtime>(
     }
 }
 
+/// Gives a copy of the helper at `source` below `folder`, in a folder of its
+/// own for each build of it, and keeps it pinned while the app runs. A
+/// holder runs from the copy for as long as its session lives, which on
+/// Windows keeps the file from being replaced: an update of the app writes
+/// its own helper beside it, and the holders of the release before go on.
+///
+/// Blocks for as long as it takes to read the helper twice.
+#[cfg(windows)]
+fn installed_helper(
+    source: &Path,
+    digest: &str,
+    folder: &Path,
+    pinned: &OnceLock<tauminus_guard::windows_image::PinnedImage>,
+) -> Option<PathBuf> {
+    use tauminus_guard::windows_image::PinnedImage;
+    const LIMIT: u64 = tauminus_app::guard_broker::MAX_HELPER_BYTES as u64;
+    if let Some(image) = pinned.get() {
+        return Some(image.path().to_owned());
+    }
+    let folder = folder.join(digest.get(..16)?);
+    let copy = folder.join("tauminus-guard.exe");
+    let image = PinnedImage::verify(&copy, digest, LIMIT).ok().or_else(|| {
+        let from = PinnedImage::verify(source, digest, LIMIT).ok()?;
+        std::fs::create_dir_all(&folder).ok()?;
+        // A new file, renamed once it is whole.
+        let mut to = tempfile::NamedTempFile::new_in(&folder).ok()?;
+        std::io::copy(&mut std::fs::File::open(from.path()).ok()?, &mut to).ok()?;
+        to.as_file().sync_all().ok()?;
+        to.persist(&copy).ok()?;
+        PinnedImage::verify(&copy, digest, LIMIT).ok()
+    })?;
+    let path = image.path().to_owned();
+    // Another thread may have pinned the same copy meanwhile.
+    let _ = pinned.set(image);
+    Some(path)
+}
+
 /// Tests start no process that outlives them, and leave the keychain alone.
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn launchers<R: tauri::Runtime>(
     _app: &tauri::App<R>,
     plain: IntegratedPtyLauncher,
@@ -775,5 +820,53 @@ mod tests {
         std::fs::remove_dir_all(&folder).unwrap();
         assert_eq!((first.len(), &first), (32, &again));
         assert_eq!(mode & 0o777, 0o600);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn the_helper_runs_from_a_pinned_copy_of_its_own_build() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("bundle").join("tauminus-guard.exe");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, b"a helper").unwrap();
+        let digest = tauminus_app::ports::sha256_hex(b"a helper");
+        let folder = root.path().join("holder");
+        let pinned = OnceLock::new();
+        let copy = installed_helper(&source, &digest, &folder, &pinned).unwrap();
+        assert_eq!(copy, folder.join(&digest[..16]).join("tauminus-guard.exe"));
+        assert_eq!(std::fs::read(&copy).unwrap(), b"a helper");
+        // While the app runs, nobody replaces it.
+        assert!(std::fs::write(&copy, b"another").is_err());
+        assert_eq!(
+            installed_helper(&source, &digest, &folder, &pinned),
+            Some(copy.clone())
+        );
+        // An update's own app finds it, and the bundle can go.
+        drop(pinned);
+        std::fs::remove_file(&source).unwrap();
+        let pinned = OnceLock::new();
+        assert_eq!(
+            installed_helper(&source, &digest, &folder, &pinned),
+            Some(copy.clone())
+        );
+        drop(pinned);
+        // A broken copy is made again, from a bundle that is right.
+        std::fs::write(&copy, b"broken").unwrap();
+        std::fs::write(&source, b"a helper").unwrap();
+        let pinned = OnceLock::new();
+        assert_eq!(
+            installed_helper(&source, &digest, &folder, &pinned),
+            Some(copy.clone())
+        );
+        assert_eq!(std::fs::read(&copy).unwrap(), b"a helper");
+        drop(pinned);
+        // Nothing is made from a bundle that is not the build's.
+        let other = OnceLock::new();
+        let wrong = tauminus_app::ports::sha256_hex(b"something else");
+        assert_eq!(installed_helper(&source, &wrong, &folder, &other), None);
     }
 }
