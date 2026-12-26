@@ -122,7 +122,7 @@ export function agentSessionName(
   row: AgentRowView,
   plainNames: ReadonlyMap<string, string>,
 ): string {
-  return plainNames.get(agentKeyId(row.key)) ?? row.key.runtimeId;
+  return plainNames.get(agentKeyId(row.key)) ?? cliName(row.cli);
 }
 
 interface Labels {
@@ -154,23 +154,29 @@ export function labelsOf(hosts: HostsState, projects: ProjectsSnapshot): Labels 
   };
 }
 
+/** The dialogs, sheets and flyouts open now. */
+const overlays = () => Array.from(document.querySelectorAll('dialog[open], [role="dialog"]'));
+
 /**
  * Opens a row: shows the tab whose pane holds the agent, also when the agent
- * ended or its host is not connected, and focuses that pane. An agent whose
- * pane is gone opens nothing. `accept` is asked first and may refuse.
+ * ended or its host is not connected, and focuses that pane. An agent with no
+ * pane gets a tab on its running session. `dismiss` runs once the agent is
+ * shown, unless a dialog opened while its session was looked for. `accept` is
+ * asked first and may refuse.
  */
 export function useOpenRow(shell: Workbench, dismiss: () => void) {
   return useCallback(
     (row: AgentRowView, accept?: () => boolean) => {
       if (accept && !accept()) return;
-      const held = shell.agentActivity.agentPane(row.key);
-      if (!held) {
-        shell.toast("This agent's terminal is closed.");
+      if (shell.savedWorkspaces.showAgent(row.key)) {
+        dismiss();
         return;
       }
-      shell.tabs.showTab(held.tab.id);
-      shell.workspace.focusPane(held.pane);
-      dismiss();
+      const asked = new Set(overlays());
+      void shell.savedWorkspaces.reopenAgent(row.key).then((shown) => {
+        // `dismiss` must not close a surface other than the one that asked.
+        if (shown && overlays().every((one) => asked.has(one))) dismiss();
+      });
     },
     [dismiss, shell],
   );

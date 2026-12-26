@@ -47,8 +47,10 @@ export function NeedsInputButton({ shell, phone = false }: { shell: Workbench; p
       ?.backendRows()
       .find((item) => agentKeyId(item.key) === agentKeyId(target));
     if (row) openNotice(row, () => shell.agentActivity.takeNotificationTarget(target));
-    else if (shell.agentActivity.takeNotificationTarget(target))
+    else if (shell.agentActivity.takeNotificationTarget(target)) {
+      shell.savedWorkspaces.supersede();
       shell.toast("This agent session has ended");
+    }
   }, [loaded, openNotice, shell, target]);
   const open = useSyncExternalStore(shell.subscribe, () => shell.getState().needsInputOpen);
   const snapshot = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () =>

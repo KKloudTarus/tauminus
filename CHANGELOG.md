@@ -59,6 +59,11 @@ and this project adheres to
 
 ### Fixed
 
+- An agent with no tab, such as one left in another workspace, opens again from
+  its row, the command palette, Needs input or its notification, on the session
+  it already runs. Rows and palette entries show its CLI's name instead of
+  `pty`, and a notification names the CLI before the host and project
+  ([#1186](https://github.com/KKloudTarus/tauminus/issues/1186)).
 - **Transfers** says when a file's folder has not been published yet. A
   collapsed queue stays collapsed when you switch hosts or sections in
   **Host tools** ([#1158](https://github.com/KKloudTarus/tauminus/issues/1158)).
