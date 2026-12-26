@@ -189,6 +189,7 @@ macro_rules! registered_commands {
             observed_agents::observed_agents_release,
             observed_agents::observed_agents_capability,
             observed_agents::observed_agents_detector,
+            observed_agents::observed_agent_seen,
             agents::agent_cancel,
             agents::agent_answer,
             agents::agent_gate_input,

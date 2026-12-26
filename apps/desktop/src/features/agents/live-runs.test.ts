@@ -25,6 +25,8 @@ function row(patch: Partial<ObservedAgentView> = {}): ObservedAgentView {
     activity: "unknown",
     inputKind: null,
     result: null,
+    resultSerial: "0",
+    unseen: false,
     source: null,
     stale: false,
     revision: 1,

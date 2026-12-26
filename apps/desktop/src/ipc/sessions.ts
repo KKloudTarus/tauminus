@@ -710,6 +710,8 @@ export interface ObservedSessionsClient {
   capability(hostId: string | null): Promise<ObserverCapabilityView>;
   /** Which detector owns a session's pane; `null` before it attaches or after it ends. */
   detector(sessionId: string): Promise<PaneDetectorView | null>;
+  /** This device showed the result numbered `serial` of an observed run. */
+  seen(observationId: string, serial: string): Promise<void>;
 }
 
 export const tauriObservedSessions: ObservedSessionsClient = {
@@ -722,4 +724,7 @@ export const tauriObservedSessions: ObservedSessionsClient = {
   release: (subscription) => commands.observedAgentsRelease(subscription),
   capability: (hostId) => unwrap(commands.observedAgentsCapability(hostId)),
   detector: (sessionId) => commands.observedAgentsDetector(sessionId),
+  seen: async (observationId, serial) => {
+    await unwrap(commands.observedAgentSeen(observationId, serial));
+  },
 };

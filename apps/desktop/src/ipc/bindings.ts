@@ -337,6 +337,11 @@ export const commands = {
 	 */
 	observedAgentsDetector: (session: SessionHandle) => __TAURI_INVOKE<{ detector: "observer" } | { detector: "legacy"; reason: UnsupportedReasonView } | { detector: "managed" } | null>("observed_agents_detector", { session }),
 	/**
+	 *  This device showed the result numbered `serial` of an observed run. A
+	 *  serial no longer on show, or a run that ended, changes nothing.
+	 */
+	observedAgentSeen: (observationId: string, serial: string) => typedError<null, CommandError>(__TAURI_INVOKE("observed_agent_seen", { observationId, serial })),
+	/**
 	 *  Sends the agent CLI's cancel key to the session: the user asked to stop
 	 *  the turn.
 	 */
@@ -3356,8 +3361,8 @@ export type ObservedAgentSnapshotView = {
 };
 
 /**
- *  One agent run found in an ordinary terminal pane. It supports focus and
- *  the explanation of its source only.
+ *  One agent run found in an ordinary terminal pane. It supports focus, the
+ *  seen mark and the explanation of its source only.
  */
 export type ObservedAgentView = {
 	/**  Opaque; stays the same while the same process runs in the pane. */
@@ -3372,6 +3377,10 @@ export type ObservedAgentView = {
 	inputKind: InputKindView | null,
 	/**  How the last turn ended; `null` is not known, never success. */
 	result: TurnResultView | null,
+	/**  The exact turn-end serial, encoded as decimal for JavaScript. */
+	resultSerial: string,
+	/**  A result, other than a cancel, this device has not shown. */
+	unseen: boolean,
 	/**  The source of the latest evidence for the activity. */
 	source: EvidenceSourceView | null,
 	/**  Kept through a transient failure or a disconnect; it may have ended. */

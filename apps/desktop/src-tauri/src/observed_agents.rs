@@ -21,7 +21,7 @@
 //! The view subscribes with [`observed_agents_watch`] before it loads
 //! [`observed_agents_snapshot`], as the stream contract requires, and ends
 //! the subscription with [`observed_agents_release`]; a reload ends them
-//! all. Each wake of the stream sends what is waiting as one event: nothing
+//! all. [`observed_agent_seen`] records that this device showed a result. Each wake of the stream sends what is waiting as one event: nothing
 //! polls, and an idle hub sends nothing. [`observed_agents_capability`] and
 //! [`observed_agents_detector`] say why a host or pane is not observed,
 //! outside any row.
@@ -93,7 +93,7 @@ const MAX_BATCH: usize = STREAM_CAPACITY;
 
 /// Every key an [`ObservedAgentView`] serializes, and the only ones it may.
 #[cfg(test)]
-pub(crate) const OBSERVED_AGENT_FIELDS: [&str; 10] = [
+pub(crate) const OBSERVED_AGENT_FIELDS: [&str; 12] = [
     "observationId",
     "sessionId",
     "generation",
@@ -101,13 +101,15 @@ pub(crate) const OBSERVED_AGENT_FIELDS: [&str; 10] = [
     "activity",
     "inputKind",
     "result",
+    "resultSerial",
+    "unseen",
     "source",
     "stale",
     "revision",
 ];
 
-/// One agent run found in an ordinary terminal pane. It supports focus and
-/// the explanation of its source only.
+/// One agent run found in an ordinary terminal pane. It supports focus, the
+/// seen mark and the explanation of its source only.
 #[derive(Debug, Clone, PartialEq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ObservedAgentView {
@@ -124,6 +126,10 @@ pub(crate) struct ObservedAgentView {
     input_kind: Option<InputKindView>,
     /// How the last turn ended; `null` is not known, never success.
     result: Option<TurnResultView>,
+    /// The exact turn-end serial, encoded as decimal for JavaScript.
+    result_serial: String,
+    /// A result, other than a cancel, this device has not shown.
+    unseen: bool,
     /// The source of the latest evidence for the activity.
     source: Option<EvidenceSourceView>,
     /// Kept through a transient failure or a disconnect; it may have ended.
@@ -229,6 +235,10 @@ fn observation_id(id: ObservationId) -> String {
     format!("o{}", id.get())
 }
 
+fn parse_observation_id(text: &str) -> Option<ObservationId> {
+    text.strip_prefix('o')?.parse().ok().map(ObservationId::new)
+}
+
 impl TryFrom<&Observation> for ObservedAgentView {
     type Error = CommandError;
 
@@ -242,6 +252,8 @@ impl TryFrom<&Observation> for ObservedAgentView {
             activity: activity(status.activity),
             input_kind: status.input_kind.map(input_kind),
             result: status.result.map(turn_result),
+            result_serial: status.result_serial.to_string(),
+            unseen: row.unseen(),
             source: status.source.map(Into::into),
             stale: status.stale,
             revision: row.revision,
@@ -492,6 +504,26 @@ pub(crate) fn observed_agents_snapshot(
     observed: State<'_, ObservedAgents>,
 ) -> Result<ObservedAgentSnapshotView, CommandError> {
     (&observed.observations.snapshot()).try_into()
+}
+
+/// This device showed the result numbered `serial` of an observed run. A
+/// serial no longer on show, or a run that ended, changes nothing.
+#[tauri::command]
+#[specta::specta]
+#[expect(clippy::needless_pass_by_value, reason = "Tauri injects command state")]
+pub(crate) fn observed_agent_seen(
+    observed: State<'_, ObservedAgents>,
+    observation_id: String,
+    serial: String,
+) -> Result<(), CommandError> {
+    let invalid = |what: &str| CommandError::new(ErrorCode::InvalidArgument, what.to_owned());
+    let id =
+        parse_observation_id(&observation_id).ok_or_else(|| invalid("invalid observed run"))?;
+    let serial = serial
+        .parse()
+        .map_err(|_| invalid("invalid agent result serial"))?;
+    observed.observations.seen(id, serial);
+    Ok(())
 }
 
 /// Ends a subscription; an unknown number is no error.

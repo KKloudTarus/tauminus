@@ -75,6 +75,14 @@ export class FakeObservedSessions implements ObservedSessionsClient {
     return Promise.resolve(this.detectors.get(sessionId) ?? null);
   }
 
+  /** Every seen mark asked for, in order: the run and the serial. */
+  readonly seenCalls: [string, string][] = [];
+
+  seen(observationId: string, serial: string): Promise<void> {
+    this.seenCalls.push([observationId, serial]);
+    return Promise.resolve();
+  }
+
   /** Subscriptions still live. */
   get subscribers(): number {
     return this.#listeners.size;

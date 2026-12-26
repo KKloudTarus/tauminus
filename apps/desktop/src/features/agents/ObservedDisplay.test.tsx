@@ -39,6 +39,8 @@ function observed(patch: Partial<ObservedAgentView> & { sessionId: string }): Ob
     activity: "unknown",
     inputKind: null,
     result: null,
+    resultSerial: "0",
+    unseen: false,
     source: null,
     stale: false,
     revision: 1,

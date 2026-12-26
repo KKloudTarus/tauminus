@@ -14,10 +14,12 @@ const FIELDS = [
   "inputKind",
   "observationId",
   "result",
+  "resultSerial",
   "revision",
   "sessionId",
   "source",
   "stale",
+  "unseen",
 ];
 
 const fixture = (name: string) => {
