@@ -328,6 +328,10 @@ pub enum TaskWorktreeError {
     Remove,
     #[error("Git could not delete the task branch. Inspect it in Git.")]
     BranchDelete,
+    #[error(
+        "The worktree holds a junction or folder link, which Git would delete through. Remove the link first."
+    )]
+    Linked,
     #[error("Git could not list the project's worktrees.")]
     List,
     #[error("The selected task worktree changed. Reopen Task worktrees and select it again.")]
@@ -482,26 +486,40 @@ impl Projects {
             .await
             .map_err(TaskWorktreeError::Execution)?;
         let bound = bound.as_ref();
-        let (project, common) = self.repository_project(folder, bound).await?;
+        let (caller, mut pins) = caller_checkout(bound, folder).await?;
+        let repository = directory_identity(bound, &caller.common_dir).await?;
+        let project = self.repository_project(repository, bound).await?;
         let root = self
             .local_task_root(&project.id, Some(project.path.as_str()))
             .await?;
-        let pins = [
-            directory_pin(bound, &root).await?,
-            directory_pin(bound, &common).await?,
-        ];
+        let (target, target_pins) = linkage(bound, &root).await?;
+        if directory_identity(bound, &target.common_dir).await? != repository {
+            return Err(TaskWorktreeError::ProjectChanged);
+        }
+        pins.extend(target_pins);
+        // Naming the pinned Git directory keeps a repository that appears in `folder` out.
         let head = pinned_read(
             bound,
             folder,
-            &["rev-parse", "--verify", "HEAD^{commit}"],
+            &[
+                "--git-dir",
+                caller.git_dir.as_str(),
+                "rev-parse",
+                "--verify",
+                "HEAD^{commit}",
+            ],
             256,
-            &[],
+            &pins,
         )
         .await
         .map_err(|_| TaskWorktreeError::Create)?;
         let base = object_id(&head.stdout)
             .ok_or(TaskWorktreeError::Create)?
             .to_owned();
+        // `worktree add -b` writes through a symbolic reference whose target is missing.
+        if symbolic_branch(bound, &root, &format!("refs/heads/task/{name}"), &pins).await? {
+            return Err(TaskWorktreeError::BranchExists);
+        }
         let tree = self
             .add_task_checkout(
                 &project.id,
@@ -519,29 +537,30 @@ impl Projects {
         })
     }
 
-    /// The one saved project of this computer that is a working tree of the repository
-    /// `folder` is in, with that repository's common Git directory. Directories are compared
-    /// by identity, because Git and the saved list may spell one differently.
+    /// The one saved project of this computer that is a working tree of `repository`, the
+    /// identity of a common Git directory. Identities are compared, because Git and the saved
+    /// list may spell one directory differently.
     async fn repository_project(
         &self,
-        folder: &HostPath,
+        repository: DirIdentity,
         bound: &dyn BoundHostExec,
-    ) -> Result<(Project, HostPath), TaskWorktreeError> {
-        let common = common_directory(bound, folder)
-            .await?
-            .ok_or(TaskWorktreeError::NoProject)?;
-        let repository = directory_identity(bound, &common).await?;
+    ) -> Result<Project, TaskWorktreeError> {
         self.refresh().await?;
         let mut found = None;
         for project in self.snapshot().iter() {
-            // Only the root of a working tree has `.git`; a folder inside one is no match.
-            let dot_git = git_path(&project.path, ".git")?;
-            if project.host != HostRef::Local
-                || !matches!(bound.path_absent(dot_git.as_str()).await, Ok(false))
-            {
+            if project.host != HostRef::Local {
                 continue;
             }
-            let Some(other) = common_directory(bound, &project.path).await? else {
+            // Only the root of a working tree has `.git`; a folder inside one is no match, and
+            // neither is a path too long to hold it.
+            let Ok(dot_git) = project.path.join(".git") else {
+                continue;
+            };
+            if !matches!(bound.path_absent(dot_git.as_str()).await, Ok(false)) {
+                continue;
+            }
+            let Some(other) = git_directory(bound, &project.path, "--git-common-dir", &[]).await?
+            else {
                 continue;
             };
             if matches!(bound.dir_identity(other.as_str()).await, Ok(Some(id)) if id == repository)
@@ -550,7 +569,7 @@ impl Projects {
                 return Err(TaskWorktreeError::SeveralProjects);
             }
         }
-        Ok((found.ok_or(TaskWorktreeError::NoProject)?, common))
+        found.ok_or(TaskWorktreeError::NoProject)
     }
 
     /// Removes an agent's checkout and then its branch, only if the agent left nothing in
@@ -634,7 +653,13 @@ impl Projects {
         {
             return Err(TaskWorktreeError::Dirty);
         }
+        #[cfg(windows)]
+        for folder in [&checkout, &repository.git_dir] {
+            verify_no_folder_links(folder).await?;
+        }
 
+        // Work that appears after the checks is not protected: a commit made then survives on
+        // the branch, an ignored file does not.
         let mut remove = crate::project_git::request(
             &root,
             &["worktree", "remove", "--", checkout.as_str()],
@@ -650,11 +675,17 @@ impl Projects {
         if removed.code != Some(0) {
             return Err(TaskWorktreeError::Remove);
         }
-        // Naming the old commit keeps a branch that moved after the checks.
+        // Naming the old commit keeps a branch that moved after the checks, and `--no-deref`
+        // one that became a name for another ref.
         let reference = format!("refs/heads/{}", tree.branch);
+        match symbolic_branch(bound, &root, &reference, &shared).await {
+            Ok(false) => {}
+            Ok(true) => return Ok(Err(TaskWorktreeError::BranchDelete)),
+            Err(error) => return Ok(Err(error)),
+        }
         let mut delete = crate::project_git::request(
             &root,
-            &["update-ref", "-d", &reference, base],
+            &["update-ref", "--no-deref", "-d", &reference, base],
             16_384,
             Duration::from_secs(15),
         );
@@ -1360,23 +1391,107 @@ fn object_id(stdout: &[u8]) -> Option<&str> {
     (matches!(id.len(), 40 | 64) && id.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(id)
 }
 
-/// The common Git directory of the repository `folder` is in, or `None` when Git finds none.
-async fn common_directory(
+/// The directory `rev-parse <which>` names for `folder`, or `None` when Git finds none.
+async fn git_directory(
     bound: &dyn BoundHostExec,
     folder: &HostPath,
+    which: &str,
+    pins: &[PathPin],
 ) -> Result<Option<HostPath>, TaskWorktreeError> {
-    let request = crate::project_git::request(
+    let mut request = crate::project_git::request(
         folder,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        &["rev-parse", "--path-format=absolute", which],
         16_384,
         Duration::from_secs(15),
     );
+    request.pins = pins.to_vec();
     let output = bound.run(request).await.map_err(exec_failure)?;
     Ok(std::str::from_utf8(&output.stdout)
         .ok()
         .filter(|_| output.code == Some(0) && !output.truncated)
         .and_then(|text| text.lines().next())
         .and_then(|line| super::parse_root(folder.family(), line)))
+}
+
+/// The checkout at `root`, with pins on everything that leads Git from it to its repository.
+async fn linkage(
+    bound: &dyn BoundHostExec,
+    root: &HostPath,
+) -> Result<(WorktreeRepository, Vec<PathPin>), TaskWorktreeError> {
+    let (_, mut pins) = setup::source_pins(bound, root).await?;
+    let repository = worktree_repository(bound, root, &pins, None).await?;
+    if repository.git_dir != repository.common_dir {
+        for name in ["gitdir", "commondir"] {
+            let path = git_path(&repository.git_dir, name)?;
+            pins.push(file_pin(&path, &inspect_git_file(bound, &path).await?));
+        }
+    }
+    Ok((repository, pins))
+}
+
+/// The checkout `folder` is in, with `folder` and its linkage pinned.
+async fn caller_checkout(
+    bound: &dyn BoundHostExec,
+    folder: &HostPath,
+) -> Result<(WorktreeRepository, Vec<PathPin>), TaskWorktreeError> {
+    let mut pins = vec![
+        directory_pin(bound, folder)
+            .await
+            .map_err(|_| TaskWorktreeError::NoProject)?,
+    ];
+    let top = git_directory(bound, folder, "--show-toplevel", &pins)
+        .await?
+        .ok_or(TaskWorktreeError::NoProject)?;
+    let (repository, linked) = linkage(bound, &top).await?;
+    pins.extend(linked);
+    Ok((repository, pins))
+}
+
+/// Whether `reference` is a symbolic reference, one with a missing target included.
+async fn symbolic_branch(
+    bound: &dyn BoundHostExec,
+    root: &HostPath,
+    reference: &str,
+    pins: &[PathPin],
+) -> Result<bool, TaskWorktreeError> {
+    let mut request = crate::project_git::request(
+        root,
+        &["symbolic-ref", "-q", reference],
+        4096,
+        Duration::from_secs(15),
+    );
+    request.pins = pins.to_vec();
+    let output = bound.run(request).await.map_err(exec_failure)?;
+    match output.code {
+        Some(0) => Ok(true),
+        Some(1) if output.post_pin_error.is_none() => Ok(false),
+        _ => Err(TaskWorktreeError::Check),
+    }
+}
+
+/// Git for Windows deletes through a junction or folder link, and `git status` shows none
+/// that holds nothing new.
+#[cfg(windows)]
+async fn verify_no_folder_links(folder: &HostPath) -> Result<(), TaskWorktreeError> {
+    use std::os::windows::fs::MetadataExt as _;
+    const DIRECTORY: u32 = 0x10;
+    let unread = |_| TaskWorktreeError::Check;
+    let mut folders = vec![std::path::PathBuf::from(folder.as_str())];
+    while let Some(folder) = folders.pop() {
+        let mut entries = tokio::fs::read_dir(folder).await.map_err(unread)?;
+        while let Some(entry) = entries.next_entry().await.map_err(unread)? {
+            // The entry's own metadata: a link is not followed.
+            let metadata = entry.metadata().await.map_err(unread)?;
+            if metadata.file_attributes() & DIRECTORY == 0 {
+                continue;
+            }
+            if metadata.file_type().is_symlink() {
+                return Err(TaskWorktreeError::Linked);
+            }
+            folders.push(entry.path());
+        }
+    }
+    Ok(())
 }
 
 /// A busy SSH connection refused the command before the host ran it. Report that

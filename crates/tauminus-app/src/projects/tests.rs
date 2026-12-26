@@ -1811,7 +1811,7 @@ impl crate::ports::BoundHostExec for WorktreeGit {
             ok(0, "")
         } else if has("branch") {
             ok(0, "")
-        } else if has("config") {
+        } else if has("config") || has("symbolic-ref") {
             ok(1, "")
         } else if has("HEAD^{commit}") {
             ok(0, &format!("{COMMIT}\n"))
@@ -1867,4 +1867,31 @@ async fn only_an_agents_worktree_starts_anywhere_but_head() {
     let added = git.added.lock().unwrap();
     let starts: Vec<_> = added.iter().map(|argv| argv.last().unwrap()).collect();
     assert_eq!(starts, ["HEAD", "HEAD", COMMIT]);
+}
+
+#[tokio::test]
+async fn another_projects_path_does_not_stop_an_agents_worktree() {
+    let r = rig().await;
+    add(&r, &HostRef::Local, "/srv/api").await.unwrap();
+    // A saved path may be too long for `.git` to be written after it.
+    let long = format!("/{}", "a".repeat(4092));
+    r.folders.set(&r.web, &long, Ok(()));
+    r.folders.set(&HostRef::Local, &long, Ok(()));
+    let folder = HostPath::parse(OsFamily::Posix, "/srv/api").unwrap();
+    for (host, name) in [(r.web.clone(), "remote"), (HostRef::Local, "local")] {
+        add(&r, &host, &long).await.unwrap();
+        let projects = Projects::open(
+            Arc::clone(&r.store) as Arc<dyn ProjectStore>,
+            Arc::clone(&r.folders) as Arc<dyn HostFolders>,
+            Arc::new(WorktreeGit::default()),
+            Arc::clone(&r.hosts),
+            None,
+        )
+        .await
+        .unwrap();
+        let made = projects
+            .create_agent_worktree(&folder, Some(name), "1a2b3c4d")
+            .await;
+        assert!(made.is_ok(), "{name}: {made:?}");
+    }
 }

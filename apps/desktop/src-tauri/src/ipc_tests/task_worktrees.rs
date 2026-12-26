@@ -2734,24 +2734,34 @@ fn agent_worktree_starts_at_the_callers_commit_from_a_subfolder_of_another_check
     // Git may spell the repository unlike the saved list: the directory is what counts.
     let link = f.scratch.0.join("link");
     link_folder(&f.root, &link);
-    let asked = host_path(&folder).as_str().to_owned();
+    let asked = host_path(&f.root).as_str().to_owned();
     let spelled = format!("{}\n", link.join(".git").display()).into_bytes();
     f.break_git(move |request| {
-        (has_words(request, &["-C", &asked]) && has_words(request, &["--git-common-dir"])).then(
-            || {
-                Ok(ExecOutput {
-                    code: Some(0),
-                    stdout: spelled.clone(),
-                    stderr: Vec::new(),
-                    truncated: false,
-                    stopped_at_cap: false,
-                    post_pin_error: None,
-                })
-            },
-        )
+        (has_words(request, &["-C", &asked])
+            && has_words(request, &["--git-common-dir"])
+            && !has_words(request, &["--absolute-git-dir"]))
+        .then(|| {
+            Ok(ExecOutput {
+                code: Some(0),
+                stdout: spelled.clone(),
+                stderr: Vec::new(),
+                truncated: false,
+                stopped_at_cap: false,
+                post_pin_error: None,
+            })
+        })
     });
     let again = create_in(&f.projects, &folder, Some("linked")).unwrap();
     assert_eq!(again.project, made.project);
+    f.mend_git();
+
+    // A working folder keeps the letter case it was entered in.
+    #[cfg(windows)]
+    {
+        let shouted = folder.to_str().unwrap().to_ascii_uppercase();
+        let again = create_in(&f.projects, Path::new(&shouted), Some("shouted")).unwrap();
+        assert_eq!((again.project, again.base), (made.project, made.base));
+    }
 }
 
 /// Another path to `target`: a junction on Windows, which needs no extra rights.
@@ -2895,8 +2905,7 @@ fn agent_worktree_without_work_is_removed_with_its_branch() {
     let held = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = Arc::clone(&held);
     f.break_git(move |request| {
-        if has_words(request, &["worktree", "remove"]) || has_words(request, &["update-ref", "-d"])
-        {
+        if has_words(request, &["worktree", "remove"]) || has_words(request, &["update-ref"]) {
             let file = std::fs::OpenOptions::new().write(true).open(&lock).unwrap();
             seen.lock().unwrap().push(file.try_lock().is_err());
         }
@@ -3110,7 +3119,7 @@ fn agent_worktree_branch_git_does_not_delete_is_reported() {
 
     let lost = f.create("lost");
     f.break_git(|request| {
-        has_words(request, &["update-ref", "-d"]).then(|| Err(ExecError::Unresolved("lost".into())))
+        has_words(request, &["update-ref"]).then(|| Err(ExecError::Unresolved("lost".into())))
     });
     left(&lost);
     f.mend_git();
@@ -3150,4 +3159,246 @@ fn agent_worktree_second_end_keeps_what_took_the_path() {
 
     let end = f.finish(&second);
     assert!(matches!(end, AgentWorktreeEnd::Removed), "{end:?}");
+}
+
+/// A clone of the project one commit behind it, with a `side` branch: every commit it
+/// names is also in the project.
+fn older_clone(f: &AgentFixture) -> std::path::PathBuf {
+    run_test_git(&f.root, &["commit", "--allow-empty", "-m", "newer"]);
+    let clone = f.scratch.0.join("clone");
+    run_test_git(&f.root, &["clone", "--quiet", ".", clone.to_str().unwrap()]);
+    run_test_git(&clone, &["reset", "--quiet", "--hard", "HEAD~1"]);
+    run_test_git(&clone, &["branch", "side"]);
+    clone
+}
+
+/// Puts other contents in a file of Git's. A `.git` file is hidden on Windows, and a
+/// hidden file cannot be overwritten in place.
+fn replace_file(path: &Path, contents: &str) {
+    std::fs::remove_file(path).unwrap();
+    std::fs::write(path, contents).unwrap();
+}
+
+fn unlink_folder(link: &Path) {
+    #[cfg(unix)]
+    std::fs::remove_file(link).unwrap();
+    #[cfg(windows)]
+    std::fs::remove_dir(link).unwrap();
+}
+
+#[test]
+fn agent_worktree_takes_its_commit_only_from_the_callers_own_repository() {
+    let f = AgentFixture::new("agent-worktree-caller");
+    let clone = older_clone(&f);
+    let other = f.scratch.0.join("other");
+    run_test_git(
+        &f.root,
+        &["worktree", "add", "-b", "side", other.to_str().unwrap()],
+    );
+    let head = git_text(&other, &["rev-parse", "HEAD"]);
+    let link = f.scratch.0.join("via");
+    link_folder(&other, &link);
+
+    // The caller's folder leads elsewhere when the commit is read, or when Git adds.
+    for at in ["HEAD^{commit}", "add"] {
+        let (link_now, elsewhere) = (link.clone(), clone.clone());
+        f.break_git(move |request| {
+            if has_words(request, &[at]) {
+                unlink_folder(&link_now);
+                link_folder(&elsewhere, &link_now);
+            }
+            None
+        });
+        let refused = create_in(&f.projects, &link, Some("moved"));
+        assert!(refused.is_err(), "{at}: {refused:?}");
+        unlink_folder(&link);
+        link_folder(&other, &link);
+    }
+
+    // The checkout names the clone only while the commit is read.
+    let admin = git_text(&other, &["rev-parse", "--absolute-git-dir"]);
+    let commondir = Path::new(&admin).join("commondir");
+    let original = std::fs::read_to_string(&commondir).unwrap();
+    let (file, restored) = (commondir.clone(), original.clone());
+    let elsewhere = format!("{}\n", clone.join(".git").display());
+    f.break_git(move |request| {
+        if has_words(request, &["HEAD^{commit}"]) {
+            replace_file(&file, &elsewhere);
+        } else if has_words(request, &["worktree", "add"]) {
+            replace_file(&file, &restored);
+        }
+        None
+    });
+    let refused = create_in(&f.projects, &other, Some("borrowed"));
+    assert!(refused.is_err(), "{refused:?}");
+    replace_file(&commondir, &original);
+    f.mend_git();
+    assert_eq!(f.task_branches(), "");
+
+    // A repository that appears inside the caller's folder is not the one that was chosen.
+    let folder = other.join("sub");
+    std::fs::create_dir(&folder).unwrap();
+    let (inside, source) = (folder.clone(), clone.clone());
+    f.break_git(move |request| {
+        if has_words(request, &["HEAD^{commit}"]) {
+            git_now(
+                &source,
+                &["clone", "--quiet", ".", inside.to_str().unwrap()],
+            );
+        }
+        None
+    });
+    let made = create_in(&f.projects, &folder, Some("nested")).unwrap();
+    assert_eq!(made.base, head);
+}
+
+#[test]
+fn agent_worktree_is_added_only_to_the_callers_repository() {
+    let f = AgentFixture::new("agent-worktree-target");
+    let clone = older_clone(&f);
+    run_test_git(&clone, &["reset", "--quiet", "--hard", "origin/main"]);
+    // The one saved project is a linked checkout, so a file says where its repository is.
+    let linked = f.scratch.0.join("linked");
+    run_test_git(
+        &f.root,
+        &["worktree", "add", "-b", "linked", linked.to_str().unwrap()],
+    );
+    let saved = call(&f.app, "projects_list", json!({})).unwrap();
+    for project in saved.as_array().unwrap() {
+        if project["id"] != "home" {
+            call(&f.app, "project_remove", json!({"id": project["id"]})).unwrap();
+        }
+    }
+    call(&f.app, "project_add", json!({"input":{"path": linked}})).unwrap();
+    let admin = git_text(&linked, &["rev-parse", "--absolute-git-dir"]);
+    let elsewhere = clone.join(".git").display().to_string();
+    let changes = [
+        (linked.join(".git"), format!("gitdir: {elsewhere}\n")),
+        (
+            Path::new(&admin).join("commondir"),
+            format!("{elsewhere}\n"),
+        ),
+    ];
+    let linkage: Vec<_> = changes
+        .iter()
+        .map(|(file, _)| std::fs::read_to_string(file).unwrap())
+        .collect();
+    let root = host_path(&linked).as_str().to_owned();
+
+    // Before the project's repository is read again, and as Git adds the checkout.
+    for (at, change) in [("--absolute-git-dir", 0), ("add", 0), ("add", 1)] {
+        let (file, contents) = changes[change].clone();
+        let root = root.clone();
+        let mut written = false;
+        f.break_git(move |request| {
+            let here = at == "add" || has_words(request, &["-C", &root]);
+            // Once: writing the file again would itself break the pin on it.
+            if !written && here && has_words(request, &[at]) {
+                replace_file(&file, &contents);
+                written = true;
+            }
+            None
+        });
+        let refused = create_in(&f.projects, &f.root, Some("cart"));
+        assert!(refused.is_err(), "{at} {change}: {refused:?}");
+        replace_file(&changes[change].0, &linkage[change]);
+        assert_eq!(
+            git_text(&clone, &["branch", "--list", "task/cart"]),
+            "",
+            "{at} {change}"
+        );
+    }
+    f.mend_git();
+    create_in(&f.projects, &f.root, Some("cart")).unwrap();
+}
+
+#[test]
+fn agent_worktree_never_writes_through_a_symbolic_task_branch() {
+    let f = AgentFixture::new("agent-worktree-symbolic");
+    let main = git_text(&f.root, &["rev-parse", "refs/heads/main"]);
+    let symbolic = |root: &Path, name: &str, target: &str| {
+        git_now(
+            root,
+            &["symbolic-ref", &format!("refs/heads/task/{name}"), target],
+        );
+    };
+
+    symbolic(&f.root, "dangling", "refs/heads/victim");
+    let refused = create_in(&f.projects, &f.root, Some("dangling")).unwrap_err();
+    assert!(
+        matches!(refused, TaskWorktreeError::BranchExists),
+        "{refused:?}"
+    );
+    assert_eq!(git_text(&f.root, &["branch", "--list", "victim"]), "");
+
+    // The branch becomes another name for `main` after the checks, while Git removes.
+    let made = f.create("cart");
+    let root = f.root.clone();
+    f.break_git(move |request| {
+        if has_words(request, &["worktree", "remove"]) {
+            symbolic(&root, "cart", "refs/heads/main");
+        }
+        None
+    });
+    let end = f.finish(&made);
+    assert!(
+        matches!(&end, AgentWorktreeEnd::BranchLeft { branch, .. } if branch == "task/cart"),
+        "{end:?}"
+    );
+    assert_eq!(git_text(&f.root, &["rev-parse", "refs/heads/main"]), main);
+    assert_eq!(
+        git_text(&f.root, &["symbolic-ref", "refs/heads/task/cart"]),
+        "refs/heads/main"
+    );
+
+    // Later still, as Git deletes: only the name goes.
+    let made = f.create("late");
+    let root = f.root.clone();
+    f.break_git(move |request| {
+        if has_words(request, &["update-ref"]) {
+            symbolic(&root, "late", "refs/heads/main");
+        }
+        None
+    });
+    f.finish(&made);
+    assert_eq!(git_text(&f.root, &["rev-parse", "refs/heads/main"]), main);
+}
+
+/// Git for Windows deletes through a junction, and its status shows none of these.
+#[cfg(windows)]
+#[test]
+fn agent_worktree_with_a_junction_is_kept() {
+    let f = AgentFixture::new("agent-worktree-junction");
+    std::fs::create_dir(f.root.join("src")).unwrap();
+    std::fs::write(f.root.join("src").join("lib.txt"), b"tracked").unwrap();
+    run_test_git(&f.root, &["add", "src/lib.txt"]);
+    run_test_git(&f.root, &["commit", "-m", "src"]);
+    let copy = f.scratch.0.join("copy");
+    std::fs::create_dir(&copy).unwrap();
+    std::fs::write(copy.join("lib.txt"), b"tracked").unwrap();
+    let empty = f.scratch.0.join("empty");
+    std::fs::create_dir_all(empty.join("deeper")).unwrap();
+
+    let over = f.create("over");
+    let path = Path::new(over.tree.path.as_str()).join("src");
+    std::fs::remove_dir_all(&path).unwrap();
+    link_folder(&copy, &path);
+    let beside = f.create("beside");
+    let path = Path::new(beside.tree.path.as_str()).join("src");
+    link_folder(&empty, &path.join("cache"));
+
+    // Git removes its own directory for the checkout the same way.
+    let admin = f.create("admin");
+    let git_dir = git_text(
+        Path::new(admin.tree.path.as_str()),
+        &["rev-parse", "--absolute-git-dir"],
+    );
+    link_folder(&empty, &Path::new(&git_dir).join("cache"));
+
+    for made in [&over, &beside, &admin] {
+        let why = f.assert_kept(made, f.finish(made));
+        assert!(why.to_string().contains("link"), "{why:?}");
+    }
+    assert!(copy.join("lib.txt").is_file());
+    assert!(empty.join("deeper").is_dir());
 }
