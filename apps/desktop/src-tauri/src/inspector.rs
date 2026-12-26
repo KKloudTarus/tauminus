@@ -1838,7 +1838,6 @@ mod tests {
             let opened = tauminus_store::state::SqliteStateStore::open(&config).unwrap();
             let db = StateDb {
                 store: Ok(Arc::new(opened.store)),
-                notice: None,
             };
             branches_set(
                 "p",
@@ -1881,7 +1880,6 @@ mod tests {
         let opened = tauminus_store::state::SqliteStateStore::open(&config).unwrap();
         let db = StateDb {
             store: Ok(Arc::new(opened.store)),
-            notice: None,
         };
         assert_eq!(
             branches_get("p", scope.root.as_str(), "B", &scope, &db)
@@ -1909,7 +1907,6 @@ mod tests {
         let opened = tauminus_store::state::SqliteStateStore::open(&config).unwrap();
         let db = StateDb {
             store: Ok(Arc::new(opened.store)),
-            notice: None,
         };
         let snapshot = branches_get("count", root, context, &scope, &db)
             .await
@@ -1957,7 +1954,6 @@ mod tests {
         let reopened = tauminus_store::state::SqliteStateStore::open(&config).unwrap();
         let db = StateDb {
             store: Ok(Arc::new(reopened.store)),
-            notice: None,
         };
         assert_eq!(
             branches_get("count", root, context, &scope, &db)

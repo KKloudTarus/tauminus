@@ -468,6 +468,25 @@ export const commands = {
 	recentProjects: () => typedError<string[], CommandError>(__TAURI_INVOKE("recent_projects")),
 	/**  Puts a project first among the recent ones. Home is not kept. */
 	recentProjectNote: (project: string) => typedError<null, CommandError>(__TAURI_INVOKE("recent_project_note", { project })),
+	/**
+	 *  What to tell the user about `state.db`, or nothing. A file set aside is
+	 *  reported at each start until the notice is dismissed.
+	 */
+	stateNotice: () => typedError<
+/**  The file was set aside and an empty one is in use. */
+{ kind: "setAside"; folder: string; files: string[] } | 
+/**  The file could not be opened, so this run saves no device state. */
+{ kind: "unavailable"; folder: string; reason: string; canStartEmpty: boolean } | 
+/**  The user started empty; the next start opens the new file. */
+{ kind: "restartNeeded" } | null, CommandError>(__TAURI_INVOKE("state_notice")),
+	/**  Stops reporting the file that was set aside. The file stays. */
+	stateNoticeDismiss: () => typedError<null, CommandError>(__TAURI_INVOKE("state_notice_dismiss")),
+	/**
+	 *  Sets the unusable file aside and makes an empty one, on the user's
+	 *  choice. The next start opens it: everything built over the store at
+	 *  launch already runs without one.
+	 */
+	stateStartEmpty: () => typedError<null, CommandError>(__TAURI_INVOKE("state_start_empty")),
 	/**  The sets every session gets, in precedence order. */
 	triggerDefaultsSave: (ids: string[]) => typedError<TriggerSetView[], CommandError>(__TAURI_INVOKE("trigger_defaults_save", { ids })),
 	/**
@@ -4288,6 +4307,14 @@ export type StartupView = {
 	text: string,
 	skipped: SkippedView[],
 };
+
+export type StateNoticeView = 
+/**  The file was set aside and an empty one is in use. */
+{ kind: "setAside"; folder: string; files: string[] } | 
+/**  The file could not be opened, so this run saves no device state. */
+{ kind: "unavailable"; folder: string; reason: string; canStartEmpty: boolean } | 
+/**  The user started empty; the next start opens the new file. */
+{ kind: "restartNeeded" };
 
 /**
  *  The strongest status source a launch has. With `process` alone the

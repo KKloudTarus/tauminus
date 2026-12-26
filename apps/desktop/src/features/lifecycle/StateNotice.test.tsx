@@ -1,0 +1,152 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import "@/app/styles.css";
+
+import { expect, it, vi } from "vitest";
+import { page, userEvent } from "vitest/browser";
+import { render } from "vitest-browser-react";
+
+import { fakeStateNotice } from "@/ipc/fake-state-notice.ts";
+import type { StateNoticeView } from "@/ipc/index.ts";
+
+import { StateNotice } from "./StateNotice.tsx";
+
+const FOLDER = "C:\\Users\\me\\AppData\\Roaming\\tauminus";
+const SET_ASIDE: Extract<StateNoticeView, { kind: "setAside" }> = {
+  kind: "setAside",
+  folder: FOLDER,
+  files: ["state.db.broken-20261225", "state.db.broken-20261225-wal"],
+};
+const UNAVAILABLE: Extract<StateNoticeView, { kind: "unavailable" }> = {
+  kind: "unavailable",
+  folder: FOLDER,
+  reason: "the damaged workspace file could not be set aside: access denied",
+  canStartEmpty: true,
+};
+
+const dialog = () => page.getByRole("dialog");
+
+it("shows nothing after a healthy start", async () => {
+  const client = fakeStateNotice(null);
+  const read = vi.spyOn(client, "read");
+  await render(<StateNotice client={client} onQuit={() => {}} />);
+  await vi.waitFor(() => expect(read).toHaveBeenCalled());
+  await expect.element(dialog()).not.toBeInTheDocument();
+});
+
+it("says a damaged file was kept and where, and does not come back once dismissed", async () => {
+  const client = fakeStateNotice(SET_ASIDE);
+  const first = await render(<StateNotice client={client} onQuit={() => {}} />);
+  await expect.element(dialog().getByText(/Nothing was deleted/)).toBeVisible();
+  await expect.element(dialog().getByText(FOLDER)).toBeVisible();
+  await expect
+    .element(dialog().getByRole("list", { name: "Files kept" }))
+    .toHaveTextContent(SET_ASIDE.files.join(""));
+
+  await dialog().getByRole("button", { name: "Don't show again" }).click();
+  await expect.element(dialog()).not.toBeInTheDocument();
+  await first.unmount();
+
+  await render(<StateNotice client={client} onQuit={() => {}} />);
+  await expect.element(dialog()).not.toBeInTheDocument();
+  expect(await client.read()).toBeNull();
+});
+
+it("keeps the notice for the next start when it is only closed", async () => {
+  const client = fakeStateNotice(SET_ASIDE);
+  await render(<StateNotice client={client} onQuit={() => {}} />);
+  await expect.element(dialog()).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(dialog()).not.toBeInTheDocument();
+  expect(await client.read()).toEqual(SET_ASIDE);
+});
+
+it("stays open with the reason when the dismissal is not saved", async () => {
+  const client = fakeStateNotice(SET_ASIDE);
+  vi.spyOn(client, "dismiss").mockRejectedValueOnce(new Error("the disk is full"));
+  await render(<StateNotice client={client} onQuit={() => {}} />);
+  await dialog().getByRole("button", { name: "Don't show again" }).click();
+  await expect.element(dialog().getByRole("alert")).toHaveTextContent("the disk is full");
+});
+
+it("says why a file could not be set aside, starts empty when asked and then asks to quit", async () => {
+  const client = fakeStateNotice(UNAVAILABLE);
+  const onQuit = vi.fn<() => void>();
+  await render(<StateNotice client={client} onQuit={onQuit} />);
+  await expect.element(dialog().getByText(`Reason: ${UNAVAILABLE.reason}`)).toBeVisible();
+  await expect.element(dialog().getByText(FOLDER)).toBeVisible();
+
+  await dialog().getByRole("button", { name: "Start empty" }).click();
+  await expect.element(dialog().getByText(/Quit Tauminus and open it again/)).toBeVisible();
+  await dialog().getByRole("button", { name: "Quit Tauminus" }).click();
+  expect(onQuit).toHaveBeenCalledOnce();
+  await expect.element(dialog()).not.toBeInTheDocument();
+});
+
+it("shows why starting empty failed and lets the user try again", async () => {
+  const client = fakeStateNotice(UNAVAILABLE);
+  vi.spyOn(client, "startEmpty").mockRejectedValueOnce(new Error("access denied again"));
+  await render(<StateNotice client={client} onQuit={() => {}} />);
+  await dialog().getByRole("button", { name: "Start empty" }).click();
+  await expect.element(dialog().getByRole("alert")).toHaveTextContent("access denied again");
+  await dialog().getByRole("button", { name: "Start empty" }).click();
+  await expect.element(dialog().getByText(/Quit Tauminus and open it again/)).toBeVisible();
+});
+
+it("offers no fresh start for a file that is only in use", async () => {
+  const client = fakeStateNotice({ ...UNAVAILABLE, canStartEmpty: false });
+  await render(<StateNotice client={client} onQuit={() => {}} />);
+  await expect.element(dialog().getByText(/tries again/)).toBeVisible();
+  await expect
+    .element(dialog().getByRole("button", { name: "Start empty" }))
+    .not.toBeInTheDocument();
+});
+
+it("stays open while it starts empty, so a failure is not lost", async () => {
+  const client = fakeStateNotice(UNAVAILABLE);
+  let fail!: (reason: Error) => void;
+  const pending = new Promise<void>((_, reject) => {
+    fail = reject;
+  });
+  vi.spyOn(client, "startEmpty").mockReturnValueOnce(pending);
+  await render(<StateNotice client={client} onQuit={() => {}} />);
+  await dialog().getByRole("button", { name: "Start empty" }).click();
+  await expect
+    .element(dialog().getByRole("button", { name: "Continue without saving" }))
+    .toBeDisabled();
+  await userEvent.keyboard("{Escape}");
+  fail(new Error("access denied"));
+  await expect.element(dialog().getByRole("alert")).toHaveTextContent("access denied");
+});
+
+it("says when the notice could not be read and reads it again on request", async () => {
+  const client = fakeStateNotice(SET_ASIDE);
+  vi.spyOn(client, "read")
+    .mockRejectedValueOnce(new Error("the record is not readable"))
+    .mockRejectedValueOnce(new Error("still not readable"));
+  await render(<StateNotice client={client} onQuit={() => {}} />);
+  await expect.element(dialog().getByRole("alert")).toHaveTextContent("the record is not readable");
+  await dialog().getByRole("button", { name: "Try again" }).click();
+  await expect.element(dialog().getByRole("alert")).toHaveTextContent("still not readable");
+  await dialog().getByRole("button", { name: "Try again" }).click();
+  await expect.element(dialog().getByText(FOLDER)).toBeVisible();
+});
+
+it("keeps a pending notice retry open until its result can be shown", async () => {
+  const client = fakeStateNotice(SET_ASIDE);
+  let fail!: (reason: Error) => void;
+  const pending = new Promise<StateNoticeView | null>((_, reject) => {
+    fail = reject;
+  });
+  vi.spyOn(client, "read")
+    .mockRejectedValueOnce(new Error("the record is not readable"))
+    .mockReturnValueOnce(pending);
+  await render(<StateNotice client={client} onQuit={() => {}} />);
+  await dialog().getByRole("button", { name: "Try again" }).click();
+  await expect.element(dialog().getByRole("button", { name: "Try again" })).toBeDisabled();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(dialog()).toBeVisible();
+  fail(new Error("still not readable"));
+  await expect.element(dialog().getByRole("alert")).toHaveTextContent("still not readable");
+});

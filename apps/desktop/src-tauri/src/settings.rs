@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use specta::datatype::DataType;
 use tauminus_app::settings::{LegacyEntry, SettingEntry, SettingsBook, SettingsBookError};
-use tauminus_app::state::{QuarantineNotice, StateStore};
+use tauminus_app::state::StateStore;
 use tauminus_app::{Files, vault::Vault};
 use tauminus_domain::HostId;
 use tauminus_domain::settings::{
@@ -34,16 +34,10 @@ pub(crate) enum Settings {
 }
 
 /// `state.db`, opened once for every consumer: the store when it opened, or
-/// why it did not, and the quarantine notice that a finished quarantine
-/// leaves for the window to show (ADR 0042). Settings use the store; the
-/// notice waits for the code that shows it.
-#[allow(
-    dead_code,
-    reason = "read by the workspace restore that shares the store and shows the notice"
-)]
+/// why it did not (ADR 0042). `state_notice` tells the user when a damaged
+/// file was set aside.
 pub(crate) struct StateDb {
     pub(crate) store: Result<Arc<dyn StateStore>, String>,
-    pub(crate) notice: Option<QuarantineNotice>,
 }
 
 impl Settings {

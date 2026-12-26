@@ -25,6 +25,7 @@ import type { LayoutClient } from "./layout.ts";
 import type { LifecycleClient } from "./lifecycle.ts";
 import type { RecentsClient } from "./recents.ts";
 import type { SnippetsClient } from "./snippets.ts";
+import type { StateNoticeClient } from "./state-notice.ts";
 import type { TriggersClient } from "./triggers.ts";
 import type { CommandOutputsClient } from "./command-outputs.ts";
 import type { HistoryClient } from "./history.ts";
@@ -167,6 +168,7 @@ export {
   installRequest,
 } from "./guard.ts";
 export { type RecentsClient } from "./recents.ts";
+export { type StateNoticeClient, type StateNoticeView } from "./state-notice.ts";
 export { type SnippetInput, type SnippetView, type SnippetsClient } from "./snippets.ts";
 export {
   type ActionSpec,
@@ -486,6 +488,14 @@ export async function recentsClient(): Promise<RecentsClient> {
     return (await import("./fake-recents.ts")).fakeRecents({ storage: sessionStorage });
   }
   return (await import("./recents.ts")).tauriRecents;
+}
+
+/** What to say when `state.db` could not be used; the `e2e` build has nothing to say. */
+export async function stateNoticeClient(): Promise<StateNoticeClient> {
+  if (import.meta.env.MODE === "e2e") {
+    return (await import("./fake-state-notice.ts")).fakeStateNotice();
+  }
+  return (await import("./state-notice.ts")).tauriStateNotice;
 }
 
 /**

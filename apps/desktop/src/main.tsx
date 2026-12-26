@@ -44,6 +44,7 @@ import {
   terminalLooks,
   settingsClient,
   snippetsClient,
+  stateNoticeClient,
   syncClient,
   triggersClient,
   clipboardGateClient,
@@ -212,9 +213,10 @@ if (import.meta.env.VITE_TAUMINUS_BENCH === "1") {
   void import("@/bench/run.ts").then(({ runBenchmark }) => runBenchmark(shell));
 }
 
+const stateNotice = await stateNoticeClient();
 createRoot(root).render(
   <StrictMode>
-    <Root shell={shell} inspector={inspector} editor={editor} />
+    <Root shell={shell} inspector={inspector} editor={editor} stateNotice={stateNotice} />
   </StrictMode>,
 );
 
