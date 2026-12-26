@@ -79,6 +79,7 @@ path = [
   "crates/tauminus-agents/tests/fixtures/**",
   "fuzz/Cargo.lock",
   "fuzz/corpus/**",
+  "ci/fixtures/terminal/*.jsonl",
 ]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 Tauminus contributors"

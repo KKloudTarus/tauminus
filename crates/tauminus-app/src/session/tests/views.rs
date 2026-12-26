@@ -609,6 +609,26 @@ async fn old_marks_are_dropped_by_whole_commands_and_still_counted() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_screen_is_read_as_text_with_no_view_and_not_after_the_end() {
+    let h = Harness::new(config());
+    let (id, remote) = h.open_ok();
+    h.sessions.page_gone();
+    settle().await;
+    output(&remote, b"$ npm test\r\n> draft").await;
+    settle().await;
+    assert_eq!(h.sessions.screen_text(id, false).unwrap(), "$ npm test");
+    assert_eq!(
+        h.sessions.screen_text(id, true).unwrap(),
+        "$ npm test\n> draft"
+    );
+    h.sessions.close(id).unwrap();
+    assert!(matches!(
+        h.sessions.screen_text(id, false),
+        Err(SessionError::NotFound(_))
+    ));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_view_without_a_checkpoint_is_told_and_may_go_on() {
     let h = Harness::new(config());
     let (id, remote) = h.open_ok();
