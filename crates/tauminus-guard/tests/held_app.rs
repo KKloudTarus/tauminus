@@ -37,7 +37,10 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, Re
 use tokio::net::UnixStream;
 
 const GUARD: &str = env!("CARGO_BIN_EXE_tauminus-guard");
-const SOON: Duration = Duration::from_secs(30);
+/// How long a test waits for what must come. A holder whose program ended with
+/// nobody there stays for 30 s (`LINGER` in `hold/server.rs`), and a busy
+/// machine adds to that.
+const SOON: Duration = Duration::from_secs(90);
 
 fn eventually<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
     let until = Instant::now() + SOON;
