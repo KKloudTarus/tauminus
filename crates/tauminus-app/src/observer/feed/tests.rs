@@ -60,56 +60,74 @@ const FRESH: Evidence = Evidence::ModeEdge { fresh: true };
 const INHERITED: Evidence = Evidence::ModeEdge { fresh: false };
 
 #[test]
-fn claims_only_a_local_pane_with_a_root() {
+fn claims_a_local_pane_with_a_root_and_follows_one_without_or_over_ssh() {
     let (hub, feed, mut queues) = passive(8);
-    // Managed, with no root (a WSL shell), and another transport.
     let managed = SessionMeta {
         agent: true,
         ..SessionMeta::local()
     };
+    let over_ssh = SessionMeta::of(SessionKind::Ssh);
+    let launched_over_ssh = SessionMeta {
+        agent: true,
+        ..over_ssh.clone()
+    };
     assert!(feed.attach(session(1), &managed, Some(ROOT)).is_none());
-    assert_eq!(hub.detector(session(1)), Some(DetectorClaim::Managed));
-    assert!(
-        feed.attach(session(2), &SessionMeta::local(), None)
-            .is_none()
-    );
-    assert_eq!(
-        hub.detector(session(2)),
-        Some(DetectorClaim::Legacy(UnsupportedReason::Remote))
-    );
-    assert!(
-        feed.attach(session(3), &SessionMeta::of(SessionKind::Ssh), Some(ROOT))
-            .is_none()
-    );
-    assert_eq!(hub.detector(session(3)), None, "not claimed");
+    assert!(feed.attach(session(2), &launched_over_ssh, None).is_none());
+    for raw in 1..=2 {
+        assert_eq!(hub.detector(session(raw)), Some(DetectorClaim::Managed));
+    }
+    for kind in [SessionKind::Telnet, SessionKind::Serial, SessionKind::Mosh] {
+        let meta = SessionMeta::of(kind);
+        assert!(feed.attach(session(3), &meta, None).is_none());
+        assert_eq!(hub.detector(session(3)), None, "{kind:?} is not claimed");
+        feed.ended(session(3), kind);
+    }
     assert!(queues.lifecycle.try_recv().is_err(), "nothing to track");
 
-    pane(&feed, &mut queues, 4);
+    // A WSL shell has no root, and an SSH stream's would not be of its host.
+    // The view keeps the path it had.
+    for (raw, meta, root) in [(4, SessionMeta::local(), None), (5, over_ssh, Some(ROOT))] {
+        assert!(feed.attach(session(raw), &meta, root).is_some());
+        assert_eq!(
+            hub.detector(session(raw)),
+            Some(DetectorClaim::Legacy(UnsupportedReason::Remote))
+        );
+        assert!(matches!(
+            queues.lifecycle.try_recv(),
+            Ok(Lifecycle::Follow { session: s, .. }) if s == session(raw)
+        ));
+    }
+
+    pane(&feed, &mut queues, 6);
     assert!(matches!(
-        hub.detector(session(4)),
+        hub.detector(session(6)),
         Some(DetectorClaim::Observer { .. })
     ));
 
-    // Every local session's end goes to the observer, which releases its
-    // claim whatever it was; another transport's has none.
-    for raw in 1..=4 {
-        feed.ended(session(raw), SessionKind::Local);
-    }
-    feed.ended(session(3), SessionKind::Ssh);
+    feed.ended(session(4), SessionKind::Local);
+    feed.ended(session(5), SessionKind::Ssh);
     let mut ended = Vec::new();
     while let Ok(item) = queues.lifecycle.try_recv() {
         ended.push(item);
     }
     assert_eq!(
         ended,
-        (1..=4)
-            .map(|raw| Lifecycle::Ended {
-                session: session(raw)
-            })
-            .collect::<Vec<_>>()
+        [4, 5].map(|raw| Lifecycle::Ended {
+            session: session(raw)
+        })
     );
 }
 
+#[test]
+fn a_followed_pane_sends_only_the_return_to_its_prompt() {
+    let (_, feed, mut queues) = passive(8);
+    let pane = feed
+        .attach(session(1), &SessionMeta::of(SessionKind::Ssh), None)
+        .unwrap();
+    pane.submitted_lines(3);
+    pane.output(b"\x1b]133;C\x07\x1b[?2004h\x1b[?1049h\x1b]133;D\x07");
+    assert_eq!(drain(&mut queues), [Ok(Evidence::PromptReturn)]);
+}
 #[test]
 fn with_the_switch_off_no_pane_is_fed() {
     let hub = hub(ObserverMode::Legacy);

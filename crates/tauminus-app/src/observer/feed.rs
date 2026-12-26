@@ -2,13 +2,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The session path's side of the producer (issue #1046, ADR 0051): what a
-//! local session tells the observer, and how it gets there without slowing
-//! the session.
+//! local or SSH session tells the observer, and how it gets there without
+//! slowing the session.
 //!
 //! [`Feed`] is set on the [`SessionManager`](crate::SessionManager) once.
-//! Each local session claims its pane in the attach path, before its handle
-//! reaches the view ([`Feed::attach`]), and a pane the observer owns gets a
-//! [`PaneFeed`]. The session calls it with what the view is shown, the
+//! Each such session claims its pane in the attach path, before its handle
+//! reaches the view ([`Feed::attach`]), and gets a [`PaneFeed`] when the
+//! observer owns the pane or follows its reports. A local pane with a probe
+//! root on a supported backend is owned. An SSH pane, and a local one with
+//! no such root (a WSL shell, or macOS), is followed by its reports alone
+//! (#1184): of its evidence only the return to the prompt is sent. Telnet,
+//! serial and Mosh panes are neither. The session calls the feed with what
+//! the view is shown, the
 //! same batches the taps hear, and with each write it accepts. It is not a
 //! reader of its own and keeps no text: two scanners whose state is a mode
 //! and a few bytes find OSC 133 marks ([`MarkScanner`]) and interactive
@@ -73,6 +78,7 @@
 //! more than reading it. Process reads, matching and IPC stay with the
 //! observer's task.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tauminus_domain::interactive_modes::{ModeScanner, Modes, Switch};
@@ -83,10 +89,11 @@ use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 
 use super::engine::Evidence;
-use super::{DetectorClaim, ObservationHub, PaneAttach};
+use super::{DetectorClaim, ObservationHub, Observations, PaneAttach};
 use crate::pane_status::PaneStatus;
 use crate::ports::{
-    ConnectionInstance, MakeReader, OutputTap, PaneBinding, ProbeRoot, RunGeneration,
+    ConnectionInstance, MakeReader, ObserverCapability, OutputTap, PaneBinding, ProbeRoot,
+    RunGeneration,
 };
 
 /// Evidence items queued for the observer, across every session.
@@ -106,6 +113,14 @@ pub enum Lifecycle {
         status: Arc<PaneStatus>,
         /// Its screen, for a reader.
         screen: Arc<ScreenSlot>,
+    },
+    /// A pane with no process to read: the observer follows its reports from
+    /// `generation`.
+    Follow {
+        session: SessionId,
+        generation: RunGeneration,
+        /// The session's OSC 7501 records.
+        status: Arc<PaneStatus>,
     },
     /// The session ended. Its claim, whatever it was, is the observer's to
     /// release.
@@ -128,8 +143,13 @@ pub enum Observed {
         interactive: bool,
         at: Instant,
     },
-    /// The session's OSC 7501 records have a change to drain.
-    Status { session: SessionId, at: Instant },
+    /// The session's OSC 7501 records have a change to drain. `painted` when
+    /// a holder's picture made it rather than new output.
+    Status {
+        session: SessionId,
+        painted: bool,
+        at: Instant,
+    },
     /// What waited in the records when a return to the prompt cleared them.
     Cleared {
         session: SessionId,
@@ -249,7 +269,7 @@ impl ScreenSlot {
     }
 }
 
-/// Claims local panes as they attach and makes their feeds.
+/// Claims local and SSH panes as they attach and makes their feeds.
 #[derive(Debug)]
 pub struct Feed {
     hub: Arc<ObservationHub>,
@@ -278,44 +298,65 @@ impl Feed {
         )
     }
 
-    /// Claims the pane of a session attaching now. Only a local session is
-    /// claimed: another transport's pane keeps the original path and has no
-    /// claim. `None` unless the observer owns the pane; a claimed session
-    /// is then reported through [`Self::ended`] all the same.
+    /// Claims the pane of a session attaching now: a local or SSH one, since
+    /// another transport may not have a terminal program at its other end.
+    /// `None` unless the observer owns the pane or follows its reports; a
+    /// claimed session is then reported through [`Self::ended`] all the same.
     pub fn attach(
         &self,
         session: SessionId,
         meta: &SessionMeta,
         root: Option<ProbeRoot>,
     ) -> Option<Arc<PaneFeed>> {
-        if meta.kind != SessionKind::Local {
+        if !matches!(meta.kind, SessionKind::Local | SessionKind::Ssh) {
             return None;
         }
-        let claim = self.hub.claim(PaneAttach {
-            binding: PaneBinding {
-                host: HostRef::Local,
-                instance: ConnectionInstance::LOCAL,
-                session,
-                pane: None,
-            },
-            root,
-            managed: meta.agent,
-        });
-        let (DetectorClaim::Observer { generation }, Some(root)) = (claim, root) else {
-            return None;
+        let host = match meta.saved_host() {
+            Some(id) if meta.kind == SessionKind::Ssh => HostRef::Saved(id.clone()),
+            _ => HostRef::Local,
         };
+        let binding = PaneBinding {
+            host,
+            instance: ConnectionInstance::LOCAL,
+            session,
+            pane: None,
+        };
+        // A root of an SSH stream would be a process of this computer's.
+        let root = root.filter(|_| {
+            meta.kind == SessionKind::Local
+                && self.hub.capability(&HostRef::Local) == ObserverCapability::Supported
+        });
         let status = Arc::<PaneStatus>::default();
         let screen = Arc::<ScreenSlot>::default();
-        let _ = self.lifecycle.send(Lifecycle::Track {
-            session,
-            root,
-            generation,
-            at: Instant::now(),
-            status: Arc::clone(&status),
-            screen: Arc::clone(&screen),
-        });
+        let track = match root {
+            Some(root) => {
+                let claim = self.hub.claim(PaneAttach {
+                    binding,
+                    root: Some(root),
+                    managed: meta.agent,
+                });
+                let DetectorClaim::Observer { generation } = claim else {
+                    return None;
+                };
+                Lifecycle::Track {
+                    session,
+                    root,
+                    generation,
+                    at: Instant::now(),
+                    status: Arc::clone(&status),
+                    screen: Arc::clone(&screen),
+                }
+            }
+            None => Lifecycle::Follow {
+                session,
+                generation: self.hub.claim_reports(binding, meta.agent)?,
+                status: Arc::clone(&status),
+            },
+        };
+        let _ = self.lifecycle.send(track);
         Some(Arc::new(PaneFeed {
             session,
+            reports_only: root.is_none(),
             screen,
             status,
             evidence: self.evidence.clone(),
@@ -326,12 +367,11 @@ impl Feed {
 
     /// A session attached while the feed was set ended.
     pub fn ended(&self, session: SessionId, kind: SessionKind) {
-        if kind == SessionKind::Local {
+        if matches!(kind, SessionKind::Local | SessionKind::Ssh) {
             let _ = self.lifecycle.send(Lifecycle::Ended { session });
         }
     }
 }
-
 /// The most [`Evidence::Submit`] one write sends: more lines than this typed
 /// ahead in one write are counted as this many.
 pub const MAX_SUBMITS: usize = 8;
@@ -451,6 +491,8 @@ fn switch_evidence(state: &mut PaneState, switch: Switch, batch: &mut Vec<Pendin
 #[derive(Debug)]
 pub struct PaneFeed {
     session: SessionId,
+    /// No process of the pane is read: its reports are followed.
+    reports_only: bool,
     status: Arc<PaneStatus>,
     screen: Arc<ScreenSlot>,
     evidence: mpsc::Sender<Observed>,
@@ -606,9 +648,12 @@ impl PaneFeed {
         for evidence in kept {
             self.send(state, evidence, at);
         }
-        if changed {
+        // A followed pane has one notice on its way at most, so a flood of
+        // its reports leaves the queue to the others.
+        if changed && !(self.reports_only && self.status.noticed.swap(true, Ordering::AcqRel)) {
             let item = Observed::Status {
                 session: self.session,
+                painted: false,
                 at,
             };
             self.queue(state, item, at);
@@ -626,6 +671,8 @@ impl PaneFeed {
             records.reset();
             changes
         };
+        // What the next command reports gets a notice behind this return.
+        self.status.noticed.store(false, Ordering::Release);
         if !changes.is_empty() {
             self.resynced(state, at);
             let _ = self.offer(Observed::Cleared {
@@ -642,6 +689,7 @@ impl PaneFeed {
     pub fn reported(&self) {
         let item = Observed::Status {
             session: self.session,
+            painted: true,
             at: Instant::now(),
         };
         if let Some(item) = self.try_offer(item) {
@@ -677,6 +725,10 @@ impl PaneFeed {
     }
 
     fn send(&self, state: &mut PaneState, evidence: Evidence, at: Instant) {
+        // With no process to read, only the return to the prompt matters.
+        if self.reports_only && evidence != Evidence::PromptReturn {
+            return;
+        }
         // The resync stands for the evidence it replaced, this item
         // included: the running command's modes are what it reports.
         let edge = matches!(evidence, Evidence::ModeEdge { .. });
