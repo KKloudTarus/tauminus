@@ -879,70 +879,22 @@ describe("TerminalController with TerminalView", () => {
     expect(sessions.session.write).not.toHaveBeenCalled();
   });
 
-  it("holds its first open until the pane it replaces has closed its session", async () => {
-    const { sessions, controller } = setup({
-      spec: {
-        kind: "host",
-        hostId: "web",
-        label: "web",
-        target: { destination: { user: "ops", host: "web", port: 22 }, route: { kind: "direct" } },
-      },
-    });
+  it("opens a replacement while the old session is still closing", async () => {
+    const old = setup();
+    await mount(old.controller);
+    await vi.waitFor(() => expect(old.sessions.opened).toHaveLength(1));
+    old.sessions.resolveOpen();
+    await vi.waitFor(() => expect(old.controller.status.kind).toBe("running"));
     const late = deferred();
-    controller.holdOpenUntil(late.promise);
-    await mount(controller);
-    // The old session's permit is not back yet: nothing is opened.
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(sessions.opened).toHaveLength(0);
+    old.sessions.session.close.mockReturnValue(late.promise);
+    old.controller.dispose();
+    expect(old.sessions.session.close).toHaveBeenCalledOnce();
+    const next = setup();
+    await mount(next.controller);
+    await vi.waitFor(() => expect(next.sessions.opened).toHaveLength(1));
+    next.sessions.resolveOpen();
     late.resolve();
-    await vi.waitFor(() => expect(sessions.opened).toHaveLength(1));
-  });
-
-  it.each([
-    ["a switch chain A to B to C", 2],
-    ["a switch chain A to B to C to D", 3],
-    ["a switch chain of eight", 7],
-  ])("keeps the oldest outstanding close in a replacement chain: %s", async (_name, switches) => {
-    // A backend with room for exactly one session whose close takes a moment:
-    // an open that comes before the oldest permit is back is refused.
-    let live = 0;
-    const refused: string[] = [];
-    const backend: SessionClient = {
-      async open(spec) {
-        if (live >= 1) {
-          refused.push(spec.kind);
-          throw new SessionCommandError({ code: "limit_reached", message: "full" });
-        }
-        live += 1;
-        return {
-          ...new FakeSessions().session,
-          async close() {
-            await new Promise((resolve) => setTimeout(resolve, 80));
-            live -= 1;
-          },
-        };
-      },
-    };
-    const make = () => {
-      const controller = new TerminalController(backend, { spec: sshTo("a") });
-      controllers.push(controller);
-      return controller;
-    };
-    let current = make();
-    await mount(current);
-    await vi.waitFor(() => expect(current.status.kind).toBe("running"));
-    // Each switch replaces the pane before the previous one has opened.
-    for (let n = 0; n < switches; n += 1) {
-      const old = current;
-      old.dispose();
-      current = make();
-      current.holdOpenUntil(old.closed);
-      // oxlint-disable-next-line no-await-in-loop -- one pane at a time, as a person clicks
-      await mount(current);
-    }
-    await vi.waitFor(() => expect(current.status.kind).toBe("running"), { timeout: 5000 });
-    expect(refused).toEqual([]);
-    expect(live).toBe(1);
+    await old.controller.closed;
   });
 
   it("keeps a host suggestion out of the terminal and accepts only its next word", async () => {

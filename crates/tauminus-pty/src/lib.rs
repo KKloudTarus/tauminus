@@ -26,6 +26,8 @@ mod file_stamp;
 mod foreground;
 #[cfg(unix)]
 pub mod held;
+#[cfg(unix)]
+pub use portable_pty::unix::child_file_limit;
 mod integration;
 mod local_fs;
 #[cfg(unix)]
@@ -155,47 +157,15 @@ fn spawn(
     let pair = native_pty_system()
         .openpty(pty_size(size))
         .map_err(|e| launch_error(io::Error::other(e)))?;
-    let child = pair.slave.spawn_command(command).map_err(|error| {
-        // The OS rejects a vanished cwd at spawn. Distinguish it from
-        // an unavailable executable so the pane can offer a new folder.
-        if let Some(path) = &shell.cwd
-            && let Err(source) = std::fs::read_dir(path)
-        {
-            return LaunchError::FolderUnavailable {
-                path: path.clone(),
-                source,
-            };
-        }
-        launch_error(io::Error::other(error))
-    })?;
-    // The child holds its own copy of the slave side. Closing ours lets the
-    // reader see EOF when the child exits.
-    drop(pair.slave);
-
+    // Finish fallible descriptor and thread setup before starting a child.
     let reader = pair.master.try_clone_reader().map_err(io::Error::other)?;
     let readiness = PtyReadiness::new(&*pair.master);
     let writer = pair.master.take_writer().map_err(io::Error::other)?;
     let read_ready = readiness.clone();
     let master = Arc::new(Mutex::new(pair.master));
     let guard = Arc::new(process::ProcessGuard::default());
-    #[cfg(any(windows, target_os = "linux"))]
-    let root = observable(shell)
-        .then(|| child.process_id())
-        .flatten()
-        .and_then(register_root);
-    let terminator = PtyTerminator {
-        guard: Arc::clone(&guard),
-        #[cfg(any(windows, target_os = "linux"))]
-        root,
-        killer: Mutex::new(child.clone_killer()),
-        #[cfg(unix)]
-        shell_pid: child.process_id().and_then(|pid| i32::try_from(pid).ok()),
-        #[cfg(windows)]
-        shell_pid: child.process_id(),
-        #[cfg(unix)]
-        master: Arc::clone(&master),
-    };
-
+    #[cfg(unix)]
+    let terminal = Arc::clone(&master);
     let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
     let (input_tx, input_rx) = mpsc::channel(INPUT_QUEUE);
     // Closed by the reader when it stops, so the waiter knows the PTY is
@@ -225,14 +195,55 @@ fn spawn(
                 &writer_events,
             );
         })?;
+    let (started, waiting) = std_mpsc::channel();
+    let waiting_guard = Arc::clone(&guard);
     thread::Builder::new()
         .name("pty-waiter".into())
         .spawn(move || {
-            let code = process::wait_for_exit(child, &guard);
+            let Ok(child) = waiting.recv() else { return };
+            let code = process::wait_for_exit(child, &waiting_guard);
             let _ = reader_done_rx.recv_timeout(EXIT_DRAIN);
             let _ = events_tx.blocking_send(TerminalEvent::Exited { code });
         })?;
 
+    let child = pair.slave.spawn_command(command).map_err(|error| {
+        // The OS rejects a vanished cwd at spawn. Distinguish it from
+        // an unavailable executable so the pane can offer a new folder.
+        if let Some(path) = &shell.cwd
+            && let Err(source) = std::fs::read_dir(path)
+        {
+            return LaunchError::FolderUnavailable {
+                path: path.clone(),
+                source,
+            };
+        }
+        launch_error(io::Error::other(error))
+    })?;
+    // The child holds its own copy of the slave side. Closing ours lets the
+    // reader see EOF when the child exits.
+    drop(pair.slave);
+
+    #[cfg(any(windows, target_os = "linux"))]
+    let root = observable(shell)
+        .then(|| child.process_id())
+        .flatten()
+        .and_then(register_root);
+    let terminator = PtyTerminator {
+        guard,
+        #[cfg(any(windows, target_os = "linux"))]
+        root,
+        killer: Mutex::new(child.clone_killer()),
+        #[cfg(unix)]
+        shell_pid: child.process_id().and_then(|pid| i32::try_from(pid).ok()),
+        #[cfg(windows)]
+        shell_pid: child.process_id(),
+        #[cfg(unix)]
+        master: terminal,
+    };
+
+    started
+        .send(child)
+        .expect("waiter is waiting for the child");
     Ok(TerminalStream {
         input: input_tx,
         events: events_rx,
