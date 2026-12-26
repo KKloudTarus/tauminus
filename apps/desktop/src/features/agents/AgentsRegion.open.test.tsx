@@ -32,7 +32,7 @@ import type { HostLinkClient, LinkView } from "@/ipc/host-links.ts";
 import { type PaneId, paneIds } from "@/features/workspace/layout.ts";
 import { HOME_TERMINAL } from "@/features/workspace/workspace.ts";
 import { workspaceSpecOf } from "@/features/workspace/persist.ts";
-import { activateRun } from "./run-activation.ts";
+import { activateRun, RUN_GONE } from "./run-activation.ts";
 
 const shells: Workbench[] = [];
 beforeEach(() => fakeAgents.reset());
@@ -2004,6 +2004,37 @@ describe("opening a row whose agent has no pane", () => {
     expect(tabs()).toHaveLength(count);
     expect(backend.attached).toEqual([]);
     expect(toasts).toEqual([]);
+  });
+
+  it.each([
+    ["a notice for an agent with no row", ["This agent session has ended"]],
+    ["a run that is gone", [RUN_GONE]],
+    ["a tab that is gone", []],
+    ["a project with no tab", []],
+  ] as const)("gives way to %s, though the pick finds nothing", async (newer, said) => {
+    const { app, projects, backend, key, lifecycle, toasts, tabs } = await paneless();
+    projects.setFolder({ host: null, path: "/srv/bare" });
+    const { added } = await app.projects.add({ host: null, path: "/srv/bare", name: "Bare" });
+    const gone = { hostId: null, instance: "plain:gone", runtimeId: "pty" };
+    const picks = {
+      "a notice for an agent with no row": () => lifecycle.openAgentNotice(gone),
+      "a run that is gone": () => activateRun(app, { kind: "managed", key: gone }),
+      "a tab that is gone": () => app.tabs.showTabFromPalette("gone"),
+      "a project with no tab": () => app.tabs.selectProject(added),
+    };
+    const release = backend.hold();
+    lifecycle.openAgentNotice(key);
+    await waitFor(() => expect(backend.lists).toBe(1));
+    picks[newer]();
+    await settle();
+    const count = tabs().length;
+    const shown = app.workspace.activeTab?.id;
+    release();
+    await settle();
+    expect(tabs()).toHaveLength(count);
+    expect(app.workspace.activeTab?.id).toBe(shown);
+    expect(backend.attached).toEqual([]);
+    expect(toasts).toEqual(said);
   });
 
   it.each(["older", "newer"] as const)(

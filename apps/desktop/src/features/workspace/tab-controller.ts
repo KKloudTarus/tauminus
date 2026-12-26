@@ -143,6 +143,7 @@ export class TabController {
       this.showTab(tab.id);
       return;
     }
+    this.#app.savedWorkspaces.supersede();
     this.#app.savedWorkspaces.noteRecent(project.id);
     // Its strip is empty, so no tab of another project stays shown, or
     // takes the keys meant for the shown one.
@@ -156,9 +157,9 @@ export class TabController {
    * change.
    */
   showTab(tabId: string): void {
+    this.#app.savedWorkspaces.supersede();
     this.#app.workspace.activateTab(tabId);
     if (this.#app.workspace.activeTab?.id !== tabId) return;
-    this.#app.savedWorkspaces.supersede();
     if (this.#state.pickedProject !== undefined) {
       this.#app.setState({ ...this.#state, pickedProject: undefined });
     }
