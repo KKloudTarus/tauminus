@@ -156,9 +156,9 @@ last turn** ([ADR 0037](adr/0037-agent-status-from-events.md)).
 
 - Idle does not allow input to be sent on its own: sending still needs the
   user. When unsure, the status is Unknown.
-- Cancel shows Cancelling… while it waits, records the result Cancelled only
-  on confirmation, and otherwise returns to the previous activity with the
-  reason.
+- Cancel shows Working, with Cancelling…, while it waits, records the result
+  Cancelled only on confirmation, and otherwise returns to the previous
+  activity with the reason.
 - A host with no status source still runs agents in a terminal when the CLI is
   available; the status shows Unknown.
 
@@ -175,7 +175,7 @@ last turn** ([ADR 0037](adr/0037-agent-status-from-events.md)).
 - No result means not known, never success.
 - Closing a tab is not Completed, a lost connection is not Cancelled, and a
   lost connection is not Interrupted.
-- Completed and Failed stay marked **unseen** until the user opens the
+- Every result but Cancelled stays **unseen** until the user looks at the
   session. Seen is counted per device: looking on the phone does not clear the
   mark on the desktop.
 
@@ -206,9 +206,10 @@ Sources, in order of precedence:
 - Each session records when its status last changed and when its current
   source last confirmed it. A repeat report updates the confirmation time.
   A status stays as its source reported it; a lost connection marks it stale.
-- The same words and icons appear in the Agents list, tabs, panes and
-  notifications; project rows carry no status (7.4). The Needs input count is
-  one number everywhere.
+- The words and marks of 9.2 appear in the Agents list, tabs, popovers and
+  notifications, for agents started from the app and found in a terminal;
+  project rows carry no status (7.4). The attention count is one number
+  everywhere.
 
 ### 2.4 Host status
 
@@ -651,7 +652,7 @@ rebound.
   disappears. Dragging it below a threshold switches to the rail; the toggle
   shortcut (`Ctrl+Shift+H`, `⌘⇧H` on macOS) switches between the two forms.
 - The rail: frequent hosts (tooltip with name and state), Agents (badge
-  with the Needs input count), Host tools, Settings, Add host; search stays
+  with the attention count, 9.2), Host tools, Settings, Add host; search stays
   in the window header. Each button shows its name under the icon. The
   header's sidebar button is the only control that expands it.
   Choosing a host on the rail opens a flyout with its projects and tabs.
@@ -729,7 +730,7 @@ rebound.
 - Several sessions of one agent, and several kinds of agent, in one project.
   Sessions are never merged.
 - Prompts, answers, confirmations and interrupts go straight into the agent's
-  terminal. An answer updates the session and the Needs input count.
+  terminal. An answer updates the session and the attention count.
 - Sign-in, model and execution rights follow what each CLI offers; agents are
   never assumed to be alike. Each agent has a capability matrix (launch,
   status source, structured mode, resume, pre-tool hook); a missing capability
@@ -761,33 +762,39 @@ rebound.
 ### 9.2 The Agents list
 
 - Gathers the agent sessions Tauminus opened on **every host the user has
-  access to**, not only the selected project.
-- Groups, in this order. A session sits in the first group it matches:
-  1. **Need attention:** activity Needs input, or a last result of Failed or
-     Interrupted.
-  2. **In progress:** activity Starting, Working or Cancelling….
-  3. **Completed:** activity Idle with a last result of Completed or
-     Cancelled.
-  4. **Idle:** activity Idle with no result or an Unconfirmed one.
-  5. **Unknown:** activity Unknown. It is never shown under Idle.
+  access to**, not only the selected project, and the runs found in this
+  computer's terminals
+  ([ADR 0051](adr/0051-passive-agent-observation.md)).
+- One table decides what a status looks like, and nothing else does. The first
+  row that matches wins:
 
-  Empty groups are hidden. Colour tells the groups apart on their headings:
-  the attention colour, the accent, aqua for Completed, grey for Idle and
-  violet for Unknown. On desktop the Agents header can regroup by host.
-  This preserves session identities, unseen results and each status colour.
-  The first match also applies during a device-local cancel request. An
-  outstanding Needs input, Failed or Interrupted match stays under Need
-  attention with the Cancelling… label until fresh evidence or timeout.
-  This refines the placement described in ADR 0037. The device-local
-  request, timeout, evidence and result rules are unchanged.
+  | # | When | Group and word | Tooltip |
+  |---|---|---|---|
+  | 1 | Needs input, last known | Unknown | Needs input (last known) |
+  | 2 | Needs input | Needs input | Needs input, with permission, question or sign-in when known |
+  | 3 | A cancel waits on this device | Working | Cancelling… |
+  | 4 | Starting or Working | Working | Starting, or Working |
+  | 5 | Unseen Failed or Interrupted | Needs input, word **Failed** | Failed, or Stopped unexpectedly |
+  | 6 | Unseen Completed or Unconfirmed | Done | Completed, or Finished. The CLI did not report a result |
+  | 7 | Idle | Idle | Idle |
+  | 8 | Anything else | Unknown | No status report yet, or No status rules for this CLI |
+
+  **Unseen** means there is a result, it is not Cancelled, and this device has
+  not shown it.
+- The groups show in the order Needs input, Done, Working, Idle, Unknown.
+  Empty groups are hidden. On desktop the Agents header can regroup by host.
+- Each word has its own mark and colour: Needs input a red dot; Failed a red
+  filled circle with an x; Done a teal filled circle with a check; Working a
+  yellow spinner, still when the evidence is last known or with reduced motion;
+  Idle a green ring; Unknown a grey dashed ring. The word is in the mark's name
+  for screen readers, so colour never carries it alone.
+- The **attention count** is the number of agents in the Needs input group,
+  Failed included, each once. The rail, the Agents heading, the status bar, its
+  popover and the phone layout show the same number, as "1 needs attention" or
+  "2 need attention".
 - Each row: the agent, the session or task name, the project on its host, and
-  the time of the last update. Rows repeat no status word the heading already
-  gives; a row's status icon names its exact status (Needs input, Failed or
-  Interrupted; Starting, Working or Cancelling…; Completed or Cancelled; no
-  result or Unconfirmed) to screen readers and in its tooltip, and on touch screens the word shows beside the icon. A
-  result not seen yet carries an **unseen** mark, and Needs input names its
-  kind, when the source gives one, the same way: in the icon's name and
-  tooltip, and as a word on touch screens.
+  the time of the last update. On touch screens the word shows beside the mark,
+  and Needs input names its kind, when the source gives one.
 - A desktop row shows the title and time above the project and status.
   Its accessible name and tooltip identify the agent and host. Stronger
   title weight and accessible text identify unseen results. Its menu button shows
@@ -1199,10 +1206,14 @@ Triggers cannot request YOLO or inherit local launch grants.
 
 - One place gathers running sessions, unread output, Needs input, errors and
   lost connections. From an event, go straight to its host, project and tab.
-- Notifications for agents (Needs input, Completed, Failed, Interrupted),
-  transfers and reconnects, each by setting.
+- Notifications for agents (Needs input, Done, Failed), started from the app
+  or found in a terminal, and for transfers and reconnects, each by setting.
+  Needs input and Failed go out at once; a turn that ended Completed or
+  Unconfirmed is a Done; an Interrupted one is a Failed, with its setting.
+  There is one notification for each request and each result. A click focuses
+  its pane, and does nothing when the run ended or another one holds the pane.
 - **Against noise:**
-  - Wait a short time (about 1.5 s) before reporting that an agent finished,
+  - Wait a short time (about 1.5 s) before reporting that an agent is Done,
     so an agent that flips between done and working raises nothing.
   - Rate limit per session and project (about 5 s between two notifications).
   - No notification for the pane the user is looking at on that device.
@@ -1339,7 +1350,7 @@ The device-local Agent CLIs selection is excluded from sync and import.
 | Connections & hosts | Defaults for reconnect, timeout, keepalive, jump host or proxy, inherited identity; links to a host's settings and to running preflight again. In Host scope, the host's **Tag**: `connections.tag` (text, host-only, synced) and `connections.tagColor` (one of six colours, default neutral); only a host's own values count. |
 | Agents & sessions | Agent CLIs found, executables and arguments, restore, status sources, agent modes (section 27). |
 | Files & transfers | Hidden files, open and preview behaviour, editor and auto save, conflict confirmation, default destination folder, concurrent transfers, queue history. |
-| Notifications | Needs input, completed, failed, transfer, connection; sound, OS notifications, mute, quiet mode. |
+| Notifications | Needs input, done, failed, transfer, connection; sound, OS notifications, mute, quiet mode. |
 | Keyboard shortcuts | Search commands, view and edit, conflict detection naming the clashing command, reset; keys for the app told apart from keys passed to the terminal. |
 | Security, vault & sync | Auto-lock, identities and known hosts, secret sources, sync scope and status, conflicts; links to the tools that manage them, never a second form. |
 | History & recordings | On or off, retention, keeping full command output with its days and size, storage location, export, deletion with an explicit scope, and deleting all full output. |
@@ -1431,8 +1442,8 @@ The app can update itself. It only checks agent CLIs on a host.
       of the project's tabs and panes, swipes to the previous or next tab, and
       has a New tab button that opens the launcher (7.2). The panes of the
       project are part of that sheet; there is no separate Panes screen.
-    - **Agents:** the same groups as on desktop, with a badge counting agents
-      in Needs input. **Needs input** is the first group of the list.
+    - **Agents:** the same groups as on desktop, with a badge showing the
+      attention count (9.2). **Needs input** is the first group of the list.
     - **Hosts:** hosts with their connection state, projects as cards with
       their markers and tabs; a project's menu opens its Files and Changes; Add
       host at the end. A host's settings open Settings in Host scope, and its

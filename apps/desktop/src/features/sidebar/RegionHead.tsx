@@ -24,7 +24,7 @@ export function RegionHead({
   count?: number | undefined;
   open: boolean;
   onToggle: () => void;
-  /** Shown after the count, inside the toggle: the Needs input count of Agents. */
+  /** Shown after the count, inside the toggle: the attention count of Agents. */
   badge?: ReactNode;
   /** The region's actions, at the right edge. */
   children?: ReactNode;

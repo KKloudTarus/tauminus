@@ -167,7 +167,7 @@ pub struct AgentRow {
     pub question: Option<(HostTime, tauminus_domain::osc_status::AgentQuestion)>,
     /// The stream that shows the session now, `None` while detached.
     pub attached: Option<SessionId>,
-    /// The result is Completed or Failed and this device has not shown it.
+    /// There is a result, not Cancelled, and this device has not shown it.
     pub unseen: bool,
     /// The same result against the phone layout's seen mark.
     pub phone_unseen: bool,

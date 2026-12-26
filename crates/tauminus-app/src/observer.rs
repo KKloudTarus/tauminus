@@ -26,7 +26,7 @@
 //! Rows are ephemeral and never stored.
 //!
 //! An observation id is not a managed agent key and grants nothing: a run
-//! supports focus and the explanation of its source only (ADR 0051).
+//! supports focus, a seen mark and the explanation of its source only (ADR 0051).
 //!
 //! # Generations
 //!

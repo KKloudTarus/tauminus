@@ -4,7 +4,7 @@
 // One run found in an ordinary terminal, as the Agents list shows it beside
 // the managed rows (ADR 0051). It focuses its pane and explains where it
 // comes from; it has no menu, so it offers no send, cancel, restart,
-// resume, notification or read mark.
+// resume, notification setting or read mark by hand.
 
 import { memo, useCallback, useId, useSyncExternalStore } from "react";
 

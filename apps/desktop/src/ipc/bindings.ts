@@ -1363,7 +1363,7 @@ export type AgentRowView_Deserialize = {
 	/**  When the host last confirmed the status, including a repeated report. */
 	confirmedMs: number | null,
 	attached: boolean,
-	/**  A Completed or Failed result this device has not shown. */
+	/**  A result, other than a cancel, this device has not shown. */
 	unseen: boolean,
 	/**  Present for a result the phone has not shown. */
 	phoneUnseen?: boolean | null,
@@ -1408,7 +1408,7 @@ export type AgentRowView_Serialize = {
 	/**  When the host last confirmed the status, including a repeated report. */
 	confirmedMs: number | null,
 	attached: boolean,
-	/**  A Completed or Failed result this device has not shown. */
+	/**  A result, other than a cancel, this device has not shown. */
 	unseen: boolean,
 	/**  Present for a result the phone has not shown. */
 	phoneUnseen?: boolean | null,

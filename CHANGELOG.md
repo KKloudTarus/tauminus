@@ -32,6 +32,15 @@ and this project adheres to
 
 ### Changed
 
+- One status for every agent, started from the app or typed into a terminal:
+  **Needs input**, **Failed**, **Done**, **Working**, **Idle** and **Unknown**,
+  each with its own mark and colour. A turn that ended and you have not looked
+  at is **Done**, also without a reported result, and a failed or stopped one
+  is **Failed**. The rail, the Agents heading, the status bar, its popover and
+  the phone layout show one count, "1 needs attention", and typed CLIs raise
+  notifications too. The **Interrupted** notification setting is gone: **Failed**
+  covers it
+  ([#1182](https://github.com/KKloudTarus/tauminus/issues/1182)).
 - On Windows, local terminals run in Microsoft's console host from Windows
   Terminal 1.25 (`conpty.dll` and `OpenConsole.exe`, MIT), shipped with the
   app, instead of the one built into Windows. Tauminus no longer loads a

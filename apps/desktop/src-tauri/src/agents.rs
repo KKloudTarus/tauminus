@@ -616,7 +616,7 @@ pub(crate) struct AgentRowView {
     /// When the host last confirmed the status, including a repeated report.
     pub(crate) confirmed_ms: f64,
     pub(crate) attached: bool,
-    /// A Completed or Failed result this device has not shown.
+    /// A result, other than a cancel, this device has not shown.
     pub(crate) unseen: bool,
     /// Present for a result the phone has not shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]

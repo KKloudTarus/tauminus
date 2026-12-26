@@ -695,7 +695,8 @@ export const tauriSessions: SessionClient = {
 
 /**
  * Agent runs the passive observer found in ordinary terminals (ADR 0051).
- * Read only: an observed run reaches no managed action, control or grant.
+ * An observed run reaches no managed action, control or grant; the one write
+ * is a seen mark.
  */
 export interface ObservedSessionsClient {
   /**
