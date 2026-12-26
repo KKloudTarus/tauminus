@@ -1153,6 +1153,14 @@ async fn the_screen_is_not_read_while_the_cli_reports_itself() {
 #[tokio::test(start_paused = true)]
 async fn a_one_shot_run_that_prints_a_permission_dialog_makes_no_row() {
     let typed = Typed::open(TerminalSize::new(80, 24).unwrap()).await;
+    // The fake counts a process as alive only once it was read as a
+    // candidate; without this a run bound by mistake would be refused.
+    for read in [
+        ForegroundRead::Candidate(candidate("claude-code")),
+        ForegroundRead::NoForeground,
+    ] {
+        typed.probe.set(ProbeRoot::new(1), read);
+    }
     typed
         .types(ForegroundRead::OneShot(candidate("claude-code")))
         .await;

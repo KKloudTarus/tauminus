@@ -2,14 +2,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tauminus_domain::osc_status::{StatusChange, StatusState};
 use tauminus_domain::{HostRef, SessionId, SessionKind, SessionMeta};
 
-use super::{Feed, FeedQueues, Lifecycle, MAX_SUBMITS, Observed, PaneFeed, Paste};
+use super::{Feed, FeedQueues, Lifecycle, MAX_SUBMITS, Observed, PaneFeed, Paste, ScreenSlot};
 use crate::observer::engine::Evidence;
 use crate::observer::{DetectorClaim, ObservationHub, Observations, ObserverMode};
-use crate::ports::{ObserverCapability, ProbeRoot, UnsupportedReason};
+use crate::ports::{ObserverCapability, OutputTap, ProbeRoot, UnsupportedReason};
 
 const ROOT: ProbeRoot = ProbeRoot::new(7);
 
@@ -538,4 +539,26 @@ async fn a_repaint_notice_with_no_room_goes_when_there_is_room() {
     ));
     let next = tokio::time::timeout(std::time::Duration::from_secs(5), queues.evidence.recv());
     assert!(matches!(next.await, Ok(Some(Observed::Status { .. }))));
+}
+
+/// The observer stops a reader while the session's pump is still making it.
+#[test]
+fn a_reader_made_for_a_stopped_request_is_ended() {
+    #[derive(Default)]
+    struct Tap(AtomicUsize);
+    impl OutputTap for Tap {
+        fn output(&self, _: &[u8]) {}
+        fn resize(&self, _: tauminus_domain::TerminalSize) {}
+        fn end(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let slot = ScreenSlot::default();
+    slot.read(Box::new(|_| unreachable!("the pump made it already")));
+    let (number, _make) = slot.take_wanted().unwrap();
+    slot.stop();
+    let tap = Arc::new(Tap::default());
+    slot.install(number, Arc::clone(&tap) as Arc<dyn OutputTap>);
+    assert_eq!(tap.0.load(Ordering::Relaxed), 1);
+    assert!(slot.reader().is_none());
 }

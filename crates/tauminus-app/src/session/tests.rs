@@ -5044,5 +5044,6 @@ async fn a_screen_reader_hears_every_byte_after_its_checkpoint_and_none_before()
     assert_eq!(second.ended.load(Ordering::Relaxed), 1);
     ask(&Arc::default());
     settle().await;
-    assert_eq!(lock(&from).len(), 2, "no reader after the end");
+    assert_eq!(lock(&from).len(), 2);
+    assert!(screen.take_wanted().is_none(), "no reader after the end");
 }

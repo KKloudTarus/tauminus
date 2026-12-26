@@ -852,6 +852,9 @@ async fn a_one_shot_run_has_no_reader() {
     let pane = world.attach(1);
     wait(3000).await;
     pane.submitted_lines(1);
+    // The fake counts a process as alive only once it was read as a
+    // candidate; without this a run bound by mistake would be refused.
+    world.probe.set(root(1), agent("claude-code", CLAUDE));
     let one_shot = ForegroundRead::OneShot(Candidate {
         cli: CliId::new("claude-code").unwrap(),
         process: identity(CLAUDE),
