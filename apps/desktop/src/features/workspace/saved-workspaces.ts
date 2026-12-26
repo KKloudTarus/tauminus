@@ -1127,15 +1127,15 @@ export class SavedWorkspaces {
   }
 
   /** Shows the tab of the pane that holds the agent `key`. False when no tab has it. O(P). */
-  showAgent(key: AgentKeyView): boolean {
+  showAgent(key: AgentKeyView, mayFocus: () => boolean = () => true): boolean {
     const held = this.#app.agentActivity.agentPane(key);
-    if (held) this.#showPane(held.tab.id, held.pane);
+    if (held) this.#showPane(held.tab.id, held.pane, mayFocus);
     return held !== undefined;
   }
 
-  #showPane(tabId: string, pane: PaneId): void {
-    this.#app.tabs.showTab(tabId);
-    this.#app.workspace.focusPane(pane);
+  #showPane(tabId: string, pane: PaneId, mayFocus: () => boolean): void {
+    this.#app.tabs.showTab(tabId, mayFocus);
+    this.#app.workspace.focusPane(pane, { focusTerminal: mayFocus() });
   }
 
   /** The agents being given a tab, so a second click waits for the first. */
@@ -1150,6 +1150,9 @@ export class SavedWorkspaces {
   /** The workspace's count of picks when that request was made. */
   #choicesThen = 0;
 
+  /** Whether that request's session may still take the keyboard. */
+  #mayFocus: () => boolean = () => true;
+
   /** Something else was picked to be shown: an agent still looked for gives way. */
   supersede(): void {
     this.#wanted = undefined;
@@ -1158,13 +1161,15 @@ export class SavedWorkspaces {
   /**
    * Shows the agent `key`, which no tab has, on the session it runs. Never
    * starts a process. False when it could not, with a toast that says why, or
-   * silently when a newer pick, also of a tab or pane, replaced it.
+   * silently when a newer pick, also of a tab or pane, or any input replaced it.
+   * While `mayFocus` is false the session shows without taking the keyboard.
    */
-  reopenAgent(key: AgentKeyView): Promise<boolean> {
+  reopenAgent(key: AgentKeyView, mayFocus: () => boolean = () => true): Promise<boolean> {
     // A request belongs to its layout: a pick after a switch does not join it.
     const id = `${this.#layout} ${agentKeyId(key)}`;
     this.#wanted = id;
     this.#choicesThen = this.#app.workspace.choices;
+    this.#mayFocus = mayFocus;
     let opening = this.#reopening.get(id);
     if (!opening) {
       opening = this.#reopenAgent(key, id).finally(() => this.#reopening.delete(id));
@@ -1197,7 +1202,7 @@ export class SavedWorkspaces {
       return false;
     }
     if (!wanted()) return false;
-    if (this.showAgent(key)) return true;
+    if (this.showAgent(key, this.#mayFocus)) return true;
     const id = agentKeyId(key);
     const own = list.filter((s) => s.agent && agentKeyId(s.agent.key) === id);
     const one = own.find((s) => s.end === null);
@@ -1223,7 +1228,7 @@ export class SavedWorkspaces {
     for (const tab of workspace.getSnapshot().tabs) {
       const pane = paneIds(tab.root).find((p) => workspace.terminal(p)?.keptSession === one.id);
       if (pane === undefined) continue;
-      this.#showPane(tab.id, pane);
+      this.#showPane(tab.id, pane, this.#mayFocus);
       return true;
     }
     // Another workspace may have left its pane running.
@@ -1252,7 +1257,7 @@ export class SavedWorkspaces {
       this.#app.say(opened);
       return false;
     }
-    this.#showPane(tab.id, tab.focused);
+    this.#showPane(tab.id, tab.focused, this.#mayFocus);
     return true;
   }
 

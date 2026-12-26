@@ -496,10 +496,13 @@ export class Workbench {
     return tab ? this.workspace.terminal(tab.focused) : undefined;
   }
 
-  focusActivePane(): void {
+  /** `mayFocus` is asked in that frame: something may have opened meanwhile. */
+  focusActivePane(mayFocus: () => boolean = () => true): void {
     this.workspace.noteChoice();
     // Wait a frame: a split or new tab mounts its view first.
-    requestAnimationFrame(() => this.focusShownPane());
+    requestAnimationFrame(() => {
+      if (mayFocus()) this.focusShownPane();
+    });
   }
 
   /**

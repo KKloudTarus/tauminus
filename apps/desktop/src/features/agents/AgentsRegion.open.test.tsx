@@ -2576,3 +2576,86 @@ describe("what the person does in a pane while an agent is looked for", () => {
     }
   });
 });
+
+/** The dialog holds the keyboard, before and after the late session came. */
+async function keepsFocus(dialog: () => Element | null | undefined, release: () => void) {
+  await waitFor(() => expect(dialog()?.contains(document.activeElement)).toBe(true));
+  release();
+  await settle();
+  await settle();
+  expect(dialog()?.contains(document.activeElement)).toBe(true);
+}
+
+describe("a dialog opened while an agent is looked for", () => {
+  /** A second agent that asks for something, so Needs input has a flyout to open. */
+  async function asking() {
+    const made = await paneless();
+    made.agents.report(made.agents.openPlain(startRequest), {
+      activity: "needsInput",
+      inputKind: "permission",
+    });
+    return made;
+  }
+  const trigger = () => page.getByRole("button", { name: "1 needs input", exact: true });
+  const flyout = () => page.getByRole("dialog", { name: "Needs input", exact: true });
+  const shownFlyout = () => flyout().query();
+
+  it("keeps the keyboard when the session gets a new tab", async () => {
+    const { app, backend, tabs, before } = await asking();
+    const release = backend.hold();
+    await codexRow().click();
+    await waitFor(() => expect(backend.lists).toBe(1));
+    await trigger().click();
+    await keepsFocus(shownFlyout, release);
+    expect(backend.attached).toEqual(["session-1"]);
+    expect(tabs()).toHaveLength(before + 1);
+    expect(app.workspace.activeTab?.kind).toBe("agent");
+    await expect.element(flyout()).toBeVisible();
+  });
+
+  it("keeps the keyboard when the shown pane took the session meanwhile", async () => {
+    const { app, backend } = await asking();
+    const release = backend.hold();
+    await codexRow().click();
+    await waitFor(() => expect(backend.lists).toBe(1));
+    expect(
+      app.workspace.openTemplate(
+        { kind: "pane", spec: { kind: "local", project: "home" }, session: "session-1" },
+        HOME_TERMINAL,
+      ).ok,
+    ).toBe(true);
+    const taken = app.workspace.activeTab!.focused;
+    await waitFor(() => expect(backend.attached).toEqual(["session-1"]));
+    await trigger().click();
+    await keepsFocus(shownFlyout, release);
+    expect(app.workspace.activeTab?.focused).toBe(taken);
+    await expect.element(flyout()).toBeVisible();
+  });
+
+  it("keeps the keyboard when it opens once the tab is shown, before the next frame", async () => {
+    const { app, backend } = await paneless();
+    const release = backend.hold();
+    await codexRow().click();
+    await waitFor(() => expect(backend.lists).toBe(1));
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    const button = dialog.appendChild(document.createElement("button"));
+    const stop = app.workspace.subscribe(() => {
+      if (app.workspace.activeTab?.kind !== "agent") return;
+      stop();
+      queueMicrotask(() => {
+        document.body.append(dialog);
+        button.focus();
+      });
+    });
+    try {
+      release();
+      await waitFor(() => expect(dialog.isConnected).toBe(true));
+      await settle();
+      await settle();
+      expect(dialog.contains(document.activeElement)).toBe(true);
+    } finally {
+      dialog.remove();
+    }
+  });
+});

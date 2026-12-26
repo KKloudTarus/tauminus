@@ -516,6 +516,8 @@ function TerminalPane({
   const takingFocus = useRef(false);
   useEffect(() => {
     if (!focused || pane.current?.contains(document.activeElement)) return;
+    // By itself a pane never takes the keyboard out of an open dialog or flyout.
+    if (document.activeElement?.closest('dialog, [role="dialog"]')) return;
     takingFocus.current = true;
     controller?.focus();
     takingFocus.current = false;

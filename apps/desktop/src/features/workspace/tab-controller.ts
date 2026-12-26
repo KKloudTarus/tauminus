@@ -154,16 +154,16 @@ export class TabController {
   /**
    * Shows a tab the user chose and focuses its pane. A picked project gives
    * way, also when the tab was active already and the workspace sees no
-   * change.
+   * change. `mayFocus` false leaves the keyboard where it is.
    */
-  showTab(tabId: string): void {
+  showTab(tabId: string, mayFocus?: () => boolean): void {
     this.#app.savedWorkspaces.supersede();
     this.#app.workspace.activateTab(tabId);
     if (this.#app.workspace.activeTab?.id !== tabId) return;
     if (this.#state.pickedProject !== undefined) {
       this.#app.setState({ ...this.#state, pickedProject: undefined });
     }
-    this.#app.focusActivePane();
+    this.#app.focusActivePane(mayFocus);
   }
 
   openPreview(project: Pick<ProjectView, "id" | "host">, rule?: string): void {

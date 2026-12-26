@@ -161,8 +161,8 @@ const overlays = () => Array.from(document.querySelectorAll('dialog[open], [role
  * Opens a row: shows the tab whose pane holds the agent, also when the agent
  * ended or its host is not connected, and focuses that pane. An agent with no
  * pane gets a tab on its running session. `dismiss` runs once the agent is
- * shown, unless a dialog opened while its session was looked for. `accept` is
- * asked first and may refuse.
+ * shown. A dialog opened while its session was looked for keeps the keyboard,
+ * and `dismiss` does not run. `accept` is asked first and may refuse.
  */
 export function useOpenRow(shell: Workbench, dismiss: () => void) {
   return useCallback(
@@ -173,9 +173,10 @@ export function useOpenRow(shell: Workbench, dismiss: () => void) {
         return;
       }
       const asked = new Set(overlays());
-      void shell.savedWorkspaces.reopenAgent(row.key).then((shown) => {
+      const noneNewer = () => overlays().every((one) => asked.has(one));
+      void shell.savedWorkspaces.reopenAgent(row.key, noneNewer).then((shown) => {
         // `dismiss` must not close a surface other than the one that asked.
-        if (shown && overlays().every((one) => asked.has(one))) dismiss();
+        if (shown && noneNewer()) dismiss();
       });
     },
     [dismiss, shell],
