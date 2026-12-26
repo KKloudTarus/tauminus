@@ -811,22 +811,7 @@ impl Batch<'_> {
                 AgentState::forget_screen,
             )
             .apply(Evidence::Osc7501(stamp, report.state));
-        run.state = Some(next);
-        let status = RunStatus {
-            activity: next.activity(),
-            input_kind: next.input_kind(),
-            result: next.result(),
-            result_serial: next.result_serial(),
-            source: next.source(),
-            rule: None,
-            ..run.status.clone()
-        };
-        if status == run.status {
-            return Ok(false);
-        }
-        run.status = status;
-        self.touched.insert(run.id);
-        Ok(true)
+        Ok(settle(run, next, None, &mut self.touched))
     }
 
     /// Applies what the screen rules read of the pane's run (ADR 0051):
@@ -855,21 +840,7 @@ impl Batch<'_> {
             .state
             .unwrap_or_else(|| AgentState::discovered(stamp.at))
             .apply(Evidence::Screen(stamp, report));
-        run.state = Some(next);
-        let status = RunStatus {
-            activity: next.activity(),
-            input_kind: next.input_kind(),
-            result: next.result(),
-            source: next.source(),
-            rule: rule.filter(|_| next.source() == Some(Source::Screen)),
-            ..run.status.clone()
-        };
-        if status == run.status {
-            return Ok(false);
-        }
-        run.status = status;
-        self.touched.insert(run.id);
-        Ok(true)
+        Ok(settle(run, next, rule, &mut self.touched))
     }
 
     /// This device showed the result numbered `serial` of run `id`. Only the
@@ -1124,6 +1095,32 @@ fn current<'a>(
     } else {
         Err(Rejected::StaleGeneration)
     }
+}
+
+/// Takes what the run's status machine says after new evidence. Returns
+/// whether the row changed.
+fn settle(
+    run: &mut Run,
+    next: AgentState,
+    rule: Option<RuleRef>,
+    touched: &mut BTreeSet<ObservationId>,
+) -> bool {
+    run.state = Some(next);
+    let status = RunStatus {
+        activity: next.activity(),
+        input_kind: next.input_kind(),
+        result: next.result(),
+        result_serial: next.result_serial(),
+        source: next.source(),
+        rule: rule.filter(|_| next.source() == Some(Source::Screen)),
+        ..run.status.clone()
+    };
+    if status == run.status {
+        return false;
+    }
+    run.status = status;
+    touched.insert(run.id);
+    true
 }
 
 /// Numbers and sends the net change of each touched run and badge:

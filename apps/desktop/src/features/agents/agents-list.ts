@@ -73,7 +73,21 @@ interface DisplayStatus {
 }
 
 /** The CLIs whose status a report or a rule gives; the others have none. */
-const CLIS_WITH_STATUS = new Set(["claude-code", "codex", "opencode"]);
+export const CLIS_WITH_STATUS: ReadonlySet<string> = new Set([
+  "claude-code",
+  "codex",
+  "hermes",
+  "pi",
+  "opencode",
+  "gemini-cli",
+  "cursor",
+  "copilot-cli",
+  "qwen-code",
+  "kiro-cli",
+  "amp",
+  "cline",
+  "kilo",
+]);
 
 const UNSEEN_RESULT: Partial<Record<NonNullable<AgentRowView["result"]>, DisplayStatus>> = {
   failed: { group: "attention", word: "Failed", tip: "Failed" },

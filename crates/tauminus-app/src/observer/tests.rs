@@ -4,7 +4,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use tauminus_domain::agent_status::{Activity, HostTime, InputKind, Source, TurnResult};
+use tauminus_domain::agent_status::{
+    Activity, HostTime, InputKind, ScreenReport, Source, Stamp, TurnResult,
+};
 use tauminus_domain::osc_status::{
     OscScanner, OscSignal, StatusChange, StatusRecords, StatusReport, StatusState,
 };
@@ -1674,6 +1676,30 @@ fn turn(producer: &FakeProducer, generation: RunGeneration, seq: u64, end: Statu
 fn mark(hub: &ObservationHub) -> (u64, u64, bool) {
     let row = &hub.snapshot().rows[0];
     (row.status.result_serial, row.seen_serial, row.unseen())
+}
+
+#[test]
+fn a_turn_the_screen_rules_saw_end_is_a_new_unseen_result() {
+    let producer = FakeProducer::new();
+    let hub = Arc::clone(&producer.hub);
+    let generation = producer.attach(1);
+    let id = producer.found(1, generation, "codex", 7).unwrap();
+    let screen = |seq, report| {
+        let stamp = Stamp {
+            seq,
+            at: HostTime(seq),
+        };
+        hub.batch(|b| b.screen_report(sid(1), generation, identity(7), report, stamp, None))
+    };
+    screen(1, ScreenReport::Working).unwrap();
+    assert_eq!(screen(2, ScreenReport::TurnEnded), Ok(true));
+    assert_eq!(mark(&hub), (1, 0, true));
+    hub.seen(id, 1).unwrap();
+    assert_eq!(screen(3, ScreenReport::TurnEnded), Ok(false));
+    assert_eq!(mark(&hub), (1, 1, false));
+    screen(4, ScreenReport::Working).unwrap();
+    screen(5, ScreenReport::TurnEnded).unwrap();
+    assert_eq!(mark(&hub), (2, 1, true));
 }
 
 #[test]

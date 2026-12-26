@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 
 import { describe, expect, it } from "vitest";
 
+import { AGENT_PRODUCTS } from "@/ipc/agent-products-fixture.ts";
 import { fakeStartOrder } from "@/ipc/fake-agents.ts";
 import type { AgentRowView } from "@/ipc/agents.ts";
 
@@ -13,6 +14,7 @@ import {
   attentionCountLabel,
   attentionRows,
   cancelRefusal,
+  CLIS_WITH_STATUS,
   displayStatus,
   groupByHost,
   groupRows,
@@ -147,12 +149,19 @@ describe("displayStatus", () => {
 
   it("says when no rule reads the CLI", () => {
     for (const run of [
-      row("x", { activity: "unknown", cli: "gemini-cli" }),
+      row("x", { activity: "unknown", cli: "aider" }),
       row("x", { activity: "unknown", cli: "custom" }),
       row("x", { activity: "unknown", cli: null }),
-      observed({ activity: "unknown", cli: "hermes" }),
+      observed({ activity: "unknown", cli: "goose" }),
     ])
       expect(displayStatus(run).tip).toBe("No status rules for this CLI");
+  });
+
+  it("knows every catalog product that has a status source, and no other", () => {
+    for (const products of Object.values(AGENT_PRODUCTS)) {
+      const sourced = products.filter((product) => (product.statusSources?.length ?? 0) > 0);
+      expect([...CLIS_WITH_STATUS].toSorted()).toEqual(sourced.map(({ id }) => id).toSorted());
+    }
   });
 
   it("names a row by its word, and a mark always by the word first", () => {
