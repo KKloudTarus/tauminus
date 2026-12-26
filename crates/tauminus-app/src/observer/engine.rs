@@ -125,7 +125,8 @@
 //! go to the hub as they are drained. A `clear` makes its run Unknown, and
 //! [`CLEAR_ENDS_MS`] later the run ends unless a report came meanwhile. That
 //! clock has a timer of its own, which no read holds back. A return to the
-//! prompt ends the run at once.
+//! prompt ends the run at once. While the pane's connection is down its run
+//! is stale and the clock stands still.
 //!
 //! [`ForegroundProbe::read`]: crate::ports::ForegroundProbe::read
 
@@ -173,8 +174,10 @@ struct Followed {
     generation: RunGeneration,
     /// The session's OSC 7501 records.
     status: Arc<PaneStatus>,
-    /// When the run that said `clear` ends.
+    /// When the run that said `clear` ends, while the link is up.
     ends: Option<u64>,
+    /// When the link dropped.
+    down: Option<u64>,
 }
 
 /// What the session path saw. The time comes with the call.
@@ -669,6 +672,7 @@ impl RunTracker {
             generation,
             status,
             ends: None,
+            down: None,
         };
         self.followed.insert(session, pane);
     }
@@ -706,10 +710,17 @@ impl RunTracker {
                         }
                         if report.state == tauminus_domain::osc_status::StatusState::Clear {
                             // A second `clear` does not wind the clock back.
-                            pane.ends.get_or_insert(now + CLEAR_ENDS_MS);
+                            // While the link is down it starts once it is up.
+                            let from = pane.down.unwrap_or(now);
+                            pane.ends.get_or_insert(from + CLEAR_ENDS_MS);
                         } else {
                             pane.ends = None;
                         }
+                    })
+                    // Read after the link dropped: still last known.
+                    .and_then(|()| match pane.down {
+                        Some(_) => batch.mark_stale(session, pane.generation),
+                        None => Ok(()),
                     })
             }
             StatusChange::Gap => batch.followed_gap(session, pane.generation),
@@ -717,6 +728,27 @@ impl RunTracker {
         };
         // The managed path took the pane, or it ended.
         if matches!(result, Err(Rejected::Managed | Rejected::UnknownSession)) {
+            self.followed.remove(&session);
+        }
+    }
+
+    /// A followed pane's connection was lost or is back at `now`. Lost: its
+    /// run is stale, not ended. Back: the same run, and what was left of a
+    /// `clear`'s wait.
+    pub fn link(&mut self, batch: &mut Batch<'_>, session: SessionId, up: bool, now: u64) {
+        let Some(pane) = self.followed.get_mut(&session) else {
+            return;
+        };
+        let result = if up {
+            if let Some(since) = pane.down.take() {
+                pane.ends = pane.ends.map(|ends| ends + now.saturating_sub(since));
+            }
+            batch.reports_back(session, pane.generation)
+        } else {
+            pane.down.get_or_insert(now);
+            batch.mark_stale(session, pane.generation)
+        };
+        if result.is_err() {
             self.followed.remove(&session);
         }
     }
@@ -749,7 +781,11 @@ impl RunTracker {
 
     /// When the next followed run ends by its `clear`.
     pub fn next_end(&self) -> Option<u64> {
-        self.followed.values().filter_map(|pane| pane.ends).min()
+        self.followed
+            .values()
+            .filter(|pane| pane.down.is_none())
+            .filter_map(|pane| pane.ends)
+            .min()
     }
 
     /// Ends the followed runs whose `clear` is [`CLEAR_ENDS_MS`] old.
@@ -757,7 +793,7 @@ impl RunTracker {
         let due: Vec<_> = self
             .followed
             .iter()
-            .filter(|(_, pane)| pane.ends.is_some_and(|ends| ends <= now))
+            .filter(|(_, pane)| pane.down.is_none() && pane.ends.is_some_and(|ends| ends <= now))
             .map(|(&session, _)| session)
             .collect();
         for session in due {

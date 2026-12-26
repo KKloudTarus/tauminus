@@ -2033,6 +2033,9 @@ impl Pump {
                     // What came before it is seen before it.
                     self.flush();
                     self.control.away.store(away, Ordering::Relaxed);
+                    if let Some(observed) = &self.control.observed {
+                        observed.link(!away);
+                    }
                     // A password sent meanwhile may not have arrived.
                     self.control.filled_at.store(0, Ordering::Relaxed);
                     if let Some(view) = &self.view {

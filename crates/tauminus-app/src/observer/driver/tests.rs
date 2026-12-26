@@ -1081,3 +1081,71 @@ async fn a_flood_of_reports_of_one_pane_leaves_room_for_the_others() {
     wait(10).await;
     assert_eq!(world.activity(1), Some(Activity::Working));
 }
+
+fn link(pane: &PaneFeed, up: bool) {
+    pane.link(up);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_link_keeps_the_run_stale_and_the_same_session_brings_it_back() {
+    let world = World::new();
+    let pane = follows(&world, 1);
+    says(&pane, "state=blocked:kind=permission:app=claude-code");
+    wait(10).await;
+    let row = world.row(1).unwrap();
+
+    link(&pane, false);
+    wait(600_000).await;
+    let lost = world.row(1).unwrap();
+    assert_eq!((lost.id, lost.status.stale), (row.id, true));
+    assert_eq!(lost.status.activity, Activity::NeedsInput);
+
+    link(&pane, true);
+    wait(10).await;
+    let back = world.row(1).unwrap();
+    assert_eq!((back.id, back.status.stale), (row.id, false));
+    assert_eq!(back.status.activity, Activity::NeedsInput);
+    assert_eq!(world.hub.snapshot().rows.len(), 1);
+
+    // A new shell is another session, and so another row.
+    link(&pane, false);
+    let shell = follows(&world, 2);
+    says(&shell, "state=working:app=claude-code");
+    wait(10).await;
+    assert_ne!(world.row(2).unwrap().id, row.id);
+    assert!(world.row(1).unwrap().status.stale);
+
+    world.end(1);
+    wait(10).await;
+    assert_eq!(world.shown(1), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_clock_of_a_clear_stands_still_while_the_link_is_down() {
+    let world = World::new();
+    let pane = follows(&world, 1);
+    says(&pane, "state=working:app=claude-code");
+    wait(10).await;
+    says(&pane, "state=clear");
+    wait(1000).await;
+    link(&pane, false);
+    wait(60_000).await;
+    assert_eq!(world.shown(1).as_deref(), Some("claude-code"));
+    link(&pane, true);
+    wait(1900).await;
+    assert_eq!(world.shown(1).as_deref(), Some("claude-code"));
+    wait(200).await;
+    assert_eq!(world.shown(1), None);
+}
+
+/// A report still queued when the link dropped: what it shows is last known.
+#[tokio::test(start_paused = true)]
+async fn a_report_read_after_the_link_dropped_is_stale() {
+    let world = World::new();
+    let pane = follows(&world, 1);
+    wait(10).await;
+    says(&pane, "state=working:app=claude-code");
+    link(&pane, false);
+    wait(10).await;
+    assert!(world.row(1).unwrap().status.stale);
+}

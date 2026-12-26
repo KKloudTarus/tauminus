@@ -36,7 +36,8 @@
 //!
 //! A followed pane, one with no process to read, has none of the above: its
 //! reports go to the hub, and a timer of its own ends a run after a `clear`,
-//! whatever read is in flight.
+//! whatever read is in flight. A lost connection marks its run stale and
+//! stops that clock until the session is reached again.
 //!
 //! [`Feed`]: super::feed::Feed
 
@@ -243,6 +244,11 @@ impl Driver {
                 generation,
                 status,
             } => self.tracker.follow(session, generation, status),
+            Lifecycle::Link { session, up, at } => {
+                let at = self.ms(at);
+                let tracker = &mut self.tracker;
+                self.hub.batch(|batch| tracker.link(batch, session, up, at));
+            }
             Lifecycle::Ended { session } => {
                 let actions = self.tracker.forget(session);
                 self.perform(actions);

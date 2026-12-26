@@ -38,7 +38,9 @@
 //! pane's evidence and start again from the modes the output set, so no
 //! window opens on half the evidence. Claims and session ends go on a
 //! queue of their own that is never full: one item at each end of a
-//! session, so it holds at most two per session alive.
+//! session, so it holds at most two per session alive. A followed pane's
+//! link goes there too: a held session says it once each time its holder is
+//! lost or back, never on the word of the program in it.
 //!
 //! Each line a write ends outside a bracketed paste is one submit, a CRLF
 //! once, up to [`MAX_SUBMITS`] for one write. A prompt return is sent once per return:
@@ -121,6 +123,12 @@ pub enum Lifecycle {
         generation: RunGeneration,
         /// The session's OSC 7501 records.
         status: Arc<PaneStatus>,
+    },
+    /// A followed pane's connection was lost, or is back.
+    Link {
+        session: SessionId,
+        up: bool,
+        at: Instant,
     },
     /// The session ended. Its claim, whatever it was, is the observer's to
     /// release.
@@ -360,6 +368,7 @@ impl Feed {
             screen,
             status,
             evidence: self.evidence.clone(),
+            lifecycle: self.lifecycle.downgrade(),
             state: Mutex::new(PaneState::default()),
             paste: Mutex::new(Paste::default()),
         }))
@@ -496,6 +505,8 @@ pub struct PaneFeed {
     status: Arc<PaneStatus>,
     screen: Arc<ScreenSlot>,
     evidence: mpsc::Sender<Observed>,
+    /// Weak: the observer's task ends with the feed, not with the sessions.
+    lifecycle: mpsc::WeakUnboundedSender<Lifecycle>,
     state: Mutex<PaneState>,
     /// Kept apart from `state`: input never waits for an output scan.
     paste: Mutex<Paste>,
@@ -565,6 +576,22 @@ impl PaneFeed {
     /// The session's screen, for the observer's reader.
     pub fn screen(&self) -> &Arc<ScreenSlot> {
         &self.screen
+    }
+
+    /// The session's connection was lost (`up` false), or the same session is
+    /// reached again. Only a followed pane says so: the observer reads an
+    /// owned one.
+    pub fn link(&self, up: bool) {
+        if !self.reports_only {
+            return;
+        }
+        if let Some(lifecycle) = self.lifecycle.upgrade() {
+            let _ = lifecycle.send(Lifecycle::Link {
+                session: self.session,
+                up,
+                at: Instant::now(),
+            });
+        }
     }
 
     /// The view is shown `bytes`. Called on the session's pump. Returns
