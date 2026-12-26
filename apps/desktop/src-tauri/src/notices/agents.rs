@@ -7,14 +7,15 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use tauminus_app::SessionManager;
 use tauminus_app::agents::{AgentChange, AgentRow, ListEvent};
 use tauminus_app::observer::{
-    ChangeKind, Observation as ObservedRun, ObservationId, Observations, StreamItem,
+    ChangeKind, DetectorClaim, Observation as ObservedRun, ObservationId, Observations, StreamItem,
 };
 use tauminus_domain::agent_status::{Activity, InputKind};
 use tauminus_domain::notify_gate::{Notice, NoticeKey, NotifyGate, result_notice};
 use tauminus_domain::settings::Value;
-use tauminus_domain::{HostRef, ProjectId, SessionId, SessionKey};
+use tauminus_domain::{HostId, HostRef, ProjectId, SessionId, SessionKey};
 use tauri::{AppHandle, Manager, Runtime, State};
 use tokio::time::Instant;
 
@@ -307,7 +308,7 @@ impl ObservedWatcher {
             if snapshot.contains_key(id) {
                 device.gate.seen(&notice);
             } else {
-                device.gate.remove(&notice);
+                forget_run(&mut device.gate, hub, last.session);
             }
         }
         self.known = snapshot;
@@ -337,10 +338,7 @@ impl ObservedWatcher {
                 }
                 if let Some(last) = self.known.remove(&id) {
                     let notices = app.state::<AgentNotices>();
-                    notices
-                        .lock()
-                        .gate
-                        .remove(&NoticeKey::Observed(last.session));
+                    forget_run(&mut notices.lock().gate, hub, last.session);
                 }
             }
             ChangeKind::Badge { .. } => {}
@@ -406,6 +404,22 @@ impl ObservedWatcher {
     }
 }
 
+/// The run in `session` is gone. A pane known by its reports alone can print
+/// another at once, so its notice cooldown stays (#1184).
+fn forget_run(gate: &mut NotifyGate, hub: &Arc<dyn Observations>, session: SessionId) {
+    let key = NoticeKey::Observed(session);
+    match hub.detector(session) {
+        Some(DetectorClaim::Legacy(_)) => gate.retire(&key),
+        _ => gate.remove(&key),
+    }
+}
+
+/// The saved host of the pane in `session`; `None` for This computer.
+fn pane_host<R: Runtime>(app: &AppHandle<R>, session: SessionId) -> Option<HostId> {
+    let sessions = app.try_state::<Arc<SessionManager>>()?;
+    sessions.meta(session).ok()?.saved_host().cloned()
+}
+
 fn agent_body(host: &str, project: &str) -> String {
     super::notice_text(
         &format!("{host} / {project}"),
@@ -414,11 +428,7 @@ fn agent_body(host: &str, project: &str) -> String {
     )
 }
 
-fn enabled(
-    book: &tauminus_app::settings::SettingsBook,
-    id: &str,
-    host: Option<&tauminus_domain::HostId>,
-) -> bool {
+fn enabled(book: &tauminus_app::settings::SettingsBook, id: &str, host: Option<&HostId>) -> bool {
     matches!(book.get(id, host), Ok((Value::Bool(true), _)))
 }
 
@@ -461,6 +471,7 @@ async fn deliver<R: Runtime>(
         show(
             &app,
             &AgentNotification {
+                host: saved_host.cloned(),
                 target: NoticeTarget::Agent(key),
                 project: project_id,
                 kind,
@@ -493,13 +504,14 @@ async fn deliver_observed<R: Runtime>(
         };
         let notices = app.state::<AgentNotices>();
         let project = notices.projects().get(&row.session).cloned();
+        let host = pane_host(&app, row.session);
         let kind = notices.lock().gate.take(
             notices.started.elapsed(),
             &NoticeKey::Observed(row.session),
             project.as_ref(),
             |kind| {
                 (!matches!(kind, Notice::Completed | Notice::Failed) || row.unseen())
-                    && tauminus_app::notify::permitted(book, kind.setting(), None)
+                    && tauminus_app::notify::permitted(book, kind.setting(), host.as_ref())
             },
         );
         let Some(kind) = kind else {
@@ -509,6 +521,7 @@ async fn deliver_observed<R: Runtime>(
         show(
             &app,
             &AgentNotification {
+                host,
                 target: NoticeTarget::Observed(ObservedRunView::from(&row)),
                 project,
                 kind,
@@ -552,6 +565,8 @@ enum NoticeTarget {
 }
 
 struct AgentNotification {
+    /// The saved host the agent's terminal is on.
+    host: Option<HostId>,
     target: NoticeTarget,
     project: Option<ProjectId>,
     kind: Notice,
@@ -559,14 +574,7 @@ struct AgentNotification {
 }
 
 fn show_native<R: Runtime>(app: &AppHandle<R>, notice: &AgentNotification) {
-    let saved = match &notice.target {
-        NoticeTarget::Agent(SessionKey {
-            host: HostRef::Saved(id),
-            ..
-        }) => Some(id),
-        NoticeTarget::Agent(_) | NoticeTarget::Observed(_) => None,
-    };
-    let host = saved.map_or_else(
+    let host = notice.host.as_ref().map_or_else(
         || "This computer".to_owned(),
         |id| {
             app.state::<Hosts>()
@@ -673,7 +681,7 @@ pub(crate) mod tests {
     use tauminus_app::agents::AgentList;
     use tauminus_app::observer::ObservationStream;
     use tauminus_app::observer::fake::{FakeProducer, identity, status};
-    use tauminus_app::ports::{PaneSignal, RunGeneration};
+    use tauminus_app::ports::{ConnectionInstance, PaneBinding, PaneSignal, RunGeneration};
     use tauminus_domain::agent_launch::AgentCli;
     use tauminus_domain::agent_status::{Evidence, ExitCause, HostTime, ProcessReport, Stamp};
     use tauminus_domain::osc_status::{StatusReport, StatusState};
@@ -1477,6 +1485,41 @@ pub(crate) mod tests {
                 desk.observed.observe(desk.app.handle(), &hub, item, show);
             }
             assert_eq!(desk.after(10_000).await, []);
+        });
+    }
+
+    #[test]
+    fn a_pane_followed_by_its_reports_keeps_its_cooldown_across_runs() {
+        let (mut desk, runtime) = desk("notice-followed");
+        runtime.block_on(async {
+            let session = SessionId::new(1);
+            let binding = PaneBinding {
+                host: HostRef::Local,
+                instance: ConnectionInstance::LOCAL,
+                session,
+                pane: None,
+            };
+            let mut generation = desk.producer.hub.claim_reports(binding, false).unwrap();
+            let mut told = Vec::new();
+            // Each program takes the place of the one before and asks.
+            for (seq, app) in [(1, "claude-code"), (2, "codex"), (3, "claude-code")] {
+                let report = StatusReport {
+                    state: StatusState::Blocked(None),
+                    question: None,
+                    app: Some(app.to_owned()),
+                    id: None,
+                };
+                let stamp = Stamp {
+                    seq,
+                    at: HostTime(seq),
+                };
+                generation = desk.producer.hub.batch(|b| {
+                    b.followed_report(session, generation, &report, stamp, false)
+                        .unwrap()
+                });
+                told.extend(desk.after(100).await);
+            }
+            assert_eq!(told.len(), 1, "{told:?}");
         });
     }
 

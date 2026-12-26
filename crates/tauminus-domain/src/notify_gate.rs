@@ -125,6 +125,17 @@ impl NotifyGate {
         self.sessions.remove(key);
     }
 
+    /// The run is gone and its pane may show another at once: everything goes
+    /// but the time of the last notice, which the cooldown counts from.
+    pub fn retire(&mut self, key: &NoticeKey) {
+        if let Some(s) = self.sessions.get_mut(key) {
+            *s = Session {
+                last: s.last,
+                ..Session::default()
+            };
+        }
+    }
+
     /// Returns the candidate deadline: Done waits for [`HOLD`], the others are
     /// due at once. A repeated status is filtered by the event source.
     pub fn report(&mut self, now: Duration, key: &NoticeKey, kind: Notice) -> Option<Duration> {
