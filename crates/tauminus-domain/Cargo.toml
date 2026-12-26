@@ -23,6 +23,9 @@ memchr.workspace = true
 png = "0.18.1"
 regex.workspace = true
 regex-syntax.workspace = true
+# Reads `.tauminus/agents.yaml` (#1187). Already in the tree through the cloud adapter.
+serde.workspace = true
+yaml_serde = "0.10.7"
 thiserror.workspace = true
 zmodem2.workspace = true
 # No SIMD paths: an avatar is a few KiB.
