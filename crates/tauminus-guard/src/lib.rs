@@ -3,8 +3,12 @@
 
 //! `tauminus-guard`: the helper the desktop installs on a host (ADR 0045).
 //! It writes and streams the hook journal of agent status (ADR 0037),
-//! supervises Codex sessions and keeps terminals (ADR 0053).
+//! supervises Codex sessions and keeps terminals (ADR 0053). Installed as
+//! `tauminus`, it is also the command agents call the app with.
 //!
+//! - `ls`, `start`, `wait`, `read`, `send`, `stop`, `guide` and `hook`: the
+//!   agent calls of a terminal (#1187, see `call`). Exit codes 0, 1, 64 and 69;
+//!   `hook` always exits 0 and prints nothing but the app's reply.
 //! - `codex-supervised --codex P [-- ARGS]`: runs Codex behind a private app
 //!   server that releases only human approvals on a verified read-only thread.
 //! - `status`: what the status hook runs on each agent event. It appends one
@@ -15,6 +19,8 @@
 //!
 //! No mode prints a caller's command, working directory or frame.
 
+#[cfg(any(unix, windows))]
+mod call;
 #[cfg(any(unix, windows))]
 mod codex;
 #[cfg(unix)]
@@ -35,7 +41,7 @@ pub mod windows_image;
 use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use tauminus_domain::agent_journal::{HELPER_PROTOCOL, Position};
@@ -53,6 +59,9 @@ enum Mode {
     },
     #[cfg(unix)]
     Hold(hold::Task),
+    /// A command of the agent calls.
+    #[cfg(any(unix, windows))]
+    Call(call::Command),
     Status,
     /// `from` is the reader's stored position, `None` to read from the start.
     Journal {
@@ -66,6 +75,10 @@ enum Mode {
 fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Mode> {
     let mut args = args.into_iter();
     let mode = args.next()?;
+    #[cfg(any(unix, windows))]
+    if let Some(name) = mode.to_str().filter(|name| call::knows(name)) {
+        return Some(Mode::Call(call::parse(name, args)));
+    }
     #[cfg(unix)]
     if hold::Task::knows(mode.to_str()?) {
         return hold::Task::parse(mode.to_str()?, args).map(Mode::Hold);
@@ -134,6 +147,15 @@ pub fn main_entry() -> ExitCode {
         );
     }));
     let Some(mode) = parse(std::env::args_os().skip(1)) else {
+        #[cfg(any(unix, windows))]
+        if std::env::args_os().next().is_some_and(|name| {
+            Path::new(&name)
+                .file_stem()
+                .is_some_and(|n| n == "tauminus")
+        }) {
+            say(io::stderr(), format_args!("{}", call::USAGE_ALL));
+            return ExitCode::from(USAGE);
+        }
         say(
             io::stderr(),
             format_args!(
@@ -146,7 +168,7 @@ pub fn main_entry() -> ExitCode {
 }
 
 #[cfg(any(unix, windows))]
-fn run_supervised(executable: &std::path::Path, args: &[OsString]) -> ExitCode {
+fn run_supervised(executable: &Path, args: &[OsString]) -> ExitCode {
     codex::supervised(executable, args).unwrap_or_else(|reason| {
         say(io::stderr(), format_args!("{reason}"));
         ExitCode::from(DENY)
@@ -157,6 +179,7 @@ fn run_supervised(executable: &std::path::Path, args: &[OsString]) -> ExitCode {
 fn run(mode: Mode) -> ExitCode {
     match mode {
         Mode::Hold(task) => task.run(),
+        Mode::Call(command) => call::run(command),
         Mode::Version => {
             say(
                 io::stdout(),
@@ -261,6 +284,8 @@ fn run(mode: Mode) -> ExitCode {
             );
             ExitCode::from(1)
         }
+        #[cfg(windows)]
+        Mode::Call(command) => call::run(command),
         // The status hook never fails a CLI, also where it cannot write.
         Mode::Status => ExitCode::SUCCESS,
     }
