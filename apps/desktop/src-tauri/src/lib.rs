@@ -866,7 +866,7 @@ fn manage_guard<R: tauri::Runtime>(app: &tauri::App<R>, saved: &Arc<tauminus_app
         let helpers = tauminus_app::guard_broker::HelperInstaller::new(
             tauminus_app::guard_broker::InstallerDeps {
                 new_nonce: rand::random,
-                version: tauminus_domain::agent_journal::HELPER_VERSION.to_owned(),
+                version: tauminus_domain::agent_helper::HELPER_VERSION.to_owned(),
                 links: Arc::clone(saved) as Arc<dyn tauminus_app::guard_broker::InstallLinks>,
                 source: Arc::new(guard::BundledHelpers::new(
                     app.path()

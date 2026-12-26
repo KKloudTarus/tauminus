@@ -5681,9 +5681,7 @@ dependencies = [
  "tauminus-pty",
  "tauminus-ssh",
  "tauminus-store",
- "tempfile",
  "tokio",
- "uds_windows",
  "windows-sys 0.101.0",
 ]
 

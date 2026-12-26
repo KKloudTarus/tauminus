@@ -8,10 +8,9 @@
 //! testable without I/O.
 
 pub mod agent_gate;
+pub mod agent_helper;
 pub mod agent_inventory;
-pub mod agent_journal;
 pub mod agent_launch;
-pub mod agent_orchestration;
 pub mod agent_product;
 pub mod agent_release;
 pub mod agent_status;
@@ -63,11 +62,6 @@ pub mod trzsz;
 pub mod workspace;
 mod zmodem;
 
-pub use agent_orchestration::{
-    AuthorizedWorker, AuthorizedWorktree, OrchestrationError, OrchestrationGrant,
-    WorkerSpawnRequest, WorktreeCreateRequest, authorize_worker_spawn, authorize_worktree_create,
-    resolve_worker_mode,
-};
 pub use flow::{FlowControl, FlowSignal, Watermarks};
 pub use forward::{
     Bind, BindAddress, Destination, Exposure, Forward, ForwardError, ForwardHost, ForwardKind,

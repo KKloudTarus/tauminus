@@ -1534,7 +1534,7 @@ describe("Host tools on This computer", () => {
 });
 
 describe("Host tools guard helper", () => {
-  it("offers the supervised helper an update and records the confirmed versioned destination", async () => {
+  it("offers an older helper an update and records the confirmed versioned destination", async () => {
     const { app, guard, shown } = await helperTools();
     guard.setHost(shown.id, { older: "0.0.5" });
     await render(<HostToolsDialog shell={app} initialHost={shown.id} onClose={() => {}} />);

@@ -48,7 +48,9 @@ and this project adheres to
     sessions. An SSH terminal or remote agent on a host without the guard helper
     now ends with its connection.
   - Agents can no longer create worktrees or start workers. Task worktrees you
-    create stay.
+    create stay. The guard helper no longer has the modes for this, nor for
+    supervised Codex and the status hook
+    ([#1169](https://github.com/KKloudTarus/tauminus/issues/1169)).
   - Sessions already on your hosts keep running. Open a terminal on the host and
     run `tmux attach` to reach a tmux session.
   - A saved tab that showed such a session stays and opens a new terminal on

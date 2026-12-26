@@ -314,8 +314,6 @@ pub struct Permits {
     pub update: Permit,
     /// Status or pre-tool hooks the launch adapter passes to it.
     pub hooks: Permit,
-    /// Mandatory approval settings for supervised (orchestrated) launches.
-    pub supervised: Permit,
 }
 
 /// Recognition only: every privilege off.
@@ -324,7 +322,6 @@ const DETECT_ONLY: Permits = Permits {
     install: Permit::NotSupported,
     update: Permit::NotSupported,
     hooks: Permit::NotSupported,
-    supervised: Permit::NotSupported,
 };
 
 /// An existing key space that names agents. Each keeps the keys already saved.
@@ -342,10 +339,10 @@ pub enum Key {
     /// A built-in screen rule set's `agent`: `claude-code`, `codex`.
     RuleSet,
     /// An [`AgentCli`] id, as workspace files, launch records, the local
-    /// launch policy's grants, agent tokens and supervised requests store
-    /// it: `claude-code`, `gemini-cli`. Settings ids are not in this space:
-    /// the saved launch arguments are keyed by [`Key::ProbeGroup`]. A custom
-    /// command has no product.
+    /// launch policy's grants and agent tokens store it: `claude-code`,
+    /// `gemini-cli`. Settings ids are not in this space: the saved launch
+    /// arguments are keyed by [`Key::ProbeGroup`]. A custom command has no
+    /// product.
     LaunchAdapter,
 }
 
@@ -724,7 +721,6 @@ static CATALOG: [Profile; 18] = [
             install: Permit::NotSupported,
             update: Permit::Supported,
             hooks: Permit::Supported,
-            supervised: Permit::Supported,
         },
         keys: LegacyKeys {
             probe_group: Some("claude"),
@@ -774,7 +770,6 @@ static CATALOG: [Profile; 18] = [
             install: Permit::NotSupported,
             update: Permit::Supported,
             hooks: Permit::Supported,
-            supervised: Permit::Supported,
         },
         keys: LegacyKeys {
             probe_group: Some("codex"),
@@ -894,7 +889,6 @@ static CATALOG: [Profile; 18] = [
             install: Permit::NotSupported,
             update: Permit::Supported,
             hooks: Permit::NotSupported,
-            supervised: Permit::NotSupported,
         },
         keys: LegacyKeys {
             probe_group: Some("opencode"),
@@ -924,7 +918,6 @@ static CATALOG: [Profile; 18] = [
             install: Permit::NotSupported,
             update: Permit::Supported,
             hooks: Permit::NotSupported,
-            supervised: Permit::Supported,
         },
         keys: LegacyKeys {
             probe_group: Some("gemini"),

@@ -492,7 +492,7 @@ fn every_privilege_is_explicit_and_launch_bound_ones_need_an_adapter() {
     for product in AgentProduct::ALL {
         let profile = product.profile();
         let permits = profile.permits;
-        // Launching, hooks and supervised mode go through a launch adapter.
+        // Launching and hooks go through a launch adapter.
         assert_eq!(
             permits.launch == Yes,
             profile.launch.is_some(),
@@ -500,7 +500,6 @@ fn every_privilege_is_explicit_and_launch_bound_ones_need_an_adapter() {
         );
         if profile.launch.is_none() {
             assert_eq!(permits.hooks, No, "{product:?}");
-            assert_eq!(permits.supervised, No, "{product:?}");
         }
         // Tauminus installs no agent CLI.
         assert_eq!(permits.install, No, "{product:?}");
@@ -520,12 +519,12 @@ fn every_privilege_is_explicit_and_launch_bound_ones_need_an_adapter() {
     }
     let flags = |p: AgentProduct| {
         let s = p.profile().permits;
-        [s.launch, s.install, s.update, s.hooks, s.supervised]
+        [s.launch, s.install, s.update, s.hooks]
     };
-    assert_eq!(flags(AgentProduct::ClaudeCode), [Yes, No, Yes, Yes, Yes]);
-    assert_eq!(flags(AgentProduct::Codex), [Yes, No, Yes, Yes, Yes]);
-    assert_eq!(flags(AgentProduct::OpenCode), [Yes, No, Yes, No, No]);
-    assert_eq!(flags(AgentProduct::GeminiCli), [Yes, No, Yes, No, Yes]);
+    assert_eq!(flags(AgentProduct::ClaudeCode), [Yes, No, Yes, Yes]);
+    assert_eq!(flags(AgentProduct::Codex), [Yes, No, Yes, Yes]);
+    assert_eq!(flags(AgentProduct::OpenCode), [Yes, No, Yes, No]);
+    assert_eq!(flags(AgentProduct::GeminiCli), [Yes, No, Yes, No]);
 }
 
 #[test]
