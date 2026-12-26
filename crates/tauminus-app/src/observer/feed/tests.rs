@@ -250,6 +250,31 @@ fn a_full_queue_drops_the_evidence_and_resyncs() {
     assert_eq!(drain(&mut queues), [Err(true)]);
 }
 
+/// Lines a command with modes of its own reads outdate nothing. Without the
+/// shell's word that one runs, a line may start a program behind those modes.
+#[test]
+fn a_line_after_lost_evidence_goes_with_the_resync_only_in_a_marked_command() {
+    for (start, line) in [
+        (&b"\x1b]133;C\x07"[..], vec![]),
+        (b"", vec![Ok(Evidence::Submit); 2]),
+    ] {
+        let (_hub, feed, mut queues) = passive(3);
+        let pane = pane(&feed, &mut queues, 1);
+        // The edge finds no room.
+        pane.submitted_lines(3);
+        pane.output(start);
+        pane.output(b"\x1b[?1049h");
+        assert_eq!(drain(&mut queues), [Ok(Evidence::Submit); 3]);
+        pane.submitted_lines(2);
+        let mut sent = vec![Err(true)];
+        sent.extend(line);
+        assert_eq!(drain(&mut queues), sent);
+        // Nothing is owed any more: the next line is a line.
+        pane.submitted_lines(1);
+        assert_eq!(drain(&mut queues), [Ok(Evidence::Submit)]);
+    }
+}
+
 #[test]
 fn a_gone_observer_costs_the_session_nothing() {
     let (_hub, feed, mut queues) = passive(1);

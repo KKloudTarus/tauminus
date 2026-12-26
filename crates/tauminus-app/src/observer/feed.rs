@@ -61,7 +61,11 @@
 //! shell's own modes.
 //!
 //! A lost item is made up for by the next item the session has: a pane
-//! whose only evidence was lost waits for its next line, mark or switch.
+//! whose only evidence was lost waits for its next line, mark or switch. A
+//! line outdates the modes a resync before it reports, since it may start a
+//! program behind the line editor's. Not where the shell's `C` says that a
+//! command runs: the line is that command's input, and part of the resync. (A
+//! shell started by hand inside the marked one is such a command too.)
 //!
 //! A session its holder kept (ADR 0053) is painted when the app comes back,
 //! or after it missed output. The picture is no new output, but it has the
@@ -70,8 +74,10 @@
 //! say whether the shell is at its prompt. Without any, a mode in it counts as
 //! the running command's: a line editor's own binds nothing, because the
 //! tracker's reads find the shell in front, and a line typed after the picture
-//! outdates it. One typed while it is painted may start a program behind the
-//! modes it shows, so then they count for nothing.
+//! outdates it. One typed before the picture is whole may start a program
+//! behind the modes it shows, so then they count for nothing. That holds for
+//! every line since the last picture: one sent while the connection to the
+//! holder was gone reaches the shell only after the picture was taken.
 //!
 //! The scanning runs on the session's pump, as the outputs tap's does: it
 //! reads each byte once, and copying the output to another task would cost
@@ -311,14 +317,14 @@ impl Pending {
 fn mark_evidence(state: &mut PaneState, mark: Mark, batch: &mut Vec<Pending>) {
     match mark {
         Mark::Output => {
-            state.at_prompt = false;
+            state.front = Front::Command;
             state.fresh = Modes::default();
             batch.push(Pending::Evidence(Evidence::CommandStart));
         }
         Mark::Done { .. } | Mark::Prompt { secondary: false } => {
             // `D` and the `A` after it are one return.
-            if !state.at_prompt {
-                state.at_prompt = true;
+            if state.front != Front::Prompt {
+                state.front = Front::Prompt;
                 state.fresh = Modes::default();
                 batch.push(Pending::Evidence(Evidence::PromptReturn));
             }
@@ -333,7 +339,7 @@ fn switch_evidence(state: &mut PaneState, switch: Switch, batch: &mut Vec<Pendin
     let turned_on = state.modes.apply(switch);
     if !switch.on {
         state.fresh.apply(switch);
-    } else if !state.at_prompt {
+    } else if state.front != Front::Prompt {
         // The first time the running command switches it on.
         if state.fresh.apply(switch) {
             batch.push(Pending::Evidence(Evidence::ModeEdge { fresh: true }));
@@ -356,6 +362,28 @@ pub struct PaneFeed {
     paste: Mutex<Paste>,
 }
 
+/// What the output and the input say is in front of the terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Front {
+    /// The shell: no submit or command start since its last prompt return, or
+    /// since the session started. A mode switched on now is the shell's own.
+    Prompt,
+    /// A line was submitted, or a picture says nothing of the prompt. Without
+    /// marks this holds at the later prompts too.
+    Unsaid,
+    /// A command: the shell said that one started, and not yet that it ended.
+    Command,
+}
+
+impl Front {
+    /// A running command reads a line; at the prompt it may start one.
+    fn submitted(&mut self) {
+        if *self == Self::Prompt {
+            *self = Self::Unsaid;
+        }
+    }
+}
+
 #[derive(Debug)]
 struct PaneState {
     marks: MarkScanner,
@@ -366,10 +394,9 @@ struct PaneState {
     /// The modes switched on since the running command started; none at
     /// the prompt.
     fresh: Modes,
-    /// No submit or command start since the last prompt return, or since
-    /// the session started: a mode switched on now is the shell's own.
-    at_prompt: bool,
-    /// A line was submitted since the picture in the making began.
+    front: Front,
+    /// A line was submitted since the last picture, or since the session
+    /// attached.
     typed: bool,
     /// An item was lost; a resync goes before the next.
     lost: bool,
@@ -390,7 +417,7 @@ impl Default for PaneState {
             reports: OscScanner::new(),
             modes: Modes::default(),
             fresh: Modes::default(),
-            at_prompt: true,
+            front: Front::Prompt,
             typed: false,
             held: None,
             lost: false,
@@ -515,10 +542,9 @@ impl PaneFeed {
         match paint {
             Repaint::Start { .. } => {
                 *picture = Some(PaneState {
-                    at_prompt: false,
+                    front: Front::Unsaid,
                     ..PaneState::default()
                 });
-                self.lock().typed = false;
             }
             // Text above the screen.
             Repaint::Rows(_) => {}
@@ -533,7 +559,7 @@ impl PaneFeed {
                 };
                 let mut state = self.lock();
                 if state.typed {
-                    picture.at_prompt = false;
+                    picture.front.submitted();
                     picture.fresh = Modes::default();
                 }
                 *state = PaneState {
@@ -559,12 +585,17 @@ impl PaneFeed {
 
     /// The session accepted a write that submits `lines` lines: one
     /// [`Evidence::Submit`] each, at most [`MAX_SUBMITS`], so a long paste
-    /// without brackets cannot fill the queue.
+    /// without brackets cannot fill the queue. None when a resync is owed and
+    /// a marked command reads them: they are part of it.
     pub fn submitted_lines(&self, lines: usize) {
         let mut state = self.lock();
-        state.at_prompt = false;
+        state.front.submitted();
         state.typed = true;
         let at = Instant::now();
+        if state.lost && state.front == Front::Command && state.fresh.any() {
+            self.resynced(&mut state, at);
+            return;
+        }
         for _ in 0..lines.min(MAX_SUBMITS) {
             self.send(&mut state, Evidence::Submit, at);
         }

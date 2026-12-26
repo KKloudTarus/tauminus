@@ -256,16 +256,59 @@ async fn a_cli_that_ran_on_without_the_app_shows_again() {
     typed.repaint(&Repaint::Bytes(b"$ \x1b[?2004h".to_vec()));
     typed.submitted_lines(1);
     typed.repaint(&Repaint::End { same: false });
+    // Nor does Enter before it, which reached the shell after the picture.
+    let early = world.attach(5);
+    early.submitted_lines(1);
+    for paint in [
+        Repaint::Start { fresh: true },
+        Repaint::Bytes(b"$ \x1b[?2004h".to_vec()),
+        Repaint::End { same: false },
+    ] {
+        early.repaint(&paint);
+    }
     wait(100).await;
     prompt.submitted_lines(1);
-    for pane in [3, 4] {
+    for pane in [3, 4, 5] {
         world.probe.set(root(pane), agent("codex", CODEX));
     }
     wait(3000).await;
     assert_eq!(world.shown(1).as_deref(), Some("claude-code"));
-    assert_eq!([2, 3, 4].map(|pane| world.shown(pane)), [None, None, None]);
-    let badges = [2, 3, 4].map(|pane| world.badge(pane));
-    assert_eq!(badges, [(); 3].map(|()| Some("codex".to_owned())));
+    assert_eq!(
+        [2, 3, 4, 5].map(|pane| world.shown(pane)),
+        [const { None }; 4]
+    );
+    let badges = [2, 3, 4, 5].map(|pane| world.badge(pane));
+    assert_eq!(badges, [(); 4].map(|()| Some("codex".to_owned())));
+}
+
+/// Enter outdates the modes of a picture however soon it follows, also within
+/// the same millisecond. What the program turns on after it is its own.
+#[tokio::test(start_paused = true)]
+async fn a_line_typed_right_after_the_picture_outdates_its_modes() {
+    for micros in [0, 500, 1000] {
+        for own in [false, true] {
+            let world = World::new();
+            let pane = world.attach(1);
+            pane.repaint(&Repaint::Start { fresh: true });
+            pane.repaint(&Repaint::Bytes(b"$ \x1b[?2004h".to_vec()));
+            pane.repaint(&Repaint::End { same: false });
+            tokio::time::advance(Duration::from_micros(micros)).await;
+            pane.submitted_lines(1);
+            pane.output(b"\x1b[?2004l");
+            world.probe.set(root(1), agent("codex", CODEX));
+            if own {
+                pane.output(b"\x1b[?2004h");
+            }
+            wait(3000).await;
+            let row = own.then(|| "codex".to_owned());
+            let mark = (!own).then(|| "codex".to_owned());
+            assert_eq!(
+                (world.shown(1), world.badge(1), world.probe.waits()),
+                (row, mark, usize::from(own)),
+                "{micros} us, modes of its own: {own}"
+            );
+        }
+    }
 }
 
 /// A session that fell behind is painted anew while its agent runs: the same

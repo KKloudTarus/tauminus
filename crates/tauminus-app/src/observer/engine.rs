@@ -61,10 +61,10 @@
 //! idle read that follows a read of a process (a shell without marks), or
 //! when a window closes with no command waiting. A submit or a window
 //! restart discards nothing. A new identity, at its first sample, keeps
-//! only evidence from at or after the latest submit or command start; an
-//! Enter after that sample changes nothing. A read only clears evidence
-//! that came before it was issued. Modes the shell inherited count for
-//! nothing.
+//! only evidence that came after the latest submit or command start, also
+//! within one millisecond; an Enter after that sample changes nothing. A
+//! read only clears evidence that came before it was issued. Modes the shell
+//! inherited count for nothing.
 //!
 //! Without marks some sequences look alike, and the tracker then binds
 //! nothing until a fresh mode edge: an Enter between a CLI's evidence and
@@ -153,7 +153,8 @@ pub enum Evidence {
     /// One write sends at most `feed::MAX_SUBMITS`; more lines than that
     /// typed ahead at once count as that many. A bracketed paste submits
     /// nothing, since the line editor inserts its lines rather than running
-    /// them; the Enter after it does.
+    /// them; the Enter after it does. The feed leaves out lines that a resync
+    /// stands for.
     Submit,
     /// The shell returned to its prompt: OSC 133 `D`, or a primary `A`.
     /// The command that ran has ended.
@@ -204,6 +205,14 @@ pub enum Action {
     DropWatch { session: SessionId },
 }
 
+/// When evidence came, and its place among all that came: of two items in one
+/// millisecond, one was still the first. Ordered as they came.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Moment {
+    at: u64,
+    order: u64,
+}
+
 #[derive(Debug)]
 struct Pane {
     root: ProbeRoot,
@@ -220,7 +229,7 @@ struct Pane {
     window: Option<Window>,
     /// When the latest interactive evidence for the run being looked for
     /// came.
-    interactive: Option<u64>,
+    interactive: Option<Moment>,
     /// A verified identity read once, and when that read was applied.
     pending: Option<(Candidate, u64)>,
     /// The bound run's process, and whether it is stale. Its status lives
@@ -239,7 +248,7 @@ struct Pane {
     last_check: Option<u64>,
     /// When the last fresh mode edge came, even while a run was in front:
     /// a run that replaces it may have caused it.
-    last_edge: Option<u64>,
+    last_edge: Option<Moment>,
     /// The latest submit or command start made, with no fresh run, while a
     /// window was still planning probes: the next window starts from it.
     restart: Option<u64>,
@@ -247,7 +256,7 @@ struct Pane {
     /// outlives a window restart, and ends with the evidence.
     seen: Option<u64>,
     /// When the latest submit or command start came.
-    last_command: Option<u64>,
+    last_command: Option<Moment>,
     /// Lines entered with no fresh run whose command has not returned yet.
     /// A prompt return takes one off. A window that closes clears them only
     /// when the latest prompt return came after the latest submit or
@@ -464,8 +473,8 @@ impl Pane {
     /// A read issued at `issued` saw the command end: the evidence that
     /// came before it goes, and later evidence stays for the next command.
     fn forget_before(&mut self, issued: u64) {
-        self.interactive = self.interactive.filter(|&at| at >= issued);
-        self.last_edge = self.last_edge.filter(|&at| at >= issued);
+        self.interactive = self.interactive.filter(|seen| seen.at >= issued);
+        self.last_edge = self.last_edge.filter(|seen| seen.at >= issued);
         self.pending = None;
         self.seen = None;
     }
@@ -474,7 +483,7 @@ impl Pane {
     /// moved to `generation`. Evidence that came after the read left
     /// belongs to the next command and opens its window.
     fn prompt_returned(&mut self, generation: RunGeneration, issued: u64, now: u64) {
-        let after = |at: &u64| *at >= issued;
+        let after = |seen: &Moment| seen.at >= issued;
         let edge = self.last_edge.filter(after);
         let interactive = self.interactive.filter(after).max(edge);
         let command = self.last_command.filter(after);
@@ -482,9 +491,9 @@ impl Pane {
         self.last_edge = edge;
         self.interactive = interactive;
         if let Some(from) = [interactive, command].into_iter().flatten().min() {
-            self.start(from, now, now, false);
+            self.start(from.at, now, now, false);
             if let Some(edge) = edge {
-                self.at((edge + MODE_EDGE_MS).max(now));
+                self.at((edge.at + MODE_EDGE_MS).max(now));
             }
         }
     }
@@ -535,7 +544,7 @@ impl Pane {
         if self.seen.is_none()
             && self
                 .returned
-                .is_some_and(|at| self.last_command.is_none_or(|command| at > command))
+                .is_some_and(|at| self.last_command.is_none_or(|command| at > command.at))
         {
             // Nothing was in front since the shell came back to its
             // prompt: it is idle, and lines a pager read count against no
@@ -563,6 +572,8 @@ impl Pane {
 pub struct RunTracker {
     panes: HashMap<SessionId, Pane>,
     last_ticket: u64,
+    /// Evidence taken so far, in every pane.
+    order: u64,
 }
 
 impl RunTracker {
@@ -677,23 +688,28 @@ impl RunTracker {
         if pane.dropped {
             return;
         }
+        self.order += 1;
+        let seen = Moment {
+            at: now,
+            order: self.order,
+        };
         match evidence {
             Evidence::Attach { interactive } => {
                 if interactive {
-                    pane.interactive = pane.interactive.max(Some(now));
+                    pane.interactive = pane.interactive.max(Some(seen));
                 }
                 pane.open(now);
             }
             Evidence::Reconnect => pane.open(now),
             Evidence::CommandStart => {
-                let earlier = pane.last_command.replace(now);
+                let earlier = pane.last_command.replace(seen);
                 if pane.fresh_run() {
                     pane.open_spaced(now);
                 } else if pane.restart.is_some()
                     || pane.waiting == 0
                     || pane
                         .window
-                        .is_none_or(|w| earlier.is_none_or(|at| at < w.opened))
+                        .is_none_or(|w| earlier.is_none_or(|command| command.at < w.opened))
                 {
                     // Like a submit: a window still planning keeps it for
                     // the next one. The `C` of the submit that opened this
@@ -735,12 +751,12 @@ impl RunTracker {
             // input opens no window. A stale one is checked again, so `fg`
             // after Ctrl+Z verifies the stopped run.
             Evidence::Submit if !pane.fresh_run() => {
-                pane.last_command = Some(now);
+                pane.last_command = Some(seen);
                 pane.waiting += 1;
                 pane.submit(now);
             }
             Evidence::Submit => {
-                pane.last_command = Some(now);
+                pane.last_command = Some(seen);
                 if pane
                     .last_check
                     .is_none_or(|at| now >= at + CHECK_SPACING_MS)
@@ -750,12 +766,12 @@ impl RunTracker {
                 }
             }
             Evidence::ModeEdge { fresh: true } if !pane.fresh_run() => {
-                pane.last_edge = Some(now);
-                pane.interactive = Some(now);
+                pane.last_edge = Some(seen);
+                pane.interactive = Some(seen);
                 pane.open(now);
                 pane.edge_read(now);
             }
-            Evidence::ModeEdge { fresh: true } => pane.last_edge = Some(now),
+            Evidence::ModeEdge { fresh: true } => pane.last_edge = Some(seen),
             Evidence::ModeEdge { fresh: false } => {}
         }
     }
@@ -947,7 +963,8 @@ impl RunTracker {
             let next = batch.advance(session, pane.generation)?;
             pane.advance(next);
             (pane.window, pane.restart, pane.due) = (window, restart, due);
-            pane.interactive = window.and_then(|w| pane.last_edge.filter(|&edge| edge >= w.opened));
+            pane.interactive =
+                window.and_then(|w| pane.last_edge.filter(|edge| edge.at >= w.opened));
             actions.push(Action::DropWatch { session });
         }
         // The second read must have sampled at least MIN_APART_MS after
@@ -991,8 +1008,8 @@ impl RunTracker {
             // recorded, everything stays. A later Enter changes nothing,
             // because only a first sample filters.
             if let Some(command) = pane.last_command {
-                pane.interactive = pane.interactive.filter(|&at| at >= command);
-                pane.last_edge = pane.last_edge.filter(|&at| at >= command);
+                pane.interactive = pane.interactive.filter(|&seen| seen > command);
+                pane.last_edge = pane.last_edge.filter(|&seen| seen > command);
             }
             pane.pending = Some((candidate, now));
         }

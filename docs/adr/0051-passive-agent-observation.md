@@ -391,8 +391,10 @@ An agent may go on in a kept shell while the app is away (ADR 0053). When the
 app attaches again, the modes in the holder's picture of the terminal are the
 run's interactive evidence. The agent has only the badge, until it next turns a
 mode on, in two cases: it turned on the keyboard protocol alone, which the
-holder does not keep, or a line was entered while the picture was painted or
-before the first read after it.
+holder does not keep, or a line was entered before the first read after the
+picture. When the picture makes up for output the app missed, a line entered
+before the gap counts as well, because the shell may have read it after the
+picture was taken.
 
 Two scenarios test a late read: "late read after reset" and "out-of-order
 read". Each slows the read that would confirm the agent under the epic's
