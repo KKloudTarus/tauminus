@@ -130,7 +130,7 @@ pub(super) fn ready(
     // Names are the same whatever their case.
     let mut env: Vec<(OsString, OsString)> = Vec::new();
     let set = |env: &mut Vec<(OsString, OsString)>, name: OsString, value: OsString| {
-        env.retain(|(old, _)| !old.eq_ignore_ascii_case(&name));
+        env.retain(|(old, _)| !same_name(old, &name));
         env.push((name, value));
     };
     if launch.account {
@@ -148,7 +148,7 @@ pub(super) fn ready(
         set(&mut env, name.into(), text(value)?.into());
     }
     let of = |name: &str| {
-        let found = env.iter().find(|(key, _)| key.eq_ignore_ascii_case(name));
+        let found = env.iter().find(|(key, _)| same_name(key, name.as_ref()));
         found
             .and_then(|(_, value)| value.to_str())
             .map(str::to_owned)
@@ -178,8 +178,18 @@ pub(super) fn ready(
     Some(Ready { argv, cwd, env })
 }
 
+/// Whether Windows reads `a` and `b` as one variable's name: case does not
+/// matter, beyond ASCII too.
+#[cfg(windows)]
+fn same_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    a.eq_ignore_ascii_case(b)
+        || a.to_str()
+            .zip(b.to_str())
+            .is_some_and(|(a, b)| a.to_uppercase() == b.to_uppercase())
+}
+
 /// The file `name` starts, as a shell would find it: a path from `cwd`, or a
-/// name in a folder of `path`. A name without an extension gets one of
+/// name in a folder of `path`, which is also from `cwd` when it is relative. A name without an extension gets one of
 /// `extensions`, as a script without one beside its `.cmd` is not what runs.
 /// `name` itself when there is none, which then fails to start.
 #[cfg(windows)]
@@ -209,7 +219,7 @@ fn find_program(name: &str, path: Option<&str>, extensions: Option<&str>, cwd: &
     // As Windows reads it: a folder may be quoted, with `;` in it.
     std::env::split_paths(path.unwrap_or_default())
         .filter(|folder| !folder.as_os_str().is_empty())
-        .find_map(|folder| found(&folder.join(name)))
+        .find_map(|folder| found(&Path::new(cwd).join(folder).join(name)))
         .unwrap_or_else(|| name.to_owned())
 }
 
@@ -337,6 +347,10 @@ mod windows_tests {
                 ("USERPROFILE".into(), r"C:\Users\me".into())
             ]
         );
+        // Beyond ASCII too.
+        let env = [("\u{c4}", "old"), ("\u{e4}", "new")];
+        let ready = super::ready(&launch(&["cmd.exe"], &env), []).unwrap();
+        assert_eq!(ready.env, [("\u{e4}".into(), "new".into())]);
     }
 
     #[test]
@@ -384,6 +398,10 @@ mod windows_tests {
         // A name with an extension is that file.
         let found = find_program("tool.cmd", Some(&path), Some(".EXE;.CMD"), r"C:\");
         assert_eq!(found, folder.join("tool.cmd").to_str().unwrap());
+        // A relative folder is in the launch's folder, not the holder's.
+        let cwd = root.path().to_str().unwrap();
+        let found = find_program("tool.cmd", Some(r#""a;b c""#), Some(".EXE;.CMD"), cwd);
+        assert_eq!(found, cwd.to_owned() + r"\a;b c\tool.cmd");
     }
 
     #[test]

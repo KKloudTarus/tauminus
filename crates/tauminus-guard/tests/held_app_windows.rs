@@ -512,13 +512,15 @@ fn an_app_that_is_killed() {
         return;
     };
     let home = PathBuf::from(home);
-    let ticks = home.join("ticks.txt");
     let app = App::with(launcher(&home, Some(GUARD), KEY));
-    let script = format!(
-        "for /l %i in (1,1,100000) do @(echo tick %i & (echo %i)>>{} & ping -n 2 127.0.0.1 > nul)",
-        ticks.display()
-    );
-    let (_id, view) = app.open(&script);
+    // From `home`, so the file needs no quotes, which cmd would not read
+    // through the C runtime's.
+    let script = "for /l %i in (1,1,100000) do @(echo tick %i & (echo %i)>>ticks.txt & ping -n 2 127.0.0.1 > nul)";
+    let shell = LocalShell {
+        cwd: Some(home.clone()),
+        ..cmd(script)
+    };
+    let (_id, view) = app.try_open(shell).unwrap();
     view.wait("tick 1");
     loop {
         std::thread::sleep(Duration::from_secs(60));

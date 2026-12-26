@@ -13,8 +13,12 @@ use std::io::{self, Read as _, Write as _};
 use std::net::Shutdown;
 use std::os::windows::io::{AsRawSocket as _, FromRawHandle as _, OwnedHandle};
 use std::path::Path;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
+use tokio::io::{
+    AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf,
+};
 use uds_windows::UnixStream;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Networking::WinSock::{SIO_AF_UNIX_GETPEERPID, SOCKET_ERROR, WSAIoctl};
@@ -40,14 +44,53 @@ pub(super) fn connect(path: &Path) -> io::Result<(UnixStream, u32)> {
     Ok((stream, process))
 }
 
+/// The app's end of a bridge. Dropping it closes the socket at once, which
+/// wakes both threads even while the holder takes nothing.
+pub(super) struct Bridged {
+    stream: DuplexStream,
+    socket: UnixStream,
+}
+
+impl Drop for Bridged {
+    fn drop(&mut self) {
+        let _ = self.socket.shutdown(Shutdown::Both);
+    }
+}
+
+impl AsyncRead for Bridged {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Bridged {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+    }
+}
+
 /// The stream the app reads and writes, carried to and from `stream` by two
 /// threads. They end when either side closes.
-pub(super) fn bridge(
-    stream: UnixStream,
-    runtime: &tokio::runtime::Handle,
-) -> io::Result<DuplexStream> {
+pub(super) fn bridge(stream: UnixStream, runtime: &tokio::runtime::Handle) -> io::Result<Bridged> {
     let (app, far) = tokio::io::duplex(BUFFER);
     let (mut from_app, mut to_app) = tokio::io::split(far);
+    let socket = stream.try_clone()?;
     let mut incoming = stream.try_clone()?;
     let outgoing = stream;
     let reader = runtime.clone();
@@ -80,7 +123,10 @@ pub(super) fn bridge(
             // Also wakes the reader, which waits for the holder.
             let _ = outgoing.shutdown(Shutdown::Both);
         })?;
-    Ok(app)
+    Ok(Bridged {
+        stream: app,
+        socket,
+    })
 }
 
 /// The process at the other end of `stream`.
@@ -172,6 +218,7 @@ fn same_account(pid: u32) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[tokio::test]
     async fn bytes_cross_the_bridge_both_ways_and_an_end_is_seen() {
@@ -209,5 +256,43 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(rest, Vec::<u8>::new());
+    }
+
+    /// A holder that takes no input, as when its program reads none, does
+    /// not keep the bridge once the app leaves.
+    #[tokio::test]
+    async fn an_app_that_leaves_ends_the_bridge_while_the_holder_takes_nothing() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("s");
+        let listener = uds_windows::UnixListener::bind(&path).unwrap();
+        let dialled = {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || connect(&path))
+        };
+        let (mut holder, _) = listener.accept().unwrap();
+        let (stream, _) = dialled.await.unwrap().unwrap();
+        let mut app = bridge(stream, &tokio::runtime::Handle::current()).unwrap();
+        // Until the socket and both buffers are full.
+        let chunk = vec![b'x'; BUFFER];
+        let mut sent = 0;
+        while let Ok(written) =
+            tokio::time::timeout(Duration::from_millis(300), app.write(&chunk)).await
+        {
+            sent += written.unwrap();
+        }
+        drop(app);
+        // What the writer was sending when the app left is not sent on.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let received = tokio::task::spawn_blocking(move || {
+            holder
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut rest = Vec::new();
+            holder.read_to_end(&mut rest).map(|_| rest.len())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(received < sent, "{received} of {sent}");
     }
 }
