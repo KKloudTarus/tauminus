@@ -991,11 +991,9 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
 
   #update(snapshot: WorkspaceSnapshot): void {
     if (!this.#disposed && this.#ratios && this.#snapshot.tabs !== snapshot.tabs) {
+      const next = new Map(snapshot.tabs.map((tab) => [tab.id, tab]));
       for (const previous of this.#snapshot.tabs) {
-        this.#ratios.reconcile(
-          previous,
-          snapshot.tabs.find((tab) => tab.id === previous.id),
-        );
+        this.#ratios.reconcile(previous, next.get(previous.id));
       }
     }
     this.#snapshot = snapshot;
