@@ -551,3 +551,75 @@ fn a_helper_program() {
         other => panic!("unknown helper {other}"),
     }
 }
+
+/// The loader starts the host beside the library, so the file checked and the
+/// file started are the same only when both resolve to one folder.
+#[test]
+fn the_pinned_files_resolve_to_their_names_in_one_folder() {
+    let resolve = |found: [&str; 2]| {
+        let mut folder = None;
+        found
+            .iter()
+            .zip(["v/conpty.dll", "v/OpenConsole.exe"])
+            .all(|(real, name)| beside(&mut folder, Path::new(name), Path::new(real)))
+    };
+    assert!(resolve([
+        r"\\?\C:\a\conpty.dll",
+        r"\\?\C:\a\openconsole.exe"
+    ]));
+    for split in [
+        [r"\\?\C:\b\conpty.dll", r"\\?\C:\a\OpenConsole.exe"],
+        [r"\\?\C:\a\conpty.dll", r"\\?\C:\b\OpenConsole.exe"],
+        [r"\\?\C:\a\other.dll", r"\\?\C:\a\OpenConsole.exe"],
+        [r"\\?\C:\a\conpty.dll", r"\\?\C:\a\host.exe"],
+    ] {
+        assert!(!resolve(split), "{split:?}");
+    }
+}
+
+/// A junction moves both files together, and the library's real path is what
+/// the loader opens.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a plain test thread; std makes no junction"
+)]
+fn a_junction_to_the_folder_of_both_files_is_followed() {
+    let dir = copy_of_the_resources();
+    let file = dir.path().join(FOLDER).join(pinned(".dll"));
+    let version = file.parent().unwrap();
+    let moved = dir.path().join("moved");
+    std::fs::rename(version, &moved).unwrap();
+    let made = Command::new("cmd")
+        .args(["/d", "/c", "mklink", "/J"])
+        .args([version, &moved])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let mut loaded = None;
+    let (held, log) = decide(dir.path(), |dll| {
+        loaded = Some(dll.to_owned());
+        Ok(())
+    });
+    assert!(held.is_ok(), "{log}");
+    assert_eq!(
+        std::fs::canonicalize(loaded.unwrap()).unwrap(),
+        std::fs::canonicalize(moved.join("conpty.dll")).unwrap()
+    );
+}
+
+#[test]
+#[expect(clippy::print_stdout, reason = "says why it checked nothing")]
+fn a_library_linked_from_another_folder_is_refused() {
+    let (dir, other) = (copy_of_the_resources(), copy_of_the_resources());
+    let in_folder = |dir: &tempfile::TempDir, end| dir.path().join(FOLDER).join(pinned(end));
+    // Beside the genuine library, a host that was never checked.
+    std::fs::write(in_folder(&other, ".exe"), b"another program").unwrap();
+    let link = in_folder(&dir, ".dll");
+    std::fs::remove_file(&link).unwrap();
+    if let Err(error) = std::os::windows::fs::symlink_file(in_folder(&other, ".dll"), &link) {
+        println!("skipped: a file link needs administrator or Developer Mode: {error}");
+        return;
+    }
+    refused(dir.path(), "beside");
+}

@@ -197,7 +197,6 @@ impl OutputSink for RecordingSink {
 
 fn config() -> SessionConfig {
     SessionConfig {
-        max_sessions: 8,
         flush_bytes: 1024,
         flush_interval: Duration::from_millis(8),
         watermarks: Watermarks::default(),
@@ -1494,51 +1493,28 @@ async fn operations_on_unknown_session_return_not_found() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_sixty_fifth_session_is_refused_with_a_reason() {
-    let h = Harness::new(SessionConfig::default());
-    let remotes: Vec<_> = (0..64).map(|_| h.open_ok()).collect();
-    let refused = h.open().expect_err("the 65th open is refused");
-    assert_eq!(refused.to_string(), "cannot open more than 64 sessions");
-    drop(remotes);
+async fn opens_65_sessions_and_refuses_a_duplicate_id() {
+    let h = Harness::new(config());
+    let open: Vec<_> = (0..65).map(|_| h.open_ok()).collect();
+    assert_eq!(h.sessions.list().len(), 65);
+    let id = open[64].0;
+    assert!(matches!(h.sessions.reserve_as(id), Err(SessionError::Here(other)) if other == id));
 }
 
 #[tokio::test(start_paused = true)]
-async fn session_limit_is_enforced_until_a_session_ends() {
-    let h = Harness::new(SessionConfig {
-        max_sessions: 1,
-        ..config()
-    });
-    let (_, remote) = h.open_ok();
-    assert!(matches!(
-        h.open(),
-        Err(SessionError::LimitReached { max: 1 })
-    ));
-    assert_eq!(
-        h.launcher.launches.load(Ordering::Relaxed),
-        1,
-        "a full table must not start a process"
-    );
-
-    remote
-        .events
-        .send(TerminalEvent::Exited { code: Some(0) })
-        .await
-        .unwrap();
-    settle().await;
-    h.open_ok();
-}
-
-#[tokio::test(start_paused = true)]
-async fn failed_launch_reports_error_and_frees_the_slot() {
-    let h = Harness::new(SessionConfig {
-        max_sessions: 1,
-        ..config()
-    });
+async fn failed_launch_leaves_only_the_previous_session() {
+    let h = Harness::new(config());
+    let (id, mut remote) = h.open_ok();
     h.launcher.fail_next.store(true, Ordering::Relaxed);
     assert!(matches!(
         h.open(),
         Err(SessionError::Launch(LaunchError::Spawn { .. }))
     ));
+    assert_eq!(h.sessions.list().len(), 1);
+    h.sessions.write(id, b"ok".to_vec()).await.unwrap();
+    remote
+        .expect_inputs(&[TerminalInput::Data(b"ok".to_vec())])
+        .await;
     h.open_ok();
 }
 
@@ -1591,11 +1567,10 @@ async fn unacknowledged_output_pauses_reading_until_view_catches_up() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn closing_a_paused_session_terminates_it_and_frees_the_slot() {
+async fn closing_a_paused_session_terminates_it() {
     let h = Harness::with_launcher(
         FakeLauncher::with_event_capacity(2),
         SessionConfig {
-            max_sessions: 1,
             flush_bytes: 4,
             watermarks: Watermarks::new(8, 4).unwrap(),
             ..config()
@@ -1675,18 +1650,10 @@ async fn close_terminates_and_still_delivers_the_exit() {
 
 #[tokio::test(start_paused = true)]
 async fn closed_stream_that_never_exits_is_released_after_the_grace_period() {
-    let h = Harness::new(SessionConfig {
-        max_sessions: 1,
-        ..config()
-    });
+    let h = Harness::new(config());
     let (id, remote) = h.open_ok();
     h.sessions.close(id).unwrap();
     settle().await;
-    assert!(
-        matches!(h.open(), Err(SessionError::LimitReached { .. })),
-        "still within grace"
-    );
-
     assert_eq!(remote.kills(), 0, "kill waits for the grace period");
 
     tokio::time::sleep(Duration::from_millis(2100)).await;
@@ -3829,87 +3796,20 @@ mod live_sz {
     }
 }
 
-/// A stream whose pump ends only `delay` after it was told to stop, as a
-/// connection that takes a moment to wind down.
-fn slow_ending_stream(delay: Duration) -> (TerminalStream, mpsc::Sender<TerminalEvent>) {
-    struct Slow(Mutex<Option<mpsc::Sender<TerminalEvent>>>, Duration);
-    impl Terminator for Slow {
-        fn terminate(&self) {
-            let held = lock(&self.0).take();
-            let delay = self.1;
-            tokio::spawn(async move {
-                tokio::time::sleep(delay).await;
-                drop(held);
-            });
-        }
-    }
-    let (events_tx, events_rx) = mpsc::channel(8);
-    let (input, _input_rx) = mpsc::channel(8);
-    let keep = events_tx.clone();
-    (
-        TerminalStream {
-            input,
-            events: events_rx,
-            terminator: Box::new(Slow(Mutex::new(Some(events_tx)), delay)),
-        },
-        keep,
-    )
-}
-
-/// A manager with all 64 permits held by sessions that end 150 ms after they
-/// are closed.
-fn full_of_slow_sessions() -> (
-    SessionManager,
-    Vec<SessionId>,
-    Vec<mpsc::Sender<TerminalEvent>>,
-) {
-    let sessions = SessionManager::new(SessionConfig {
-        max_sessions: 64,
-        ..SessionConfig::default()
-    });
-    let mut keep = Vec::new();
-    let mut ids = Vec::new();
-    for _ in 0..64 {
-        let (stream, held) = slow_ending_stream(Duration::from_millis(150));
-        keep.push(held);
-        let slot = sessions.reserve().unwrap();
-        ids.push(sessions.attach(
-            slot,
-            stream,
-            RecordingSink::default(),
-            SessionMeta::of(tauminus_domain::SessionKind::Ssh),
-        ));
-    }
-    assert!(matches!(
-        sessions.reserve(),
-        Err(SessionError::LimitReached { .. })
-    ));
-    (sessions, ids, keep)
-}
-
-#[tokio::test]
-async fn a_close_that_only_signals_leaves_the_permit_held_while_the_pump_winds_down() {
-    let (sessions, ids, _keep) = full_of_slow_sessions();
-    sessions.close(ids[0]).unwrap();
-    // The replacement meets the limit: this is the race the wait removes.
-    assert!(matches!(
-        sessions.reserve(),
-        Err(SessionError::LimitReached { .. })
-    ));
-}
-
-#[tokio::test]
-async fn a_replacement_at_the_limit_reserves_once_the_close_that_waited_returns() {
-    let (sessions, ids, _keep) = full_of_slow_sessions();
-    sessions.close_and_wait(ids[0]).await.unwrap();
-    // Its permit is back by the time the close returns, with the pump delayed.
-    let held = sessions.reserve().unwrap();
-    // And only one: the others are still held.
-    assert!(matches!(
-        sessions.reserve(),
-        Err(SessionError::LimitReached { .. })
-    ));
-    drop(held);
+#[tokio::test(start_paused = true)]
+async fn close_waits_for_a_slow_pump() {
+    let h = Harness::new(config());
+    let (id, remote) = h.open_ok();
+    let sessions = Arc::clone(&h.sessions);
+    let closing = tokio::spawn(async move { sessions.close_and_wait(id).await });
+    settle().await;
+    assert_eq!(remote.terminations(), 1);
+    assert!(!closing.is_finished());
+    let _other = h.open_ok();
+    drop(remote);
+    settle().await;
+    assert!(closing.is_finished());
+    closing.await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -4314,7 +4214,8 @@ async fn an_observed_pane_feeds_the_observer() {
         match &item {
             Observed::Evidence { session, .. }
             | Observed::Resync { session, .. }
-            | Observed::Status { session, .. } => assert_eq!(*session, id),
+            | Observed::Status { session, .. }
+            | Observed::Cleared { session, .. } => assert_eq!(*session, id),
         }
         if let Observed::Evidence { evidence, .. } = item {
             seen.push(evidence);
@@ -4601,6 +4502,12 @@ async fn an_observed_pane_tells_the_observer_of_a_repaint() {
 /// Whether a write to another pane goes out when the source, `cols` wide,
 /// printed `gap` after the view asked, with `echo` sent to it.
 async fn goes_out(cols: u16, before: &[u8], gap: &[u8], echo: &[u8]) -> bool {
+    let before = vec![TerminalEvent::Output(before.to_vec())];
+    goes_out_after(cols, before, gap, echo).await
+}
+
+/// [`goes_out`], with all that happened to the source before the view asked.
+async fn goes_out_after(cols: u16, before: Vec<TerminalEvent>, gap: &[u8], echo: &[u8]) -> bool {
     let manager = SessionManager::new(config());
     let open = |cols| {
         let (events_tx, events) = mpsc::channel(16);
@@ -4617,7 +4524,9 @@ async fn goes_out(cols: u16, before: &[u8], gap: &[u8], echo: &[u8]) -> bool {
     };
     let (source, events, _source_input) = open(cols);
     let (peer, _peer_events, _peer_input) = open(cols);
-    send(&events, TerminalEvent::Output(before.to_vec())).await;
+    for event in before {
+        send(&events, event).await;
+    }
     let seen = manager.received(source).unwrap();
     send(&events, TerminalEvent::Output(gap.to_vec())).await;
     let guards = [crate::agents::InputGuard {
@@ -4891,4 +4800,154 @@ async fn output_from_before_a_picture_does_not_come_after_it() {
         waiting_changes(&manager, id),
         [StatusState::Working, StatusState::Idle]
     );
+}
+
+/// `lost`, then enough output to push it out of what is kept, then `kept`.
+fn cut(lost: &[u8], kept: &[u8]) -> Vec<TerminalEvent> {
+    // Moves nothing, and cuts no sequence in two.
+    let filler = "\x07".repeat(RECENT_OUTPUT + 1);
+    [lost, filler.as_bytes(), kept]
+        .map(|bytes| TerminalEvent::Output(bytes.to_vec()))
+        .into()
+}
+
+/// Once output is lost to the ring, what is kept may not say where the cursor
+/// is. Each gap here moves the real cursor and would pass a terminal fed with
+/// what is kept alone.
+#[tokio::test(start_paused = true)]
+async fn a_completion_is_refused_when_what_is_kept_does_not_fix_the_cursor() {
+    let mut passed = Vec::new();
+    for (what, lost, kept, gap, echo) in [
+        ("no absolute position", "\x1b[3;1H", "abc", "\x1b[1;4H", ""),
+        (
+            "a scroll region",
+            "\x1b[1;2r",
+            "\x1b[2;1H\r\n",
+            "\x1b[3;1H",
+            "",
+        ),
+        (
+            "a saved cursor",
+            "\x1b[3;3H\x1b7",
+            "\x1b[2;2H\x1b8",
+            "\x1b[1;1H",
+            "",
+        ),
+        (
+            "an origin mode",
+            "\x1b[3;8r\x1b[?6h",
+            "\x1b[2;2H\x1b[!p",
+            "\x1b[2;2H",
+            "",
+        ),
+        (
+            "tab stops",
+            "\x1b[1;5H\x1bH",
+            "\x1b[2;1H\t",
+            "\x1b[2;9H",
+            "",
+        ),
+        (
+            "no autowrap before",
+            "\x1b[?7l",
+            "\x1b[2;29Habcd",
+            "\x1b[3;3H",
+            "",
+        ),
+        (
+            "no autowrap now",
+            "\x1b[?7l",
+            "\x1b[2;29H",
+            "\x1b[2;29Habcd\x1b[3;3H",
+            "abcd",
+        ),
+    ] {
+        let before = cut(lost.as_bytes(), kept.as_bytes());
+        if goes_out_after(30, before, gap.as_bytes(), echo.as_bytes()).await {
+            passed.push(what);
+        }
+    }
+    assert_eq!(passed, [""; 0]);
+}
+
+/// An absolute position in what is kept fixes the cursor, whatever was lost.
+#[tokio::test(start_paused = true)]
+async fn a_completion_is_sent_on_from_an_absolute_position_after_a_cut() {
+    for (kept, gap, echo) in [
+        ("\x1b[2;2Hg\x1b[2;3H", "\x1b[2;3Hit\x1b[2;5H", "it"),
+        (
+            "\x1b[?25l\x1b[1;3H\x1b[93mg\x1b[39;49m\x1b[0m\x1b[1;4H\x1b[?25h",
+            "\x1b[?25l\x1b[1;4H\x1b[?25h",
+            "",
+        ),
+        // A row drawn after it: text, an erase, a title and a return.
+        ("\x1b[4;1H\r>\x1b[K\x1b]0;a title\x07 g", "\x1b[4;4H", ""),
+    ] {
+        let before = cut(CMD_START, kept.as_bytes());
+        assert!(
+            goes_out_after(30, before, gap.as_bytes(), echo.as_bytes()).await,
+            "{kept:?}"
+        );
+    }
+}
+
+/// A resize and a holder's picture change what is on the screen without
+/// output: only a position that came after them says where the cursor is.
+#[tokio::test(start_paused = true)]
+async fn a_completion_needs_a_position_after_a_resize_or_a_picture() {
+    let resized = |cols| TerminalEvent::Resized(TerminalSize::new(cols, 8).unwrap());
+    let output = |bytes: &str| TerminalEvent::Output(bytes.into());
+    let picture = || {
+        [
+            TerminalEvent::Repaint(Repaint::Start { fresh: true }),
+            TerminalEvent::Repaint(Repaint::End { same: false }),
+        ]
+    };
+    for (what, before, gap, goes) in [
+        (
+            "resized after the position",
+            vec![output("\x1b[3;3Hg"), resized(20)],
+            "\x1b[3;4H",
+            false,
+        ),
+        (
+            "a position after the resize",
+            vec![output("x"), resized(20), output("\x1b[3;3Hg")],
+            "\x1b[3;4H",
+            true,
+        ),
+        (
+            "resized before any output",
+            vec![resized(20), output("\r\n>")],
+            "\x1b[2;2H",
+            true,
+        ),
+        (
+            "the same size again",
+            vec![output("\r\n>"), resized(30)],
+            "\x1b[2;2H",
+            true,
+        ),
+        (
+            "painted, then no position",
+            picture().into_iter().chain([output("\r\n>")]).collect(),
+            "\x1b[2;2H",
+            false,
+        ),
+        (
+            "painted, then a position",
+            picture()
+                .into_iter()
+                .chain([output("\x1b[2;2Hg")])
+                .collect(),
+            "\x1b[2;3H",
+            true,
+        ),
+    ] {
+        assert_eq!(
+            goes_out_after(30, before, gap.as_bytes(), b"").await,
+            goes,
+            "{what}"
+        );
+    }
 }

@@ -57,11 +57,13 @@ fn checked(resources: &Path, load: impl FnOnce(&Path) -> io::Result<()>) -> io::
 }
 
 /// Opens each pinned file, denying writes and deletion, and hashes what it
-/// opened. A relative path or a network share is refused. The path returned is
-/// where the library's handle is, without links.
+/// opened. A relative path or a network share is refused, as are files that do
+/// not resolve to their names in one folder. The path returned is where the
+/// library's handle is, without links.
 fn hold_pinned(resources: &Path) -> io::Result<(PathBuf, Vec<File>)> {
     let mut library = None;
     let mut held = Vec::new();
+    let mut folder = None;
     for (pin, name) in pins() {
         let path = resources.join(FOLDER).join(name);
         let named =
@@ -82,6 +84,16 @@ fn hold_pinned(resources: &Path) -> io::Result<(PathBuf, Vec<File>)> {
                 format!("{} does not have the pinned SHA-256", path.display()),
             ));
         }
+        if !beside(&mut folder, Path::new(name), &real) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{} leads to {}, not under its name beside the other pinned file",
+                    path.display(),
+                    real.display()
+                ),
+            ));
+        }
         if Path::new(name).extension().is_some_and(|end| end == "dll") {
             library = Some(real);
         }
@@ -89,6 +101,18 @@ fn hold_pinned(resources: &Path) -> io::Result<(PathBuf, Vec<File>)> {
     }
     let library = library.ok_or_else(|| io::Error::other("no library is pinned"))?;
     Ok((library, held))
+}
+
+/// Whether `real`, where the pinned `name` resolved to, has that name and lies
+/// in the folder of those before it: the loader starts `OpenConsole.exe`
+/// beside the library it loads.
+fn beside(folder: &mut Option<PathBuf>, name: &Path, real: &Path) -> bool {
+    let named = real
+        .file_name()
+        .zip(name.file_name())
+        .is_some_and(|(found, pinned)| found.eq_ignore_ascii_case(pinned));
+    real.parent()
+        .is_some_and(|parent| named && folder.get_or_insert_with(|| parent.to_owned()) == parent)
 }
 
 #[cfg(test)]

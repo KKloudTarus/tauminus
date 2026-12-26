@@ -453,7 +453,6 @@ fn no_link() -> AgentRuntimeError {
 impl From<AgentError> for CommandError {
     fn from(error: AgentError) -> Self {
         let code = match &error {
-            AgentError::Cap => ErrorCode::LimitReached,
             AgentError::NotFound => ErrorCode::NotFound,
             AgentError::Duplicate => ErrorCode::Internal,
             AgentError::Runtime(AgentRuntimeError::Unavailable(_)) => ErrorCode::Unsupported,

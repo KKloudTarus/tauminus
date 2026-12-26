@@ -76,7 +76,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tauminus_domain::interactive_modes::{ModeScanner, Modes, Switch};
-use tauminus_domain::osc_status::{OscSignal, StatusReport};
+use tauminus_domain::osc_status::{OscSignal, StatusChange, StatusReport};
 use tauminus_domain::shell_marks::{Mark, MarkScanner, ScanEvent};
 use tauminus_domain::{HostRef, SessionId, SessionKind, SessionMeta};
 use tokio::sync::mpsc;
@@ -109,7 +109,7 @@ pub enum Lifecycle {
 }
 
 /// What a session's output or input showed, for the observer's task.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Observed {
     Evidence {
         session: SessionId,
@@ -126,6 +126,12 @@ pub enum Observed {
     },
     /// The session's OSC 7501 records have a change to drain.
     Status { session: SessionId, at: Instant },
+    /// What waited in the records when a return to the prompt cleared them.
+    Cleared {
+        session: SessionId,
+        changes: Vec<StatusChange>,
+        at: Instant,
+    },
 }
 
 /// The observer task's ends of the queues.
@@ -475,7 +481,7 @@ impl PaneFeed {
                 }
                 Pending::Report(report) => changed |= self.status.report(report),
                 Pending::Returned => {
-                    self.status.records().reset();
+                    self.clear(state, at);
                     changed = false;
                 }
             }
@@ -492,6 +498,25 @@ impl PaneFeed {
         }
         state.shrink();
         asked
+    }
+
+    /// The command ended, and its records go. A run bound to it still hears
+    /// what waited, such as its `done`: with no room, or no run, it is lost.
+    fn clear(&self, state: &mut PaneState, at: Instant) {
+        let changes = {
+            let mut records = self.status.records();
+            let changes = records.drain();
+            records.reset();
+            changes
+        };
+        if !changes.is_empty() {
+            self.resynced(state, at);
+            let _ = self.offer(Observed::Cleared {
+                session: self.session,
+                changes,
+                at,
+            });
+        }
     }
 
     /// The session's records changed by other than its output: its holder

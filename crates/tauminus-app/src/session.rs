@@ -16,7 +16,7 @@ use tauminus_domain::{
 };
 use thiserror::Error;
 use tokio::sync::mpsc::error::TryRecvError;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, mpsc, watch};
+use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
@@ -29,9 +29,6 @@ use crate::ports::{
 /// Limits and timings for terminal sessions.
 #[derive(Debug, Clone, Copy)]
 pub struct SessionConfig {
-    /// Open sessions allowed at once. Each one holds a pump task and the
-    /// adapter's I/O threads or tasks, so the count must be bounded.
-    pub max_sessions: usize,
     /// Batch size that is sent without waiting for the flush interval.
     pub flush_bytes: usize,
     /// Under sustained output, the longest time bytes wait in the batcher.
@@ -39,14 +36,12 @@ pub struct SessionConfig {
     pub flush_interval: Duration,
     pub watermarks: Watermarks,
     /// How long a closed session waits for its stream to report an exit.
-    /// A process that ignores hang-up must not hold a session slot forever.
     pub close_grace: Duration,
 }
 
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
-            max_sessions: 64,
             flush_bytes: 64 * 1024,
             flush_interval: Duration::from_millis(8),
             watermarks: Watermarks::default(),
@@ -61,8 +56,6 @@ pub enum SessionError {
     NotFound(SessionId),
     #[error("{0} is already here")]
     Here(SessionId),
-    #[error("cannot open more than {max} sessions")]
-    LimitReached { max: usize },
     #[error("failed to start session")]
     Launch(#[source] LaunchError),
     #[error("a file transfer runs in this session: Ctrl+C cancels it")]
@@ -130,7 +123,7 @@ impl InputSource<'_> {
     }
 }
 
-/// The longest [`SessionManager::close_and_wait`] waits for a permit.
+/// The longest [`SessionManager::close_and_wait`] waits for the pump.
 const RELEASE_WAIT: Duration = Duration::from_secs(10);
 
 /// How long the pump of an agent's session holds its first output for the
@@ -139,17 +132,17 @@ const RELEASE_WAIT: Duration = Duration::from_secs(10);
 /// its output after this and the model starts mid-stream, as before.
 pub(crate) const AGENT_TAP_WAIT: Duration = Duration::from_secs(5);
 
-/// A reserved place for one session. Reserve before starting a process or a
-/// connection, so a full session table never leaves a stray process behind.
-/// Dropping the slot returns it; the pump holds it until the stream ends.
 #[derive(Debug)]
 pub struct SessionSlot {
-    _permit: OwnedSemaphorePermit,
     size: TerminalSize,
     id: SessionId,
 }
 
 impl SessionSlot {
+    fn into_parts(self) -> (SessionId, TerminalSize) {
+        (self.id, self.size)
+    }
+
     /// The id the session of this slot gets.
     pub fn id(&self) -> SessionId {
         self.id
@@ -178,8 +171,6 @@ impl SessionSlot {
 /// Shared state:
 /// - `sessions` maps ids to live sessions under a `std` mutex. The lock is held
 ///   only to insert, look up, or remove an entry, never across an `.await`.
-/// - `slots` bounds live sessions. A session's permit lives in its pump task,
-///   so a slot frees only when the stream has actually ended.
 /// - Each session's [`SessionControl`] is shared between the manager and the
 ///   pump through atomics and `Notify`.
 ///
@@ -188,7 +179,6 @@ impl SessionSlot {
 #[derive(Debug)]
 pub struct SessionManager {
     config: SessionConfig,
-    slots: Arc<Semaphore>,
     /// Every id of this run, so that none is taken up a second time.
     used: Mutex<HashSet<SessionId>>,
     sessions: Arc<Mutex<HashMap<SessionId, SessionEntry>>>,
@@ -290,7 +280,7 @@ struct SessionControl {
     device_output: std::sync::OnceLock<broadcast::Sender<Arc<[u8]>>>,
     /// Managed input queued or in flight at the physical writer.
     pending_writes: Arc<AtomicUsize>,
-    /// The pump has ended and the session's permit is back.
+    /// The pump has ended.
     released: AtomicBool,
     released_wake: Notify,
     /// Acknowledged bytes not yet applied by the pump. A flood of small acks
@@ -370,6 +360,9 @@ struct Recent {
     buf: Vec<u8>,
     /// Where the oldest byte is, once `buf` is full.
     start: usize,
+    /// How many bytes had come when the screen last changed by other than
+    /// them: a resize or a holder's picture.
+    redrawn: Option<u64>,
 }
 
 impl Recent {
@@ -421,7 +414,9 @@ impl Recent {
     /// prefix of the suffix it already received. The console host shipped on
     /// Windows writes such an echo between cursor positions (#1181), so a
     /// position passes where the echo so far leaves the cursor, and nowhere
-    /// else: not another row but by wrapping, not after a scroll.
+    /// else: not another row but by wrapping, not after a scroll. Once output
+    /// is lost to the ring or the screen was redrawn, the cursor is known
+    /// only from a position in what is kept ([`EchoCursor::anchored`]).
     fn still_completing(
         &self,
         received: u64,
@@ -437,7 +432,16 @@ impl Recent {
         let kept = self.last(self.buf.len());
         let (before, bytes) = kept.split_at(kept.len() - gap);
         // Followed only when a position is there to check.
-        let mut cursor = bytes.contains(&b'H').then(|| EchoCursor::at(before, size));
+        let cursor = bytes.contains(&b'H').then(|| {
+            let lost = received.saturating_sub(self.buf.len() as u64);
+            if lost == 0 && self.redrawn.is_none() {
+                return Some(EchoCursor::at(before, size));
+            }
+            let from = self.redrawn.unwrap_or(0).saturating_sub(lost);
+            let from = usize::try_from(from).unwrap_or(usize::MAX);
+            EchoCursor::anchored(before.get(from..)?, size)
+        });
+        let mut cursor = cursor.flatten();
         let mut rest = bytes;
         while let Some((&byte, next)) = rest.split_first() {
             if let Some(csi) = rest.strip_prefix(b"\x1b[") {
@@ -491,6 +495,17 @@ struct EchoCursor {
     cols: usize,
     /// The start of a character whose other bytes have not come.
     part: Vec<u8>,
+    /// All the output that shaped the screen was read.
+    whole: bool,
+}
+
+/// Whether `bytes` start with an absolute position, `CSI r;cH`.
+fn is_position(bytes: &[u8]) -> bool {
+    bytes.strip_prefix(b"\x1b[").is_some_and(|csi| {
+        csi.iter()
+            .find(|&&b| !b.is_ascii_digit() && b != b';')
+            .is_some_and(|&b| b == b'H')
+    })
 }
 
 impl EchoCursor {
@@ -504,21 +519,86 @@ impl EchoCursor {
             terminal,
             cols,
             part: Vec::new(),
+            whole: true,
         }
     }
 
-    /// Takes one byte of the echo. False when its character scrolled the
-    /// screen: the cursor went back and no row down.
+    /// From the last absolute position in `kept`, when what came before it is
+    /// unknown: cut from the ring, or drawn by a resize or a picture. Unseen
+    /// there, a scroll region, no autowrap, tab stops, a saved cursor, the
+    /// alternate screen or an origin mode may be set. An origin mode offsets
+    /// every position alike, but the others change where a newline, a wrap, a
+    /// tab or a restore takes the cursor. So `None` without a position, or
+    /// when more follows it than text on its row, `CR`, colors, erases,
+    /// titles and modes that move nothing. O(`kept`).
+    fn anchored(kept: &[u8], size: TerminalSize) -> Option<Self> {
+        let from = (0..kept.len()).rev().find(|&at| is_position(&kept[at..]))?;
+        let mut rest = &kept[from..];
+        let mut cursor = Self::at(&[], size);
+        cursor.whole = false;
+        while let Some((&byte, next)) = rest.split_first() {
+            if byte >= b' ' && byte != 0x7f {
+                if !cursor.echoed(byte) {
+                    return None;
+                }
+                rest = next;
+                continue;
+            }
+            // A character cut off by a control is not one the cursor passed.
+            if !cursor.part.is_empty() {
+                return None;
+            }
+            let len = if let Some(csi) = rest.strip_prefix(b"\x1b[") {
+                let end = csi.iter().position(|b| (0x40..=0x7e).contains(b))?;
+                let still = match csi[end] {
+                    // The first is the position itself: none comes later.
+                    b'H' => true,
+                    b'm' | b'K' | b'J' | b'X' => csi[..end]
+                        .iter()
+                        .all(|b| b.is_ascii_digit() || matches!(b, b';' | b':')),
+                    b'h' | b'l' => {
+                        matches!(&csi[..end], b"?7" | b"?25" | b"?1004" | b"?2004" | b"?9001")
+                    }
+                    _ => false,
+                };
+                still.then_some(end + 3)?
+            } else if let Some(osc) = rest.strip_prefix(b"\x1b]") {
+                let end = osc.iter().position(|&b| b == 0x07 || b == 0x1b)?;
+                match osc[end..] {
+                    [0x07, ..] => end + 3,
+                    [0x1b, b'\\', ..] => end + 4,
+                    _ => return None,
+                }
+            } else {
+                matches!(byte, b'\r' | 0x07).then_some(1)?
+            };
+            let (control, after) = rest.split_at(len);
+            cursor.terminal.feed(std::str::from_utf8(control).ok()?);
+            rest = after;
+        }
+        Some(cursor)
+    }
+
+    /// Takes one byte of text. False when its character scrolled the screen,
+    /// the cursor going back and no row down, or, without the whole output,
+    /// left its row: it may wrap elsewhere or nowhere.
     fn echoed(&mut self, byte: u8) -> bool {
         self.part.push(byte);
         let Ok(text) = std::str::from_utf8(&self.part) else {
             return true;
         };
+        if !self.whole && text.chars().any(char::is_control) {
+            return false;
+        }
         let before = self.terminal.cursor();
         self.terminal.feed(text);
         self.part.clear();
         let after = self.terminal.cursor();
-        after.row > before.row || after.col >= before.col
+        if self.whole {
+            after.row > before.row || after.col >= before.col
+        } else {
+            after.row == before.row && after.col >= before.col
+        }
     }
 
     /// Whether the parameters of a `CSI H` name the cursor.
@@ -600,10 +680,9 @@ impl SessionManager {
     pub fn new(config: SessionConfig) -> Self {
         Self {
             config,
-            slots: Arc::new(Semaphore::new(config.max_sessions)),
             used: Mutex::default(),
             sessions: Arc::default(),
-            ended: Arc::new(Mutex::new(EndedSessions::new(config.max_sessions))),
+            ended: Arc::new(Mutex::new(EndedSessions::new(64))),
             page: AtomicU64::new(0),
             transfers: std::sync::OnceLock::new(),
             device_authorizer: Arc::default(),
@@ -697,15 +776,10 @@ impl SessionManager {
     /// had it already: taken up again, it would have two connections that
     /// push each other out.
     pub fn reserve_as(&self, id: SessionId) -> Result<SessionSlot, SessionError> {
-        let slots = Arc::clone(&self.slots).try_acquire_owned();
-        let permit = slots.map_err(|_| SessionError::LimitReached {
-            max: self.config.max_sessions,
-        })?;
         if !lock(&self.used).insert(id) {
             return Err(SessionError::Here(id));
         }
         Ok(SessionSlot {
-            _permit: permit,
             size: TerminalSize::default(),
             id,
         })
@@ -746,10 +820,10 @@ impl SessionManager {
     /// Lists a session from before this run that is over, with `words` in
     /// place of the last screen nobody has.
     pub fn keep_ended(&self, slot: SessionSlot, meta: SessionMeta, words: &str, end: SessionEnd) {
-        let id = slot.id;
-        let mut screen = screen::ScreenHistory::new(slot.size);
+        let (id, size) = slot.into_parts();
+        let mut screen = screen::ScreenHistory::new(size);
         screen.output(words.as_bytes());
-        lock(&self.ended).keep(id, screen, 0, meta, end, Some(slot));
+        lock(&self.ended).keep(id, screen, 0, meta, end, false);
     }
 
     fn run(
@@ -765,7 +839,7 @@ impl SessionManager {
             events,
             terminator,
         } = stream;
-        let id = slot.id;
+        let (id, size) = slot.into_parts();
         let page = sink.as_ref().and_then(|sink| sink.page());
         // A kept one has its screen to paint, whatever its agent's tap does.
         let kept = sink.is_none();
@@ -783,9 +857,9 @@ impl SessionManager {
         let control = Arc::new(SessionControl {
             status: status_of(observed.as_deref()),
             observed,
-            screen: Mutex::new(screen::ScreenHistory::new(slot.size)),
+            screen: Mutex::new(screen::ScreenHistory::new(size)),
             desktop: Mutex::new(DesktopControl {
-                grid: slot.size,
+                grid: size,
                 observer: None,
             }),
             acks: Mutex::new(Acks {
@@ -857,7 +931,6 @@ impl SessionManager {
             authorizer: Arc::clone(&self.device_authorizer),
             follower,
             feed,
-            slot,
         };
         tokio::spawn(async move {
             let end = pump.run().await;
@@ -1312,11 +1385,7 @@ impl SessionManager {
         let _ = tokio::time::timeout(RELEASE_WAIT, ended).await;
     }
 
-    /// Ends the session and waits until its pump has ended and its permit is
-    /// back, so a replacement that reserves next cannot meet the limit
-    /// because the old session is still winding down. Waits at most
-    /// [`RELEASE_WAIT`]; a session that does not end by then is left to its
-    /// close grace and this returns.
+    /// Ends the session and waits up to [`RELEASE_WAIT`] for its pump to finish.
     ///
     /// # Errors
     /// [`SessionError::NotFound`] when no such session is open.
@@ -1465,7 +1534,7 @@ impl SessionManager {
 }
 
 impl SessionControl {
-    /// Waits until the session's pump ended and its permit is back.
+    /// Waits until the session's pump ended.
     async fn released(&self) {
         loop {
             let woken = self.released_wake.notified();
@@ -1576,7 +1645,6 @@ struct Close {
     authorizer: Arc<std::sync::OnceLock<Arc<dyn DeviceAuthorizer>>>,
     follower: Option<Arc<dyn crate::ports::StreamFollower>>,
     feed: Option<Arc<crate::observer::feed::Feed>>,
-    slot: SessionSlot,
 }
 
 impl Close {
@@ -1604,7 +1672,6 @@ impl Close {
         if let Some(feed) = &self.feed {
             feed.ended(id, pump.meta.kind);
         }
-        let mut slot = Some(self.slot);
         {
             let mut sessions = lock(&self.registry);
             // Absent: it was closed, and nobody may ask for it again.
@@ -1612,15 +1679,8 @@ impl Close {
                 // A page that went as the stream ended saw nothing of it.
                 pump.drop_gone_view();
                 let screen = lock(&pump.control.screen).take();
-                // Unseen, it keeps its place: what waits for a view counts
-                // against the same limit as what runs.
-                let unseen = if pump.view.is_none() {
-                    slot.take()
-                } else {
-                    None
-                };
                 let meta = pump.meta.clone();
-                lock(&self.ended).keep(id, screen, pump.delivered, meta, end, unseen);
+                lock(&self.ended).keep(id, screen, pump.delivered, meta, end, pump.view.is_some());
             }
         }
         // A view that asked as the stream ended is answered as one that asks
@@ -1635,7 +1695,6 @@ impl Close {
         if let Some(authorizer) = self.authorizer.get() {
             authorizer.session_ended(id);
         }
-        drop(slot);
         pump.control.released.store(true, Ordering::Release);
         pump.control.released_wake.notify_waiters();
         debug!(%id, "session ended");
@@ -1965,6 +2024,7 @@ impl Pump {
         match paint {
             Repaint::Start { fresh } => {
                 self.flush();
+                self.redrawn();
                 self.control.status.repaint_start();
                 // The view waits for the whole picture.
                 self.desktop_gapped = true;
@@ -1985,6 +2045,7 @@ impl Pump {
                 // Output that came before the picture is read before it
                 // takes the records' place.
                 self.flush();
+                self.redrawn();
                 if self.control.status.repaint_end() {
                     if let Some(observed) = &self.control.observed {
                         observed.reported();
@@ -2001,6 +2062,12 @@ impl Pump {
                 let _ = self.show_checkpoint(snapshot);
             }
         }
+    }
+
+    /// The screen changed by other than the output so far.
+    fn redrawn(&self) {
+        let mut recent = lock(&self.control.recent);
+        recent.redrawn = Some(self.control.received.load(Ordering::Relaxed));
     }
 
     fn absorb_output(&mut self, chunk: Vec<u8>) {
@@ -2154,7 +2221,12 @@ impl Pump {
             }
             self.flush_desktop_backlog();
         }
+        let resized = lock(&self.control.screen).size() != size;
         lock(&self.control.screen).resize(size);
+        // A blank screen is the same at any size.
+        if resized && self.control.received.load(Ordering::Relaxed) > 0 {
+            self.redrawn();
+        }
         {
             let mut desktop = lock(&self.control.desktop);
             desktop.grid = size;

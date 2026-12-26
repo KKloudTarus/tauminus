@@ -1101,3 +1101,69 @@ fn a_repeated_working_is_given_and_a_repainted_one_is_not() {
     apply_pairs(&mut records, "app=claude-code:state=idle");
     assert_eq!(records.drain(), []);
 }
+
+/// A `working` the records show again was not said now, so it has no time and
+/// answers no hook's question.
+#[test]
+fn a_working_shown_again_has_no_time() {
+    let drained = |records: &mut StatusRecords| {
+        records
+            .drain()
+            .into_iter()
+            .map(|change| match change {
+                StatusChange::Report { report, at } => (report.state, at.0),
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let working = StatusState::Working;
+    let mut painted = StatusRecords::default();
+    apply_pairs(&mut painted, "app=codex:state=working");
+    let mut records = StatusRecords::default();
+    assert!(records.replace(painted, HostTime(50)));
+    assert_eq!(drained(&mut records), [(working, 0)]);
+    // A child that leaves without saying `working` answered nothing.
+    for gone in ["done", "idle", "clear"] {
+        apply_pairs(&mut records, "app=codex:id=a:state=blocked");
+        drained(&mut records);
+        apply_pairs(&mut records, &format!("app=codex:id=a:state={gone}"));
+        assert_eq!(drained(&mut records), [(working, 0)], "{gone}");
+    }
+    apply_pairs(&mut records, "app=codex:id=a:state=blocked");
+    drained(&mut records);
+    apply_pairs(&mut records, "app=codex:id=a:state=working");
+    assert_eq!(drained(&mut records), [(working, 7)]);
+    // A question shown again keeps its time: none would make it older than
+    // every hook report.
+    let mut painted = StatusRecords::default();
+    apply_pairs(&mut painted, "app=codex:state=blocked");
+    assert!(records.replace(painted, HostTime(60)));
+    assert_eq!(drained(&mut records), [(StatusState::Blocked(None), 60)]);
+}
+
+/// A child that was queued as the one that shows can be forgotten with the
+/// run that ended: what waits still ends at what the records show.
+#[test]
+fn what_waits_after_an_idle_read_ends_at_what_the_records_show() {
+    let mut records = StatusRecords::default();
+    for pairs in [
+        "app=codex:state=working",
+        "app=codex:id=a:state=blocked:kind=permission",
+        "app=codex:id=b:state=blocked:kind=question",
+    ] {
+        apply_pairs(&mut records, pairs);
+    }
+    drained(&mut records);
+    let mark = records.mark();
+    apply_pairs(&mut records, "app=codex:id=a:state=clear");
+    apply_pairs(&mut records, "app=codex:state=working");
+    records.forget_until(mark);
+    assert_eq!(records.effective(), Some(StatusState::Working));
+    assert_eq!(
+        drained(&mut records),
+        [
+            Some(StatusState::Blocked(Some(InputKind::Question))),
+            Some(StatusState::Working)
+        ]
+    );
+}

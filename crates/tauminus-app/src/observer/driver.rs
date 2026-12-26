@@ -35,6 +35,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tauminus_domain::SessionId;
+use tauminus_domain::osc_status::StatusChange;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -210,12 +211,23 @@ impl Driver {
             Observed::Status { session, at } => {
                 let at = self.ms(at);
                 for change in self.tracker.reported(session, at) {
-                    let tracker = &mut self.tracker;
-                    self.hub
-                        .batch(|batch| tracker.apply_report(batch, session, change));
+                    self.apply_report(session, change);
+                }
+            }
+            Observed::Cleared {
+                session, changes, ..
+            } => {
+                for change in changes {
+                    self.apply_report(session, change);
                 }
             }
         }
+    }
+
+    fn apply_report(&mut self, session: SessionId, change: StatusChange) {
+        let tracker = &mut self.tracker;
+        self.hub
+            .batch(|batch| tracker.apply_report(batch, session, change));
     }
 
     /// Issues the reads due now as one batch on a blocking thread.

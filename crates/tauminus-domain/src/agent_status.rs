@@ -85,9 +85,17 @@
 //!
 //! What the last hook report and the last OSC 7501 report said stays
 //! readable apart from the activity ([`AgentState::hook_report`],
-//! [`AgentState::osc_report`]). A hook's Needs input is also held for the send
-//! gate ([`AgentState::hook_waits`]) until a later hook report, or an OSC 7501
-//! `working` that came after it.
+//! [`AgentState::osc_report`]).
+//!
+//! A question is also held for the send gate, apart from the activity. A
+//! hook's ([`AgentState::hook_waits`]) is answered by a later hook report or
+//! by an OSC 7501 `working` received after it. OSC 7501's
+//! ([`AgentState::osc_waits`]) is answered by a later OSC 7501 report that is
+//! not Needs input, or by a hook report received after it. Within one source
+//! "later" is the order of its numbers. Across the two the reports come by
+//! different paths, so only their times say: equal times answer nothing, and
+//! neither do times of two clocks
+//! ([`AgentState::with_hooks_on_another_clock`]).
 //!
 //! One [`AgentState`] follows one agent launch (one `TAUMINUS_AGENT` key,
 //! ADR 0037). A new launch starts a new state.
@@ -97,6 +105,8 @@
 //! [`apply`] is O(1) time and space: a fixed array of five sequence numbers,
 //! a bit set of live sources and a few copied enums. [`AgentState`] is
 //! `Copy`.
+
+use std::num::NonZeroU64;
 
 use crate::osc_status::StatusState;
 
@@ -224,9 +234,10 @@ impl Source {
     }
 }
 
-/// Milliseconds since the Unix epoch on the host's clock. All evidence of one
-/// state uses one clock; the caller converts. Time is recorded, never used to
-/// decide a status.
+/// Milliseconds since the Unix epoch. A hook report carries the time on the
+/// clock of the host it ran on, every other report the time on the clock of
+/// the computer that read it. Time never decides the status; the send gate
+/// alone orders a hook's report against OSC 7501's by it. Zero is no time.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HostTime(pub u64);
 
@@ -542,9 +553,12 @@ pub struct AgentState {
     /// What the last accepted report of a hook and of OSC 7501 said.
     hook_report: Option<HookReport>,
     osc_report: Option<StatusState>,
-    /// The last accepted hook report was Needs input, and no OSC 7501
-    /// `working` came after it.
-    hook_waits: bool,
+    /// The hooks run on a host whose clock is not this computer's.
+    hooks_on_another_clock: bool,
+    /// When the hook, and when OSC 7501, asked a question nothing has
+    /// answered yet, in [`HostTime`] milliseconds.
+    hook_asked: Option<NonZeroU64>,
+    osc_asked: Option<NonZeroU64>,
 }
 
 impl AgentState {
@@ -582,7 +596,26 @@ impl AgentState {
             screen_danger: None,
             hook_report: None,
             osc_report: None,
-            hook_waits: false,
+            hooks_on_another_clock: false,
+            hook_asked: None,
+            osc_asked: None,
+        }
+    }
+
+    /// For an agent whose hooks run on another host than this computer: their
+    /// times cannot be compared with those of the pane's reports.
+    #[must_use]
+    pub const fn with_hooks_on_another_clock(mut self) -> Self {
+        self.hooks_on_another_clock = true;
+        self
+    }
+
+    /// Whether a report at `at` is known to come after a question of the other
+    /// source at `asked`.
+    const fn answers(&self, at: HostTime, asked: Option<NonZeroU64>) -> bool {
+        match asked {
+            Some(asked) => !self.hooks_on_another_clock && at.0 > asked.get(),
+            None => false,
         }
     }
 
@@ -725,9 +758,17 @@ impl AgentState {
     }
 
     /// Whether the last hook report was Needs input and nothing has said
-    /// otherwise: a later hook report, or an OSC 7501 `working` after it.
+    /// otherwise: a later hook report, or an OSC 7501 `working` received after
+    /// it.
     pub const fn hook_waits(&self) -> bool {
-        self.hook_waits
+        self.hook_asked.is_some()
+    }
+
+    /// Whether OSC 7501 asked and nothing has said otherwise: a later report
+    /// of its own, or a hook report received after it. The activity can have
+    /// moved meanwhile, by a hook's turn end.
+    pub const fn osc_waits(&self) -> bool {
+        self.osc_asked.is_some()
     }
 
     /// The observed process exit, retained when later evidence settles the turn.
@@ -873,11 +914,7 @@ impl AgentState {
                 _ => None,
             };
         }
-        if source == Source::Hook {
-            self.hook_waits = matches!(step, Step::NeedsInput(_));
-        } else if source == Source::Osc7501 && matches!(step, Step::Working) {
-            self.hook_waits = false;
-        }
+        self.ask(source, step, stamp.at);
         let holder = self.holder();
         let holds = match (source, step) {
             // A withdrawn record says nothing about a status the source did
@@ -910,6 +947,28 @@ impl AgentState {
         self.commit(view, source, stamp.at, ended_turn);
         if source >= Source::Screen {
             self.stale = None;
+        }
+    }
+
+    /// Keeps what a hook and OSC 7501 ask for the send gate. See the module
+    /// documentation.
+    fn ask(&mut self, source: Source, step: Step, at: HostTime) {
+        let asks = matches!(step, Step::NeedsInput(_));
+        let asked = asks.then(|| NonZeroU64::new(at.0).unwrap_or(NonZeroU64::MIN));
+        match source {
+            Source::Hook => {
+                if !asks && self.answers(at, self.osc_asked) {
+                    self.osc_asked = None;
+                }
+                self.hook_asked = asked;
+            }
+            Source::Osc7501 => {
+                if matches!(step, Step::Working) && self.answers(at, self.hook_asked) {
+                    self.hook_asked = None;
+                }
+                self.osc_asked = asked;
+            }
+            Source::Screen | Source::Weak | Source::Process => {}
         }
     }
 
@@ -971,8 +1030,9 @@ impl AgentState {
                     self.commit(self.view, Source::Process, at, false);
                     return;
                 }
-                // The process took its question with it.
-                self.hook_waits = false;
+                // The process took its questions with it.
+                self.hook_asked = None;
+                self.osc_asked = None;
                 let ended = Ended {
                     run: self.view,
                     cause,
