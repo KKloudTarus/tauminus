@@ -1,0 +1,1611 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Which agent opened which, and what their commands do (#1187).
+//!
+//! [`AgentCalls`] keeps one [`AgentNode`] per agent launched with calls on. A
+//! plain terminal has none: its session id is the parent of what it opens.
+//!
+//! # Who may do what
+//!
+//! Every caller in a running local terminal sees and controls every node:
+//! "You can wait for, read from, send to or stop other agents" (the guide).
+//! A caller whose session does not run is refused, and a plain terminal is no
+//! target: it has nothing to read and cannot receive.
+//!
+//! # One lock
+//!
+//! The nodes and the waits are under one lock, never held across an await or
+//! a call to an adapter or the launcher. A state is checked and a wait
+//! registered under the same hold, and so are the limits and an insert.
+//!
+//! # One report
+//!
+//! Each stop and end reaches a running opener once: by its own `wait` when
+//! that takes the result, else as one message.
+//!
+//! Tasks, messages, answers and screens stay in memory. The store gets ids
+//! and the CLI's conversation reference, and the log neither.
+
+pub mod intro;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tauminus_domain::agent_call::{
+    AgentEvent, AgentNode, CallState, Change, IdError, LIMITS_FILE, Limits, Reason, StopReport,
+    TreeLimit, elapsed_text, find_id, marked, shown_id,
+};
+use tauminus_domain::agent_launch::{AgentCli, LaunchToken, validate_arg_list};
+use tauminus_domain::{HostPath, HostRef, OsFamily, SessionId};
+use thiserror::Error;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
+use tracing::warn;
+
+use crate::ports::{
+    AgentAdapter, AgentEvents, CallTerminals, CallerTerminal, Delivery, EntryKind, FsError, Hook,
+    HookReply, HostFs, LaunchCtx, ProjectFs, ProjectReadHandle, WorkerCli, WorkerLauncher,
+    WorkerSlot,
+};
+use crate::state::{AgentLinkRecord, StateStore};
+
+/// How long one `wait` call lasts.
+pub const WAIT_LIMIT: Duration = Duration::from_secs(50);
+
+/// The most of a limits file that is read.
+const MAX_LIMITS_BYTES: u64 = 64 * 1024;
+
+/// The checkout a start asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Worktree {
+    Unnamed,
+    Named(String),
+}
+
+#[derive(Clone)]
+pub struct StartRequest {
+    /// The command name, as `claude` or `codex`.
+    pub cli: String,
+    pub headless: bool,
+    /// The caller's working directory.
+    pub folder: String,
+    pub task: String,
+    pub args: Vec<String>,
+    pub worktree: Option<Worktree>,
+}
+
+impl std::fmt::Debug for StartRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StartRequest")
+            .field("headless", &self.headless)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One row of `ls`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub id: String,
+    pub cli: &'static str,
+    pub state: CallState,
+    pub elapsed: Option<String>,
+    pub parent: Option<String>,
+}
+
+/// A stop, as a `wait` reply carries it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Reported {
+    pub reason: &'static str,
+    /// The part of the answer to show.
+    pub answer: Option<String>,
+    pub detail: Option<String>,
+    pub path: Option<String>,
+    pub branch: Option<String>,
+}
+
+impl std::fmt::Debug for Reported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reported")
+            .field("reason", &self.reason)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    pub id: String,
+    pub state: CallState,
+    pub elapsed: Option<String>,
+    /// The last stop, for an idle or ended agent.
+    pub report: Option<Reported>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Waited {
+    NoneRunning,
+    /// With the agent's status when the wait named one.
+    StillRunning(Option<Status>),
+    Changed(Status),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum Read {
+    Answer(String),
+    Screen {
+        state: CallState,
+        elapsed: Option<String>,
+        screen: String,
+    },
+}
+
+impl std::fmt::Debug for Read {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Answer(_) => f.write_str("Answer"),
+            Self::Screen { state, .. } => write!(f, "Screen({state:?})"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sent {
+    Delivered,
+    /// Until the turn in progress ends.
+    Held,
+}
+
+/// Why a command was refused.
+#[derive(Clone, PartialEq, Eq, Error)]
+pub enum CallError {
+    #[error("This terminal has no running session.")]
+    NotInSession,
+    #[error("No agent has this ID.")]
+    NotFound,
+    #[error("More than one agent has this ID. Use all 32 digits.")]
+    Ambiguous,
+    #[error("{0}")]
+    CliUnavailable(String),
+    #[error("{0}")]
+    Config(String),
+    #[error("{0}")]
+    Limit(TreeLimit),
+    #[error("This agent has no answer yet.")]
+    NoAnswer,
+    #[error("{0}")]
+    CannotReceive(String),
+    #[error("This agent is not running.")]
+    NotRunning,
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl CallError {
+    /// The wire code.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NotInSession => "not_in_session",
+            Self::NotFound => "not_found",
+            Self::Ambiguous => "ambiguous",
+            Self::CliUnavailable(_) => "cli_unavailable",
+            Self::Config(_) => "config",
+            Self::Limit(TreeLimit::Depth { .. }) => "depth",
+            Self::Limit(TreeLimit::Children { .. }) => "children",
+            Self::NoAnswer => "no_answer",
+            Self::CannotReceive(_) => "cannot_receive",
+            Self::NotRunning => "not_running",
+            Self::Invalid(_) => "invalid",
+            Self::Failed(_) => "failed",
+        }
+    }
+}
+
+/// The code only: a cause can quote content.
+impl std::fmt::Debug for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl From<IdError> for CallError {
+    fn from(error: IdError) -> Self {
+        match error {
+            IdError::NotFound => Self::NotFound,
+            IdError::Ambiguous => Self::Ambiguous,
+        }
+    }
+}
+
+/// A New agent launch with calls on: a root.
+#[derive(Debug, Clone)]
+pub struct NewAgent {
+    pub session: SessionId,
+    pub token: LaunchToken,
+    pub cli: AgentCli,
+    pub host: HostRef,
+    pub folder: Option<String>,
+}
+
+/// What a New agent launch takes from [`AgentCalls::register`].
+pub struct Registered {
+    pub adapter: Arc<dyn AgentAdapter>,
+    pub intro: String,
+}
+
+impl std::fmt::Debug for Registered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Registered").finish_non_exhaustive()
+    }
+}
+
+/// The tree of agent calls. A clone is the same tree.
+#[derive(Clone)]
+pub struct AgentCalls {
+    shared: Arc<Shared>,
+}
+
+impl std::fmt::Debug for AgentCalls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentCalls").finish_non_exhaustive()
+    }
+}
+
+struct Shared {
+    launcher: Arc<dyn WorkerLauncher>,
+    terminals: Arc<dyn CallTerminals>,
+    files: Arc<dyn HostFs>,
+    /// Link writes, made in this order by one task.
+    links: mpsc::UnboundedSender<LinkWrite>,
+    /// Epoch milliseconds, and the instant they were read at.
+    epoch: (u64, Instant),
+    book: Mutex<Book>,
+}
+
+#[derive(Default)]
+struct Book {
+    agents: HashMap<SessionId, Entry>,
+    waits: HashMap<u64, Waiting>,
+    /// Numbers nodes and waits in order.
+    next: u64,
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about one node, not one state"
+)]
+struct Entry {
+    node: AgentNode,
+    seq: u64,
+    depth: u32,
+    /// The root agent's launch folder, where the limits file is.
+    root: Option<String>,
+    adapter: Arc<dyn AgentAdapter>,
+    intro: String,
+    /// Keeps the messages to this agent in order.
+    order: Arc<tokio::sync::Mutex<()>>,
+    /// Its terminal has opened and its process runs.
+    open: bool,
+    /// The process of the latest run has exited.
+    exited: bool,
+    /// A later run of a headless worker is starting.
+    resuming: bool,
+    /// The first task, until it is delivered.
+    task: Option<String>,
+    /// The CLI reported its conversation.
+    started: bool,
+    /// Why the app is closing the terminal.
+    closing: Option<Reason>,
+    /// What the hooks of a headless run said: its exit ends the turn.
+    hook_result: Option<(Reason, Option<String>)>,
+    /// Stops and ends so far.
+    turns: u64,
+    linked: bool,
+    /// Its result is still wanted: listed and readable.
+    kept: bool,
+}
+
+impl Entry {
+    fn new(node: AgentNode, adapter: Arc<dyn AgentAdapter>, intro: String) -> Self {
+        Self {
+            node,
+            seq: 0,
+            depth: 0,
+            root: None,
+            adapter,
+            intro,
+            order: Arc::default(),
+            open: false,
+            exited: false,
+            resuming: false,
+            task: None,
+            started: false,
+            closing: None,
+            hook_result: None,
+            turns: 0,
+            linked: true,
+            kept: true,
+        }
+    }
+
+    fn ended(&self) -> bool {
+        self.node.state == CallState::Ended
+    }
+
+    fn link(&self) -> AgentLinkRecord {
+        AgentLinkRecord {
+            session: self.node.session.hex(),
+            parent: self.node.parent.map(SessionId::hex),
+            conversation: self.node.conversation.clone(),
+        }
+    }
+}
+
+struct Waiting {
+    caller: SessionId,
+    watch: HashSet<LaunchToken>,
+    done: oneshot::Sender<Woken>,
+}
+
+struct Woken {
+    status: Status,
+    /// Set for a wait of the opener.
+    debt: Option<Arc<Debt>>,
+}
+
+/// A report owed to an opener. It goes as a message when its last holder
+/// drops it unpaid, so a wait that never read it does not lose it.
+struct Debt {
+    calls: AgentCalls,
+    opener: LaunchToken,
+    text: String,
+    paid: AtomicBool,
+}
+
+impl Drop for Debt {
+    fn drop(&mut self) {
+        if self.paid.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let calls = self.calls.clone();
+        let opener = self.opener.clone();
+        let text = std::mem::take(&mut self.text);
+        runtime.spawn(async move {
+            if let Err(error) = calls.post(&opener, text).await {
+                warn!(
+                    code = error.code(),
+                    "an agent's result did not reach its opener"
+                );
+            }
+        });
+    }
+}
+
+/// Unregisters a wait however it ends.
+struct Registration<'a> {
+    calls: &'a AgentCalls,
+    key: u64,
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        self.calls.lock().waits.remove(&self.key);
+    }
+}
+
+/// One run of a worker.
+struct Run {
+    cli: AgentCli,
+    host: HostRef,
+    folder: String,
+    args: Vec<String>,
+    intro: String,
+    task: String,
+    resume: Option<String>,
+    headless: bool,
+    adapter: Arc<dyn AgentAdapter>,
+}
+
+/// Why a run did not start.
+enum Unopened {
+    /// The adapter could not build it, as when the CLI cannot resume.
+    Adapter(String),
+    Terminal(String),
+}
+
+impl Unopened {
+    fn cause(self) -> String {
+        match self {
+            Self::Adapter(cause) | Self::Terminal(cause) => cause,
+        }
+    }
+}
+
+enum LinkWrite {
+    Put(AgentLinkRecord),
+    Move(String, String),
+    Delete(String),
+    #[cfg(test)]
+    Flush(oneshot::Sender<()>),
+}
+
+async fn write_links(store: Arc<dyn StateStore>, mut writes: mpsc::UnboundedReceiver<LinkWrite>) {
+    while let Some(write) = writes.recv().await {
+        let done = match write {
+            LinkWrite::Put(link) => store.put_agent_link(link).await,
+            LinkWrite::Move(from, to) => store.move_agent_link(from, to).await,
+            LinkWrite::Delete(session) => store.delete_agent_link(session).await.map(drop),
+            #[cfg(test)]
+            LinkWrite::Flush(done) => {
+                let _ = done.send(());
+                Ok(())
+            }
+        };
+        if let Err(error) = done {
+            warn!(%error, "an agent link could not be saved");
+        }
+    }
+}
+
+impl Book {
+    fn find(&self, token: &LaunchToken) -> Option<&Entry> {
+        self.agents
+            .values()
+            .find(|entry| entry.node.token == *token)
+    }
+
+    fn find_mut(&mut self, token: &LaunchToken) -> Option<&mut Entry> {
+        self.agents
+            .values_mut()
+            .find(|entry| entry.node.token == *token)
+    }
+
+    /// The plain terminals that opened something.
+    fn shells(&self) -> BTreeSet<SessionId> {
+        let parents = self.agents.values().filter_map(|entry| entry.node.parent);
+        parents
+            .filter(|parent| !self.agents.contains_key(parent))
+            .collect()
+    }
+
+    /// `full` as it is printed among the ids in use.
+    fn shown(&self, full: &str) -> String {
+        let shells: Vec<String> = self.shells().into_iter().map(SessionId::hex).collect();
+        let tokens = self.agents.values().map(|entry| entry.node.token.as_str());
+        shown_id(full, tokens.chain(shells.iter().map(String::as_str))).to_owned()
+    }
+
+    /// The printed id of what runs in `session`.
+    fn name(&self, session: SessionId) -> String {
+        match self.agents.get(&session) {
+            Some(entry) => self.shown(entry.node.token.as_str()),
+            None => self.shown(&session.hex()),
+        }
+    }
+
+    /// What `query` names: an agent, or `None` for a plain terminal.
+    fn target(&self, query: &str, caller: SessionId) -> Result<Option<LaunchToken>, CallError> {
+        let mut shells = self.shells();
+        if !self.agents.contains_key(&caller) {
+            shells.insert(caller);
+        }
+        let shells: Vec<String> = shells.into_iter().map(SessionId::hex).collect();
+        let agents = self
+            .agents
+            .values()
+            .filter(|entry| entry.kept)
+            .map(|entry| (entry.node.token.as_str(), Some(entry.node.token.clone())));
+        let shells = shells.iter().map(|hex| (hex.as_str(), None));
+        Ok(find_id(query, agents.chain(shells))?)
+    }
+
+    fn agent(&self, query: &str, caller: SessionId) -> Result<&Entry, CallError> {
+        let token = self.target(query, caller)?.ok_or(CallError::NotFound)?;
+        self.find(&token).ok_or(CallError::NotFound)
+    }
+
+    fn status(&self, entry: &Entry, now: u64) -> Status {
+        let id = self.shown(entry.node.token.as_str());
+        let settled = matches!(entry.node.state, CallState::Idle | CallState::Ended);
+        let report = entry.node.last_stop.as_ref().filter(|_| settled);
+        Status {
+            report: report.map(|report| reported(report, &id)),
+            id,
+            state: entry.node.state,
+            elapsed: entry.node.elapsed_ms(now).map(elapsed_text),
+        }
+    }
+
+    fn insert(&mut self, mut entry: Entry) {
+        self.next += 1;
+        entry.seq = self.next;
+        self.agents.insert(entry.node.session, entry);
+    }
+
+    fn has_workers(&self, session: SessionId) -> bool {
+        self.agents
+            .values()
+            .any(|entry| entry.node.parent == Some(session))
+    }
+}
+
+fn reported(report: &StopReport, id: &str) -> Reported {
+    Reported {
+        reason: report.reason.label(),
+        answer: report.shown_answer(id),
+        detail: report.detail.clone(),
+        path: report.path.clone(),
+        branch: report.branch.clone(),
+    }
+}
+
+impl AgentCalls {
+    /// Must be called inside a tokio runtime, as every method that opens,
+    /// delivers or reports.
+    #[must_use]
+    pub fn new(
+        launcher: Arc<dyn WorkerLauncher>,
+        terminals: Arc<dyn CallTerminals>,
+        files: Arc<dyn HostFs>,
+        store: Arc<dyn StateStore>,
+    ) -> Self {
+        let (links, writes) = mpsc::unbounded_channel();
+        tokio::spawn(write_links(store, writes));
+        let epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| {
+                u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+            });
+        Self {
+            shared: Arc::new(Shared {
+                launcher,
+                terminals,
+                files,
+                links,
+                epoch: (epoch, Instant::now()),
+                book: Mutex::default(),
+            }),
+        }
+    }
+
+    // The commands.
+
+    /// Every agent with a result still held, in the order they opened.
+    ///
+    /// # Errors
+    /// The caller's session does not run.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "every command is async for its caller"
+    )]
+    pub async fn ls(&self, caller: SessionId) -> Result<Vec<Listed>, CallError> {
+        self.caller(caller)?;
+        let now = self.now();
+        let book = self.lock();
+        let mut entries: Vec<&Entry> = book.agents.values().filter(|entry| entry.kept).collect();
+        entries.sort_unstable_by_key(|entry| entry.seq);
+        Ok(entries
+            .into_iter()
+            .map(|entry| Listed {
+                id: book.shown(entry.node.token.as_str()),
+                cli: entry.node.cli.command().unwrap_or(entry.node.cli.id()),
+                state: entry.node.state,
+                elapsed: entry.node.elapsed_ms(now).map(elapsed_text),
+                parent: entry.node.parent.map(|parent| book.name(parent)),
+            })
+            .collect())
+    }
+
+    /// Checks the request and the limits, then opens the worker behind the
+    /// returned id. A later failure ends that agent with its cause.
+    ///
+    /// # Errors
+    /// The request cannot be met; nothing was opened.
+    pub async fn start(
+        &self,
+        caller: SessionId,
+        request: StartRequest,
+    ) -> Result<String, CallError> {
+        let terminal = self.caller(caller)?;
+        if request.worktree.is_some() {
+            return Err(CallError::Failed(
+                "This version cannot open a worktree yet.".into(),
+            ));
+        }
+        validate_arg_list(&request.args).map_err(|e| CallError::Invalid(e.to_string()))?;
+        let unavailable = || {
+            let mode = if request.headless { "headless " } else { "" };
+            CallError::CliUnavailable(format!(
+                "`{}` cannot be opened as a {mode}worker here.",
+                request.cli
+            ))
+        };
+        let cli = AgentCli::ALL
+            .into_iter()
+            .find(|cli| cli.command() == Some(request.cli.as_str()))
+            .ok_or_else(unavailable)?;
+        // The limits are the root's: its host and launch folder.
+        let (host, root) = match self.lock().agents.get(&caller) {
+            Some(entry) => (entry.node.host.clone(), entry.root.clone()),
+            None => (terminal.host, terminal.folder),
+        };
+        let clis = self.worker_clis(&host).await?;
+        let offered = clis.iter().any(|worker| {
+            worker.cli == cli
+                && if request.headless {
+                    worker.headless
+                } else {
+                    worker.tui
+                }
+        });
+        if !offered {
+            return Err(unavailable());
+        }
+        let limits = self.limits(&host, root.as_deref()).await?;
+        let slot = self
+            .shared
+            .launcher
+            .reserve(None)
+            .map_err(CallError::Failed)?;
+        let token = slot.token();
+        let session = slot.session();
+        let adapter = self.adapter(cli, &token)?;
+        let intro = intro::intro(&clis);
+        let (id, run) = {
+            let mut book = self.lock();
+            let depth = book.agents.get(&caller).map_or(0, |entry| entry.depth);
+            let running = book
+                .agents
+                .values()
+                .filter(|entry| entry.node.parent == Some(caller) && !entry.ended())
+                .count();
+            limits.admit(depth, running).map_err(CallError::Limit)?;
+            let run = Run {
+                cli,
+                host: host.clone(),
+                folder: request.folder.clone(),
+                args: request.args,
+                intro: intro.clone(),
+                task: marked(&book.name(caller), &request.task),
+                resume: None,
+                headless: request.headless,
+                adapter: Arc::clone(&adapter),
+            };
+            let mut node = AgentNode::new(
+                session,
+                Some(caller),
+                token.clone(),
+                cli,
+                host,
+                Some(request.folder),
+                request.headless,
+            );
+            node.accept_task(&request.task, self.now());
+            let mut entry = Entry::new(node, adapter, intro);
+            entry.depth = depth + 1;
+            entry.root = root;
+            self.write(LinkWrite::Put(entry.link()));
+            book.insert(entry);
+            (book.shown(token.as_str()), run)
+        };
+        let calls = self.clone();
+        tokio::spawn(async move {
+            if let Err(unopened) = calls.open(slot, run).await {
+                let ended = AgentEvent::Ended(Reason::Error(unopened.cause()));
+                let debt = calls.apply(&mut calls.lock(), session, ended);
+                drop(debt);
+            }
+        });
+        Ok(id)
+    }
+
+    /// Returns once the agent `id`, or one of the caller's busy workers,
+    /// stops, asks or ends, at the latest after [`WAIT_LIMIT`].
+    ///
+    /// # Errors
+    /// The caller's session does not run, or `id` names no agent.
+    pub async fn wait(&self, caller: SessionId, id: Option<&str>) -> Result<Waited, CallError> {
+        self.caller(caller)?;
+        let (registration, done, named) = {
+            let mut book = self.lock();
+            let (watch, named) = if let Some(id) = id {
+                let entry = book.agent(id, caller)?;
+                if !entry.node.state.is_busy() {
+                    return Ok(Waited::Changed(book.status(entry, self.now())));
+                }
+                let token = entry.node.token.clone();
+                (HashSet::from([token.clone()]), Some(token))
+            } else {
+                let watch: HashSet<LaunchToken> = book
+                    .agents
+                    .values()
+                    .filter(|entry| entry.node.parent == Some(caller) && entry.node.state.is_busy())
+                    .map(|entry| entry.node.token.clone())
+                    .collect();
+                if watch.is_empty() {
+                    return Ok(Waited::NoneRunning);
+                }
+                (watch, None)
+            };
+            let (send, done) = oneshot::channel();
+            book.next += 1;
+            let key = book.next;
+            book.waits.insert(
+                key,
+                Waiting {
+                    caller,
+                    watch,
+                    done: send,
+                },
+            );
+            (Registration { calls: self, key }, done, named)
+        };
+        let woken = tokio::time::timeout(WAIT_LIMIT, done).await;
+        drop(registration);
+        if let Ok(Ok(woken)) = woken {
+            if let Some(debt) = &woken.debt {
+                debt.paid.store(true, Ordering::Release);
+            }
+            return Ok(Waited::Changed(woken.status));
+        }
+        let now = self.now();
+        let book = self.lock();
+        let entry = named.and_then(|token| book.find(&token));
+        Ok(Waited::StillRunning(
+            entry.map(|entry| book.status(entry, now)),
+        ))
+    }
+
+    /// The latest answer of an idle or ended agent, else its screen.
+    ///
+    /// # Errors
+    /// No such agent, no answer, or a screen that cannot be read.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "every command is async for its caller"
+    )]
+    pub async fn read(&self, caller: SessionId, id: &str) -> Result<Read, CallError> {
+        self.caller(caller)?;
+        let (session, state, elapsed, open) = {
+            let book = self.lock();
+            let entry = book.agent(id, caller)?;
+            if matches!(entry.node.state, CallState::Idle | CallState::Ended) {
+                let answer = entry.node.answer.clone();
+                return answer.map(Read::Answer).ok_or(CallError::NoAnswer);
+            }
+            let elapsed = entry.node.elapsed_ms(self.now()).map(elapsed_text);
+            (entry.node.session, entry.node.state, elapsed, entry.open)
+        };
+        let asking = state == CallState::Asking;
+        let screen = match self.shared.terminals.screen_text(session, asking) {
+            Ok(screen) => screen,
+            // There is no terminal yet.
+            Err(_) if !open => String::new(),
+            Err(cause) => return Err(CallError::Failed(cause)),
+        };
+        Ok(Read::Screen {
+            state,
+            elapsed,
+            screen,
+        })
+    }
+
+    /// Sends a message under the caller's sender line.
+    ///
+    /// # Errors
+    /// The target cannot take it; its state is unchanged.
+    pub async fn send(&self, caller: SessionId, id: &str, text: &str) -> Result<Sent, CallError> {
+        self.caller(caller)?;
+        let (token, text) = {
+            let book = self.lock();
+            let token = book.target(id, caller)?.ok_or_else(|| {
+                CallError::CannotReceive("A plain terminal cannot receive messages.".into())
+            })?;
+            (token, marked(&book.name(caller), text))
+        };
+        self.post(&token, text).await
+    }
+
+    /// Asks the agent's terminal to close. Its end is reported once it is
+    /// confirmed.
+    ///
+    /// # Errors
+    /// The agent has ended or its terminal has yet to open.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "every command is async for its caller"
+    )]
+    pub async fn stop(&self, caller: SessionId, id: &str) -> Result<(), CallError> {
+        self.caller(caller)?;
+        let (session, debt) = {
+            let mut book = self.lock();
+            let entry = book.agent(id, caller)?;
+            if entry.ended() {
+                return Err(CallError::NotRunning);
+            }
+            let session = entry.node.session;
+            if between_runs(entry) {
+                let ended = AgentEvent::Ended(Reason::Stopped);
+                (None, self.apply(&mut book, session, ended))
+            } else if entry.open {
+                if let Some(entry) = book.agents.get_mut(&session) {
+                    entry.closing = Some(Reason::Stopped);
+                }
+                (Some(session), None)
+            } else {
+                return Err(CallError::NotRunning);
+            }
+        };
+        drop(debt);
+        match session {
+            Some(session) if !self.shared.terminals.close(session) => {
+                if let Some(entry) = self.lock().agents.get_mut(&session) {
+                    entry.closing = None;
+                }
+                Err(CallError::NotRunning)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// One `tauminus hook` of a session's CLI. A session that was not
+    /// launched with that CLI's adapter is ignored.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "every command is async for its caller"
+    )]
+    pub async fn hook(&self, session: SessionId, cli: &str, hook: &Hook) -> HookReply {
+        let (adapter, intro, held) = {
+            let book = self.lock();
+            let Some(entry) = book
+                .agents
+                .get(&session)
+                .filter(|entry| entry.node.cli.command() == Some(cli) && !entry.ended())
+            else {
+                return HookReply::default();
+            };
+            // A headless worker takes its held messages in its next run.
+            let held = if entry.node.headless {
+                Vec::new()
+            } else {
+                entry.node.held.clone()
+            };
+            (Arc::clone(&entry.adapter), entry.intro.clone(), held)
+        };
+        let Ok(reply) = adapter.hook(hook, &intro, &held) else {
+            warn!(cli, "a hook could not be read");
+            return HookReply::default();
+        };
+        if let Some(event) = reply.event.clone() {
+            let debt = {
+                let mut book = self.lock();
+                // A stop whose output carries the held messages delivered them.
+                let delivered = matches!(event, AgentEvent::Stopped(..))
+                    && !reply.stdout.is_empty()
+                    && !held.is_empty();
+                if delivered && let Some(entry) = book.agents.get_mut(&session) {
+                    let sent = held.len().min(entry.node.held.len());
+                    entry.node.held.drain(..sent);
+                }
+                let debt = self.observe(&mut book, session, event);
+                if delivered {
+                    drop(self.apply(&mut book, session, AgentEvent::Working));
+                }
+                self.deliver_task(&mut book, session);
+                debt
+            };
+            drop(debt);
+        }
+        reply
+    }
+
+    // What the app tells the tree.
+
+    /// Records a New agent launch with calls on, before it spawns.
+    ///
+    /// # Errors
+    /// The CLI has no adapter.
+    pub async fn register(&self, agent: NewAgent) -> Result<Registered, CallError> {
+        let clis = self.worker_clis(&agent.host).await?;
+        let intro = intro::intro(&clis);
+        let adapter = self.adapter(agent.cli, &agent.token)?;
+        let node = AgentNode::new(
+            agent.session,
+            None,
+            agent.token,
+            agent.cli,
+            agent.host,
+            agent.folder.clone(),
+            false,
+        );
+        let mut entry = Entry::new(node, Arc::clone(&adapter), intro.clone());
+        entry.root = agent.folder;
+        entry.open = true;
+        let mut book = self.lock();
+        self.write(LinkWrite::Put(entry.link()));
+        book.insert(entry);
+        Ok(Registered { adapter, intro })
+    }
+
+    /// The launch [`register`](Self::register) recorded did not start.
+    pub fn unregister(&self, session: SessionId) {
+        let mut book = self.lock();
+        if book.agents.remove(&session).is_some() {
+            self.write(LinkWrite::Delete(session.hex()));
+        }
+    }
+
+    /// What a session's CLI said outside a hook, as OSC 7501 does.
+    pub fn report(&self, session: SessionId, event: AgentEvent) {
+        let debt = {
+            let mut book = self.lock();
+            let debt = self.observe(&mut book, session, event);
+            self.deliver_task(&mut book, session);
+            debt
+        };
+        drop(debt);
+    }
+
+    /// The session waits for input again after a question and no work.
+    pub fn question_closed(&self, session: SessionId) {
+        let debt = {
+            let mut book = self.lock();
+            let Some(entry) = book.agents.get_mut(&session) else {
+                return;
+            };
+            entry.node.question_closed();
+            self.settle(&mut book, session, Change::Updated)
+        };
+        drop(debt);
+    }
+
+    /// The user is closing the session or its card.
+    pub fn close_requested(&self, session: SessionId) {
+        let debt = {
+            let mut book = self.lock();
+            let Some(entry) = book.agents.get_mut(&session).filter(|entry| !entry.ended()) else {
+                return;
+            };
+            if between_runs(entry) {
+                let ended = AgentEvent::Ended(Reason::ClosedByUser);
+                self.apply(&mut book, session, ended)
+            } else {
+                entry.closing = Some(Reason::ClosedByUser);
+                None
+            }
+        };
+        drop(debt);
+    }
+
+    /// A session is confirmed over: an agent's, or a plain terminal's.
+    /// `output` is what a headless run printed.
+    pub fn session_ended(&self, session: SessionId, code: Option<u32>, output: Option<String>) {
+        let (debt, held) = {
+            let mut book = self.lock();
+            let over = self.exited(&mut book, session, code, output);
+            self.prune(&mut book, Some(session));
+            over
+        };
+        drop(debt);
+        if let Some((token, text)) = held {
+            let calls = self.clone();
+            tokio::spawn(async move {
+                if let Err(error) = calls.resume(&token, text, true).await {
+                    warn!(code = error.code(), "held messages did not start a run");
+                }
+            });
+        }
+    }
+
+    // Inside.
+
+    fn lock(&self) -> MutexGuard<'_, Book> {
+        self.shared
+            .book
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn now(&self) -> u64 {
+        let (epoch, at) = self.shared.epoch;
+        epoch.saturating_add(u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX))
+    }
+
+    fn write(&self, write: LinkWrite) {
+        // The writer lives as long as this sender.
+        let _ = self.shared.links.send(write);
+    }
+
+    fn caller(&self, session: SessionId) -> Result<CallerTerminal, CallError> {
+        self.shared
+            .terminals
+            .terminal(session)
+            .ok_or(CallError::NotInSession)
+    }
+
+    async fn worker_clis(&self, host: &HostRef) -> Result<Vec<WorkerCli>, CallError> {
+        self.shared
+            .launcher
+            .worker_clis(host)
+            .await
+            .map_err(CallError::Failed)
+    }
+
+    fn adapter(
+        &self,
+        cli: AgentCli,
+        token: &LaunchToken,
+    ) -> Result<Arc<dyn AgentAdapter>, CallError> {
+        let shared = Arc::downgrade(&self.shared);
+        let token = token.clone();
+        // By token: a headless worker changes its session with every run.
+        let events: AgentEvents = Arc::new(move |event| {
+            let Some(shared) = shared.upgrade() else {
+                return;
+            };
+            let calls = AgentCalls { shared };
+            let session = calls.lock().find(&token).map(|entry| entry.node.session);
+            if let Some(session) = session {
+                calls.report(session, event);
+            }
+        });
+        self.shared
+            .launcher
+            .adapter(cli, events)
+            .map_err(CallError::CliUnavailable)
+    }
+
+    /// Reads the root folder's limits file, on every start.
+    async fn limits(&self, host: &HostRef, root: Option<&str>) -> Result<Limits, CallError> {
+        let Some(root) = root else {
+            return Err(CallError::Config(
+                "The folder of the root agent is not known.".into(),
+            ));
+        };
+        let config = |why: String| CallError::Config(format!("{root}: {why}"));
+        let fs = self.shared.files.open(host).await;
+        let fs = fs.map_err(|e| config(e.to_string()))?;
+        let fs = fs.bind_root(root).await;
+        let fs = fs.map_err(|e| config(e.to_string()))?;
+        let separator = match fs.family() {
+            OsFamily::Posix => '/',
+            OsFamily::Windows => '\\',
+        };
+        let [folder, name] = LIMITS_FILE;
+        let path = format!(
+            "{}{separator}{folder}{separator}{name}",
+            root.trim_end_matches(separator)
+        );
+        let broken = |why: String| CallError::Config(format!("{path}: {why}"));
+        match limits_text(fs.as_ref(), root, &path)
+            .await
+            .map_err(broken)?
+        {
+            Some(text) => Limits::parse(&text).map_err(|e| broken(e.to_string())),
+            None => Ok(Limits::default()),
+        }
+    }
+
+    /// Takes what a CLI reported.
+    fn observe(&self, book: &mut Book, session: SessionId, event: AgentEvent) -> Option<Arc<Debt>> {
+        let entry = book.agents.get_mut(&session)?;
+        if matches!(event, AgentEvent::Started(_)) {
+            entry.started = true;
+        }
+        let event = match (event, &entry.closing) {
+            // The turn a CLI reports as it is closed is part of the end.
+            (AgentEvent::Stopped(..), Some(_)) => return None,
+            (AgentEvent::Ended(_), Some(reason)) => AgentEvent::Ended(reason.clone()),
+            (event, _) => event,
+        };
+        if entry.node.headless {
+            match event {
+                // The exit of the process ends a headless turn.
+                AgentEvent::Stopped(reason, answer) => {
+                    entry.hook_result = Some((reason, answer));
+                    return None;
+                }
+                // A headless run cannot ask.
+                AgentEvent::Asking => return None,
+                AgentEvent::Working if entry.exited => return None,
+                _ => {}
+            }
+        }
+        self.apply(book, session, event)
+    }
+
+    /// Changes a node's state and tells who must know. The caller drops the
+    /// debt once the lock is free.
+    fn apply(&self, book: &mut Book, session: SessionId, event: AgentEvent) -> Option<Arc<Debt>> {
+        let now = self.now();
+        let entry = book.agents.get_mut(&session)?;
+        let change = entry.node.apply(event, now);
+        match change {
+            Change::Unchanged => return None,
+            Change::Conversation => self.write(LinkWrite::Put(entry.link())),
+            Change::Stopped => entry.turns += 1,
+            Change::Ended => {
+                entry.turns += 1;
+                entry.open = false;
+                entry.task = None;
+            }
+            Change::Updated => {}
+        }
+        let debt = self.settle(book, session, change);
+        if change == Change::Ended {
+            self.prune(book, None);
+        }
+        debt
+    }
+
+    /// Completes the waits on a node that is no longer busy, and owes its
+    /// opener the report of a stop or an end.
+    fn settle(&self, book: &mut Book, session: SessionId, change: Change) -> Option<Arc<Debt>> {
+        let entry = book.agents.get(&session)?;
+        if entry.node.state.is_busy() {
+            return None;
+        }
+        let token = entry.node.token.clone();
+        let parent = entry.node.parent;
+        let status = book.status(entry, self.now());
+        let report = entry.node.last_stop.as_ref();
+        let report = report.filter(|_| matches!(change, Change::Stopped | Change::Ended));
+        let opener = parent.and_then(|parent| book.agents.get(&parent));
+        let debt = opener
+            .filter(|opener| !opener.ended())
+            .zip(report)
+            .map(|(opener, report)| {
+                Arc::new(Debt {
+                    calls: self.clone(),
+                    opener: opener.node.token.clone(),
+                    text: report.message(&status.id),
+                    paid: AtomicBool::new(false),
+                })
+            });
+        let woken: Vec<u64> = book
+            .waits
+            .iter()
+            .filter(|(_, wait)| wait.watch.contains(&token))
+            .map(|(key, _)| *key)
+            .collect();
+        for key in woken {
+            if let Some(wait) = book.waits.remove(&key) {
+                let own = Some(wait.caller) == parent;
+                let _ = wait.done.send(Woken {
+                    status: status.clone(),
+                    debt: debt.clone().filter(|_| own),
+                });
+            }
+        }
+        debt
+    }
+
+    /// The end of a process. A headless one ends a turn, and may leave the
+    /// held messages for the next.
+    fn exited(
+        &self,
+        book: &mut Book,
+        session: SessionId,
+        code: Option<u32>,
+        output: Option<String>,
+    ) -> (Option<Arc<Debt>>, Option<(LaunchToken, String)>) {
+        let Some(entry) = book.agents.get_mut(&session).filter(|entry| !entry.ended()) else {
+            return (None, None);
+        };
+        entry.open = false;
+        entry.exited = true;
+        if let Some(reason) = entry.closing.take() {
+            return (self.apply(book, session, AgentEvent::Ended(reason)), None);
+        }
+        if !entry.node.headless {
+            let ended = AgentEvent::Ended(Reason::Exited(code));
+            return (self.apply(book, session, ended), None);
+        }
+        if entry.node.state == CallState::Idle {
+            return (None, None);
+        }
+        let hook = entry.hook_result.take();
+        let stopped = if code == Some(0) {
+            let answer = hook.and_then(|(_, answer)| answer).or(output);
+            AgentEvent::Stopped(Reason::Finished, answer.filter(|a| !a.is_empty()))
+        } else {
+            let detail = match hook {
+                Some((Reason::Error(detail), _)) if !detail.is_empty() => detail,
+                _ => code.map_or_else(
+                    || "the process ended without an exit code".to_owned(),
+                    |code| format!("exit code {code}"),
+                ),
+            };
+            AgentEvent::Stopped(Reason::Error(detail), None)
+        };
+        let debt = self.apply(book, session, stopped);
+        let held = book
+            .agents
+            .get_mut(&session)
+            .filter(|entry| !entry.node.held.is_empty())
+            .map(|entry| {
+                entry.resuming = true;
+                let held = std::mem::take(&mut entry.node.held);
+                (entry.node.token.clone(), held.join("\n"))
+            });
+        (debt, held)
+    }
+
+    /// Drops what nobody needs: the link of an ended agent once no worker
+    /// hangs from it, and its result once its opener is over too. `gone` is a
+    /// session that has just ended.
+    fn prune(&self, book: &mut Book, gone: Option<SessionId>) {
+        // Links, from the leaves up.
+        while let Some(session) = book.agents.iter().find_map(|(session, entry)| {
+            let needed = book
+                .agents
+                .values()
+                .any(|worker| worker.linked && worker.node.parent == Some(*session));
+            (entry.linked && entry.ended() && !needed).then_some(*session)
+        }) {
+            if let Some(entry) = book.agents.get_mut(&session) {
+                entry.linked = false;
+            }
+            self.write(LinkWrite::Delete(session.hex()));
+        }
+        while let Some(session) = book.agents.iter().find_map(|(session, entry)| {
+            let over = entry.ended()
+                && (entry.kept || !book.has_workers(*session))
+                && self.opener_over(book, entry.node.parent, gone);
+            over.then_some(*session)
+        }) {
+            if !book.has_workers(session) {
+                book.agents.remove(&session);
+            } else if let Some(entry) = book.agents.get_mut(&session) {
+                // Its workers still hang from it.
+                entry.kept = false;
+                entry.node.answer = None;
+                entry.node.last_stop = None;
+            }
+        }
+    }
+
+    fn opener_over(&self, book: &Book, opener: Option<SessionId>, gone: Option<SessionId>) -> bool {
+        let Some(opener) = opener else {
+            return true;
+        };
+        match book.agents.get(&opener) {
+            Some(entry) => entry.ended(),
+            None => gone == Some(opener) || self.shared.terminals.terminal(opener).is_none(),
+        }
+    }
+
+    /// Sends `text`, which has its sender line, to the agent of `token`.
+    async fn post(&self, token: &LaunchToken, text: String) -> Result<Sent, CallError> {
+        let channel = {
+            let mut book = self.lock();
+            let entry = book.find_mut(token).ok_or(CallError::NotFound)?;
+            if entry.ended() {
+                return Err(CallError::NotRunning);
+            }
+            if !entry.node.headless {
+                Some((Arc::clone(&entry.adapter), Arc::clone(&entry.order)))
+            } else if !between_runs(entry) {
+                entry.node.held.push(text);
+                return Ok(Sent::Held);
+            } else if entry.node.conversation.is_none() {
+                return Err(CallError::CannotReceive(
+                    "This CLI cannot go on with its conversation.".into(),
+                ));
+            } else {
+                entry.resuming = true;
+                None
+            }
+        };
+        let Some((adapter, order)) = channel else {
+            self.resume(token, text, false).await?;
+            return Ok(Sent::Delivered);
+        };
+        let _order = order.lock().await;
+        loop {
+            let turns = {
+                let book = self.lock();
+                let entry = book.find(token).filter(|entry| !entry.ended());
+                entry.ok_or(CallError::NotRunning)?.turns
+            };
+            let delivery = adapter.deliver(&text).await;
+            let delivery = delivery.map_err(CallError::CannotReceive)?;
+            let mut book = self.lock();
+            let Some(entry) = book.find_mut(token) else {
+                return Err(CallError::NotRunning);
+            };
+            let same_turn = entry.turns == turns;
+            match delivery {
+                Delivery::Delivered => {
+                    if same_turn && entry.node.state == CallState::Idle {
+                        let session = entry.node.session;
+                        drop(self.apply(&mut book, session, AgentEvent::Working));
+                    }
+                    return Ok(Sent::Delivered);
+                }
+                Delivery::Hold if entry.ended() => return Err(CallError::NotRunning),
+                Delivery::Hold if same_turn => {
+                    entry.node.held.push(text);
+                    return Ok(Sent::Held);
+                }
+                // The hook that would have taken it has run: offer it again.
+                Delivery::Hold => {}
+            }
+        }
+    }
+
+    /// Runs an idle headless worker again with `text`; the caller set
+    /// `resuming`. `held` texts were already accepted, so a run that does not
+    /// start is their turn's error.
+    async fn resume(&self, token: &LaunchToken, text: String, held: bool) -> Result<(), CallError> {
+        let reserved = self.shared.launcher.reserve(Some(token));
+        let (slot, run, before) = {
+            let mut book = self.lock();
+            let entry = book.find_mut(token).ok_or(CallError::NotRunning)?;
+            if entry.ended() {
+                return Err(CallError::NotRunning);
+            }
+            let slot = match reserved {
+                Ok(slot) => slot,
+                Err(cause) => {
+                    entry.resuming = false;
+                    let session = entry.node.session;
+                    if held {
+                        let debt = self.fail_turn(&mut book, session, cause.clone());
+                        drop(book);
+                        drop(debt);
+                    }
+                    return Err(CallError::Failed(cause));
+                }
+            };
+            let before = entry.node.clone();
+            let run = Run {
+                cli: before.cli,
+                host: before.host.clone(),
+                folder: before.folder.clone().unwrap_or_default(),
+                args: Vec::new(),
+                intro: entry.intro.clone(),
+                task: text,
+                resume: before.conversation.clone(),
+                headless: true,
+                adapter: Arc::clone(&entry.adapter),
+            };
+            self.rekey(&mut book, before.session, slot.session());
+            (slot, run, before)
+        };
+        let session = slot.session();
+        let opened = self.open(slot, run).await;
+        let (debt, result) = {
+            let mut book = self.lock();
+            let Some(entry) = book.find_mut(token) else {
+                return Ok(());
+            };
+            entry.resuming = false;
+            match opened {
+                Ok(()) => (None, Ok(())),
+                Err(unopened) if !entry.ended() => {
+                    // Closed while the run was starting: nothing else ends it now.
+                    let closing = entry.closing.take();
+                    let promised = held || !entry.node.held.is_empty();
+                    entry.node.restore_turn(&before);
+                    entry.node.held.clear();
+                    self.rekey(&mut book, session, before.session);
+                    let (error, cause): (fn(String) -> CallError, String) = match unopened {
+                        Unopened::Adapter(cause) => (CallError::CannotReceive, cause),
+                        Unopened::Terminal(cause) => (CallError::Failed, cause),
+                    };
+                    let debt = if let Some(reason) = closing {
+                        self.apply(&mut book, before.session, AgentEvent::Ended(reason))
+                    } else if promised {
+                        self.fail_turn(&mut book, before.session, cause.clone())
+                    } else {
+                        None
+                    };
+                    (debt, Err(error(cause)))
+                }
+                Err(unopened) => (None, Err(CallError::Failed(unopened.cause()))),
+            }
+        };
+        drop(debt);
+        result
+    }
+
+    /// Reports a turn that could not start.
+    fn fail_turn(&self, book: &mut Book, session: SessionId, cause: String) -> Option<Arc<Debt>> {
+        drop(self.apply(book, session, AgentEvent::Working));
+        let stopped = AgentEvent::Stopped(Reason::Error(cause), None);
+        self.apply(book, session, stopped)
+    }
+
+    /// Moves a headless worker to the session of its next run: its node, the
+    /// parent of what it opened and the links.
+    fn rekey(&self, book: &mut Book, from: SessionId, to: SessionId) {
+        if let Some(mut entry) = book.agents.remove(&from) {
+            entry.node.session = to;
+            book.agents.insert(to, entry);
+        }
+        for entry in book.agents.values_mut() {
+            if entry.node.parent == Some(from) {
+                entry.node.parent = Some(to);
+            }
+        }
+        self.write(LinkWrite::Move(from.hex(), to.hex()));
+    }
+
+    /// Opens one run in the slot's session.
+    async fn open(&self, slot: Box<dyn WorkerSlot>, run: Run) -> Result<(), Unopened> {
+        let session = slot.session();
+        let program = slot.program(run.cli, &run.host, &run.folder).await;
+        let program = program.map_err(Unopened::Terminal)?;
+        let ctx = LaunchCtx {
+            session,
+            host: run.host,
+            folder: run.folder,
+            program: program.program,
+            helper: program.helper,
+            user_args: run.args,
+            intro: run.intro,
+            task: Some(run.task),
+            headless: run.headless,
+            resume: run.resume,
+        };
+        let parts = run.adapter.launch(&ctx).await.map_err(Unopened::Adapter)?;
+        let debt = {
+            let mut book = self.lock();
+            let Some(entry) = book.agents.get_mut(&session).filter(|entry| !entry.ended()) else {
+                return Ok(());
+            };
+            entry.exited = false;
+            entry.started = false;
+            entry.hook_result = None;
+            if !parts.task_in_args {
+                entry.task.clone_from(&ctx.task);
+            }
+            // A headless run works as soon as its process starts.
+            if run.headless {
+                self.apply(&mut book, session, AgentEvent::Working)
+            } else {
+                None
+            }
+        };
+        drop(debt);
+        slot.open(ctx, parts).await.map_err(Unopened::Terminal)?;
+        let close = {
+            let mut book = self.lock();
+            let Some(entry) = book
+                .agents
+                .get_mut(&session)
+                .filter(|entry| !entry.exited && !entry.ended())
+            else {
+                return Ok(());
+            };
+            entry.open = true;
+            let close = entry.closing.is_some();
+            self.deliver_task(&mut book, session);
+            close
+        };
+        // The close was asked for while it opened.
+        if close {
+            self.shared.terminals.close(session);
+        }
+        Ok(())
+    }
+
+    /// Delivers a first task that is not among the arguments, once the
+    /// terminal is open and its CLI has started.
+    fn deliver_task(&self, book: &mut Book, session: SessionId) {
+        let Some(entry) = book.agents.get_mut(&session) else {
+            return;
+        };
+        if !(entry.open && entry.started) {
+            return;
+        }
+        let Some(task) = entry.task.take() else {
+            return;
+        };
+        let token = entry.node.token.clone();
+        let adapter = Arc::clone(&entry.adapter);
+        let order = Arc::clone(&entry.order);
+        let calls = self.clone();
+        tokio::spawn(async move {
+            let _order = order.lock().await;
+            match adapter.deliver(&task).await {
+                Ok(Delivery::Delivered) => {}
+                Ok(Delivery::Hold) => {
+                    if let Some(entry) = calls.lock().find_mut(&token) {
+                        entry.node.held.push(task);
+                    }
+                }
+                Err(cause) => calls.fail_launch(&token, cause),
+            }
+        });
+    }
+
+    /// Closes the terminal of a worker whose task did not arrive. The end is
+    /// reported once it is confirmed.
+    fn fail_launch(&self, token: &LaunchToken, cause: String) {
+        let session = {
+            let mut book = self.lock();
+            let Some(entry) = book.find_mut(token).filter(|entry| !entry.ended()) else {
+                return;
+            };
+            entry.closing = Some(Reason::Error(cause.clone()));
+            entry.node.session
+        };
+        if !self.shared.terminals.close(session) {
+            let ended = AgentEvent::Ended(Reason::Error(cause));
+            let debt = self.apply(&mut self.lock(), session, ended);
+            drop(debt);
+        }
+    }
+
+    #[cfg(test)]
+    fn registered_waits(&self) -> usize {
+        self.lock().waits.len()
+    }
+
+    #[cfg(test)]
+    async fn flush_links(&self) {
+        let (done, flushed) = oneshot::channel();
+        self.write(LinkWrite::Flush(done));
+        let _ = flushed.await;
+    }
+}
+
+/// An idle headless worker with no run starting: no process to close or to
+/// take a message.
+fn between_runs(entry: &Entry) -> bool {
+    entry.node.headless && entry.node.state == CallState::Idle && !entry.resuming
+}
+
+/// The limits file below `root`, `None` when there is none.
+async fn limits_text(fs: &dyn ProjectFs, root: &str, path: &str) -> Result<Option<String>, String> {
+    let root = fs.canonicalize(root).await;
+    let root = root.map_err(|e| format!("the folder of the root agent cannot be read: {e}"))?;
+    let resolved = match fs.canonicalize(path).await {
+        Err(FsError::NotFound(_)) => return Ok(None),
+        other => other.map_err(|e| e.to_string())?,
+    };
+    let parse = |text: &str| HostPath::parse(fs.family(), text).map_err(|e| e.to_string());
+    if !parse(&resolved)?.within(&parse(&root)?) {
+        return Err("it leads outside the folder of the root agent".into());
+    }
+    // A server may resolve a path that is not there.
+    let handle = match fs.open_read(&resolved).await {
+        Err(FsError::NotFound(_)) => return Ok(None),
+        other => other.map_err(|e| e.to_string())?,
+    };
+    let bytes = bounded(handle.as_ref()).await;
+    let closed = handle.close().await;
+    let bytes = bytes?;
+    closed.map_err(|e| e.to_string())?;
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| "it is not UTF-8".into())
+}
+
+async fn bounded(handle: &dyn ProjectReadHandle) -> Result<Vec<u8>, String> {
+    let stat = handle.stat().await.map_err(|e| e.to_string())?;
+    if stat.entry.kind != EntryKind::File {
+        return Err("it is not a file".into());
+    }
+    match stat.known_size {
+        Some(size) if size <= MAX_LIMITS_BYTES => {
+            handle.read_at(0, size).await.map_err(|e| e.to_string())
+        }
+        _ => Err(format!("it is over {MAX_LIMITS_BYTES} bytes")),
+    }
+}
