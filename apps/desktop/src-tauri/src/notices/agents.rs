@@ -672,7 +672,7 @@ pub(crate) mod tests {
     use std::time::Duration;
     use tauminus_app::agents::AgentList;
     use tauminus_app::observer::ObservationStream;
-    use tauminus_app::observer::fake::{FakeProducer, identity};
+    use tauminus_app::observer::fake::{FakeProducer, identity, status};
     use tauminus_app::ports::{PaneSignal, RunGeneration};
     use tauminus_domain::agent_launch::AgentCli;
     use tauminus_domain::agent_status::{Evidence, ExitCause, HostTime, ProcessReport, Stamp};
@@ -1347,6 +1347,40 @@ pub(crate) mod tests {
         });
     }
 
+    /// Seeing a run drops what waits for it, whatever a later delivery finds.
+    #[test]
+    fn only_the_serial_on_show_cancels_a_pending_observed_notice() {
+        let (mut desk, runtime) = desk("notice-observed-seen-serial");
+        let id = runtime.block_on(async {
+            let (id, generation) = desk.find(1);
+            desk.run_says(1, generation, 1, StatusState::Working);
+            desk.run_says(1, generation, 2, StatusState::Done);
+            desk.pump().await;
+            id
+        });
+        let notices = desk.app.state::<AgentNotices>();
+        let notice = NoticeKey::Observed(SessionId::new(1));
+        for (at, serial, expected) in [(10, "2", Some(Notice::Completed)), (20, "1", None)] {
+            let due = notices
+                .lock()
+                .gate
+                .report(Duration::from_secs(at), &notice, Notice::Completed)
+                .unwrap();
+            crate::observed_agents::observed_agent_seen(
+                desk.app.state(),
+                desk.app.state(),
+                crate::observed_agents::observation_id(id),
+                serial.into(),
+            )
+            .unwrap();
+            assert_eq!(
+                notices.lock().gate.take(due, &notice, None, |_| true),
+                expected,
+                "serial {serial}"
+            );
+        }
+    }
+
     #[test]
     fn mute_and_both_cooldowns_hold_for_either_kind_of_agent() {
         let (mut desk, runtime) = desk("notice-mute-cooldowns");
@@ -1399,8 +1433,28 @@ pub(crate) mod tests {
         runtime.block_on(async {
             // Neither watcher saw the turn run: its end is all it hears.
             desk.say(&agent, 1, StatusState::Done);
-            let (id, generation) = desk.find(1);
-            desk.run_says(1, generation, 1, StatusState::Done);
+            // The observer binds a run and applies what its CLI said before
+            // in one batch: the run is first read with its result.
+            let generation = desk.producer.attach(1);
+            let done = StatusReport {
+                state: StatusState::Done,
+                question: None,
+                app: Some("codex".to_owned()),
+                id: None,
+            };
+            let stamp = Stamp {
+                seq: 1,
+                at: HostTime(1),
+            };
+            let id = desk.producer.hub.batch(|b| {
+                let session = SessionId::new(1);
+                let id = b
+                    .report(session, generation, identity(1), status("codex"))
+                    .unwrap();
+                b.status_report(session, generation, identity(1), &done, stamp)
+                    .unwrap();
+                id
+            });
             let told = desk.after(2_000).await;
             assert_eq!(told.len(), 2, "{told:?}");
             assert!(told.contains(&(agent_target(&agent), Notice::Completed)));
