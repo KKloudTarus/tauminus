@@ -578,9 +578,22 @@ holder can no longer paint carries no records, and a picture without the root
 2. A prompt the screen shows wins over OSC 7501 and over a live hook, so a
    printed report cannot open the send gate.
 3. Send text stays refused while the last hook said Needs input, until a later
-   hook or an OSC 7501 `working` that came after it, also one that only repeats
-   what the records show. The automatic gate still
+   hook or an OSC 7501 `working` received after it, also one that only repeats
+   what the records show. It also stays refused while OSC 7501 said `blocked`
+   and a hook's turn end or cancel then moved the status, until a later OSC 7501
+   report or a hook report received after the question. The automatic gate still
    never opens on a report.
+
+   A hook report and an OSC 7501 report come by different paths, so the order
+   they are applied in says nothing. The hook's time is the clock of the host it
+   ran on, taken by the status hook. The OSC 7501 time is the clock of this
+   computer when the app read the report, also for a terminal in a holder. Only
+   a strictly later time answers. For a saved host the two clocks cannot be
+   compared, so there only a later hook report answers a hook's question, and
+   only a later OSC 7501 report answers its own. A `working` shown again, after
+   a repaint or after a child, has no time and answers nothing. The app does not
+   know when a program printed a report: one printed before a question and read
+   after it counts as later.
 4. A turn starts at Working. Idle, `clear` and a session end give Unconfirmed
    only when a turn ran, so a trust question leaves no result and an exit there
    is not an interrupted turn. `done` and `error` are always a result, and the

@@ -119,7 +119,8 @@ pub struct StatusReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StatusChange {
     /// The state shown from `at` on, as a report of the root record. Its
-    /// `app` is the records' program.
+    /// `app` is the records' program. A `working` shown again, after a repaint
+    /// or a child, has no time: `at` is zero.
     Report { report: StatusReport, at: HostTime },
     /// Changes before the next one were dropped.
     Gap,
@@ -256,7 +257,15 @@ impl StatusRecords {
                     let state = StatusState::Blocked(child.kind);
                     self.shown != Some(state) && self.change(state, None, at)
                 }
-                None if had => self.show_root(at),
+                None if had => {
+                    // A child that leaves by saying `working` was answered.
+                    let at = if state == StatusState::Working {
+                        at
+                    } else {
+                        self.shown_again(at)
+                    };
+                    self.show_root(at)
+                }
                 None => false,
             };
         }
@@ -277,6 +286,16 @@ impl StatusRecords {
         self.root = root;
         self.ended = false;
         self.waiting.is_empty() && self.show_root(at)
+    }
+
+    /// The time of a root shown again at `at`. Its `working` was not said
+    /// now, so it has none and answers no hook's question; a question keeps
+    /// `at`, since with none every hook report would seem to come after it.
+    fn shown_again(&self, at: HostTime) -> HostTime {
+        match self.root {
+            Some((StatusState::Working, _)) => HostTime(0),
+            _ => at,
+        }
     }
 
     fn show_root(&mut self, at: HostTime) -> bool {
@@ -374,10 +393,11 @@ impl StatusRecords {
 
     /// A change to what the records show now.
     fn show(&mut self, at: HostTime) -> bool {
-        match self.waiting.first() {
-            Some(child) => self.change(StatusState::Blocked(child.kind), None, at),
-            None => self.show_root(at),
+        if let Some(child) = self.waiting.first() {
+            return self.change(StatusState::Blocked(child.kind), None, at);
         }
+        let at = self.shown_again(at);
+        self.show_root(at)
     }
 
     /// The number of the last report taken. Never goes back.

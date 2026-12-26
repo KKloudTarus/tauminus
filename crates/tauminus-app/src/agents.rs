@@ -845,7 +845,11 @@ impl AgentSessions {
             cli: Some(cli),
             launch_mode,
             project,
-            state: state(at),
+            // A saved host's hooks are stamped by its clock.
+            state: match &key.host {
+                HostRef::Local => state(at),
+                HostRef::Saved(_) => state(at).with_hooks_on_another_clock(),
+            },
             attached: None,
             seen_serial: [0; 2],
             question: None,

@@ -198,7 +198,7 @@ fn a_hooks_needs_input_holds_send_text_until_a_hook_or_an_osc_working() {
         );
         assert!(check(&state).is_err());
     }
-    let approved = after(asked, &[osc(1, StatusState::Working)]);
+    let approved = after(asked, &[says(1, 3, StatusState::Working)]);
     assert_eq!(approved.activity(), Activity::Working);
     assert_eq!(check_user_send(&approved), Ok(()));
     assert_eq!(check(&approved), Err(Refusal::Advisory));
@@ -247,4 +247,119 @@ fn a_forged_working_over_a_screen_prompt_opens_neither_gate_under_a_hook() {
     let approved = after(state, &[Evidence::Screen(stamp(2), ScreenReport::Working)]);
     assert_eq!(approved.activity(), Activity::Working);
     assert_eq!(check_user_send(&approved), Ok(()));
+}
+
+fn timed(seq: u64, ms: u64) -> Stamp {
+    Stamp {
+        seq,
+        at: HostTime(ms),
+    }
+}
+
+fn asks_by_hook(seq: u64, ms: u64) -> Evidence {
+    Evidence::Hook(
+        timed(seq, ms),
+        HookReport::NeedsInput(Some(InputKind::Permission)),
+    )
+}
+
+fn says(seq: u64, ms: u64, state: StatusState) -> Evidence {
+    Evidence::Osc7501(timed(seq, ms), state)
+}
+
+/// Hooks and the pane's reports come by different paths, so the order they are
+/// applied in says nothing: only their times do (#1181).
+#[test]
+fn only_a_working_received_after_a_hooks_question_opens_the_gate() {
+    let working = StatusState::Working;
+    let mut state = AgentState::launched(HostTime(0)).apply(asks_by_hook(1, 100));
+    // From before the question, or of the same millisecond.
+    for (seq, ms) in [(1, 99), (2, 100)] {
+        state = state.apply(says(seq, ms, working));
+        assert_eq!(check_user_send(&state), Err(Refusal::NeedsInput), "{ms}");
+    }
+    // Nor does anything the screen shows.
+    for (seq, report) in [
+        (1, ScreenReport::Working),
+        (2, ScreenReport::Idle),
+        (3, ScreenReport::TurnEnded),
+    ] {
+        state = state.apply(Evidence::Screen(timed(seq, 200), report));
+        assert_eq!(
+            check_user_send(&state),
+            Err(Refusal::NeedsInput),
+            "{report:?}"
+        );
+    }
+    assert_eq!(check_user_send(&state.apply(says(3, 101, working))), Ok(()));
+    // A question that arrives after a newer `working` holds until the program
+    // says it again.
+    let late = after(
+        AgentState::launched(HostTime(0)),
+        &[says(1, 101, working), asks_by_hook(1, 100)],
+    );
+    assert_eq!(check_user_send(&late), Err(Refusal::NeedsInput));
+    assert_eq!(check_user_send(&late.apply(says(2, 102, working))), Ok(()));
+}
+
+#[test]
+fn a_hooks_turn_end_from_before_an_osc_question_does_not_open_the_gate() {
+    use crate::agent_status::Outcome;
+    let asked = AgentState::launched(HostTime(0)).apply(says(
+        1,
+        100,
+        StatusState::Blocked(Some(InputKind::Permission)),
+    ));
+    for report in [
+        HookReport::TurnEnded(Outcome::Completed),
+        HookReport::TurnEnded(Outcome::Failed),
+        HookReport::Cancelled,
+    ] {
+        for ms in [99, 100] {
+            let state = asked.apply(Evidence::Hook(timed(1, ms), report));
+            // The status still follows the hook (module rule 1).
+            assert_eq!(state.activity(), Activity::Idle, "{report:?}");
+            assert_eq!(
+                check_user_send(&state),
+                Err(Refusal::NeedsInput),
+                "{report:?} {ms}"
+            );
+            // Screen reports answer nothing either.
+            let shown = state.apply(Evidence::Screen(timed(1, 200), ScreenReport::Working));
+            assert_eq!(check_user_send(&shown), Err(Refusal::NeedsInput));
+            // A later report of OSC 7501 does, and so does a later hook.
+            let said = state.apply(says(2, 101, StatusState::Idle));
+            assert_eq!(check_user_send(&said), Ok(()), "{report:?}");
+            let hooked = state.apply(Evidence::Hook(timed(2, 101), HookReport::Idle));
+            assert_eq!(check_user_send(&hooked), Ok(()), "{report:?}");
+        }
+        let state = asked.apply(Evidence::Hook(timed(1, 101), report));
+        assert_eq!(check_user_send(&state), Ok(()), "{report:?}");
+    }
+}
+
+/// A saved host's hooks are stamped by that host's clock, which says nothing
+/// about when this one read a report.
+#[test]
+fn across_two_clocks_no_time_opens_the_gate() {
+    use crate::agent_status::Outcome;
+    let launched = AgentState::launched(HostTime(0)).with_hooks_on_another_clock();
+    let asked = after(
+        launched,
+        &[asks_by_hook(1, 100), says(1, 900, StatusState::Working)],
+    );
+    assert_eq!(check_user_send(&asked), Err(Refusal::NeedsInput));
+    let answered = asked.apply(Evidence::Hook(timed(2, 101), HookReport::Working));
+    assert_eq!(check_user_send(&answered), Ok(()));
+    // Nor does a hook's turn end answer what OSC 7501 asks; OSC 7501 does.
+    let asked = after(
+        launched,
+        &[
+            says(1, 100, StatusState::Blocked(None)),
+            Evidence::Hook(timed(1, 900), HookReport::TurnEnded(Outcome::Completed)),
+        ],
+    );
+    assert_eq!(check_user_send(&asked), Err(Refusal::NeedsInput));
+    let answered = asked.apply(says(2, 101, StatusState::Working));
+    assert_eq!(check_user_send(&answered), Ok(()));
 }

@@ -14,10 +14,11 @@
 //!
 //! 1. Needs input, also when only weak evidence suggests it and also when
 //!    the status is stale: an unattended keystroke must never answer a
-//!    permission request. For an explicit send also while the last hook said
-//!    Needs input, until a later hook or an OSC 7501 `working` says
-//!    otherwise: OSC 7501 moves the activity over a hook, and must not open
-//!    the gate over a question the hook still holds (#1181).
+//!    permission request. For an explicit send also while a hook or OSC 7501
+//!    holds a question the activity no longer shows: each moves the activity
+//!    over the other, and must not open the gate over the other's question
+//!    until something received after it answers
+//!    ([`AgentState::hook_waits`], [`AgentState::osc_waits`]; #1181).
 //! 2. A stale status: a lost link or a journal gap, so the status may be
 //!    cached.
 //! 3. Starting and Unknown: nothing reliable says what the agent does.
@@ -129,7 +130,7 @@ pub const fn check(state: &AgentState) -> Result<(), Refusal> {
 /// # Errors
 /// The first applicable refusal in the same order as the automatic gate.
 pub const fn check_user_send(state: &AgentState) -> Result<(), Refusal> {
-    if state.hook_waits() {
+    if state.hook_waits() || state.osc_waits() {
         return Err(Refusal::NeedsInput);
     }
     match check(state) {

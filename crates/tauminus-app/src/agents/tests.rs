@@ -2494,7 +2494,7 @@ async fn current_question_text_and_time_follow_the_accepted_request() {
 async fn a_question_only_the_hook_still_holds_is_refused_with_no_confirmation() {
     let world = world();
     let (id, _events) = open_gate_stream(&world, true);
-    started(&world, &host("web"), id.get());
+    started(&world, &HostRef::Local, id.get());
     evidence(
         &world,
         id.get(),
@@ -2518,7 +2518,7 @@ async fn a_question_only_the_hook_still_holds_is_refused_with_no_confirmation() 
         assert!(refused.confirmation.is_none());
     }
     assert!(world.agents.gate_input(id, None).is_err());
-    reports(&world, id.get(), 2, StatusState::Working);
+    reports(&world, id.get(), 3, StatusState::Working);
     assert!(world.agents.gate_user_send(id).is_ok());
     assert!(world.agents.gate_input(id, None).is_err());
 }
@@ -2544,7 +2544,7 @@ async fn lost_reports_mark_a_gap_until_the_next_report() {
 async fn a_repeated_working_releases_send_text_and_publishes_no_row() {
     let world = world();
     let (id, _events) = open_gate_stream(&world, true);
-    let key = started(&world, &host("web"), id.get());
+    let key = started(&world, &HostRef::Local, id.get());
     reports(&world, id.get(), 1, StatusState::Working);
     evidence(
         &world,
@@ -2572,4 +2572,67 @@ async fn a_repeated_working_releases_send_text_and_publishes_no_row() {
             .is_err(),
         "a row was published"
     );
+}
+
+fn timed(seq: u64, ms: u64) -> Stamp {
+    Stamp {
+        seq,
+        at: HostTime(ms),
+    }
+}
+
+/// A `working` the pane queued before the hook's question, applied after it,
+/// leaves Send text refused (#1181). `signal` is how it comes.
+fn an_older_working_opens_nothing(signal: fn(Evidence) -> PaneSignal) {
+    let world = world();
+    let (id, _events) = open_gate_stream(&world, true);
+    started(&world, &HostRef::Local, id.get());
+    reports(&world, id.get(), 1, StatusState::Working);
+    let asks = HookReport::NeedsInput(Some(InputKind::Permission));
+    evidence(&world, id.get(), Evidence::Hook(timed(1, 10), asks));
+    let working = |seq, ms| signal(Evidence::Osc7501(timed(seq, ms), StatusState::Working));
+    for (seq, ms) in [(2, 9), (3, 10)] {
+        world.agents.pane(id, &working(seq, ms)).unwrap();
+        for refused in [
+            world.agents.gate_user_send(id),
+            world.agents.gate_context_send(id),
+        ] {
+            assert_eq!(refused.unwrap_err().skip.refusal, Refusal::NeedsInput);
+        }
+    }
+    world.agents.pane(id, &working(4, 11)).unwrap();
+    assert!(world.agents.gate_user_send(id).is_ok());
+}
+
+#[tokio::test]
+async fn a_working_from_before_the_hooks_question_leaves_send_text_refused() {
+    an_older_working_opens_nothing(|evidence| PaneSignal::Evidence {
+        evidence,
+        rule: None,
+    });
+}
+
+#[tokio::test]
+async fn a_repeated_working_from_before_the_hooks_question_leaves_send_text_refused() {
+    an_older_working_opens_nothing(PaneSignal::StillWorking);
+}
+
+/// The hooks of a saved host are stamped by its clock, not this computer's.
+#[tokio::test]
+async fn a_saved_hosts_hook_question_is_answered_by_its_hooks_only() {
+    let world = world();
+    let (id, _events) = open_gate_stream(&world, true);
+    started(&world, &host("web"), id.get());
+    let asks = HookReport::NeedsInput(Some(InputKind::Permission));
+    evidence(&world, id.get(), Evidence::Hook(timed(1, 10), asks));
+    let working = Evidence::Osc7501(timed(1, 900), StatusState::Working);
+    evidence(&world, id.get(), working);
+    let refused = world.agents.gate_user_send(id).unwrap_err();
+    assert_eq!(refused.skip.refusal, Refusal::NeedsInput);
+    evidence(
+        &world,
+        id.get(),
+        Evidence::Hook(timed(2, 11), HookReport::Working),
+    );
+    assert!(world.agents.gate_user_send(id).is_ok());
 }
