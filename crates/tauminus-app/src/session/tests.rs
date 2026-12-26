@@ -4601,6 +4601,12 @@ async fn an_observed_pane_tells_the_observer_of_a_repaint() {
 /// Whether a write to another pane goes out when the source, `cols` wide,
 /// printed `gap` after the view asked, with `echo` sent to it.
 async fn goes_out(cols: u16, before: &[u8], gap: &[u8], echo: &[u8]) -> bool {
+    let before = vec![TerminalEvent::Output(before.to_vec())];
+    goes_out_after(cols, before, gap, echo).await
+}
+
+/// [`goes_out`], with all that happened to the source before the view asked.
+async fn goes_out_after(cols: u16, before: Vec<TerminalEvent>, gap: &[u8], echo: &[u8]) -> bool {
     let manager = SessionManager::new(config());
     let open = |cols| {
         let (events_tx, events) = mpsc::channel(16);
@@ -4617,7 +4623,9 @@ async fn goes_out(cols: u16, before: &[u8], gap: &[u8], echo: &[u8]) -> bool {
     };
     let (source, events, _source_input) = open(cols);
     let (peer, _peer_events, _peer_input) = open(cols);
-    send(&events, TerminalEvent::Output(before.to_vec())).await;
+    for event in before {
+        send(&events, event).await;
+    }
     let seen = manager.received(source).unwrap();
     send(&events, TerminalEvent::Output(gap.to_vec())).await;
     let guards = [crate::agents::InputGuard {
@@ -4891,4 +4899,154 @@ async fn output_from_before_a_picture_does_not_come_after_it() {
         waiting_changes(&manager, id),
         [StatusState::Working, StatusState::Idle]
     );
+}
+
+/// `lost`, then enough output to push it out of what is kept, then `kept`.
+fn cut(lost: &[u8], kept: &[u8]) -> Vec<TerminalEvent> {
+    // Moves nothing, and cuts no sequence in two.
+    let filler = "\x07".repeat(RECENT_OUTPUT + 1);
+    [lost, filler.as_bytes(), kept]
+        .map(|bytes| TerminalEvent::Output(bytes.to_vec()))
+        .into()
+}
+
+/// Once output is lost to the ring, what is kept may not say where the cursor
+/// is. Each gap here moves the real cursor and would pass a terminal fed with
+/// what is kept alone.
+#[tokio::test(start_paused = true)]
+async fn a_completion_is_refused_when_what_is_kept_does_not_fix_the_cursor() {
+    let mut passed = Vec::new();
+    for (what, lost, kept, gap, echo) in [
+        ("no absolute position", "\x1b[3;1H", "abc", "\x1b[1;4H", ""),
+        (
+            "a scroll region",
+            "\x1b[1;2r",
+            "\x1b[2;1H\r\n",
+            "\x1b[3;1H",
+            "",
+        ),
+        (
+            "a saved cursor",
+            "\x1b[3;3H\x1b7",
+            "\x1b[2;2H\x1b8",
+            "\x1b[1;1H",
+            "",
+        ),
+        (
+            "an origin mode",
+            "\x1b[3;8r\x1b[?6h",
+            "\x1b[2;2H\x1b[!p",
+            "\x1b[2;2H",
+            "",
+        ),
+        (
+            "tab stops",
+            "\x1b[1;5H\x1bH",
+            "\x1b[2;1H\t",
+            "\x1b[2;9H",
+            "",
+        ),
+        (
+            "no autowrap before",
+            "\x1b[?7l",
+            "\x1b[2;29Habcd",
+            "\x1b[3;3H",
+            "",
+        ),
+        (
+            "no autowrap now",
+            "\x1b[?7l",
+            "\x1b[2;29H",
+            "\x1b[2;29Habcd\x1b[3;3H",
+            "abcd",
+        ),
+    ] {
+        let before = cut(lost.as_bytes(), kept.as_bytes());
+        if goes_out_after(30, before, gap.as_bytes(), echo.as_bytes()).await {
+            passed.push(what);
+        }
+    }
+    assert_eq!(passed, [""; 0]);
+}
+
+/// An absolute position in what is kept fixes the cursor, whatever was lost.
+#[tokio::test(start_paused = true)]
+async fn a_completion_is_sent_on_from_an_absolute_position_after_a_cut() {
+    for (kept, gap, echo) in [
+        ("\x1b[2;2Hg\x1b[2;3H", "\x1b[2;3Hit\x1b[2;5H", "it"),
+        (
+            "\x1b[?25l\x1b[1;3H\x1b[93mg\x1b[39;49m\x1b[0m\x1b[1;4H\x1b[?25h",
+            "\x1b[?25l\x1b[1;4H\x1b[?25h",
+            "",
+        ),
+        // A row drawn after it: text, an erase, a title and a return.
+        ("\x1b[4;1H\r>\x1b[K\x1b]0;a title\x07 g", "\x1b[4;4H", ""),
+    ] {
+        let before = cut(CMD_START, kept.as_bytes());
+        assert!(
+            goes_out_after(30, before, gap.as_bytes(), echo.as_bytes()).await,
+            "{kept:?}"
+        );
+    }
+}
+
+/// A resize and a holder's picture change what is on the screen without
+/// output: only a position that came after them says where the cursor is.
+#[tokio::test(start_paused = true)]
+async fn a_completion_needs_a_position_after_a_resize_or_a_picture() {
+    let resized = |cols| TerminalEvent::Resized(TerminalSize::new(cols, 8).unwrap());
+    let output = |bytes: &str| TerminalEvent::Output(bytes.into());
+    let picture = || {
+        [
+            TerminalEvent::Repaint(Repaint::Start { fresh: true }),
+            TerminalEvent::Repaint(Repaint::End { same: false }),
+        ]
+    };
+    for (what, before, gap, goes) in [
+        (
+            "resized after the position",
+            vec![output("\x1b[3;3Hg"), resized(20)],
+            "\x1b[3;4H",
+            false,
+        ),
+        (
+            "a position after the resize",
+            vec![output("x"), resized(20), output("\x1b[3;3Hg")],
+            "\x1b[3;4H",
+            true,
+        ),
+        (
+            "resized before any output",
+            vec![resized(20), output("\r\n>")],
+            "\x1b[2;2H",
+            true,
+        ),
+        (
+            "the same size again",
+            vec![output("\r\n>"), resized(30)],
+            "\x1b[2;2H",
+            true,
+        ),
+        (
+            "painted, then no position",
+            picture().into_iter().chain([output("\r\n>")]).collect(),
+            "\x1b[2;2H",
+            false,
+        ),
+        (
+            "painted, then a position",
+            picture()
+                .into_iter()
+                .chain([output("\x1b[2;2Hg")])
+                .collect(),
+            "\x1b[2;3H",
+            true,
+        ),
+    ] {
+        assert_eq!(
+            goes_out_after(30, before, gap.as_bytes(), b"").await,
+            goes,
+            "{what}"
+        );
+    }
 }

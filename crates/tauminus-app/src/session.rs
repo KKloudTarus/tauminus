@@ -370,6 +370,9 @@ struct Recent {
     buf: Vec<u8>,
     /// Where the oldest byte is, once `buf` is full.
     start: usize,
+    /// How many bytes had come when the screen last changed by other than
+    /// them: a resize or a holder's picture.
+    redrawn: Option<u64>,
 }
 
 impl Recent {
@@ -421,7 +424,9 @@ impl Recent {
     /// prefix of the suffix it already received. The console host shipped on
     /// Windows writes such an echo between cursor positions (#1181), so a
     /// position passes where the echo so far leaves the cursor, and nowhere
-    /// else: not another row but by wrapping, not after a scroll.
+    /// else: not another row but by wrapping, not after a scroll. Once output
+    /// is lost to the ring or the screen was redrawn, the cursor is known
+    /// only from a position in what is kept ([`EchoCursor::anchored`]).
     fn still_completing(
         &self,
         received: u64,
@@ -437,7 +442,16 @@ impl Recent {
         let kept = self.last(self.buf.len());
         let (before, bytes) = kept.split_at(kept.len() - gap);
         // Followed only when a position is there to check.
-        let mut cursor = bytes.contains(&b'H').then(|| EchoCursor::at(before, size));
+        let cursor = bytes.contains(&b'H').then(|| {
+            let lost = received.saturating_sub(self.buf.len() as u64);
+            if lost == 0 && self.redrawn.is_none() {
+                return Some(EchoCursor::at(before, size));
+            }
+            let from = self.redrawn.unwrap_or(0).saturating_sub(lost);
+            let from = usize::try_from(from).unwrap_or(usize::MAX);
+            EchoCursor::anchored(before.get(from..)?, size)
+        });
+        let mut cursor = cursor.flatten();
         let mut rest = bytes;
         while let Some((&byte, next)) = rest.split_first() {
             if let Some(csi) = rest.strip_prefix(b"\x1b[") {
@@ -491,6 +505,17 @@ struct EchoCursor {
     cols: usize,
     /// The start of a character whose other bytes have not come.
     part: Vec<u8>,
+    /// All the output that shaped the screen was read.
+    whole: bool,
+}
+
+/// Whether `bytes` start with an absolute position, `CSI r;cH`.
+fn is_position(bytes: &[u8]) -> bool {
+    bytes.strip_prefix(b"\x1b[").is_some_and(|csi| {
+        csi.iter()
+            .find(|&&b| !b.is_ascii_digit() && b != b';')
+            .is_some_and(|&b| b == b'H')
+    })
 }
 
 impl EchoCursor {
@@ -504,21 +529,86 @@ impl EchoCursor {
             terminal,
             cols,
             part: Vec::new(),
+            whole: true,
         }
     }
 
-    /// Takes one byte of the echo. False when its character scrolled the
-    /// screen: the cursor went back and no row down.
+    /// From the last absolute position in `kept`, when what came before it is
+    /// unknown: cut from the ring, or drawn by a resize or a picture. Unseen
+    /// there, a scroll region, no autowrap, tab stops, a saved cursor, the
+    /// alternate screen or an origin mode may be set. An origin mode offsets
+    /// every position alike, but the others change where a newline, a wrap, a
+    /// tab or a restore takes the cursor. So `None` without a position, or
+    /// when more follows it than text on its row, `CR`, colors, erases,
+    /// titles and modes that move nothing. O(`kept`).
+    fn anchored(kept: &[u8], size: TerminalSize) -> Option<Self> {
+        let from = (0..kept.len()).rev().find(|&at| is_position(&kept[at..]))?;
+        let mut rest = &kept[from..];
+        let mut cursor = Self::at(&[], size);
+        cursor.whole = false;
+        while let Some((&byte, next)) = rest.split_first() {
+            if byte >= b' ' && byte != 0x7f {
+                if !cursor.echoed(byte) {
+                    return None;
+                }
+                rest = next;
+                continue;
+            }
+            // A character cut off by a control is not one the cursor passed.
+            if !cursor.part.is_empty() {
+                return None;
+            }
+            let len = if let Some(csi) = rest.strip_prefix(b"\x1b[") {
+                let end = csi.iter().position(|b| (0x40..=0x7e).contains(b))?;
+                let still = match csi[end] {
+                    // The first is the position itself: none comes later.
+                    b'H' => true,
+                    b'm' | b'K' | b'J' | b'X' => csi[..end]
+                        .iter()
+                        .all(|b| b.is_ascii_digit() || matches!(b, b';' | b':')),
+                    b'h' | b'l' => {
+                        matches!(&csi[..end], b"?7" | b"?25" | b"?1004" | b"?2004" | b"?9001")
+                    }
+                    _ => false,
+                };
+                still.then_some(end + 3)?
+            } else if let Some(osc) = rest.strip_prefix(b"\x1b]") {
+                let end = osc.iter().position(|&b| b == 0x07 || b == 0x1b)?;
+                match osc[end..] {
+                    [0x07, ..] => end + 3,
+                    [0x1b, b'\\', ..] => end + 4,
+                    _ => return None,
+                }
+            } else {
+                matches!(byte, b'\r' | 0x07).then_some(1)?
+            };
+            let (control, after) = rest.split_at(len);
+            cursor.terminal.feed(std::str::from_utf8(control).ok()?);
+            rest = after;
+        }
+        Some(cursor)
+    }
+
+    /// Takes one byte of text. False when its character scrolled the screen,
+    /// the cursor going back and no row down, or, without the whole output,
+    /// left its row: it may wrap elsewhere or nowhere.
     fn echoed(&mut self, byte: u8) -> bool {
         self.part.push(byte);
         let Ok(text) = std::str::from_utf8(&self.part) else {
             return true;
         };
+        if !self.whole && text.chars().any(char::is_control) {
+            return false;
+        }
         let before = self.terminal.cursor();
         self.terminal.feed(text);
         self.part.clear();
         let after = self.terminal.cursor();
-        after.row > before.row || after.col >= before.col
+        if self.whole {
+            after.row > before.row || after.col >= before.col
+        } else {
+            after.row == before.row && after.col >= before.col
+        }
     }
 
     /// Whether the parameters of a `CSI H` name the cursor.
@@ -1965,6 +2055,7 @@ impl Pump {
         match paint {
             Repaint::Start { fresh } => {
                 self.flush();
+                self.redrawn();
                 self.control.status.repaint_start();
                 // The view waits for the whole picture.
                 self.desktop_gapped = true;
@@ -1985,6 +2076,7 @@ impl Pump {
                 // Output that came before the picture is read before it
                 // takes the records' place.
                 self.flush();
+                self.redrawn();
                 if self.control.status.repaint_end() {
                     if let Some(observed) = &self.control.observed {
                         observed.reported();
@@ -2001,6 +2093,12 @@ impl Pump {
                 let _ = self.show_checkpoint(snapshot);
             }
         }
+    }
+
+    /// The screen changed by other than the output so far.
+    fn redrawn(&self) {
+        let mut recent = lock(&self.control.recent);
+        recent.redrawn = Some(self.control.received.load(Ordering::Relaxed));
     }
 
     fn absorb_output(&mut self, chunk: Vec<u8>) {
@@ -2154,7 +2252,12 @@ impl Pump {
             }
             self.flush_desktop_backlog();
         }
+        let resized = lock(&self.control.screen).size() != size;
         lock(&self.control.screen).resize(size);
+        // A blank screen is the same at any size.
+        if resized && self.control.received.load(Ordering::Relaxed) > 0 {
+            self.redrawn();
+        }
         {
             let mut desktop = lock(&self.control.desktop);
             desktop.grid = size;
