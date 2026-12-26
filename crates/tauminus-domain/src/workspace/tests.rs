@@ -157,6 +157,7 @@ fn a_pane_name_obeys_the_same_byte_bound_as_a_tab_title() {
     let named = |name| PaneTree::Pane {
         launch: PaneLaunch::Local { folder: None },
         name: Some(name),
+        session: None,
     };
     let full = "é".repeat(MAX_LABEL_BYTES / 2);
     let pane = named(full.clone());
@@ -195,31 +196,12 @@ fn an_empty_split_and_oversized_fields_are_refused() {
 }
 
 #[test]
-fn a_workspace_counts_panes_across_its_tabs() {
-    let tabs = (0..5)
-        .map(|i| tab(&format!("t{i}"), "home", split(vec![local(), local()])))
-        .collect();
-    let doc = WorkspaceDoc {
-        tabs,
-        ..WorkspaceDoc::default()
-    };
-    assert!(doc.clone().check(10).is_ok());
-    assert_eq!(
-        doc.check(9),
-        Err(WorkspaceError::Limit {
-            what: "panes",
-            max: 9
-        })
-    );
-}
-
-#[test]
 fn tab_ids_are_unique() {
     let doc = WorkspaceDoc {
         tabs: vec![tab("t", "home", local()), tab("t", "home", local())],
         ..WorkspaceDoc::default()
     };
-    assert!(doc.check(MAX_PANES).is_err());
+    assert!(doc.check().is_err());
 }
 
 #[test]
@@ -233,13 +215,13 @@ fn a_selection_names_a_tab_of_its_own_project() {
             tab: tab.into(),
         }],
     };
-    assert!(with("alpha", "a1").check(MAX_PANES).is_ok());
+    assert!(with("alpha", "a1").check().is_ok());
     assert!(
-        with("alpha", "b1").check(MAX_PANES).is_err(),
+        with("alpha", "b1").check().is_err(),
         "another project's tab"
     );
     assert!(
-        with("alpha", "gone").check(MAX_PANES).is_err(),
+        with("alpha", "gone").check().is_err(),
         "a tab not in the workspace"
     );
 
@@ -256,7 +238,7 @@ fn a_selection_names_a_tab_of_its_own_project() {
         ],
         ..with("alpha", "a1")
     };
-    assert!(twice.check(MAX_PANES).is_err());
+    assert!(twice.check().is_err());
 }
 
 #[test]
@@ -286,7 +268,7 @@ fn every_tab_kind_round_trips_through_its_stored_name() {
 }
 
 #[test]
-fn a_preview_restores_with_no_terminal_budget() {
+fn a_preview_restores_without_a_terminal() {
     let preview = SavedTab {
         kind: TabKind::Preview,
         ..tab(
@@ -299,7 +281,7 @@ fn a_preview_restores_with_no_terminal_budget() {
         tabs: vec![preview],
         ..WorkspaceDoc::default()
     };
-    assert!(doc.check(0).is_ok());
+    assert!(doc.check().is_ok());
 }
 
 #[test]
@@ -318,7 +300,7 @@ fn a_home_tab_on_a_saved_host_is_refused() {
         tabs: vec![on_saved],
         ..WorkspaceDoc::default()
     };
-    assert!(doc.check(MAX_PANES).is_err());
+    assert!(doc.check().is_err());
     // A project of a saved host is fine there.
     let project = SavedTab {
         host: HostRef::Saved(HostId::parse("h1").unwrap()),
@@ -329,7 +311,7 @@ fn a_home_tab_on_a_saved_host_is_refused() {
 
 /// The bounds in numbers, so a change to a constant shows here.
 #[test]
-fn seventeen_panes_in_a_tab_and_sixty_five_in_a_workspace_are_refused() {
+fn a_workspace_accepts_65_panes_but_a_tab_refuses_17() {
     let panes = |n: usize| split((0..n).map(|_| local()).collect());
     assert!(panes(16).check().is_ok());
     assert_eq!(
@@ -340,77 +322,27 @@ fn seventeen_panes_in_a_tab_and_sixty_five_in_a_workspace_are_refused() {
         })
     );
 
-    // Four full tabs hold 64 panes; one more pane is over.
-    let doc = |extra: usize| {
-        let mut tabs: Vec<SavedTab> = (0..4)
-            .map(|i| tab(&format!("t{i}"), "home", panes(16)))
-            .collect();
-        if extra > 0 {
-            tabs.push(tab("t4", "home", panes(extra)));
-        }
+    let mut tabs = (0..4)
+        .map(|i| tab(&format!("t{i}"), "home", panes(16)))
+        .collect::<Vec<_>>();
+    tabs.push(tab("t4", "home", local()));
+    assert!(
         WorkspaceDoc {
             tabs,
             ..WorkspaceDoc::default()
         }
-    };
-    assert!(doc(0).check(MAX_PANES).is_ok());
-    assert_eq!(
-        doc(1).check(MAX_PANES),
-        Err(WorkspaceError::Limit {
-            what: "panes",
-            max: 64
-        })
+        .check()
+        .is_ok()
     );
 }
 
-fn session(instance: &str, id: &str, witness: u64) -> PaneTree {
-    PaneTree::pane(PaneLaunch::Session {
-        host: "web".into(),
-        instance: instance.into(),
-        runtime_id: id.into(),
-        witness,
-        detached: false,
-        conversation: None,
-    })
-}
-
 #[test]
-fn a_session_pane_keeps_a_key_the_runtime_would_accept() {
-    for (instance, id, witness) in [
-        ("tmux:4242:1700000000", "$0", 0),
-        ("tmux:1:1", "$12", MAX_WITNESS),
-        ("herdr:core-1", "t7", 1),
-    ] {
-        let tree = session(instance, id, witness);
-        assert_eq!(tree.clone().check().unwrap(), tree, "{instance} {id}");
-        assert_eq!(tree.launches()[0].host(), Some("web"));
-    }
-}
-
-#[test]
-fn a_stored_conversation_belongs_to_its_agent_and_host() {
+fn a_stored_conversation_belongs_to_a_lost_agent() {
     let conversation = Conversation {
         cli: "codex".into(),
         id: "conversation-17".into(),
         host_id: Some("web".into()),
     };
-    let PaneTree::Pane { mut launch, .. } = session("tmux:1:1", "$0", 5) else {
-        unreachable!()
-    };
-    for (host_id, valid) in [(Some("web"), true), (Some("other"), false), (None, false)] {
-        let PaneLaunch::Session {
-            conversation: saved,
-            ..
-        } = &mut launch
-        else {
-            unreachable!()
-        };
-        *saved = Some(Conversation {
-            host_id: host_id.map(str::to_owned),
-            ..conversation.clone()
-        });
-        assert_eq!(launch.check().is_ok(), valid);
-    }
     let placeholder = |reason, id: &str| PaneLaunch::Unavailable {
         label: "Codex".into(),
         reason,
@@ -440,40 +372,8 @@ fn a_stored_conversation_belongs_to_its_agent_and_host() {
 }
 
 #[test]
-fn a_session_pane_with_a_key_nothing_would_write_is_refused() {
-    for (instance, id, witness) in [
-        ("", "$0", 1),
-        ("tmux:4242", "$0", 1),
-        ("tmux:04242:1", "$0", 1),
-        ("tmux:+1:1", "$0", 1),
-        ("tmux:1:1:1", "$0", 1),
-        ("screen:1:1", "$0", 1),
-        ("tmux:4242:1700000000", "", 1),
-        ("tmux:4242:1700000000", "$ 0", 1),
-        ("tmux:4242:1700000000", "$0\n", 1),
-        ("tmux:4242:1700000000", "$0", MAX_WITNESS + 1),
-        ("tmux:4242:1700000000", "$0", u64::MAX),
-    ] {
-        assert!(
-            session(instance, id, witness).check().is_err(),
-            "{instance:?} {id:?} {witness}"
-        );
-    }
-    let long = "x".repeat(MAX_ID_BYTES + 1);
-    let pane = PaneTree::pane(PaneLaunch::Session {
-        host: long,
-        instance: "tmux:1:1".into(),
-        runtime_id: "$0".into(),
-        witness: 1,
-        detached: false,
-        conversation: None,
-    });
-    assert!(pane.check().is_err());
-}
-
-#[test]
-fn diff_document_restores_at_the_terminal_pane_limit() {
-    let mut tabs: Vec<_> = (0..MAX_PANES)
+fn diff_document_restores_alongside_terminals() {
+    let mut tabs: Vec<_> = (0..2)
         .map(|i| tab(&format!("t{i}"), "p", local()))
         .collect();
     let mut diff = tab(
@@ -494,5 +394,5 @@ fn diff_document_restores_at_the_terminal_pane_limit() {
         active_tab: Some("document".into()),
         selections: vec![],
     };
-    assert!(doc.check(MAX_PANES).is_ok());
+    assert!(doc.check().is_ok());
 }

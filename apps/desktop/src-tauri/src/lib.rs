@@ -22,6 +22,7 @@ mod forwards;
 mod fs;
 mod git;
 mod guard;
+mod held;
 mod history;
 mod hook_entries;
 mod host_dependencies;
@@ -35,9 +36,9 @@ mod ipc_bounds;
 mod layout;
 mod lifecycle;
 mod links;
+mod live_sessions;
 #[cfg(target_os = "macos")]
 mod mac_window;
-mod migration_notice;
 mod mosh;
 mod notices;
 mod observed_agents;
@@ -67,10 +68,7 @@ use tauminus_app::{
     HostBook, LocalShells, SessionConfig, SessionManager, SnippetBook, SshSessions, TriggerBook,
 };
 use tauminus_domain::{HostPath, OsFamily};
-use tauminus_pty::{
-    IntegratedPtyLauncher, LocalHost, LocalProjectFs, NativePtyLauncher, NativeShellFinder,
-    ShellIntegration,
-};
+use tauminus_pty::{LocalHost, LocalProjectFs, NativePtyLauncher, NativeShellFinder};
 use tauminus_ssh::{AgentSource, HostKeyStore, OpenSshConfig, RusshConnector, SshHostFs};
 use tauminus_store::vault::VaultFile;
 use tauminus_store::{
@@ -100,8 +98,6 @@ macro_rules! registered_commands {
             commands::session_write,
             fill::session_fill_offer,
             fill::session_fill_password,
-            migration_notice::migration_notice_get,
-            migration_notice::migration_notice_dismiss,
             zmodem::zmodem_listen,
             zmodem::zmodem_receive,
             zmodem::zmodem_choose::<tauri::Wry>,
@@ -111,6 +107,12 @@ macro_rules! registered_commands {
             commands::session_resize,
             commands::session_watch_control,
             commands::session_recover_screen,
+            live_sessions::session_attach,
+            live_sessions::session_list,
+            live_sessions::host_terminals_outlive,
+            held::kept_releases,
+            held::kept_renew,
+            held::terminal_looks,
             commands::session_take_control,
             commands::session_acknowledge,
             commands::session_close,
@@ -153,7 +155,6 @@ macro_rules! registered_commands {
             projects::project_rename,
             projects::project_set_path,
             projects::project_remove,
-            projects::project_move,
             projects::project_move_relative,
             projects::project_open_folder,
             projects::project_check,
@@ -227,7 +228,7 @@ macro_rules! registered_commands {
             triggers::trigger_fire,
             notices::trigger_notify,
             telnet::telnet_connect,
-            mosh::mosh_connect,
+            mosh::mosh_connect::<tauri::Wry>,
             recordings::recording_start,
             recordings::recording_stop,
             recordings::recordings_active,
@@ -300,14 +301,10 @@ macro_rules! registered_commands {
             files::local::transfer_pick::<tauri::Wry>,
             files::grants::transfer_authorize::<tauri::Wry>,
             files::grants::transfer_receipt,
-            files::local::transfer_local,
             files::local_list,
             files::transfer_existing_entries,
             files::local_entry,
             files::local_home,
-            files::transfer_download,
-            files::transfer_upload,
-            files::transfer_copy,
             files::transfer_sftp_file,
             files::transfer_resolve,
             files::transfers_status,
@@ -402,13 +399,6 @@ macro_rules! registered_commands {
             inspector::inspector_reveal,
             inspector::inspector_link_target,
             fs::fs_list,
-            fs::fs_stat,
-            fs::fs_read,
-            fs::fs_read_range,
-            fs::fs_write,
-            fs::fs_create,
-            fs::fs_rename,
-            fs::fs_copy,
             git::git_status,
             git::git_diff,
             diff_notes::git_diff_notes_list,
@@ -496,11 +486,7 @@ pub(crate) struct Paths {
 /// reported.
 fn manage_hosts<R: tauri::Runtime>(app: &tauri::App<R>, config_dir: &std::path::Path) {
     let store = Arc::new(JsonHostStore::new(config_dir.join("hosts.json")));
-    let book = tauri::async_runtime::block_on(HostBook::open(Arc::clone(&store) as Arc<_>));
-    // What a file of version 16 or older held in the dropped tmux settings.
-    let pending = migration_notice::Pending::new(Arc::clone(&store));
-    pending.set(store.take_tmux_report());
-    app.manage(pending);
+    let book = tauri::async_runtime::block_on(HostBook::open(store));
     app.manage(match book {
         Ok(book) => hosts::Hosts::Ready(Arc::new(book)),
         Err(e) => {
@@ -1001,6 +987,11 @@ fn manage_agents<R: tauri::Runtime>(
     let consent = app
         .try_state::<Arc<dyn agents::AgentConsent>>()
         .map_or(consent, |injected| Arc::clone(&injected));
+    app.state::<Arc<held::Kept>>().look(
+        app.state::<LocalShells>().inner().clone(),
+        Arc::clone(&agent_sessions),
+        screens.clone(),
+    );
     app.manage(
         agents::AgentsState::new(agent_sessions, screens, helper)
             .with_consent(consent)
@@ -1071,15 +1062,9 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
     app.manage(windows_shells::WindowsShells::new(Arc::new(
         NativeShellFinder,
     )));
-    app.manage(
-        LocalShells::new(
-            Arc::new(IntegratedPtyLauncher::new(ShellIntegration::new(
-                local_data_dir.join("shell-integration"),
-            ))),
-            Arc::clone(&sessions),
-        )
-        .with_finder(Arc::new(NativeShellFinder)),
-    );
+    let (shells, kept) = held::local_shells(app, &local_data_dir, home.as_deref(), &sessions);
+    app.manage(shells);
+    app.manage(kept);
     app.manage(Arc::new(ssh::PromptBroker::default()));
     app.manage(clipboard::Clipboard::default());
     app.manage(notices::Notices::default());
@@ -1143,6 +1128,9 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
         Arc::clone(&connections),
     );
     host_links::manage(app, connections, Arc::clone(&vault));
+    if let Some(saved) = &saved_access {
+        held::keep_on_hosts(app, &local_data_dir, Arc::clone(saved));
+    }
     manage_agents(app, &sessions, saved_access.as_ref());
     app.manage(vault);
     let local = ssh::local_user().unwrap_or_default();
@@ -1402,8 +1390,44 @@ fn open_main_window(app: &tauri::App<tauri::Wry>) -> tauri::Result<()> {
     Ok(())
 }
 
-pub fn run() -> anyhow::Result<()> {
+#[cfg(unix)]
+fn file_limit(
+    soft: nix::sys::resource::rlim_t,
+    hard: nix::sys::resource::rlim_t,
+) -> Option<nix::sys::resource::rlim_t> {
+    let target = hard.min(10_240);
+    (target > soft).then_some(target)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn only_raise_low_file_limits() {
+    assert_eq!(file_limit(20_000, 30_000), None);
+    assert_eq!(file_limit(256, 512), Some(512));
+    assert_eq!(file_limit(256, 30_000), Some(10_240));
+}
+
+#[cfg(unix)]
+fn raise_file_limit() -> nix::Result<()> {
+    use nix::sys::resource::{Resource::RLIMIT_NOFILE, getrlimit, setrlimit};
+    let (soft, hard) = getrlimit(RLIMIT_NOFILE)?;
+    if let Some(target) = file_limit(soft, hard) {
+        setrlimit(RLIMIT_NOFILE, target, hard)?;
+        tauminus_pty::child_file_limit(soft, hard);
+    }
+    Ok(())
+}
+
+fn init_process() {
     init_logging();
+    #[cfg(unix)]
+    if let Err(error) = raise_file_limit() {
+        tracing::warn!(%error, "could not raise the open file limit");
+    }
+}
+
+pub fn run() -> anyhow::Result<()> {
+    init_process();
 
     // First, as the plugin asks: a second launch hands over to this process and
     // exits before it opens state.db, which only one process may hold.
@@ -1483,10 +1507,11 @@ pub fn run() -> anyhow::Result<()> {
             }
             Ok(())
         })
-        // A reload or navigation destroys every view, and nothing can attach
-        // to the old sessions again. End them instead of leaking shells.
+        // A reload or navigation takes every view with it. What the page
+        // asked for and still waits on ends; its sessions run on, for the
+        // next page to attach to.
         .on_page_load(|webview, payload| {
-            if ends_sessions(webview.label(), payload.event() == PageLoadEvent::Started) {
+            if ends_page(webview.label(), payload.event() == PageLoadEvent::Started) {
                 // The main page's tabs are gone with it, and their previews.
                 let previews = Arc::clone(&webview.state::<Arc<tauminus_app::Previews>>());
                 // First, so an open that is still resolving registers nothing.
@@ -1583,10 +1608,10 @@ fn apply_bench_browser_args(
     }
 }
 
-/// Whether a page load ends every terminal session and prompt: only the
+/// Whether a page load ends every terminal view and prompt: only the
 /// main webview starting a page. A child webview, such as a preview, loads
 /// pages of its own all the time and must leave them alone.
-pub(crate) fn ends_sessions(webview_label: &str, started: bool) -> bool {
+pub(crate) fn ends_page(webview_label: &str, started: bool) -> bool {
     started && webview_label == "main"
 }
 
@@ -1603,14 +1628,14 @@ mod tests {
     include!("command_names.rs");
 
     #[test]
-    fn only_the_main_webview_starting_a_page_ends_sessions() {
-        assert!(super::ends_sessions("main", true));
-        assert!(!super::ends_sessions("main", false));
+    fn only_the_main_webview_starting_a_page_ends_its_views() {
+        assert!(super::ends_page("main", true));
+        assert!(!super::ends_page("main", false));
         for n in 1..=8 {
             // A preview loading or reloading keeps terminals and prompts.
-            assert!(!super::ends_sessions(&format!("preview-{n}"), true));
+            assert!(!super::ends_page(&format!("preview-{n}"), true));
         }
-        assert!(!super::ends_sessions("other", true));
+        assert!(!super::ends_page("other", true));
     }
 
     fn manifest_dir() -> &'static Path {

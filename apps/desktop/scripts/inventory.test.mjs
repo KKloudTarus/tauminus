@@ -82,6 +82,24 @@ void test("inventory requires both same-stem TS and TSX roots, including tests",
   assert.match(inventory(root), /#Frame .*Frame.test.tsx/);
 });
 
+void test("inventory lists a component once when files and include both name it", (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), "desktop-inventory-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(path.join(root, "src"));
+  const write = (name, text) => writeFileSync(path.join(root, name), text);
+  write("src/frame.ts", "export const width = 200;");
+  write("src/Frame.tsx", "export function Frame(){return null}");
+  write(
+    "tsconfig.json",
+    JSON.stringify({
+      compilerOptions: { jsx: "preserve" },
+      files: ["src/Frame.tsx"],
+      include: ["src"],
+    }),
+  );
+  assert.equal(inventory(root).match(/#Frame /g).length, 1);
+});
+
 // Parse the same Markdown links a reader follows, including table cells and
 // reference links. Code samples and the remote issue are outside this check.
 const docs = path.resolve(import.meta.dirname, "../../../docs");
@@ -165,4 +183,36 @@ void test("guide checks detect moved files and references in the wrong column", 
       ),
     /Missing test/,
   );
+});
+
+void test("rebuild dependency tables match the lockfiles", () => {
+  const root = path.dirname(docs);
+  const read = (file) => readFileSync(path.join(root, file), "utf8");
+  const architecture = read("docs/architecture.md");
+  const cargo = new Set();
+  for (const block of read("Cargo.lock").split("[[package]]").slice(1)) {
+    const name = /^name = "(.+)"$/mu.exec(block)?.[1];
+    const version = /^version = "(.+)"$/mu.exec(block)?.[1];
+    if (/^source = /mu.test(block)) cargo.add(`${name}@${version}`);
+  }
+
+  const pnpm = new Set();
+  for (const [, packages] of read("pnpm-lock.yaml").matchAll(/^packages:(.*?)^snapshots:/gmsu)) {
+    for (const [, pair] of packages.matchAll(/^  '?([^'\s]+@[^'\s]+)'?:/gmu)) pnpm.add(pair);
+  }
+
+  for (const [language, locked] of Object.entries({ Rust: cargo, JavaScript: pnpm })) {
+    const section = architecture
+      .split(`<summary>${language} packages (`)[1]
+      ?.split("</details>")[0];
+    assert.ok(section, `Missing ${language} inventory`);
+    const rows = Array.from(section.matchAll(/^\| `([^`]+)` \|/gmu), (match) => match[1]);
+    assert.equal(rows.length, Number(section.split(")")[0]), `${language} package count`);
+    assert.equal(new Set(rows).size, rows.length, `Duplicate ${language} row`);
+    assert.deepEqual(
+      rows.filter((pair) => !locked.has(pair)),
+      [],
+      `Unlocked ${language} packages`,
+    );
+  }
 });

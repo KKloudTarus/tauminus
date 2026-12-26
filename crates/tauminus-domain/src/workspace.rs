@@ -22,14 +22,11 @@ use std::collections::{HashMap, HashSet};
 
 use thiserror::Error;
 
-use crate::SerialSettings;
 use crate::project::{HostRef, ProjectId};
-use crate::runtime::{RuntimeId, RuntimeInstance};
+use crate::{SerialSettings, SessionId};
 
 /// Panes in one tab: more stop being readable on one screen.
 pub const MAX_PANES_PER_TAB: usize = 16;
-/// Panes in a window, the backend's session limit.
-pub const MAX_PANES: usize = 64;
 /// Splits nested in one tab, checked before anything else is read.
 pub const MAX_SPLIT_DEPTH: usize = 16;
 /// Bytes of a pane's label or a tab's title.
@@ -38,9 +35,6 @@ pub const MAX_LABEL_BYTES: usize = 1024;
 pub const MAX_FOLDER_BYTES: usize = 4 * 1024;
 /// Bytes of an id: tab, host, project.
 pub const MAX_ID_BYTES: usize = 256;
-/// The largest witness a pane keeps: 2^53 - 1, the last integer a JavaScript
-/// number holds exactly.
-pub const MAX_WITNESS: u64 = (1 << 53) - 1;
 
 /// Why a workspace or a pane tree was refused.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -67,7 +61,7 @@ pub enum Direction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transport {
     Ssh,
-    /// The same shell as `Ssh`. Earlier versions saved it apart, to skip joining tmux.
+    /// The same shell as `Ssh`. Earlier versions saved it apart.
     PlainSsh,
     Telnet,
     Mosh,
@@ -136,24 +130,6 @@ pub enum PaneLaunch {
         transport: Transport,
         folder: Option<String>,
     },
-    /// A persistent session on a saved host, by its key (ADR 0044): the
-    /// runtime instance, the id the runtime gave it, and the witness. The
-    /// session's name, windows and panes are not kept: a reconnect asks the
-    /// host for them after it verified the key. It is never opened by
-    /// creating anything.
-    Session {
-        host: String,
-        /// [`RuntimeInstance`]'s text.
-        instance: String,
-        /// [`RuntimeId`]'s text.
-        runtime_id: String,
-        /// The creation second kept beside the key.
-        witness: u64,
-        /// The person detached the tab: a restore shows it detached and
-        /// attaches nothing until they do.
-        detached: bool,
-        conversation: Option<Conversation>,
-    },
     /// A serial port and its line settings.
     Serial(SerialSettings),
     /// A pane kept for its place in the layout. It opens nothing.
@@ -171,6 +147,9 @@ pub enum PaneTree {
         launch: PaneLaunch,
         /// The name entered through Rename Pane. Unnamed panes follow the shell title.
         name: Option<String>,
+        /// The session the pane showed when it was saved. A page that finds
+        /// it still there attaches to it; one that does not opens `launch`.
+        session: Option<SessionId>,
     },
     Split {
         direction: Direction,
@@ -340,39 +319,6 @@ impl PaneLaunch {
                     .as_deref()
                     .map_or(Ok(()), |f| bytes("folder", f, MAX_FOLDER_BYTES))
             }
-            Self::Session {
-                host,
-                instance,
-                runtime_id,
-                witness,
-                conversation,
-                ..
-            } => {
-                id("host id", host)?;
-                if let Some(reference) = conversation {
-                    reference.check()?;
-                    if reference.host_id.as_ref() != Some(host) {
-                        return Err(WorkspaceError::Invalid {
-                            what: "agent conversation",
-                            why: "the conversation belongs to another host",
-                        });
-                    }
-                }
-                let invalid = |why| WorkspaceError::Invalid {
-                    what: "session key",
-                    why,
-                };
-                RuntimeInstance::parse(instance)
-                    .map_err(|_| invalid("the runtime instance is not one"))?;
-                RuntimeId::parse(runtime_id).map_err(|_| invalid("the session id is not one"))?;
-                // The browser's number type keeps integers exactly up to
-                // here, so a witness that crossed the view reads back equal.
-                if *witness > MAX_WITNESS {
-                    return Err(invalid("the witness is out of range"));
-                }
-                Ok(())
-            }
-            // Its fields were checked when it was built.
             Self::Serial(_) => Ok(()),
             Self::Unavailable {
                 label,
@@ -400,7 +346,7 @@ impl PaneLaunch {
     #[must_use]
     pub fn host(&self) -> Option<&str> {
         match self {
-            Self::Host { host, .. } | Self::Session { host, .. } => Some(host),
+            Self::Host { host, .. } => Some(host),
             _ => None,
         }
     }
@@ -410,7 +356,11 @@ impl PaneTree {
     /// A pane whose title comes from its terminal.
     #[must_use]
     pub fn pane(launch: PaneLaunch) -> Self {
-        Self::Pane { launch, name: None }
+        Self::Pane {
+            launch,
+            name: None,
+            session: None,
+        }
     }
 
     /// Checks a tree read back from storage or sent by the view, and replaces
@@ -451,12 +401,20 @@ impl PaneTree {
 
     fn repair(self) -> Result<Self, WorkspaceError> {
         match self {
-            Self::Pane { launch, name } => {
+            Self::Pane {
+                launch,
+                name,
+                session,
+            } => {
                 launch.check()?;
                 if let Some(name) = &name {
                     bytes("pane name", name, MAX_LABEL_BYTES)?;
                 }
-                Ok(Self::Pane { launch, name })
+                Ok(Self::Pane {
+                    launch,
+                    name,
+                    session,
+                })
             }
             Self::Split {
                 direction,
@@ -534,17 +492,14 @@ impl PaneTree {
 }
 
 impl WorkspaceDoc {
-    /// Checks a whole workspace: each tab and its tree, unique tab ids, at
-    /// most `max_panes` panes in all, and that each selection names a tab of
-    /// this workspace that belongs to the selection's project.
+    /// Checks each tab and its tree, unique tab ids and project selections.
     ///
     /// Cost: O(t + n + s) for t tabs, n tree nodes and s selections.
     ///
     /// # Errors
     /// The first problem found.
-    pub fn check(self, max_panes: usize) -> Result<Self, WorkspaceError> {
+    pub fn check(self) -> Result<Self, WorkspaceError> {
         let mut seen = HashSet::with_capacity(self.tabs.len());
-        let mut panes = 0usize;
         let mut tabs = Vec::with_capacity(self.tabs.len());
         for tab in self.tabs {
             tab.check_fields()?;
@@ -555,31 +510,6 @@ impl WorkspaceDoc {
                 });
             }
             let tree = tab.tree.check()?;
-            // Document and preview tabs have no terminal, including at the terminal limit.
-            if !matches!(
-                (&tab.kind, &tree),
-                (
-                    TabKind::Diff,
-                    PaneTree::Pane {
-                        launch: PaneLaunch::Diff { .. },
-                        ..
-                    }
-                ) | (
-                    TabKind::Preview,
-                    PaneTree::Pane {
-                        launch: PaneLaunch::Preview { .. },
-                        ..
-                    }
-                )
-            ) {
-                panes += tree.panes();
-            }
-            if panes > max_panes {
-                return Err(WorkspaceError::Limit {
-                    what: "panes",
-                    max: max_panes,
-                });
-            }
             tabs.push(SavedTab { tree, ..tab });
         }
         if let Some(active) = &self.active_tab {

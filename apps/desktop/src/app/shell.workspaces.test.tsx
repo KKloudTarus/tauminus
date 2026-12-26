@@ -10,7 +10,7 @@ import { fakeProjects } from "@/ipc/fake-projects.ts";
 import { tauriInspector } from "@/ipc/inspector.ts";
 import { InspectorStore } from "@/features/inspector/inspector-store.ts";
 import { Root } from "@/app/Root.tsx";
-import { HOME_TERMINAL, MAX_PANES } from "@/features/workspace/workspace.ts";
+import { HOME_TERMINAL } from "@/features/workspace/workspace.ts";
 import { paneIds } from "@/features/workspace/layout.ts";
 import { restoreNote, restoreUnavailable } from "@/features/start/start-store.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
@@ -987,6 +987,7 @@ describe("Workbench restore outcome", () => {
         expect(store.saved?.tabs[0]?.tree).toEqual({
           kind: "pane",
           launch: { ...launch, ...(explicit ? { folder: "/fixed" } : {}) },
+          session: first.workspace.terminal(first.workspace.activeTab!.focused)!.keptSession,
         }),
       );
       first.dispose();
@@ -1410,6 +1411,7 @@ describe("Workbench restore outcome", () => {
     const { client, repair } = tornStore(store, () => true);
 
     const fresh = shell();
+    store.relaunch();
     await fresh.savedWorkspaces.restoreWorkspace(client, false);
     expect(fresh.start.getSnapshot().restore).toEqual({ kind: "held" });
     await fresh.savedWorkspaces.restoreSession();
@@ -1517,54 +1519,6 @@ describe("Workbench workspaces", () => {
       kind: "pane",
       spec: { kind: "host", hostId: db.id },
     });
-  });
-
-  it("keeps a session pane whose key does not read as a placeholder", async () => {
-    const hosts = fakeHosts();
-    await hosts.saveHost({ label: "work", address: "reconnect.test" });
-    const store = fakeWorkspace();
-    const first = shell(hosts);
-    await first.savedWorkspaces.restoreWorkspace(store);
-    const { id } = first.hosts.getSnapshot().view.hosts[0]!;
-    first.dispose();
-    const hostile = [
-      { instance: "", runtimeId: "$0", witness: 1 },
-      { instance: "tmux:1:2", runtimeId: "", witness: 1 },
-      { instance: "tmux:1:2", runtimeId: "$0", witness: -1 },
-      { instance: "tmux:1:2", runtimeId: "$0", witness: 1.5 },
-      { instance: "tmux:1:2", runtimeId: "$0", witness: null },
-    ];
-    for (const key of hostile) {
-      const damaged: WorkspacesClient = {
-        ...store,
-        load: async () => {
-          const view = await store.load();
-          const tab = {
-            id: "t1",
-            title: "",
-            hostId: id,
-            projectId: "home",
-            kind: "terminal" as const,
-            folder: null,
-            tree: {
-              kind: "pane" as const,
-              launch: { kind: "session" as const, hostId: id, ...key },
-            },
-          };
-          return {
-            ...view,
-            workspace: { ...view.workspace, tabs: [tab], activeTab: "t1" },
-          };
-        },
-      };
-      const fresh = shell(hosts);
-      // oxlint-disable-next-line no-await-in-loop -- each shell restores on its own
-      await fresh.savedWorkspaces.restoreWorkspace(damaged);
-      expect(fresh.workspace.templates().at(-1)).toMatchObject({
-        kind: "pane",
-        spec: { kind: "unavailable" },
-      });
-    }
   });
 
   it("keeps a renamed tab's name and the tab order across a restart", async () => {
@@ -1771,6 +1725,7 @@ describe("Workbench workspaces", () => {
     const saves = store.saves;
 
     const fresh = shell();
+    store.relaunch();
     await fresh.savedWorkspaces.restoreWorkspace(store, false);
     expect(fresh.workspace.getSnapshot().tabs).toHaveLength(1);
     expect(fresh.workspace.focusedSpec()).toEqual({ kind: "local", project: "home" });
@@ -1785,6 +1740,7 @@ describe("Workbench workspaces", () => {
 
     // A later launch still finds it.
     const again = shell();
+    store.relaunch();
     await again.savedWorkspaces.restoreWorkspace(store, false);
     expect(again.start.getSnapshot().restore).toEqual({ kind: "held" });
   });
@@ -1799,6 +1755,7 @@ describe("Workbench workspaces", () => {
     await settle();
 
     const fresh = shell();
+    store.relaunch();
     await fresh.savedWorkspaces.restoreWorkspace(store, false);
     const launched = fresh.workspace.activeTab!.id;
     await fresh.savedWorkspaces.restoreSession();
@@ -1825,6 +1782,7 @@ describe("Workbench workspaces", () => {
     await settle();
 
     const fresh = shell();
+    store.relaunch();
     await fresh.savedWorkspaces.restoreWorkspace(store, false);
     const launched = fresh.workspace.activeTab!;
     expect(launched.root.kind).toBe("pane");
@@ -1847,6 +1805,7 @@ describe("Workbench workspaces", () => {
     // Each launch opens a terminal, and Restore session brings back the rest.
     const launchAndRestore = async (): Promise<void> => {
       const next = shell();
+      store.relaunch();
       await next.savedWorkspaces.restoreWorkspace(store, false);
       await next.savedWorkspaces.restoreSession();
       await settle();
@@ -1858,51 +1817,30 @@ describe("Workbench workspaces", () => {
     await launchAndRestore();
   });
 
-  it("keeps the workspace held when it cannot fit, and opens it once panes are closed", async () => {
+  it("saves and restores 65 panes alongside a used launch shell", async () => {
     const store = fakeWorkspace();
     const first = shell();
     await first.savedWorkspaces.restoreWorkspace(store);
-    first.workspace.newTab(HOME_TERMINAL);
+    for (let n = 1; n < 64; n++) first.workspace.newTab(HOME_TERMINAL);
     first.workspace.split("row");
     await settle();
-    const savedPanes = 3;
-    const kept = structuredClone(store.saved);
+    expect(first.workspace.paneCount).toBe(65);
 
     const fresh = shell();
+    store.relaunch();
     await fresh.savedWorkspaces.restoreWorkspace(store, false);
     const launch = fresh.workspace.activeTab!;
     const launchPane = launch.root.kind === "pane" ? launch.root.id : "";
-    // The person types in the launch shell, so it stays, and fills the rest.
     fresh.workspace.terminal(launchPane)!.type("ls\r");
     const toasts: string[] = [];
     fresh.onToast((message) => toasts.push(message));
-    const filler: string[] = [];
-    while (fresh.workspace.paneCount < MAX_PANES - 1) {
-      const opened = fresh.workspace.newTab(HOME_TERMINAL);
-      if (!opened.ok) break;
-      filler.push(fresh.workspace.activeTab!.id);
-    }
-    expect(fresh.workspace.paneCount).toBe(MAX_PANES - 1);
-    const tabsBefore = fresh.workspace.getSnapshot().tabs.length;
-
     await fresh.savedWorkspaces.restoreSession();
-    // Nothing changed: no tab opened, no tab closed, still held, said why.
-    expect(fresh.workspace.getSnapshot().tabs).toHaveLength(tabsBefore);
-    expect(fresh.start.getSnapshot().restore).toEqual({ kind: "held" });
-    expect(toasts).toHaveLength(1);
-    expect(toasts[0]).toMatch(/needs 3 panes and 1 is free/u);
-    await settle();
-    expect(store.saved).toEqual(kept);
-
-    // Room is made, and the same button works.
-    for (const id of filler.slice(0, savedPanes)) fresh.workspace.closeTab(id);
-    await fresh.savedWorkspaces.restoreSession();
+    expect(fresh.workspace.paneCount).toBe(66);
     expect(fresh.start.getSnapshot().restore).toEqual({ kind: "open" });
-    expect(fresh.workspace.getSnapshot().tabs.length).toBe(tabsBefore - savedPanes + 2);
-    expect(toasts).toHaveLength(1);
+    expect(toasts).toEqual([]);
   });
 
-  it("counts the unused launch shell as room, since Restore session closes it", async () => {
+  it("closes the unused launch shell when restoring with another tab active", async () => {
     const store = fakeWorkspace();
     const first = shell();
     await first.savedWorkspaces.restoreWorkspace(store);
@@ -1910,15 +1848,14 @@ describe("Workbench workspaces", () => {
     await settle();
 
     const fresh = shell();
+    store.relaunch();
     await fresh.savedWorkspaces.restoreWorkspace(store, false);
-    // Leave room for the 2 saved panes only by the launch shell giving way.
-    while (fresh.workspace.paneCount < MAX_PANES - 1) {
-      if (!fresh.workspace.newTab(HOME_TERMINAL).ok) break;
-    }
+    fresh.workspace.newTab(HOME_TERMINAL);
     const toasts: string[] = [];
     fresh.onToast((message) => toasts.push(message));
     // Home first: the launch tab is the oldest, so it is not the active one.
     await fresh.savedWorkspaces.restoreSession();
+    expect(fresh.workspace.paneCount).toBe(3);
     expect(toasts).toEqual([]);
     expect(fresh.start.getSnapshot().restore).toEqual({ kind: "open" });
   });
@@ -1939,6 +1876,7 @@ describe("Workbench workspaces", () => {
     await settle();
 
     const fresh = shell(hosts);
+    store.relaunch();
     await fresh.savedWorkspaces.restoreWorkspace(store, false);
     // Launch connects nothing: the held host pane is not open.
     expect(fresh.workspace.getSnapshot().tabs).toHaveLength(1);
@@ -1966,6 +1904,7 @@ describe("Workbench workspaces", () => {
     };
 
     const fresh = shell();
+    store.relaunch();
     await fresh.savedWorkspaces.restoreWorkspace(torn, false);
     expect(fresh.start.getSnapshot().restore).toEqual({ kind: "held" });
     await fresh.savedWorkspaces.restoreSession();
@@ -1979,6 +1918,7 @@ describe("Workbench workspaces", () => {
   it("saves as usual when the person chose a new terminal and nothing was saved", async () => {
     const store = fakeWorkspace();
     const app = shell();
+    store.relaunch();
     await app.savedWorkspaces.restoreWorkspace(store, false);
     expect(app.start.getSnapshot().restore).toEqual({ kind: "none" });
     app.workspace.newTab(HOME_TERMINAL);
@@ -2081,7 +2021,7 @@ describe("Workbench workspaces", () => {
       await settle();
       expect(fresh.hosts.getSnapshot().notice).toMatch(/not saved/u);
     };
-    await restoreWith({ ...store, load: () => Promise.reject(new Error("panes: at most 64")) });
+    await restoreWith({ ...store, load: () => Promise.reject(new Error("invalid workspace")) });
     await restoreWith({
       ...store,
       load: async () => ({ ...(await store.load()), unreadableTabs: [kept!.tabs[0]!.id] }),

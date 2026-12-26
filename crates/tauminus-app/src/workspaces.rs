@@ -35,8 +35,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use tauminus_domain::workspace::{
-    Direction, MAX_PANES, MAX_SPLIT_DEPTH, PaneLaunch, PaneTree, ProjectSelection, SavedTab,
-    TabKind, Transport, UnavailableReason, WorkspaceDoc, WorkspaceError,
+    Direction, MAX_SPLIT_DEPTH, PaneLaunch, PaneTree, ProjectSelection, SavedTab, TabKind,
+    Transport, UnavailableReason, WorkspaceDoc, WorkspaceError,
 };
 use tauminus_domain::{HostId, HostRef, ProjectId, SerialSettings};
 use thiserror::Error;
@@ -58,8 +58,6 @@ pub const LEGACY_MARKER: &str = "_import.workspaces";
 /// What a pane opened over a typed-in SSH connection is called once it is a
 /// placeholder. The endpoint itself is never stored.
 pub const CONNECTION_NOT_SAVED: &str = "SSH connection typed in by hand";
-/// The label of a pane an earlier version kept as a tmux session by name.
-pub const TMUX_FROM_EARLIER: &str = "tmux session from an earlier version";
 
 /// What a tab whose tree could not be read is called.
 const UNREADABLE_TAB: &str = "This tab could not be read";
@@ -84,6 +82,10 @@ pub enum WorkspacesError {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LoadedWorkspace {
     pub doc: WorkspaceDoc,
+    /// This run of the app saved it: what it has was open a moment ago.
+    pub current: bool,
+    /// It was loaded before in this run of the app, so the page came again.
+    pub again: bool,
     /// Saved hosts the panes name that are no longer saved. Their panes
     /// open nothing; the view shows them in an error state.
     pub missing_hosts: Vec<String>,
@@ -115,8 +117,6 @@ pub enum LegacyPane {
         endpoint: String,
     },
     Serial(SerialSettings),
-    /// A pane that joined a tmux session by name. Its name is not read.
-    Tmux,
 }
 
 /// A tab of an old saved workspace.
@@ -172,9 +172,19 @@ pub struct LegacyReport {
     pub kept: Option<String>,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each tells one thing that happened or not"
+)]
 struct Saver {
     pending: Option<WorkspaceSet>,
     running: bool,
+    /// Something was saved in this run of the app.
+    saved: bool,
+    /// The current workspace was loaded in it.
+    loaded: bool,
+    /// The app ends: what the page saves from now on is no choice of the user.
+    closed: bool,
 }
 
 /// A stored tab that did not load, as read, so a save keeps it.
@@ -238,6 +248,9 @@ impl Workspaces {
                 saver: StdMutex::new(Saver {
                     pending: None,
                     running: false,
+                    saved: false,
+                    loaded: false,
+                    closed: false,
                 }),
                 kept: StdMutex::new(Vec::new()),
                 writer: Mutex::new(()),
@@ -255,12 +268,16 @@ impl Workspaces {
     /// A workspace over a bound or with a field that is not valid; nothing
     /// is kept then.
     pub fn save(&self, doc: WorkspaceDoc) -> Result<(), WorkspacesError> {
-        let mut set = self.set_of(doc.check(MAX_PANES)?, CURRENT_WORKSPACE);
+        let mut set = self.set_of(doc.check()?, CURRENT_WORKSPACE);
         self.add_kept(&mut set);
         crate::state::check_set(&set)?;
         let start = {
             let mut saver = self.inner.saver();
+            if saver.closed {
+                return Ok(());
+            }
             saver.pending = Some(set);
+            saver.saved = true;
             !std::mem::replace(&mut saver.running, true)
         };
         if start {
@@ -279,6 +296,16 @@ impl Workspaces {
         self.inner.write_pending().await
     }
 
+    /// Writes the copy waiting for its turn and takes no other: a tab that
+    /// closes because its session ends with the app belongs to the workspace.
+    ///
+    /// # Errors
+    /// As [`flush`](Self::flush).
+    pub async fn close(&self) -> Result<(), WorkspacesError> {
+        self.inner.saver().closed = true;
+        self.flush().await
+    }
+
     /// The current workspace, checked. An empty one when nothing was saved.
     /// A copy waiting to be written is written first.
     ///
@@ -289,6 +316,10 @@ impl Workspaces {
     /// it is; the view must not save over it).
     pub async fn load(&self) -> Result<LoadedWorkspace, WorkspacesError> {
         self.flush().await?;
+        let (current, again) = {
+            let mut saver = self.inner.saver();
+            (saver.saved, std::mem::replace(&mut saver.loaded, true))
+        };
         let record = self
             .inner
             .state
@@ -298,9 +329,15 @@ impl Workspaces {
             .find(|w| w.id == CURRENT_WORKSPACE);
         let Some(record) = record else {
             self.inner.kept().clear();
-            return Ok(LoadedWorkspace::default());
+            return Ok(LoadedWorkspace {
+                current,
+                again,
+                ..LoadedWorkspace::default()
+            });
         };
-        self.read_record(record).await
+        let mut loaded = self.read_record(record).await?;
+        (loaded.current, loaded.again) = (current, again);
+        Ok(loaded)
     }
 
     /// Lists named snapshots, including workspaces imported from older versions.
@@ -331,7 +368,7 @@ impl Workspaces {
             }
             .into());
         }
-        let mut doc = doc.check(MAX_PANES)?;
+        let mut doc = doc.check()?;
         let _guard = self.inner.writer.lock().await;
         let id = format!("named-{}", self.inner.state.new_id());
         remap_tabs(&mut doc, &id);
@@ -465,12 +502,14 @@ impl Workspaces {
             active_tab: record.active_tab,
             selections,
         }
-        .check(MAX_PANES)?;
+        .check()?;
         let missing_hosts = self.missing_hosts(&doc).await;
         if record.id == CURRENT_WORKSPACE {
             *self.inner.kept() = kept;
         }
         Ok(LoadedWorkspace {
+            current: false,
+            again: false,
             doc,
             missing_hosts,
             unreadable_tabs,
@@ -652,8 +691,7 @@ impl Workspaces {
                 }),
             }
         }
-        // The current workspace keeps its room whether it was written yet or
-        // not: one workspace and as many tabs as it can hold.
+        // Named snapshots have their own budget even before the first autosave.
         let named = existing
             .iter()
             .filter(|w| w.id != CURRENT_WORKSPACE)
@@ -831,7 +869,7 @@ fn convert(
         active_tab: None,
         selections: Vec::new(),
     }
-    .check(MAX_PANES)
+    .check()
     .map_err(|e| e.to_string())?;
     Ok((doc, endpoints))
 }
@@ -854,11 +892,6 @@ fn tree_of(
         LegacyTree::Pane(LegacyPane::Serial(port)) => {
             PaneTree::pane(PaneLaunch::Serial(port.clone()))
         }
-        LegacyTree::Pane(LegacyPane::Tmux) => PaneTree::pane(PaneLaunch::Unavailable {
-            label: TMUX_FROM_EARLIER.to_owned(),
-            reason: UnavailableReason::NotRestorable,
-            conversation: None,
-        }),
         LegacyTree::Pane(LegacyPane::Ssh { endpoint }) => {
             endpoints.push(endpoint.clone());
             PaneTree::pane(PaneLaunch::Unavailable {

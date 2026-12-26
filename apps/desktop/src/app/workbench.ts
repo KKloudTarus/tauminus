@@ -20,7 +20,7 @@ import {
 } from "@/ipc/index.ts";
 import { type Keymap, type Platform, detectPlatform } from "@/features/keymap/keymap.ts";
 import { loadKeymap } from "@/features/keymap/editing.ts";
-import type { TerminalController } from "@/features/terminal/controller.ts";
+import { looksFrom, type TerminalController } from "@/features/terminal/controller.ts";
 import { ZmodemHub } from "@/features/terminal/zmodem.ts";
 import { TabNames } from "@/features/workspace/tab-names.ts";
 import { paneIds } from "@/features/workspace/layout.ts";
@@ -43,7 +43,6 @@ import { TriggersStore } from "@/features/triggers/triggers-store.ts";
 import { CapturesStore } from "@/features/triggers/captures-store.ts";
 import { INSPECTOR_WIDTH } from "@/app/frame.ts";
 import { CommandRegistry, registerCommands } from "@/app/commands.ts";
-import { MigrationNoticeStore } from "@/app/migration-notice-store.ts";
 import { SettingsHub } from "@/features/settings-dialog/hub.ts";
 import { StartStore } from "@/features/start/start-store.ts";
 import type { PaletteScope, WindowState, LocalOs, WorkbenchOptions } from "@/app/window-state.ts";
@@ -208,7 +207,7 @@ export class Workbench {
       options.settings,
       options.root,
       () => {
-        this.workspace.forEachTerminal((terminal) => terminal.refreshTheme());
+        this.#restyleTerminals(options);
         this.avatars.setEnabled(this.settings.showAvatars);
         this.windowLifecycle.syncWindowBehaviors();
       },
@@ -227,8 +226,6 @@ export class Workbench {
       hostsSeen = view;
       refreshHostSystems();
       this.terminalTools.refreshHighlights();
-      // A reload of the host file may have found settings this build drops.
-      void this.migration?.load();
     });
     const stopSettings = this.settings.onConnectionsChange(refreshHostSystems);
     const stopVault = this.vault.subscribe(refreshHostSystems);
@@ -247,13 +244,14 @@ export class Workbench {
     if (scheme) {
       const onScheme = () => {
         if (this.settings.theme === "system") {
-          this.workspace.forEachTerminal((terminal) => terminal.refreshTheme());
+          this.#restyleTerminals(options);
         }
       };
       scheme.addEventListener("change", onScheme);
       this.#stopScheme = () => scheme.removeEventListener("change", onScheme);
     }
     this.workspace = createWorkspace(this, options);
+    this.#tellLooks(options);
     this.observedRuns = new ObservedRuns(
       options.observedAgents ?? this.observedAgents ?? NO_OBSERVED_AGENTS,
       this.workspace,
@@ -264,10 +262,6 @@ export class Workbench {
         (why) => this.hosts.notify(`Pane sizes could not be stored or read: ${why}`),
         options.initialLayoutClass,
       );
-    this.migration = options.migrationNotice
-      ? new MigrationNoticeStore(options.migrationNotice)
-      : undefined;
-    void this.migration?.load();
     this.tabNames = new TabNames(this.workspace, (terminal) => {
       const spec = terminal.spec;
       if (spec.kind !== "plain-agent") return undefined;
@@ -278,7 +272,7 @@ export class Workbench {
     this.workspace.subscribe(() => this.tabs.syncWatched());
     this.terminalTools.watchHistoryPolicy();
     // A closed pane leaves the broadcast. Read from the layout, which
-    // changes before the pane is disposed. O(P), P ≤ 64.
+    // changes before the pane is disposed. O(P) for P panes.
     this.workspace.subscribe(() => {
       const open = new Set(this.workspace.getSnapshot().tabs.flatMap((t) => paneIds(t.root)));
       const allTabs = this.workspace.getSharedSnapshot().tabs;
@@ -358,9 +352,6 @@ export class Workbench {
 
   readonly updates: UpdatesStore | undefined;
 
-  /** The notice for settings this build dropped, until it is dismissed. */
-  readonly migration: MigrationNoticeStore | undefined;
-
   /** The Settings dialog's controller, and the settings the shell reads. */
   readonly settings: SettingsHub;
 
@@ -414,6 +405,19 @@ export class Workbench {
   /** The key bindings in effect. A view reads them with `useKeymap` so it shows a change. */
   get keymap(): Keymap {
     return this.#state.keymap;
+  }
+
+  /** Draws every terminal in the colours the page has now. */
+  #restyleTerminals(options: WorkbenchOptions): void {
+    this.workspace.forEachTerminal((terminal) => terminal.refreshTheme());
+    this.#tellLooks(options);
+  }
+
+  /** A program may ask for the colours while no page is there to answer. */
+  #tellLooks(options: WorkbenchOptions): void {
+    options.terminalLooks?.(looksFrom(options.root)).catch((error: unknown) => {
+      console.warn("the terminals keep the colours they had", error);
+    });
   }
 
   /** The saved bindings changed: build the keymap again. O(a + b). */

@@ -3,7 +3,7 @@
 
 import "@/app/styles.css";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { type Locator, page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
@@ -30,6 +30,7 @@ import { fakeVault } from "@/ipc/fake-vault.ts";
 import type {
   ForwardSpec,
   HostsClient,
+  SessionClient,
   SessionEvents,
   SnippetView,
   TriggerSetView,
@@ -220,25 +221,25 @@ async function nested() {
 describe("Host tools edit form", () => {
   it("orders startup snippets, and keeps them when the library is not loaded", async () => {
     const client = fakeHosts();
-    await client.saveHost({ label: "db", address: "db.internal", startup: ["tmux"] });
+    await client.saveHost({ label: "db", address: "db.internal", startup: ["screen"] });
 
     // Without the library the field is not shown, and the save keeps them.
     const blind = await open(client, { host: "db" });
     await expect.element(blind.screen.getByText("Startup snippets")).not.toBeInTheDocument();
     await blind.screen.getByRole("button", { name: "Save" }).click();
     await expect.poll(blind.left).toBe(true);
-    expect(blind.hosts()[0]!.startup).toEqual(["tmux"]);
+    expect(blind.hosts()[0]!.startup).toEqual(["screen"]);
     await blind.rendered.unmount();
 
     const { screen, hosts, left } = await open(client, { host: "db" }, [
-      snippet("tmux"),
+      snippet("screen"),
       snippet("env"),
     ]);
     await choose(picker(screen, "Add a startup snippet"), "env");
     await screen.getByRole("button", { name: "Run env earlier" }).click();
     await screen.getByRole("button", { name: "Save" }).click();
     await expect.poll(left).toBe(true);
-    expect(hosts()[0]!.startup).toEqual(["env", "tmux"]);
+    expect(hosts()[0]!.startup).toEqual(["env", "screen"]);
   });
 
   it("keeps a Telnet host's character set and history, with their inherited values", async () => {
@@ -1517,6 +1518,8 @@ async function helperTools(settings: { user?: string } = {}, files?: FilesClient
   return { app, guard, shown };
 }
 
+const shownText = () => document.querySelector(".tm-host-tools")?.textContent ?? "";
+
 describe("Host tools on This computer", () => {
   it("offers Browse files, which opens SFTP", async () => {
     const { app } = await helperTools({}, fakeFiles());
@@ -1616,6 +1619,29 @@ describe("Host tools guard helper", () => {
     await choose(picker(page, "Target host"), id("dev"));
     await expect.element(part).toMatchTextContent(`Version ${VERSION} is installed`);
     await expectNoHelper("mosh");
+  });
+
+  it("says whether the terminals of a host need the app", async () => {
+    const { app, shown } = await helperTools();
+    for (const [view, words] of [
+      // Nobody knows before the first terminal.
+      [null, "ShellsNot checkedProjects"],
+      [{ outlive: true, reason: null }, "Go on when the connection drops or Tauminus quits"],
+      [{ outlive: false, reason: "no helper" }, "End with the connection: no helper"],
+    ] as const) {
+      const ask = vi.fn<NonNullable<SessionClient["hostTerminals"]>>(async () => view);
+      Object.assign(app.tabs.sessionClient, { hostTerminals: ask });
+      // oxlint-disable-next-line no-await-in-loop -- one dialog at a time
+      const dialog = await render(
+        <HostToolsDialog shell={app} initialHost={shown.id} onClose={() => {}} />,
+      );
+      // oxlint-disable-next-line no-await-in-loop -- one dialog at a time
+      await expect.poll(shownText).toContain(words);
+      expect(ask.mock.calls).toEqual([[shown.id]]);
+      // oxlint-disable-next-line no-await-in-loop -- one dialog at a time
+      await dialog.unmount();
+    }
+    Object.assign(app.tabs.sessionClient, { hostTerminals: undefined });
   });
 
   it("hides a manual step from a reconnect until the login it goes through is read", async () => {

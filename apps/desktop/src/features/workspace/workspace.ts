@@ -37,14 +37,14 @@ import {
 export interface PaneTerminal {
   /** An agent pane stays available for an explicit conversation resume. */
   readonly keepAfterExit?: boolean;
+  /** It failed to show a session that may go on, so it is not over. */
+  readonly mayStillRun?: boolean;
   getStatus(): { kind: string; code?: unknown };
   subscribe(listener: () => void): () => void;
   focus(): void;
   dispose(): void;
   /** Settles once the terminal's session is closed, after `dispose`. */
   readonly closed?: Promise<void>;
-  /** Holds the first open until the other pane's session is closed. */
-  holdOpenUntil?(until: Promise<unknown>): void;
 }
 
 /** What a tab shows. */
@@ -96,45 +96,6 @@ export interface Tab extends Placement {
   readonly opener?: string;
   /** Pinned: first in its strip, with no Close button, and bulk closes leave it. */
   readonly pinned?: boolean;
-}
-
-/**
- * Why tab `source`'s panes cannot join tab `target`, or undefined when they
- * can: both are terminal tabs of one strip, other tabs, that can split, and
- * together hold at most `MAX_PANES_PER_TAB` panes. O(p).
- */
-function mergeReason(source: Tab | undefined, target: Tab | undefined): string | undefined {
-  if (!target) return "No active tab in this project";
-  if (!source) return "No such tab";
-  if (source.id === target.id) return "Already the active tab";
-  if (placeGroup(source) !== placeGroup(target)) return "No active tab in this project";
-  const own = splitReason(source);
-  if (own) return own;
-  if (splitReason(target)) return "The active tab is not a terminal or agent tab";
-  if (countPanes(source.root) + countPanes(target.root) > MAX_PANES_PER_TAB)
-    return `A tab holds at most ${String(MAX_PANES_PER_TAB)} panes`;
-  return undefined;
-}
-
-/** `a` and `b` side by side (`row`) or stacked (`column`), halves, as one canonical tree. */
-function canonicalJoin(a: LayoutNode, b: LayoutNode, direction: Direction, id: string): LayoutNode {
-  const children: LayoutNode[] = [];
-  const sizes: number[] = [];
-  for (const [node, share] of [
-    [a, 50],
-    [b, 50],
-  ] as const) {
-    if (node.kind === "split" && node.direction === direction) {
-      node.children.forEach((child, i) => {
-        children.push(child);
-        sizes.push(((node.sizes[i] ?? 0) * share) / 100);
-      });
-    } else {
-      children.push(node);
-      sizes.push(share);
-    }
-  }
-  return { kind: "split", id, direction, children, sizes };
 }
 
 /** Tabs a strip shows together: the same host and project. O(1). */
@@ -196,8 +157,6 @@ export interface WorkspaceSnapshot {
 
 /** More than 16 panes stop being readable on one screen. */
 export const MAX_PANES_PER_TAB = 16;
-/** Matches the backend's session limit (`SessionConfig::max_sessions`). */
-export const MAX_PANES = 64;
 
 const OPENED: Opened = { ok: true };
 const CLOSED: Opened = { ok: false, reason: "The workspace is closed" };
@@ -206,10 +165,6 @@ const NO_TAB: Opened = { ok: false, reason: "No tab is open" };
 const TAB_FULL: Opened = {
   ok: false,
   reason: `A tab holds at most ${String(MAX_PANES_PER_TAB)} panes`,
-};
-const ALL_FULL: Opened = {
-  ok: false,
-  reason: `At most ${String(MAX_PANES)} terminals can be open at once`,
 };
 
 /**
@@ -231,10 +186,10 @@ const ALL_FULL: Opened = {
  * Cost: finding a tab by id is O(1) through a map rebuilt on each change;
  * changes that copy the tab list are O(t) for t tabs; pane operations are
  * O(n) in the tab's layout (n <= 31); finding a pane's tab is O(P) for
- * P <= 64 panes in total; terminal lookup is O(1).
+ * P panes in total; terminal lookup is O(1).
  */
 export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
-  readonly #create: (paneId: PaneId, spec: S | undefined) => T;
+  readonly #create: (paneId: PaneId, spec: S | undefined, session?: string) => T;
   /** Which strip a tab shows in; tabs of one group cycle, move and close among themselves. */
   readonly #group: (tab: Tab) => string;
   readonly #terminals = new Map<
@@ -267,11 +222,12 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
   #disposed = false;
 
   /**
-   * `group` names the strip a tab shows in; by default its host and
+   * `create` makes a pane's terminal, for the running `session` if one is
+   * named. `group` names the strip a tab shows in; by default its host and
    * project. It is read at the time of each call, so it may look at panes.
    */
   constructor(
-    create: (paneId: PaneId, spec: S | undefined) => T,
+    create: (paneId: PaneId, spec: S | undefined, session?: string) => T,
     group: (tab: Tab) => string = placeGroup,
   ) {
     this.#create = create;
@@ -366,7 +322,6 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
 
   /**
    * Opens a tab placed at `placement` with one pane and makes it active.
-   * At the pane limit it opens nothing and says why.
    */
   openDiff(
     project: { id: string; host: string | null; path: string },
@@ -453,7 +408,6 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
       this.openPreview(placement, options?.previewRule, options);
       return OPENED;
     }
-    if (this.paneCount >= MAX_PANES) return ALL_FULL;
     const paneId = this.#newPane(spec);
     this.#add(placement, pane(paneId), paneId, options);
     return OPENED;
@@ -473,18 +427,18 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     if (this.#disposed) return CLOSED;
     if (count === 0) return EMPTY;
     if (count > MAX_PANES_PER_TAB) return TAB_FULL;
-    const fresh = new Map<PaneId, S | undefined>();
+    const fresh = new Map<PaneId, { spec: S | undefined; session: string | undefined }>();
     const retained = new Set<PaneId>();
     const names = new Map<PaneId, string>();
     const root = fromTemplate(
       template,
-      (spec, name) => {
+      (spec, name, session) => {
         let id = reuse?.(spec);
         if (id && this.#background.has(id) && !retained.has(id)) {
           retained.add(id);
         } else {
           id = this.#id("pane");
-          fresh.set(id, spec);
+          fresh.set(id, { spec, session });
         }
         const given = tabName(name ?? "");
         if (given) names.set(id, given);
@@ -495,8 +449,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     const panes = root ? paneIds(root) : [];
     const focused = panes[options?.focusedPaneIndex ?? 0] ?? panes[0];
     if (!root || !focused) return EMPTY;
-    if (this.paneCount + fresh.size > MAX_PANES) return ALL_FULL;
-    for (const [id, spec] of fresh) this.#newPane(spec, id);
+    for (const [id, { spec, session }] of fresh) this.#newPane(spec, id, session);
     // A reused serial controller can have a different name in each layout.
     for (const id of retained) {
       this.#paneNames.delete(id);
@@ -621,30 +574,6 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     this.#update({ ...this.#snapshot, tabs });
   }
 
-  /**
-   * Split and Move: the panes of tab `sourceId` join tab `targetId` to the
-   * right of (`row`) or below (`column`) its panes, and the source tab goes
-   * away. No session ends; focus stays on the source's focused pane. Says
-   * why when it cannot. O(t + p).
-   */
-  mergeTab(sourceId: string, targetId: string, direction: Direction): Opened {
-    const source = this.#byId.get(sourceId);
-    const target = this.#byId.get(targetId);
-    const why = mergeReason(source, target);
-    if (why || !source || !target) return { ok: false, reason: why ?? "No such tab" };
-    const root: LayoutNode = canonicalJoin(target.root, source.root, direction, this.#id("split"));
-    this.#layoutRevision++;
-    const merged: Tab = { ...target, root, focused: source.focused };
-    this.#update({
-      tabs: this.#snapshot.tabs
-        .filter((t) => t.id !== sourceId)
-        .map((t) => (t.id === targetId ? merged : t)),
-      activeTabId: targetId,
-    });
-    this.terminal(source.focused)?.focus();
-    return { ok: true };
-  }
-
   /** The name the user gave a pane, if any. */
   paneName(paneId: PaneId): string | undefined {
     return this.#paneNames.get(paneId);
@@ -673,7 +602,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
 
   /**
    * Splits the active tab's focused pane, opening `spec`, or what that pane
-   * was opened with. The new pane gets focus. At the per-tab or total pane
+   * was opened with. The new pane gets focus. At the per-tab pane
    * limit it opens nothing and says why.
    */
   split(direction: Direction, spec?: S): Opened {
@@ -682,7 +611,6 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     if (tab.diff) return { ok: false, reason: "A diff tab cannot be split." };
     if (tab.kind === "preview") return { ok: false, reason: PREVIEW_SPLIT_REASON };
     if (countPanes(tab.root) >= MAX_PANES_PER_TAB) return TAB_FULL;
-    if (this.paneCount >= MAX_PANES) return ALL_FULL;
     const paneId = this.#newPane(spec ?? this.#terminals.get(tab.focused)?.spec);
     const root = splitPane(tab.root, tab.focused, direction, paneId, this.#id("split"));
     this.#replaceTab({ ...tab, root, focused: paneId });
@@ -691,23 +619,15 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
 
   /**
    * Shows `spec` where `paneId` is, with the same place and size. The old
-   * terminal is disposed at once. At the pane limit the new one opens after
-   * the old session closed. Returns the new pane.
+   * terminal is disposed at once. Returns the new pane.
    */
   replacePane(paneId: PaneId, spec: S): PaneId | undefined {
     const tab = this.#tabOf(paneId);
     if (!tab || this.#disposed) return undefined;
-    // At the pane limit a second terminal cannot exist beside the old one,
-    // and the backend holds at most as many sessions as there are panes: the
-    // old pane goes first, and the new one opens once its session is closed.
-    const handoff = this.paneCount >= MAX_PANES;
-    const old = this.#terminals.get(paneId)?.terminal;
     const fresh = this.#newPane(spec);
     const root = renamePane(tab.root, paneId, fresh);
     this.#replaceTab({ ...tab, root, focused: tab.focused === paneId ? fresh : tab.focused });
-    const terminal = this.#terminals.get(fresh)?.terminal;
     this.#disposePane(paneId);
-    if (handoff && terminal && old?.closed) terminal.holdOpenUntil?.(old.closed);
     return fresh;
   }
 
@@ -906,12 +826,6 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     for (const [paneId, { terminal }] of this.#terminals) visit(terminal, paneId);
   }
 
-  retainedCount(keep: (terminal: T) => boolean): number {
-    let n = this.#background.size;
-    for (const { terminal } of this.#terminals.values()) if (keep(terminal)) n++;
-    return n;
-  }
-
   /** Unmounts the old layout. Retained processes keep their original placement and controller. */
   leaveLayout(keep: (terminal: T) => boolean): void {
     for (const [id, entry] of this.#terminals) {
@@ -925,7 +839,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
       const terminal = entry.terminal;
       const unsubscribe = terminal.subscribe(() => {
         const kind = terminal.getStatus().kind;
-        if (kind === "exited" || kind === "failed") {
+        if (kind === "exited" || (kind === "failed" && !terminal.mayStillRun)) {
           this.#releaseBackground(id);
           this.#update(this.#snapshot);
         }
@@ -983,8 +897,8 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     this.#listeners.clear();
   }
 
-  #newPane(spec: S | undefined, paneId = this.#id("pane")): PaneId {
-    this.#watchPane(paneId, this.#create(paneId, spec), spec);
+  #newPane(spec: S | undefined, paneId = this.#id("pane"), session?: string): PaneId {
+    this.#watchPane(paneId, this.#create(paneId, spec, session), spec);
     return paneId;
   }
 
@@ -1077,11 +991,9 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
 
   #update(snapshot: WorkspaceSnapshot): void {
     if (!this.#disposed && this.#ratios && this.#snapshot.tabs !== snapshot.tabs) {
+      const next = new Map(snapshot.tabs.map((tab) => [tab.id, tab]));
       for (const previous of this.#snapshot.tabs) {
-        this.#ratios.reconcile(
-          previous,
-          snapshot.tabs.find((tab) => tab.id === previous.id),
-        );
+        this.#ratios.reconcile(previous, next.get(previous.id));
       }
     }
     this.#snapshot = snapshot;

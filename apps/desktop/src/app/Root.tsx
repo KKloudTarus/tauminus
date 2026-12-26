@@ -43,7 +43,6 @@ import { ToastProvider, useToast } from "@/design/Toast.tsx";
 import { TooltipLayer } from "@/design/Tooltip.tsx";
 import { AddHostDialog } from "@/features/hosts/AddHostDialog.tsx";
 import { DeleteHostQuestion } from "@/features/hosts/DeleteHostDialog.tsx";
-import { HostGuardHelperDialog, loginWatch } from "@/features/hosts/GuardHelper.tsx";
 import { WorkStatus } from "@/features/files/WorkStatus.tsx";
 import { HostToolsDialog } from "@/features/hosts/HostToolsDialog.tsx";
 import { TaskWorktreesDialog } from "@/features/hosts/TaskWorktreesDialog.tsx";
@@ -61,7 +60,6 @@ import { isProd, messageOf } from "@/features/hosts/hosts-store.ts";
 import { type Action, displayChord } from "@/features/keymap/keymap.ts";
 import { SettingsMount } from "@/features/settings-dialog/controller.tsx";
 import { FirstLaunchHint } from "@/features/start/FirstLaunchHint.tsx";
-import { MigrationBanner } from "./MigrationBanner.tsx";
 import { StartScreen as Start } from "@/features/start/StartScreen.tsx";
 import { Rail } from "@/features/sidebar/Rail.tsx";
 import { type PaneId, paneIds } from "@/features/workspace/layout.ts";
@@ -182,7 +180,6 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
     pickedHost,
     workspaceAction,
     hostTools,
-    guardHelper,
     agentContext,
     quitDialogOpen,
     quitTransfers,
@@ -494,6 +491,8 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
     tabs,
     retained,
     specOf: (paneId) => workspace.terminal(paneId)?.spec,
+    unknownOf: (paneId) => shell.windowLifecycle.unknownOf(paneId),
+    keptOf: (paneId, tab, detached) => shell.windowLifecycle.keptOf(paneId, tab, detached),
     hosts: hostSnapshot.view.hosts,
     activeForwards: forwardsSnapshot
       ? Array.from(forwardsSnapshot.running.values()).filter((f) => f.port !== null).length
@@ -662,7 +661,6 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
             onClose={() => shell.windowLifecycle.requestCloseWindow()}
           />
         }
-        banner={<>{shell.migration && <MigrationBanner store={shell.migration} />}</>}
         cover={startOpen ? <Start shell={shell} /> : undefined}
         sidebar={
           <HostSidebar
@@ -898,7 +896,7 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
         <QuitDialog
           impact={shutdownImpact}
           onKeepRunning={() => shell.windowLifecycle.closeQuitDialog()}
-          onConfirmQuit={() => shell.windowLifecycle.confirmQuit()}
+          onConfirmQuit={(end) => shell.windowLifecycle.confirmQuit(end)}
         />
       )}
       {hostTools && (
@@ -936,20 +934,6 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
         />
       )}
       <DeleteHostQuestion shell={shell} />
-      {guardHelper && (
-        <HostGuardHelperDialog
-          key={guardHelper}
-          client={shell.guard}
-          hostId={guardHelper}
-          label={hostSnapshot.view.hosts.find((h) => h.id === guardHelper)?.label ?? ""}
-          watch={loginWatch(
-            hostSnapshot.view.hosts.find((h) => h.id === guardHelper),
-            hostLinks.get(guardHelper),
-            vault.identities,
-          )}
-          onClose={() => shell.hostActions.closeGuardHelper()}
-        />
-      )}
       {workspaceAction && (
         <NamedWorkspaceDialog key={workspaceAction} action={workspaceAction} shell={shell} />
       )}

@@ -156,7 +156,12 @@ fn project_names(data: &SyncData) -> Vec<&str> {
 
 fn move_gamma(data: &mut SyncData) {
     data.projects
-        .move_to(&tauminus_domain::ProjectId::parse("gamma").unwrap(), 0)
+        .move_relative(
+            &tauminus_domain::ProjectId::parse("gamma").unwrap(),
+            &tauminus_domain::ProjectMoveTarget::Before(
+                tauminus_domain::ProjectId::parse("alpha").unwrap(),
+            ),
+        )
         .unwrap();
 }
 
@@ -995,7 +1000,7 @@ async fn seed_device_local_state(directory: &Path) -> Arc<tauminus_store::state:
     let session = SessionRecord {
         id: "fixture-228-local-session".into(),
         host_id: "h1".into(),
-        kind: "tmux".into(),
+        kind: "ssh".into(),
         status: Some("fixture-228-device-status".into()),
         created_ms: 1,
         updated_ms: 2,
@@ -1722,7 +1727,10 @@ async fn appending_after_a_rank_tie_does_not_undo_a_peers_reorder() {
     append_projects(&mut a_data, "added", 1);
     b_data
         .projects
-        .move_to(&ProjectId::parse("beta").unwrap(), 0)
+        .move_relative(
+            &ProjectId::parse("beta").unwrap(),
+            &tauminus_domain::ProjectMoveTarget::StepUp,
+        )
         .unwrap();
     let b_data = sync_projects(&b.remote, b_data).await.data;
     let a_data = sync_projects(&a.remote, a_data).await.data;

@@ -323,7 +323,11 @@ export class TabController {
     return {
       spec: terminal?.spec,
       live: isLive(status?.kind),
+      running: terminal?.sessionId !== undefined,
+      seeking: terminal?.seeking === true,
       cached: status?.kind === "cached" || (status?.kind === "failed" && status.afterLoss === true),
+      kept: terminal?.outlivesApp === true,
+      away: status?.kind === "away",
     };
   }
 
@@ -719,18 +723,14 @@ export class TabController {
     return this.connect(spec);
   }
 
-  /**
-   * Opens a session in a new tab in Home on This computer. At the pane
-   * limit it opens nothing and says why.
-   */
+  /** Opens a session in a new tab in Home on This computer. */
   connect(spec: SessionSpec): Opened {
     return this.opened(this.#app.workspace.newTab(HOME_TERMINAL, spec));
   }
 
   /**
    * Opens a shell of This computer in Home, whatever tab is active: the
-   * Start row promises the home folder. At the pane limit it opens nothing
-   * and says why.
+   * Start row promises the home folder.
    */
   openHomeTerminal(): Opened {
     return this.connect({ kind: "local", project: HOME_PROJECT });
@@ -740,8 +740,8 @@ export class TabController {
    * Opens a shell of This computer in a new terminal tab: in the active
    * tab's project when that tab is on This computer and the project is
    * still in the list, else in Home. A list that cannot be read leaves the
-   * choice to the backend, which refuses a project that is gone. At the
-   * pane limit it opens nothing and says why. The active tab is read again
+   * choice to the backend, which refuses a project that is gone.
+   * The active tab is read again
    * once the list is in, since another tab may be active by then. Cost: one
    * list read, O(P) for P projects, when the tab is in a project other than
    * Home.
@@ -792,13 +792,6 @@ export class TabController {
         if (!ssh) return this.#app.say({ ok: false, reason: "The saved SSH host is unavailable." });
         sibling = { ...ssh, ...(project !== HOME_PROJECT && { project }), ...folder };
       }
-    } else if (spec?.kind === "unavailable" && spec.saved.kind === "session") {
-      // The saved session record is never copied: the split opens a terminal on its host.
-      const { hostId } = spec.saved;
-      const host = this.#app.hosts.getSnapshot().view.hosts.find((item) => item.id === hostId);
-      const terminal = host ? specFor(host) : "The saved host is gone";
-      if (typeof terminal === "string") return this.#app.say({ ok: false, reason: terminal });
-      sibling = terminal;
     }
     // The new pane shows beside the others, so a maximised pane gives way.
     if (this.#state.maximized !== undefined)
@@ -818,7 +811,7 @@ export class TabController {
 
   /**
    * A pane is watched while the user can see it: in the shown tab, and not
-   * hidden by a maximised pane. The others collect activity. O(P), P ≤ 64.
+   * hidden by a maximised pane. The others collect activity. O(P) for P panes.
    */
   syncWatched(): void {
     const { tabs, activeTabId } = this.#app.workspace.getSnapshot();

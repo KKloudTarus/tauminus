@@ -263,9 +263,7 @@ function validStoredProject(row: unknown): row is Stored {
     typeof origin === "object" &&
     origin !== null &&
     "kind" in origin &&
-    (origin.kind === "manual" ||
-      origin.kind === "assignSession" ||
-      (origin.kind === "herdr" && "space" in origin && typeof origin.space === "string"))
+    (origin.kind === "manual" || origin.kind === "assignSession")
   );
 }
 
@@ -897,21 +895,6 @@ export function fakeProjects(options: FakeProjectsOptions = {}): FakeProjects {
       if (id === "home") fail("not_allowed", "Home holds This computer's shells");
       const project = find(id);
       stored = stored.filter((p) => p !== project);
-      persist();
-      return list();
-    },
-    move: async (id, position) => {
-      const project = find(id);
-      const same = orderOf(project.host);
-      if (!Number.isInteger(position) || position < 0 || position >= same.length) {
-        fail(
-          "invalid_argument",
-          `position ${position} is past the ${same.length} projects on the host`,
-        );
-      }
-      const others = same.filter((p) => p !== project);
-      others.splice(position, 0, project);
-      stored = [...stored.filter((p) => p.host !== project.host), ...others];
       persist();
       return list();
     },

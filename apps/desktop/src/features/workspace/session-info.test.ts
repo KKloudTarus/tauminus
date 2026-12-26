@@ -20,17 +20,6 @@ const homeProject: ProjectView = {
   home: true,
 };
 
-const herdrProject: ProjectView = {
-  id: "p-herdr",
-  host: "h1",
-  hostKnown: true,
-  path: "/srv/app",
-  name: "app",
-  origin: { kind: "herdr", space: "work" },
-  order: 0,
-  home: false,
-};
-
 const assignedProject: ProjectView = {
   id: "p-assigned",
   host: "h1",
@@ -126,6 +115,49 @@ describe("buildSessionInfo", () => {
     expect(info.survival).toEqual(survivalRows("plain-local"));
   });
 
+  it("says that a terminal that is kept goes on without the app", () => {
+    const pane = {
+      id: "p1",
+      label: "Terminal",
+      spec: { kind: "local", project: "home" },
+      status: { kind: "away", since: 1, link: undefined, error: undefined },
+      outlivesApp: true,
+    } as const;
+    const info = buildSessionInfo({
+      tabName: "Terminal",
+      hostId: null,
+      hostLabel: "This computer",
+      project: homeProject,
+      projectId: "home",
+      panes: [pane],
+    });
+    expect(info.survival).toEqual(survivalRows("kept"));
+    expect(info.survival[1]?.outcome).toBe("Goes on, unless you end it");
+    // It waits for no host.
+    expect(info.panes[0]?.status).toBe("Not answering");
+  });
+
+  it("does not say that a terminal kept on a host ends with its connection", () => {
+    const info = buildSessionInfo({
+      tabName: "web",
+      hostId: "h",
+      hostLabel: "web",
+      project: undefined,
+      projectId: null,
+      panes: [
+        {
+          id: "p1",
+          label: "web",
+          spec: { kind: "host", hostId: "h", label: "web", target: null },
+          status: { kind: "running" },
+          outlivesApp: true,
+        },
+      ],
+    });
+    expect(info.lifecycle).toBe("Ends with its process");
+    expect(info.survival).toEqual(survivalRows("kept"));
+  });
+
   it("uses controller cwd for local panes when provided", () => {
     const info = buildSessionInfo({
       tabName: "Shell",
@@ -180,18 +212,15 @@ describe("buildSessionInfo", () => {
     });
   });
 
-  it.each([herdrProject, assignedProject])(
-    "shows the project $name, which an earlier version added from a session, as added manually",
-    (project) => {
-      const info = buildSessionInfo({
-        tabName: "web",
-        hostId: "h1",
-        hostLabel: "web",
-        project,
-        projectId: project.id,
-        panes: [],
-      });
-      expect(info.projectOrigin).toBe("Added manually");
-    },
-  );
+  it("shows a project an earlier version added from a session as added manually", () => {
+    const info = buildSessionInfo({
+      tabName: "web",
+      hostId: "h1",
+      hostLabel: "web",
+      project: assignedProject,
+      projectId: assignedProject.id,
+      panes: [],
+    });
+    expect(info.projectOrigin).toBe("Added manually");
+  });
 });

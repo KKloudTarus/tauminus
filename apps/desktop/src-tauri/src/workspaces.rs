@@ -14,8 +14,8 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 use tauminus_app::workspaces::{LegacyReport, LoadedWorkspace, Workspaces, WorkspacesError};
 use tauminus_domain::workspace::{
-    Conversation, Direction, MAX_WITNESS, PaneLaunch, PaneTree, ProjectSelection, SavedTab,
-    TabKind, Transport, UnavailableReason, WorkspaceDoc, WorkspaceError,
+    Conversation, Direction, PaneLaunch, PaneTree, ProjectSelection, SavedTab, TabKind, Transport,
+    UnavailableReason, WorkspaceDoc, WorkspaceError,
 };
 use tauminus_domain::{HostId, HostRef, Parity, ProjectId, SerialFlow, StopBits};
 
@@ -23,35 +23,9 @@ use tauri::State;
 use tauri::ipc::Channel;
 use tokio::sync::Notify;
 
-use crate::ipc::{CommandError, ErrorCode};
+use crate::ipc::{CommandError, ErrorCode, SessionHandle};
 use crate::projects::invalid;
 use crate::serial::{FlowSpec, ParitySpec, SerialSpec};
-
-/// A witness from the view, a whole number of seconds below 2^53.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss,
-    reason = "checked finite, whole and within 0 to 2^53 - 1 first"
-)]
-fn witness_of(value: f64) -> Result<u64, CommandError> {
-    if value.is_finite() && value >= 0.0 && value.fract() == 0.0 && value <= MAX_WITNESS as f64 {
-        Ok(value as u64)
-    } else {
-        Err(CommandError::new(
-            ErrorCode::InvalidArgument,
-            "the session witness is not a whole number of seconds",
-        ))
-    }
-}
-
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "a witness the host gave is at most 2^53 - 1, exact in an f64"
-)]
-fn witness_f64(witness: u64) -> f64 {
-    witness.min(MAX_WITNESS) as f64
-}
 
 /// The workspaces, or why `state.db` could not be opened.
 pub(crate) enum WorkspacesState {
@@ -202,20 +176,6 @@ pub(crate) enum PaneLaunchSpec {
         #[serde(default)]
         folder: Option<String>,
     },
-    /// A persistent session by its key (ADR 0044). The witness is the
-    /// creation second, below 2^53.
-    #[serde(rename_all = "camelCase")]
-    Session {
-        host_id: String,
-        instance: String,
-        runtime_id: String,
-        witness: f64,
-        /// The person detached the tab: a restore shows it detached.
-        #[serde(default)]
-        detached: bool,
-        #[serde(default)]
-        conversation: Option<ConversationSpec>,
-    },
     Serial {
         port: SerialSpec,
     },
@@ -237,6 +197,9 @@ pub(crate) enum PaneTreeSpec {
         launch: PaneLaunchSpec,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+        /// The session the pane shows, to attach to while it lasts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<SessionHandle>,
     },
     Split {
         direction: SplitDirectionSpec,
@@ -281,7 +244,7 @@ pub(crate) struct ProjectSelectionSpec {
 }
 
 /// The current workspace: its tabs in order, the selected tab, and the tab
-/// selected in each project. At most 64 panes in all, 16 per tab.
+/// selected in each project. At most 16 panes per tab.
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WorkspaceSpec {
@@ -296,6 +259,10 @@ pub(crate) struct WorkspaceSpec {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LoadedWorkspaceView {
     pub(crate) workspace: WorkspaceSpec,
+    /// It was saved since the app started: a page before this one had it open.
+    pub(crate) current: bool,
+    /// A page of this run of the app loaded it before.
+    pub(crate) again: bool,
     /// Saved hosts that panes name but that are gone. Show those panes in
     /// an error state; never open a local shell in their place.
     pub(crate) missing_hosts: Vec<String>,
@@ -398,21 +365,6 @@ fn launch_of(spec: PaneLaunchSpec) -> Result<PaneLaunch, CommandError> {
                 TransportSpec::Mosh => Transport::Mosh,
             },
         },
-        PaneLaunchSpec::Session {
-            host_id,
-            instance,
-            runtime_id,
-            witness,
-            detached,
-            conversation,
-        } => PaneLaunch::Session {
-            host: host_id,
-            instance,
-            runtime_id,
-            witness: witness_of(witness)?,
-            detached,
-            conversation: conversation.map(Into::into),
-        },
         PaneLaunchSpec::Serial { port } => PaneLaunch::Serial(crate::serial::settings(&port)?),
         PaneLaunchSpec::Unavailable {
             label,
@@ -435,9 +387,14 @@ fn launch_of(spec: PaneLaunchSpec) -> Result<PaneLaunch, CommandError> {
 /// bounds what reaches here.
 fn tree_of(spec: PaneTreeSpec) -> Result<PaneTree, CommandError> {
     Ok(match spec {
-        PaneTreeSpec::Pane { launch, name } => PaneTree::Pane {
+        PaneTreeSpec::Pane {
+            launch,
+            name,
+            session,
+        } => PaneTree::Pane {
             launch: launch_of(launch)?,
             name,
+            session: session.map(Into::into),
         },
         PaneTreeSpec::Split {
             direction,
@@ -532,21 +489,6 @@ fn launch_spec(launch: PaneLaunch) -> PaneLaunchSpec {
                 Transport::Mosh => TransportSpec::Mosh,
             },
         },
-        PaneLaunch::Session {
-            host,
-            instance,
-            runtime_id,
-            witness,
-            detached,
-            conversation,
-        } => PaneLaunchSpec::Session {
-            host_id: host,
-            instance,
-            runtime_id,
-            witness: witness_f64(witness),
-            detached,
-            conversation: conversation.map(Into::into),
-        },
         PaneLaunch::Serial(port) => PaneLaunchSpec::Serial {
             port: SerialSpec {
                 path: port.path().to_owned(),
@@ -588,9 +530,14 @@ fn launch_spec(launch: PaneLaunch) -> PaneLaunchSpec {
 
 fn tree_spec(tree: PaneTree) -> PaneTreeSpec {
     match tree {
-        PaneTree::Pane { launch, name } => PaneTreeSpec::Pane {
+        PaneTree::Pane {
+            launch,
+            name,
+            session,
+        } => PaneTreeSpec::Pane {
             launch: launch_spec(launch),
             name,
+            session: session.map(Into::into),
         },
         PaneTree::Split {
             direction,
@@ -651,6 +598,8 @@ fn workspace_spec(doc: WorkspaceDoc) -> WorkspaceSpec {
 fn loaded_view(loaded: LoadedWorkspace) -> LoadedWorkspaceView {
     LoadedWorkspaceView {
         workspace: workspace_spec(loaded.doc),
+        current: loaded.current,
+        again: loaded.again,
         missing_hosts: loaded.missing_hosts,
         unreadable_tabs: loaded.unreadable_tabs,
         failed_tabs: loaded
@@ -848,8 +797,8 @@ mod tests {
             "id": "t1", "title": "api", "hostId": "web", "projectId": "alpha",
             "kind": "agent",
             "tree": {"kind": "split", "direction": "row", "focusedChild": 1, "sizes": [1, 1], "children": [
-              {"kind": "pane", "name": "Build", "launch": {"kind": "session", "hostId": "web",
-                "instance": "tmux:1:1", "runtimeId": "$2", "witness": 5, "detached": true,
+              {"kind": "pane", "name": "Build", "launch": {"kind": "unavailable", "label": "Codex",
+                "reason": "plainAgent",
                 "conversation": {"cli":"codex","id":"thread-7","hostId":"web"}}},
               {"kind": "pane", "launch": {"kind": "unavailable", "label": "x",
                 "reason": "connectionNotSaved"}}

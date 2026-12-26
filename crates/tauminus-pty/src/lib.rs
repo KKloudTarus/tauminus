@@ -24,10 +24,14 @@
 mod bundled_helper;
 mod file_stamp;
 mod foreground;
+#[cfg(unix)]
+pub mod held;
+#[cfg(unix)]
+pub use portable_pty::unix::child_file_limit;
 mod integration;
 mod local_fs;
 #[cfg(unix)]
-pub use bundled_helper::verified_bundled_helper;
+pub use bundled_helper::{installed_helper, verified_bundled_helper};
 mod local_host;
 mod process;
 pub mod share_links;
@@ -65,8 +69,12 @@ const INPUT_QUEUE: usize = 64;
 /// After the shell exits, how long the waiter lets the reader drain output
 /// still in the PTY before reporting the exit.
 const EXIT_DRAIN: Duration = Duration::from_millis(200);
+/// Files the app must still be able to open for a new terminal to start. A
+/// full tab of terminals can start at once, and each needs a few on the way.
+#[cfg(unix)]
+const FREE_FILES: u64 = 64;
 
-pub use file_stamp::file_stamp;
+pub use file_stamp::{HeldFile, hold_file};
 pub use integration::ShellIntegration;
 pub use local_fs::{
     LocalCopyStage, LocalProjectFs, TransferDirectory, create_download_stage,
@@ -110,6 +118,15 @@ impl IntegratedPtyLauncher {
             integration: Arc::new(integration),
         }
     }
+
+    /// What runs for `shell`, set up as it asks.
+    fn command(&self, shell: &LocalShell) -> CommandBuilder {
+        let integrated = shell
+            .integration
+            .then(|| self.integration.apply(shell))
+            .flatten();
+        command_for(integrated.as_ref().unwrap_or(shell))
+    }
 }
 
 impl PtyLauncher for IntegratedPtyLauncher {
@@ -118,16 +135,25 @@ impl PtyLauncher for IntegratedPtyLauncher {
         shell: &LocalShell,
         size: TerminalSize,
     ) -> Result<TerminalStream, LaunchError> {
-        let integrated = shell
-            .integration
-            .then(|| self.integration.apply(shell))
-            .flatten();
-        spawn(
-            command_for(integrated.as_ref().unwrap_or(shell)),
-            shell,
-            size,
-        )
+        spawn(self.command(shell), shell, size)
     }
+}
+
+/// Refuses a new terminal while the app can still open the files its window
+/// needs to draw. At the limit itself the web view can end, and every open
+/// terminal goes with it.
+#[cfg(unix)]
+fn leave_files_free() -> io::Result<()> {
+    use nix::sys::resource::{Resource::RLIMIT_NOFILE, getrlimit};
+    let (limit, _) = getrlimit(RLIMIT_NOFILE)?;
+    // Without this folder the OS alone decides, when the terminal starts.
+    let Ok(open) = std::fs::read_dir("/dev/fd") else {
+        return Ok(());
+    };
+    if open.count() as u64 + FREE_FILES > limit {
+        return Err(nix::errno::Errno::EMFILE.into());
+    }
+    Ok(())
 }
 
 /// Starts `command`, which runs `shell`, on a new PTY.
@@ -140,6 +166,8 @@ fn spawn(
     check_cmd_working_directory(&command)?;
     #[cfg(windows)]
     let_programs_take_ctrl_c();
+    #[cfg(unix)]
+    leave_files_free()?;
     let program = command.get_argv().first().map_or_else(
         || "default shell".to_owned(),
         |p| p.to_string_lossy().into_owned(),
@@ -152,47 +180,15 @@ fn spawn(
     let pair = native_pty_system()
         .openpty(pty_size(size))
         .map_err(|e| launch_error(io::Error::other(e)))?;
-    let child = pair.slave.spawn_command(command).map_err(|error| {
-        // The OS rejects a vanished cwd at spawn. Distinguish it from
-        // an unavailable executable so the pane can offer a new folder.
-        if let Some(path) = &shell.cwd
-            && let Err(source) = std::fs::read_dir(path)
-        {
-            return LaunchError::FolderUnavailable {
-                path: path.clone(),
-                source,
-            };
-        }
-        launch_error(io::Error::other(error))
-    })?;
-    // The child holds its own copy of the slave side. Closing ours lets the
-    // reader see EOF when the child exits.
-    drop(pair.slave);
-
+    // Finish fallible descriptor and thread setup before starting a child.
     let reader = pair.master.try_clone_reader().map_err(io::Error::other)?;
     let readiness = PtyReadiness::new(&*pair.master);
     let writer = pair.master.take_writer().map_err(io::Error::other)?;
     let read_ready = readiness.clone();
     let master = Arc::new(Mutex::new(pair.master));
     let guard = Arc::new(process::ProcessGuard::default());
-    #[cfg(any(windows, target_os = "linux"))]
-    let root = observable(shell)
-        .then(|| child.process_id())
-        .flatten()
-        .and_then(register_root);
-    let terminator = PtyTerminator {
-        guard: Arc::clone(&guard),
-        #[cfg(any(windows, target_os = "linux"))]
-        root,
-        killer: Mutex::new(child.clone_killer()),
-        #[cfg(unix)]
-        shell_pid: child.process_id().and_then(|pid| i32::try_from(pid).ok()),
-        #[cfg(windows)]
-        shell_pid: child.process_id(),
-        #[cfg(unix)]
-        master: Arc::clone(&master),
-    };
-
+    #[cfg(unix)]
+    let terminal = Arc::clone(&master);
     let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
     let (input_tx, input_rx) = mpsc::channel(INPUT_QUEUE);
     // Closed by the reader when it stops, so the waiter knows the PTY is
@@ -222,14 +218,55 @@ fn spawn(
                 &writer_events,
             );
         })?;
+    let (started, waiting) = std_mpsc::channel();
+    let waiting_guard = Arc::clone(&guard);
     thread::Builder::new()
         .name("pty-waiter".into())
         .spawn(move || {
-            let code = process::wait_for_exit(child, &guard);
+            let Ok(child) = waiting.recv() else { return };
+            let code = process::wait_for_exit(child, &waiting_guard);
             let _ = reader_done_rx.recv_timeout(EXIT_DRAIN);
             let _ = events_tx.blocking_send(TerminalEvent::Exited { code });
         })?;
 
+    let child = pair.slave.spawn_command(command).map_err(|error| {
+        // The OS rejects a vanished cwd at spawn. Distinguish it from
+        // an unavailable executable so the pane can offer a new folder.
+        if let Some(path) = &shell.cwd
+            && let Err(source) = std::fs::read_dir(path)
+        {
+            return LaunchError::FolderUnavailable {
+                path: path.clone(),
+                source,
+            };
+        }
+        launch_error(io::Error::other(error))
+    })?;
+    // The child holds its own copy of the slave side. Closing ours lets the
+    // reader see EOF when the child exits.
+    drop(pair.slave);
+
+    #[cfg(any(windows, target_os = "linux"))]
+    let root = observable(shell)
+        .then(|| child.process_id())
+        .flatten()
+        .and_then(register_root);
+    let terminator = PtyTerminator {
+        guard,
+        #[cfg(any(windows, target_os = "linux"))]
+        root,
+        killer: Mutex::new(child.clone_killer()),
+        #[cfg(unix)]
+        shell_pid: child.process_id().and_then(|pid| i32::try_from(pid).ok()),
+        #[cfg(windows)]
+        shell_pid: child.process_id(),
+        #[cfg(unix)]
+        master: terminal,
+    };
+
+    started
+        .send(child)
+        .expect("waiter is waiting for the child");
     Ok(TerminalStream {
         input: input_tx,
         events: events_rx,
@@ -347,7 +384,6 @@ impl Terminator for PtyTerminator {
 /// identity would need a reader inside the distro, which the observer never
 /// starts, so a WSL pane has no root and stays on the legacy path with
 /// [`UnsupportedReason::Remote`].
-#[cfg(any(windows, target_os = "linux", test))]
 fn observable(shell: &LocalShell) -> bool {
     if !shell.typed {
         return false;

@@ -90,7 +90,6 @@ impl ProjectsState {
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum ProjectOriginView {
     Manual,
-    Herdr { space: String },
     AssignSession,
 }
 
@@ -318,9 +317,6 @@ pub(crate) fn view(entry: &ProjectEntry) -> ProjectView {
         name: p.name.as_str().to_owned(),
         origin: match &p.origin {
             ProjectOrigin::Manual => ProjectOriginView::Manual,
-            ProjectOrigin::Herdr { space } => ProjectOriginView::Herdr {
-                space: space.clone(),
-            },
             ProjectOrigin::AssignSession => ProjectOriginView::AssignSession,
         },
         order: p.order,
@@ -553,20 +549,6 @@ pub(crate) enum ProjectMoveTargetSpec {
 pub(crate) struct ProjectMoveResult {
     pub(crate) moved: bool,
     pub(crate) projects: Vec<ProjectView>,
-}
-
-/// Moves a project to `position` among the projects of its own host.
-#[tauri::command]
-#[specta::specta]
-pub(crate) async fn project_move(
-    state: State<'_, ProjectsState>,
-    id: String,
-    position: u32,
-) -> Result<Vec<ProjectView>, CommandError> {
-    let projects = state.projects()?;
-    let position = usize::try_from(position).map_err(invalid)?;
-    projects.move_to(&project_id(&id)?, position).await?;
-    Ok(views(projects).await)
 }
 
 /// Moves a project relative to a sibling anchor or direction on its own host,

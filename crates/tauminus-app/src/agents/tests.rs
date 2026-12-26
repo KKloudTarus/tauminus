@@ -65,31 +65,30 @@ fn row(agents: &AgentSessions, key: &SessionKey) -> AgentRow {
 }
 
 /// A recorded agent whose stream is not attached yet.
-fn start(world: &World, on: &HostRef) -> (SessionKey, AttachSlot) {
+fn start(world: &World, on: &HostRef) -> SessionKey {
     let launch = token(world.launches.fetch_add(1, Ordering::Relaxed) + 1);
-    let (key, slot) = world.agents.reserve_plain(on, &launch).unwrap();
-    let key = world
+    let key = world.agents.reserve_plain(on, &launch);
+    world
         .agents
         .record_plain(request(on), key, launch, None, None)
-        .unwrap();
-    (key, slot)
+        .unwrap()
 }
 
 /// A recorded agent attached to the made-up stream `id`.
-fn started(world: &World, on: &HostRef, id: u64) -> SessionKey {
-    let (key, slot) = start(world, on);
-    world.agents.attach(slot, SessionId::new(id)).unwrap();
+fn started(world: &World, on: &HostRef, id: u128) -> SessionKey {
+    let key = start(world, on);
+    world.agents.attach(&key, SessionId::new(id)).unwrap();
     key
 }
 
 /// An agent attached to stream `id` that reported itself idle.
-fn idle_agent(world: &World, on: &HostRef, id: u64) -> SessionKey {
+fn idle_agent(world: &World, on: &HostRef, id: u128) -> SessionKey {
     let key = started(world, on, id);
     reports(world, id, 1, StatusState::Idle);
     key
 }
 
-fn evidence(world: &World, id: u64, evidence: Evidence) {
+fn evidence(world: &World, id: u128, evidence: Evidence) {
     let signal = PaneSignal::Evidence {
         evidence,
         rule: None,
@@ -105,17 +104,17 @@ fn stamp(seq: u64) -> Stamp {
 }
 
 /// A screen rule matched in stream `id`.
-fn shows(world: &World, id: u64, seq: u64, report: ScreenReport) {
+fn shows(world: &World, id: u128, seq: u64, report: ScreenReport) {
     evidence(world, id, Evidence::Screen(stamp(seq), report));
 }
 
 /// The program in stream `id` reported its state through OSC 7501.
-fn reports(world: &World, id: u64, seq: u64, state: StatusState) {
+fn reports(world: &World, id: u128, seq: u64, state: StatusState) {
     evidence(world, id, Evidence::Osc7501(stamp(seq), state));
 }
 
 /// Output of stream `id` was dropped before the screen model read it.
-fn lost_output(world: &World, id: u64) {
+fn lost_output(world: &World, id: u128) {
     world
         .agents
         .pane(SessionId::new(id), &PaneSignal::Gap)
@@ -175,7 +174,7 @@ fn a_row_tracks_the_screen_while_its_stream_is_attached_and_names_what_is_not_re
 fn the_row_carries_the_mode_the_agent_was_started_with() {
     let world = world();
     let web = host("web");
-    let (key, _slot) = world.agents.reserve_plain(&web, &token(1)).unwrap();
+    let key = world.agents.reserve_plain(&web, &token(1));
     let key = world
         .agents
         .record_plain(request(&web), key, token(1), None, Some(AgentMode::Yolo))
@@ -215,7 +214,7 @@ fn gate_stream_of(
 ) {
     struct Quiet;
     impl OutputSink for Quiet {
-        fn send_output(&self, _batch: Vec<u8>) -> Result<(), SinkClosed> {
+        fn send_output(&self, _: u64, _batch: Vec<u8>) -> Result<(), SinkClosed> {
             Ok(())
         }
         fn send_exit(&self, _code: Option<u32>) {}
@@ -393,7 +392,7 @@ async fn user_send_refuses_unknown_and_waiting_with_no_ticket_or_queued_bytes() 
             idle_agent(&world, &web, id.get());
             reports(
                 &world,
-                1,
+                id.get(),
                 2,
                 StatusState::Blocked(Some(InputKind::Permission)),
             );
@@ -424,7 +423,7 @@ async fn context_paste_checks_the_confirmed_session_and_waits_for_the_receiver()
     idle_agent(&world, &web, other.get());
     reports(
         &world,
-        1,
+        id.get(),
         2,
         StatusState::Blocked(Some(InputKind::Permission)),
     );
@@ -497,7 +496,7 @@ async fn a_user_send_refuses_a_prompt_that_arrives_before_the_writer() {
     };
     reports(
         &world,
-        1,
+        id.get(),
         2,
         StatusState::Blocked(Some(InputKind::Permission)),
     );
@@ -517,34 +516,32 @@ async fn a_user_send_refuses_a_prompt_that_arrives_before_the_writer() {
 async fn the_gate_refuses_a_needs_input_target_and_returns_it_in_the_skipped_list() {
     let world = world();
     let web = host("web");
-    let (_id1, _one) = open_gate_stream(&world, true);
-    let (_id2, _two) = open_gate_stream(&world, true);
-    let idle = idle_agent(&world, &web, 1);
-    let waiting = idle_agent(&world, &web, 2);
+    let (id1, _one) = open_gate_stream(&world, true);
+    let (id2, _two) = open_gate_stream(&world, true);
+    let idle = idle_agent(&world, &web, id1.get());
+    let waiting = idle_agent(&world, &web, id2.get());
     reports(
         &world,
-        2,
+        id2.get(),
         2,
         StatusState::Blocked(Some(InputKind::Permission)),
     );
     // A stream that shows no agent is no business of the gate.
     let (plain, _keep) = open_gate_stream(&world, false);
 
-    let gated = world
-        .agents
-        .gate(&[SessionId::new(1), SessionId::new(2), plain]);
+    let gated = world.agents.gate(&[id1, id2, plain]);
 
     assert_eq!(gated.allowed, [plain]);
     assert_eq!(
         gated.skipped,
         [
             GateSkip {
-                id: SessionId::new(1),
+                id: id1,
                 key: Some(idle.clone()),
                 refusal: Refusal::Advisory
             },
             GateSkip {
-                id: SessionId::new(2),
+                id: id2,
                 key: Some(waiting),
                 refusal: Refusal::NeedsInput,
             }
@@ -557,20 +554,18 @@ async fn the_gate_refuses_a_needs_input_target_and_returns_it_in_the_skipped_lis
 async fn the_gate_refuses_unknown_and_stale_targets_with_distinct_reasons() {
     let world = world();
     let (web, bare) = (host("web"), host("bare"));
-    let (_id1, _one) = open_gate_stream(&world, true);
-    let (_id2, _two) = open_gate_stream(&world, true);
-    let (_id3, _three) = open_gate_stream(&world, true);
-    let fresh = idle_agent(&world, &web, 1);
-    let stale = idle_agent(&world, &web, 2);
-    lost_output(&world, 2);
-    let unknown = started(&world, &bare, 3);
-    reports(&world, 3, 1, StatusState::Working);
+    let (id1, _one) = open_gate_stream(&world, true);
+    let (id2, _two) = open_gate_stream(&world, true);
+    let (id3, _three) = open_gate_stream(&world, true);
+    let fresh = idle_agent(&world, &web, id1.get());
+    let stale = idle_agent(&world, &web, id2.get());
+    lost_output(&world, id2.get());
+    let unknown = started(&world, &bare, id3.get());
+    reports(&world, id3.get(), 1, StatusState::Working);
     // The program withdrew its status.
-    reports(&world, 3, 2, StatusState::Clear);
+    reports(&world, id3.get(), 2, StatusState::Clear);
 
-    let gated = world
-        .agents
-        .gate(&[SessionId::new(1), SessionId::new(2), SessionId::new(3)]);
+    let gated = world.agents.gate(&[id1, id2, id3]);
 
     assert_eq!(gated.allowed, Vec::<SessionId>::new());
     let reasons: Vec<_> = gated
@@ -589,8 +584,8 @@ async fn the_gate_refuses_unknown_and_stale_targets_with_distinct_reasons() {
     assert_ne!(Refusal::Stale.reason(), Refusal::Unknown.reason());
 
     // A lost connection leaves the pane no agent to write to.
-    world.agents.stream_lost(SessionId::new(1));
-    let gated = world.agents.gate(&[SessionId::new(1)]);
+    world.agents.stream_lost(id1);
+    let gated = world.agents.gate(&[id1]);
     assert_eq!(gated.skipped[0].refusal, Refusal::Unknown);
 }
 
@@ -686,18 +681,18 @@ async fn a_fresh_same_kind_prompt_after_a_gap_refuses_the_old_confirmation() {
     let world = world();
     let web = host("web");
     let (id, _stream, mut input) = gate_stream_with_input(&world, true);
-    started(&world, &web, 1);
-    shows(&world, 1, 1, ScreenReport::Idle);
+    started(&world, &web, id.get());
+    shows(&world, id.get(), 1, ScreenReport::Idle);
     let prompt = ScreenReport::NeedsInput(Some(InputKind::Permission));
-    shows(&world, 1, 2, prompt);
+    shows(&world, id.get(), 2, prompt);
     let old = world
         .agents
         .gate_input(id, None)
         .unwrap_err()
         .confirmation
         .unwrap();
-    lost_output(&world, 1);
-    shows(&world, 1, 4, prompt);
+    lost_output(&world, id.get());
+    shows(&world, id.get(), 4, prompt);
     let refused = world.agents.gate_input(id, Some(&old)).unwrap_err();
     assert_eq!(refused.skip.refusal, Refusal::Changed);
     assert_ne!(refused.confirmation.unwrap(), old);
@@ -709,9 +704,9 @@ async fn a_confirmed_answer_refuses_a_new_prompt_at_the_writer() {
     let world = world();
     let web = host("web");
     let (id, _stream, mut input) = gate_stream_with_input(&world, true);
-    idle_agent(&world, &web, 1);
+    idle_agent(&world, &web, id.get());
     let prompt = StatusState::Blocked(Some(InputKind::Permission));
-    reports(&world, 1, 2, prompt);
+    reports(&world, id.get(), 2, prompt);
     let offer = offered(&world, id);
     let writing = world
         .agents
@@ -726,8 +721,8 @@ async fn a_confirmed_answer_refuses_a_new_prompt_at_the_writer() {
     let delivery = delivery.unwrap();
     // The prompt changes after admission and before the writer's handoff,
     // which decides under the record lock.
-    reports(&world, 1, 3, StatusState::Working);
-    reports(&world, 1, 4, prompt);
+    reports(&world, id.get(), 3, StatusState::Working);
+    reports(&world, id.get(), 4, prompt);
     assert_eq!(
         delivery.poll_start::<()>(|| panic!("old answer reached the writer"), |()| true),
         std::task::Poll::Ready(None)
@@ -1159,10 +1154,10 @@ async fn a_busy_confirmed_answer_keeps_its_confirmation_for_one_retry() {
     let world = world();
     let web = host("web");
     let (id, _stream, mut input) = gate_stream_with_input(&world, true);
-    idle_agent(&world, &web, 1);
+    idle_agent(&world, &web, id.get());
     reports(
         &world,
-        1,
+        id.get(),
         2,
         StatusState::Blocked(Some(InputKind::Permission)),
     );
@@ -1254,8 +1249,8 @@ async fn a_confirmation_allows_exactly_one_send_to_that_session() {
     let web = host("web");
     let (first, _one, mut receiver) = gate_stream_with_input(&world, true);
     let (second, _two) = open_gate_stream(&world, true);
-    let waiting = idle_agent(&world, &web, 1);
-    let _other = idle_agent(&world, &web, 2);
+    let waiting = idle_agent(&world, &web, first.get());
+    let _other = idle_agent(&world, &web, second.get());
     assert!(
         world
             .agents
@@ -1266,7 +1261,7 @@ async fn a_confirmation_allows_exactly_one_send_to_that_session() {
     );
     reports(
         &world,
-        1,
+        first.get(),
         2,
         StatusState::Blocked(Some(InputKind::Permission)),
     );
@@ -1297,15 +1292,15 @@ async fn a_confirmation_allows_exactly_one_send_to_that_session() {
     assert!(receiver.try_recv().is_err());
     assert_eq!(refusal_with(&world, first, &offer), Refusal::Changed);
     let next = offered(&world, first);
-    reports(&world, 1, 3, StatusState::Working);
+    reports(&world, first.get(), 3, StatusState::Working);
     let changed = world.agents.gate_input(first, Some(&next)).unwrap_err();
     assert_eq!(changed.skip.refusal, Refusal::Changed);
     assert!(changed.confirmation.is_none());
-    reports(&world, 1, 4, StatusState::Blocked(None));
+    reports(&world, first.get(), 4, StatusState::Blocked(None));
     let question = offered(&world, first);
     reports(
         &world,
-        1,
+        first.get(),
         5,
         StatusState::Blocked(Some(InputKind::Permission)),
     );
@@ -1318,7 +1313,7 @@ async fn a_confirmation_allows_exactly_one_send_to_that_session() {
     assert!(receiver.try_recv().is_err());
     assert_eq!(changed.skip.refusal, Refusal::Changed);
     let latest = changed.confirmation.unwrap();
-    lost_output(&world, 1);
+    lost_output(&world, first.get());
     let stale = world.agents.gate_input(first, Some(&latest)).unwrap_err();
     assert_eq!(stale.skip.refusal, Refusal::Changed);
     assert!(stale.confirmation.is_none());
@@ -1332,7 +1327,7 @@ async fn cancel_publishes_the_first_new_confirmation_even_if_the_status_repeats(
     let web = host("web");
     let (id, _stream, mut input) = gate_stream_with_input(&world, true);
     let key = idle_agent(&world, &web, id.get());
-    reports(&world, 1, 2, StatusState::Working);
+    reports(&world, id.get(), 2, StatusState::Working);
     let mut list = world.agents.subscribe();
     assert!(matches!(list.next().await, Some(ListEvent::Rows(_))));
     let (sent, _) = tokio::join!(world.agents.cancel(&key), async {
@@ -1340,18 +1335,18 @@ async fn cancel_publishes_the_first_new_confirmation_even_if_the_status_repeats(
     });
     sent.unwrap();
     // The report from before the Cancel, again: the list hears of no fresh one.
-    reports(&world, 1, 2, StatusState::Working);
+    reports(&world, id.get(), 2, StatusState::Working);
     let Some(ListEvent::Change(AgentChange::Row(old, _))) = list.next().await else {
         panic!("expected the old report");
     };
     assert_eq!(old.cancel_report, 0);
-    reports(&world, 1, 3, StatusState::Working);
+    reports(&world, id.get(), 3, StatusState::Working);
     let Some(ListEvent::Change(AgentChange::Row(confirmed, _))) = list.next().await else {
         panic!("expected a fresh report after Cancel");
     };
     assert_eq!(confirmed.cancel_report, 1);
     assert_eq!(confirmed.state.activity(), Activity::Working);
-    reports(&world, 1, 4, StatusState::Working);
+    reports(&world, id.get(), 4, StatusState::Working);
     assert_eq!(row(&world.agents, &key).cancel_report, 1);
 }
 
@@ -1463,7 +1458,7 @@ async fn the_list_streams_every_row_then_one_change_per_update() {
     );
 
     // A subscriber far behind gets every row again.
-    let second = start(&world, &web).0;
+    let second = start(&world, &web);
     for _ in 0..=CHANGES {
         world.agents.seen(&second).unwrap();
     }
@@ -1556,13 +1551,13 @@ async fn cancel_requires_a_current_active_task() {
         Activity::Starting
     );
     assert!(cancels().await);
-    shows(&world, 1, 1, ScreenReport::Working);
+    shows(&world, id.get(), 1, ScreenReport::Working);
     assert!(cancels().await);
-    shows(&world, 1, 2, ScreenReport::NeedsInput(None));
+    shows(&world, id.get(), 2, ScreenReport::NeedsInput(None));
     assert!(cancels().await);
-    shows(&world, 1, 3, ScreenReport::Idle);
+    shows(&world, id.get(), 3, ScreenReport::Idle);
     assert!(!cancels().await);
-    shows(&world, 1, 4, ScreenReport::Working);
+    shows(&world, id.get(), 4, ScreenReport::Working);
     world.agents.stream_lost(id);
     assert!(!cancels().await);
 }
@@ -1571,7 +1566,7 @@ async fn cancel_requires_a_current_active_task() {
 async fn a_key_with_a_record_is_an_agent_session_and_one_without_is_not() {
     let world = world();
     let web = host("web");
-    let (key, _slot) = start(&world, &web);
+    let key = start(&world, &web);
     assert!(world.agents.is_agent(&key));
     assert!(!world.agents.is_agent(&key_on(&web, 42)));
     world.agents.remove(&key).unwrap();
@@ -1588,7 +1583,7 @@ mod streams {
     struct Quiet;
 
     impl OutputSink for Quiet {
-        fn send_output(&self, _batch: Vec<u8>) -> Result<(), SinkClosed> {
+        fn send_output(&self, _: u64, _batch: Vec<u8>) -> Result<(), SinkClosed> {
             Ok(())
         }
         fn send_exit(&self, _code: Option<u32>) {}
@@ -1671,7 +1666,7 @@ mod streams {
         let host = HostRef::Local;
         let screens = Screens::default();
         let token = LaunchToken::from_bytes([1; 16]);
-        let (key, slot) = world.agents.reserve_plain(&host, &token).unwrap();
+        let key = world.agents.reserve_plain(&host, &token);
         world
             .agents
             .record_plain(
@@ -1693,7 +1688,7 @@ mod streams {
         let session = open(&world);
         world
             .agents
-            .stream_started(slot, session, &StreamHandle::default(), &screens, size())
+            .stream_started(&key, session, &StreamHandle::default(), &screens, size())
             .unwrap();
         assert_eq!(row(&world.agents, &key).attached, Some(session));
         world.agents.stream_ended(session);
@@ -1707,7 +1702,7 @@ mod streams {
         let host = HostRef::Local;
         let screens = Screens::default();
         let token = LaunchToken::from_bytes([2; 16]);
-        let (key, slot) = world.agents.reserve_plain(&host, &token).unwrap();
+        let key = world.agents.reserve_plain(&host, &token);
         world
             .agents
             .record_plain(request(&host), key.clone(), token.clone(), None, None)
@@ -1716,7 +1711,7 @@ mod streams {
         let (_, _other_stream, mut other) = gate_stream_with_input(&world, true);
         world
             .agents
-            .stream_started(slot, session, &StreamHandle::default(), &screens, size())
+            .stream_started(&key, session, &StreamHandle::default(), &screens, size())
             .unwrap();
         reports(&world, session.get(), 1, StatusState::Working);
         let (sent, input) = tokio::join!(world.agents.cancel(&key), async {
@@ -1840,13 +1835,13 @@ mod streams {
         let world = world();
         let host = HostRef::Local;
         let token = LaunchToken::from_bytes([3; 16]);
-        let (key, slot) = world.agents.reserve_plain(&host, &token).unwrap();
+        let key = world.agents.reserve_plain(&host, &token);
         world
             .agents
             .record_plain(request(&host), key.clone(), token.clone(), None, None)
             .unwrap();
         let (session, _stream, mut receiver) = gate_stream_with_input(&world, true);
-        world.agents.attach(slot, session).unwrap();
+        world.agents.attach(&key, session).unwrap();
         let first = offer_smart_question(&world, &key, session, 1, "First");
         check_smart_answer_state(&world, &key, session, first, &mut receiver).await;
         let (other, _other_stream, mut other_writer) = gate_stream_with_input(&world, true);
@@ -1934,7 +1929,7 @@ mod streams {
         let web = host("web");
         let screens = Screens::default();
         let token = LaunchToken::from_bytes([5; 16]);
-        let (key, slot) = world.agents.reserve_plain(&web, &token).unwrap();
+        let key = world.agents.reserve_plain(&web, &token);
         world
             .agents
             .record_plain(request(&web), key.clone(), token, None, None)
@@ -1944,7 +1939,7 @@ mod streams {
         id.set(session).unwrap();
         world
             .agents
-            .stream_started(slot, session, &id, &screens, size())
+            .stream_started(&key, session, &id, &screens, size())
             .unwrap();
         let signals = screens.signals.lock().unwrap()[0].clone();
         signals
@@ -1965,7 +1960,7 @@ mod streams {
         })
         .await;
 
-        sink.send_lost();
+        ended(&sink, true);
 
         let lost = row(&world.agents, &key);
         assert_eq!(lost.attached, None);
@@ -1975,19 +1970,19 @@ mod streams {
 
         // A plain agent whose process exits leaves the list.
         let token = LaunchToken::from_bytes([6; 16]);
-        let (ended, slot) = world.agents.reserve_plain(&web, &token).unwrap();
+        let done = world.agents.reserve_plain(&web, &token);
         world
             .agents
-            .record_plain(request(&web), ended.clone(), token, None, None)
+            .record_plain(request(&web), done.clone(), token, None, None)
             .unwrap();
         let session = open(&world);
         let (sink, id) = world.agents.sink(Quiet);
         id.set(session).unwrap();
         world
             .agents
-            .stream_started(slot, session, &id, &screens, size())
+            .stream_started(&done, session, &id, &screens, size())
             .unwrap();
-        sink.send_exit(Some(0));
+        ended(&sink, false);
         assert_eq!(
             world
                 .agents
@@ -2004,13 +1999,13 @@ mod streams {
         let world = world();
         let web = host("web");
         let screens = Screens::default();
-        let (key, slot) = start(&world, &web);
+        let key = start(&world, &web);
         assert_eq!(row(&world.agents, &key).attached, None);
 
         let session = open(&world);
         world
             .agents
-            .stream_started(slot, session, &StreamHandle::default(), &screens, size())
+            .stream_started(&key, session, &StreamHandle::default(), &screens, size())
             .unwrap();
         // The row is attached, and the model watches the pane of that agent on
         // that host.
@@ -2045,10 +2040,15 @@ mod streams {
     struct Closed;
 
     impl OutputSink for Closed {
-        fn send_output(&self, _batch: Vec<u8>) -> Result<(), SinkClosed> {
+        fn send_output(&self, _: u64, _batch: Vec<u8>) -> Result<(), SinkClosed> {
             Err(SinkClosed)
         }
         fn send_exit(&self, _code: Option<u32>) {}
+    }
+
+    /// The stream's end, as the session's pump tells it.
+    fn ended<S: OutputSink>(sink: &StreamSink<S>, lost: bool) {
+        sink.follower().unwrap().ended(lost);
     }
 
     /// Starts an agent whose stream goes through a sink, as the launch does.
@@ -2057,13 +2057,13 @@ mod streams {
         screens: &Screens,
         inner: S,
     ) -> (SessionKey, SessionId, StreamSink<S>) {
-        let (key, slot) = start(world, &host("web"));
+        let key = start(world, &host("web"));
         let session = open(world);
         let (sink, id) = world.agents.sink(inner);
         id.set(session).unwrap();
         world
             .agents
-            .stream_started(slot, session, &id, screens, size())
+            .stream_started(&key, session, &id, screens, size())
             .unwrap();
         (key, session, sink)
     }
@@ -2076,7 +2076,7 @@ mod streams {
         let (key, session, sink) = start_through(&world, &screens, Quiet);
         world.agents.stream_ended(SessionId::new(999));
         assert_eq!(row(&world.agents, &key).attached, Some(session));
-        sink.send_lost();
+        ended(&sink, true);
         // The end of a stream that was lost does not take the kept row.
         world.agents.stream_ended(session);
         let lost = row(&world.agents, &key);
@@ -2087,29 +2087,29 @@ mod streams {
     /// The stream can end before the record shows it: after the session was
     /// made and before its id is known, or after the id and before the launch
     /// registered it. Either way no row is left attached to a stream that is
-    /// gone, and its slot is free.
+    /// gone.
     #[tokio::test]
     async fn a_stream_that_ends_before_it_is_registered_leaves_no_attached_row() {
         for (id_first, lost) in [(false, false), (false, true), (true, false), (true, true)] {
             let world = world();
             let screens = Screens::default();
-            let (key, slot) = start(&world, &host("web"));
+            let key = start(&world, &host("web"));
             let session = open(&world);
             let (sink, id) = world.agents.sink(Quiet);
             if id_first {
                 id.set(session).unwrap();
             }
             if lost {
-                sink.send_lost();
+                ended(&sink, true);
             } else {
-                sink.send_exit(Some(0));
+                ended(&sink, false);
             }
             if !id_first {
                 id.set(session).unwrap();
             }
             let started = world
                 .agents
-                .stream_started(slot, session, &id, &screens, size());
+                .stream_started(&key, session, &id, &screens, size());
             assert!(
                 matches!(started, Err(AgentError::NotFound)),
                 "{id_first} {lost}: {started:?}"
@@ -2121,23 +2121,18 @@ mod streams {
                 assert!(shown.state.is_stale(), "{id_first}");
             }
             assert!(screens.watched.lock().unwrap().is_empty());
-            // The cap's count did not keep it: the whole cap can be attached.
-            let all: Vec<_> = (0..MAX_ATTACHED)
-                .map(|_| start(&world, &host("web")))
-                .collect();
-            assert_eq!(all.len(), MAX_ATTACHED);
         }
     }
 
-    /// `Pump::deliver` ends a session whose view refuses output without any
-    /// word to the sink, so a refused output is the end.
+    /// The agent goes on without its view: only the stream's end is its end.
     #[tokio::test]
-    async fn an_output_the_view_refuses_ends_the_row() {
+    async fn an_output_the_view_refuses_keeps_the_row() {
         let world = world();
         let screens = Screens::default();
         let (key, session, sink) = start_through(&world, &screens, Closed);
+        assert!(sink.send_output(0, vec![b'x']).is_err());
         assert_eq!(row(&world.agents, &key).attached, Some(session));
-        assert!(sink.send_output(vec![b'x']).is_err());
+        ended(&sink, false);
         assert!(world.agents.row(&key).is_none());
     }
 
@@ -2148,7 +2143,7 @@ mod streams {
         let screens = Screens::default();
         let (key, session, sink) = start_through(&world, &screens, Quiet);
         shows(&world, session.get(), 1, ScreenReport::Working);
-        sink.send_lost();
+        ended(&sink, true);
         let lost = row(&world.agents, &key);
         for signal in [
             PaneSignal::Evidence {
@@ -2172,28 +2167,22 @@ mod streams {
     }
 
     #[tokio::test]
-    async fn the_65th_attached_stream_is_refused_with_the_cap() {
+    async fn the_65th_agent_can_reattach() {
         let world = world();
         let screens = Screens::default();
-        let mut open: Vec<_> = (0..MAX_ATTACHED)
+        let mut streams: Vec<_> = (0..65)
             .map(|_| start_through(&world, &screens, Quiet))
             .collect();
-        let refused = world
+        let (key, session, sink) = streams.pop().unwrap();
+        assert_eq!(row(&world.agents, &key).attached, Some(session));
+        ended(&sink, true);
+        assert_eq!(row(&world.agents, &key).attached, None);
+        let next = open(&world);
+        world
             .agents
-            .reserve_plain(&host("web"), &token(200))
-            .unwrap_err();
-        assert!(matches!(refused, AgentError::Cap));
-        assert!(refused.to_string().contains("at most 64"));
-        // A lost stream frees its place while its row stays.
-        let (_, _, sink) = open.pop().unwrap();
-        sink.send_lost();
-        let (_key, slot) = start(&world, &host("web"));
-        assert_eq!(world.agents.rows().len(), MAX_ATTACHED + 1);
-        // A reservation counts until it is used or dropped.
-        let next = || world.agents.reserve_plain(&host("web"), &token(200));
-        assert!(matches!(next(), Err(AgentError::Cap)));
-        drop(slot);
-        assert!(next().is_ok());
+            .stream_started(&key, next, &StreamHandle::default(), &screens, size())
+            .unwrap();
+        assert_eq!(row(&world.agents, &key).attached, Some(next));
     }
 }
 

@@ -18,7 +18,7 @@ use tauminus_app::workspaces::{
 use tauminus_domain::workspace::{
     Conversation, Direction, PaneLaunch, PaneTree, Transport, UnavailableReason,
 };
-use tauminus_domain::{Encoding, Parity, SerialFlow, SerialSettings, StopBits};
+use tauminus_domain::{Encoding, Parity, SerialFlow, SerialSettings, SessionId, StopBits};
 
 const VERSION: u32 = 1;
 /// Most splits a legacy tab may nest, as the webview held it.
@@ -35,7 +35,7 @@ pub struct JsonPaneTrees;
 struct TreeFile {
     version: u32,
     tree: Node,
-    /// The shares of tmux windows an earlier build kept: accepted, never written.
+    /// The window shares an earlier build kept: accepted, never written.
     #[serde(default, rename = "windowRatios", skip_serializing)]
     _window_ratios: serde::de::IgnoredAny,
 }
@@ -46,6 +46,13 @@ enum Node {
     Pane(Launch),
     NamedPane {
         name: String,
+        launch: Launch,
+    },
+    /// A pane whose session may still be there, by its id's hex digits.
+    LivePane {
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
         launch: Launch,
     },
     Split {
@@ -92,13 +99,12 @@ enum DirectionRecord {
 #[derive(Serialize, Deserialize, Clone, Copy)]
 #[serde(rename_all = "camelCase")]
 enum TransportRecord {
-    Ssh,
     PlainSsh,
     Telnet,
     Mosh,
-    /// Written by builds before the runtime tabs. Read only: it becomes an
-    /// unavailable pane, never an attach, and is never written again.
-    Tmux,
+    /// Also what a transport this build no longer has reads as.
+    #[serde(other)]
+    Ssh,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy)]
@@ -139,6 +145,12 @@ impl From<ConversationRecord> for Conversation {
     }
 }
 
+/// The part of an earlier version's session pane that is still read.
+#[derive(Deserialize)]
+struct SessionRecord {
+    host: String,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 enum Launch {
@@ -166,18 +178,9 @@ enum Launch {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         folder: Option<String>,
     },
-    #[serde(rename_all = "camelCase")]
-    Session {
-        host: String,
-        instance: String,
-        runtime_id: String,
-        witness: u64,
-        /// Only written when set, so a file from before reads as attached.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        detached: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        conversation: Option<ConversationRecord>,
-    },
+    /// Written by an earlier version. It opens a terminal on its host now.
+    #[serde(skip_serializing)]
+    Session(SessionRecord),
     #[serde(rename_all = "camelCase")]
     Serial {
         path: String,
@@ -226,10 +229,24 @@ impl PaneTreeCodec for JsonPaneTrees {
 
 fn node_of(tree: &PaneTree) -> Node {
     match tree {
-        PaneTree::Pane { launch, name: None } => Node::Pane(launch_of(launch)),
+        PaneTree::Pane {
+            launch,
+            name,
+            session: Some(session),
+        } => Node::LivePane {
+            session: session.hex(),
+            name: name.clone(),
+            launch: launch_of(launch),
+        },
+        PaneTree::Pane {
+            launch,
+            name: None,
+            session: None,
+        } => Node::Pane(launch_of(launch)),
         PaneTree::Pane {
             launch,
             name: Some(name),
+            session: None,
         } => Node::NamedPane {
             name: name.clone(),
             launch: launch_of(launch),
@@ -293,21 +310,6 @@ fn launch_of(launch: &PaneLaunch) -> Launch {
                 Transport::Mosh => TransportRecord::Mosh,
             },
         },
-        PaneLaunch::Session {
-            host,
-            instance,
-            runtime_id,
-            witness,
-            detached,
-            conversation,
-        } => Launch::Session {
-            host: host.clone(),
-            instance: instance.clone(),
-            runtime_id: runtime_id.clone(),
-            witness: *witness,
-            detached: *detached,
-            conversation: conversation.as_ref().map(Into::into),
-        },
         PaneLaunch::Serial(port) => Launch::Serial {
             path: port.path().to_owned(),
             baud: port.baud(),
@@ -343,6 +345,17 @@ fn tree_of(node: Node) -> Result<PaneTree, String> {
         Node::NamedPane { name, launch } => PaneTree::Pane {
             launch: launch_from(launch)?,
             name: Some(name),
+            session: None,
+        },
+        // An id that does not read names no session: the pane opens anew.
+        Node::LivePane {
+            session,
+            name,
+            launch,
+        } => PaneTree::Pane {
+            launch: launch_from(launch)?,
+            name,
+            session: SessionId::parse(&session),
         },
         Node::Split {
             direction,
@@ -397,32 +410,12 @@ fn launch_from(launch: Launch) -> Result<PaneLaunch, String> {
                 TransportRecord::PlainSsh => Transport::PlainSsh,
                 TransportRecord::Telnet => Transport::Telnet,
                 TransportRecord::Mosh => Transport::Mosh,
-                // A pane that joined a tmux session by name. The name is not
-                // trusted and nothing attaches: the person attaches the
-                // session again by key.
-                TransportRecord::Tmux => {
-                    return Ok(PaneLaunch::Unavailable {
-                        label: tauminus_app::workspaces::TMUX_FROM_EARLIER.to_owned(),
-                        reason: UnavailableReason::NotRestorable,
-                        conversation: None,
-                    });
-                }
             },
         },
-        Launch::Session {
+        Launch::Session(SessionRecord { host }) => PaneLaunch::Host {
             host,
-            instance,
-            runtime_id,
-            witness,
-            detached,
-            conversation,
-        } => PaneLaunch::Session {
-            host,
-            instance,
-            runtime_id,
-            witness,
-            detached,
-            conversation: conversation.map(Into::into),
+            transport: Transport::Ssh,
+            folder: None,
         },
         Launch::Serial {
             path,
@@ -614,7 +607,6 @@ fn legacy_pane(spec: &Value) -> Result<LegacyPane, String> {
             };
             Ok(LegacyPane::Ssh { endpoint })
         }
-        Some("tmux") => Ok(LegacyPane::Tmux),
         Some("serial") => legacy_serial(spec.get("port").unwrap_or(&Value::Null)),
         _ => Err("a pane opens something this build does not know".to_owned()),
     }

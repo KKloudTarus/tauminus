@@ -1,6 +1,6 @@
 # ADR 0038: Agents on guarded hosts
 
-- Status: accepted, amended 2026-12-11 (the guard rules are deferred to #814); amended 2026-12-22 by [ADR 0052](0052-remove-tmux-and-herdr.md) (agents no longer run in tmux or Herdr)
+- Status: accepted, amended 2026-12-11 (the guard rules are deferred to #814); amended 2026-12-22 by [ADR 0052](0052-remove-tmux-and-herdr.md) (agents no longer run in tmux or Herdr); amended 2026-12-24 by [ADR 0053](0053-session-holders.md) (an agent on a host can go on while the app is away; Quit says which of those have full access)
 - Date: 2026-11-30
 
 ## Context
@@ -145,5 +145,11 @@ YOLO grant for explicitly selected, verified CLI installations. A native
 review is required on enable, re-enable and expansion. Legacy defaults are
 retired and cannot confer rights. Only new interactive launches qualify.
 Saved hosts, workers, unattended starts and automation cannot inherit YOLO.
-Keep mandatory adapter safeguards for these paths and refuse unenforceable
-runs. No new enforcement of tool calls is claimed here. #814 remains open.
+Keep mandatory safeguards for workers and unattended runs. Refuse runs
+that cannot enforce them. No new enforcement of tool calls is claimed
+here. #814 remains open.
+
+Clarification (2026-12-26). The earlier rules about supervision on saved
+hosts and approval flags at every start no longer apply. Interactive starts
+on saved hosts use Normal. The CLI controls approvals. Supervised mode on
+guarded hosts stays deferred to #814.

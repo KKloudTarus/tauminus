@@ -31,9 +31,8 @@ pub use path::{
 pub const MAX_PROJECTS: usize = 2000;
 /// Most projects on one host.
 pub const MAX_PROJECTS_PER_HOST: usize = 512;
-/// Longest project id and Herdr space name.
+/// Longest project id.
 const MAX_ID: usize = 64;
-const MAX_SPACE: usize = 128;
 /// The id of the Home project of This computer. No stored project has it.
 pub const HOME_ID: &str = "home";
 
@@ -47,8 +46,6 @@ pub enum ProjectError {
     Name(#[from] HostsError),
     #[error("path: {0}")]
     Path(#[from] PathError),
-    #[error("a Herdr space name is 1 to {MAX_SPACE} characters with no control characters")]
-    Space,
     #[error("at most {MAX_PROJECTS} projects")]
     TooMany,
     #[error("at most {MAX_PROJECTS_PER_HOST} projects on one host")]
@@ -66,8 +63,6 @@ pub enum ProjectError {
     HomeRemove,
     #[error("project {0} is of This computer, which sync never carries")]
     LocalNotSynced(ProjectId),
-    #[error("position {position} is past the {len} projects on the host")]
-    Position { position: usize, len: usize },
 }
 
 impl ProjectError {
@@ -136,28 +131,8 @@ pub enum HostRef {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectOrigin {
     Manual,
-    /// Discovered through Herdr, in the named space.
-    Herdr {
-        space: String,
-    },
     /// Made from a path in Assign session.
     AssignSession,
-}
-
-impl ProjectOrigin {
-    /// A Herdr origin with a checked space name.
-    pub fn herdr(space: &str) -> Result<Self, ProjectError> {
-        let valid = !space.is_empty()
-            && space.chars().count() <= MAX_SPACE
-            && !space.chars().any(char::is_control);
-        if valid {
-            Ok(Self::Herdr {
-                space: space.to_owned(),
-            })
-        } else {
-            Err(ProjectError::Space)
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -417,37 +392,6 @@ impl ProjectList {
         let removed = self.projects.remove(i);
         self.renumber();
         Ok(removed)
-    }
-
-    /// Moves a project to `position` among the projects of its own host;
-    /// the others keep their relative order. O(n).
-    pub fn move_to(&mut self, id: &ProjectId, position: usize) -> Result<(), ProjectError> {
-        let i = self.index(id)?;
-        let host = self.projects[i].host.clone();
-        let indices: Vec<usize> = self
-            .projects
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.host == host)
-            .map(|(i, _)| i)
-            .collect();
-        if position >= indices.len() {
-            return Err(ProjectError::Position {
-                position,
-                len: indices.len(),
-            });
-        }
-        let from = indices.iter().position(|&j| j == i).unwrap_or(0);
-        let (first, last) = (indices[0], indices[indices.len() - 1]);
-        let block = &mut self.projects[first..=last];
-        // A host's projects are contiguous, so the block is exactly them.
-        if from < position {
-            block[from..=position].rotate_left(1);
-        } else {
-            block[position..=from].rotate_right(1);
-        }
-        self.renumber();
-        Ok(())
     }
 
     /// Moves a project relative to a sibling anchor on its own host, returning

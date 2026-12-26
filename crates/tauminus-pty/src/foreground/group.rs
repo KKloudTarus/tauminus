@@ -19,17 +19,29 @@
 //! Only they are inspected. The group's leader may be gone while a member
 //! lives on, so no member is skipped for not being the leader.
 //!
+//! PowerShell has no job control: what it runs stays in its own group. When
+//! the shell is `pwsh` and its own group is in front, the members are the
+//! processes in that group below the shell; none is the prompt. A
+//! background job it started is one of them, so an agent beside it cannot
+//! be told apart, as in the Windows walk, and one below the job's host
+//! (`pwsh -s`) is not in front. `Start-ThreadJob` has no host, so an agent
+//! in one reads as in front.
+//!
 //! A member is an agent only by evidence beyond its name: its executable
 //! is where the catalog says a vendor's installer or package puts the
-//! product's native binary, or Node runs a catalog script that is the session. A one-shot
+//! product's native binary, Node runs a catalog script that is the session,
+//! or the process shows what the product's slot names
+//! ([`ProcessEvidence`], #1130): a file of its own it keeps open, or the
+//! script or launcher its Python runs. A one-shot
 //! invocation is another process. Exactly one agent, with every other
 //! member running below it (its tools) or a wrapper it runs below (a shell
 //! script, Node starting Codex), is a [`ForegroundRead::Candidate`]. Any
 //! other member beside it (a pipe, a second agent) makes the read
 //! [`ForegroundRead::OtherProcess`], since which of them the user works in
 //! cannot be told. Once chosen, the agent and the shell are read again: the
-//! agent must still be the same process in the same group, and the shell's
-//! foreground group must not have moved.
+//! agent must still be the same process in the same group (under `pwsh`,
+//! still below the shell), and the shell's foreground group must not have
+//! moved.
 //!
 //! At the prompt, a stopped process in the shell's session, or a verified
 //! agent in one of its background jobs, makes the read
@@ -37,7 +49,8 @@
 //! Ctrl+Z and `bg` leave the agent alive, and only its exit wait or a later
 //! prompt with no such process ends its run.
 //!
-//! Command lines are read only for interpreters and agents, checked here
+//! Command lines are read only for interpreters and agents, and the paths of
+//! open files only for a binary of a product's name; both are checked here
 //! and then dropped: no path, argument or process id leaves this module
 //! except as the opaque [`ProcessIdentity`] of a verified agent.
 
@@ -48,8 +61,8 @@ use tauminus_app::ports::{
     ExitCallback, ExitWatch, ExitWatchError, ForegroundProbe, ForegroundRead, ObserverCapability,
     ProbeRoot, ProcessIdentity, ReadFailure, Unavailable,
 };
-use tauminus_domain::agent_product::evidence;
-use tauminus_domain::agent_product::{AgentProduct, EntryKind, by_entry_point};
+use tauminus_domain::agent_product::evidence::{self, ProcessEvidence};
+use tauminus_domain::agent_product::{AgentProduct, EntryKind, EntryPoint, by_entry_point};
 
 use super::identity::{Kind, Run, agent, launcher, node, observed, verified_read};
 use super::roots::{RootLease, Roots, Shell};
@@ -135,6 +148,9 @@ pub(crate) trait ProcFs: Send + Sync + 'static {
     /// when it cannot be resolved; the path is then read as given.
     fn resolve(&self, pid: u32, path: &str) -> Option<String>;
 
+    /// The files it has open, by path; none is opened or read.
+    fn open_files(&self, pid: u32) -> Result<Vec<String>, Refused>;
+
     /// Registers a one-shot wait for `process` to exit.
     fn watch(
         &self,
@@ -179,13 +195,24 @@ impl<P: ProcFs> GroupProbe<P> {
             // No controlling terminal: nothing can be in front of it.
             return ForegroundRead::Failed(ReadFailure::Identity);
         }
-        if me.foreground == me.group {
-            return self.at_prompt(table, me);
-        }
+        let own = me.foreground == me.group;
         let members: Vec<&Stat> = table
             .on_terminal(me)
             .filter(|p| p.group == me.foreground)
+            // An ended command's orphans stay in the shell's own group.
+            .filter(|p| !own || table.ancestors(p.pid).contains(&me.pid))
             .collect();
+        if own {
+            if members.is_empty() {
+                return self.at_prompt(table, me);
+            }
+            // A shell that cannot be read is no proof of a prompt.
+            match self.is_pwsh(shell.pid) {
+                Err(reason) => return refusal(reason),
+                Ok(false) => return self.at_prompt(table, me),
+                Ok(true) => {}
+            }
+        }
         if members.is_empty() || members.len() > MAX_INSPECTED {
             // The group is being torn down, or too large to tell.
             return ForegroundRead::OtherProcess;
@@ -241,7 +268,9 @@ impl<P: ProcFs> GroupProbe<P> {
             .fs
             .stat(shell.pid)
             .is_ok_and(|now| now.start == shell.created && now.foreground == me.foreground);
-        if !(still && unmoved) {
+        // The members come from one pass: a wrapper that exited since leaves
+        // an orphan in the shell's own group.
+        if !(still && unmoved && (!own || self.is_below(front.pid, shell.pid))) {
             return ForegroundRead::OtherProcess;
         }
         verified_read(product, run, front.identity())
@@ -268,12 +297,40 @@ impl<P: ProcFs> GroupProbe<P> {
         }
     }
 
+    /// Whether `pid` is PowerShell, which runs programs in its own group.
+    fn is_pwsh(&self, pid: u32) -> Result<bool, Refused> {
+        let path = self.fs.executable(pid)?;
+        Ok(path.rsplit('/').next() == Some("pwsh"))
+    }
+
+    /// Whether `pid`'s parents, read now, reach `ancestor`. An unreadable
+    /// parent, a reused id or a chain past the bound is not below it.
+    fn is_below(&self, pid: u32, ancestor: u32) -> bool {
+        let Ok(mut child) = self.fs.stat(pid) else {
+            return false;
+        };
+        for _ in 0..MAX_INSPECTED {
+            let Ok(parent) = self.fs.stat(child.parent) else {
+                return false;
+            };
+            if parent.start > child.start {
+                return false;
+            }
+            if parent.pid == ancestor {
+                return true;
+            }
+            child = parent;
+        }
+        false
+    }
+
     fn kind(&self, pid: u32) -> Result<Kind, Refused> {
         let executable = self.fs.executable(pid)?;
         identify(
             &executable,
             || self.fs.arguments(pid),
             |path| self.fs.resolve(pid, path),
+            || self.fs.open_files(pid),
         )
     }
 }
@@ -364,6 +421,7 @@ fn identify(
     executable: &str,
     arguments: impl FnOnce() -> Result<Vec<String>, Refused>,
     resolve: impl FnOnce(&str) -> Option<String>,
+    open_files: impl FnOnce() -> Result<Vec<String>, Refused>,
 ) -> Result<Kind, Refused> {
     let name = executable.rsplit('/').next().unwrap_or_default();
     // A catalog native entry point: a vendor installer's release or a
@@ -373,9 +431,35 @@ fn identify(
         let arguments = arguments()?;
         return Ok(agent(product, arguments.get(1..).unwrap_or_default()));
     }
+    // A name in a shared folder proves nothing: the product's own file must
+    // be open too.
+    if let Some((product, own)) = processes().find_map(|(product, evidence)| match evidence {
+        ProcessEvidence::OpenFile { image, file } if image == name => Some((product, file)),
+        _ => None,
+    }) {
+        if !open_files()?.iter().any(|file| lies_at(file, own)) {
+            return Ok(Kind::Other);
+        }
+        let arguments = arguments()?;
+        return Ok(agent(product, arguments.get(1..).unwrap_or_default()));
+    }
+    let python = name
+        .strip_prefix("python")
+        .is_some_and(|v| v.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
+    if python {
+        return Ok(python_run(executable, &arguments()?, resolve));
+    }
     Ok(match name {
         // A script the user ran, which an agent may run below.
         "sh" | "bash" | "dash" | "zsh" | "fish" | "ksh" => Kind::Wrapper,
+        // The host of a background job (`pwsh -s`) outlives the prompt.
+        "pwsh" => {
+            if serves(&arguments()?) {
+                Kind::Other
+            } else {
+                Kind::Wrapper
+            }
+        }
         "node" | "nodejs" => {
             let mut arguments = arguments()?;
             let after = arguments.get_mut(1..).unwrap_or_default();
@@ -396,6 +480,65 @@ fn identify(
         _ if launcher(name) => Kind::Wrapper,
         _ => Kind::Other,
     })
+}
+
+/// What Python is with these arguments: a product by its slot's evidence, or
+/// any other script, module or code.
+fn python_run(
+    executable: &str,
+    arguments: &[String],
+    resolve: impl FnOnce(&str) -> Option<String>,
+) -> Kind {
+    let (found, after) = match arguments.get(1..).unwrap_or_default() {
+        [isolated, inline, code, after @ ..] if isolated == "-I" && inline == "-c" => {
+            let found = processes().find(|(_, evidence)| {
+                matches!(evidence, ProcessEvidence::PythonInline { interpreter, line }
+                    if lies_at(executable, interpreter) && code.lines().any(|l| l == *line))
+            });
+            (found, after)
+        }
+        [script, after @ ..] if !script.starts_with('-') => {
+            let Some(real) = resolve(script) else {
+                return Kind::Other;
+            };
+            let found = processes().find(|(_, evidence)| {
+                matches!(evidence, ProcessEvidence::PythonScript(scripts)
+                    if scripts.iter().any(|own| lies_at(&real, own)))
+            });
+            (found, after)
+        }
+        _ => return Kind::Other,
+    };
+    found.map_or(Kind::Other, |(product, _)| agent(product, after))
+}
+
+/// The observed products whose slot says what their Linux process shows.
+fn processes() -> impl Iterator<Item = (AgentProduct, ProcessEvidence)> {
+    evidence::observed().filter_map(|(product, presence)| Some((product, presence.process?)))
+}
+
+/// Whether `path` ends with `pattern`, an [`EntryPoint`] path.
+fn lies_at(path: &str, pattern: &'static str) -> bool {
+    EntryPoint {
+        kind: EntryKind::Native,
+        path: pattern,
+    }
+    .matches(path)
+}
+
+/// Whether `pwsh`'s options, which end at its script or command, start it in
+/// server mode.
+fn serves(arguments: &[String]) -> bool {
+    for argument in arguments.iter().skip(1) {
+        let is = |option: &str| argument.eq_ignore_ascii_case(option);
+        if is("-s") || is("-servermode") {
+            return true;
+        }
+        if !argument.starts_with('-') || is("-c") || is("-command") || is("-f") || is("-file") {
+            return false;
+        }
+    }
+    false
 }
 
 /// Whether `product`'s slot says Node running it retitles itself.

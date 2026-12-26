@@ -126,7 +126,7 @@ fn the_matrix_follows_the_host_family_it_is_asked_for() {
 mod sessions {
     use std::sync::Arc;
 
-    use tauminus_app::agents::{AgentSessions, MAX_ATTACHED};
+    use tauminus_app::agents::AgentSessions;
     use tauminus_app::ports::PaneSignal;
     use tauminus_app::{SessionConfig, SessionManager};
     use tauminus_domain::agent_launch::LaunchToken;
@@ -139,32 +139,24 @@ mod sessions {
     fn key(host: Option<&str>, id: &str) -> AgentKeyView {
         AgentKeyView {
             host_id: host.map(str::to_owned),
-            instance: "tmux:4242:1700000000".into(),
+            instance: format!("plain:{}", LaunchToken::from_bytes([1; 16]).as_str()),
             runtime_id: id.into(),
         }
     }
 
     #[test]
     fn a_key_goes_over_ipc_and_back_whole_and_a_bad_one_is_refused() {
-        for view in [
-            // A row of an agent on its own terminal, and a key an older version kept.
-            AgentKeyView {
-                instance: format!("plain:{}", LaunchToken::from_bytes([1; 16]).as_str()),
-                runtime_id: "pty".into(),
-                host_id: Some("web".into()),
-            },
-            key(None, "$2"),
-        ] {
+        for view in [key(Some("web"), "pty"), key(None, "pty")] {
             let session = SessionKey::try_from(view.clone()).unwrap();
             assert_eq!(AgentKeyView::from(&session), view);
         }
         for bad in [
             AgentKeyView {
                 instance: "screen:1".into(),
-                ..key(None, "$1")
+                ..key(None, "pty")
             },
-            key(None, "has space"),
-            key(Some(""), "$1"),
+            key(None, "$1"),
+            key(Some(""), "pty"),
         ] {
             assert_eq!(
                 SessionKey::try_from(bad).unwrap_err().code,
@@ -312,7 +304,6 @@ mod sessions {
     #[test]
     fn each_failure_has_its_own_code() {
         let cases = [
-            (AgentError::Cap, ErrorCode::LimitReached),
             (AgentError::NotFound, ErrorCode::NotFound),
             (AgentError::Duplicate, ErrorCode::Internal),
             (
@@ -327,11 +318,6 @@ mod sessions {
         for (error, code) in cases {
             assert_eq!(CommandError::from(error).code, code);
         }
-        assert!(
-            CommandError::from(AgentError::Cap)
-                .message
-                .contains(&MAX_ATTACHED.to_string())
-        );
     }
 
     #[test]
@@ -436,7 +422,7 @@ pub(super) mod runtime {
     pub(crate) struct Quiet;
 
     impl OutputSink for Quiet {
-        fn send_output(&self, _batch: Vec<u8>) -> Result<(), SinkClosed> {
+        fn send_output(&self, _: u64, _batch: Vec<u8>) -> Result<(), SinkClosed> {
             Ok(())
         }
         fn send_exit(&self, _code: Option<u32>) {}
@@ -505,7 +491,7 @@ pub(super) mod runtime {
     ) -> Opened {
         // The session pump runs on the app's own runtime.
         let _inside = tauri::async_runtime::handle().inner().enter();
-        let (key, slot) = agents.reserve_plain(host, &token).unwrap();
+        let key = agents.reserve_plain(host, &token);
         let (output, events) = tokio::sync::mpsc::channel(64);
         let (writer, mut input) = tokio::sync::mpsc::channel::<TerminalInput>(8);
         let (observed, received) = std::sync::mpsc::channel();
@@ -548,7 +534,7 @@ pub(super) mod runtime {
             .unwrap();
         agents
             .stream_started(
-                slot,
+                &key,
                 session,
                 &handle,
                 screens,
@@ -759,12 +745,12 @@ pub(super) mod runtime {
         }
     }
 
-    /// The view is gone: the terminal, the process and the row go with it.
+    /// The page is gone, not the agent: its row leaves with its process only.
     #[test]
-    fn a_view_that_refuses_output_removes_the_row_through_the_real_pump() {
+    fn a_view_that_refuses_output_keeps_the_row_until_the_agent_ends() {
         struct Refuses;
         impl OutputSink for Refuses {
-            fn send_output(&self, _batch: Vec<u8>) -> Result<(), SinkClosed> {
+            fn send_output(&self, _: u64, _batch: Vec<u8>) -> Result<(), SinkClosed> {
                 Err(SinkClosed)
             }
             fn send_exit(&self, _code: Option<u32>) {}
@@ -774,11 +760,22 @@ pub(super) mod runtime {
         wait_for(&events, |seen| !seen.is_empty());
         let agent = open_agent(&app, &web(), AgentCli::ClaudeCode, None, Refuses);
         let key = json!(agent.view());
-        agent.shows("hello\r\n");
-        wait_for(&events, |seen| {
+        let removed = |seen: &[Value]| {
             seen.iter()
                 .any(|e| e["kind"] == "removed" && e["key"] == key)
+        };
+        agent.shows("hello\r\n");
+        // A report it prints once nobody looks still reaches its row.
+        agent.shows("\u{1b}]7501;state=idle:app=claude-code\u{1b}\\");
+        wait_for(&events, |seen| {
+            seen.iter().any(|e| e["row"]["activity"] == "idle")
         });
+        assert!(!removed(&events.lock().unwrap()));
+        agent
+            .output
+            .try_send(TerminalEvent::Exited { code: Some(0) })
+            .unwrap();
+        wait_for(&events, |seen| removed(seen));
     }
 
     #[test]
@@ -986,7 +983,7 @@ pub(super) mod runtime {
         assert!(consent.asked.lock().unwrap().is_empty());
         let files = Files::new("agent-device-grant");
         let codex = files.file("codex", "shim\n");
-        let script = files.file("codex.js", "");
+        let program = files.file("codex.exe", NATIVE);
         let mut facts = HostInventory {
             probes: vec![ProbeResult {
                 group: "codex".into(),
@@ -1005,7 +1002,7 @@ pub(super) mod runtime {
                     observed_ms: Some(1),
                 }],
             }],
-            agents: Some(agents_leading(&codex, &script)),
+            agents: Some(agents_leading(&codex, &program)),
             ..HostInventory::default()
         };
         tauri::async_runtime::block_on(inventory.put(&HostRef::Local, &facts, 1)).unwrap();
@@ -1022,7 +1019,7 @@ pub(super) mod runtime {
         assert_eq!(consent.asked.lock().unwrap().len(), 3);
         let moved = files.file("moved-codex", "shim\n");
         facts.probes[0].data[0].path.clone_from(&moved);
-        facts.agents = Some(agents_leading(&moved, &script));
+        facts.agents = Some(agents_leading(&moved, &program));
         tauri::async_runtime::block_on(inventory.put(&HostRef::Local, &facts, 2)).unwrap();
         assert_eq!(read()["selected"], json!([]));
         consent.allow.store(false, Ordering::SeqCst);
@@ -1037,6 +1034,9 @@ pub(super) mod runtime {
     /// Real files for the YOLO tests: a grant binds the stamps of the files
     /// a tool's path leads to (#1136). Removed on drop.
     struct Files(std::path::PathBuf);
+
+    /// What a native program starts with, which a grant needs to see.
+    const NATIVE: &str = if cfg!(windows) { "MZ" } else { "\u{7f}ELF" };
 
     impl Files {
         fn new(name: &str) -> Self {
@@ -1108,7 +1108,7 @@ pub(super) mod runtime {
         agents.installs.clear();
         for found in probes.iter_mut().flat_map(|probe| &mut probe.data) {
             found.path = files.file(&found.name, "shim\n");
-            let target = files.file(&format!("{}.js", found.name), "");
+            let target = files.file(&format!("{}.exe", found.name), NATIVE);
             let mut leading = agents_leading(&found.path, &target);
             agents.installs.append(&mut leading.installs);
         }
@@ -1127,7 +1127,7 @@ pub(super) mod runtime {
         found: &FoundAgent,
     ) -> bool {
         tauri::async_runtime::block_on(async {
-            let binding = policy::binding(facts, found).await;
+            let binding = policy::binding(facts, AgentCli::Codex, found).await;
             policy::granted(store, AgentCli::Codex, found, binding.as_ref()).await
         })
     }
@@ -1136,7 +1136,7 @@ pub(super) mod runtime {
     /// of Codex bound.
     fn spawn_holds(store: &Arc<dyn tauminus_app::state::StateStore>) -> bool {
         tauri::async_runtime::block_on(policy::pinned(store, AgentCli::Codex))
-            .is_some_and(|pinned| pinned.holds())
+            .is_some_and(|pinned| pinned.program().hold().is_some())
     }
 
     /// #1042 W7: a shim that leads to another file at the same path and
@@ -1165,8 +1165,8 @@ pub(super) mod runtime {
         };
         let files = Files::new("agent-yolo-retarget");
         let codex = files.file("codex", "shim\n");
-        let first = files.file("codex-a.js", "");
-        let second = files.file("codex-b.js", "");
+        let first = files.file("codex-a.exe", NATIVE);
+        let second = files.file("codex-b.exe", NATIVE);
         let found = FoundAgent {
             executable: codex.clone(),
             version: Some("0.175.0".into()),
@@ -1203,12 +1203,15 @@ pub(super) mod runtime {
         };
         assert!(!launch_granted(&store, &back, &found));
 
-        // Policies saved before targets, then their files, were recorded
-        // grant nothing.
+        // Policies saved before targets, then their files, then the program
+        // they start were recorded grant nothing, and can be reviewed again.
         for legacy in [
             json!({"revision":5,"enabled":true,"selected":[["codex",codex,"0.175.0"]]}),
             json!({"revision":5,"enabled":true,"selected":[["codex",codex,"0.175.0"]],
                 "targets":{"codex":second}}),
+            json!({"revision":5,"enabled":true,"selected":[["codex",codex,"0.175.0"]],
+                "targets":{"codex":second},
+                "stamps":{"codex":{"entry":"w:1:2:5:3:4","target":"u:1:2:0:3.0:4.0"}}}),
         ] {
             let saved = store.put_setting("agents.yolo.local.v1".into(), legacy.to_string());
             tauri::async_runtime::block_on(saved).unwrap();
@@ -1246,15 +1249,15 @@ pub(super) mod runtime {
             )
         };
         let files = Files::new("agent-yolo-stamps");
-        let codex = files.file("codex", "node codex.js\n");
-        let script = files.file("codex.js", "one\n");
+        let codex = files.file("codex", "codex-native.exe\n");
+        let program = files.file("codex-native.exe", NATIVE);
         let found = FoundAgent {
             executable: codex.clone(),
             version: Some("0.175.0".into()),
         };
         let facts = HostInventory {
             probes: vec![found_probe_at("codex", Some("0.175.0"), &codex)],
-            agents: Some(agents_leading(&codex, &script)),
+            agents: Some(agents_leading(&codex, &program)),
             ..HostInventory::default()
         };
         tauri::async_runtime::block_on(inventory.put(&HostRef::Local, &facts, 1)).unwrap();
@@ -1265,7 +1268,7 @@ pub(super) mod runtime {
         assert_eq!(pinned.unwrap().path(), codex);
 
         // Another file renamed over the target: same path, version and text.
-        files.replace("codex.js");
+        files.replace("codex-native.exe");
         assert!(!launch_granted(&store, &facts, &found));
         assert!(!spawn_holds(&store));
         assert_eq!(read()["selected"], json!([]));
@@ -1275,7 +1278,7 @@ pub(super) mod runtime {
         assert!(spawn_holds(&store));
 
         // The shim rewritten in place to lead elsewhere, before any scan.
-        files.file("codex", "node elsewhere.js\n");
+        files.file("codex", "elsewhere.exe\n");
         assert!(!launch_granted(&store, &facts, &found));
         assert!(!spawn_holds(&store));
         assert_eq!(read()["selected"], json!([]));
@@ -1284,7 +1287,7 @@ pub(super) mod runtime {
         assert!(spawn_holds(&store));
 
         // The target gone: not offered, and no longer granted.
-        std::fs::remove_file(&script).unwrap();
+        std::fs::remove_file(&program).unwrap();
         assert!(!spawn_holds(&store));
         assert_eq!(read()["available"], json!([]));
         assert_eq!(
@@ -1314,9 +1317,9 @@ pub(super) mod runtime {
         let files = Files::new("agent-yolo-entries");
         let cmd = files.file("codex.cmd", "shim\n");
         let ps1 = files.file("codex.ps1", "shim\n");
-        let a = files.file("a.js", "");
-        let b = files.file("b.js", "");
-        let c = files.file("c.js", "");
+        let a = files.file("codex-a.exe", NATIVE);
+        let b = files.file("codex-b.exe", NATIVE);
+        let c = files.file("codex-c.exe", NATIVE);
         let found = FoundAgent {
             executable: cmd.clone(),
             version: Some("0.175.0".into()),
@@ -1491,7 +1494,7 @@ pub(super) mod runtime {
         // So is one whose file the scan read but that cannot be read now
         // (#1136).
         let mut facts = scanned(&files, vec![found_probe("codex", Some("0.179.0"))]);
-        let gone = files.0.join("gone.js").to_str().unwrap().to_owned();
+        let gone = files.0.join("gone.exe").to_str().unwrap().to_owned();
         facts.agents = Some(agents_leading(&facts.probes[0].data[0].path, &gone));
         tauri::async_runtime::block_on(inventory.put(&HostRef::Local, &facts, 20)).unwrap();
         assert_eq!(read()["available"], json!([]));
