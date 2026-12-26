@@ -687,6 +687,10 @@ impl PaneFeed {
                 at,
             };
             self.queue(state, item, at);
+        } else if changed {
+            // That notice may still be held behind a resync.
+            self.resynced(state, at);
+            self.flush(state);
         }
         state.shrink();
         asked

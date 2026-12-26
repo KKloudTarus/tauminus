@@ -468,6 +468,46 @@ fn a_report_with_no_room_waits_without_a_resync() {
     assert_eq!(pane.status().records().drain().len(), 2);
 }
 
+/// The queue was full at the return to the prompt, so the next command's
+/// notice is held behind a resync. Its later reports send both.
+#[test]
+fn a_held_notice_and_its_resync_go_with_a_later_report() {
+    let (_hub, feed, mut queues) = passive(2);
+    let pane = feed
+        .attach(session(1), &SessionMeta::of(SessionKind::Ssh), None)
+        .unwrap();
+    let mut after_output = |bytes: &[u8]| {
+        pane.output(bytes);
+        let mut out = Vec::new();
+        while let Ok(item) = queues.evidence.try_recv() {
+            out.push(match item {
+                Observed::Resync { .. } => "resync",
+                Observed::Status { .. } => "status",
+                Observed::Evidence { .. } | Observed::Cleared { .. } => "other",
+            });
+        }
+        out
+    };
+    pane.submitted_lines(1);
+    // The first notice and what the return clears fill the queue: the return
+    // and the report after it find no room.
+    pane.output(b"\x1b]7501;state=working:app=codex\x07");
+    pane.output(b"\x1b]133;D\x07");
+    assert_eq!(
+        after_output(b"\x1b]7501;state=working:app=codex\x07"),
+        ["status", "other"]
+    );
+    assert_eq!(
+        after_output(b"\x1b]7501;state=blocked:app=codex\x07"),
+        ["resync", "status"]
+    );
+    // One notice is on its way: no more.
+    assert_eq!(
+        after_output(b"\x1b]7501;state=working:app=codex\x07"),
+        [""; 0]
+    );
+}
+
 /// A return to the prompt ends the reports of the command that ran, in
 /// output order: one after it stays.
 #[test]
