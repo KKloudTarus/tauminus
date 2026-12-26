@@ -4581,13 +4581,13 @@ export type VaultStatusSpec = {
 
 /**
  *  The current workspace: its tabs in order, the selected tab, and the tab
- *  selected in each project. At most 64 panes in all, 16 per tab.
+ *  selected in each project. At most 16 panes per tab.
  */
 export type WorkspaceSpec = WorkspaceSpec_Serialize | WorkspaceSpec_Deserialize;
 
 /**
  *  The current workspace: its tabs in order, the selected tab, and the tab
- *  selected in each project. At most 64 panes in all, 16 per tab.
+ *  selected in each project. At most 16 panes per tab.
  */
 export type WorkspaceSpec_Deserialize = {
 	tabs: SavedTabSpec_Deserialize[],
@@ -4597,7 +4597,7 @@ export type WorkspaceSpec_Deserialize = {
 
 /**
  *  The current workspace: its tabs in order, the selected tab, and the tab
- *  selected in each project. At most 64 panes in all, 16 per tab.
+ *  selected in each project. At most 16 panes per tab.
  */
 export type WorkspaceSpec_Serialize = {
 	tabs: SavedTabSpec_Serialize[],
