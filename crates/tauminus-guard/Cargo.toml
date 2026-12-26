@@ -3,9 +3,9 @@
 
 [package]
 name = "tauminus-guard"
-description = "The helper the desktop installs on a host: the agent status journal, supervised Codex and agent run requests (ADR 0045)"
+description = "The helper the desktop installs on a host: the agent status journal, supervised Codex and held sessions (ADR 0045)"
 # A different helper release installs alongside earlier helper binaries.
-version = "0.0.7"
+version = "0.0.8"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -17,7 +17,7 @@ publish.workspace = true
 avt = "=0.19.0"
 serde.workspace = true
 serde_json.workspace = true
-# SHA-256 of a run channel ticket. Already in the tree through the app crate.
+# SHA-256 of helper builds. Already in the tree through the app crate.
 sha2 = { version = "0.11.1", default-features = false }
 tauminus-domain.workspace = true
 

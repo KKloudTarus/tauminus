@@ -118,6 +118,9 @@ export const commands = {
 	 *  app is closed.
 	 */
 	terminalLooks: (looks: TerminalLooks) => __TAURI_INVOKE<void>("terminal_looks", { looks }),
+	commandLineStatus: () => typedError<CommandLineView, CommandError>(__TAURI_INVOKE("command_line_status")),
+	commandLineInstall: () => typedError<CommandLineView, CommandError>(__TAURI_INVOKE("command_line_install")),
+	commandLineRemove: () => typedError<CommandLineView, CommandError>(__TAURI_INVOKE("command_line_remove")),
 	/**  Takes local control of the session if the displayed grant is still current. */
 	sessionTakeControl: (id: SessionHandle, revision: number) => typedError<null, CommandError>(__TAURI_INVOKE("session_take_control", { id, revision })),
 	/**
@@ -1772,6 +1775,12 @@ export type CommandError = {
 	 *  so the pane names the real cause rather than one per code.
 	 */
 	class?: ErrorClassView | null,
+};
+
+export type CommandLineView = {
+	installed: boolean,
+	/**  What may keep the shell from finding an installed command. */
+	warning: string | null,
 };
 
 export type ConflictChoiceSpec = "replace" | "skip" | "keepBoth";

@@ -3,8 +3,12 @@
 
 //! `tauminus-guard`: the helper the desktop installs on a host (ADR 0045).
 //! It writes and streams the hook journal of agent status (ADR 0037),
-//! supervises Codex sessions and carries the agent's run requests.
+//! supervises Codex sessions and keeps terminals (ADR 0053). Installed as
+//! `tauminus`, it is also the command agents call the app with.
 //!
+//! - `ls`, `start`, `wait`, `read`, `send`, `stop`, `guide` and `hook`: the
+//!   agent calls of a terminal (#1187, see `call`). Exit codes 0, 1, 64 and 69;
+//!   `hook` always exits 0 and prints nothing but the app's reply.
 //! - `codex-supervised --codex P [-- ARGS]`: runs Codex behind a private app
 //!   server that releases only human approvals on a verified read-only thread.
 //! - `status`: what the status hook runs on each agent event. It appends one
@@ -12,20 +16,17 @@
 //! - `journal [--generation <n> --offset <n>]`: started by the desktop over
 //!   SSH, streams the journal from the stored position and follows it.
 //! - `version`: prints the helper version and the protocol number.
-//! - `worker-processes PID...`: observes up to 64 Linux worker PIDs for quota recovery.
-//! - An authorized Linux agent uses the installed `tauminus worker <agent> [mode]`
-//!   and `tauminus worktree <name> <setup|skip-setup>` commands.
 //!
 //! No mode prints a caller's command, working directory or frame.
 
+#[cfg(any(unix, windows))]
+mod call;
 #[cfg(any(unix, windows))]
 mod codex;
 #[cfg(unix)]
 mod hold;
 #[cfg(unix)]
 mod journal;
-#[cfg(target_os = "linux")]
-mod run_receiver;
 #[cfg(unix)]
 mod status;
 #[cfg(unix)]
@@ -40,12 +41,12 @@ pub mod windows_image;
 use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use tauminus_domain::agent_journal::{HELPER_PROTOCOL, Position};
 
-/// Exit code of a refused supervised start or run request.
+/// Exit code of a refused supervised start.
 const DENY: u8 = 2;
 /// Exit code of a usage error.
 const USAGE: u8 = 64;
@@ -56,18 +57,11 @@ enum Mode {
         executable: PathBuf,
         args: Vec<OsString>,
     },
-    #[cfg(target_os = "linux")]
-    RunParent {
-        commitment: String,
-        executable: PathBuf,
-        args: Vec<OsString>,
-    },
-    #[cfg(target_os = "linux")]
-    RunReceiver,
-    #[cfg(target_os = "linux")]
-    RunRequest(Vec<u8>),
     #[cfg(unix)]
     Hold(hold::Task),
+    /// A command of the agent calls.
+    #[cfg(any(unix, windows))]
+    Call(call::Command),
     Status,
     /// `from` is the reader's stored position, `None` to read from the start.
     Journal {
@@ -81,39 +75,9 @@ enum Mode {
 fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Mode> {
     let mut args = args.into_iter();
     let mode = args.next()?;
-    #[cfg(target_os = "linux")]
-    match mode.to_str()? {
-        "run-parent" => {
-            let commitment = args.next()?.into_string().ok()?;
-            if args.next()? != "--" {
-                return None;
-            }
-            let executable = PathBuf::from(args.next()?);
-            return Some(Mode::RunParent {
-                commitment,
-                executable,
-                args: args.collect(),
-            });
-        }
-        "run-receiver" => return args.next().is_none().then_some(Mode::RunReceiver),
-        "worker" | "worktree" => {
-            let mut packet = mode.into_string().ok()?;
-            for word in args {
-                let word = word.to_str()?;
-                if word.is_empty()
-                    || word.bytes().any(|b| b.is_ascii_whitespace())
-                    || packet.len().saturating_add(word.len())
-                        >= tauminus_domain::agent_orchestration::request::MAX_RUN_REQUEST
-                {
-                    return None;
-                }
-                packet.push(' ');
-                packet.push_str(word);
-            }
-            tauminus_domain::agent_orchestration::request::RunOperation::parse(packet.as_bytes())?;
-            return Some(Mode::RunRequest(packet.into_bytes()));
-        }
-        _ => {}
+    #[cfg(any(unix, windows))]
+    if let Some(name) = mode.to_str().filter(|name| call::knows(name)) {
+        return Some(Mode::Call(call::parse(name, args)));
     }
     #[cfg(unix)]
     if hold::Task::knows(mode.to_str()?) {
@@ -183,6 +147,15 @@ pub fn main_entry() -> ExitCode {
         );
     }));
     let Some(mode) = parse(std::env::args_os().skip(1)) else {
+        #[cfg(any(unix, windows))]
+        if std::env::args_os().next().is_some_and(|name| {
+            Path::new(&name)
+                .file_stem()
+                .is_some_and(|n| n == "tauminus")
+        }) {
+            say(io::stderr(), format_args!("{}", call::USAGE_ALL));
+            return ExitCode::from(USAGE);
+        }
         say(
             io::stderr(),
             format_args!(
@@ -194,21 +167,8 @@ pub fn main_entry() -> ExitCode {
     run(mode)
 }
 
-#[cfg(target_os = "linux")]
-fn run_exit(success: bool) -> ExitCode {
-    if success {
-        ExitCode::SUCCESS
-    } else {
-        say(
-            io::stderr(),
-            format_args!("The run channel is unavailable or the request was refused."),
-        );
-        ExitCode::from(DENY)
-    }
-}
-
 #[cfg(any(unix, windows))]
-fn run_supervised(executable: &std::path::Path, args: &[OsString]) -> ExitCode {
+fn run_supervised(executable: &Path, args: &[OsString]) -> ExitCode {
     codex::supervised(executable, args).unwrap_or_else(|reason| {
         say(io::stderr(), format_args!("{reason}"));
         ExitCode::from(DENY)
@@ -218,17 +178,8 @@ fn run_supervised(executable: &std::path::Path, args: &[OsString]) -> ExitCode {
 #[cfg(unix)]
 fn run(mode: Mode) -> ExitCode {
     match mode {
-        #[cfg(target_os = "linux")]
-        Mode::RunParent {
-            commitment,
-            executable,
-            args,
-        } => run_exit(run_receiver::parent(&commitment, &executable, &args).is_ok()),
-        #[cfg(target_os = "linux")]
-        Mode::RunReceiver => run_exit(run_receiver::receiver().is_ok()),
-        #[cfg(target_os = "linux")]
-        Mode::RunRequest(packet) => run_receiver::request_exit(&packet),
         Mode::Hold(task) => task.run(),
+        Mode::Call(command) => call::run(command),
         Mode::Version => {
             say(
                 io::stdout(),
@@ -333,6 +284,8 @@ fn run(mode: Mode) -> ExitCode {
             );
             ExitCode::from(1)
         }
+        #[cfg(windows)]
+        Mode::Call(command) => call::run(command),
         // The status hook never fails a CLI, also where it cannot write.
         Mode::Status => ExitCode::SUCCESS,
     }
@@ -440,6 +393,11 @@ mod tests {
             &["version", "--socket", "/s"],
             &["version", "--probe"],
             // The guard modes left the helper with the prod guard (#815).
+            // The Linux run modes left with the agent grants.
+            &["run-parent", "c", "--", "/bin/true"],
+            &["run-receiver"],
+            &["worker", "codex"],
+            &["worktree", "cart", "setup"],
             &["broker", "--socket", "/s"],
             &["check", "--socket", "/s", "--spool", "/p"],
             &["codex", "--codex", "/bin/codex"],
