@@ -57,11 +57,21 @@
 //! switches a mode on again while it is on, as a TUI redrawing does, gives
 //! none. The set is cleared at each command start and prompt return, so a
 //! shell without marks that a CLI left a mode on in gives the next CLI no
-//! edge for that mode. A resync reports this set, never the shell's own
-//! modes.
+//! edge for that mode. A resync for lost evidence reports this set, never the
+//! shell's own modes.
 //!
 //! A lost item is made up for by the next item the session has: a pane
 //! whose only evidence was lost waits for its next line, mark or switch.
+//!
+//! A session its holder kept (ADR 0053) is painted when the app comes back,
+//! or after it missed output. The picture is no new output, but it has the
+//! alternate screen and bracketed paste where they are on, and they replace
+//! what the feed knew ([`PaneFeed::repaint`]). A picture seldom has marks to
+//! say whether the shell is at its prompt. Without any, a mode in it counts as
+//! the running command's: a line editor's own binds nothing, because the
+//! tracker's reads find the shell in front, and a line typed after the picture
+//! outdates it. One typed while it is painted may start a program behind the
+//! modes it shows, so then they count for nothing.
 //!
 //! The scanning runs on the session's pump, as the outputs tap's does: it
 //! reads each byte once, and copying the output to another task would cost
@@ -79,7 +89,7 @@ use tokio::time::Instant;
 
 use super::engine::Evidence;
 use super::{DetectorClaim, ObservationHub, PaneAttach};
-use crate::ports::{ConnectionInstance, PaneBinding, ProbeRoot, RunGeneration};
+use crate::ports::{ConnectionInstance, PaneBinding, ProbeRoot, Repaint, RunGeneration};
 
 /// Evidence items queued for the observer, across every session.
 pub const EVIDENCE_QUEUE: usize = 1024;
@@ -88,7 +98,8 @@ pub const EVIDENCE_QUEUE: usize = 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lifecycle {
     /// The observer owns the pane from `generation`. Its session started
-    /// `at`, with every interactive mode off.
+    /// `at`, with every interactive mode off, or its holder kept it and a
+    /// picture of its modes follows.
     Track {
         session: SessionId,
         root: ProbeRoot,
@@ -108,9 +119,10 @@ pub enum Observed {
         evidence: Evidence,
         at: Instant,
     },
-    /// Evidence for the session was lost to a full queue: drop what the
-    /// pane gathered and start again. `interactive` is whether the running
-    /// command switched a mode on: the shell's own modes never count.
+    /// Evidence for the session was lost to a full queue, or its terminal was
+    /// painted anew: drop what the pane gathered and start again.
+    /// `interactive` is whether the running command switched a mode on. After
+    /// a picture with no marks that may be the shell's own.
     Resync {
         session: SessionId,
         interactive: bool,
@@ -196,6 +208,7 @@ impl Feed {
             session,
             evidence: self.evidence.clone(),
             state: Mutex::new(PaneState::default()),
+            picture: Mutex::new(None),
             paste: Mutex::new(Paste::default()),
         }))
     }
@@ -336,6 +349,9 @@ pub struct PaneFeed {
     session: SessionId,
     evidence: mpsc::Sender<Observed>,
     state: Mutex<PaneState>,
+    /// What the picture being painted has shown so far. It takes the place
+    /// of `state` once it is whole.
+    picture: Mutex<Option<PaneState>>,
     /// Kept apart from `state`: input never waits for an output scan.
     paste: Mutex<Paste>,
 }
@@ -353,6 +369,8 @@ struct PaneState {
     /// No submit or command start since the last prompt return, or since
     /// the session started: a mode switched on now is the shell's own.
     at_prompt: bool,
+    /// A line was submitted since the picture in the making began.
+    typed: bool,
     /// An item was lost; a resync goes before the next.
     lost: bool,
     /// The latest status report that found no room. It is not evidence
@@ -373,6 +391,7 @@ impl Default for PaneState {
             modes: Modes::default(),
             fresh: Modes::default(),
             at_prompt: true,
+            typed: false,
             held: None,
             lost: false,
             found_marks: Vec::new(),
@@ -387,6 +406,60 @@ impl Default for PaneState {
 const KEPT_CAPACITY: usize = 256;
 
 impl PaneState {
+    /// Moves the state past `bytes` and says what they show, in output
+    /// order.
+    fn read(&mut self, bytes: &[u8]) -> Vec<Pending> {
+        self.found_marks.clear();
+        self.found_switches.clear();
+        let _ = self.marks.scan(bytes, &mut self.found_marks);
+        self.switches.scan(bytes, &mut self.found_switches);
+        self.reports.scan(bytes, &mut self.found_reports);
+        if self.found_marks.is_empty()
+            && self.found_switches.is_empty()
+            && self.found_reports.is_empty()
+        {
+            return Vec::new();
+        }
+        // In output order: no two of them end at the same byte.
+        let mut found: Vec<(usize, Found)> = Vec::new();
+        found.extend(self.found_marks.iter().filter_map(|event| match *event {
+            ScanEvent::Mark { mark, end, .. } => Some((end, Found::Mark(mark))),
+            // The mode scanner is the one that reads modes: it also knows
+            // the 47 and 1047 forms, C1 CSI, CAN/SUB and RIS.
+            ScanEvent::AltScreen { .. } => None,
+        }));
+        found.extend(
+            self.found_switches
+                .iter()
+                .map(|&(end, switch)| (end, Found::Switch(switch))),
+        );
+        found.extend(
+            self.found_reports
+                .drain(..)
+                .filter_map(|(end, signal)| match signal {
+                    OscSignal::Status(report) if report.id.is_none() => {
+                        Some((end, Found::Report(report)))
+                    }
+                    _ => None,
+                }),
+        );
+        found.sort_by_key(|&(end, _)| end);
+        let mut batch = Vec::new();
+        for (_, item) in found {
+            match item {
+                Found::Mark(mark) => mark_evidence(self, mark, &mut batch),
+                Found::Switch(switch) => switch_evidence(self, switch, &mut batch),
+                Found::Report(mut report) => {
+                    // No text is kept.
+                    report.question = None;
+                    batch.push(Pending::Report(report));
+                }
+            }
+        }
+        self.shrink();
+        batch
+    }
+
     fn shrink(&mut self) {
         self.found_marks.clear();
         self.found_switches.clear();
@@ -404,56 +477,11 @@ impl PaneFeed {
         let state = &mut *state;
         // A report held for room goes first: it is older than this chunk.
         self.flush(state);
-        state.found_marks.clear();
-        state.found_switches.clear();
-        let _ = state.marks.scan(bytes, &mut state.found_marks);
-        state.switches.scan(bytes, &mut state.found_switches);
-        state.reports.scan(bytes, &mut state.found_reports);
-        if state.found_marks.is_empty()
-            && state.found_switches.is_empty()
-            && state.found_reports.is_empty()
-        {
+        let batch = state.read(bytes);
+        if batch.is_empty() {
             return;
         }
         let at = Instant::now();
-        // In output order: no two of them end at the same byte.
-        let mut found: Vec<(usize, Found)> = Vec::new();
-        found.extend(state.found_marks.iter().filter_map(|event| match *event {
-            ScanEvent::Mark { mark, end, .. } => Some((end, Found::Mark(mark))),
-            // The mode scanner is the one that reads modes: it also knows
-            // the 47 and 1047 forms, C1 CSI, CAN/SUB and RIS.
-            ScanEvent::AltScreen { .. } => None,
-        }));
-        found.extend(
-            state
-                .found_switches
-                .iter()
-                .map(|&(end, switch)| (end, Found::Switch(switch))),
-        );
-        found.extend(
-            state
-                .found_reports
-                .drain(..)
-                .filter_map(|(end, signal)| match signal {
-                    OscSignal::Status(report) if report.id.is_none() => {
-                        Some((end, Found::Report(report)))
-                    }
-                    _ => None,
-                }),
-        );
-        found.sort_by_key(|&(end, _)| end);
-        let mut batch = Vec::new();
-        for (_, item) in found {
-            match item {
-                Found::Mark(mark) => mark_evidence(state, mark, &mut batch),
-                Found::Switch(switch) => switch_evidence(state, switch, &mut batch),
-                Found::Report(mut report) => {
-                    // No text is kept.
-                    report.question = None;
-                    batch.push(Pending::Report(report));
-                }
-            }
-        }
         // Of each kind only the last counts: a flood of marks or reports
         // in one batch is one item each, so no pane fills the shared queue.
         let mut kept: Vec<Pending> = Vec::new();
@@ -475,7 +503,47 @@ impl PaneFeed {
                 }
             }
         }
-        state.shrink();
+    }
+
+    /// The session is painted from what its holder has. Nothing in the
+    /// picture is evidence of its own, but the modes it ends with are on in
+    /// the terminal now, so the observer starts again from them. A picture of
+    /// what the session had already changes nothing. Output from before the
+    /// picture must have come to [`Self::output`] by its end.
+    pub fn repaint(&self, paint: &Repaint) {
+        let mut picture = self.picture.lock().unwrap_or_else(PoisonError::into_inner);
+        match paint {
+            Repaint::Start { .. } => {
+                *picture = Some(PaneState {
+                    at_prompt: false,
+                    ..PaneState::default()
+                });
+                self.lock().typed = false;
+            }
+            // Text above the screen.
+            Repaint::Rows(_) => {}
+            Repaint::Bytes(bytes) => {
+                if let Some(picture) = picture.as_mut() {
+                    picture.read(bytes);
+                }
+            }
+            Repaint::End { same } => {
+                let Some(mut picture) = picture.take().filter(|_| !same) else {
+                    return;
+                };
+                let mut state = self.lock();
+                if state.typed {
+                    picture.at_prompt = false;
+                    picture.fresh = Modes::default();
+                }
+                *state = PaneState {
+                    lost: true,
+                    held: state.held.take(),
+                    ..picture
+                };
+                self.resynced(&mut state, Instant::now());
+            }
+        }
     }
 
     /// How many lines input the session is about to write submits: each CR
@@ -495,6 +563,7 @@ impl PaneFeed {
     pub fn submitted_lines(&self, lines: usize) {
         let mut state = self.lock();
         state.at_prompt = false;
+        state.typed = true;
         let at = Instant::now();
         for _ in 0..lines.min(MAX_SUBMITS) {
             self.send(&mut state, Evidence::Submit, at);

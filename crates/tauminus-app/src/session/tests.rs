@@ -4229,6 +4229,21 @@ async fn an_observed_pane_feeds_the_observer() {
     );
     while input_rx.try_recv().is_ok() {}
 
+    // A picture from the session's holder has the modes that are on.
+    for paint in [
+        Repaint::Start { fresh: true },
+        Repaint::Bytes(b"\x1b[?1049h".to_vec()),
+        Repaint::End { same: false },
+    ] {
+        events_tx.send(TerminalEvent::Repaint(paint)).await.unwrap();
+    }
+    settle().await;
+    assert!(matches!(
+        queues.evidence.try_recv(),
+        Ok(Observed::Resync { session, interactive: true, .. }) if session == id
+    ));
+    assert!(queues.evidence.try_recv().is_err());
+
     drop(events_tx);
     settle().await;
     tokio::time::sleep(Duration::from_millis(50)).await;

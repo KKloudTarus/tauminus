@@ -8,7 +8,7 @@ use tauminus_domain::{HostRef, SessionId, SessionKind, SessionMeta};
 use super::{Feed, FeedQueues, Lifecycle, MAX_SUBMITS, Observed, PaneFeed, Paste};
 use crate::observer::engine::Evidence;
 use crate::observer::{DetectorClaim, ObservationHub, Observations, ObserverMode};
-use crate::ports::{ObserverCapability, ProbeRoot, UnsupportedReason};
+use crate::ports::{ObserverCapability, ProbeRoot, Repaint, UnsupportedReason};
 
 const ROOT: ProbeRoot = ProbeRoot::new(7);
 
@@ -345,6 +345,75 @@ fn a_mode_one_command_left_on_is_fresh_for_the_next() {
         drain(&mut queues),
         [Ok(Evidence::Submit), Ok(Evidence::CommandStart), Ok(FRESH)]
     );
+}
+
+/// The session is painted with `bytes`, as its holder sends them.
+fn paint(pane: &PaneFeed, same: bool, bytes: &[&[u8]]) {
+    pane.repaint(&Repaint::Start { fresh: true });
+    pane.repaint(&Repaint::Rows(b"\x18\x1bcold\r\n".to_vec()));
+    for bytes in bytes {
+        pane.repaint(&Repaint::Bytes(bytes.to_vec()));
+    }
+    pane.repaint(&Repaint::End { same });
+}
+
+#[test]
+fn a_restored_picture_says_which_modes_are_on() {
+    let (_hub, feed, mut queues) = passive(64);
+    // A CLI on the alternate screen, in pieces that split the sequence.
+    let cli = pane(&feed, &mut queues, 1);
+    paint(&cli, false, &[b"\x1b[H\x1b[?10", b"49hhi"]);
+    assert_eq!(drain(&mut queues), [Err(true)], "and no edge of its own");
+    // It goes on: what it has on already is no edge, its end is a return.
+    cli.output(b"\x1b[?1049h\x1b[?1049l\x1b]133;D;0\x07");
+    assert_eq!(drain(&mut queues), [Ok(Evidence::PromptReturn)]);
+
+    // A program that turned nothing on.
+    let quiet = pane(&feed, &mut queues, 2);
+    paint(&quiet, false, &[b"\x1b[H\x1b[?1049h\x1b[?1049lworking"]);
+    assert_eq!(drain(&mut queues), [Err(false)]);
+
+    // All of the output, marks too: only the line editor's mode is on.
+    let prompt = pane(&feed, &mut queues, 3);
+    paint(&prompt, false, &[b"\x1b]133;A\x07$ \x1b[?2004h"]);
+    assert_eq!(drain(&mut queues), [Err(false)]);
+}
+
+/// Enter may start a program behind the modes the picture shows: they are not
+/// its evidence. What it turns on itself still is, and a report that waited
+/// for room is not lost.
+#[test]
+fn a_line_typed_while_the_picture_is_painted_voids_its_modes() {
+    let (_hub, feed, mut queues) = passive(2);
+    let pane = pane(&feed, &mut queues, 1);
+    pane.output(b"\x1b]133;A\x07\x1b[?2004h\x1b[?2004l\x1b[?2004h");
+    pane.submitted_lines(1);
+    pane.output(b"\x1b]7501;status=working\x07");
+    pane.repaint(&Repaint::Start { fresh: true });
+    pane.submitted_lines(1);
+    assert_eq!(drain(&mut queues), [Ok(INHERITED), Ok(Evidence::Submit)]);
+    pane.repaint(&Repaint::Bytes(b"\x1b]133;A\x07$ \x1b[?2004h".to_vec()));
+    pane.repaint(&Repaint::End { same: false });
+    assert_eq!(drain(&mut queues), [Err(false)]);
+    pane.output(b"\x1b[?1049h");
+    assert_eq!(drain(&mut queues), [Ok(FRESH)]);
+    // The next picture starts clean.
+    paint(&pane, false, &[b"\x1b[?1049h"]);
+    assert_eq!(drain(&mut queues), [Err(true)]);
+}
+
+#[test]
+fn a_picture_of_what_the_session_had_changes_nothing() {
+    let (_hub, feed, mut queues) = passive(64);
+    let pane = pane(&feed, &mut queues, 1);
+    pane.output(b"\x1b]133;A\x07$ ");
+    // No picture was announced.
+    pane.repaint(&Repaint::Bytes(b"\x1b[?1049h".to_vec()));
+    pane.repaint(&Repaint::End { same: false });
+    paint(&pane, true, &[b"\x1b[?2004h"]);
+    // The shell is still at its prompt.
+    pane.output(b"\x1b[?2004h");
+    assert_eq!(drain(&mut queues), [Ok(INHERITED)]);
 }
 
 /// Real CLIs, recorded on Windows from the PowerShell prompt they were

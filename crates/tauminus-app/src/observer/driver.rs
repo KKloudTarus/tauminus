@@ -194,7 +194,8 @@ impl Driver {
                 at,
             } => {
                 self.tracker.track(session, root, generation);
-                // A new local session starts with every mode off.
+                // A new local session starts with every mode off. The picture of
+                // a kept one says which are on, and comes as evidence.
                 let at = self.ms(at);
                 self.tracker
                     .evidence(session, Evidence::Attach { interactive: false }, at);

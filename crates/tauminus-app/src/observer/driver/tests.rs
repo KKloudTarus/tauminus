@@ -16,7 +16,7 @@ use crate::observer::fake::{FakeProbe, identity};
 use crate::observer::feed::{Feed, PaneFeed};
 use crate::observer::{ObservationHub, Observations, ObserverMode};
 use crate::ports::{
-    Candidate, CliId, ForegroundProbe, ForegroundRead, ObserverCapability, ProbeRoot,
+    Candidate, CliId, ForegroundProbe, ForegroundRead, ObserverCapability, ProbeRoot, Repaint,
 };
 
 const CLAUDE: u32 = 10;
@@ -92,6 +92,16 @@ impl World {
             .into_iter()
             .find(|row| row.session == SessionId::new(session.into()))
             .map(|row| row.status.activity)
+    }
+
+    /// The CLI the pane has a badge of.
+    fn badge(&self, session: u64) -> Option<String> {
+        self.hub
+            .snapshot()
+            .badges
+            .into_iter()
+            .find(|badge| badge.session == SessionId::new(session.into()))
+            .map(|badge| badge.cli.as_str().to_owned())
     }
 
     /// The CLI the pane shows.
@@ -215,6 +225,68 @@ async fn a_lost_item_resyncs_the_pane_from_its_modes() {
     // Lost: the resync before the next item carries the modes on now, a
     // trusted interactive state, and with the verified identity it binds.
     assert_eq!(run(2).await.as_deref(), Some("claude-code"));
+}
+
+/// The app starts again while a program runs in a shell its holder kept.
+#[tokio::test(start_paused = true)]
+async fn a_cli_that_ran_on_without_the_app_shows_again() {
+    let world = World::new();
+    let restored = |session: u64, picture: &[u8]| {
+        let pane = world.attach(session);
+        for paint in [
+            Repaint::Start { fresh: true },
+            Repaint::Bytes(picture.to_vec()),
+            Repaint::End { same: false },
+        ] {
+            pane.repaint(&paint);
+        }
+        pane
+    };
+    let _cli = restored(1, b"\x1b[?1049h\x1b[?2004h");
+    world.probe.set(root(1), agent("claude-code", CLAUDE));
+    // One that turned no mode on, as `codex exec`: a mark and no row.
+    let _quiet = restored(2, b"working");
+    world.probe.set(root(2), agent("codex", CODEX));
+    // The shell at its prompt, with its line editor's bracketed paste. That
+    // is not the evidence of what is typed there at once, and Enter while the
+    // picture is painted leaves none either.
+    let prompt = restored(3, b"$ \x1b[?2004h");
+    let typed = world.attach(4);
+    typed.repaint(&Repaint::Start { fresh: true });
+    typed.repaint(&Repaint::Bytes(b"$ \x1b[?2004h".to_vec()));
+    typed.submitted_lines(1);
+    typed.repaint(&Repaint::End { same: false });
+    wait(100).await;
+    prompt.submitted_lines(1);
+    for pane in [3, 4] {
+        world.probe.set(root(pane), agent("codex", CODEX));
+    }
+    wait(3000).await;
+    assert_eq!(world.shown(1).as_deref(), Some("claude-code"));
+    assert_eq!([2, 3, 4].map(|pane| world.shown(pane)), [None, None, None]);
+    let badges = [2, 3, 4].map(|pane| world.badge(pane));
+    assert_eq!(badges, [(); 3].map(|()| Some("codex".to_owned())));
+}
+
+/// A session that fell behind is painted anew while its agent runs: the same
+/// row and the same exit wait.
+#[tokio::test(start_paused = true)]
+async fn a_picture_keeps_the_run_it_shows() {
+    let world = World::new();
+    let pane = world.attach(1);
+    starts(&world, &pane, 1, "claude-code", CLAUDE);
+    wait(3000).await;
+    let row = |world: &World| world.hub.snapshot().rows;
+    let before = row(&world);
+    assert_eq!((before.len(), world.probe.waits()), (1, 1));
+    // One picture with its modes, and one that has none.
+    for picture in [b"\x1b[?1049h".as_slice(), b"$ "] {
+        pane.repaint(&Repaint::Start { fresh: false });
+        pane.repaint(&Repaint::Bytes(picture.to_vec()));
+        pane.repaint(&Repaint::End { same: false });
+        wait(3000).await;
+        assert_eq!((row(&world), world.probe.waits()), (before.clone(), 1));
+    }
 }
 
 #[tokio::test(start_paused = true)]

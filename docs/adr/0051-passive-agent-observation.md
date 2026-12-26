@@ -387,6 +387,13 @@ probe (2 s), as a start delayed by a command before it, gets none: the lab
 badged 18 of 18 plain starts of the six CLIs above and none of the 18 starts
 delayed by 2.5 s.
 
+An agent may go on in a kept shell while the app is away (ADR 0053). When the
+app attaches again, the modes in the holder's picture of the terminal are the
+run's interactive evidence. The agent has only the badge, until it next turns a
+mode on, in two cases: it turned on the keyboard protocol alone, which the
+holder does not keep, or a line was entered while the picture was painted or
+before the first read after it.
+
 Two scenarios test a late read: "late read after reset" and "out-of-order
 read". Each slows the read that would confirm the agent under the epic's
 proposed schedule (probes at 150, 550, 1300 and 2000 ms, and its two-sample
