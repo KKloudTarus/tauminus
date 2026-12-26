@@ -811,7 +811,7 @@ impl Holder {
         if let Some(pty) = pty {
             entries.push(Entry::new(
                 pty.fd(),
-                reading == Reading::Now,
+                reading == Reading::Now && pty.waits_for_output(),
                 !self.input.is_empty(),
             ));
         }
@@ -844,7 +844,9 @@ impl Holder {
                 .filter(|&index| entries[index].ready())
                 .map(|index| index - 2)
                 .collect(),
-            program: reading == Reading::Now && entries.get(clients.end).is_some_and(Entry::ready),
+            program: reading == Reading::Now
+                && pty.is_some_and(Pty::waits_for_output)
+                && entries.get(clients.end).is_some_and(Entry::ready),
         }
     }
 
@@ -919,6 +921,10 @@ impl Holder {
                 };
                 let old = std::mem::replace(&mut self.program, Program::Ended(exit));
                 if let Program::Running(pty) = old {
+                    // The console still has to pass on what the program
+                    // wrote, and closing it makes it say when that is all.
+                    #[cfg(windows)]
+                    pty.signal(Act::HangUp);
                     self.program = Program::Draining {
                         pty,
                         exit,
@@ -1158,7 +1164,15 @@ impl Holder {
                 if let Program::Running(pty) = &self.program {
                     match signal {
                         Signal::HangUp => pty.signal(Act::HangUp),
+                        // Windows has nothing but the key, which goes before
+                        // what was typed and is not written yet.
+                        #[cfg(windows)]
+                        Signal::Interrupt | Signal::Terminate => {
+                            self.input.replies.push(char::from(super::pty::INTERRUPT));
+                        }
+                        #[cfg(unix)]
                         Signal::Interrupt => pty.signal_foreground(Act::Interrupt),
+                        #[cfg(unix)]
                         Signal::Terminate => pty.signal_foreground(Act::Terminate),
                         Signal::Kill => pty.signal(Act::Kill),
                     }
@@ -1350,7 +1364,8 @@ impl Holder {
                 self.more = true;
             }
             // The terminal is closed. macOS does that when the program ends,
-            // and from then on calls it readable for ever.
+            // and from then on calls it readable for ever. Windows when its
+            // console closes, and it is not waited on then.
             Ok(0) => {
                 if let Program::Draining { end, .. } = &mut self.program {
                     *end = Instant::now();

@@ -516,7 +516,7 @@ fn launchers<R: tauri::Runtime>(
         Arc::new(move || tauminus_pty::installed_helper(&path, digest, &folder));
     #[cfg(windows)]
     let installed: tauminus_pty::held::HelperPath = {
-        let pinned = OnceLock::new();
+        let pinned = std::sync::Mutex::new(None);
         Arc::new(move || installed_helper(&path, digest, &folder, &pinned))
     };
     let held = tauminus_pty::held::HeldPtyLauncher::new(
@@ -544,35 +544,57 @@ fn launchers<R: tauri::Runtime>(
 /// Windows keeps the file from being replaced: an update of the app writes
 /// its own helper beside it, and the holders of the release before go on.
 ///
-/// Blocks for as long as it takes to read the helper twice.
+/// Blocks for as long as it takes to read the helper twice. One caller at a
+/// time makes the copy: the one pinned refuses to be replaced.
 #[cfg(windows)]
 fn installed_helper(
     source: &Path,
     digest: &str,
     folder: &Path,
-    pinned: &OnceLock<tauminus_guard::windows_image::PinnedImage>,
+    pinned: &std::sync::Mutex<Option<tauminus_guard::windows_image::PinnedImage>>,
 ) -> Option<PathBuf> {
     use tauminus_guard::windows_image::PinnedImage;
     const LIMIT: u64 = tauminus_app::guard_broker::MAX_HELPER_BYTES as u64;
-    if let Some(image) = pinned.get() {
+    let mut pinned = pinned
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(image) = &*pinned {
         return Some(image.path().to_owned());
     }
-    let folder = folder.join(digest.get(..16)?);
-    let copy = folder.join("tauminus-guard.exe");
+    let build = digest.get(..16)?;
+    let own = folder.join(build);
+    let copy = own.join("tauminus-guard.exe");
     let image = PinnedImage::verify(&copy, digest, LIMIT).ok().or_else(|| {
         let from = PinnedImage::verify(source, digest, LIMIT).ok()?;
-        std::fs::create_dir_all(&folder).ok()?;
+        std::fs::create_dir_all(&own).ok()?;
         // A new file, renamed once it is whole.
-        let mut to = tempfile::NamedTempFile::new_in(&folder).ok()?;
+        let mut to = tempfile::NamedTempFile::new_in(&own).ok()?;
         std::io::copy(&mut std::fs::File::open(from.path()).ok()?, &mut to).ok()?;
         to.as_file().sync_all().ok()?;
         to.persist(&copy).ok()?;
         PinnedImage::verify(&copy, digest, LIMIT).ok()
     })?;
     let path = image.path().to_owned();
-    // Another thread may have pinned the same copy meanwhile.
-    let _ = pinned.set(image);
+    *pinned = Some(image);
+    forget_other_builds(folder, build);
     Some(path)
+}
+
+/// Removes the copies of other builds of the helper below `folder`. One that
+/// a holder still runs from is in use, and stays until it is not.
+#[cfg(windows)]
+fn forget_other_builds(folder: &Path, own: &str) {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let build = name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit());
+        if build && name != own && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 /// Tests start no process that outlives them, and leave the keychain alone.
@@ -828,6 +850,29 @@ mod windows_tests {
     use super::*;
 
     #[test]
+    fn terminals_opened_together_share_the_first_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("tauminus-guard.exe");
+        std::fs::write(&source, b"a helper").unwrap();
+        let digest = tauminus_app::ports::sha256_hex(b"a helper");
+        let folder = root.path().join("holder");
+        let pinned = std::sync::Mutex::new(None);
+        let found: Vec<Option<PathBuf>> = std::thread::scope(|scope| {
+            let calls: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| installed_helper(&source, &digest, &folder, &pinned)))
+                .collect();
+            calls.into_iter().map(|call| call.join().unwrap()).collect()
+        });
+        let copy = folder.join(&digest[..16]).join("tauminus-guard.exe");
+        assert!(
+            found
+                .iter()
+                .all(|one| one.as_deref() == Some(copy.as_path())),
+            "{found:?}"
+        );
+    }
+
+    #[test]
     fn the_helper_runs_from_a_pinned_copy_of_its_own_build() {
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join("bundle").join("tauminus-guard.exe");
@@ -835,7 +880,7 @@ mod windows_tests {
         std::fs::write(&source, b"a helper").unwrap();
         let digest = tauminus_app::ports::sha256_hex(b"a helper");
         let folder = root.path().join("holder");
-        let pinned = OnceLock::new();
+        let pinned = std::sync::Mutex::new(None);
         let copy = installed_helper(&source, &digest, &folder, &pinned).unwrap();
         assert_eq!(copy, folder.join(&digest[..16]).join("tauminus-guard.exe"));
         assert_eq!(std::fs::read(&copy).unwrap(), b"a helper");
@@ -848,7 +893,7 @@ mod windows_tests {
         // An update's own app finds it, and the bundle can go.
         drop(pinned);
         std::fs::remove_file(&source).unwrap();
-        let pinned = OnceLock::new();
+        let pinned = std::sync::Mutex::new(None);
         assert_eq!(
             installed_helper(&source, &digest, &folder, &pinned),
             Some(copy.clone())
@@ -857,15 +902,41 @@ mod windows_tests {
         // A broken copy is made again, from a bundle that is right.
         std::fs::write(&copy, b"broken").unwrap();
         std::fs::write(&source, b"a helper").unwrap();
-        let pinned = OnceLock::new();
+        let pinned = std::sync::Mutex::new(None);
         assert_eq!(
             installed_helper(&source, &digest, &folder, &pinned),
             Some(copy.clone())
         );
         assert_eq!(std::fs::read(&copy).unwrap(), b"a helper");
         drop(pinned);
+        // An older build's copy goes, unless a holder runs from it.
+        let older = folder.join("0123456789abcdef");
+        std::fs::create_dir_all(&older).unwrap();
+        std::fs::write(older.join("tauminus-guard.exe"), b"old").unwrap();
+        let busy = folder.join("fedcba9876543210");
+        std::fs::create_dir_all(&busy).unwrap();
+        let running = busy.join("tauminus-guard.exe");
+        std::fs::write(&running, b"old").unwrap();
+        // Open as a running program's file is: it cannot be deleted.
+        let in_use = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            const FILE_SHARE_READ: u32 = 1;
+            std::fs::File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&running)
+                .unwrap()
+        };
+        std::fs::write(folder.join("key"), b"kept").unwrap();
+        let pinned = std::sync::Mutex::new(None);
+        assert_eq!(
+            installed_helper(&source, &digest, &folder, &pinned),
+            Some(copy.clone())
+        );
+        assert!(!older.exists() && running.exists() && folder.join("key").exists());
+        drop((in_use, pinned));
         // Nothing is made from a bundle that is not the build's.
-        let other = OnceLock::new();
+        let other = std::sync::Mutex::new(None);
         let wrong = tauminus_app::ports::sha256_hex(b"something else");
         assert_eq!(installed_helper(&source, &wrong, &folder, &other), None);
     }

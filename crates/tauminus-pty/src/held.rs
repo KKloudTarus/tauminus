@@ -451,12 +451,12 @@ fn argv_of(command: &CommandBuilder, shell: &LocalShell) -> Result<Program, Unhe
         arg0: None,
         cwd: text(&start_folder(command).ok_or_else(not_text)?)?,
         env: command
-            .iter_full_env_as_str()
+            .iter_full_env_as_os()
             // `=C:` and the like are the app's own folder on each drive, which
             // a new shell does not start from. A launch has no such names.
-            .filter(|(name, _)| !name.starts_with('='))
-            .map(|(name, value)| (name.as_bytes().to_vec(), value.as_bytes().to_vec()))
-            .collect(),
+            .filter(|(name, _)| !name.as_encoded_bytes().starts_with(b"="))
+            .map(|(name, value)| Ok((text(name)?, text(value)?)))
+            .collect::<Result<_, _>>()?,
     })
 }
 

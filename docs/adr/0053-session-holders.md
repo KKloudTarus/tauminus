@@ -201,10 +201,13 @@ The holder is the same program with the same files, in
   every process in it when cargo exits, so the sessions of a development build
   end with it and are lost the next time. Started directly, as from the Start
   menu, a build keeps them.
-- The program starts suspended, in a job of its own session that ends every
-  process in it when the holder ends. The holder writes its number down, then
-  lets it run. Whatever ends the holder ends the session: nothing runs that
-  nobody can show, and a session on Windows is never orphaned.
+- The program starts suspended, already in a job of its own session that ends
+  every process in it when the holder ends. The holder writes its number down,
+  then lets it run. Whatever ends the holder ends the session: nothing runs
+  that nobody can show, and a session on Windows is never orphaned.
+- When the program ends, the holder closes the pseudoconsole, which passes on
+  what is still in it and then says it has no more. Output is read until then,
+  for at most 1 s, since the console passes it on in its own time.
 - The holder waits on sockets only, with `WSAPoll`. One thread reads the
   pseudoconsole and one writes to it, each through a pair of sockets in the
   holder's folder, and another waits for the program to end.
@@ -214,9 +217,10 @@ The holder is the same program with the same files, in
 - `hold-stop` asks by setting an event named after the holder's process, which
   only the same user can open, as `SIGTERM` asks on Unix. A holder still there
   5 s later is ended.
-- Ctrl+C is the byte the key types. A hang-up closes the pseudoconsole, which
-  tells its programs to close, and a kill ends the job. Windows cannot signal
-  only what runs in front, so Interrupt and Terminate are both Ctrl+C.
+- Ctrl+C is the byte the key types. Windows cannot signal only what runs in
+  front, so Interrupt and Terminate are both Ctrl+C, which the holder writes
+  before typed input that is still waiting. A hang-up closes the
+  pseudoconsole, which tells its programs to close, and a kill ends the job.
 - Windows has no `exec`, so a running holder cannot become another release. It
   keeps its release until its session ends, and the app is told so when it asks.
   The holders run from a copy of the helper in the app's local data folder, one

@@ -611,3 +611,63 @@ fn the_launcher_is_gone_before_the_holder() {
     client.closed();
     clean(&place, &held);
 }
+
+/// The processor time `pid` has used.
+fn processor_time(pid: u32) -> Duration {
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-Command"])
+        .arg(format!(
+            "[long](Get-Process -Id {pid}).TotalProcessorTime.TotalMilliseconds"
+        ))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let ms: u64 = text.trim().parse().unwrap_or_else(|_| panic!("{out:?}"));
+    Duration::from_millis(ms)
+}
+
+#[test]
+fn a_program_that_outlives_its_console_costs_the_holder_nothing() {
+    let place = Place::new();
+    let system = std::env::var("SystemRoot").unwrap();
+    // Has no console, so it is still there when the console is gone, as a
+    // program that takes its time to end is.
+    let script = place.root.join("wait.vbs");
+    std::fs::write(&script, "WScript.Sleep 100000\r\n").unwrap();
+    let wscript = format!(r"{system}\System32\wscript.exe");
+    let held = place
+        .start(&place.launch(&[&wscript, "//B", "//Nologo", script.to_str().unwrap()]))
+        .unwrap();
+    let (mut client, attached) = held.attach();
+    eventually("the program", || alive(attached.pid).then_some(()));
+    let before = processor_time(held.pid);
+    client.send(&Frame::Kill);
+    // The console closes at once, and the program is ended a second later.
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(alive(attached.pid));
+    let after = processor_time(held.pid);
+    assert!(
+        after.saturating_sub(before) < Duration::from_millis(150),
+        "{before:?} then {after:?}"
+    );
+    client.exit();
+    client.closed();
+    clean(&place, &held);
+    assert!(!alive(attached.pid));
+}
+
+#[test]
+fn ctrl_c_goes_before_what_was_typed() {
+    let place = Place::new();
+    let held = place
+        .start(&place.cmd("echo up & ping -n 1000 127.0.0.1 > nul & echo after & exit 2"))
+        .unwrap();
+    let (mut client, _) = held.attach();
+    client.until("up");
+    // More than the sockets on the way hold, for a program that reads none.
+    for _ in 0..32 {
+        client.type_in(&"x".repeat(4096));
+    }
+    client.send(&Frame::Signal(Signal::Interrupt));
+    client.until("after");
+}

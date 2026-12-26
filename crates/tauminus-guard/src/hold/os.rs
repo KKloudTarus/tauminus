@@ -50,9 +50,11 @@ impl AsSource for Listener {
 pub(super) enum Act {
     /// The terminal is gone.
     HangUp,
-    /// Ctrl+C.
+    /// Ctrl+C. On Windows the holder types it instead.
+    #[cfg(unix)]
     Interrupt,
-    /// Asked to end.
+    /// Asked to end. On Windows that is Ctrl+C too.
+    #[cfg(unix)]
     Terminate,
     /// Ended at once.
     Kill,

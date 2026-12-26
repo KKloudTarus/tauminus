@@ -35,7 +35,7 @@ use windows_sys::Win32::{
     System::{
         Console::{
             COORD, ClosePseudoConsole, CreatePseudoConsole, GetStdHandle, HPCON,
-            ResizePseudoConsole, STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+            ResizePseudoConsole, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
             SetConsoleCtrlHandler, SetStdHandle,
         },
         JobObjects as jobs,
@@ -386,26 +386,28 @@ pub(crate) fn not_inherited(handle: &impl std::os::windows::io::AsRawHandle) -> 
 /// Closes standard input, output and error, and puts `NUL` in their place.
 pub(crate) fn leave_std_handles() -> io::Result<()> {
     let null = File::options().read(true).write(true).open("NUL")?;
+    // Two of them may be one handle, which is closed once.
+    let mut old: Vec<HANDLE> = Vec::with_capacity(3);
     for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-        replace_std(which, &null)?;
+        // SAFETY: reads and sets this process's own standard handle; `null`
+        // is open for as long as this runs.
+        let handle = unsafe {
+            let handle = GetStdHandle(which);
+            if SetStdHandle(which, null.as_raw_handle()) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            handle
+        };
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE && !old.contains(&handle) {
+            old.push(handle);
+        }
+    }
+    for handle in old {
+        // SAFETY: a handle this process owned, which nothing names any more.
+        unsafe { CloseHandle(handle) };
     }
     // The three now refer to it, and it stays open for as long as they do.
     std::mem::forget(null);
-    Ok(())
-}
-
-fn replace_std(which: STD_HANDLE, null: &File) -> io::Result<()> {
-    // SAFETY: GetStdHandle gives the handle this process owns for `which`;
-    // it is closed once nothing names it any more.
-    unsafe {
-        let old = GetStdHandle(which);
-        if SetStdHandle(which, null.as_raw_handle()) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if !old.is_null() && old != INVALID_HANDLE_VALUE {
-            CloseHandle(old);
-        }
-    }
     Ok(())
 }
 
@@ -551,17 +553,6 @@ impl Job {
             }
             Ok(Self(job))
         }
-    }
-
-    pub(crate) fn assign(&self, process: &OwnedHandle) -> io::Result<()> {
-        // SAFETY: both handles are live.
-        if unsafe {
-            jobs::AssignProcessToJobObject(self.0.as_raw_handle(), process.as_raw_handle())
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
     }
 
     /// Ends every process in it.
@@ -729,12 +720,23 @@ fn create(
 }
 
 /// Starts a program attached to `console`, suspended. It inherits nothing.
-pub(crate) fn start_in_console(console: &PseudoConsole, start: &Start<'_>) -> io::Result<Started> {
-    let mut attributes = Attributes::new(1)?;
+pub(crate) fn start_in_console(
+    console: &PseudoConsole,
+    job: &Job,
+    start: &Start<'_>,
+) -> io::Result<Started> {
+    let mut attributes = Attributes::new(2)?;
     attributes.set(
         threads::PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
         console.0 as *const std::ffi::c_void,
         size_of::<HPCON>(),
+    )?;
+    // Born in the job, so no moment is left in which it could outlive this.
+    let jobs = [job.0.as_raw_handle()];
+    attributes.set(
+        threads::PROC_THREAD_ATTRIBUTE_JOB_LIST,
+        jobs.as_ptr(),
+        size_of_val(&jobs),
     )?;
     create(start, &mut attributes, false, None)
 }

@@ -121,7 +121,12 @@ pub(super) fn ready(
     launch: &Launch,
     own: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> Option<Ready> {
-    let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).ok();
+    // Windows would end each at a null character without a word.
+    let text = |bytes: &[u8]| {
+        String::from_utf8(bytes.to_vec())
+            .ok()
+            .filter(|text| !text.contains('\0'))
+    };
     // Names are the same whatever their case.
     let mut env: Vec<(OsString, OsString)> = Vec::new();
     let set = |env: &mut Vec<(OsString, OsString)>, name: OsString, value: OsString| {
@@ -138,7 +143,9 @@ pub(super) fn ready(
         }
     }
     for (name, value) in &launch.env {
-        set(&mut env, text(name)?.into(), text(value)?.into());
+        // What follows a `=` in a name would be read as its value.
+        let name = text(name).filter(|name| !name.is_empty() && !name.contains('='))?;
+        set(&mut env, name.into(), text(value)?.into());
     }
     let of = |name: &str| {
         let found = env.iter().find(|(key, _)| key.eq_ignore_ascii_case(name));
@@ -172,14 +179,20 @@ pub(super) fn ready(
 }
 
 /// The file `name` starts, as a shell would find it: a path from `cwd`, or a
-/// name in a folder of `path`, with or without one of the extensions of
-/// `extensions`. `name` itself when there is none, which then fails to start.
+/// name in a folder of `path`. A name without an extension gets one of
+/// `extensions`, as a script without one beside its `.cmd` is not what runs.
+/// `name` itself when there is none, which then fails to start.
 #[cfg(windows)]
 fn find_program(name: &str, path: Option<&str>, extensions: Option<&str>, cwd: &str) -> String {
     use std::path::Path;
     let extensions = extensions.unwrap_or(".COM;.EXE;.BAT;.CMD");
+    let bare = Path::new(name).extension().is_none();
     let found = |base: &Path| -> Option<String> {
-        let mut tries = vec![base.to_path_buf()];
+        let mut tries = if bare {
+            Vec::new()
+        } else {
+            vec![base.to_path_buf()]
+        };
         for extension in extensions.split(';').filter(|e| e.starts_with('.')) {
             let mut with = base.as_os_str().to_owned();
             with.push(extension);
@@ -193,10 +206,10 @@ fn find_program(name: &str, path: Option<&str>, extensions: Option<&str>, cwd: &
     if name.contains(['\\', '/', ':']) {
         return found(&Path::new(cwd).join(name)).unwrap_or_else(|| name.to_owned());
     }
-    path.unwrap_or_default()
-        .split(';')
-        .filter(|folder| !folder.is_empty())
-        .find_map(|folder| found(&Path::new(folder).join(name)))
+    // As Windows reads it: a folder may be quoted, with `;` in it.
+    std::env::split_paths(path.unwrap_or_default())
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .find_map(|folder| found(&folder.join(name)))
         .unwrap_or_else(|| name.to_owned())
 }
 
@@ -295,6 +308,18 @@ mod windows_tests {
     }
 
     #[test]
+    fn what_windows_would_cut_or_read_otherwise_is_refused() {
+        assert!(ready(&launch(&["cmd.exe", "/c", "echo a\0b"], &[]), []).is_none());
+        assert!(ready(&launch(&["cmd.exe"], &[("X", "a\0PATH=b")]), []).is_none());
+        assert!(ready(&launch(&["cmd.exe"], &[("A=B", "c")]), []).is_none());
+        assert!(ready(&launch(&["cmd.exe"], &[("", "c")]), []).is_none());
+        let mut folder = launch(&["cmd.exe"], &[]);
+        folder.cwd = b"C:\\a\0b".to_vec();
+        assert!(ready(&folder, []).is_none());
+        assert!(ready(&launch(&["cmd.exe"], &[("A", "b=c")]), []).is_some());
+    }
+
+    #[test]
     fn the_launch_says_what_runs_where() {
         let env = [
             ("Path", r"C:\bin"),
@@ -339,6 +364,23 @@ mod windows_tests {
         assert!(find(r"System32\cmd").eq_ignore_ascii_case(&cmd));
         assert_eq!(find("no-such-program"), "no-such-program");
         assert_eq!(find(r"C:\nowhere\a.exe"), r"C:\nowhere\a.exe");
+    }
+
+    #[test]
+    fn a_quoted_folder_and_a_script_beside_its_cmd_are_found_as_cmd_finds_them() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("a;b c");
+        std::fs::create_dir(&folder).unwrap();
+        // What npm puts there: a script for other shells and one for cmd.
+        std::fs::write(folder.join("tool"), "#!/bin/sh").unwrap();
+        std::fs::write(folder.join("tool.cmd"), "@echo off").unwrap();
+        let path = format!(r#"C:\nowhere;"{}""#, folder.display());
+        let found = find_program("tool", Some(&path), Some(".EXE;.CMD"), r"C:\");
+        // Windows reads names in any case.
+        assert!(found.eq_ignore_ascii_case(folder.join("tool.cmd").to_str().unwrap()), "{found}");
+        // A name with an extension is that file.
+        let found = find_program("tool.cmd", Some(&path), Some(".EXE;.CMD"), r"C:\");
+        assert_eq!(found, folder.join("tool.cmd").to_str().unwrap());
     }
 
     #[test]

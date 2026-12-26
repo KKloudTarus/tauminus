@@ -16,14 +16,14 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
 
 use tauminus_domain::TerminalSize;
 use tauminus_domain::hold::{Launch, StartFailure};
 
 use super::account;
-use super::os::{self, Act, AsSource as _, Entry, Source, Stream};
+use super::os::{self, Act, AsSource as _, Source, Stream};
 use super::signals;
 use crate::winsys::{self, Job, Process, PseudoConsole, Start};
 
@@ -34,7 +34,7 @@ pub(super) const CHILD: &str = "hold-child";
 const SESSION: &str = "TAUMINUS_SESSION";
 
 /// What Ctrl+C types.
-const INTERRUPT: u8 = 0x03;
+pub(super) const INTERRUPT: u8 = 0x03;
 
 #[derive(Debug)]
 pub(super) struct Pty {
@@ -45,6 +45,9 @@ pub(super) struct Pty {
     job: Job,
     /// The holder's end of the console.
     near: Stream,
+    /// The console said that nothing more comes. Its end is readable for ever
+    /// then, so it is not waited on.
+    silent: AtomicBool,
     pid: u32,
 }
 
@@ -134,6 +137,7 @@ impl Pty {
         winsys::hear_ctrl_c().map_err(other)?;
         let started = winsys::start_in_console(
             &console,
+            &job,
             &Start {
                 application: Some(&program),
                 command_line: &line,
@@ -148,8 +152,6 @@ impl Pty {
             let _ = process.terminate(1);
             why
         };
-        job.assign(&started.process)
-            .map_err(|_| fail(StartFailure::Other))?;
         let (near, far) = os::pair().map_err(|_| fail(StartFailure::Other))?;
         near.set_nonblocking(true)
             .map_err(|_| fail(StartFailure::Other))?;
@@ -176,6 +178,7 @@ impl Pty {
             process,
             job,
             near,
+            silent: AtomicBool::new(false),
             pid: started.pid,
         })
     }
@@ -202,7 +205,10 @@ impl Pty {
         let mut total = 0;
         while total < buffer.len() {
             match (&self.near).read(&mut buffer[total..]) {
-                Ok(0) => break,
+                Ok(0) => {
+                    self.silent.store(true, Ordering::Relaxed);
+                    break;
+                }
                 Ok(n) => total += n,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) if total > 0 => break,
@@ -225,26 +231,15 @@ impl Pty {
     }
 
     /// Ends the session as `act` asks. A hang-up closes the console, which
-    /// tells its programs to close.
+    /// tells its programs to close. Windows has no way to end only what runs
+    /// in front: the holder types Ctrl+C for that, before other input.
     pub(super) fn signal(&self, act: Act) {
         match act {
             Act::HangUp => self.hang_up(),
-            Act::Interrupt | Act::Terminate => self.signal_foreground(act),
             Act::Kill => {
                 let _ = self.job.terminate(1);
             }
             Act::Continue => {}
-        }
-    }
-
-    /// What a key would do. Windows has no way to end only what runs in front,
-    /// so both are Ctrl+C.
-    pub(super) fn signal_foreground(&self, act: Act) {
-        match act {
-            Act::Interrupt | Act::Terminate => {
-                let _ = (&self.near).write(&[INTERRUPT]);
-            }
-            other => self.signal(other),
         }
     }
 
@@ -257,10 +252,15 @@ impl Pty {
         close(console);
     }
 
-    /// Whether something the program wrote is still to be read.
+    /// Whether what the program writes is still to be waited for.
+    pub(super) fn waits_for_output(&self) -> bool {
+        !self.silent.load(Ordering::Relaxed)
+    }
+
+    /// Whether something the program wrote may still come. The console
+    /// passes it on in its own time, so that is until it says it has no more.
     pub(super) fn has_output(&self) -> bool {
-        let mut one = [Entry::new(self.near.source(), true, false)];
-        os::wait(&mut one, Some(Duration::ZERO)).is_ok_and(|ready| ready > 0) && one[0].ready()
+        self.waits_for_output()
     }
 }
 

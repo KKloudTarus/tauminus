@@ -175,6 +175,13 @@ impl Pty {
     }
 
     /// Reads what the program wrote. `WouldBlock` when there is nothing.
+    /// Whether what the program writes is still to be waited for. Always:
+    /// the end of the terminal is seen by reading it.
+    #[expect(clippy::unused_self, reason = "the same call as on Windows")]
+    pub(super) fn waits_for_output(&self) -> bool {
+        true
+    }
+
     pub(super) fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
         let mut total = 0;
         // macOS gives 1 KiB at a time.

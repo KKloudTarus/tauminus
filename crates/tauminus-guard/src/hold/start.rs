@@ -334,7 +334,20 @@ fn prepare() -> Result<Prepared, String> {
     #[cfg(windows)]
     super::os::pairs_in(&folder);
     #[cfg(windows)]
-    let signals = Signals::new().map_err(failed("signals"))?;
+    let signals = match Signals::new() {
+        Ok(signals) => signals,
+        Err(error) => {
+            // The session is not there: nothing of it stays.
+            let place::Place {
+                files,
+                lock,
+                listener,
+            } = place;
+            drop(listener);
+            files.remove(lock, false);
+            return Err(failed("signals")(error));
+        }
+    };
     let record = Record {
         holder: std::process::id(),
         pid: None,

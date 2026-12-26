@@ -375,6 +375,17 @@ impl CommandBuilder {
         )
     }
 
+    /// Iterate over the whole environment, including what is not Unicode.
+    pub fn iter_full_env_as_os(&self) -> impl Iterator<Item = (&OsStr, &OsStr)> {
+        self.envs.values().map(
+            |EnvEntry {
+                 preferred_key,
+                 value,
+                 ..
+             }| (preferred_key.as_os_str(), value.as_os_str()),
+        )
+    }
+
     pub fn iter_full_env_as_str(&self) -> impl Iterator<Item = (&str, &str)> {
         self.envs.values().filter_map(
             |EnvEntry {
