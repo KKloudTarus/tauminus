@@ -593,3 +593,48 @@ async fn lost_changes_mark_a_gap_in_the_observed_runs_state() {
     };
     assert_eq!(serial, 5);
 }
+
+fn results(
+    changes: &mut crate::observer::ObservationStream,
+) -> Vec<(Activity, Option<TurnResult>)> {
+    let mut seen = Vec::new();
+    while let Some(crate::observer::StreamItem::Change(change)) = changes.try_next() {
+        if let crate::observer::ChangeKind::Upsert(row) = change.kind {
+            seen.push((row.status.activity, row.status.result));
+        }
+    }
+    seen
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_done_printed_before_the_prompt_returns_still_reaches_the_run() {
+    let world = World::new();
+    let pane = world.attach(1);
+    wait(3000).await;
+    starts(&world, &pane, 1, "codex", CODEX);
+    wait(3000).await;
+    pane.output(b"\x1b]7501;state=working:app=codex\x07");
+    wait(10).await;
+    let mut changes = world.hub.subscribe();
+    pane.output(b"\x1b]7501;state=done:app=codex\x07\x1b]133;D;0\x07");
+    wait(10).await;
+    assert_eq!(
+        results(&mut changes),
+        [(Activity::Idle, Some(TurnResult::Completed))]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_done_of_a_command_that_ended_with_no_run_reaches_no_later_run() {
+    let world = World::new();
+    let pane = world.attach(1);
+    wait(3000).await;
+    pane.output(b"\x1b]7501;state=done:app=codex\x07\x1b]133;D;0\x07");
+    wait(3000).await;
+    let mut changes = world.hub.subscribe();
+    starts(&world, &pane, 1, "codex", CODEX);
+    wait(3000).await;
+    let seen = results(&mut changes);
+    assert!(!seen.is_empty(), "the run is found");
+    assert!(seen.iter().all(|(_, result)| result.is_none()), "{seen:?}");
+}

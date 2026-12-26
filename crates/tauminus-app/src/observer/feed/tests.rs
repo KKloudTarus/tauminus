@@ -49,7 +49,7 @@ fn drain(queues: &mut FeedQueues) -> Vec<Result<Evidence, bool>> {
         out.push(match item {
             Observed::Evidence { evidence, .. } => Ok(evidence),
             Observed::Resync { interactive, .. } => Err(interactive),
-            Observed::Status { .. } => continue,
+            Observed::Status { .. } | Observed::Cleared { .. } => continue,
         });
     }
     out
@@ -492,6 +492,7 @@ fn one_chunk_of_every_kind_reads_the_same_split_anywhere() {
                 Observed::Evidence { evidence, .. } => format!("{evidence:?}"),
                 Observed::Resync { interactive, .. } => format!("resync {interactive}"),
                 Observed::Status { .. } => "status".to_owned(),
+                Observed::Cleared { .. } => "cleared".to_owned(),
             });
         }
         out

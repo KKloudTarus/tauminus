@@ -4314,7 +4314,8 @@ async fn an_observed_pane_feeds_the_observer() {
         match &item {
             Observed::Evidence { session, .. }
             | Observed::Resync { session, .. }
-            | Observed::Status { session, .. } => assert_eq!(*session, id),
+            | Observed::Status { session, .. }
+            | Observed::Cleared { session, .. } => assert_eq!(*session, id),
         }
         if let Observed::Evidence { evidence, .. } = item {
             seen.push(evidence);
