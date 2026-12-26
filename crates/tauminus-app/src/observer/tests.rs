@@ -1834,3 +1834,159 @@ fn the_recorded_cli_sequences_leave_the_listed_rows() {
         assert!(!producer.hub.snapshot().rows[0].unseen(), "{cli} viewed");
     }
 }
+
+/// A report as a pane's records give it: of the root record.
+fn said(state: StatusState, app: Option<&str>) -> StatusReport {
+    StatusReport {
+        state,
+        question: None,
+        app: app.map(str::to_owned),
+        id: None,
+    }
+}
+
+fn followed(
+    hub: &ObservationHub,
+    session: u64,
+    generation: RunGeneration,
+    report: &StatusReport,
+    seq: u64,
+) -> Result<RunGeneration, Rejected> {
+    let stamp = Stamp {
+        seq,
+        at: HostTime(seq),
+    };
+    hub.batch(|batch| batch.followed_report(sid(session), generation, report, stamp, false))
+}
+
+#[test]
+fn a_pane_known_by_its_reports_opens_continues_and_replaces_its_run() {
+    let p = FakeProducer::new();
+    let g = p.hub.claim_reports(ssh(1).binding, false).unwrap();
+    // The view keeps the path it had: no process is read.
+    assert_eq!(
+        p.hub.detector(sid(1)),
+        Some(DetectorClaim::Legacy(UnsupportedReason::Remote))
+    );
+    let claude = said(StatusState::Working, Some("claude-code"));
+    // Neither an unknown program nor a nameless report opens a run, and a
+    // `clear` withdraws only what is there.
+    for app in [Some("htop"), None] {
+        let report = said(StatusState::Working, app);
+        assert_eq!(followed(&p.hub, 1, g, &report, 1), Err(Rejected::Unbound));
+    }
+    let clear = said(StatusState::Clear, Some("claude-code"));
+    assert_eq!(followed(&p.hub, 1, g, &clear, 2), Err(Rejected::NoRun));
+    assert_eq!(p.hub.snapshot().rows, []);
+
+    assert_eq!(followed(&p.hub, 1, g, &claude, 3), Ok(g));
+    let first = p.hub.snapshot().rows[0].clone();
+    assert_eq!(first.status.cli.as_str(), "claude-code");
+    assert_eq!(first.status.activity, Activity::Working);
+    assert_eq!(first.status.source, Some(Source::Osc7501));
+
+    let done = said(StatusState::Done, Some("claude-code"));
+    assert_eq!(followed(&p.hub, 1, g, &done, 4), Ok(g));
+    let row = p.hub.snapshot().rows[0].clone();
+    assert_eq!((row.id, row.status.result_serial), (first.id, 1));
+    assert!(row.unseen());
+
+    let nameless = said(StatusState::Clear, None);
+    assert_eq!(followed(&p.hub, 1, g, &nameless, 5), Ok(g));
+    assert_eq!(p.hub.snapshot().rows[0].status.activity, Activity::Unknown);
+    // Another program's `clear` takes nothing back.
+    let other = said(StatusState::Clear, Some("codex"));
+    assert_eq!(followed(&p.hub, 1, g, &other, 6), Err(Rejected::NoRun));
+
+    let codex = said(StatusState::Working, Some("codex"));
+    let next = followed(&p.hub, 1, g, &codex, 7).unwrap();
+    assert_ne!(next, g);
+    let rows = p.hub.snapshot().rows;
+    assert_eq!(rows.len(), 1);
+    assert_ne!(rows[0].id, first.id);
+    assert_eq!(rows[0].status.cli.as_str(), "codex");
+    assert_eq!(rows[0].status.result_serial, 0);
+    assert_eq!(
+        followed(&p.hub, 1, g, &claude, 8),
+        Err(Rejected::StaleGeneration)
+    );
+
+    p.hub.release(sid(1));
+    assert_eq!(p.hub.sizes(), [0; 6]);
+}
+
+#[test]
+fn a_report_only_run_and_a_process_run_never_replace_each_other() {
+    let p = FakeProducer::new();
+    let local_g = p.attach(1);
+    let remote_g = p.hub.claim_reports(ssh(2).binding, false).unwrap();
+    let claude = said(StatusState::Working, Some("claude-code"));
+    // A pane with a probe root takes no report without its process, run or not.
+    assert_eq!(
+        followed(&p.hub, 1, local_g, &claude, 1),
+        Err(Rejected::OtherKind)
+    );
+    p.found(1, local_g, "codex", 10).unwrap();
+    assert_eq!(
+        followed(&p.hub, 1, local_g, &claude, 2),
+        Err(Rejected::OtherKind)
+    );
+    assert_eq!(p.hub.claim_reports(local(1).binding, false), None);
+    assert_eq!(p.hub.snapshot().rows[0].status.cli.as_str(), "codex");
+
+    // A pane without one takes no process.
+    for _ in 0..2 {
+        assert_eq!(p.found(2, remote_g, "codex", 11), Err(Rejected::OtherKind));
+        let badge = p
+            .hub
+            .batch(|b| b.recognize(sid(2), remote_g, CliId::new("codex")));
+        assert_eq!(badge, Err(Rejected::OtherKind));
+        let exit = p.hub.batch(|b| b.exited(sid(2), remote_g, identity(11)));
+        assert_eq!(exit, Err(Rejected::OtherKind));
+        followed(&p.hub, 2, remote_g, &claude, 3).unwrap();
+    }
+    assert_eq!(p.hub.snapshot().rows.len(), 2);
+}
+
+#[test]
+fn a_report_only_claim_follows_the_switch_the_launch_and_the_platform() {
+    let off = ObservationHub::new(ObserverMode::Legacy);
+    assert_eq!(off.claim_reports(ssh(1).binding, false), None);
+    assert_eq!(off.sizes(), [0; 6]);
+
+    let p = FakeProducer::new();
+    assert_eq!(p.hub.claim_reports(ssh(1).binding, true), None);
+    assert_eq!(p.hub.detector(sid(1)), Some(DetectorClaim::Managed));
+
+    let mac = ObservationHub::new(ObserverMode::Passive);
+    let platform = ObserverCapability::Unsupported(UnsupportedReason::Platform);
+    mac.register_backend(HostRef::Local, platform);
+    assert!(mac.claim_reports(local(2).binding, false).is_some());
+    assert_eq!(
+        mac.detector(sid(2)),
+        Some(DetectorClaim::Legacy(UnsupportedReason::Platform))
+    );
+}
+
+#[test]
+fn a_report_only_run_is_stale_while_its_link_is_down_and_a_picture_is_not_news() {
+    let p = FakeProducer::new();
+    let g = p.hub.claim_reports(ssh(1).binding, false).unwrap();
+    let done = said(StatusState::Done, Some("claude-code"));
+    let stamp = Stamp {
+        seq: 1,
+        at: HostTime(1),
+    };
+    p.hub
+        .batch(|b| b.followed_report(sid(1), g, &done, stamp, true))
+        .unwrap();
+    let row = p.hub.snapshot().rows[0].clone();
+    assert_eq!((row.status.result_serial, row.seen_serial), (1, 1));
+    assert!(!row.unseen(), "a holder's picture announces nothing");
+
+    p.hub.batch(|b| b.mark_stale(sid(1), g)).unwrap();
+    assert!(p.hub.snapshot().rows[0].status.stale);
+    p.hub.batch(|b| b.reports_back(sid(1), g)).unwrap();
+    let back = p.hub.snapshot().rows[0].clone();
+    assert_eq!((back.id, back.status.stale), (row.id, false));
+}

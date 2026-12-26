@@ -28,6 +28,16 @@
 //! An observation id is not a managed agent key and grants nothing: a run
 //! supports focus, a seen mark and the explanation of its source only (ADR 0051).
 //!
+//! # Runs known by their reports alone
+//!
+//! A pane whose process cannot be read (SSH, WSL, macOS) is claimed with
+//! [`ObservationHub::claim_reports`]. Its OSC 7501 reports are the only
+//! evidence: one naming a catalog product opens a run
+//! ([`Batch::followed_report`]), the same product continues it and another
+//! replaces it. A pane is one kind for life, so such a run and a run with a
+//! verified process never replace each other. The view is told the legacy
+//! claim, and keeps the path it had.
+//!
 //! # Generations
 //!
 //! Each claimed pane has a generation. The hub allocates a new one, above
@@ -127,6 +137,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use tauminus_domain::agent_product::AgentProduct;
 use tauminus_domain::agent_status::{
     Activity, AgentState, Evidence, InputKind, ScreenReport, Source, Stamp, TurnResult,
     result_unseen,
@@ -402,8 +413,11 @@ pub enum Rejected {
     /// The pane has no run: a report before one is found binds nothing.
     NoRun,
     /// A status report of a child record, or one whose `app` is missing or
-    /// is not the run's product.
+    /// is not the run's product, or, with no run, a catalog product.
     Unbound,
+    /// A report-only change for a pane with a probe root, or a process
+    /// change for one without.
+    OtherKind,
 }
 
 /// What a [`Batch::rebind`] left the pane with.
@@ -443,11 +457,14 @@ struct Pane {
     generation: RunGeneration,
     run: Option<Run>,
     badge: Option<CliId>,
+    /// Claimed with no process to read: its reports alone make its runs.
+    reports: bool,
 }
 
 struct Run {
     id: ObservationId,
-    process: ProcessIdentity,
+    /// `None` for a run known by its reports alone.
+    process: Option<ProcessIdentity>,
     status: RunStatus,
     /// The result serial this device last showed; 0 until it showed one.
     seen: u64,
@@ -524,18 +541,35 @@ impl ObservationHub {
             state.legacy.insert(binding.session, reason);
             return DetectorClaim::Legacy(reason);
         }
-        state.last_generation += 1;
-        let generation = RunGeneration::new(state.last_generation);
-        state.panes.insert(
-            binding.session,
-            Pane {
-                binding,
-                generation,
-                run: None,
-                badge: None,
-            },
-        );
-        DetectorClaim::Observer { generation }
+        DetectorClaim::Observer {
+            generation: state.open_pane(binding, false),
+        }
+    }
+
+    /// Claims a pane whose process cannot be read (#1184): its reports are
+    /// its only evidence. The recorded claim is [`DetectorClaim::Legacy`],
+    /// so the view keeps the path it had. `None` with the switch off, for a
+    /// managed session and for a pane claimed with a probe root.
+    pub fn claim_reports(&self, binding: PaneBinding, managed: bool) -> Option<RunGeneration> {
+        if self.mode == ObserverMode::Legacy {
+            return None;
+        }
+        let mut state = self.lock();
+        let session = binding.session;
+        if state.recorded(session).is_none() {
+            if managed {
+                state.managed.insert(session);
+                return None;
+            }
+            let reason = match state.capability(&binding.host) {
+                ObserverCapability::Unsupported(reason) => reason,
+                ObserverCapability::Supported => UnsupportedReason::Remote,
+            };
+            state.legacy.insert(session, reason);
+            return Some(state.open_pane(binding, true));
+        }
+        let pane = state.panes.get(&session).filter(|pane| pane.reports);
+        pane.map(|pane| pane.generation)
     }
 
     /// The session ended, whatever its claim: forget the claim, the pane's
@@ -613,6 +647,22 @@ impl HubState {
                 HostRef::Local => UnsupportedReason::Platform,
                 HostRef::Saved(_) => UnsupportedReason::Remote,
             }))
+    }
+
+    fn open_pane(&mut self, binding: PaneBinding, reports: bool) -> RunGeneration {
+        self.last_generation += 1;
+        let generation = RunGeneration::new(self.last_generation);
+        self.panes.insert(
+            binding.session,
+            Pane {
+                binding,
+                generation,
+                run: None,
+                badge: None,
+                reports,
+            },
+        );
+        generation
     }
 
     fn recorded(&self, session: SessionId) -> Option<DetectorClaim> {
@@ -712,11 +762,12 @@ impl Batch<'_> {
     ) -> Result<ObservationId, Rejected> {
         let state = &mut *self.state;
         let pane = current(&mut state.panes, &state.managed, session, generation)?;
+        pane.with_process()?;
         if pane.badge.take().is_some() {
             self.badges.insert(session);
         }
         let id = match &mut pane.run {
-            Some(run) if run.process == process => {
+            Some(run) if run.process == Some(process) => {
                 run.status = status;
                 run.id
             }
@@ -726,7 +777,7 @@ impl Batch<'_> {
                 let id = ObservationId(state.last_observation);
                 pane.run = Some(Run {
                     id,
-                    process,
+                    process: Some(process),
                     status,
                     seen: 0,
                     state: None,
@@ -755,6 +806,7 @@ impl Batch<'_> {
     ) -> Result<(), Rejected> {
         let state = &mut *self.state;
         let pane = current(&mut state.panes, &state.managed, session, generation)?;
+        pane.with_process()?;
         if pane.run.is_some() {
             return Err(Rejected::HasRun);
         }
@@ -795,7 +847,7 @@ impl Batch<'_> {
         let state = &mut *self.state;
         let pane = current(&mut state.panes, &state.managed, session, generation)?;
         let run = pane.run.as_mut().ok_or(Rejected::NoRun)?;
-        if run.process != process {
+        if run.process != Some(process) {
             return Err(Rejected::IdentityChanged);
         }
         let release = report.state == StatusState::Clear && report.app.is_none();
@@ -833,7 +885,7 @@ impl Batch<'_> {
         let state = &mut *self.state;
         let pane = current(&mut state.panes, &state.managed, session, generation)?;
         let run = pane.run.as_mut().ok_or(Rejected::NoRun)?;
-        if run.process != process {
+        if run.process != Some(process) {
             return Err(Rejected::IdentityChanged);
         }
         let next = run
@@ -841,6 +893,120 @@ impl Batch<'_> {
             .unwrap_or_else(|| AgentState::discovered(stamp.at))
             .apply(Evidence::Screen(stamp, report));
         Ok(settle(run, next, rule, &mut self.touched))
+    }
+
+    /// Takes a report of a pane claimed with
+    /// [`ObservationHub::claim_reports`]. One whose `app` names a catalog
+    /// product opens a run; the same product continues it, another replaces
+    /// it under a new generation. A `clear` makes the run Unknown and opens
+    /// none. `painted` marks a report out of a holder's picture: a run it
+    /// opens starts with its result seen. Returns the pane's generation.
+    ///
+    /// # Errors
+    /// [`Rejected`] as for [`Batch::report`], [`Rejected::Unbound`] for a
+    /// child record or no catalog product and [`Rejected::NoRun`] for a
+    /// `clear` of no run.
+    pub fn followed_report(
+        &mut self,
+        session: SessionId,
+        generation: RunGeneration,
+        report: &StatusReport,
+        stamp: Stamp,
+        painted: bool,
+    ) -> Result<RunGeneration, Rejected> {
+        let state = &mut *self.state;
+        let pane = current(&mut state.panes, &state.managed, session, generation)?;
+        pane.with_reports()?;
+        if report.id.is_some() {
+            return Err(Rejected::Unbound);
+        }
+        let clear = report.state == StatusState::Clear;
+        let running = pane.run.as_ref().map(|run| run.status.cli.as_str());
+        let same = running.is_some_and(|cli| match report.app.as_deref() {
+            Some(app) => app == cli,
+            None => clear,
+        });
+        let replaces = !same && running.is_some();
+        let mut generation = generation;
+        let opens = if same {
+            None
+        } else {
+            let app = report.app.as_deref().and_then(AgentProduct::from_id);
+            let cli = app.and_then(|product| CliId::new(product.id()));
+            let cli = cli.ok_or(Rejected::Unbound)?;
+            if clear {
+                return Err(Rejected::NoRun);
+            }
+            Some(cli)
+        };
+        if replaces {
+            generation = self.advance(session, generation)?;
+        }
+        let state = &mut *self.state;
+        let pane = current(&mut state.panes, &state.managed, session, generation)?;
+        let opened = opens.is_some();
+        if let Some(cli) = opens {
+            state.last_observation += 1;
+            let id = ObservationId(state.last_observation);
+            pane.run = Some(Run {
+                id,
+                process: None,
+                status: RunStatus::found(cli),
+                seen: 0,
+                state: None,
+            });
+            state.runs.insert(id, session);
+        }
+        let run = pane.run.as_mut().ok_or(Rejected::NoRun)?;
+        let next = run
+            .state
+            .unwrap_or_else(|| AgentState::discovered(stamp.at))
+            .apply(Evidence::Osc7501(stamp, report.state));
+        settle(run, next, None, &mut self.touched);
+        if opened {
+            if painted {
+                run.seen = run.status.result_serial;
+            }
+            self.touched.insert(run.id);
+        }
+        Ok(generation)
+    }
+
+    /// As [`Batch::status_gap`], for a run known by its reports alone.
+    ///
+    /// # Errors
+    /// [`Rejected`] as for [`Batch::followed_report`].
+    pub fn followed_gap(
+        &mut self,
+        session: SessionId,
+        generation: RunGeneration,
+    ) -> Result<(), Rejected> {
+        let state = &mut *self.state;
+        let pane = current(&mut state.panes, &state.managed, session, generation)?;
+        pane.with_reports()?;
+        let run = pane.run.as_mut().ok_or(Rejected::NoRun)?;
+        run.state = run.state.map(|state| state.mark_gap(Source::Osc7501));
+        Ok(())
+    }
+
+    /// The link of a report-only pane is back: its run, if any, is current
+    /// again.
+    ///
+    /// # Errors
+    /// [`Rejected`] as for [`Batch::followed_report`].
+    pub fn reports_back(
+        &mut self,
+        session: SessionId,
+        generation: RunGeneration,
+    ) -> Result<(), Rejected> {
+        let state = &mut *self.state;
+        let pane = current(&mut state.panes, &state.managed, session, generation)?;
+        pane.with_reports()?;
+        if let Some(run) = &mut pane.run {
+            run.status.stale = false;
+            self.touched.insert(run.id);
+        }
+        Ok(())
     }
 
     /// This device showed the result numbered `serial` of run `id`. Only the
@@ -873,7 +1039,7 @@ impl Batch<'_> {
         let state = &mut *self.state;
         let pane = current(&mut state.panes, &state.managed, session, generation)?;
         let run = pane.run.as_mut().ok_or(Rejected::NoRun)?;
-        if run.process != process {
+        if run.process != Some(process) {
             return Err(Rejected::IdentityChanged);
         }
         run.state = run.state.map(|state| state.mark_gap(Source::Osc7501));
@@ -915,7 +1081,7 @@ impl Batch<'_> {
         let state = &mut *self.state;
         let pane = current(&mut state.panes, &state.managed, session, generation)?;
         match &mut pane.run {
-            Some(run) if run.process == process => {
+            Some(run) if run.process == Some(process) => {
                 run.status.stale = false;
                 self.touched.insert(run.id);
                 Ok(())
@@ -965,8 +1131,9 @@ impl Batch<'_> {
     ) -> Result<RunGeneration, Rejected> {
         let state = &mut *self.state;
         let pane = current(&mut state.panes, &state.managed, session, generation)?;
+        pane.with_process()?;
         match &pane.run {
-            Some(run) if run.process == process => self.advance(session, generation),
+            Some(run) if run.process == Some(process) => self.advance(session, generation),
             Some(_) => Err(Rejected::IdentityChanged),
             None => self.advance(session, generation),
         }
@@ -986,8 +1153,9 @@ impl Batch<'_> {
     ///
     /// # Errors
     /// [`Rejected::UnknownSession`], [`Rejected::Managed`],
-    /// [`Rejected::SessionTaken`], [`Rejected::OtherHost`] or
-    /// [`Rejected::Unobservable`]. The attach path then claims `to` instead.
+    /// [`Rejected::SessionTaken`], [`Rejected::OtherHost`],
+    /// [`Rejected::OtherKind`] or [`Rejected::Unobservable`]. The attach path
+    /// then claims `to` instead.
     pub fn rebind(&mut self, session: SessionId, to: PaneAttach) -> Result<Rebound, Rejected> {
         let state = &mut *self.state;
         let PaneAttach {
@@ -1003,12 +1171,9 @@ impl Batch<'_> {
         {
             return Err(Rejected::SessionTaken);
         }
-        let from = &state
-            .panes
-            .get(&session)
-            .ok_or(Rejected::UnknownSession)?
-            .binding;
-        if from.host != to.host {
+        let from = state.panes.get(&session).ok_or(Rejected::UnknownSession)?;
+        from.with_process()?;
+        if from.binding.host != to.host {
             return Err(Rejected::OtherHost);
         }
         if root.is_none() {
@@ -1076,6 +1241,24 @@ impl Batch<'_> {
             self.state.runs.remove(&run.id);
             self.touched.insert(run.id);
         }
+    }
+}
+
+impl Pane {
+    /// For a change that only a pane with a probe root takes.
+    fn with_process(&self) -> Result<(), Rejected> {
+        if self.reports {
+            return Err(Rejected::OtherKind);
+        }
+        Ok(())
+    }
+
+    /// For a change that only a report-only pane takes.
+    fn with_reports(&self) -> Result<(), Rejected> {
+        if self.reports {
+            return Ok(());
+        }
+        Err(Rejected::OtherKind)
     }
 }
 
