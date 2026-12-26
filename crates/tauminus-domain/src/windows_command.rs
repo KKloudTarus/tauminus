@@ -78,51 +78,63 @@ fn quote(arg: &str, line: &mut String) {
 }
 
 /// The line that runs `script` with `args` through cmd.exe, which is the
-/// program to start with it. Nothing in an argument is read by cmd.exe: not
-/// `&`, `|`, `<`, `>` or `^`, and not `%NAME%`. The script sees each argument
-/// in quotes when it has anything but letters, digits and `#$*+-./:?@\_`,
-/// with a `"` in it doubled.
-///
-/// The same as the Rust standard library does for a batch file.
+/// program to start with it: [`batch_arguments`] after `cmd.exe`.
 ///
 /// # Errors
 ///
-/// When an argument has a line break, or the script's name cannot be a file's.
+/// As [`batch_arguments`].
 pub fn batch_command_line<S: AsRef<str>>(script: &str, args: &[S]) -> Result<String, BatchRefused> {
+    Ok(format!("cmd.exe {}", batch_arguments(script, args)?))
+}
+
+/// What cmd.exe is given to run `script` with `args`. Nothing in an argument
+/// or in the script's path is read by cmd.exe: not `&`, `|`, `<`, `>` or
+/// `^`, and not `%NAME%`. The script sees each argument in quotes when it has
+/// anything but letters, digits and `#$*+-./:?@\_`, with a `"` in it doubled.
+///
+/// The same as the Rust standard library does for a batch file
+/// (CVE-2024-24576).
+///
+/// # Errors
+///
+/// When an argument has a line break, or the script's path cannot be a file's.
+pub fn batch_arguments<S: AsRef<str>>(script: &str, args: &[S]) -> Result<String, BatchRefused> {
     if script.contains('"') || script.ends_with('\\') {
         return Err(BatchRefused::ScriptName);
     }
     // Extensions on, which the `%` below needs; delayed expansion off, so
-    // `!` is only a character; no AutoRun commands.
-    let mut line = format!("cmd.exe /e:ON /v:OFF /d /c \"\"{script}\"");
+    // `!` is only a character; no AutoRun commands. `/c` takes off the
+    // quotes around the whole command.
+    let mut line = String::from("/e:ON /v:OFF /d /c \"");
+    batch_word(&mut line, script, true);
     for arg in args {
         let arg = arg.as_ref();
         if arg.contains(['\r', '\n']) {
             return Err(BatchRefused::LineBreak);
         }
         line.push(' ');
-        batch_arg(arg, &mut line);
+        batch_word(&mut line, arg, false);
     }
-    // Closes the quote before the script, which `/c` takes off again.
     line.push('"');
     Ok(line)
 }
 
-/// Writes `arg` for a batch file.
-fn batch_arg(arg: &str, line: &mut String) {
+/// Writes `word` for cmd.exe and a batch file. O(n).
+fn batch_word(line: &mut String, word: &str, always_quote: bool) {
     // Every ASCII symbol is quoted but those known to be harmless. A `\` at
     // the end is quoted too, so a script's `"%~1"` does not end in `\"`.
     const PLAIN: &str = r"#$*+-./:?@\_";
-    let quoted = arg.is_empty()
-        || arg.ends_with('\\')
-        || arg.chars().any(|c| {
+    let quoted = always_quote
+        || word.is_empty()
+        || word.ends_with('\\')
+        || word.chars().any(|c| {
             c.is_control() || (c.is_ascii() && !c.is_ascii_alphanumeric() && !PLAIN.contains(c))
         });
     if quoted {
         line.push('"');
     }
     let mut backslashes = 0;
-    for c in arg.chars() {
+    for c in word.chars() {
         if c == '\\' {
             backslashes += 1;
         } else {
@@ -199,6 +211,33 @@ mod tests {
                 r#"cmd.exe /e:ON /v:OFF /d /c ""C:\npm\claude.cmd" plain "a b" "x"" & calc & """ "#,
                 r#""100%%cd:~,%" "%%cd:~,%PATH%%cd:~,%" "a&b|c<d>e^f" "" "C:\dir\\" "--flag=1"""#,
             )
+        );
+    }
+
+    #[test]
+    fn batch_words_are_quoted_as_the_standard_library_does() {
+        let word = |text: &str| {
+            let mut line = String::new();
+            batch_word(&mut line, text, false);
+            line
+        };
+        assert_eq!(word("--model"), "--model");
+        assert_eq!(word(""), "\"\"");
+        assert_eq!(
+            word("Use 100% of the input"),
+            "\"Use 100%%cd:~,% of the input\""
+        );
+        assert_eq!(word("%PATH%"), "\"%%cd:~,%PATH%%cd:~,%\"");
+        assert_eq!(word("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(word(r"C:\dir\"), r#""C:\dir\\""#);
+        assert_eq!(word("a&b|c<d>e^f!g"), "\"a&b|c<d>e^f!g\"");
+    }
+
+    #[test]
+    fn nothing_in_the_scripts_path_is_read_by_cmd() {
+        assert_eq!(
+            batch_arguments::<&str>(r"C:\a %TEMP% ^b\x.cmd", &[]).unwrap(),
+            r#"/e:ON /v:OFF /d /c ""C:\a %%cd:~,%TEMP%%cd:~,% ^b\x.cmd"""#
         );
     }
 

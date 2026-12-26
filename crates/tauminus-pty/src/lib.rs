@@ -613,26 +613,41 @@ fn check_cmd_working_directory(command: &CommandBuilder) -> Result<(), LaunchErr
     Ok(())
 }
 
-/// Windows runs a batch file through cmd.exe, which reads the command line by
-/// rules of its own: `&` there would start a second command and `%NAME%`
-/// would be replaced. Starts the system's cmd.exe with a line that hands the
-/// script each argument as it is.
+/// Starts the program `command` names as resolved once, so what is checked
+/// here is what starts. Windows runs a batch file through cmd.exe, which
+/// reads the command line by rules of its own: `&` there would start a
+/// second command and `%NAME%` would be replaced. A batch file starts through
+/// the system's cmd.exe with a line that hands it each argument as it is.
 #[cfg(windows)]
 fn quote_for_batch(command: &mut CommandBuilder) -> Result<(), LaunchError> {
+    use std::path::Path;
     use tauminus_domain::windows_command;
     if command.is_default_prog() {
         return Ok(());
     }
-    let script = command.resolved_program();
-    if !windows_command::is_batch(&script.to_string_lossy()) {
+    let program = command.resolved_program();
+    // As Windows reads it: `x.cmd\.` and `x.cmd .` are `x.cmd`.
+    let full = Path::new(&program)
+        .is_absolute()
+        .then(|| std::path::absolute(&program).ok())
+        .flatten();
+    let named = full
+        .as_ref()
+        .map_or(program.as_os_str(), |full| full.as_os_str());
+    if !windows_command::is_batch(&named.to_string_lossy()) {
+        command.launch_as(program, None);
         return Ok(());
     }
     let refused = |source: io::Error| LaunchError::Spawn {
-        program: script.to_string_lossy().into_owned(),
+        program: named.to_string_lossy().into_owned(),
         source,
     };
     let invalid = |why: &str| refused(io::Error::new(io::ErrorKind::InvalidInput, why));
-    let name = script
+    // cmd.exe would look for a name it is given in the folder first.
+    let script = full
+        .as_deref()
+        .filter(|full| full.is_file())
+        .ok_or_else(|| refused(io::ErrorKind::NotFound.into()))?
         .to_str()
         .ok_or_else(|| invalid("a batch file's path is not Unicode"))?;
     let args = command.get_argv()[1..]
@@ -642,10 +657,10 @@ fn quote_for_batch(command: &mut CommandBuilder) -> Result<(), LaunchError> {
                 .ok_or_else(|| invalid("an argument for a batch file is not Unicode"))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let line = windows_command::batch_command_line(name, &args)
+    let line = windows_command::batch_command_line(script, &args)
         .map_err(|why| refused(io::Error::new(io::ErrorKind::InvalidInput, why)))?;
     let cmd = system_cmd().map_err(refused)?;
-    command.launch_as(cmd.into_os_string(), line.into());
+    command.launch_as(cmd.into_os_string(), Some(line.into()));
     Ok(())
 }
 

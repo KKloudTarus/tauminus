@@ -207,10 +207,10 @@ pub struct CommandBuilder {
     #[cfg(unix)]
     pub(crate) umask: Option<libc::mode_t>,
     controlling_tty: bool,
-    /// The program and whole command line to start instead of the ones
-    /// built from `args`.
+    /// The program to start instead of the one `args` names, and the whole
+    /// command line instead of the one built from `args`.
     #[cfg(windows)]
-    launch: Option<(OsString, OsString)>,
+    launch: Option<(OsString, Option<OsString>)>,
 }
 
 impl CommandBuilder {
@@ -692,15 +692,15 @@ impl CommandBuilder {
         }
     }
 
-    /// Starts `program` with `command_line` as it is, for a caller that
-    /// quotes for a program that does not split its line as the C runtime
-    /// does.
-    pub fn launch_as(&mut self, program: OsString, command_line: OsString) {
+    /// Starts `program`, the one the caller resolved, and with
+    /// `command_line` as it is when given: for a program that does not split
+    /// its line as the C runtime does.
+    pub fn launch_as(&mut self, program: OsString, command_line: Option<OsString>) {
         self.launch = Some((program, command_line));
     }
 
     pub(crate) fn cmdline(&self) -> anyhow::Result<(Vec<u16>, Vec<u16>)> {
-        if let Some((program, line)) = &self.launch {
+        if let Some((program, Some(line))) = &self.launch {
             let wide = |text: &OsStr| -> anyhow::Result<Vec<u16>> {
                 let mut wide: Vec<u16> = text.encode_wide().collect();
                 anyhow::ensure!(!wide.contains(&0), "invalid encoding for {:?}", text);
@@ -711,7 +711,10 @@ impl CommandBuilder {
         }
         let mut cmdline = Vec::<u16>::new();
 
-        let exe: OsString = self.resolved_program();
+        let exe: OsString = match &self.launch {
+            Some((program, _)) => program.clone(),
+            None => self.resolved_program(),
+        };
 
         Self::append_quoted(&exe, &mut cmdline);
 

@@ -689,30 +689,47 @@ const BATCH_SEEN: &str = r#"[plain "a b" "x"" & echo pwned>pwned.txt & """ "100%
 #[test]
 fn a_batch_file_gets_its_arguments_as_they_are() {
     let place = Place::new();
-    let script = place.root.join("show args.cmd");
+    // cmd.exe would read `%TEMP%` in the script's own path too.
+    let script = place.root.join("show %TEMP% args.cmd");
     std::fs::write(&script, "@echo off\r\n>\"%~dp0seen.txt\" echo [%*]\r\n").unwrap();
-    let mut argv = vec![script.to_str().unwrap()];
-    argv.extend(BATCH_ARGS);
-    let held = place.start(&place.launch(&argv)).unwrap();
-    let (mut client, attached) = held.attach();
-    assert_eq!(attached.failure, None);
-    assert_eq!(client.exit().code, Some(0));
-    client.send(&Frame::ExitAck);
-    client.closed();
-    clean(&place, &held);
-    let seen = std::fs::read_to_string(place.root.join("seen.txt")).unwrap();
-    assert_eq!(seen.trim_end(), BATCH_SEEN);
-    assert!(
-        !place.root.join("pwned.txt").exists(),
-        "a second command ran"
-    );
-
-    // cmd.exe would end the command at a line break.
     let script = script.to_str().unwrap();
-    let held = place.start(&place.launch(&[script, "one\ntwo"])).unwrap();
-    let (mut client, attached) = held.attach();
-    assert_eq!(attached.failure, Some(StartFailure::Other));
-    client.send(&Frame::ExitAck);
-    client.closed();
-    clean(&place, &held);
+    let seen = place.root.join("seen.txt");
+    // Windows reads `x.cmd\.` as `x.cmd`, and runs it as one.
+    for program in [script.to_owned(), format!(r"{script}\.")] {
+        let mut argv = vec![program.as_str()];
+        argv.extend(BATCH_ARGS);
+        let held = place.start(&place.launch(&argv)).unwrap();
+        let (mut client, attached) = held.attach();
+        assert_eq!(attached.failure, None);
+        assert_eq!(client.exit().code, Some(0));
+        client.send(&Frame::ExitAck);
+        client.closed();
+        clean(&place, &held);
+        assert_eq!(
+            std::fs::read_to_string(&seen).unwrap().trim_end(),
+            BATCH_SEEN
+        );
+        std::fs::remove_file(&seen).unwrap();
+        assert!(
+            !place.root.join("pwned.txt").exists(),
+            "a second command ran"
+        );
+    }
+
+    // cmd.exe would end the command at a line break, and would find a bare
+    // name in the launch's folder first.
+    std::fs::write(place.root.join("here.cmd"), "@echo pwned>pwned.txt\r\n").unwrap();
+    let cases = [
+        (vec![script, "one\ntwo"], StartFailure::Other),
+        (vec!["here.cmd"], StartFailure::NotFound),
+    ];
+    for (argv, failure) in cases {
+        let held = place.start(&place.launch(&argv)).unwrap();
+        let (mut client, attached) = held.attach();
+        assert_eq!(attached.failure, Some(failure));
+        client.send(&Frame::ExitAck);
+        client.closed();
+        clean(&place, &held);
+    }
+    assert!(!place.root.join("pwned.txt").exists());
 }

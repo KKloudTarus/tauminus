@@ -1245,28 +1245,43 @@ mod windows {
         ];
         const SEEN: &str = r#"[plain "a b" "x"" & echo pwned>pwned.txt & """ "100%" "%PATH%" "a&b|c<d>e^f" "bang!" "" "--flag=1"]"#;
         let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("show args.cmd");
+        // cmd.exe would read `%TEMP%` in the script's own path too.
+        let script = dir.path().join("show %TEMP% args.cmd");
         std::fs::write(&script, "@echo off\r\n>\"%~dp0seen.txt\" echo [%*]\r\n").unwrap();
-        let mut spec = shell(script.to_str().unwrap(), ARGS);
-        spec.cwd = Some(dir.path().to_owned());
-        let mut handle = NativePtyLauncher
-            .launch(&spec, TerminalSize::default())
-            .unwrap();
-        let (_, code) = collect_answering_cursor_queries(&mut handle).await;
-        assert_eq!(code, Some(0));
-        let seen = std::fs::read_to_string(dir.path().join("seen.txt")).unwrap();
-        assert_eq!(seen.trim_end(), SEEN);
-        assert!(
-            !dir.path().join("pwned.txt").exists(),
-            "a second command ran"
-        );
+        let script = script.to_str().unwrap();
+        // Windows reads `x.cmd\.` as `x.cmd`, and runs it as one.
+        for program in [script.to_owned(), format!(r"{script}\.")] {
+            let mut spec = shell(&program, ARGS);
+            spec.cwd = Some(dir.path().to_owned());
+            let mut handle = NativePtyLauncher
+                .launch(&spec, TerminalSize::default())
+                .unwrap();
+            let (_, code) = collect_answering_cursor_queries(&mut handle).await;
+            assert_eq!(code, Some(0));
+            let seen = std::fs::read_to_string(dir.path().join("seen.txt")).unwrap();
+            assert_eq!(seen.trim_end(), SEEN);
+            std::fs::remove_file(dir.path().join("seen.txt")).unwrap();
+            assert!(
+                !dir.path().join("pwned.txt").exists(),
+                "a second command ran"
+            );
+        }
 
         // cmd.exe would end the command at a line break.
-        let spec = shell(script.to_str().unwrap(), &["one\ntwo"]);
+        let spec = shell(script, &["one\ntwo"]);
         assert!(matches!(
             NativePtyLauncher.launch(&spec, TerminalSize::default()),
             Err(LaunchError::Spawn { .. })
         ));
+        // cmd.exe would find a bare name in the project's folder first.
+        std::fs::write(dir.path().join("here.cmd"), "@echo pwned>pwned.txt\r\n").unwrap();
+        let mut spec = shell("here.cmd", &[]);
+        spec.cwd = Some(dir.path().to_owned());
+        assert!(matches!(
+            NativePtyLauncher.launch(&spec, TerminalSize::default()),
+            Err(LaunchError::Spawn { .. })
+        ));
+        assert!(!dir.path().join("pwned.txt").exists());
     }
 
     #[tokio::test]

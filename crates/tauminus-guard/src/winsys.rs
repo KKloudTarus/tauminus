@@ -842,7 +842,6 @@ impl Event {
     }
 }
 
-/// Sets `SystemRoot` when the caller cleared it, as the app does. Without it
 /// The system's own cmd.exe, which runs batch files. Not `ComSpec`, which
 /// names whatever the environment says.
 pub(crate) fn system_cmd() -> io::Result<std::path::PathBuf> {
@@ -858,6 +857,7 @@ pub(crate) fn system_cmd() -> io::Result<std::path::PathBuf> {
     Ok(std::path::PathBuf::from(std::ffi::OsString::from_wide(folder)).join("cmd.exe"))
 }
 
+/// Sets `SystemRoot` when the caller cleared it, as the app does. Without it
 /// Windows sockets do not start, and every socket call fails.
 ///
 /// Call it first, while this is the only thread.
