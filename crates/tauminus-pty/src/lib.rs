@@ -69,9 +69,10 @@ const INPUT_QUEUE: usize = 64;
 /// After the shell exits, how long the waiter lets the reader drain output
 /// still in the PTY before reporting the exit.
 const EXIT_DRAIN: Duration = Duration::from_millis(200);
-/// Files the app must still be able to open for a new terminal to start.
+/// Files the app must still be able to open for a new terminal to start. A
+/// full tab of terminals can start at once, and each needs a few on the way.
 #[cfg(unix)]
-const FREE_FILES: usize = 16;
+const FREE_FILES: u64 = 64;
 
 pub use file_stamp::{HeldFile, hold_file};
 pub use integration::ShellIntegration;
@@ -143,12 +144,16 @@ impl PtyLauncher for IntegratedPtyLauncher {
 /// terminal goes with it.
 #[cfg(unix)]
 fn leave_files_free() -> io::Result<()> {
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
-    (0..FREE_FILES)
-        .map(|_| std::fs::File::open("/dev/null"))
-        .collect::<io::Result<Vec<_>>>()
-        .map(drop)
+    use nix::sys::resource::{Resource::RLIMIT_NOFILE, getrlimit};
+    let (limit, _) = getrlimit(RLIMIT_NOFILE)?;
+    // Without this folder the OS alone decides, when the terminal starts.
+    let Ok(open) = std::fs::read_dir("/dev/fd") else {
+        return Ok(());
+    };
+    if open.count() as u64 + FREE_FILES > limit {
+        return Err(nix::errno::Errno::EMFILE.into());
+    }
+    Ok(())
 }
 
 /// Starts `command`, which runs `shell`, on a new PTY.

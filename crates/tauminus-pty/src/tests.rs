@@ -188,10 +188,12 @@ fn missing_program_fails_to_launch() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_refused_pty_releases_descriptors_and_the_next_shell_keeps_its_limit() {
+    use std::os::fd::AsRawFd as _;
+
     // Run with a private limit so other tests can still open files.
     if std::env::var_os("TAUMINUS_TEST_LOW_NOFILE").is_none() {
         let status = tokio::process::Command::new("/bin/sh")
-            .args(["-c", r#"ulimit -n 32 && exec "$@" "#, "sh"])
+            .args(["-c", r#"ulimit -n 128 && exec "$@" "#, "sh"])
             .arg(std::env::current_exe().unwrap())
             .arg("a_refused_pty_releases_descriptors_and_the_next_shell_keeps_its_limit")
             .env("TAUMINUS_TEST_LOW_NOFILE", "1")
@@ -201,24 +203,21 @@ async fn a_refused_pty_releases_descriptors_and_the_next_shell_keeps_its_limit()
         assert!(status.success());
         return;
     }
-    child_file_limit(16, 32);
-    let open = || {
-        NativePtyLauncher.launch(
-            &shell("/bin/sh", &["-c", "ulimit -n"]),
-            TerminalSize::default(),
-        )
-    };
-    let mut files: Vec<_> = (0..32)
+    child_file_limit(16, 128);
+    let mut files: Vec<_> = (0..128)
         .map_while(|_| std::fs::File::open("/dev/null").ok())
         .collect();
+    // A program would inherit this one. The shell must not.
+    files.pop();
+    let inherited = nix::unistd::dup(files[0].as_raw_fd()).unwrap();
+    let script = format!("ulimit -n; [ -e /dev/fd/{inherited} ] && echo inherited; exit 0");
+    let open =
+        || NativePtyLauncher.launch(&shell("/bin/sh", &["-c", &script]), TerminalSize::default());
+    assert!(open().is_err());
+    files.truncate(files.len() - 64);
     let error = open().unwrap_err();
     assert!(error.to_string().contains("os error 24"), "{error}");
-    // Space for a terminal, but not for the files the window needs beside it.
-    files.truncate(files.len() - 8);
-    assert!(open().is_err());
-    // The refused one gave all of them back.
-    files.extend((0..8).map(|_| std::fs::File::open("/dev/null").unwrap()));
-    drop(files);
+    files.pop();
     let mut stream = open().unwrap();
     let (out, status) = collect_until_exit(&mut stream.events).await;
     assert_eq!(status, Some(0));
