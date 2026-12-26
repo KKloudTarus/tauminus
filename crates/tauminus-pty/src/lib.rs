@@ -69,6 +69,9 @@ const INPUT_QUEUE: usize = 64;
 /// After the shell exits, how long the waiter lets the reader drain output
 /// still in the PTY before reporting the exit.
 const EXIT_DRAIN: Duration = Duration::from_millis(200);
+/// Files the app must still be able to open for a new terminal to start.
+#[cfg(unix)]
+const FREE_FILES: usize = 16;
 
 pub use file_stamp::{HeldFile, hold_file};
 pub use integration::ShellIntegration;
@@ -135,6 +138,19 @@ impl PtyLauncher for IntegratedPtyLauncher {
     }
 }
 
+/// Refuses a new terminal while the app can still open the files its window
+/// needs to draw. At the limit itself the web view can end, and every open
+/// terminal goes with it.
+#[cfg(unix)]
+fn leave_files_free() -> io::Result<()> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    (0..FREE_FILES)
+        .map(|_| std::fs::File::open("/dev/null"))
+        .collect::<io::Result<Vec<_>>>()
+        .map(drop)
+}
+
 /// Starts `command`, which runs `shell`, on a new PTY.
 fn spawn(
     command: CommandBuilder,
@@ -145,6 +161,8 @@ fn spawn(
     check_cmd_working_directory(&command)?;
     #[cfg(windows)]
     let_programs_take_ctrl_c();
+    #[cfg(unix)]
+    leave_files_free()?;
     let program = command.get_argv().first().map_or_else(
         || "default shell".to_owned(),
         |p| p.to_string_lossy().into_owned(),

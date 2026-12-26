@@ -212,13 +212,12 @@ async fn a_refused_pty_releases_descriptors_and_the_next_shell_keeps_its_limit()
         .map_while(|_| std::fs::File::open("/dev/null").ok())
         .collect();
     let error = open().unwrap_err();
-    assert!(error.to_string().contains("openpty"), "{error}");
-    // Leave space for the pair, but not for the reader clone.
-    files.truncate(files.len() - 2);
+    assert!(error.to_string().contains("os error 24"), "{error}");
+    // Space for a terminal, but not for the files the window needs beside it.
+    files.truncate(files.len() - 8);
     assert!(open().is_err());
-    let pair = std::fs::File::open("/dev/null").unwrap();
-    drop(pair.try_clone().unwrap());
-    drop(pair);
+    // The refused one gave all of them back.
+    files.extend((0..8).map(|_| std::fs::File::open("/dev/null").unwrap()));
     drop(files);
     let mut stream = open().unwrap();
     let (out, status) = collect_until_exit(&mut stream.events).await;

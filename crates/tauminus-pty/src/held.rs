@@ -225,6 +225,7 @@ impl HeldPtyLauncher {
         let not = |why: String| Unheld::Plain(why);
         let helper =
             (self.holders.helper)().ok_or_else(|| not("this build has no helper".into()))?;
+        crate::leave_files_free().map_err(|error| Unheld::Failed(error.into()))?;
         let id = HeldId::from_bytes(id.get().to_be_bytes());
         let session = self.session(id, Some(size)).map_err(not)?;
         let argv = argv_of(command, shell).map_err(Unheld::Failed)?;
