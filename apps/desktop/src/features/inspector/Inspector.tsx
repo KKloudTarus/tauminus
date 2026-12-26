@@ -41,6 +41,7 @@ import { vsCodeMark } from "@/design/brand.ts";
 import { ProjectDialog } from "@/features/hosts/ProjectDialog.tsx";
 import { PromptDialog } from "@/features/ssh/PromptDialog.tsx";
 import type { PromptKind, AnswerSpec } from "@/ipc/index.ts";
+import type { PromptHandler } from "@/ipc/sessions.ts";
 import { FOLDER_READ_ONLY } from "@/ipc/inspector.ts";
 import type { Workbench } from "@/app/workbench.ts";
 import type { ProjectView } from "@/ipc/projects.ts";
@@ -308,12 +309,12 @@ export function Inspector({
   const [prompt, setPrompt] = useState<OpenPrompt>();
   const promptRef = useRef<OpenPrompt>(undefined);
   const promptId = useRef(0);
-  const onScreen = useRef(false);
+  const onScreen = useRef<object | undefined>(undefined);
   useLayoutEffect(() => {
     if (!active) return undefined;
-    onScreen.current = true;
+    onScreen.current = {};
     return () => {
-      onScreen.current = false;
+      onScreen.current = undefined;
       promptRef.current?.answer({ kind: "cancel" });
     };
   }, [active]);
@@ -351,6 +352,16 @@ export function Inspector({
     [],
   );
   const section = useRef<HTMLElement>(null);
+  // Ports can remount while a newly saved rule's context is verified. Its
+  // questions belong to this Inspector, but only to this time it is open:
+  // reopening must not revive a late question from a cancelled start.
+  const beginSignIn = useCallback((): PromptHandler => {
+    const screen = onScreen.current;
+    return (question, withdrawn) =>
+      screen && onScreen.current === screen
+        ? ask(question, withdrawn)
+        : Promise.resolve({ kind: "cancel" });
+  }, [ask]);
   // Project root from a folder outside the project removes that pane, so
   // focus goes to the project's root row, or to its selected tab when that
   // pane shows Changes or Ports and has no root row.
@@ -396,6 +407,7 @@ export function Inspector({
               visible={active && !folderTree}
               {...(folderTree && active && { shelved: backToProject })}
               ask={ask}
+              beginSignIn={beginSignIn}
               refreshContext={() => setContextTick((t) => t + 1)}
               followFolder={followed}
               rootHeld={rootHeld}
@@ -419,6 +431,7 @@ export function Inspector({
                 shell={shell}
                 visible={active}
                 ask={ask}
+                beginSignIn={beginSignIn}
                 refreshContext={() => setContextTick((t) => t + 1)}
                 rootHeld={false}
                 holdRoot={folderToProject}
@@ -463,6 +476,7 @@ function TreePane({
   onProjectRoot,
   portsTree,
   ask,
+  beginSignIn,
   rootHeld,
   holdRoot,
 }: {
@@ -487,6 +501,7 @@ function TreePane({
   portsTree?: ProjectTree | undefined;
   /** Asks a sign-in question from Reconnect in the Inspector's one dialog. */
   ask: (question: PromptKind, withdrawn?: AbortSignal) => Promise<AnswerSpec>;
+  beginSignIn: () => PromptHandler;
   phone?: PhonePanel | undefined;
   screenTab?: "files" | "changes" | undefined;
   onOpenFile?: () => void;
@@ -1299,7 +1314,14 @@ function TreePane({
         )}
         {state.notice && <output className="inspector-note">{state.notice}</output>}
         {tab === "ports" ? (
-          visible && <ProjectPorts shell={shell} tree={portsTree ?? tree} scan={portScan} />
+          visible && (
+            <ProjectPorts
+              shell={shell}
+              tree={portsTree ?? tree}
+              scan={portScan}
+              beginSignIn={beginSignIn}
+            />
+          )
         ) : tab === "changes" && gitClient ? (
           visible && (
             <ChangesPanel

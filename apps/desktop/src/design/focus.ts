@@ -140,6 +140,7 @@ function captureOpener(): HTMLElement | null {
 export function ReturnFocus({ panel }: { panel: RefObject<HTMLElement | null> }): null {
   const root = useRef<HTMLElement>(null);
   const held = useRef(false);
+  const firstOpener = useRef<HTMLElement | null | undefined>(undefined);
   // Read while the panel is still in the document: removing it drops focus.
   useLayoutEffect(
     () => () => {
@@ -153,7 +154,10 @@ export function ReturnFocus({ panel }: { panel: RefObject<HTMLElement | null> })
     root.current = panel.current;
     // Read here, not while rendering: a panel this one replaces has given its
     // focus back by now, so the opener is never a field that is gone.
-    const opener = captureOpener();
+    // StrictMode replays this effect after the panel's fields take focus.
+    // Keep the first opener, including when there was none.
+    if (firstOpener.current === undefined) firstOpener.current = captureOpener();
+    const opener = firstOpener.current;
     return () => {
       if (!held.current || !focusFellBack()) return;
       if (opener && shown(opener)) opener.focus();

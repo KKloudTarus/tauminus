@@ -8,7 +8,7 @@ import { SessionCommandError, type SessionClient, type SessionEvents } from "@/i
 import { afterEach, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 import { page, userEvent } from "vitest/browser";
-import { Activity, act, type ReactNode, useState } from "react";
+import { Activity, act, type ReactNode, StrictMode, useState } from "react";
 import { Workbench } from "@/app/workbench.ts";
 import { HostToolsDialog } from "@/features/hosts/HostToolsDialog.tsx";
 import { fakeSessions } from "@/ipc/fake.ts";
@@ -20,7 +20,7 @@ import { FakeGitClient } from "@/ipc/fake-git.ts";
 import { FakeProjectFilesClient } from "@/ipc/fake-project-files.ts";
 import type { ProjectView } from "@/ipc/projects.ts";
 import type { InspectorClient, BranchSnapshot, ListeningService } from "@/ipc/inspector.ts";
-import type { AnswerSpec, PromptKind } from "@/ipc/index.ts";
+import type { AnswerSpec, ForwardsClient, PromptKind } from "@/ipc/index.ts";
 import type { ConnectionView, HostLinkClient, LinkView } from "@/ipc/host-links.ts";
 import { readOnlyFolder } from "@/ipc/inspector.ts";
 import { EditorPane } from "@/features/editor/EditorPane.tsx";
@@ -52,7 +52,10 @@ const shells: Workbench[] = [];
 afterEach(() => {
   for (const shell of shells.splice(0)) shell.dispose();
 });
-async function fixture({ sessions = fakeSessions }: { sessions?: SessionClient } = {}) {
+async function fixture({
+  sessions = fakeSessions,
+  forwards = fakeForwards((_host, rule) => rule),
+}: { sessions?: SessionClient; forwards?: ForwardsClient } = {}) {
   const files = new FakeProjectFilesClient();
   await files.create("p", "src", "dir");
   await files.create("p", "src/a.txt", "file");
@@ -88,7 +91,7 @@ async function fixture({ sessions = fakeSessions }: { sessions?: SessionClient }
     sessions,
     hosts: fakeHosts(),
     vault: fakeVault(),
-    forwards: fakeForwards((_host, rule) => rule),
+    forwards,
     userAgent: "test",
     storage: localStorage,
     root: document.documentElement,
@@ -4867,6 +4870,108 @@ it("closes the sign-in dialog when the question is withdrawn, and cancels a newe
 });
 
 type Ask = (question: PromptKind, withdrawn?: AbortSignal) => Promise<AnswerSpec>;
+
+it("keeps a new tunnel's Password visible through verification after saving its rule", async () => {
+  let answer: AnswerSpec | undefined;
+  const forwards = fakeForwards((_host, rule) => rule);
+  vi.spyOn(forwards, "start").mockImplementation(async (_host, _rule, ask) => {
+    answer = await ask({ kind: "password", endpoint: "me@dev" });
+    return 4300;
+  });
+  const f = await fixture({ forwards });
+  f.client.scanPorts = async () => [{ address: "127.0.0.1", port: 4300, process: "web" }];
+  await f.shell.hosts.saveHost({ id: "dev", label: "Dev", address: "dev.test" });
+  const view = await render(
+    <div style={{ height: 500, width: 340 }}>
+      <Inspector {...f} project={{ ...project, host: "dev" }} visible />
+    </div>,
+  );
+  await view.getByRole("tab", { name: "Ports", exact: true }).click();
+  await view.getByRole("button", { name: "Scan ports", exact: true }).click();
+  await view.getByRole("button", { name: "Forward", exact: true }).click();
+  await expect
+    .element(page.getByRole("dialog").getByLabelText("Password", { exact: true }))
+    .toHaveFocus();
+  await page.getByRole("dialog").getByLabelText("Password", { exact: true }).fill("new password");
+  await page.getByRole("dialog").getByRole("button", { name: "Continue" }).click();
+  await expect.poll(() => answer).toEqual({ kind: "secret", value: "new password" });
+  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+});
+
+it.each([false, true])(
+  "cancels a Ports start on hide, including a late Password=%s",
+  async (late) => {
+    const inner = fakeForwards((_host, rule) => rule);
+    const replies: AnswerSpec[] = [];
+    let started = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const forwards: ForwardsClient = {
+      ...inner,
+      start: async (host, rule, ask) => {
+        if (rule === "unrelated") return inner.start(host, rule, ask);
+        started += 1;
+        if (late && started === 1) await gate;
+        const reply = await ask({ kind: "password", endpoint: "me@dev" });
+        replies.push(reply);
+        if (reply.kind === "cancel") {
+          throw new SessionCommandError({ code: "cancelled", message: "cancelled" });
+        }
+        return inner.start(host, rule, ask);
+      },
+    };
+    const f = await fixture({ forwards });
+    await f.shell.hosts.saveHost({
+      id: "dev",
+      label: "Dev",
+      address: "dev.test",
+      forwards: [
+        {
+          id: "web",
+          project: project.id,
+          label: "Web",
+          kind: "local",
+          bind: "loopback",
+          port: 4300,
+          toHost: "localhost",
+          toPort: 3000,
+        },
+      ],
+    });
+    await f.shell.forwards!.start("dev", "unrelated");
+    const shown = (visible: boolean) => (
+      <div style={{ height: 500, width: 340 }}>
+        <Inspector {...f} project={{ ...project, host: "dev" }} visible={visible} />
+      </div>
+    );
+    const view = await render(shown(true));
+    await view.getByRole("tab", { name: "Ports", exact: true }).click();
+    const start = view.getByRole("button", { name: "Start", exact: true });
+    await start.click();
+    await vi.waitFor(() => expect(started).toBe(1));
+    await expect
+      .poll(
+        () => page.getByRole("dialog").getByLabelText("Password", { exact: true }).query() !== null,
+      )
+      .toBe(!late);
+    await view.rerender(shown(false));
+    await view.rerender(shown(true));
+    release();
+    await expect.poll(() => replies).toEqual([{ kind: "cancel" }]);
+    await expect.poll(() => f.shell.forwards!.isStarting("dev", "web")).toBe(false);
+    expect(f.shell.forwards!.isRunning("dev", "unrelated")).toBe(true);
+    expect(f.shell.forwards!.getSnapshot().prompt).toBeUndefined();
+    await start.click();
+    await expect
+      .element(page.getByRole("dialog").getByLabelText("Password", { exact: true }))
+      .toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    await expect.poll(() => replies).toEqual([{ kind: "cancel" }, { kind: "cancel" }]);
+  },
+);
+
 /** A saved host's Reconnect is pressed; `ask` raises the backend's questions. */
 async function signIn(wrap = (inspector: ReactNode) => inspector) {
   const f = await fixture();
@@ -4887,7 +4992,11 @@ async function signIn(wrap = (inspector: ReactNode) => inspector) {
   );
   const inspector = <Inspector {...f} project={remote} visible />;
   const view = await render(shown(inspector));
-  await view.getByRole("button", { name: "Reconnect" }).click();
+  const reconnect = view.getByRole("button", { name: "Reconnect" });
+  await expect.element(reconnect).toBeVisible();
+  const opener = reconnect.element();
+  if (opener instanceof HTMLElement) opener.focus();
+  await userEvent.keyboard("{Enter}");
   await vi.waitFor(() => expect(asked).toBeDefined());
   const ask = (question: PromptKind, withdrawn?: AbortSignal) => {
     let answer!: Promise<AnswerSpec>;
@@ -4961,6 +5070,22 @@ it("starts a question that follows a withdrawn one with empty fields", async () 
   await dialog.getByRole("button", { name: "Continue" }).click();
   await expect(second).resolves.toEqual({ kind: "responses", values: ["fresh"] });
 });
+
+it.each([false, true])(
+  "returns keyboard focus after Password with StrictMode=%s",
+  async (strict) => {
+    const { view, ask } = await signIn((inspector) =>
+      strict ? <StrictMode>{inspector}</StrictMode> : inspector,
+    );
+    const answer = ask({ kind: "password", endpoint: "me@saved" });
+    await expect
+      .element(page.getByRole("dialog").getByLabelText("Password", { exact: true }))
+      .toHaveFocus();
+    await userEvent.keyboard("{Escape}");
+    await expect(answer).resolves.toEqual({ kind: "cancel" });
+    await expect.element(view.getByRole("button", { name: "Reconnect" })).toHaveFocus();
+  },
+);
 
 it.each(["Escape", "Cancel", "Continue"])(
   "gives focus back to Reconnect after %s, also after a second factor",
