@@ -39,6 +39,7 @@ import type {
   TextClipboard,
   VaultClient,
   SettingsClient,
+  TerminalLooks,
 } from "@/ipc/index.ts";
 import type { ProjectAgentTarget } from "@/features/inspector/diff-note-delivery.ts";
 import type { Keymap } from "@/features/keymap/keymap.ts";
@@ -72,7 +73,7 @@ export interface SnippetTarget {
   pane: PaneId;
   host: string | null;
   label: string;
-  session: number | undefined;
+  session: string | undefined;
 }
 
 export interface WindowState {
@@ -95,8 +96,6 @@ export interface WindowState {
     | undefined;
   /** The saved host whose delete question is open (spec 4.1-R6). */
   deletingHost?: string | undefined;
-  /** The guard helper dialog, on this saved host: Install helper or Update helper. */
-  guardHelper?: string | undefined;
   workspaceAction?: WorkspaceAction | undefined;
   restorePath?: { project: ProjectView; pane: PaneId } | undefined;
   needsInputOpen: boolean;
@@ -235,6 +234,8 @@ export interface WorkbenchOptions {
   preflight?: PreflightClient | undefined;
   dependencies?: HostDependenciesClient | undefined;
   sessions: SessionClient;
+  /** Hears the terminals' colours, at the start and at every change. */
+  terminalLooks?: ((looks: TerminalLooks) => Promise<void>) | undefined;
   hosts: HostsClient;
   hostLinks?: HostLinkClient;
   /** The agent sessions store's client; without it the Agents region is hidden. */

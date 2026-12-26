@@ -20,13 +20,15 @@ each release changes.
 - **Terminal.** Local shells, SSH, Telnet, serial and Mosh. Shell integration
   for bash, zsh, fish and PowerShell marks each command with its exit status
   and run time. Command and file suggestions, recordings, triggers and
-  highlight rules.
+  highlight rules. On macOS and Linux, terminals and agents keep running when
+  the app quits, crashes or updates
+  ([ADR 0053](docs/adr/0053-session-holders.md)).
 - **Hosts and SSH.** Add a host step by step with connection checks, or import
   from SSH config, PuTTY, MobaXterm, SecureCRT, CSV or a cloud. Keys,
   certificates, agents, FIDO2, ProxyJump, ProxyCommand and proxies. After a
-  network drop Tauminus reconnects and opens a new shell. An SSH terminal or
-  remote agent ends with its connection
-  ([ADR 0052](docs/adr/0052-remove-tmux-and-herdr.md)).
+  network drop Tauminus reconnects. With the guard helper on the host, the same
+  shell or agent goes on; without it, a new shell opens
+  ([ADR 0053](docs/adr/0053-session-holders.md)).
 - **Agents.** Start Claude Code, Codex, OpenCode, Gemini CLI or a command you
   set up, on this computer or on a saved SSH host. One Agents list shows each
   session's status and the evidence for it. Task worktrees come with a review
@@ -38,9 +40,9 @@ each release changes.
   device, and command history is encrypted. Sync is end-to-end encrypted
   through a folder, a git remote or S3-compatible storage you choose.
 
-Agents on a saved SSH host always run in supervised mode: the agent asks before
-each action its CLI holds for approval. Full access is available on This
-computer only, after a confirmation in a system dialog.
+When you open an agent on a saved SSH host, the CLI decides when to ask
+for approval. Full access (YOLO) is available only on This computer.
+You must confirm the selected tools in a system dialog.
 
 A host tagged `prod` shows a Production mark. The command guard that checked
 commands on production hosts is not part of v0.1.0; it returns with

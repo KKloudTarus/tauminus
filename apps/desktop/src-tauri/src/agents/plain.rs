@@ -8,8 +8,13 @@ use serde::Serialize;
 use specta::Type;
 use tauminus_agents::{LaunchPlan, LaunchRequest, Launcher};
 use tauminus_app::agents::{AgentError, StartRequest};
-use tauminus_app::{LocalShells, PlainStaging, SessionManager};
-use tauminus_domain::{HostRef, LocalShell, OsFamily, SessionKind, SessionMeta, TerminalSize};
+use tauminus_app::held_host::{HostAgent, HostShells};
+use tauminus_app::ports::{HeldAgent, HeldNote};
+use tauminus_app::{KeptAgent, LocalShells, PlainStaging, SessionManager};
+use tauminus_domain::agent_launch::AgentMode;
+use tauminus_domain::{
+    HostRef, LocalShell, OsFamily, SessionId, SessionKind, SessionMeta, TerminalSize,
+};
 use tauri::ipc::Channel;
 use tauri::{Manager as _, State};
 
@@ -30,10 +35,10 @@ pub(crate) struct PlainAgentOpened {
 
 /// What starts the agent: a local process with the pipe its script takes a
 /// stop on, if any, or the exec request of a saved host with the launch data
-/// it reads, when that goes first.
+/// it reads, when that goes first, and the same launch for a holder there.
 enum Start {
     Local(LocalShell, Option<String>),
-    Remote(String, Option<PlainStaging>),
+    Remote(String, Option<PlainStaging>, Option<HostAgent>),
 }
 
 fn launch_error(error: impl std::fmt::Display) -> CommandError {
@@ -64,21 +69,30 @@ fn posix_command(plan: &LaunchPlan, folder: Option<&str>) -> String {
     format!("sh -c 'eval \"$(printf %b \"$1\")\"' sh '{bytes}'")
 }
 
-/// What starts `plan` on `host`, with every size limit checked. O(n) in the
-/// plan.
+/// What starts `plan` on `host`, with every size limit checked. `direct`
+/// starts a native program on This computer itself, with no script in
+/// between, so it is loaded once the start returns (#1144). O(n) in the plan.
 fn start_of(
     plan: LaunchPlan,
     host: &HostRef,
     family: OsFamily,
     folder: Option<&str>,
+    direct: bool,
 ) -> Result<Start, CommandError> {
     let HostRef::Local = host else {
         return Ok(if family == OsFamily::Windows {
             let (command, staging) =
                 windows::remote_launch(&plan, folder, &windows::launch_pipe())?;
-            Start::Remote(command, Some(staging))
+            Start::Remote(command, Some(staging), None)
         } else {
-            Start::Remote(posix_command(&plan, folder), None)
+            let command = posix_command(&plan, folder);
+            let env = plan.env.into_iter();
+            let agent = HostAgent {
+                argv: plan.argv,
+                env: env.map(|(name, value)| (name.to_owned(), value)).collect(),
+                folder: folder.map(ToOwned::to_owned),
+            };
+            Start::Remote(command, None, Some(agent))
         });
     };
     let mut env: Vec<_> = plan
@@ -89,7 +103,12 @@ fn start_of(
     env.push(("SSH_AUTH_SOCK".into(), String::new()));
     env.push(("SSH_AGENT_PID".into(), String::new()));
     let mut stop = None;
-    let mut argv = if family == OsFamily::Windows {
+    let mut argv = if family == OsFamily::Windows && direct {
+        // As the script sets it: cmd.exe, when the agent runs it, does not
+        // look for a program in the project folder first.
+        env.push(("NoDefaultCurrentDirectoryInExePath".into(), "1".into()));
+        plan.argv.into_iter()
+    } else if family == OsFamily::Windows {
         // The words travel in the environment, so the command line holds
         // only the fixed script whatever their size.
         env.extend(windows::local_env(&plan, folder)?);
@@ -136,12 +155,14 @@ impl Start {
     async fn open(
         self,
         shells: &LocalShells,
+        hosts: Option<&HostShells>,
         preflight: &crate::preflight::PreflightState,
         host: &HostRef,
         link: Option<&tauminus_app::ports::AgentLink>,
         checkout: Option<tauminus_app::ports::TaskAgentPin>,
         yolo: Option<super::policy::Pinned>,
         size: TerminalSize,
+        (id, note): (SessionId, HeldNote),
     ) -> Result<(tauminus_app::ports::TerminalStream, SessionMeta), CommandError> {
         if link.is_some_and(tauminus_app::ports::AgentLink::retired) {
             return Err(launch_error("the saved host link was removed"));
@@ -170,18 +191,37 @@ impl Start {
                     // The files the YOLO grant bound, read once more on this
                     // thread right before the spawn: one replaced or
                     // rewritten since the launch check refuses it (#1136).
-                    if yolo.as_ref().is_some_and(|pinned| !pinned.holds()) {
-                        return Err(unverified_elevation());
-                    }
+                    // They stay open until the program has loaded, and on
+                    // Windows nothing can swap them meanwhile (#1144).
+                    let held = match &yolo {
+                        Some(pinned) => {
+                            Some(pinned.program().hold().ok_or_else(unverified_elevation)?)
+                        }
+                        None => None,
+                    };
                     let stream = local
-                        .launch_agent(&process, size)
+                        .launch_agent(id, &process, size, &note)
                         .map_err(CommandError::from)?;
                     #[cfg(windows)]
-                    if let Some((_guards, receipt, pin)) = admission {
-                        return tauri::async_runtime::block_on(windows::confirm_task_start(
+                    let mut stream = if let Some((_guards, receipt, pin)) = admission {
+                        // The wrapper answers once it has started the program.
+                        tauri::async_runtime::block_on(windows::confirm_task_start(
                             receipt, stream, &pin,
-                        ));
+                        ))?
+                    } else {
+                        stream
+                    };
+                    // An interpreter opens its script at a time nobody tells:
+                    // the files stay held until the session ends.
+                    #[cfg(windows)]
+                    if let Some(files) = held
+                        && yolo.is_some_and(|pinned| pinned.program().is_script())
+                    {
+                        stream.terminator =
+                            Box::new(windows::Holding::new(files, stream.terminator));
                     }
+                    #[cfg(not(windows))]
+                    drop(held);
                     Ok::<_, CommandError>(stream)
                 })
                 .await
@@ -191,16 +231,29 @@ impl Start {
                 }
                 (stream, SessionMeta::local())
             }
-            Self::Remote(command, staging) => {
+            Self::Remote(command, staging, agent) => {
                 let access = preflight
                     .1
                     .as_ref()
                     .ok_or_else(|| launch_error("saved host access is unavailable"))?;
+                let kept = hosts.zip(agent.as_ref());
+                let kept = kept.map(|(shells, agent)| KeptAgent {
+                    shells,
+                    id,
+                    note: &note,
+                    agent,
+                });
+                let how = (&*command, staging.as_ref());
                 let stream = access
-                    .open_plain_agent(host, link, size, &command, staging.as_ref())
+                    .open_agent_kept(host, link, size, how, kept)
                     .await
                     .map_err(AgentError::Runtime)?;
-                (stream, SessionMeta::of(SessionKind::Ssh))
+                // The host only: nothing from the vault is typed into an agent.
+                let mut meta = SessionMeta::of(SessionKind::Ssh);
+                if let HostRef::Saved(host) = host {
+                    meta.opened_from = Some(host.clone());
+                }
+                (stream, meta)
             }
         })
     }
@@ -227,6 +280,7 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
     on_output: Channel<TerminalFrame>,
     on_exit: Channel<SessionExit>,
 ) -> Result<PlainAgentOpened, CommandError> {
+    let page = sessions.page();
     let shells = app.state::<LocalShells>();
     let selection = request.task_checkout.clone();
     let mut request: StartRequest = request.try_into()?;
@@ -246,7 +300,7 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
     let (key, agent_slot) = agents.sessions.reserve_plain(&host, &token)?;
     let conversation = tauminus_agents::runtime::plain_conversation(request.cli, &request.args)
         .map_err(launch_error)?;
-    let plan = Launcher::new(Arc::new(PreflightInventory(
+    let mut plan = Launcher::new(Arc::new(PreflightInventory(
         Arc::clone(preflight_book),
         agents.state_store.clone(),
     )))
@@ -275,7 +329,7 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
     })?;
     // A YOLO launch runs the path its grant is for, and the files that grant
     // bound are checked once more right before the spawn (#1136).
-    let yolo = if request.mode == tauminus_domain::agent_launch::AgentMode::Yolo {
+    let yolo = if request.mode == AgentMode::Yolo {
         let pinned = match agents.state_store.as_ref() {
             Some(store) => super::policy::pinned(store, request.cli).await,
             None => None,
@@ -284,6 +338,10 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
         if plan.argv.first().map(String::as_str) != Some(pinned.path()) {
             return Err(unverified_elevation());
         }
+        // That program itself, never the shim or script that finds it: the
+        // flags reach only what the grant bound (#1144).
+        plan.argv.splice(..1, pinned.program().argv.iter().cloned());
+        plan.env.extend(pinned.env());
         Some(pinned)
     } else {
         None
@@ -303,7 +361,6 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
     if let Some(link) = &mut link {
         link.1.clone_from(&pin);
     }
-    let mut plan = plan;
     if let Some(pin) = &pin
         && family == OsFamily::Posix
     {
@@ -314,19 +371,44 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
     }
     // Local command planning uses the selected folder to classify network batch
     // launchers. The wrapper inherits the cwd opened under the registration handles.
-    let launch = start_of(plan, &host, family, request.folder.as_deref())?;
+    // A task's wrapper checks its checkout, so it stays in between.
+    let direct = yolo.is_some() && pin.is_none();
+    let launch = start_of(plan, &host, family, request.folder.as_deref(), direct)?;
     let session_slot = sessions.reserve()?;
+    let conversation = conversation.reference();
+    let note = HeldNote {
+        agent: Some(HeldAgent::new(
+            &token,
+            request.cli,
+            launch_mode,
+            request.project.as_ref(),
+            conversation.as_ref(),
+        )),
+        full_access: launch_mode == Some(AgentMode::Yolo),
+    };
+    let kept = (session_slot.id(), note);
     let (stream, mut meta) = launch
-        .open(&shells, &preflight, &host, link.as_ref(), pin, yolo, size)
+        .open(
+            &shells,
+            app.state::<Arc<crate::held::Kept>>().on_hosts(),
+            &preflight,
+            &host,
+            link.as_ref(),
+            pin,
+            yolo,
+            size,
+            kept,
+        )
         .await?;
     drop(selected);
     meta.agent = true;
-    let (sink, handle) = agents.sessions.sink(ChannelSink::new(on_output, on_exit));
+    let (sink, handle) = agents
+        .sessions
+        .sink(ChannelSink::new(on_output, on_exit, page));
     let session = sessions.attach(session_slot.with_size(size), stream, sink, meta);
     handle.set(session).expect("new stream handle");
-    let conversation = conversation.reference();
     let opened = PlainAgentOpened {
-        session: SessionHandle::try_from(session)?,
+        session: session.into(),
         key: (&key).into(),
         conversation: conversation.as_ref().map(|id| id.as_str().to_owned()),
     };
@@ -403,8 +485,8 @@ mod tests {
         let host = HostRef::Saved(tauminus_domain::HostId::parse("web").unwrap());
         let plan =
             tauminus_agents::launch::plan_supervised_codex(&found, &request, "/bin/echo").unwrap();
-        let Start::Remote(command, None) =
-            start_of(plan, &host, OsFamily::Posix, Some("/")).unwrap()
+        let Start::Remote(command, None, Some(agent)) =
+            start_of(plan, &host, OsFamily::Posix, Some("/"), false).unwrap()
         else {
             panic!("expected a POSIX SSH exec request")
         };
@@ -420,6 +502,11 @@ mod tests {
             String::from_utf8(terminal.stdout).unwrap().trim(),
             "codex-supervised --codex /vendor/codex -- resume --last"
         );
+        // A holder starts the same words, without a shell in between.
+        assert_eq!(agent.argv[0], "/bin/echo");
+        let words = "codex-supervised --codex /vendor/codex -- resume --last";
+        assert_eq!(agent.argv[1..].join(" "), words);
+        assert_eq!(agent.folder.as_deref(), Some("/"));
     }
 
     /// Exercise the foreground adapter with a child that prints the words it
@@ -447,7 +534,7 @@ mod tests {
         .unwrap();
         let remote = posix_command(&plan, Some("/"));
         let Start::Local(shell, _) =
-            start_of(plan, &HostRef::Local, OsFamily::Posix, Some("/")).unwrap()
+            start_of(plan, &HostRef::Local, OsFamily::Posix, Some("/"), false).unwrap()
         else {
             panic!("expected a local process")
         };

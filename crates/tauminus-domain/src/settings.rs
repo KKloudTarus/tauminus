@@ -501,7 +501,6 @@ pub const READERS: &[&str] = &[
     "files.preview",
     "files.wrap",
     "files.tabSize",
-    "files.confirmDuplicate",
     "files.destination",
     "files.concurrent",
     "files.historyKeep",
@@ -528,6 +527,7 @@ pub const READERS: &[&str] = &[
     "terminal.cursor",
     "terminal.cursorBlink",
     "terminal.scrollback",
+    "terminal.keptHistoryMiB",
     "terminal.copyOnSelect",
     "terminal.paste",
     "terminal.clipboard",
@@ -866,16 +866,6 @@ pub const BUILTIN: &[Definition] = &[
         sync: SyncPolicy::Shared,
     },
     Definition {
-        id: "files.confirmDuplicate",
-        group: "files",
-        kind: Kind::Bool,
-        default: DefaultValue::Bool(true),
-        apply: ApplyMode::Now,
-        host: false,
-        device: false,
-        sync: SyncPolicy::Held,
-    },
-    Definition {
         id: "files.destination",
         group: "files",
         kind: Kind::Text {
@@ -1052,6 +1042,16 @@ pub const BUILTIN: &[Definition] = &[
             max: 100_000,
         },
         default: DefaultValue::Int(10_000),
+        apply: ApplyMode::Apply,
+        host: true,
+        device: false,
+        sync: SyncPolicy::Shared,
+    },
+    Definition {
+        id: "terminal.keptHistoryMiB",
+        group: "terminal",
+        kind: Kind::Int { min: 1, max: 8 },
+        default: DefaultValue::Int(1),
         apply: ApplyMode::Apply,
         host: true,
         device: false,
@@ -1544,6 +1544,14 @@ mod tests {
                 false,
             ),
             (
+                "terminal.keptHistoryMiB",
+                Kind::Int { min: 1, max: 8 },
+                Value::Int(1),
+                ApplyMode::Apply,
+                true,
+                false,
+            ),
+            (
                 "terminal.ligatures",
                 Kind::Bool,
                 Value::Bool(false),
@@ -1647,7 +1655,7 @@ mod tests {
         }
         let groups = |g: &str| r.definitions().filter(|d| d.group == g).count();
         // Five connection settings, then the host tag's text and colour.
-        assert_eq!((groups("terminal"), groups("connections")), (18, 7));
+        assert_eq!((groups("terminal"), groups("connections")), (19, 7));
     }
 
     #[test]

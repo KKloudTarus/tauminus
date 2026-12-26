@@ -223,7 +223,7 @@ The sets are independent; one never stands in for another. An agent session alwa
 - 7.1-R1 Create, select, rename, reorder, close tabs; each tab belongs to exactly one host and project.
 - 7.1-R2 One shared tab row; panes live inside a tab. Split horizontally or vertically, resize, move focus, maximise and restore, close one pane.
 - 7.1-R3 Maximise then restore keeps the split ratio, selected tab, content and focus.
-- 7.1-R4 Closing a tab or pane ends a local process, or the connection to a host, whose remote process is then unverified. The question before it says so for each kind of session and offers no way to keep one running.
+- 7.1-R4 Closing a tab or pane ends a local process and a kept terminal, on a host too, or the connection to a host, whose remote process is then unverified. The question before it says so for each kind of session and offers no way to keep one running.
 - 7.1-R5 Duplicate tab names are told apart the way terminals do ("pwsh", "pwsh (2)").
 - 7.1-R6 A terminal pane shows only what the shell or CLI prints. No pane title bar; nothing injected into the terminal area. Pane-header actions (maximise, close pane, share, cancel the agent's task, connection state) live in the tab's menu, shortcuts and the status bar.
 - 7.1-R7 In a split, panes without focus are slightly dimmed; no frame is drawn around the focused pane.
@@ -232,7 +232,7 @@ The sets are independent; one never stands in for another. An agent session alwa
 
 - 7.2-R1 A quick menu anchored to its button, not a second command palette.
 - 7.2-R2 Groups: **Terminal** (shells preflight found, default marked), **Coding agents**, **Preview & settings**.
-- 7.2-R3 An agent that is not installed is disabled, with the reason and a link to how to install it.
+- 7.2-R3 List agent CLIs found on the selected computer or host. Omit confirmed missing CLIs. If a CLI hasn't been checked or its check failed or is unsupported, disable its row and explain why. End the agent list with any **Custom command** followed by the muted **Agent CLI settings…** action. Keep this action during a check, after failure and when no agents were found. It opens **Agents & sessions** for the same computer or host, where missing CLIs remain listed. Disable it only when settings are unavailable. Use the same list on project rows, phones and in the task worktree picker.
 - 7.2-R4 Another shell can be chosen for the new session only. An agent starts in the project folder.
 - 7.2-R5 Opening a preview again selects the project's existing preview tab.
 - 7.2-R6 **Host settings** opens Settings scoped to the current host.
@@ -317,7 +317,7 @@ The sets are independent; one never stands in for another. An agent session alwa
 
 ## 10 Session and app lifecycle (spec:667-722)
 
-- 10-R1 A local shell and an SSH session live as long as their process or connection. No session that Tauminus opens on a host outlives its connection: a remote process left behind is unverified and cannot be attached again.
+- 10-R1 A kept terminal ([ADR 0053](../adr/0053-session-holders.md)), and an agent in one, goes on when the app quits, crashes or updates, and on a saved host also when the connection is lost. Any other terminal lives as long as its process or connection: a remote process left behind is unverified and cannot be attached again.
 - 10-R2 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* After reconnecting, verify the stored runtime instance and session ID before attaching. If either differs or the session is gone, keep the old tab and offer an explicit action to open a new session. If verification fails, keep the cached tab and show the error so the user can retry.
 - 10-R3 Once a runtime that keeps sessions exists, a session can continue from another device, as rights and its multi-client support allow. Restoring a layout is separate from checking, attaching or starting processes. Deferred to #987.
 - 10-R4 One user, several devices, one session: one device **controls** (sends input, sets size); the others **watch** until control moves. Deferred to #987.
@@ -325,20 +325,21 @@ The sets are independent; one never stands in for another. An agent session alwa
 - 10-R6 Moving focus on one device never changes another device's view. Deferred to #987.
 - 10-R7 Survival table (expected defaults):
 
-| Event | Local terminal or agent | SSH terminal or agent |
-|---|---|---|
-| Close the tab | Process ends | Connection closed; remote process ends |
-| Network lost | Unaffected | Connection lost; remote process unverified |
-| Quit the app | Process lost | Connection closed; remote process unverified |
-| Host reboot | Process lost | Process lost |
+| Event | Kept, on this computer or a host | Other local terminal or agent | Other SSH terminal or agent |
+|---|---|---|---|
+| Close the tab | Process ends; on a host out of reach, once it is back | Process ends | Connection closed; remote process ends |
+| Network lost | Goes on | Unaffected | Connection lost; remote process unverified |
+| Quit the app | Goes on, unless the user ends it in the dialog | Process lost | Connection closed; remote process unverified |
+| App crash or update | Goes on | Process lost | Connection closed; remote process unverified |
+| Host reboot | Process lost | Process lost | Process lost |
 
 - 10-R8 Every "lost" case keeps layout, tabs and metadata. The tab shows that the connection or session was lost and why, and offers a new session or Resume conversation when a reference exists. The process is Unverifiable until its host confirms what happened.
 - 10-R9 A tab whose folder no longer exists when restored stays in place with an error; it never moves to the home folder by itself.
 - 10-R10 **Agent sleep** (optional, off by default): stops an agent session that finished and saw no interaction for a user-set time, when the agent can be resumed. Opening the tab again resumes the conversation. Never applied to a session on screen, in Needs input, or controlled from another device. Ships for plain agents of this device (#810). The exclusion of a session controlled from another device is verified with #987.
 - 10-R11 Window buttons: **Minimize** goes to the taskbar (or the tray, by setting). **Close** goes to the tray by default; it can be set to quit with a confirmation. **Quit** exits for good, as its own action.
 - 10-R12 In the tray, connections, agents, transfers and forwarding keep running. Restoring the window keeps tabs and panes.
-- 10-R13 **Quit** lists what it affects: local terminals and agents, forwarding, transfers, SSH sessions and agents per host. It never says that a session on a host keeps running.
-- 10-R14 On the next launch: local shells and SSH terminals start new shells; a disconnected host shows its last known state; agents must be started again by the user.
+- 10-R13 **Quit** lists what it affects: local terminals and agents, forwarding, transfers, SSH sessions and agents per host. It names the kept terminals apart, says that they go on and offers to end them too, and says so of no other session.
+- 10-R14 On the next launch: kept terminals and agents are in their tabs again, with their screen and scrollback; other local shells and SSH terminals start new shells; a disconnected host shows its last known state; other agents must be started again by the user.
 
 ## 11 Files and the light editor (spec:724-768)
 
@@ -548,17 +549,17 @@ The sets are independent; one never stands in for another. An agent session alwa
 
 ### 22.3 Updates
 
-- 22.3-R1 Updating the app and updating a host's dependencies are two separate actions; there is no "Update all".
+- 22.3-R1 The app update and the host dependency check are separate actions.
 - 22.3-R2 Application update (this device): current and latest version, release notes, Check for updates, download progress, errors and retry, Up to date, Offline, **Ready to restart**. The restart can be postponed.
 - 22.3-R3 Before the restart, the sessions and tasks it affects on this device are listed (local terminals and agents, transfers, forwarding, SSH sessions). It never says that everything is safe.
 - 22.3-R4 Host dependencies (choose the host first): the agent CLIs with version, time of the check, install source, compatibility, status as in 2.5.
 - 22.3-R5 A failed check keeps the last known data and differs from "not installed".
-- 22.3-R6 An agent CLI is installed or updated only on request, on the chosen host, through the method that fits the OS and the existing install source; a manual install is never replaced by another mechanism.
+- 22.3-R6 Users install and update agent CLIs themselves on the chosen host.
 - 22.3-R7 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* With sessions running, the impact is shown and the update can be postponed or continued; the tmux server is never killed and the runtime never restarted by itself.
 - 22.3-R8 *Withdrawn by [ADR 0052](../adr/0052-remove-tmux-and-herdr.md).* A runtime that can hand sessions over keeps them through the update. Otherwise the sessions that would be lost are listed first.
-- 22.3-R9 A failed check can be retried. An agent CLI with no safe update method shows instructions for a manual update.
+- 22.3-R9 Users can retry a failed check.
 - 22.3-R10 Results go into the same inventory as preflight (4.5).
-- 22.3-R11 Agent CLIs: listed with their status and how they are managed. A direct Update only when a safe update method is known; otherwise **Open instructions** for their install source.
+- 22.3-R11 Each agent CLI row shows its status and its install source when known. **Open instructions** shows how to update it manually.
 - 22.3-R12 Cases to handle: up to date, update available, host offline, missing permission, check failed.
 
 ## 23 Desktop and mobile (spec:1104-1134)
@@ -603,7 +604,7 @@ The sets are independent; one never stands in for another. An agent session alwa
 - 26-R1 A worktree per task, on this computer or on a remote host, with its own branch and folder. The user chooses the agent and the host for each worktree. A project can declare setup commands that run in a new worktree.
 - 26-R2 A worktree is created on the user's action, from New tab, from the palette or from an issue (section 29, deferred to #809). It shows in the tree under its project. *Creation by an agent through the `tauminus` command is deferred until a runtime exists ([ADR 0052](../adr/0052-remove-tmux-and-herdr.md)).*
 - 26-R3 *Deferred until a runtime exists ([ADR 0052](../adr/0052-remove-tmux-and-herdr.md)).* Fan-out: one prompt sent to several agents, each in its own worktree, with a view that compares their results and diffs.
-- 26-R4 *Deferred until a runtime exists ([ADR 0052](../adr/0052-remove-tmux-and-herdr.md)).* The `tauminus` command: an agent can create worktrees and start workers through it. A worker stays on its parent's host and project, never gets more rights than its parent (never full access unless the parent has it). No limit caps how many workers run at once; #807 revisits that.
+- 26-R4 *Deferred until a runtime exists ([ADR 0052](../adr/0052-remove-tmux-and-herdr.md)).* The `tauminus` command: an agent can create worktrees and start workers through it. A worker stays on its parent's host and project, never gets more rights than its parent (never YOLO). No limit caps how many workers run at once; #807 revisits that.
 - 26-R5 *Deferred until a runtime exists ([ADR 0052](../adr/0052-remove-tmux-and-herdr.md)).* Starting a run with orchestration enabled authorizes it for that run and project, including the project's configured setup commands. The backend verifies each request against the authorized parent session. The grant ends when the run ends or the user revokes it.
 - 26-R6 Review loop: the diff of a worktree (section 12), line notes sent back to the agent, a drafted commit message and pull request from the diff, failing checks and review comments sent back to the agent (section 29). Sending failing checks and review comments is deferred to #809.
 - 26-R7 An agent run can be replayed from its recording, with its tool calls on the timeline (section 16).
@@ -612,13 +613,13 @@ The sets are independent; one never stands in for another. An agent session alwa
 
 ## 27 Agent modes and safety (spec:1209-1242, ADR 0038)
 
-- 27-R1 Modes: supervised (every action the agent's CLI holds for approval in its supervised mode waits for the user) or full access. The mode is stored per device and never synced.
-- 27-R2 Full access applies to This computer only; an agent on a saved host runs supervised (ADR 0038 amendment). On This computer, full access needs the user's yes in a system dialog that names the host; the web view cannot grant it.
+- 27-R1 Interactive starts use Normal mode unless a local full access grant applies. Normal mode uses the CLI's approval settings. Grants stay on this device and never sync.
+- 27-R2 Interactive starts on saved hosts use Normal mode, until 27-R3 brings supervised mode back for guarded hosts. Full access (YOLO) applies only to selected tools on This computer. The user confirms the grant in a native dialog that names this computer and the tools. The web view cannot grant it.
 - 27-R3 The prod guard covers agents. On a guarded host the agent runs only in supervised mode, and full access is refused. Deferred to #814.
 - 27-R4 On a guarded host every shell command an agent's tool call would run is checked by the same rules as a typed command, through the agent's approval step. A flagged command waits for confirmation on the desktop or the phone. Other tools (file edits, MCP calls) go through the CLI's supervised approval. Deferred to #814.
 - 27-R5 If the check is missing, fails, times out or cannot verify the current policy revision, the call is denied. Approval from an older revision requires another check. If the policy owner is offline, the agent gets the reason and the refused call is not replayed on reconnect. Deferred to #814.
 - 27-R6 An agent CLI that cannot enforce the required approvals or disable unsupported tools cannot run on a guarded host. Deferred to #814.
-- 27-R7 Tauminus passes the approval settings on the command line at every start. For each CLI, a test checks that an edit to the agent's own settings file cannot turn approvals off; a CLI where it can is treated as having no approval step.
+- 27-R7 Normal mode adds no approval flags. When supervision is required, the adapter supplies the approval flags it supports. Codex uses flags for stable releases before 0.149.0. Newer releases need a verified helper and an exact version match. For each CLI, a test checks that an edit to the agent's own settings file cannot turn required approvals off; a CLI where it can is treated as having no approval step.
 - 27-R8 Agent sessions get no agent forwarding, no password fill and no vault secret in their environment.
 - 27-R9 Agent CLI tokens stay in the vault. Copying a token to a host needs a per-host confirmation that warns when the host has other users. Tokens never sync.
 - 27-R10 Every tool call, approval and denial is recorded as a sealed event, written even while the vault is locked. Deferred to #814.
@@ -690,7 +691,7 @@ Each rule lists its source. Treat these as acceptance criteria on every issue.
 - S6 Every "lost" case keeps layout, tabs and metadata (10). A tab whose folder is gone stays in place with an error (3, 10).
 - S7 Reconnecting never changes the selected host, tab or pane (4.6). Input is locked in a pane showing old data (4.6).
 - S8 Losing the network or a permission keeps unsaved data and reports the cause (25.5). Editor edits survive failed saves and view changes (11).
-- S9 Close, Quit, app restart and Delete host list what they affect and never claim that a session survives (4.1, 7.1, 10, 22.3).
+- S9 Close, Quit, app restart and Delete host list what they affect and claim that a session survives only of a kept one (4.1, 7.1, 10, 22.3).
 - S10 A webview remount must not close a session: long-lived objects live outside React (ADR 0001).
 
 ## 2.3 Nothing happens on a host by itself
@@ -726,7 +727,7 @@ Issue #815 takes the prod guard out of the first release, and #814 brings it bac
 
 - A1 No agent gains rights by itself. Orchestration runs only on the user's action or an automation the user set up, and what needs a runtime is unavailable until one exists ([ADR 0052](../adr/0052-remove-tmux-and-herdr.md)). A worker never gets more rights than its parent (25.8, 26).
 - A2 No automatic input goes into a session in Needs input without a confirmation for that session. Re-check status at the point of sending; skip Unknown or cached and report why (9.1, 15, ADR 0038). Idle does not authorise sending (2.1).
-- A3 Full access applies to This computer only; saved hosts run agents supervised (ADR 0038 amendment). It is granted only in a native dialog naming the host; the webview cannot grant it; mode is per device and never synced (27).
+- A3 When you open an agent on a saved host, the CLI controls approvals. Full access (YOLO) needs confirmation in a native dialog that names this computer and the tools. The grant stays on this device and never syncs. The web view cannot grant full access (27).
 - A4 Agent sessions get no agent forwarding, no password fill, no vault secret in the environment (27).
 - A5 Every tool call, approval and denial is a sealed event, written even while the vault is locked (27). Deferred to #814 with 27-R10.
 - A6 Chat view is never built from the CLI's screen; content is sanitised, links ask, remote images do not load (28). Design Mode payloads are labelled untrusted (14.3). Deferred to #811.

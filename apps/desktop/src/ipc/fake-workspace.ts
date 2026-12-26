@@ -16,7 +16,6 @@
 // and its tests live in the backend.
 
 import { SessionCommandError } from "./sessions.ts";
-import type { WorkspaceSpec_Deserialize } from "./bindings.ts";
 import type {
   FailedTabView,
   LegacyImportView,
@@ -44,6 +43,8 @@ interface FakeWorkspace extends WorkspacesClient {
   readonly saves: number;
   /** The last workspace saved, for tests. */
   readonly saved: WorkspaceSpec | undefined;
+  /** The app ends and starts again; what is loaded next is from before. */
+  relaunch(): void;
   /** Closes the window as the backend does: drains the view first. */
   close(): Promise<void>;
   /**
@@ -145,7 +146,7 @@ const UNREADABLE: PaneTreeSpec = {
 
 export function fakeWorkspace(options: FakeWorkspaceOptions = {}): FakeWorkspace {
   // Legacy input may omit fields that a fully serialized workspace always contains.
-  let saved: WorkspaceSpec_Deserialize | undefined;
+  let saved: WorkspaceSpec | undefined;
   try {
     const kept = options.storage?.getItem(KEY);
     // A test fake: what it wrote itself is taken as it is.
@@ -162,6 +163,7 @@ export function fakeWorkspace(options: FakeWorkspaceOptions = {}): FakeWorkspace
     named = next;
   };
   let saves = 0;
+  let [savedNow, loadedNow] = [false, false];
   let kept: SavedTabSpec[] = [];
   let drain: (() => Promise<void>) | undefined;
   let held: Promise<void> | undefined;
@@ -204,6 +206,9 @@ export function fakeWorkspace(options: FakeWorkspaceOptions = {}): FakeWorkspace
         release.done?.();
       };
     },
+    relaunch() {
+      [savedNow, loadedNow] = [false, false];
+    },
     async onClose(handler) {
       drain = handler;
     },
@@ -217,6 +222,8 @@ export function fakeWorkspace(options: FakeWorkspaceOptions = {}): FakeWorkspace
       return saved;
     },
     async load(): Promise<LoadedWorkspaceView> {
+      const again = loadedNow;
+      loadedNow = true;
       const workspace = structuredClone(saved ?? { tabs: [], activeTab: null, selections: [] });
       const failedTabs: FailedTabView[] = [];
       const unreadableTabs: string[] = [];
@@ -243,6 +250,8 @@ export function fakeWorkspace(options: FakeWorkspaceOptions = {}): FakeWorkspace
       const gone = new Set(options.missingHosts?.() ?? []);
       return {
         workspace,
+        current: savedNow,
+        again,
         missingHosts: [...listedHosts].filter((h) => gone.has(h)),
         unreadableTabs,
         failedTabs,
@@ -252,6 +261,7 @@ export function fakeWorkspace(options: FakeWorkspaceOptions = {}): FakeWorkspace
       check(workspace);
       if (held) await held;
       saves += 1;
+      savedNow = true;
       saved = structuredClone(workspace);
       const savedTabs: SavedTabSpec[] = saved.tabs;
       const views = new Set(workspace.tabs.map((t) => t.id));

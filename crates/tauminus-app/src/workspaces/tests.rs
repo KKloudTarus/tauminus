@@ -135,6 +135,27 @@ fn split(children: Vec<PaneTree>) -> PaneTree {
     }
 }
 
+/// Its sessions end while the page still runs, and close their tabs there.
+#[tokio::test]
+async fn nothing_changes_the_workspace_once_the_app_ends() {
+    let rig = rig().await;
+    let with = |tabs: Vec<_>| WorkspaceDoc {
+        tabs,
+        active_tab: Some("t1".into()),
+        selections: vec![],
+    };
+    let doc = with(vec![
+        tab("t1", "home", local()),
+        tab("t2", "alpha", local()),
+    ]);
+    rig.workspaces.save(doc.clone()).unwrap();
+    rig.workspaces.close().await.unwrap();
+    let fewer = with(vec![tab("t1", "home", local())]);
+    rig.workspaces.save(fewer).unwrap();
+    rig.workspaces.flush().await.unwrap();
+    assert_eq!(rig.workspaces.load().await.unwrap().doc, doc);
+}
+
 #[tokio::test]
 async fn a_saved_workspace_loads_back_as_it_was() {
     let rig = rig().await;
@@ -157,6 +178,13 @@ async fn a_saved_workspace_loads_back_as_it_was() {
     assert_eq!(loaded.doc, doc);
     assert_eq!(loaded.missing_hosts.len(), 0);
     assert_eq!(loaded.unreadable_tabs.len(), 0);
+    // A page that loads again in the same run had these tabs open.
+    assert!(loaded.current && loaded.again);
+    let next = Workspaces::new(rig.state.clone(), Arc::new(TableCodec::default()), None);
+    let first = next.load().await.unwrap();
+    assert!(!first.current && !first.again);
+    let second = next.load().await.unwrap();
+    assert!(!second.current && second.again);
 }
 
 #[tokio::test]
@@ -389,7 +417,7 @@ async fn load_with(rig: &Rig, extra: Vec<TabRecord>) -> LoadedWorkspace {
             position: u32::try_from(position + 1).unwrap(),
             ..row
         });
-        rig.state.put_pane_tree(id, tree.clone()).await.unwrap();
+        rig.state.put_tree_unchecked(id, tree.clone());
     }
     rig.workspaces.load().await.unwrap()
 }
@@ -528,9 +556,7 @@ async fn a_failed_tab_with_an_unreadable_tree_is_not_counted_as_unreadable() {
     };
     rig.state.put_tab_unchecked(home_on_web.clone());
     rig.state
-        .put_pane_tree("home-on-web".into(), "not a tree".into())
-        .await
-        .unwrap();
+        .put_tree_unchecked("home-on-web".into(), "not a tree".into());
 
     let loaded = rig.workspaces.load().await.unwrap();
     assert_eq!(
@@ -593,9 +619,7 @@ async fn a_tab_that_cannot_be_read_becomes_one_placeholder() {
     rig.workspaces.save(doc).unwrap();
     rig.workspaces.flush().await.unwrap();
     rig.state
-        .put_pane_tree("t2".into(), "not a tree".into())
-        .await
-        .unwrap();
+        .put_tree_unchecked("t2".into(), "not a tree".into());
     let loaded = rig.workspaces.load().await.unwrap();
     assert_eq!(loaded.unreadable_tabs, ["t2"]);
     assert_eq!(loaded.doc.tabs[0].tree, local());
@@ -1083,9 +1107,7 @@ async fn named_workspaces_remap_diff_openers_and_unreadable_tab_reports_on_every
     let id = rig.workspaces.list_named().await.unwrap().pop().unwrap().id;
     let rows = rig.state.tabs(id.clone()).await.unwrap();
     rig.state
-        .put_pane_tree(rows[0].id.clone(), "unreadable".into())
-        .await
-        .unwrap();
+        .put_tree_unchecked(rows[0].id.clone(), "unreadable".into());
     let first = rig.workspaces.load_named(&id).await.unwrap();
     let loaded = rig.workspaces.load_named(&id).await.unwrap();
     let source = &loaded.doc.tabs[0].id;

@@ -187,6 +187,18 @@ impl HelperLocator for NoHelperKnown {
     }
 }
 
+/// The helper for this machine that the app carries, and the digest this
+/// build was made with.
+#[cfg(unix)]
+pub(crate) fn native_helper(
+    resources: &std::path::Path,
+) -> Option<(std::path::PathBuf, &'static str)> {
+    const NATIVE_HELPER: Option<(&str, &str)> =
+        include!(concat!(env!("OUT_DIR"), "/native-helper.rs"));
+    let (name, digest) = NATIVE_HELPER?;
+    Some((resources.join(crate::guard::BUNDLE_DIR).join(name), digest))
+}
+
 /// Saved hosts use their verified install. The local PTY runs the native
 /// release resource in place, with its digest pinned into this desktop build.
 #[cfg(any(unix, windows))]
@@ -208,14 +220,7 @@ impl HelperLocator for AgentHelpers {
         }
         #[cfg(unix)]
         Box::pin(async move {
-            const NATIVE_HELPER: Option<(&str, &str)> =
-                include!(concat!(env!("OUT_DIR"), "/native-helper.rs"));
-            let (name, digest) = NATIVE_HELPER?;
-            let path = self
-                .resources
-                .as_ref()?
-                .join(crate::guard::BUNDLE_DIR)
-                .join(name);
+            let (path, digest) = native_helper(self.resources.as_ref()?)?;
             tauminus_pty::verified_bundled_helper(path, digest).await
         })
     }
@@ -372,12 +377,13 @@ impl AgentInventory for PreflightInventory {
             let Some(current) = self.0.local_agent_probe(cli).await else {
                 return false;
             };
-            // The path, version, the file this very path leads to now and
-            // the stamps of both files, as the grant recorded them: a
-            // retargeted shim, or a file replaced or rewritten at the same
-            // path, needs a new review (#1042 W7, #1136). The launch checks
-            // the stamps once more right before the spawn.
-            let binding = policy::binding(&current, found).await;
+            // The path, version, the file this very path leads to now, the
+            // program that gets the flags and the stamps of every file on
+            // the way, as the grant recorded them: a retargeted shim, or a
+            // file replaced or rewritten at the same path, needs a new review
+            // (#1042 W7, #1136, #1144). The launch checks the stamps once
+            // more and holds the files until the program has loaded.
+            let binding = policy::binding(&current, cli, found).await;
             policy::verified(&current, cli).as_ref() == Some(found)
                 && policy::granted(store, cli, found, binding.as_ref()).await
         })
@@ -569,7 +575,7 @@ impl From<AgentMode> for LaunchModeView {
 #[derive(Debug, Clone, PartialEq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AgentAnswersView {
-    session: String,
+    session: SessionHandle,
     revision: String,
     keys: Vec<(char, String)>,
 }
@@ -653,7 +659,7 @@ impl From<&AgentRow> for AgentRowView {
             answers: row.question.as_ref().and_then(|(_, q)| {
                 let session = row.attached?;
                 (!q.keys.is_empty()).then(|| AgentAnswersView {
-                    session: session.get().to_string(),
+                    session: session.into(),
                     revision: state.prompt_revision().to_string(),
                     keys: q.keys.clone(),
                 })
@@ -782,6 +788,7 @@ impl TryFrom<AgentStartView> for StartRequest {
 }
 
 pub(crate) mod policy;
+mod program;
 
 /// Capture the link under the host book lock.
 async fn launch_link(

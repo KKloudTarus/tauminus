@@ -61,13 +61,13 @@ async fn plaintext_settings_shape_has_only_reviewed_fields() {
         appearance.theme appearance.language appearance.zoom appearance.uiFont appearance.uiSize appearance.density
         appearance.motion appearance.avatars workspace.onLaunch workspace.railLabels
         workspace.agentsRegion workspace.closeButton workspace.minimizeButton input.keymap
-        files.hidden files.open files.preview files.wrap files.tabSize files.confirmDuplicate
+        files.hidden files.open files.preview files.wrap files.tabSize
         files.destination files.concurrent files.historyKeep files.autoSave
         history.enabled history.retentionDays history.keepFullOutput history.fullOutputDays
         history.fullOutputMiB layout.sidebarOpen start.hintShown
         updates.auto updates.lastCheck vault.idleMinutes
         terminal.font terminal.size terminal.weight terminal.boldWeight terminal.spacing terminal.scrollSpeed terminal.lineHeight terminal.ligatures terminal.scheme
-        terminal.cursor terminal.cursorBlink terminal.scrollback terminal.copyOnSelect
+        terminal.cursor terminal.cursorBlink terminal.scrollback terminal.keptHistoryMiB terminal.copyOnSelect
         terminal.paste terminal.clipboard terminal.bell terminal.historySuggestions
         terminal.shellIntegration connections.autoReconnect connections.timeout
         connections.keepalive connections.jump connections.identity

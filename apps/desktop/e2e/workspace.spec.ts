@@ -236,14 +236,21 @@ test("keeps the command palette stable on long empty searches and restores keybo
   await expect(query).toBeFocused();
   await expect(dialog.getByRole("option").first()).toBeVisible();
   await expect(dialog).toHaveCSS("height", "520px");
+  // Layout position, which the opening animation does not move.
+  const top = () => dialog.evaluate((el: HTMLElement) => el.offsetTop);
+  const openedAt = await top();
   const longQuery = "nomatch".repeat(70);
   await query.fill(longQuery);
   await expect(dialog.getByText(/No command or project matches/)).toBeVisible();
-  await expect(dialog).toHaveCSS("height", "520px");
+  // The sheet fits its results: it gives up height at the bottom and stays in place.
+  const height = () => dialog.evaluate((el: HTMLElement) => el.offsetHeight);
+  expect(await height()).toBeLessThan(520);
+  expect(await top()).toBe(openedAt);
   await expect(query).toHaveValue(longQuery);
   expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
   await query.fill("");
   await expect(dialog.getByRole("option").first()).toBeVisible();
+  await expect(dialog).toHaveCSS("height", "520px");
   await query.press("Escape");
   await expect(dialog).toBeHidden();
   await expect(opener).toBeFocused();
@@ -342,13 +349,11 @@ test("opens the launcher under New tab and starts the shell picked there", async
   expect(box!.y).toBeGreaterThanOrEqual(below!.y + below!.height);
   await expect(launcher.getByRole("group", { name: "Terminal" })).toBeVisible();
   const agents = launcher.getByRole("group", { name: "Coding agents" });
-  // This computer is checked for agents on the first New tab: the ones
-  // found, then the ones missing behind one row, then the task worktree
-  // entry (#746).
+  // This computer is checked for agents on the first New tab.
   await expect(agents.getByRole("menuitem")).toHaveText([
     /^Codex/u,
     /^OpenCode/u,
-    /^2 more agents not installed/u,
+    /^Agent CLI settings…/u,
     /^Create task worktree…/u,
   ]);
   await expect(
@@ -422,7 +427,7 @@ test("marks a tab from a pane split after it opened", async ({ page }) => {
   await expect(tabs(page).first().getByRole("img", { name: "New output" })).toBeVisible();
 });
 
-test("opens the tab menu from the keyboard, and opens the local sharing preview", async ({
+test("opens the tab menu by keyboard, the local sharing preview and Captured lines", async ({
   page,
 }) => {
   await tabs(page).first().focus();

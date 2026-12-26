@@ -37,6 +37,8 @@ import {
 export interface PaneTerminal {
   /** An agent pane stays available for an explicit conversation resume. */
   readonly keepAfterExit?: boolean;
+  /** It failed to show a session that may go on, so it is not over. */
+  readonly mayStillRun?: boolean;
   getStatus(): { kind: string; code?: unknown };
   subscribe(listener: () => void): () => void;
   focus(): void;
@@ -96,45 +98,6 @@ export interface Tab extends Placement {
   readonly opener?: string;
   /** Pinned: first in its strip, with no Close button, and bulk closes leave it. */
   readonly pinned?: boolean;
-}
-
-/**
- * Why tab `source`'s panes cannot join tab `target`, or undefined when they
- * can: both are terminal tabs of one strip, other tabs, that can split, and
- * together hold at most `MAX_PANES_PER_TAB` panes. O(p).
- */
-function mergeReason(source: Tab | undefined, target: Tab | undefined): string | undefined {
-  if (!target) return "No active tab in this project";
-  if (!source) return "No such tab";
-  if (source.id === target.id) return "Already the active tab";
-  if (placeGroup(source) !== placeGroup(target)) return "No active tab in this project";
-  const own = splitReason(source);
-  if (own) return own;
-  if (splitReason(target)) return "The active tab is not a terminal or agent tab";
-  if (countPanes(source.root) + countPanes(target.root) > MAX_PANES_PER_TAB)
-    return `A tab holds at most ${String(MAX_PANES_PER_TAB)} panes`;
-  return undefined;
-}
-
-/** `a` and `b` side by side (`row`) or stacked (`column`), halves, as one canonical tree. */
-function canonicalJoin(a: LayoutNode, b: LayoutNode, direction: Direction, id: string): LayoutNode {
-  const children: LayoutNode[] = [];
-  const sizes: number[] = [];
-  for (const [node, share] of [
-    [a, 50],
-    [b, 50],
-  ] as const) {
-    if (node.kind === "split" && node.direction === direction) {
-      node.children.forEach((child, i) => {
-        children.push(child);
-        sizes.push(((node.sizes[i] ?? 0) * share) / 100);
-      });
-    } else {
-      children.push(node);
-      sizes.push(share);
-    }
-  }
-  return { kind: "split", id, direction, children, sizes };
 }
 
 /** Tabs a strip shows together: the same host and project. O(1). */
@@ -234,7 +197,7 @@ const ALL_FULL: Opened = {
  * P <= 64 panes in total; terminal lookup is O(1).
  */
 export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
-  readonly #create: (paneId: PaneId, spec: S | undefined) => T;
+  readonly #create: (paneId: PaneId, spec: S | undefined, session?: string) => T;
   /** Which strip a tab shows in; tabs of one group cycle, move and close among themselves. */
   readonly #group: (tab: Tab) => string;
   readonly #terminals = new Map<
@@ -267,11 +230,12 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
   #disposed = false;
 
   /**
-   * `group` names the strip a tab shows in; by default its host and
+   * `create` makes a pane's terminal, for the running `session` if one is
+   * named. `group` names the strip a tab shows in; by default its host and
    * project. It is read at the time of each call, so it may look at panes.
    */
   constructor(
-    create: (paneId: PaneId, spec: S | undefined) => T,
+    create: (paneId: PaneId, spec: S | undefined, session?: string) => T,
     group: (tab: Tab) => string = placeGroup,
   ) {
     this.#create = create;
@@ -473,18 +437,18 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     if (this.#disposed) return CLOSED;
     if (count === 0) return EMPTY;
     if (count > MAX_PANES_PER_TAB) return TAB_FULL;
-    const fresh = new Map<PaneId, S | undefined>();
+    const fresh = new Map<PaneId, { spec: S | undefined; session: string | undefined }>();
     const retained = new Set<PaneId>();
     const names = new Map<PaneId, string>();
     const root = fromTemplate(
       template,
-      (spec, name) => {
+      (spec, name, session) => {
         let id = reuse?.(spec);
         if (id && this.#background.has(id) && !retained.has(id)) {
           retained.add(id);
         } else {
           id = this.#id("pane");
-          fresh.set(id, spec);
+          fresh.set(id, { spec, session });
         }
         const given = tabName(name ?? "");
         if (given) names.set(id, given);
@@ -496,7 +460,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     const focused = panes[options?.focusedPaneIndex ?? 0] ?? panes[0];
     if (!root || !focused) return EMPTY;
     if (this.paneCount + fresh.size > MAX_PANES) return ALL_FULL;
-    for (const [id, spec] of fresh) this.#newPane(spec, id);
+    for (const [id, { spec, session }] of fresh) this.#newPane(spec, id, session);
     // A reused serial controller can have a different name in each layout.
     for (const id of retained) {
       this.#paneNames.delete(id);
@@ -619,30 +583,6 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     const tabs = [...others];
     tabs.splice(Math.max(0, at + 1), 0, next);
     this.#update({ ...this.#snapshot, tabs });
-  }
-
-  /**
-   * Split and Move: the panes of tab `sourceId` join tab `targetId` to the
-   * right of (`row`) or below (`column`) its panes, and the source tab goes
-   * away. No session ends; focus stays on the source's focused pane. Says
-   * why when it cannot. O(t + p).
-   */
-  mergeTab(sourceId: string, targetId: string, direction: Direction): Opened {
-    const source = this.#byId.get(sourceId);
-    const target = this.#byId.get(targetId);
-    const why = mergeReason(source, target);
-    if (why || !source || !target) return { ok: false, reason: why ?? "No such tab" };
-    const root: LayoutNode = canonicalJoin(target.root, source.root, direction, this.#id("split"));
-    this.#layoutRevision++;
-    const merged: Tab = { ...target, root, focused: source.focused };
-    this.#update({
-      tabs: this.#snapshot.tabs
-        .filter((t) => t.id !== sourceId)
-        .map((t) => (t.id === targetId ? merged : t)),
-      activeTabId: targetId,
-    });
-    this.terminal(source.focused)?.focus();
-    return { ok: true };
   }
 
   /** The name the user gave a pane, if any. */
@@ -925,7 +865,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
       const terminal = entry.terminal;
       const unsubscribe = terminal.subscribe(() => {
         const kind = terminal.getStatus().kind;
-        if (kind === "exited" || kind === "failed") {
+        if (kind === "exited" || (kind === "failed" && !terminal.mayStillRun)) {
           this.#releaseBackground(id);
           this.#update(this.#snapshot);
         }
@@ -983,8 +923,8 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     this.#listeners.clear();
   }
 
-  #newPane(spec: S | undefined, paneId = this.#id("pane")): PaneId {
-    this.#watchPane(paneId, this.#create(paneId, spec), spec);
+  #newPane(spec: S | undefined, paneId = this.#id("pane"), session?: string): PaneId {
+    this.#watchPane(paneId, this.#create(paneId, spec, session), spec);
     return paneId;
   }
 

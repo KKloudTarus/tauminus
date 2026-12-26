@@ -665,6 +665,6 @@ mod tests {
             );
             checked += 1;
         }
-        assert_eq!(checked, 25);
+        assert_eq!(checked, 26);
     }
 }

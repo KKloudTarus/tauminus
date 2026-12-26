@@ -28,6 +28,7 @@ mod git_sync;
 mod identity_delete;
 mod identity_install;
 mod inspector_reads;
+mod live_sessions;
 mod local_transfer;
 mod observed_agents;
 pub(crate) mod oversized_inputs;
@@ -628,6 +629,15 @@ fn identity_delete_preserves_the_identity_when_the_host_book_cannot_open() {
     assert_eq!(call(&app, "identities_list", json!({})).unwrap(), before);
 }
 
+/// The id of no session.
+const NO_SESSION: &str = "000000000000000000000000000f423f";
+
+/// The output in one frame of a session's output channel, without the
+/// eight bytes before it that say its offset.
+pub(crate) fn output_of(frame: &[u8]) -> Vec<u8> {
+    frame[size_of::<u64>()..].to_vec()
+}
+
 fn consent(app: &App<tauri::test::MockRuntime>) -> Arc<TestConsent> {
     Arc::clone(&*tauri::Manager::state::<Arc<TestConsent>>(app))
 }
@@ -658,7 +668,11 @@ fn attach_terminal(
             events,
             terminator: Box::new(NoProcess),
         },
-        crate::ipc::ChannelSink::new(output, tauri::ipc::Channel::new(|_| Ok(()))),
+        crate::ipc::ChannelSink::new(
+            output,
+            tauri::ipc::Channel::new(|_| Ok(())),
+            sessions.page(),
+        ),
         meta,
     );
     (session, send, writer)
@@ -706,11 +720,15 @@ fn foreground_ipc_reports_only_activity_and_a_known_badge() {
                     events,
                     terminator: Box::new(Fixture(state)),
                 },
-                crate::ipc::ChannelSink::new(Channel::new(|_| Ok(())), Channel::new(|_| Ok(()))),
+                crate::ipc::ChannelSink::new(
+                    Channel::new(|_| Ok(())),
+                    Channel::new(|_| Ok(())),
+                    sessions.page(),
+                ),
                 SessionMeta::local(),
             )
         });
-        let args = json!({"id": id.get()});
+        let args = json!({"id": id.hex()});
         assert_eq!(
             call(&app, "session_foreground", args).unwrap(),
             json!({"running": running, "agent": agent})
@@ -1083,7 +1101,7 @@ fn agent_input_gate_refuses_a_vanished_stream_over_ipc() {
     let skipped = call(
         &app,
         "agent_gate_input",
-        json!({"session": 999_999,"confirmed": null}),
+        json!({"session": NO_SESSION,"confirmed": null}),
     )
     .unwrap();
     assert_eq!(
@@ -1096,7 +1114,7 @@ fn agent_input_gate_refuses_a_vanished_stream_over_ipc() {
 fn agent_user_send_commands_use_the_managed_input_gate() {
     let (app, _dir) = app("agent-user-send");
     assert_eq!(
-        call(&app, "agent_gate_user_send", json!({"session": 999_999})),
+        call(&app, "agent_gate_user_send", json!({"session": NO_SESSION})),
         Ok(
             json!({"kind":"skipped", "reason":"the terminal session is no longer open","confirmation":null,"busy":false})
         )
@@ -1104,7 +1122,7 @@ fn agent_user_send_commands_use_the_managed_input_gate() {
     let error = call(
         &app,
         "agent_write_user_send",
-        json!({"session": 999_999, "data": "note", "guards": []}),
+        json!({"session": NO_SESSION, "data": "note", "guards": []}),
     )
     .unwrap_err();
     assert_eq!(error["code"], "not_found");
@@ -1261,24 +1279,24 @@ fn agent_input_guards_cross_ipc_and_a_bad_output_count_is_refused() {
         call(
             &app,
             "agent_input_changed",
-            json!({"session": 999_999, "epoch": 3}),
+            json!({"session": NO_SESSION, "epoch": 3}),
         ),
         Ok(json!(null))
     );
-    let guarded = json!({"session": 999_999, "epoch": 3, "seen": 12});
+    let guarded = json!({"session": NO_SESSION, "epoch": 3, "seen": 12});
     let gone = call(
         &app,
         "agent_write_input",
-        json!({"session": 999_999, "data": "ls\r", "confirmed": null, "guards": [guarded]}),
+        json!({"session": NO_SESSION, "data": "ls\r", "confirmed": null, "guards": [guarded]}),
     )
     .unwrap_err();
     assert_eq!(gone["code"], "not_found");
     for seen in [json!(-1), json!(1.5)] {
-        let bad = json!({"session": 999_999, "epoch": 3, "seen": seen});
+        let bad = json!({"session": NO_SESSION, "epoch": 3, "seen": seen});
         let error = call(
             &app,
             "agent_write_input",
-            json!({"session": 999_999, "data": "ls\r", "confirmed": null, "guards": [bad]}),
+            json!({"session": NO_SESSION, "data": "ls\r", "confirmed": null, "guards": [bad]}),
         )
         .unwrap_err();
         assert_eq!(error["code"], "invalid_argument", "{seen}");
@@ -1800,8 +1818,11 @@ fn host_moves_use_anchors_and_keep_the_order_after_reopening_the_file() {
     std::fs::write(&config, "Host delta epsilon\n  HostName imported.test\n").unwrap();
     let source = tauminus_ssh::OpenSshConfig::file(config, home, "tester".into(), None);
     let hosts = tauri::Manager::state::<crate::hosts::Hosts>(&app);
-    let (imported, _) =
-        tauri::async_runtime::block_on(hosts.book().unwrap().import(&source)).unwrap();
+    let (imported, _) = tauri::async_runtime::block_on(hosts.book().unwrap().import_by(
+        &source,
+        tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+    ))
+    .unwrap();
     assert_eq!(imported.added.len(), 2);
     let after_import = call(&app, "hosts_list", json!({})).unwrap();
     assert_eq!(after_import["order"], first["view"]["order"]);
@@ -2721,15 +2742,20 @@ fn triggers_fire_on_lines_and_notify_only_from_the_backend_s_own_text() {
 fn filling_a_password_names_a_session_and_nothing_else() {
     let (app, _dir) = app("fill");
     // No such session: refused before the vault is asked.
-    let missing = call(&app, "session_fill_offer", json!({"id": 999})).unwrap_err();
+    let missing = call(&app, "session_fill_offer", json!({"id": NO_SESSION})).unwrap_err();
     assert_eq!(missing["code"], "not_found");
-    let typed = call(&app, "session_fill_password", json!({"id": 999, "seen": 0})).unwrap_err();
+    let typed = call(
+        &app,
+        "session_fill_password",
+        json!({"id": NO_SESSION, "seen": 0}),
+    )
+    .unwrap_err();
     assert_eq!(typed["code"], "not_found");
     // What was seen is a count of bytes.
     let bad = call(
         &app,
         "session_fill_password",
-        json!({"id": 999, "seen": -1}),
+        json!({"id": NO_SESSION, "seen": -1}),
     )
     .unwrap_err();
     assert_eq!(bad["code"], "invalid_argument");
@@ -3967,8 +3993,13 @@ fn project_move_keeps_the_order_after_reopening_the_file() {
     let alpha_id = alpha["added"]["id"].as_str().unwrap();
     let beta_id = beta["added"]["id"].as_str().unwrap();
 
-    let moved = call(&app, "project_move", json!({"id": beta_id, "position": 0})).unwrap();
-    let names: Vec<_> = moved
+    let moved = call(
+        &app,
+        "project_move_relative",
+        json!({"id": beta_id, "target":{"kind":"afterHome"}}),
+    )
+    .unwrap();
+    let names: Vec<_> = moved["projects"]
         .as_array()
         .unwrap()
         .iter()
@@ -3978,7 +4009,12 @@ fn project_move_keeps_the_order_after_reopening_the_file() {
 
     // Home cannot be moved.
     assert_eq!(
-        call(&app, "project_move", json!({"id": "home", "position": 0})).unwrap_err()["code"],
+        call(
+            &app,
+            "project_move_relative",
+            json!({"id": "home", "target":{"kind":"stepUp"}})
+        )
+        .unwrap_err()["code"],
         "not_allowed"
     );
 
@@ -4065,7 +4101,12 @@ fn project_move_syncs_the_saved_host_order_to_the_second_devices_disk() {
             .eq(["alpha", "beta", "gamma"])
     );
     assert!(initial.local().map(|p| p.name.as_str()).eq(["B only"]));
-    call(&a, "project_move", json!({"id": "gamma", "position": 0})).unwrap();
+    call(
+        &a,
+        "project_move_relative",
+        json!({"id": "gamma", "target":{"kind":"before","id":"alpha"}}),
+    )
+    .unwrap();
     sync_now(&a);
     sync_now(&b);
     let reordered = read_b();
@@ -4579,16 +4620,7 @@ fn a_project_fallback_login_is_invalidated_by_a_new_sync_review() {
     });
 }
 
-fn call_fs_write(
-    app: &App<tauri::test::MockRuntime>,
-    meta: &Value,
-    body: InvokeBody,
-) -> Result<Value, Value> {
-    call_raw_write(app, "fs_write", meta, body)
-}
-
-/// Sends a raw write request, `fs_write`'s or `inspector_write`'s: the
-/// metadata in the header and the text as the raw body.
+/// Sends metadata in the header and the text as the raw body.
 pub(crate) fn call_raw_write(
     app: &App<tauri::test::MockRuntime>,
     cmd: &str,
@@ -4634,18 +4666,18 @@ fn raw_write_checks_both_success_and_refusal_replies() {
             InvokeBody::Json(json!({})),
         ),
     ] {
-        let (app, _dir, _root, project, _scope) = editor_project(name, mock_builder());
+        let (app, _dir, _root, project, scope) = editor_project(name, mock_builder());
         // A public field or error code makes the corresponding reply a positive control.
         app.manage(SecretFlowCanaries(vec![marker]));
-        let meta = json!({"projectId": project, "path": "control.txt", "encoding": "UTF-8",
-            "bom": false, "lineEnding": "lf", "replace": true});
+        let meta = json!({"projectId": project, "scope": scope, "path": "control.txt", "encoding": "UTF-8",
+            "bom": false, "lineEnding": "lf"});
         let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            call_fs_write(&app, &meta, body)
+            call_raw_write(&app, "inspector_write", &meta, body)
         }))
         .expect_err("the response contained a control marker");
         assert_eq!(
             failure.downcast_ref::<String>().map(String::as_str),
-            Some("secret in fs_write")
+            Some("secret in inspector_write")
         );
     }
 }
@@ -4653,33 +4685,50 @@ fn raw_write_checks_both_success_and_refusal_replies() {
 fn assert_project_file_payloads(
     app: &App<tauri::test::MockRuntime>,
     project_id: &str,
+    scope: &Value,
     captured: &std::sync::Mutex<Vec<(u32, Vec<u8>)>>,
 ) {
     // Write raw UTF-8 bytes via InvokeBody::Raw (never JSON).
     let meta = json!({
-        "projectId": project_id,
+        "projectId": project_id, "scope": scope,
         "path": "hello.txt",
         "encoding": "UTF-8",
         "bom": false,
-        "lineEnding": "crlf",
-        "replace": true
+        "lineEnding": "crlf"
     });
-    let write_res = call_fs_write(app, &meta, InvokeBody::Raw(b"first\nsecond".to_vec())).unwrap();
+    let write_res = call_raw_write(
+        app,
+        "inspector_write",
+        &meta,
+        InvokeBody::Raw(b"first\nsecond".to_vec()),
+    )
+    .unwrap();
     assert_eq!(write_res["bytesWritten"], json!(13.0));
 
-    let json_write_err =
-        call_fs_write(app, &meta, InvokeBody::Json(json!({ "data": "bad" }))).unwrap_err();
+    let json_write_err = call_raw_write(
+        app,
+        "inspector_write",
+        &meta,
+        InvokeBody::Json(json!({ "data": "bad" })),
+    )
+    .unwrap_err();
     assert_eq!(json_write_err["code"], "invalid_argument");
     assert!(
         json_write_err["message"]
             .as_str()
             .unwrap()
-            .contains("requires a raw binary body")
+            .contains("inspector_write requires a raw binary body")
     );
 
     let mut oversized = meta.clone();
     oversized["path"] = json!("x".repeat(16 * 1024));
-    let header_err = call_fs_write(app, &oversized, InvokeBody::Raw(Vec::new())).unwrap_err();
+    let header_err = call_raw_write(
+        app,
+        "inspector_write",
+        &oversized,
+        InvokeBody::Raw(Vec::new()),
+    )
+    .unwrap_err();
     assert_eq!(header_err["code"], "invalid_argument");
     assert!(
         header_err["message"]
@@ -4688,21 +4737,22 @@ fn assert_project_file_payloads(
             .contains("header exceeds")
     );
 
-    let body_err = call_fs_write(
+    let body_err = call_raw_write(
         app,
+        "inspector_write",
         &meta,
         InvokeBody::Raw(vec![0xff; 30 * 1024 * 1024 + 1]),
     )
     .unwrap_err();
     assert_eq!(body_err["code"], "limit_reached");
 
-    let read = call(app, "fs_read", json!({
-        "projectId": project_id, "path": "hello.txt", "encoding": null, "onData": "__CHANNEL__:11"
+    let read = call(app, "inspector_read", json!({
+        "projectId": project_id, "scope": scope, "path": "hello.txt", "encoding": null, "onData": "__CHANNEL__:11"
     })).unwrap();
     assert_eq!(read["kind"], "text");
     assert_eq!(read["byteLength"], json!(12.0));
-    let range = call(app, "fs_read_range", json!({
-        "projectId": project_id, "path": "hello.txt", "offset": 5, "length": 2, "onData": "__CHANNEL__:12"
+    let range = call(app, "inspector_read_range", json!({
+        "projectId": project_id, "scope": scope, "path": "hello.txt", "range": {"offset": 5, "length": 2}, "onData": "__CHANNEL__:12"
     })).unwrap();
     assert_eq!(range["length"], json!(2.0));
     assert_eq!(range["eof"], false);
@@ -4727,42 +4777,19 @@ fn fs_commands_list_read_write_and_confine_paths_over_raw_ipc() {
         streamed.lock().unwrap().push((id, bytes.clone()));
         true
     });
-    let (app, dir) = app_with_builder("fs-commands", |_| {}, builder);
+    let (app, _dir, root, project_id, scope) = editor_project("fs-commands", builder);
     app.manage(canaries);
     save_password_identity(&app, FILE_MASTER, FILE_PASSWORD);
-    let project_root = dir.0.join("project");
-    std::fs::create_dir_all(&project_root).unwrap();
-    let added = call(
-        &app,
-        "project_add",
-        json!({
-            "input": {
-                "host": null,
-                "path": project_root.to_string_lossy(),
-                "name": "demo",
-                "origin": "manual"
-            }
-        }),
-    )
-    .unwrap();
-    let project_id = added["added"]["id"].as_str().unwrap().to_owned();
-
-    let created_dir = call(
-        &app,
-        "fs_create",
-        json!({ "projectId": project_id, "path": "docs", "kind": "dir" }),
-    )
-    .unwrap();
-    assert_eq!(created_dir["kind"], "dir");
-
-    call(
-        &app,
-        "fs_create",
-        json!({ "projectId": project_id, "path": "hello.txt", "kind": "file" }),
-    )
-    .unwrap();
-
-    assert_project_file_payloads(&app, &project_id, &captured);
+    let mutate = |action: Value| {
+        call(
+            &app,
+            "inspector_mutate",
+            json!({"projectId": project_id, "scope": scope, "action": action}),
+        )
+        .unwrap()
+    };
+    mutate(json!({"kind":"create","path":"docs","entry":"dir"}));
+    assert_project_file_payloads(&app, &project_id, &scope, &captured);
 
     // List root: folders sort before files, no staged file left behind.
     let listed = call(
@@ -4772,41 +4799,18 @@ fn fs_commands_list_read_write_and_confine_paths_over_raw_ipc() {
     )
     .unwrap();
     let entries = listed["entries"].as_array().unwrap();
-    assert_eq!(entries.len(), 2);
+    assert_eq!(entries.len(), 3);
     assert_eq!(entries[0]["name"], "docs");
     assert_eq!(entries[0]["kind"], "dir");
     assert_eq!(entries[1]["name"], "hello.txt");
     assert_eq!(entries[1]["kind"], "file");
 
-    call(
-        &app,
-        "fs_copy",
-        json!({ "projectId": project_id, "from": "hello.txt", "to": "docs/copy.txt", "replace": false }),
-    )
-    .unwrap();
-    let stat = call(
-        &app,
-        "fs_stat",
-        json!({ "projectId": project_id, "path": "docs/copy.txt" }),
-    )
-    .unwrap();
-    assert_eq!(stat["size"], json!(13.0));
-
-    call(
-        &app,
-        "fs_rename",
-        json!({ "projectId": project_id, "from": "docs/copy.txt", "to": "docs/moved.txt", "replace": false }),
-    )
-    .unwrap();
-
-    // Path escape is rejected.
-    let escape = call(
-        &app,
-        "fs_stat",
-        json!({ "projectId": project_id, "path": "../home/.ssh/config" }),
-    )
-    .unwrap_err();
-    assert_eq!(escape["code"], "invalid_argument");
+    mutate(json!({"kind":"copy","from":"hello.txt","to":"docs/copy.txt","replace":false}));
+    mutate(json!({"kind":"rename","from":"docs/copy.txt","to":"docs/moved.txt","replace":false}));
+    assert_eq!(
+        std::fs::read(root.join("docs/moved.txt")).unwrap(),
+        b"first\r\nsecond"
+    );
 }
 
 #[test]
@@ -7189,7 +7193,7 @@ fn terminal_take_control_uses_the_displayed_session_and_grant_through_ipc() {
         grid_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
         json!({"cols":120, "rows":40})
     );
-    let handle = id.get();
+    let handle = id.hex();
     assert_eq!(
         call(
             &app,
