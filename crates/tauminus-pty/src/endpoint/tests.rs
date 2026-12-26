@@ -336,6 +336,23 @@ async fn connections_over_the_limit_wait_for_one_to_end() {
 }
 
 #[tokio::test]
+async fn more_waits_than_64_leave_room_for_other_commands() {
+    let server = server(LIMITS);
+    let answered = timeout(Duration::from_secs(20), async {
+        let mut waits = Vec::new();
+        for _ in 0..70 {
+            let mut client = connect(&server).await;
+            client.write_all(&line(&request("wait"))).await.unwrap();
+            waits.push(client);
+        }
+        until(&server.fake.waiting, waits.len()).await;
+        ask(&server, &line(&request("ls"))).await
+    });
+    let reply = answered.await.expect("the waits hold every connection");
+    assert_eq!(parsed(&reply)["agents"], json!([]));
+}
+
+#[tokio::test]
 async fn waits_run_side_by_side_and_end_with_their_caller() {
     let server = server(short());
     let fake = Arc::clone(&server.fake);
