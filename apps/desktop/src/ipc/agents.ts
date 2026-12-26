@@ -73,7 +73,8 @@ export interface AgentsClient {
   cancel(key: AgentKeyView): Promise<void>;
   /** This device showed the session's result. */
   seen(key: AgentKeyView, device?: "desktop" | "phone", serial?: string): Promise<void>;
-  noticePane?(key: AgentKeyView | null): Promise<void>;
+  /** The selected pane's agent, or else its session, where a found run would show. */
+  noticePane?(key: AgentKeyView | null, session?: string): Promise<void>;
   muteNotices?(key: AgentKeyView, muted: boolean | null): Promise<boolean>;
   hostMode(): Promise<YoloPolicyView>;
   setHostMode(revision: number, enabled: boolean, selected: string[]): Promise<YoloPolicyView>;
@@ -169,8 +170,8 @@ export const tauriAgents: AgentsClient = {
   cancel: async (key) => {
     await unwrap(commands.agentCancel(key));
   },
-  noticePane: async (key) => {
-    await unwrap(commands.agentNoticePane(key));
+  noticePane: async (key, session) => {
+    await unwrap(commands.agentNoticePane(key, session ?? null));
   },
   muteNotices: (key, muted) => unwrap(commands.agentNoticeMute(key, muted)),
   seen: async (key, device, serial) => {

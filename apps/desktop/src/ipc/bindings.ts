@@ -378,13 +378,16 @@ export const commands = {
 	agentInputChanged: (session: SessionHandle, epoch: number) => __TAURI_INVOKE<void>("agent_input_changed", { session, epoch }),
 	/**  This device showed the session's result to the user. */
 	agentSeen: (key: AgentKeyView, device: "desktop" | "phone" | null, serial: string | null) => typedError<null, CommandError>(__TAURI_INVOKE("agent_seen", { key, device, serial })),
-	/**  The live agent pane currently selected on this device, if any. */
+	/**
+	 *  What this device has selected: the pane's agent by its key, or else the
+	 *  pane's session, where a run found in it would show.
+	 */
 	agentNoticePane: (key: {
 	/**  The saved host; `null` for this computer. */
 	hostId: string | null,
 	instance: string,
 	runtimeId: string,
-} | null) => typedError<null, CommandError>(__TAURI_INVOKE("agent_notice_pane", { key })),
+} | null, session: string | null) => typedError<null, CommandError>(__TAURI_INVOKE("agent_notice_pane", { key, session })),
 	/**  Read this session's mute state, optionally changing it on this device. */
 	agentNoticeMute: (key: AgentKeyView, muted: boolean | null) => typedError<boolean, CommandError>(__TAURI_INVOKE("agent_notice_mute", { key, muted })),
 	/**
@@ -1179,7 +1182,7 @@ export type AgentAnswersView = {
 	keys: ([string, string])[],
 };
 
-export type AgentAttentionView = "needsInput" | "failed" | "interrupted" | "completed";
+export type AgentAttentionView = "needsInput" | "failed" | "completed";
 
 /**  One agent CLI's row of the matrix. */
 export type AgentCapabilitiesView = {
@@ -3098,6 +3101,8 @@ export type LifecycleEvent =
 { kind: "quitRequested" } | 
 /**  The user clicked the native notification for this agent session. */
 { kind: "agentNoticeOpened"; key: AgentKeyView } | 
+/**  The user clicked the native notification for a run found in a terminal. */
+{ kind: "observedNoticeOpened"; observationId: string; generation: number } | 
 /**  The main window was hidden into the tray. */
 { kind: "hiddenToTray" } | 
 /**  The main window was restored from the tray. */

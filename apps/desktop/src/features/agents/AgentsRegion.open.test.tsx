@@ -507,7 +507,7 @@ describe("Needs input", () => {
     app.tabs.showTab(tab.id);
     await expect.poll(terminal.getActivity).toBe("idle");
     app.tabs.showTab(other.id);
-    agents.report(key, { activity: "idle", result: "interrupted" }, "interrupted");
+    agents.report(key, { activity: "idle", result: "interrupted", unseen: true }, "failed");
     await expect.poll(terminal.getActivity).toBe("error");
     app.tabs.showTab(tab.id);
     await expect.poll(terminal.getActivity).toBe("idle");
@@ -626,7 +626,7 @@ describe("opening an Agents row", () => {
       release = resolve;
     });
     const noticePane = vi
-      .fn<(key: AgentKeyView | null) => Promise<void>>()
+      .fn<(key: AgentKeyView | null, session?: string) => Promise<void>>()
       .mockResolvedValue(undefined)
       .mockReturnValueOnce(pending);
     Object.assign(agents, { noticePane });
@@ -643,7 +643,11 @@ describe("opening an Agents row", () => {
       await settle();
       expect(noticePane.mock.calls).toEqual([[key]]);
       release();
-      await waitFor(() => expect(noticePane.mock.calls).toEqual([[key], [null]]));
+      // The new tab's pane runs no agent: its session is told instead.
+      const shell = () => app.workspace.terminal(app.workspace.activeTab!.focused)?.sessionId;
+      await waitFor(() => expect(noticePane.mock.calls.at(-1)).toEqual([null, shell()]));
+      expect(noticePane.mock.calls[0]).toEqual([key]);
+      expect(noticePane.mock.calls.slice(1).every(([agent]) => agent === null)).toBe(true);
     } finally {
       release();
       focused.mockRestore();

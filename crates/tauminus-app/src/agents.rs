@@ -74,7 +74,7 @@ use std::time::Duration;
 use tauminus_domain::agent_gate::{self, Refusal};
 use tauminus_domain::agent_launch::{AgentCli, AgentMode, LaunchToken};
 use tauminus_domain::agent_status::{AgentState, Evidence, HostTime, Source};
-use tauminus_domain::notify_gate::Notice;
+use tauminus_domain::notify_gate::{Notice, result_notice};
 use tauminus_domain::{AgentRef, HostRef, ProjectId, SessionId, SessionKey, TerminalSize};
 use thiserror::Error;
 use tokio::sync::broadcast;
@@ -205,7 +205,6 @@ impl From<&AgentRow> for AttentionObservation {
 
 impl AttentionObservation {
     fn edge(&self, previous: Option<&Self>, row: &AgentRow) -> Option<Notice> {
-        use tauminus_domain::agent_status::TurnResult;
         if row.state.is_stale() {
             return None;
         }
@@ -221,12 +220,8 @@ impl AttentionObservation {
         if self.activity.is_working() || self.serial == previous.map_or(0, |old| old.serial) {
             return None;
         }
-        match row.state.result()? {
-            TurnResult::Failed if row.unseen || row.phone_unseen => Some(Notice::Failed),
-            TurnResult::Completed if row.unseen || row.phone_unseen => Some(Notice::Completed),
-            TurnResult::Interrupted => Some(Notice::Interrupted),
-            _ => None,
-        }
+        let notice = result_notice(row.state.result()?)?;
+        (row.unseen || row.phone_unseen).then_some(notice)
     }
 }
 

@@ -49,6 +49,7 @@ use tauminus_app::observer::{
 use tauminus_app::ports::{ForegroundProbe, ObserverCapability, UnsupportedReason};
 use tauminus_domain::HostRef;
 use tauminus_domain::agent_status::{Activity, InputKind, TurnResult};
+use tauminus_domain::notify_gate::NoticeKey;
 use tauri::State;
 use tauri::ipc::Channel;
 
@@ -231,7 +232,7 @@ pub(crate) enum PaneDetectorView {
     Managed,
 }
 
-fn observation_id(id: ObservationId) -> String {
+pub(crate) fn observation_id(id: ObservationId) -> String {
     format!("o{}", id.get())
 }
 
@@ -360,6 +361,11 @@ struct Streams {
 }
 
 impl ObservedAgents {
+    /// What the notices follow (#1182).
+    pub(crate) fn observations(&self) -> Arc<dyn Observations> {
+        Arc::clone(&self.observations)
+    }
+
     pub(crate) fn new(observations: Arc<dyn Observations>) -> Self {
         Self {
             observations,
@@ -512,6 +518,7 @@ pub(crate) fn observed_agents_snapshot(
 #[specta::specta]
 #[expect(clippy::needless_pass_by_value, reason = "Tauri injects command state")]
 pub(crate) fn observed_agent_seen(
+    notices: State<'_, crate::notices::agents::AgentNotices>,
     observed: State<'_, ObservedAgents>,
     observation_id: String,
     serial: String,
@@ -522,7 +529,10 @@ pub(crate) fn observed_agent_seen(
     let serial = serial
         .parse()
         .map_err(|_| invalid("invalid agent result serial"))?;
-    observed.observations.seen(id, serial);
+    if let Some(session) = observed.observations.seen(id, serial) {
+        // A Done that waits for this run is dropped.
+        notices.seen_if(&NoticeKey::Observed(session), || true);
+    }
     Ok(())
 }
 

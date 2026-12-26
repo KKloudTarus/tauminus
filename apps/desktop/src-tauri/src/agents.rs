@@ -20,6 +20,7 @@ use tauminus_app::ports::{
 use tauminus_app::preflight::Preflight;
 use tauminus_domain::agent_launch::{AgentCli, AgentMode, LaunchToken};
 use tauminus_domain::agent_status::{Activity, HostTime, InputKind, Source, TurnResult};
+use tauminus_domain::notify_gate::NoticeKey;
 use tauminus_domain::preflight::{CheckStatus, HostInventory};
 use tauminus_domain::{
     HostId, HostRef, OsFamily, ProjectId, RuntimeId, RuntimeInstance, SessionKey,
@@ -699,7 +700,6 @@ impl From<&AgentRow> for AgentRowView {
 pub(crate) enum AgentAttentionView {
     NeedsInput,
     Failed,
-    Interrupted,
     Completed,
 }
 
@@ -709,7 +709,6 @@ impl From<tauminus_domain::notify_gate::Notice> for AgentAttentionView {
         match value {
             Notice::NeedsInput => Self::NeedsInput,
             Notice::Failed => Self::Failed,
-            Notice::Interrupted => Self::Interrupted,
             Notice::Completed => Self::Completed,
         }
     }
@@ -1120,7 +1119,7 @@ pub(crate) fn agent_seen(
     )? {
         return Ok(());
     }
-    notices.seen_if(&key, || {
+    notices.seen_if(&NoticeKey::Managed(key.clone()), || {
         serial.is_none_or(|observed| {
             agents
                 .sessions

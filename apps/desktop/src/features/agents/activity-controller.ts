@@ -8,6 +8,8 @@ import { isLive } from "@/features/workspace/close-tab.ts";
 import { type PaneId, paneIds } from "@/features/workspace/layout.ts";
 import type { Tab } from "@/features/workspace/workspace.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
+import type { ObservedRunRef } from "./live-runs.ts";
+import { activateRun } from "./run-activation.ts";
 import { rememberPaneConversation } from "@/app/agent-conversation.ts";
 import { agentKeyId, type AgentAttentionView } from "@/ipc/agents.ts";
 import type { WindowState } from "@/app/window-state.ts";
@@ -16,7 +18,6 @@ import type { Workbench } from "@/app/workbench.ts";
 const PANE_MARK = {
   needsInput: "waiting",
   failed: "error",
-  interrupted: "error",
   completed: "unread",
 } satisfies Record<AgentAttentionView, Exclude<PaneAttention, "idle">>;
 
@@ -70,6 +71,13 @@ export class AgentActivityController {
     const next = this.#pendingNotices.shift();
     this.#app.setState(next ? { ...rest, notificationTarget: next } : rest);
     return true;
+  }
+
+  /** A click on the notice of a found run: its pane, while that run is in it. */
+  openObservedNotice(ref: ObservedRunRef): void {
+    if (!this.#app.observedRuns.resolve(ref)) return;
+    this.#app.savedWorkspaces.closeStart(false);
+    if (activateRun(this.#app, { kind: "observed", ref })) this.#app.focusShownPane();
   }
 
   setNeedsInputOpen(open: boolean): void {
@@ -181,11 +189,18 @@ export class AgentActivityController {
           !this.#app.start.getSnapshot().open &&
           !(typeof document !== "undefined" && document.hidden);
         const selected = visible ? shownKey(true) : undefined;
-        const selectedId = selected && agentKeyId(selected);
+        // Without an agent of its own, the session: a run found in it is on show.
+        const tab = visible && !selected ? this.#app.workspace.activeTab : undefined;
+        const session = tab && this.#app.workspace.terminal(tab.focused)?.sessionId;
+        const selectedId = selected ? agentKeyId(selected) : session;
         if (selectedId !== noticePane) {
           noticePane = selectedId;
           focusUpdate = focusUpdate
-            .then(() => agents.client.noticePane?.(selected ?? null))
+            .then(() =>
+              session === undefined
+                ? agents.client.noticePane?.(selected ?? null)
+                : agents.client.noticePane?.(null, session),
+            )
             .catch((error: unknown) =>
               console.warn("Agent notification focus update failed", error),
             );

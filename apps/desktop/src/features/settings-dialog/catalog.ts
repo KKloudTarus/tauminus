@@ -92,13 +92,7 @@ export const CATALOG: readonly Entry[] = [
     id: "notify.failed",
     group: "notifications",
     label: "Failed",
-    description: "A confirmed error in an agent or command.",
-  },
-  {
-    id: "notify.interrupted",
-    group: "notifications",
-    label: "Interrupted",
-    description: "An agent stops unexpectedly during a task.",
+    description: "A confirmed error in an agent or command, or an agent that stops unexpectedly.",
   },
   {
     id: "notify.transfer",
