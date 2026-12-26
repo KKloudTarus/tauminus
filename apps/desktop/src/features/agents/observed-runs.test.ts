@@ -63,6 +63,7 @@ function row(patch: Partial<ObservedAgentView> & { sessionId: string }): Observe
     inputKind: null,
     result: null,
     source: null,
+    rule: null,
     stale: false,
     revision: 1,
     ...patch,

@@ -28,6 +28,7 @@ export const OBSERVED_AGENT_FIXTURES: readonly ObservedAgentFixture[] = [
           "inputKind": null,
           "result": null,
           "source": null,
+          "rule": null,
           "stale": false,
           "revision": 1
         }
@@ -49,6 +50,7 @@ export const OBSERVED_AGENT_FIXTURES: readonly ObservedAgentFixture[] = [
           "inputKind": null,
           "result": null,
           "source": null,
+          "rule": null,
           "stale": false,
           "revision": 1
         }
@@ -66,6 +68,7 @@ export const OBSERVED_AGENT_FIXTURES: readonly ObservedAgentFixture[] = [
           "inputKind": null,
           "result": null,
           "source": null,
+          "rule": null,
           "stale": false,
           "revision": 1
         }
@@ -88,6 +91,7 @@ export const OBSERVED_AGENT_FIXTURES: readonly ObservedAgentFixture[] = [
           "inputKind": null,
           "result": null,
           "source": null,
+          "rule": null,
           "stale": false,
           "revision": 1
         }
@@ -104,6 +108,7 @@ export const OBSERVED_AGENT_FIXTURES: readonly ObservedAgentFixture[] = [
           "inputKind": null,
           "result": null,
           "source": "osc7501",
+          "rule": null,
           "stale": false,
           "revision": 2
         }
@@ -120,6 +125,7 @@ export const OBSERVED_AGENT_FIXTURES: readonly ObservedAgentFixture[] = [
           "inputKind": null,
           "result": null,
           "source": "osc7501",
+          "rule": null,
           "stale": true,
           "revision": 3
         }
@@ -136,6 +142,7 @@ export const OBSERVED_AGENT_FIXTURES: readonly ObservedAgentFixture[] = [
           "inputKind": null,
           "result": null,
           "source": "osc7501",
+          "rule": null,
           "stale": false,
           "revision": 4
         }
@@ -153,6 +160,7 @@ export const OBSERVED_AGENT_FIXTURES: readonly ObservedAgentFixture[] = [
           "inputKind": null,
           "result": null,
           "source": "osc7501",
+          "rule": null,
           "stale": false,
           "revision": 4
         }
@@ -175,6 +183,7 @@ export const OBSERVED_AGENT_FIXTURES: readonly ObservedAgentFixture[] = [
           "inputKind": null,
           "result": null,
           "source": null,
+          "rule": null,
           "stale": false,
           "revision": 1
         }
@@ -206,6 +215,7 @@ export const OBSERVED_AGENT_FIXTURES: readonly ObservedAgentFixture[] = [
           "inputKind": null,
           "result": null,
           "source": null,
+          "rule": null,
           "stale": false,
           "revision": 1
         }
@@ -222,6 +232,7 @@ export const OBSERVED_AGENT_FIXTURES: readonly ObservedAgentFixture[] = [
           "inputKind": null,
           "result": null,
           "source": null,
+          "rule": null,
           "stale": true,
           "revision": 2
         }
@@ -238,6 +249,7 @@ export const OBSERVED_AGENT_FIXTURES: readonly ObservedAgentFixture[] = [
           "inputKind": null,
           "result": null,
           "source": null,
+          "rule": null,
           "stale": true,
           "revision": 3
         }
@@ -254,6 +266,7 @@ export const OBSERVED_AGENT_FIXTURES: readonly ObservedAgentFixture[] = [
           "inputKind": null,
           "result": null,
           "source": null,
+          "rule": null,
           "stale": false,
           "revision": 4
         }
@@ -271,6 +284,7 @@ export const OBSERVED_AGENT_FIXTURES: readonly ObservedAgentFixture[] = [
           "inputKind": null,
           "result": null,
           "source": null,
+          "rule": null,
           "stale": false,
           "revision": 4
         }
@@ -305,6 +319,7 @@ export const OBSERVED_AGENT_FIXTURES: readonly ObservedAgentFixture[] = [
           "inputKind": null,
           "result": null,
           "source": null,
+          "rule": null,
           "stale": false,
           "revision": 1
         }

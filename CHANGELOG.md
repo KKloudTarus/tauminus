@@ -10,6 +10,12 @@ and this project adheres to
 
 ### Added
 
+- A CLI that sends no status reports, such as Gemini CLI or GitHub Copilot CLI,
+  typed into a local terminal shows from its screen whether it works, waits for
+  you or is idle. The screen rules are Herdr's (Apache-2.0), for 13 agent CLIs,
+  and agents started from the app read them too. Session info names the rule and
+  its version and holds no text of the screen
+  ([#1183](https://github.com/KKloudTarus/tauminus/issues/1183)).
 - A `claude`, `codex` or `opencode` typed into a local terminal shows in its
   row whether it works, waits for you or finished, with no setup and no hooks.
   The terminal now answers the OSC 7501 status query Claude Code asks when it

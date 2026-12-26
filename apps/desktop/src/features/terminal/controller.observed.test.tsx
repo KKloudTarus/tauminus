@@ -105,6 +105,7 @@ function row(sessionId: string, cliId: string, generation = 1, n = 1): ObservedA
     inputKind: null,
     result: null,
     source: null,
+    rule: null,
     stale: false,
     revision: 1,
   };

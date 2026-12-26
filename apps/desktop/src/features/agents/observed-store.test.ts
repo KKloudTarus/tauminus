@@ -31,6 +31,7 @@ function row(
     inputKind: null,
     result: null,
     source: null,
+    rule: null,
     stale: false,
     revision,
   };

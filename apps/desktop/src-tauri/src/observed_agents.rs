@@ -7,7 +7,8 @@
 //! These views are the whole of what an observed run may tell the webview:
 //! the fields of [`OBSERVED_AGENT_FIELDS`] and nothing else. No process id,
 //! path, argument, environment, transcript or message text has a field
-//! here or in the app-level row they are made from. They are desktop-local:
+//! here or in the app-level row they are made from; a screen rule is named
+//! by its id and version. They are desktop-local:
 //! never synced, never sent to a paired phone, never stored.
 //!
 //! An `observationId` is opaque and is not an `AgentKeyView`: it reaches no
@@ -101,7 +102,7 @@ const MAX_BATCH: usize = STREAM_CAPACITY;
 
 /// Every key an [`ObservedAgentView`] serializes, and the only ones it may.
 #[cfg(test)]
-pub(crate) const OBSERVED_AGENT_FIELDS: [&str; 10] = [
+pub(crate) const OBSERVED_AGENT_FIELDS: [&str; 11] = [
     "observationId",
     "sessionId",
     "generation",
@@ -110,6 +111,7 @@ pub(crate) const OBSERVED_AGENT_FIELDS: [&str; 10] = [
     "inputKind",
     "result",
     "source",
+    "rule",
     "stale",
     "revision",
 ];
@@ -134,11 +136,22 @@ pub(crate) struct ObservedAgentView {
     result: Option<TurnResultView>,
     /// The source of the latest evidence for the activity.
     source: Option<EvidenceSourceView>,
+    /// The screen rule behind the activity, when the screen gave it.
+    rule: Option<ObservedRuleView>,
     /// Kept through a transient failure or a disconnect; it may have ended.
     stale: bool,
     /// Counts this observation's upserts, from 1.
     #[specta(type = u32)]
     revision: u64,
+}
+
+/// A screen rule by name, never any text of the screen.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ObservedRuleView {
+    id: String,
+    /// The version of its rule set.
+    version: String,
 }
 
 /// One numbered change of the observed runs. Apply in order; see
@@ -251,6 +264,10 @@ impl TryFrom<&Observation> for ObservedAgentView {
             input_kind: status.input_kind.map(input_kind),
             result: status.result.map(turn_result),
             source: status.source.map(Into::into),
+            rule: status.rule.as_ref().map(|rule| ObservedRuleView {
+                id: rule.rule.clone(),
+                version: rule.version.clone(),
+            }),
             stale: status.stale,
             revision: row.revision,
         })

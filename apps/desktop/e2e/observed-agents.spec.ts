@@ -34,6 +34,7 @@ async function put(page: Page, rows: readonly Row[]): Promise<void> {
         generation: 1,
         result: null,
         source: null,
+        rule: null,
         inputKind: null,
         stale: false,
         revision: 1,

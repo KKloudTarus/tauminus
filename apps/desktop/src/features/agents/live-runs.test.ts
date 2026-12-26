@@ -26,6 +26,7 @@ function row(patch: Partial<ObservedAgentView> = {}): ObservedAgentView {
     inputKind: null,
     result: null,
     source: null,
+    rule: null,
     stale: false,
     revision: 1,
     ...patch,

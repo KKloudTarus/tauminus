@@ -446,9 +446,9 @@ failed, blocked or unsupported, with its reason.
 
 ### Activity of an observed run
 
-An observed run starts with Unknown activity, and one kind of evidence can
+An observed run starts with Unknown activity, and two kinds of evidence can
 change it: an OSC 7501 report the pane's output carries, naming the run's
-product in `app` (#1049, #1181). The session keeps the reports as the records
+product in `app` (#1049, #1181), and the screen rules (#1183, below). The session keeps the reports as the records
 of ADR 0037: the root record, and the children that wait for the user. The
 producer hands each change of them, in order, to
 `status_report(session, generation, process, report, stamp)`, which runs it
@@ -474,10 +474,8 @@ process or naming another product or none (`Unbound`), except the release
 release can only make the activity Unknown.
 
 Nothing else sets it. A hook needs the launch key an observed run never has.
-Screen rules are not taken: they were measured on managed launches, and an
-observed run gives no held-out trace that they add requests without false
-ones. OSC 9, OSC 777, BEL, the title, silence, output volume, process
-presence and exit codes prove no work and no result. The app answers the OSC
+OSC 9, OSC 777, BEL, output volume, process presence and exit codes prove no
+work and no result. The app answers the OSC
 7501 query (ADR 0037, amended by #1181), which Claude Code needs before it
 reports anything.
 
@@ -529,6 +527,27 @@ PowerShell 7.7.1 and Windows PowerShell 5.1. Limits: a child with no console,
 as a graphical program has, or whose console cannot be read is still taken as
 the pane's. So is a program run by `Start-ThreadJob`, which has no host: it
 is a direct child of the shell on the shell's console.
+
+#### The screen of an observed run
+
+Amended 2026-12-26 by [#1183](https://github.com/KKloudTarus/tauminus/issues/1183).
+The screen rules of ADR 0037 read the screen of a bound run, so that a CLI
+with no status reports shows a status. Only a confirmed interactive run is
+read: a badge, and so every one-shot command, is not.
+
+The producer asks the session for a reader when a run is bound. The session's
+pump makes it between two batches of output, from a checkpoint of its screen
+model (size, what draws the screen, and the title and progress the running
+command set), so the reader hears every byte after the checkpoint and none
+before it. The checkpoint does not pass through the reader's bounded queue,
+and no report in old output is read as new. A reader goes with its run, its
+generation and its pane. One that lost output, or whose holder drew the screen
+anew, is replaced from a new checkpoint after 1 s.
+
+There is no reader while the run's records hold an OSC 7501 report, and what
+the screen said before goes with the first report. A row the screen set names
+its rule and the rule set's version, and no text of the screen reaches a row,
+IPC or a log. The 3 s without any match that mean Idle are in ADR 0037.
 
 ### WSL
 

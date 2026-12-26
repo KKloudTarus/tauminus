@@ -1,6 +1,6 @@
 # ADR 0037: Agent status from evidence
 
-- Status: accepted, amended 2026-12-04 (`M5-04`: the status hook is a mode of the guard helper, and the journal reader's stream), amended 2026-11-30 (two layers, OSC 7501, screen rules), amended 2026-12-01 (herdr-core carries the OSC 7501 kind; a runtime that keeps its sessions keeps its instance), amended 2026-12-02 (spike `M5-01` results: one journal per host with generations, agent keys, Codex hook trust, OSC 7501 per agent and through tmux, Cancelling as a view state), amended 2026-12-11 (guarded hosts are deferred to #814); amended 2026-12-22 by [ADR 0052](0052-remove-tmux-and-herdr.md) (tmux and Herdr sessions are no longer a source of status or identity); amended 2026-12-24 by [ADR 0053](0053-session-holders.md) (a session kept by a holder is known by the id of that holder), amended 2026-12-26 by [#1181](https://github.com/KKloudTarus/tauminus/issues/1181) (the app answers the OSC 7501 query, OSC 7501 moves the activity over a hook, a turn starts at Working)
+- Status: accepted, amended 2026-12-04 (`M5-04`: the status hook is a mode of the guard helper, and the journal reader's stream), amended 2026-11-30 (two layers, OSC 7501, screen rules), amended 2026-12-01 (herdr-core carries the OSC 7501 kind; a runtime that keeps its sessions keeps its instance), amended 2026-12-02 (spike `M5-01` results: one journal per host with generations, agent keys, Codex hook trust, OSC 7501 per agent and through tmux, Cancelling as a view state), amended 2026-12-11 (guarded hosts are deferred to #814); amended 2026-12-22 by [ADR 0052](0052-remove-tmux-and-herdr.md) (tmux and Herdr sessions are no longer a source of status or identity); amended 2026-12-24 by [ADR 0053](0053-session-holders.md) (a session kept by a holder is known by the id of that holder), amended 2026-12-26 by [#1181](https://github.com/KKloudTarus/tauminus/issues/1181) (the app answers the OSC 7501 query, OSC 7501 moves the activity over a hook, a turn starts at Working), amended 2026-12-26 by [#1183](https://github.com/KKloudTarus/tauminus/issues/1183) (screen rules in herdr's format; Idle from the screen waits 0.3 s; 3 s of silence means Idle for a CLI typed by hand)
 - Date: 2026-11-30
 
 ## Context
@@ -52,7 +52,9 @@ A session always carries two independent values, plus metadata:
 
 A pure state machine in `tauminus-domain`, `apply(state, evidence) -> state`,
 changes either layer only when evidence arrives. No timer and no silence moves
-it. Closing a tab is not Completed, a lost connection is not Cancelled or
+it. Amended 2026-12-26 (#1183): it still takes no clock; a silence reaches it
+only as a screen rules' Idle, for a CLI typed by hand (see the last
+amendment). Closing a tab is not Completed, a lost connection is not Cancelled or
 Interrupted, and a live process is not Working. Sending input to an Idle
 session still needs the user, since Idle only says the agent waits for a task.
 
@@ -85,7 +87,8 @@ current screen or stronger evidence, show Unknown. Sending input is governed
 separately by [ADR 0038](0038-agents-on-guarded-hosts.md#no-input-without-the-users-say).
 
 **Explain status** in Session info shows the source in use, the rule that
-matched and the evidence.
+matched and the evidence. Amended 2026-12-26 (#1183): the rule and the version
+of its set, never text of the screen.
 
 ### Hooks without editing the user's files
 
@@ -601,3 +604,44 @@ holder can no longer paint carries no records, and a picture without the root
 
 The state still says which transition the last hook gave and which OSC 7501
 gave, apart from the activity (#1185 reads it).
+
+## Amendment: screen rules and silence
+
+Date: 2026-12-26, [#1183](https://github.com/KKloudTarus/tauminus/issues/1183).
+
+### Rules
+
+The screen rules are [herdr](https://github.com/herdrdev/herdr)'s (Apache-2.0),
+in its format, for the 13 products of the catalog it has rules for;
+`crates/tauminus-agents/rules/UPSTREAM.md` names the commit and each change. A
+rule reads a region of the visible screen, the title or the progress report
+(`OSC 9;4`), and gives Working, Needs input or Idle. It never gives Completed
+or Failed. A rule of state `unknown` leaves the last report standing. The
+matching rule of the highest priority wins. A host's override replaces a set;
+an empty one turns the rules off, and the screen then says nothing: Unknown,
+never Idle. A file past a limit (512 characters a pattern, a compile budget
+for each file) is refused and the set in force stays.
+
+### The waits
+
+Both run on a timer, not on new output.
+
+- **Idle** needs the same rule to match for 0.3 s: a redraw can show an idle
+  screen for a moment. Working and Needs input count at once.
+- **Silence**, for a CLI typed by hand only: 3 s in which no rule matches, on a
+  screen that is whole, while the CLI does not report itself with OSC 7501,
+  mean Idle. Outside a turn that is plain Idle; inside one, the turn ends
+  Unconfirmed. Only a match stops the clock, however much is printed. An agent
+  started from the app never uses it: silence proves nothing for the send gate.
+
+### What is read
+
+A CLI typed by hand is read while its run is confirmed and interactive (ADR
+0051). A one-shot command, such as `claude -p` or `codex exec`, is never a run
+and never read. While OSC 7501 is live the screen of a CLI typed by hand is not
+read: the report decides, and what the rules said before goes with the first
+report. An agent started from the app is always read, so that a prompt on its
+screen keeps the send gate closed (rule 8 of the status machine).
+
+A CLI without a positive Idle rule, such as Gemini or Copilot, shows Idle only
+after the 3 s.

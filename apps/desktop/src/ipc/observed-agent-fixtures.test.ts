@@ -15,6 +15,7 @@ const FIELDS = [
   "observationId",
   "result",
   "revision",
+  "rule",
   "sessionId",
   "source",
   "stale",
