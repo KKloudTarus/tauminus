@@ -377,7 +377,10 @@ mod windows_tests {
         let path = format!(r#"C:\nowhere;"{}""#, folder.display());
         let found = find_program("tool", Some(&path), Some(".EXE;.CMD"), r"C:\");
         // Windows reads names in any case.
-        assert!(found.eq_ignore_ascii_case(folder.join("tool.cmd").to_str().unwrap()), "{found}");
+        assert!(
+            found.eq_ignore_ascii_case(folder.join("tool.cmd").to_str().unwrap()),
+            "{found}"
+        );
         // A name with an extension is that file.
         let found = find_program("tool.cmd", Some(&path), Some(".EXE;.CMD"), r"C:\");
         assert_eq!(found, folder.join("tool.cmd").to_str().unwrap());
