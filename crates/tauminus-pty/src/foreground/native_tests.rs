@@ -626,22 +626,35 @@ mod native {
     async fn every_expansion_product_is_found_and_its_exit_seen() {
         // (command, id, found on Linux)
         const PRODUCTS: [(&str, &str, bool); 16] = [
-            ("hermes", "hermes", false),
+            ("hermes", "hermes", true),
             ("pi", "pi", false),
-            ("omp", "omp", false),
+            ("omp", "omp", true),
             ("opencode", "opencode", true),
             ("gemini", "gemini-cli", true),
             ("cursor-agent", "cursor", false),
             ("copilot", "copilot-cli", true),
             ("qwen", "qwen-code", true),
-            ("kiro-cli", "kiro-cli", false),
-            ("goose", "goose", false),
-            ("aider", "aider", false),
+            ("kiro-cli", "kiro-cli", true),
+            ("goose", "goose", true),
+            ("aider", "aider", true),
             ("amp", "amp", true),
             ("cline", "cline", true),
             ("kilo", "kilo", true),
             ("crush", "crush", true),
             ("auggie", "auggie", true),
+        ];
+        // No evidence for them on macOS yet (#1175), so neither found nor
+        // refused there.
+        const NOT_YET_ON_MACOS: [&str; 9] = [
+            "hermes",
+            "pi",
+            "omp",
+            "cursor",
+            "copilot-cli",
+            "kiro-cli",
+            "goose",
+            "aider",
+            "cline",
         ];
         if std::env::var_os("TAUMINUS_NATIVE_AGENTS").is_none() {
             return;
@@ -655,7 +668,7 @@ mod native {
             {
                 continue;
             }
-            if !found && cfg!(target_os = "macos") {
+            if cfg!(target_os = "macos") && NOT_YET_ON_MACOS.contains(&cli) {
                 println!("PRODUCT {cli}: no expectation on macOS yet");
                 continue;
             }

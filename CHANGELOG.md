@@ -26,8 +26,25 @@ and this project adheres to
   Codex were checked there. Pi, Hermes and some others lose the mark their tab
   had by name until they are ([#1052](https://github.com/KKloudTarus/tauminus/issues/1052)).
 
+### Changed
+
+- **New tab** hides missing agent CLIs. Choose **Agent CLI settings…** to see
+  the full list or rescan the selected computer or host.
+
+### Security
+
+- YOLO starts the exact program you granted, such as Codex's native binary,
+  instead of the npm launcher that finds it, and checks its contents right
+  before it starts. On Windows nothing can swap it in between. Grants from
+  earlier versions need a new review, and a tool started by a wrapper script,
+  a version manager's shim or a mapped network drive is no longer offered YOLO
+  ([#1144](https://github.com/KKloudTarus/tauminus/issues/1144)).
+
 ### Removed
 
+- The workspace-wide terminal limit and the caps on attached agents and
+  session holders. Each tab still holds up to 16 panes. Older versions can
+  reject a saved workspace with more than 64 terminal panes.
 - The tmux and Herdr integrations
   ([#1079](https://github.com/KKloudTarus/tauminus/issues/1079),
   [ADR 0052](docs/adr/0052-remove-tmux-and-herdr.md)).
@@ -46,12 +63,27 @@ and this project adheres to
 
 ### Fixed
 
+- **Transfers** says when a file's folder has not been published yet. A
+  collapsed queue stays collapsed when you switch hosts or sections in
+  **Host tools** ([#1158](https://github.com/KKloudTarus/tauminus/issues/1158)).
+- Changing how a long **Agents** list is grouped no longer stutters
+  ([#1028](https://github.com/KKloudTarus/tauminus/issues/1028)).
 - Reloading the window no longer ends the terminals in it. Each tab shows its
   running session again, with its screen, title, folder and command blocks.
   The scrollback above the screen comes back only in a terminal that is kept.
+- Tauminus now shows Aider, goose, Hermes Agent and Oh My Pi started by hand in
+  a local terminal on Linux, and marks the tab of a Kiro CLI that asks you to
+  sign in. Another program of the same name in `~/.local/bin` is not taken for
+  one
+  ([#1130](https://github.com/KKloudTarus/tauminus/issues/1130)).
 - Tauminus now shows an agent CLI started from `pwsh` in a local terminal on
-  Linux. An agent inside a background job of that shell is not shown
+  Linux. An agent inside a `&` or `Start-Job` job of that shell is not shown
   ([#1152](https://github.com/KKloudTarus/tauminus/issues/1152)).
+- On Windows, Tauminus now shows Codex installed by its own installer, and an
+  agent CLI started from Nushell or through a launcher of the same name. An
+  agent opened in a window of its own (`Start-Process`) no longer marks the
+  pane it was started from
+  ([#1154](https://github.com/KKloudTarus/tauminus/issues/1154)).
 - Closing an SSH, Mosh or Telnet tab says that the connection ends and the
   remote process is unverified, instead of promising that the process ends.
   For a terminal that is kept on its host it says that the process ends

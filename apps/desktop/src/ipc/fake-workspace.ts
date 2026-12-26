@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // The current workspace in memory for tests and the `e2e` build. It keeps
-// the backend's bounds (64 panes, 16 per tab, unique tab ids, a selection
+// the backend's bounds (16 panes per tab, unique tab ids, a selection
 // names a tab of its own project, a Home tab is on This computer) and holds
 // what was saved last. A kept tab without a project or a kind, or a Home tab
 // on a saved host, fails to load with the reason, as in the backend, and
@@ -16,7 +16,6 @@
 // and its tests live in the backend.
 
 import { SessionCommandError } from "./sessions.ts";
-import type { WorkspaceSpec_Deserialize } from "./bindings.ts";
 import type {
   FailedTabView,
   LegacyImportView,
@@ -27,7 +26,6 @@ import type {
   WorkspacesClient,
 } from "./workspaces.ts";
 
-const MAX_PANES = 64;
 const MAX_PANES_PER_TAB = 16;
 const KEY = "e2e.tauminus.workspace";
 const KINDS: ReadonlySet<unknown> = new Set(["terminal", "agent", "preview", "diff"]);
@@ -74,7 +72,6 @@ function invalid(message: string): SessionCommandError {
 
 function check(workspace: WorkspaceSpec): void {
   const ids = new Set<string>();
-  let total = 0;
   for (const tab of workspace.tabs) {
     if (ids.has(tab.id)) throw invalid("tab id: it is used twice");
     ids.add(tab.id);
@@ -85,10 +82,6 @@ function check(workspace: WorkspaceSpec): void {
     if (count > MAX_PANES_PER_TAB) {
       throw new SessionCommandError({ code: "limit_reached", message: "panes in a tab" });
     }
-    total += count;
-  }
-  if (total > MAX_PANES) {
-    throw new SessionCommandError({ code: "limit_reached", message: "panes" });
   }
   const projects = new Set<string>();
   for (const selection of workspace.selections ?? []) {
@@ -147,7 +140,7 @@ const UNREADABLE: PaneTreeSpec = {
 
 export function fakeWorkspace(options: FakeWorkspaceOptions = {}): FakeWorkspace {
   // Legacy input may omit fields that a fully serialized workspace always contains.
-  let saved: WorkspaceSpec_Deserialize | undefined;
+  let saved: WorkspaceSpec | undefined;
   try {
     const kept = options.storage?.getItem(KEY);
     // A test fake: what it wrote itself is taken as it is.

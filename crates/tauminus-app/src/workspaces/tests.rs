@@ -417,7 +417,7 @@ async fn load_with(rig: &Rig, extra: Vec<TabRecord>) -> LoadedWorkspace {
             position: u32::try_from(position + 1).unwrap(),
             ..row
         });
-        rig.state.put_pane_tree(id, tree.clone()).await.unwrap();
+        rig.state.put_tree_unchecked(id, tree.clone());
     }
     rig.workspaces.load().await.unwrap()
 }
@@ -556,9 +556,7 @@ async fn a_failed_tab_with_an_unreadable_tree_is_not_counted_as_unreadable() {
     };
     rig.state.put_tab_unchecked(home_on_web.clone());
     rig.state
-        .put_pane_tree("home-on-web".into(), "not a tree".into())
-        .await
-        .unwrap();
+        .put_tree_unchecked("home-on-web".into(), "not a tree".into());
 
     let loaded = rig.workspaces.load().await.unwrap();
     assert_eq!(
@@ -621,9 +619,7 @@ async fn a_tab_that_cannot_be_read_becomes_one_placeholder() {
     rig.workspaces.save(doc).unwrap();
     rig.workspaces.flush().await.unwrap();
     rig.state
-        .put_pane_tree("t2".into(), "not a tree".into())
-        .await
-        .unwrap();
+        .put_tree_unchecked("t2".into(), "not a tree".into());
     let loaded = rig.workspaces.load().await.unwrap();
     assert_eq!(loaded.unreadable_tabs, ["t2"]);
     assert_eq!(loaded.doc.tabs[0].tree, local());
@@ -735,27 +731,17 @@ async fn a_save_after_a_refused_write_starts_the_writer_again() {
 }
 
 #[tokio::test]
-async fn a_workspace_over_a_bound_is_refused_at_once() {
+async fn saves_and_restores_65_panes() {
     let rig = rig().await;
-    let tabs = (0..5)
-        .map(|i| {
-            tab(
-                &format!("t{i}"),
-                "home",
-                split((0..MAX_PANES / 4).map(|_| local()).collect()),
-            )
-        })
-        .collect();
-    let result = rig.workspaces.save(WorkspaceDoc {
-        tabs,
+    let doc = WorkspaceDoc {
+        tabs: (0..65)
+            .map(|i| tab(&format!("t{i}"), "home", local()))
+            .collect(),
         ..WorkspaceDoc::default()
-    });
-    assert!(matches!(
-        result,
-        Err(WorkspacesError::Workspace(WorkspaceError::Limit { .. }))
-    ));
+    };
+    rig.workspaces.save(doc.clone()).unwrap();
     rig.workspaces.flush().await.unwrap();
-    assert_eq!(rig.state.workspace_saves(), 0);
+    assert_eq!(rig.workspaces.load().await.unwrap().doc, doc);
 }
 
 fn legacy(name: &str, tabs: Vec<LegacyTree>) -> LegacyWorkspace {
@@ -1019,7 +1005,7 @@ async fn an_import_leaves_room_for_the_open_tabs() {
     for current_first in [true, false] {
         let rig = rig().await;
         let current = WorkspaceDoc {
-            tabs: (0..MAX_PANES)
+            tabs: (0..65)
                 .map(|i| tab(&format!("t{i}"), "home", local()))
                 .collect(),
             ..WorkspaceDoc::default()
@@ -1111,9 +1097,7 @@ async fn named_workspaces_remap_diff_openers_and_unreadable_tab_reports_on_every
     let id = rig.workspaces.list_named().await.unwrap().pop().unwrap().id;
     let rows = rig.state.tabs(id.clone()).await.unwrap();
     rig.state
-        .put_pane_tree(rows[0].id.clone(), "unreadable".into())
-        .await
-        .unwrap();
+        .put_tree_unchecked(rows[0].id.clone(), "unreadable".into());
     let first = rig.workspaces.load_named(&id).await.unwrap();
     let loaded = rig.workspaces.load_named(&id).await.unwrap();
     let source = &loaded.doc.tabs[0].id;

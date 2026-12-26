@@ -155,7 +155,6 @@ macro_rules! registered_commands {
             projects::project_rename,
             projects::project_set_path,
             projects::project_remove,
-            projects::project_move,
             projects::project_move_relative,
             projects::project_open_folder,
             projects::project_check,
@@ -302,14 +301,10 @@ macro_rules! registered_commands {
             files::local::transfer_pick::<tauri::Wry>,
             files::grants::transfer_authorize::<tauri::Wry>,
             files::grants::transfer_receipt,
-            files::local::transfer_local,
             files::local_list,
             files::transfer_existing_entries,
             files::local_entry,
             files::local_home,
-            files::transfer_download,
-            files::transfer_upload,
-            files::transfer_copy,
             files::transfer_sftp_file,
             files::transfer_resolve,
             files::transfers_status,
@@ -404,13 +399,6 @@ macro_rules! registered_commands {
             inspector::inspector_reveal,
             inspector::inspector_link_target,
             fs::fs_list,
-            fs::fs_stat,
-            fs::fs_read,
-            fs::fs_read_range,
-            fs::fs_write,
-            fs::fs_create,
-            fs::fs_rename,
-            fs::fs_copy,
             git::git_status,
             git::git_diff,
             diff_notes::git_diff_notes_list,
@@ -1402,8 +1390,44 @@ fn open_main_window(app: &tauri::App<tauri::Wry>) -> tauri::Result<()> {
     Ok(())
 }
 
-pub fn run() -> anyhow::Result<()> {
+#[cfg(unix)]
+fn file_limit(
+    soft: nix::sys::resource::rlim_t,
+    hard: nix::sys::resource::rlim_t,
+) -> Option<nix::sys::resource::rlim_t> {
+    let target = hard.min(10_240);
+    (target > soft).then_some(target)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn only_raise_low_file_limits() {
+    assert_eq!(file_limit(20_000, 30_000), None);
+    assert_eq!(file_limit(256, 512), Some(512));
+    assert_eq!(file_limit(256, 30_000), Some(10_240));
+}
+
+#[cfg(unix)]
+fn raise_file_limit() -> nix::Result<()> {
+    use nix::sys::resource::{Resource::RLIMIT_NOFILE, getrlimit, setrlimit};
+    let (soft, hard) = getrlimit(RLIMIT_NOFILE)?;
+    if let Some(target) = file_limit(soft, hard) {
+        setrlimit(RLIMIT_NOFILE, target, hard)?;
+        tauminus_pty::child_file_limit(soft, hard);
+    }
+    Ok(())
+}
+
+fn init_process() {
     init_logging();
+    #[cfg(unix)]
+    if let Err(error) = raise_file_limit() {
+        tracing::warn!(%error, "could not raise the open file limit");
+    }
+}
+
+pub fn run() -> anyhow::Result<()> {
+    init_process();
 
     // First, as the plugin asks: a second launch hands over to this process and
     // exits before it opens state.db, which only one process may hold.

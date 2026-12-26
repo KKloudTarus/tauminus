@@ -64,14 +64,20 @@ fn on_terminal(pid: i32, shell: Option<i32>, tty: u32) -> Foreground {
     if !before.leads(pid, tty) || session.is_none() || session != shell.and_then(self::session) {
         return Foreground::Running;
     }
-    let Ok(exe) = executable(pid) else {
-        return Foreground::Running;
-    };
-    let found =
-        super::classify_executable(Path::new(&exe), || arguments(pid).map(std::io::Cursor::new));
-    // The pid may have been reused, or the process may have run another
-    // program, while its path and arguments were read.
-    if member(pid) == Some(before) {
+    while_same(before, || {
+        let Ok(exe) = executable(pid) else {
+            return Foreground::Running;
+        };
+        super::classify_executable(Path::new(&exe), || arguments(pid).map(std::io::Cursor::new))
+    })
+}
+
+/// What `look` finds of the process `before` was read from. The pid may be
+/// reused, or the process may run another program, while its path and
+/// arguments are read: the answer then is of neither.
+fn while_same(before: Member, look: impl FnOnce() -> Foreground) -> Foreground {
+    let found = look();
+    if i32::try_from(before.pid).ok().and_then(member) == Some(before) {
         found
     } else {
         Foreground::Running
@@ -380,6 +386,13 @@ fn argv(procargs: &[u8]) -> Option<&[u8]> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read as _, Write as _};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+    use tauminus_app::ports::ForegroundAgent;
+
     use super::*;
 
     fn procargs(argc: i32, tail: &[u8]) -> Vec<u8> {
@@ -417,7 +430,7 @@ mod tests {
             assert_eq!(argv(&buffer), Some(tail.as_slice()), "{path}");
             assert_eq!(
                 script_of(&buffer),
-                Foreground::Agent(tauminus_app::ports::ForegroundAgent::Codex)
+                Foreground::Agent(ForegroundAgent::Codex)
             );
         }
     }
@@ -503,6 +516,78 @@ mod tests {
         assert_eq!(in_front(None, Some(10), None), Foreground::Idle);
         assert_eq!(in_front(Some(10), Some(10), None), Foreground::Idle);
         assert_eq!(in_front(Some(0), Some(10), None), Foreground::Idle);
+    }
+
+    const CLAUDE: Foreground = Foreground::Agent(ForegroundAgent::ClaudeCode);
+
+    /// Waits until `pid` runs the program whose path ends in `program`.
+    fn runs(pid: i32, program: &str) {
+        let start = Instant::now();
+        while !executable(pid).is_ok_and(|path| path.ends_with(program)) {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "{pid} never ran {program}"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn an_agent_counts_only_in_the_session_of_the_shell() {
+        let home = tempfile::tempdir().unwrap();
+        let claude = home.path().join(".local/share/claude/versions/9.9.9");
+        std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
+        crate::foreground::native_tests::copy_program("/bin/sleep", &claude);
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let mut command = CommandBuilder::new(&claude);
+        command.arg("30");
+        let mut shown = pair.slave.spawn_command(command).unwrap();
+        let pid = shown.process_id().unwrap().cast_signed();
+        runs(pid, "/9.9.9");
+        let tty = member(pid).unwrap().tty;
+
+        assert_eq!(on_terminal(pid, Some(pid), tty), CLAUDE);
+        // This test is a process of another session.
+        let me = std::process::id().cast_signed();
+        assert_ne!(session(me), session(pid));
+        assert_eq!(on_terminal(pid, Some(me), tty), Foreground::Running);
+        assert_eq!(on_terminal(pid, None, tty), Foreground::Running);
+
+        shown.kill().unwrap();
+        // It ends only once nobody holds its terminal.
+        drop(pair);
+        shown.wait().unwrap();
+    }
+
+    #[test]
+    fn a_process_that_changes_while_it_is_read_is_running() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "echo; read -r x; exec /bin/sleep 30"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id().cast_signed();
+        let started = child.stdout.as_mut().unwrap();
+        started.read_exact(&mut [0]).unwrap();
+
+        let shell = member(pid).unwrap();
+        assert_eq!(while_same(shell, || CLAUDE), CLAUDE);
+        // The same pid and start time, but another program by the end.
+        let read = while_same(shell, || {
+            child.stdin.take().unwrap().write_all(b"\n").unwrap();
+            runs(pid, "/bin/sleep");
+            CLAUDE
+        });
+        assert_eq!(read, Foreground::Running);
+        // The process ends while it is read.
+        let sleep = member(pid).unwrap();
+        let read = while_same(sleep, || {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            CLAUDE
+        });
+        assert_eq!(read, Foreground::Running);
     }
 
     #[test]

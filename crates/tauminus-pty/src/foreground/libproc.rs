@@ -170,6 +170,12 @@ impl ProcFs for Libproc {
             .ok()
     }
 
+    /// Not read on macOS yet (#1175): a product known only by a file it keeps
+    /// open is no run here.
+    fn open_files(&self, _pid: u32) -> Result<Vec<String>, Refused> {
+        Ok(Vec::new())
+    }
+
     fn watch(
         &self,
         process: ProcessIdentity,
