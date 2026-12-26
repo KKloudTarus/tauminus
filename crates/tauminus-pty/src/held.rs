@@ -592,7 +592,7 @@ impl HolderDial for SocketDial {
 
 /// Tells machines that share a home folder apart, as the helper does.
 #[cfg(not(target_os = "macos"))]
-fn machine() -> String {
+pub(crate) fn machine() -> String {
     use tauminus_domain::hold::{MACHINE_IDS, machine_folder, machine_id};
     let ids = MACHINE_IDS
         .iter()
@@ -617,6 +617,24 @@ pub fn new_key() -> io::Result<Secret> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_holder_gets_the_agent_call_names_of_its_terminal() {
+        let shell = LocalShell {
+            program: Some("/bin/sh".into()),
+            env: ["TAUMINUS_SESSION", "TAUMINUS_ENDPOINT", "TAUMINUS_HELPER"]
+                .map(|name| (name.to_owned(), format!("{name} value")))
+                .into(),
+            ..LocalShell::default()
+        };
+        let command = IntegratedPtyLauncher::new(crate::ShellIntegration::new("/nowhere".into()))
+            .command(&shell);
+        let program = argv_of(&command, &shell).unwrap();
+        for (name, value) in &shell.env {
+            let pair = (name.clone().into_bytes(), value.clone().into_bytes());
+            assert!(program.env.contains(&pair), "{name}");
+        }
+    }
 
     #[test]
     fn a_helper_that_hangs_does_not_hold_up_the_app() {

@@ -8,6 +8,7 @@ mod agent_tokens;
 mod agents;
 #[cfg(feature = "bench-terminal-trace")]
 mod bench_echo;
+mod call_setup;
 mod clipboard;
 mod cloud;
 mod command_outputs;

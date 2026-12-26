@@ -207,6 +207,25 @@ fn user_library_path_is_kept_outside_appimage() {
     assert!(command.get_env("LD_LIBRARY_PATH").is_some());
 }
 
+#[test]
+fn a_terminal_gets_its_own_agent_call_names_and_none_it_inherited() {
+    let names = ["TAUMINUS_SESSION", "TAUMINUS_ENDPOINT", "TAUMINUS_HELPER"];
+    let mut command = CommandBuilder::new("sh");
+    for name in names {
+        command.env(name, "of the outer terminal");
+    }
+    remove_launcher_environment(&mut command);
+    for name in names {
+        assert_eq!(command.get_env(name), None, "{name}");
+    }
+    let spec = LocalShell {
+        env: vec![("TAUMINUS_SESSION".into(), "ours".into())],
+        ..shell("sh", &[])
+    };
+    let command = command_for(&spec);
+    assert_eq!(command.get_env("TAUMINUS_SESSION").unwrap(), "ours");
+}
+
 /// Only a shell a person types in, on this machine's own process tree, gets
 /// a root for the passive observer.
 #[test]
