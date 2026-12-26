@@ -614,7 +614,7 @@ The sets are independent; one never stands in for another. An agent session alwa
 ## 27 Agent modes and safety (spec:1209-1242, ADR 0038)
 
 - 27-R1 Interactive starts use Normal mode unless a local full access grant applies. Normal mode uses the CLI's approval settings. Grants stay on this device and never sync.
-- 27-R2 Interactive starts on saved hosts always use Normal mode. Full access (YOLO) applies only to selected tools on This computer. The user confirms the grant in a native dialog that names this computer and the tools. The web view cannot grant it.
+- 27-R2 Interactive starts on saved hosts use Normal mode, until 27-R3 brings supervised mode back for guarded hosts. Full access (YOLO) applies only to selected tools on This computer. The user confirms the grant in a native dialog that names this computer and the tools. The web view cannot grant it.
 - 27-R3 The prod guard covers agents. On a guarded host the agent runs only in supervised mode, and full access is refused. Deferred to #814.
 - 27-R4 On a guarded host every shell command an agent's tool call would run is checked by the same rules as a typed command, through the agent's approval step. A flagged command waits for confirmation on the desktop or the phone. Other tools (file edits, MCP calls) go through the CLI's supervised approval. Deferred to #814.
 - 27-R5 If the check is missing, fails, times out or cannot verify the current policy revision, the call is denied. Approval from an older revision requires another check. If the policy owner is offline, the agent gets the reason and the refused call is not replayed on reconnect. Deferred to #814.

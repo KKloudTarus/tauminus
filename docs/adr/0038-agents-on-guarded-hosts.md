@@ -151,4 +151,5 @@ here. #814 remains open.
 
 Clarification (2026-12-26). The earlier rules about supervision on saved
 hosts and approval flags at every start no longer apply. Interactive starts
-on saved hosts use Normal. The CLI controls approvals.
+on saved hosts use Normal. The CLI controls approvals. Supervised mode on
+guarded hosts stays deferred to #814.

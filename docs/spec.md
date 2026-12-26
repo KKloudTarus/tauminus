@@ -1561,8 +1561,8 @@ The app can update itself. It only checks agent CLIs on a host.
 ([ADR 0038](adr/0038-agents-on-guarded-hosts.md))
 
 - **Launch policy (supersedes prior modes in sections 17, 22 and 26):** Normal
-  uses the CLI's approval settings. Interactive starts on saved hosts always
-  use Normal. YOLO applies only to
+  uses the CLI's approval settings. Interactive starts on saved hosts use
+  Normal, until #814 brings supervised mode back for guarded hosts. YOLO applies only to
   explicitly started local processes for installed, version-checked CLIs.
   Settings names each found CLI that YOLO leaves out and why: no
   approval-free mode, an unknown version or a release not verified for YOLO
