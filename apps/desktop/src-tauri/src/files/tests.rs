@@ -660,8 +660,11 @@ fn a_nonempty_readonly_folder_finishes_after_its_child_retries() {
         let folder = folder.id;
         assert!(!target.exists());
         assert_eq!(mode(work), 0o700);
-        // Reserve the child's final name to exercise a real failure followed by a retry.
-        std::fs::write(work.join(r"work\notes"), b"occupied").unwrap();
+        // A stage that refuses new files makes the child fail for real, then retry.
+        let allow = |mode| {
+            std::fs::set_permissions(work, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o500);
         let file = transfer_sftp_file(
             app.state(),
             app.state(),
@@ -703,8 +706,7 @@ fn a_nonempty_readonly_folder_finishes_after_its_child_retries() {
         files.resume(u64::from(folder)).unwrap();
         wait_for_transfer_status(&files, folder, TransferStatus::Queued).await;
         assert!(!target.exists());
-        assert_eq!(mode(work), 0o700);
-        std::fs::remove_file(work.join(r"work\notes")).unwrap();
+        allow(0o700);
         files.retry(u64::from(file)).unwrap();
         wait_for_transfer_status(&files, file, TransferStatus::Completed).await;
         wait_for_transfer_status(&files, folder, TransferStatus::Completed).await;
