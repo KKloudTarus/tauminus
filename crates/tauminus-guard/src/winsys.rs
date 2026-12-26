@@ -842,6 +842,18 @@ impl Event {
     }
 }
 
+/// Whether Windows reads `a` and `b` as the same name of a variable: case
+/// does not matter, by the system's own table, one character for one.
+pub(crate) fn same_name(a: &OsStr, b: &OsStr) -> bool {
+    use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+    let (a, b): (Vec<u16>, Vec<u16>) = (a.encode_wide().collect(), b.encode_wide().collect());
+    let (Ok(a_len), Ok(b_len)) = (i32::try_from(a.len()), i32::try_from(b.len())) else {
+        return false;
+    };
+    // SAFETY: both buffers are live and as long as the counts given.
+    unsafe { CompareStringOrdinal(a.as_ptr(), a_len, b.as_ptr(), b_len, 1) == CSTR_EQUAL }
+}
+
 /// Sets `SystemRoot` when the caller cleared it, as the app does. Without it
 /// Windows sockets do not start, and every socket call fails.
 ///
