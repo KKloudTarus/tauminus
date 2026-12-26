@@ -1228,6 +1228,47 @@ mod windows {
         (output, code)
     }
 
+    /// A batch file gets each argument as it is: nothing in one starts a
+    /// second command or names a variable.
+    #[tokio::test]
+    async fn a_batch_file_gets_its_arguments_as_they_are() {
+        const ARGS: &[&str] = &[
+            "plain",
+            "a b",
+            r#"x" & echo pwned>pwned.txt & ""#,
+            "100%",
+            "%PATH%",
+            "a&b|c<d>e^f",
+            "bang!",
+            "",
+            "--flag=1",
+        ];
+        const SEEN: &str = r#"[plain "a b" "x"" & echo pwned>pwned.txt & """ "100%" "%PATH%" "a&b|c<d>e^f" "bang!" "" "--flag=1"]"#;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("show args.cmd");
+        std::fs::write(&script, "@echo off\r\n>\"%~dp0seen.txt\" echo [%*]\r\n").unwrap();
+        let mut spec = shell(script.to_str().unwrap(), ARGS);
+        spec.cwd = Some(dir.path().to_owned());
+        let mut handle = NativePtyLauncher
+            .launch(&spec, TerminalSize::default())
+            .unwrap();
+        let (_, code) = collect_answering_cursor_queries(&mut handle).await;
+        assert_eq!(code, Some(0));
+        let seen = std::fs::read_to_string(dir.path().join("seen.txt")).unwrap();
+        assert_eq!(seen.trim_end(), SEEN);
+        assert!(
+            !dir.path().join("pwned.txt").exists(),
+            "a second command ran"
+        );
+
+        // cmd.exe would end the command at a line break.
+        let spec = shell(script.to_str().unwrap(), &["one\ntwo"]);
+        assert!(matches!(
+            NativePtyLauncher.launch(&spec, TerminalSize::default()),
+            Err(LaunchError::Spawn { .. })
+        ));
+    }
+
     #[tokio::test]
     async fn reports_output_and_exit_code() {
         let mut handle = NativePtyLauncher

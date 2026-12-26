@@ -21,6 +21,7 @@ use std::sync::{Mutex, PoisonError};
 
 use tauminus_domain::TerminalSize;
 use tauminus_domain::hold::{Launch, StartFailure};
+use tauminus_domain::windows_command;
 
 use super::account;
 use super::os::{self, Act, AsSource as _, Source, Stream};
@@ -58,42 +59,9 @@ pub(super) struct Ended {
     pub(super) signal: Option<i32>,
 }
 
-/// Quotes `arg` as the C runtime and most programs split a command line.
-fn quote(arg: &str, line: &mut String) {
-    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\x0b', '"']) {
-        line.push_str(arg);
-        return;
-    }
-    line.push('"');
-    let mut backslashes = 0;
-    for c in arg.chars() {
-        if c == '\\' {
-            backslashes += 1;
-            continue;
-        }
-        let doubled = if c == '"' {
-            2 * backslashes + 1
-        } else {
-            backslashes
-        };
-        line.extend(std::iter::repeat_n('\\', doubled));
-        line.push(c);
-        backslashes = 0;
-    }
-    line.extend(std::iter::repeat_n('\\', 2 * backslashes));
-    line.push('"');
-}
-
 /// The command line of `argv`, as the app's own terminal builds it.
 pub(super) fn command_line(argv: &[String]) -> String {
-    let mut line = String::new();
-    for (index, arg) in argv.iter().enumerate() {
-        if index > 0 {
-            line.push(' ');
-        }
-        quote(arg, &mut line);
-    }
-    line
+    windows_command::command_line(argv)
 }
 
 fn failure(error: &io::Error) -> StartFailure {
@@ -130,8 +98,16 @@ impl Pty {
         let mut env = ready.env;
         env.retain(|(name, _)| !name.eq_ignore_ascii_case(SESSION));
         env.push((SESSION.into(), launch.session.to_string().into()));
-        let line = OsString::from(command_line(&ready.argv));
-        let program = OsString::from(&ready.argv[0]);
+        // Windows runs a batch file through cmd.exe, which reads the line by
+        // rules of its own.
+        let (program, line) = if windows_command::is_batch(&ready.argv[0]) {
+            let line = windows_command::batch_command_line(&ready.argv[0], &ready.argv[1..])
+                .map_err(|_| StartFailure::Other)?;
+            (winsys::system_cmd().map_err(other)?.into_os_string(), line)
+        } else {
+            (OsString::from(&ready.argv[0]), command_line(&ready.argv))
+        };
+        let line = OsString::from(line);
         let job = Job::new().map_err(other)?;
         // Ctrl+C would do nothing in the terminal if the app ignored it.
         winsys::hear_ctrl_c().map_err(other)?;

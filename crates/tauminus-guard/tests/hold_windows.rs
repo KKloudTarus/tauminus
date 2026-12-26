@@ -671,3 +671,48 @@ fn ctrl_c_goes_before_what_was_typed() {
     client.send(&Frame::Signal(Signal::Interrupt));
     client.until("after");
 }
+
+/// What a batch file is given, and what it sees.
+const BATCH_ARGS: &[&str] = &[
+    "plain",
+    "a b",
+    r#"x" & echo pwned>pwned.txt & ""#,
+    "100%",
+    "%PATH%",
+    "a&b|c<d>e^f",
+    "bang!",
+    "",
+    "--flag=1",
+];
+const BATCH_SEEN: &str = r#"[plain "a b" "x"" & echo pwned>pwned.txt & """ "100%" "%PATH%" "a&b|c<d>e^f" "bang!" "" "--flag=1"]"#;
+
+#[test]
+fn a_batch_file_gets_its_arguments_as_they_are() {
+    let place = Place::new();
+    let script = place.root.join("show args.cmd");
+    std::fs::write(&script, "@echo off\r\n>\"%~dp0seen.txt\" echo [%*]\r\n").unwrap();
+    let mut argv = vec![script.to_str().unwrap()];
+    argv.extend(BATCH_ARGS);
+    let held = place.start(&place.launch(&argv)).unwrap();
+    let (mut client, attached) = held.attach();
+    assert_eq!(attached.failure, None);
+    assert_eq!(client.exit().code, Some(0));
+    client.send(&Frame::ExitAck);
+    client.closed();
+    clean(&place, &held);
+    let seen = std::fs::read_to_string(place.root.join("seen.txt")).unwrap();
+    assert_eq!(seen.trim_end(), BATCH_SEEN);
+    assert!(
+        !place.root.join("pwned.txt").exists(),
+        "a second command ran"
+    );
+
+    // cmd.exe would end the command at a line break.
+    let script = script.to_str().unwrap();
+    let held = place.start(&place.launch(&[script, "one\ntwo"])).unwrap();
+    let (mut client, attached) = held.attach();
+    assert_eq!(attached.failure, Some(StartFailure::Other));
+    client.send(&Frame::ExitAck);
+    client.closed();
+    clean(&place, &held);
+}

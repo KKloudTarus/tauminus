@@ -157,12 +157,15 @@ fn leave_files_free() -> io::Result<()> {
 
 /// Starts `command`, which runs `shell`, on a new PTY.
 fn spawn(
-    command: CommandBuilder,
+    #[cfg_attr(not(windows), expect(unused_mut, reason = "only Windows rewrites it"))]
+    mut command: CommandBuilder,
     shell: &LocalShell,
     size: TerminalSize,
 ) -> Result<TerminalStream, LaunchError> {
     #[cfg(windows)]
     check_cmd_working_directory(&command)?;
+    #[cfg(windows)]
+    quote_for_batch(&mut command)?;
     #[cfg(windows)]
     let_programs_take_ctrl_c();
     #[cfg(unix)]
@@ -589,9 +592,15 @@ fn check_cmd_working_directory(command: &CommandBuilder) -> Result<(), LaunchErr
             .map(AsRef::as_ref)
             .or_else(|| command.get_env("ComSpec"))
             .unwrap_or(OsStr::new("cmd.exe"));
-        if Path::new(program).file_name().is_some_and(|name| {
-            name.eq_ignore_ascii_case("cmd.exe") || name.eq_ignore_ascii_case("cmd")
-        }) {
+        // A batch file runs in cmd.exe too.
+        let batch = tauminus_domain::windows_command::is_batch(
+            &command.resolved_program().to_string_lossy(),
+        );
+        if batch
+            || Path::new(program).file_name().is_some_and(|name| {
+                name.eq_ignore_ascii_case("cmd.exe") || name.eq_ignore_ascii_case("cmd")
+            })
+        {
             return Err(LaunchError::FolderUnavailable {
                 path: path.to_owned(),
                 source: io::Error::new(
@@ -602,6 +611,64 @@ fn check_cmd_working_directory(command: &CommandBuilder) -> Result<(), LaunchErr
         }
     }
     Ok(())
+}
+
+/// Windows runs a batch file through cmd.exe, which reads the command line by
+/// rules of its own: `&` there would start a second command and `%NAME%`
+/// would be replaced. Starts the system's cmd.exe with a line that hands the
+/// script each argument as it is.
+#[cfg(windows)]
+fn quote_for_batch(command: &mut CommandBuilder) -> Result<(), LaunchError> {
+    use tauminus_domain::windows_command;
+    if command.is_default_prog() {
+        return Ok(());
+    }
+    let script = command.resolved_program();
+    if !windows_command::is_batch(&script.to_string_lossy()) {
+        return Ok(());
+    }
+    let refused = |source: io::Error| LaunchError::Spawn {
+        program: script.to_string_lossy().into_owned(),
+        source,
+    };
+    let invalid = |why: &str| refused(io::Error::new(io::ErrorKind::InvalidInput, why));
+    let name = script
+        .to_str()
+        .ok_or_else(|| invalid("a batch file's path is not Unicode"))?;
+    let args = command.get_argv()[1..]
+        .iter()
+        .map(|arg| {
+            arg.to_str()
+                .ok_or_else(|| invalid("an argument for a batch file is not Unicode"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let line = windows_command::batch_command_line(name, &args)
+        .map_err(|why| refused(io::Error::new(io::ErrorKind::InvalidInput, why)))?;
+    let cmd = system_cmd().map_err(refused)?;
+    command.launch_as(cmd.into_os_string(), line.into());
+    Ok(())
+}
+
+/// The system's own cmd.exe. Not `ComSpec`, which names whatever the
+/// environment says.
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "GetSystemDirectoryW has no safe binding in the dependency tree"
+)]
+fn system_cmd() -> io::Result<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt as _;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut folder = [0_u16; 261];
+    let length = u32::try_from(folder.len()).unwrap_or(u32::MAX);
+    // SAFETY: the buffer is live and `length` units long.
+    let written = unsafe { GetSystemDirectoryW(folder.as_mut_ptr(), length) };
+    let folder = usize::try_from(written)
+        .ok()
+        .and_then(|n| folder.get(..n))
+        .filter(|folder| !folder.is_empty())
+        .ok_or_else(io::Error::last_os_error)?;
+    Ok(std::path::PathBuf::from(std::ffi::OsString::from_wide(folder)).join("cmd.exe"))
 }
 
 fn remove_launcher_environment(command: &mut CommandBuilder) {

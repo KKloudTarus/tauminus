@@ -207,6 +207,10 @@ pub struct CommandBuilder {
     #[cfg(unix)]
     pub(crate) umask: Option<libc::mode_t>,
     controlling_tty: bool,
+    /// The program and whole command line to start instead of the ones
+    /// built from `args`.
+    #[cfg(windows)]
+    launch: Option<(OsString, OsString)>,
 }
 
 impl CommandBuilder {
@@ -220,6 +224,8 @@ impl CommandBuilder {
             #[cfg(unix)]
             umask: None,
             controlling_tty: true,
+            #[cfg(windows)]
+            launch: None,
         }
     }
 
@@ -232,6 +238,8 @@ impl CommandBuilder {
             #[cfg(unix)]
             umask: None,
             controlling_tty: true,
+            #[cfg(windows)]
+            launch: None,
         }
     }
 
@@ -259,6 +267,8 @@ impl CommandBuilder {
             #[cfg(unix)]
             umask: None,
             controlling_tty: true,
+            #[cfg(windows)]
+            launch: None,
         }
     }
 
@@ -671,16 +681,37 @@ impl CommandBuilder {
             .unwrap_or_else(|_| "%CompSpec%".to_string())
     }
 
-    pub(crate) fn cmdline(&self) -> anyhow::Result<(Vec<u16>, Vec<u16>)> {
-        let mut cmdline = Vec::<u16>::new();
-
-        let exe: OsString = if self.is_default_prog() {
+    /// The program `cmdline` starts for `args`.
+    pub fn resolved_program(&self) -> OsString {
+        if self.is_default_prog() {
             self.get_env("ComSpec")
                 .unwrap_or(OsStr::new("cmd.exe"))
                 .into()
         } else {
             self.search_path(&self.args[0])
-        };
+        }
+    }
+
+    /// Starts `program` with `command_line` as it is, for a caller that
+    /// quotes for a program that does not split its line as the C runtime
+    /// does.
+    pub fn launch_as(&mut self, program: OsString, command_line: OsString) {
+        self.launch = Some((program, command_line));
+    }
+
+    pub(crate) fn cmdline(&self) -> anyhow::Result<(Vec<u16>, Vec<u16>)> {
+        if let Some((program, line)) = &self.launch {
+            let wide = |text: &OsStr| -> anyhow::Result<Vec<u16>> {
+                let mut wide: Vec<u16> = text.encode_wide().collect();
+                anyhow::ensure!(!wide.contains(&0), "invalid encoding for {:?}", text);
+                wide.push(0);
+                Ok(wide)
+            };
+            return Ok((wide(program)?, wide(line)?));
+        }
+        let mut cmdline = Vec::<u16>::new();
+
+        let exe: OsString = self.resolved_program();
 
         Self::append_quoted(&exe, &mut cmdline);
 
