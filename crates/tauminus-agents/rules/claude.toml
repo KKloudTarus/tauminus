@@ -89,8 +89,8 @@ region = "after_last_horizontal_rule"
 visible_blocker = true
 contains = ["esc to cancel"]
 any = [
-  # A numbered choice: the footer's words alone may be quoted.
-  { contains = ["enter to confirm"], line_regex = ['^\s*[❯>]?\s*\d+\.\s'] },
+  # A selected or numbered choice: the footer's words alone may be quoted.
+  { contains = ["enter to confirm"], line_regex = ['^\s*(?:❯|>?\s*\d+\.)\s'] },
   { contains = ["enter to select"], any = [
     { contains = ["tab/arrow keys to navigate"] },
     { contains = ["arrow keys to navigate"] },

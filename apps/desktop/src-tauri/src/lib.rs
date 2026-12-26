@@ -992,6 +992,7 @@ fn manage_agents<R: tauri::Runtime>(
         Arc::clone(&agent_sessions),
         screens.clone(),
     );
+    let typed_screens = screens.clone();
     app.manage(
         agents::AgentsState::new(agent_sessions, screens, helper)
             .with_consent(consent)
@@ -1004,7 +1005,7 @@ fn manage_agents<R: tauri::Runtime>(
         observed_agents::OBSERVER_MODE,
     ));
     if app.manage(observed_agents::ObservedAgents::new(hub.clone())) {
-        observed_agents::start_observer(sessions, &hub);
+        observed_agents::start_observer(sessions, &hub, typed_screens);
     }
 }
 

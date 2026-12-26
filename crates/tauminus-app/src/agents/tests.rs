@@ -1624,6 +1624,16 @@ mod streams {
             self.signals.lock().unwrap().push(signals);
             Arc::new(NoTap)
         }
+
+        fn read(
+            &self,
+            _host: &HostRef,
+            _agent: &str,
+            _from: crate::ports::ScreenCheckpoint,
+            _signals: mpsc::Sender<PaneSignal>,
+        ) -> Arc<dyn OutputTap> {
+            unreachable!("a managed pane is not read from a checkpoint")
+        }
     }
 
     fn size() -> TerminalSize {

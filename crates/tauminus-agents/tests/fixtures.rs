@@ -10,22 +10,35 @@
 //! and codex-cli 0.173.0; paths were rewritten to equal-length stand-ins.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tauminus_agents::pane::{IDLE_AFTER, PaneScreen, Sequence};
+use tauminus_agents::pane::{IDLE_AFTER, NO_MATCH, PaneScreen, Sequence};
 use tauminus_agents::rules::{Input, Rule, RuleSet};
-use tauminus_agents::{RuleBook, Screen};
-use tauminus_app::observer::Observations;
-use tauminus_app::observer::fake::{FakeProducer, status};
+use tauminus_agents::tap::QUEUE_BYTES;
+use tauminus_agents::{AgentScreens, RuleBook, Screen};
+use tauminus_app::observer::driver::Driver;
+use tauminus_app::observer::fake::{FakeProbe, FakeProducer, identity, status};
+use tauminus_app::observer::feed::Feed;
+use tauminus_app::observer::{
+    ChangeKind, ObservationHub, Observations, ObserverMode, RunStatus, StreamItem,
+};
 use tauminus_app::pane_status::PaneStatus;
-use tauminus_app::ports::PaneSignal;
+use tauminus_app::ports::{
+    Candidate, CliId, ForegroundProbe, ForegroundRead, ObserverCapability, OutputTap, PaneSignal,
+    ProbeRoot, ScreenCheckpoint, ScreenModel, TerminalEvent, TerminalInput, TerminalStream,
+    Terminator,
+};
+use tauminus_app::{SessionConfig, SessionManager};
 use tauminus_domain::agent_gate::{Refusal, check};
 use tauminus_domain::agent_status::{
-    Activity, AgentState, Evidence, HostTime, InputKind, ScreenReport,
+    Activity, AgentState, Evidence, HostTime, InputKind, ScreenReport, Source, TurnResult,
 };
 use tauminus_domain::osc_status::{OscScanner, OscSignal, StatusState};
-use tauminus_domain::{HostRef, TerminalSize};
+use tauminus_domain::{HostRef, SessionId, SessionMeta, TerminalSize};
+use tokio::runtime::Handle;
+use tokio::sync::mpsc;
 
 const PERMISSION: ScreenReport = ScreenReport::NeedsInput(Some(InputKind::Permission));
 
@@ -852,4 +865,535 @@ fn codex_reports_each_turn_with_osc_7501() {
             "an interrupted turn ends: {seen:?}"
         );
     }
+}
+
+// CLIs typed by hand, over the whole path: the session's pump, the
+// observer's feed and task, and the readers of their screens (ADR 0051).
+
+/// A local shell whose adapter minted a probe root.
+struct Rooted;
+
+impl Terminator for Rooted {
+    fn terminate(&self) {}
+
+    fn probe_root(&self) -> Option<ProbeRoot> {
+        Some(ProbeRoot::new(1))
+    }
+}
+
+/// [`AgentScreens`], with the size of each checkpoint a reader started from
+/// and the readers that ended.
+struct Watched {
+    screens: AgentScreens,
+    started: Mutex<Vec<usize>>,
+    ended: Arc<AtomicUsize>,
+}
+
+struct Counted {
+    tap: Arc<dyn OutputTap>,
+    ended: Arc<AtomicUsize>,
+}
+
+impl OutputTap for Counted {
+    fn output(&self, bytes: &[u8]) {
+        self.tap.output(bytes);
+    }
+
+    fn resize(&self, size: TerminalSize) {
+        self.tap.resize(size);
+    }
+
+    fn repainted(&self) {
+        self.tap.repainted();
+    }
+
+    fn end(&self) {
+        self.ended.fetch_add(1, Ordering::Relaxed);
+        self.tap.end();
+    }
+}
+
+impl ScreenModel for Watched {
+    fn watch(
+        &self,
+        host: &HostRef,
+        agent: &str,
+        size: TerminalSize,
+        signals: mpsc::Sender<PaneSignal>,
+        status: Arc<PaneStatus>,
+    ) -> Arc<dyn OutputTap> {
+        self.screens.watch(host, agent, size, signals, status)
+    }
+
+    fn read(
+        &self,
+        host: &HostRef,
+        agent: &str,
+        from: ScreenCheckpoint,
+        signals: mpsc::Sender<PaneSignal>,
+    ) -> Arc<dyn OutputTap> {
+        self.started.lock().unwrap().push(from.contents.len());
+        Arc::new(Counted {
+            tap: self.screens.read(host, agent, from, signals),
+            ended: Arc::clone(&self.ended),
+        })
+    }
+}
+
+const PID: u32 = 7;
+
+/// One local terminal with a shell at its prompt.
+struct Typed {
+    sessions: SessionManager,
+    session: SessionId,
+    events: mpsc::Sender<TerminalEvent>,
+    hub: Arc<ObservationHub>,
+    probe: Arc<FakeProbe>,
+    readers: Arc<Watched>,
+    _input: mpsc::Receiver<TerminalInput>,
+}
+
+impl Typed {
+    async fn open(size: TerminalSize) -> Self {
+        let hub = Arc::new(ObservationHub::new(ObserverMode::Passive));
+        let probe = Arc::new(FakeProbe::new(ObserverCapability::Supported));
+        hub.register_backend(HostRef::Local, probe.capability());
+        let sessions = SessionManager::new(SessionConfig::default());
+        let (feed, queues) = Feed::new(Arc::clone(&hub));
+        sessions.set_observer_feed(Arc::new(feed));
+        let readers = Arc::new(Watched {
+            screens: AgentScreens::new(RuleBook::built_in(), Handle::current()),
+            started: Mutex::default(),
+            ended: Arc::default(),
+        });
+        let driver = Driver::new(
+            Arc::clone(&hub),
+            Arc::clone(&probe) as Arc<dyn ForegroundProbe>,
+            queues,
+        )
+        .with_screens(Arc::clone(&readers) as Arc<dyn ScreenModel>);
+        tokio::spawn(driver.run());
+        probe.set(ProbeRoot::new(1), ForegroundRead::NoForeground);
+        let slot = sessions.reserve().unwrap().with_size(size);
+        let (events, received) = mpsc::channel(64);
+        let (input, input_received) = mpsc::channel(64);
+        let stream = TerminalStream {
+            input,
+            events: received,
+            terminator: Box::new(Rooted),
+        };
+        let session = sessions.attach_kept(slot, stream, SessionMeta::local(), None);
+        wait(3000).await;
+        Self {
+            sessions,
+            session,
+            events,
+            hub,
+            probe,
+            readers,
+            _input: input_received,
+        }
+    }
+
+    async fn enter(&self) {
+        self.sessions
+            .write(self.session, b"\r".to_vec())
+            .await
+            .unwrap();
+    }
+
+    /// The user types a CLI's name: `read` is what the probe then finds.
+    async fn types(&self, read: ForegroundRead) {
+        self.enter().await;
+        self.probe.set(ProbeRoot::new(1), read);
+    }
+
+    async fn output(&self, bytes: &[u8]) {
+        self.events
+            .send(TerminalEvent::Output(bytes.to_vec()))
+            .await
+            .unwrap();
+    }
+
+    /// Clears the screen and draws `text`.
+    async fn shows(&self, text: &str) {
+        self.output(format!("\x1b[2J\x1b[H{text}").as_bytes()).await;
+    }
+
+    fn row(&self) -> Option<RunStatus> {
+        self.hub
+            .snapshot()
+            .rows
+            .first()
+            .map(|row| row.status.clone())
+    }
+
+    fn activity(&self) -> Option<Activity> {
+        self.row().map(|row| row.activity)
+    }
+
+    fn rule(&self) -> Option<String> {
+        self.row().and_then(|row| row.rule).map(|rule| rule.rule)
+    }
+
+    fn started(&self) -> usize {
+        self.readers.started.lock().unwrap().len()
+    }
+
+    fn ended(&self) -> usize {
+        self.readers.ended.load(Ordering::Relaxed)
+    }
+
+    fn exit(&self) {
+        self.probe
+            .set(ProbeRoot::new(1), ForegroundRead::NoForeground);
+        self.probe.exit(identity(PID));
+    }
+}
+
+async fn wait(ms: u64) {
+    tokio::time::sleep(Duration::from_millis(ms)).await;
+}
+
+fn candidate(cli: &str) -> Candidate {
+    Candidate {
+        cli: CliId::new(cli).unwrap(),
+        process: identity(PID),
+    }
+}
+
+/// A CLI typed by hand that shows `screen` before its run is found, on the
+/// alternate screen.
+async fn running(cli: &str, screen: &str) -> Typed {
+    let typed = Typed::open(TerminalSize::new(80, 24).unwrap()).await;
+    typed.types(ForegroundRead::Candidate(candidate(cli))).await;
+    typed
+        .output(format!("\x1b[?2004h\x1b[?1049h\x1b[2J\x1b[H{screen}").as_bytes())
+        .await;
+    wait(1500).await;
+    assert!(typed.row().is_some(), "the run is bound");
+    typed
+}
+
+const GEMINI_WORKING: &str = "⠋ Thinking (esc to cancel, 3s)";
+const GEMINI_ASKS: &str = "│ Allow execution of: ping?\r\n│ 1. Yes, allow once";
+
+#[tokio::test(start_paused = true)]
+async fn a_cli_typed_by_hand_is_read_from_the_screen_it_already_shows() {
+    let typed = running("gemini-cli", GEMINI_WORKING).await;
+    // Nothing was written since the run was found.
+    assert_eq!(typed.activity(), Some(Activity::Working));
+    let row = typed.row().unwrap();
+    assert_eq!(row.source, Some(Source::Screen));
+    let rule = row.rule.unwrap();
+    assert_eq!(rule.rule, "esc_cancel_working");
+    assert_eq!(rule.version, "2026.06.10.1");
+    assert_eq!(typed.started(), 1);
+    typed.shows(GEMINI_ASKS).await;
+    wait(200).await;
+    assert_eq!(typed.activity(), Some(Activity::NeedsInput));
+    wait(60_000).await;
+    assert_eq!(typed.activity(), Some(Activity::NeedsInput));
+    typed.exit();
+    wait(1000).await;
+    assert_eq!(typed.row(), None);
+    assert_eq!(typed.ended(), 1, "the reader goes with the run");
+    wait(5000).await;
+    assert_eq!((typed.row(), typed.started()), (None, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn three_seconds_of_silence_end_a_turn_unconfirmed() {
+    // At its prompt before any turn: Idle, with no result.
+    let typed = running("gemini-cli", "Type your message").await;
+    wait(3000).await;
+    let row = typed.row().unwrap();
+    assert_eq!((row.activity, row.result), (Activity::Idle, None));
+    assert_eq!(typed.rule().as_deref(), Some(NO_MATCH));
+    typed.shows(GEMINI_WORKING).await;
+    wait(200).await;
+    assert_eq!(typed.activity(), Some(Activity::Working));
+    typed.shows("The answer.").await;
+    wait(2900).await;
+    assert_eq!(typed.activity(), Some(Activity::Working));
+    wait(300).await;
+    let row = typed.row().unwrap();
+    assert_eq!(
+        (row.activity, row.result),
+        (Activity::Idle, Some(TurnResult::Unconfirmed))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_screen_is_not_read_while_the_cli_reports_itself() {
+    let typed = running("gemini-cli", GEMINI_ASKS).await;
+    assert_eq!(typed.activity(), Some(Activity::NeedsInput));
+    // The prompt the screen showed does not outlive the first report.
+    typed
+        .output(b"\x1b]7501;app=gemini-cli:state=working\x07")
+        .await;
+    wait(100).await;
+    assert_eq!(typed.activity(), Some(Activity::Working));
+    assert_eq!(typed.ended(), 1);
+    typed.shows(GEMINI_ASKS).await;
+    wait(5000).await;
+    assert_eq!(typed.activity(), Some(Activity::Working));
+    assert_eq!(typed.row().unwrap().source, Some(Source::Osc7501));
+    assert_eq!(typed.started(), 1);
+    // The report withdrawn, the screen speaks again.
+    typed
+        .output(b"\x1b]7501;app=gemini-cli:state=clear\x07")
+        .await;
+    wait(500).await;
+    assert_eq!(typed.started(), 2);
+    assert_eq!(typed.activity(), Some(Activity::NeedsInput));
+    assert_eq!(typed.row().unwrap().source, Some(Source::Screen));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_one_shot_run_that_prints_a_permission_dialog_makes_no_row() {
+    let typed = Typed::open(TerminalSize::new(80, 24).unwrap()).await;
+    typed
+        .types(ForegroundRead::OneShot(candidate("claude-code")))
+        .await;
+    typed
+        .output(
+            "\x1b[?2004h Do you want to proceed?\r\n ❯ 1. Yes\r\n   2. No\r\n Esc to cancel"
+                .as_bytes(),
+        )
+        .await;
+    for _ in 0..10 {
+        wait(500).await;
+        assert_eq!(typed.row(), None);
+    }
+    assert_eq!(typed.started(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_checkpoint_larger_than_the_queue_reaches_the_reader() {
+    let size = TerminalSize::new(600, 500).unwrap();
+    let typed = Typed::open(size).await;
+    typed
+        .types(ForegroundRead::Candidate(candidate("gemini-cli")))
+        .await;
+    let row: String = "0123456789".chars().cycle().take(599).collect();
+    let mut screen = String::from("\x1b[?2004h\x1b[?1049h\x1b[2J\x1b[H");
+    for _ in 0..480 {
+        screen.push_str(&row);
+        screen.push_str("\r\n");
+    }
+    screen.push_str(GEMINI_WORKING);
+    for part in screen.as_bytes().chunks(16 * 1024) {
+        typed.output(part).await;
+    }
+    wait(2000).await;
+    assert_eq!(typed.activity(), Some(Activity::Working));
+    let started = typed.readers.started.lock().unwrap().clone();
+    assert_eq!(started.len(), 1, "no gap made it start over");
+    assert!(started[0] > QUEUE_BYTES, "{started:?}");
+}
+
+/// The recordings of real sessions, with what the status was from which
+/// second on.
+const TRUTH: &str = include_str!("fixtures/recordings/truth.json");
+
+const RECORDINGS: [(&str, &str, &str); 7] = [
+    (
+        "claude-code",
+        "claude-silent",
+        include_str!("fixtures/recordings/claude-silent.jsonl"),
+    ),
+    (
+        "claude-code",
+        "claude-answer",
+        include_str!("fixtures/recordings/claude-answer.jsonl"),
+    ),
+    (
+        "claude-code",
+        "claude-narrow",
+        include_str!("fixtures/recordings/claude-narrow.jsonl"),
+    ),
+    (
+        "codex",
+        "codex-answer",
+        include_str!("fixtures/recordings/codex-answer.jsonl"),
+    ),
+    (
+        "opencode",
+        "opencode-silent",
+        include_str!("fixtures/recordings/opencode-silent.jsonl"),
+    ),
+    (
+        "opencode",
+        "opencode-answer",
+        include_str!("fixtures/recordings/opencode-answer.jsonl"),
+    ),
+    (
+        "opencode",
+        "opencode-narrow",
+        include_str!("fixtures/recordings/opencode-narrow.jsonl"),
+    ),
+];
+
+/// `chunks` without their OSC 7501 sequences, however they were split.
+fn without_reports(chunks: &[String]) -> Vec<Vec<u8>> {
+    let all: Vec<u8> = chunks.concat().into_bytes();
+    let mut cut = vec![false; all.len()];
+    let mut at = 0;
+    while at < all.len() {
+        if all[at..].starts_with(b"\x1b]7501;") {
+            let body = &all[at..];
+            let end = (0..body.len())
+                .find_map(|i| match body[i] {
+                    0x07 => Some(i + 1),
+                    0x1b if body.get(i + 1) == Some(&b'\\') => Some(i + 2),
+                    _ => None,
+                })
+                .unwrap();
+            cut[at..at + end].fill(true);
+            at += end;
+        } else {
+            at += 1;
+        }
+    }
+    let mut start = 0;
+    chunks
+        .iter()
+        .map(|chunk| {
+            let range = start..start + chunk.len();
+            start = range.end;
+            range.filter(|&i| !cut[i]).map(|i| all[i]).collect()
+        })
+        .collect()
+}
+
+/// The row over time, `None` while there is none, over one recording typed
+/// into a terminal of its size.
+async fn replay(cli: &str, recording: &str, size: TerminalSize) -> Vec<(f64, Option<Activity>)> {
+    let typed = Typed::open(size).await;
+    let mut lines = recording.lines();
+    let meta: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    let (times, texts): (Vec<f64>, Vec<String>) = lines
+        .map(|line| serde_json::from_str::<(f64, String)>(line).unwrap())
+        .unzip();
+    let mut events: Vec<(f64, Option<Vec<u8>>, &str)> = times
+        .into_iter()
+        .zip(without_reports(&texts))
+        .map(|(at, bytes)| (at, Some(bytes), ""))
+        .collect();
+    for mark in meta["meta"]["marks"].as_array().unwrap() {
+        let name = mark[1].as_str().unwrap();
+        events.push((mark[0].as_f64().unwrap(), None, name));
+    }
+    events.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut changes = typed.hub.subscribe();
+    let start = tokio::time::Instant::now();
+    let timeline = Arc::<Mutex<Vec<(f64, Option<Activity>)>>>::default();
+    let seen = Arc::clone(&timeline);
+    let listener = tokio::spawn(async move {
+        while let Some(item) = changes.next().await {
+            let StreamItem::Change(change) = item else {
+                panic!("the replay fell behind");
+            };
+            let at = start.elapsed().as_secs_f64();
+            match change.kind {
+                ChangeKind::Upsert(row) => {
+                    seen.lock().unwrap().push((at, Some(row.status.activity)));
+                }
+                ChangeKind::Removed(_) => seen.lock().unwrap().push((at, None)),
+                ChangeKind::Badge { .. } => {}
+            }
+        }
+    });
+    typed.types(ForegroundRead::Candidate(candidate(cli))).await;
+    for (at, bytes, mark) in events {
+        tokio::time::sleep_until(start + Duration::from_secs_f64(at)).await;
+        if let Some(bytes) = bytes {
+            typed.output(&bytes).await;
+        } else if ["submit", "approve", "deny", "trust-answered"]
+            .iter()
+            .any(|entered| mark.ends_with(entered))
+        {
+            typed.enter().await;
+        } else if mark == "exit" {
+            typed.exit();
+        }
+    }
+    wait(5000).await;
+    listener.abort();
+    if let Err(error) = listener.await {
+        assert!(error.is_cancelled(), "{error}");
+    }
+    let timeline = timeline.lock().unwrap();
+    timeline.clone()
+}
+
+#[tokio::test(start_paused = true)]
+#[expect(clippy::print_stderr, reason = "a measure to read")]
+async fn the_seven_recordings_without_reports_follow_the_truth() {
+    let truth: serde_json::Value = serde_json::from_str(TRUTH).unwrap();
+    let mut failed = Vec::new();
+    for (cli, name, recording) in RECORDINGS {
+        let size = TerminalSize::new(
+            truth[name]["cols"].as_u64().unwrap().try_into().unwrap(),
+            truth[name]["rows"].as_u64().unwrap().try_into().unwrap(),
+        )
+        .unwrap();
+        let timeline = replay(cli, recording, size).await;
+        let shows = |at: f64| {
+            timeline
+                .iter()
+                .take_while(|(changed, _)| *changed <= at)
+                .last()
+                .and_then(|&(_, activity)| activity)
+        };
+        let during = |from: f64, to: f64| {
+            let inside = timeline
+                .iter()
+                .filter(move |(changed, _)| *changed > from && *changed <= to);
+            std::iter::once(shows(from))
+                .chain(inside.map(|&(_, activity)| activity))
+                .collect::<Vec<_>>()
+        };
+        let steps: Vec<(f64, &str)> = truth[name]["truth"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|step| (step[0].as_f64().unwrap(), step[1].as_str().unwrap()))
+            .collect();
+        // Samples of 10 ms, but for the first second after each change.
+        let (mut right, mut all) = (0u32, 0u32);
+        for pair in steps.windows(2) {
+            let ((from, word), (until, _)) = (pair[0], pair[1]);
+            let expected = match word {
+                "needs input" => Activity::NeedsInput,
+                "working" => Activity::Working,
+                "idle" => Activity::Idle,
+                other => panic!("{other}"),
+            };
+            let mut at = from + 1.0;
+            while at < until {
+                all += 1;
+                right += u32::from(shows(at) == Some(expected));
+                at += 0.01;
+            }
+            if expected == Activity::NeedsInput
+                && !during(from - 0.5, until).contains(&Some(Activity::NeedsInput))
+            {
+                failed.push(format!("{name}: missed the prompt at {from} s"));
+            }
+            if expected != Activity::Idle
+                && during(from + 1.0, until - 0.5).contains(&Some(Activity::Idle))
+            {
+                failed.push(format!("{name}: {word} from {from} s ended early"));
+            }
+        }
+        let score = 100.0 * f64::from(right) / f64::from(all);
+        eprintln!("{name}: {score:.1} % of {all} samples right");
+        if score < 97.0 {
+            failed.push(format!("{name}: {score:.1} % right\n{timeline:?}"));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }

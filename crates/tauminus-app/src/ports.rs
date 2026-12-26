@@ -2096,6 +2096,9 @@ pub trait OutputTap: Send + Sync + 'static {
     /// The session's OSC 7501 records changed by other than its output: its
     /// holder painted them. Called on the pump: it must never wait.
     fn reported(&self) {}
+    /// A holder drew the screen anew, past the taps. Called on the pump: it
+    /// must never wait.
+    fn repainted(&self) {}
     /// The session ended, or the tap was taken off.
     fn end(&self);
 }
@@ -2168,7 +2171,36 @@ pub trait ScreenModel: Send + Sync + 'static {
         signals: mpsc::Sender<PaneSignal>,
         status: Arc<crate::pane_status::PaneStatus>,
     ) -> Arc<dyn OutputTap>;
+
+    /// Starts reading the screen of a CLI typed by hand (ADR 0051), from
+    /// `from`, which may be larger than what the tap queues. Its signals are
+    /// screen evidence and gaps alone: the session's records keep the reports,
+    /// and none in `from` is read.
+    fn read(
+        &self,
+        host: &HostRef,
+        agent: &str,
+        from: ScreenCheckpoint,
+        signals: mpsc::Sender<PaneSignal>,
+    ) -> Arc<dyn OutputTap>;
 }
+
+/// The screen of a session after its output so far, for a reader to start
+/// from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenCheckpoint {
+    pub size: TerminalSize,
+    /// Draws the screen on a blank terminal, the parser's state included.
+    pub contents: Vec<u8>,
+    /// The title the running command set; empty when none.
+    pub title: String,
+    /// Its last `OSC 9;4` report, such as `4;0;`; empty when none.
+    pub progress: String,
+}
+
+/// Makes a reader's tap from the checkpoint it starts at. Called on the
+/// session's pump: it must never wait.
+pub type MakeReader = Box<dyn FnOnce(ScreenCheckpoint) -> Arc<dyn OutputTap> + Send>;
 
 /// What the screen model of one pane reports.
 #[derive(Debug, Clone, PartialEq, Eq)]

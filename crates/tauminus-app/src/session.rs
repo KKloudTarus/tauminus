@@ -1550,6 +1550,23 @@ impl SessionControl {
         for tap in taps.into_iter().flatten() {
             tap.resize(size);
         }
+        if let Some(reader) = self.screen_reader() {
+            reader.resize(size);
+        }
+    }
+
+    /// The observer's reader of the screen, of an observed pane.
+    fn screen_reader(&self) -> Option<Arc<dyn OutputTap>> {
+        self.observed.as_ref()?.screen().reader()
+    }
+
+    /// Waits until the observer asks for a reader; forever for a pane it does
+    /// not observe.
+    async fn reader_asked(&self) {
+        match &self.observed {
+            Some(observed) => observed.screen().asked().await,
+            None => std::future::pending().await,
+        }
     }
 }
 
@@ -1668,6 +1685,9 @@ impl Close {
         };
         for tap in taps.into_iter().flatten() {
             tap.end();
+        }
+        if let Some(observed) = &pump.control.observed {
+            observed.screen().end();
         }
         if let Some(feed) = &self.feed {
             feed.ended(id, pump.meta.kind);
@@ -1842,6 +1862,7 @@ impl Pump {
                     self.acked();
                     Step::Continue
                 }
+                () = self.control.reader_asked() => self.start_reader(),
                 () = &mut timer, if timer_armed => {
                     timer_armed = false;
                     self.flush();
@@ -1871,6 +1892,25 @@ impl Pump {
                 Step::Stop(end) => return end,
             }
         }
+    }
+
+    /// Makes the reader the observer asked for, from the screen as it is now.
+    fn start_reader(&mut self) -> Step {
+        let Some(observed) = self.control.observed.clone() else {
+            return Step::Continue;
+        };
+        let Some((number, make)) = observed.screen().take_wanted() else {
+            return Step::Continue;
+        };
+        // The screen has every byte received, a batch not yet sent included:
+        // it goes out first, so the reader hears none of it again.
+        self.flush();
+        let checkpoint = lock(&self.control.screen).checkpoint();
+        // A screen the model cannot draw: the request is dropped with `make`.
+        if let Ok(checkpoint) = checkpoint {
+            observed.screen().install(number, make(checkpoint));
+        }
+        Step::Continue
     }
 
     /// Takes the user's answer to the offer: what the view shows next.
@@ -2055,6 +2095,9 @@ impl Pump {
                         tap.reported();
                     }
                 }
+                if let Some(reader) = self.control.screen_reader() {
+                    reader.repainted();
+                }
                 self.drop_gone_view();
                 let watched = self.view.is_some();
                 let snapshot = lock(&self.control.screen).end_repaint(same, watched);
@@ -2169,6 +2212,9 @@ impl Pump {
         let taps = lock(&self.control.tap.0).all();
         for tap in taps.into_iter().flatten() {
             tap.output(batch);
+        }
+        if let Some(reader) = self.control.screen_reader() {
+            reader.output(batch);
         }
         if asked {
             self.answer_query();

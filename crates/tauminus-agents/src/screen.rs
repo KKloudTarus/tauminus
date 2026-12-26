@@ -232,6 +232,13 @@ impl Screen {
         &self.term.progress
     }
 
+    /// Takes a title and a progress report heard before the model started,
+    /// cut and cleaned as those it reads itself.
+    pub fn set_said(&mut self, title: &str, progress: &str) {
+        self.term.title = said(title.chars());
+        self.term.progress = said(progress.chars());
+    }
+
     /// Heap bytes the grid holds now, for the memory check.
     pub fn heap_bytes(&self) -> usize {
         self.term.heap_bytes()
@@ -1221,30 +1228,33 @@ impl Perform for Term {
         if kind != b"0" && kind != b"2" && !progress {
             return;
         }
-        let mut title = String::new();
+        let mut joined = String::new();
         for (index, part) in rest.iter().enumerate() {
             if index > 0 {
-                title.push(';');
+                joined.push(';');
             }
-            title.extend(
-                String::from_utf8_lossy(part)
-                    .chars()
-                    .filter(|c| !c.is_control()),
-            );
+            joined.push_str(&String::from_utf8_lossy(part));
         }
-        if title.len() > MAX_TITLE {
-            let mut end = MAX_TITLE;
-            while !title.is_char_boundary(end) {
-                end -= 1;
-            }
-            title.truncate(end);
-        }
+        let title = said(joined.chars());
         if progress {
             self.progress = title;
         } else {
             self.title = title;
         }
     }
+}
+
+/// A title or progress report as kept: no control characters, at most
+/// [`MAX_TITLE`] bytes.
+fn said(chars: impl Iterator<Item = char>) -> String {
+    let mut out = String::new();
+    for c in chars.filter(|c| !c.is_control()) {
+        if out.len() + c.len_utf8() > MAX_TITLE {
+            break;
+        }
+        out.push(c);
+    }
+    out
 }
 
 #[cfg(test)]

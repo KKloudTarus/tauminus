@@ -128,7 +128,7 @@ use std::fmt;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use tauminus_domain::agent_status::{
-    Activity, AgentState, Evidence, InputKind, Source, Stamp, TurnResult,
+    Activity, AgentState, Evidence, InputKind, ScreenReport, Source, Stamp, TurnResult,
 };
 use tauminus_domain::osc_status::{StatusReport, StatusState};
 use tauminus_domain::{HostRef, SessionId};
@@ -136,7 +136,7 @@ use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 
 use crate::ports::{
-    CliId, ObserverCapability, PaneBinding, ProbeRoot, ProcessIdentity, RunGeneration,
+    CliId, ObserverCapability, PaneBinding, ProbeRoot, ProcessIdentity, RuleRef, RunGeneration,
     UnsupportedReason,
 };
 
@@ -208,6 +208,8 @@ pub struct RunStatus {
     pub input_kind: Option<InputKind>,
     pub result: Option<TurnResult>,
     pub source: Option<Source>,
+    /// The screen rule behind a [`Source::Screen`] status.
+    pub rule: Option<RuleRef>,
     /// The run is kept through a transient read failure, a failed exit
     /// registration or a disconnect, and may have ended.
     pub stale: bool,
@@ -222,6 +224,7 @@ impl RunStatus {
             input_kind: None,
             result: None,
             source: None,
+            rule: None,
             stale: false,
         }
     }
@@ -727,14 +730,16 @@ impl Batch<'_> {
     /// the `clear` release hold as for a managed launch. `stamp` numbers the
     /// pane's reports.
     ///
+    /// The screen is read no more once the program reports itself, so what
+    /// the rules said goes with the first report.
+    ///
     /// Only a report of the root record that names the run's product in
     /// `app` counts, and the root record's release, which Codex sends with
     /// no `app` when it exits: it can only make the activity Unknown. The
-    /// scanner never makes a report of a query. Nothing else
-    /// sets an observed run's activity: a hook needs a launch key the run
-    /// never has, and screen rules, OSC 9, OSC 777, BEL, the title, silence,
-    /// output volume, process presence and exit codes are not proven on
-    /// observed runs. A report read before the run was found, under an
+    /// scanner never makes a report of a query. Besides it only screen rules
+    /// ([`Self::screen_report`]) set an observed run's activity: a hook needs
+    /// a launch key the run never has, and OSC 9, OSC 777, BEL, output volume,
+    /// process presence and exit codes are not proven on observed runs. A report read before the run was found, under an
     /// older generation or for another process is rejected, so output of an
     /// earlier command never reaches a run. Returns whether the row changed.
     ///
@@ -763,7 +768,10 @@ impl Batch<'_> {
         }
         let next = run
             .state
-            .unwrap_or_else(|| AgentState::discovered(stamp.at))
+            .map_or_else(
+                || AgentState::discovered(stamp.at),
+                AgentState::forget_screen,
+            )
             .apply(Evidence::Osc7501(stamp, report.state));
         run.state = Some(next);
         let status = RunStatus {
@@ -771,6 +779,50 @@ impl Batch<'_> {
             input_kind: next.input_kind(),
             result: next.result(),
             source: next.source(),
+            rule: None,
+            ..run.status.clone()
+        };
+        if status == run.status {
+            return Ok(false);
+        }
+        run.status = status;
+        self.touched.insert(run.id);
+        Ok(true)
+    }
+
+    /// Applies what the screen rules read of the pane's run (ADR 0051):
+    /// activity, and Unconfirmed for a turn they saw end. Returns whether the
+    /// row changed.
+    ///
+    /// # Errors
+    /// [`Rejected`] as for [`Batch::report`], and [`Rejected::NoRun`] without
+    /// a run.
+    pub fn screen_report(
+        &mut self,
+        session: SessionId,
+        generation: RunGeneration,
+        process: ProcessIdentity,
+        report: ScreenReport,
+        stamp: Stamp,
+        rule: Option<RuleRef>,
+    ) -> Result<bool, Rejected> {
+        let state = &mut *self.state;
+        let pane = current(&mut state.panes, &state.managed, session, generation)?;
+        let run = pane.run.as_mut().ok_or(Rejected::NoRun)?;
+        if run.process != process {
+            return Err(Rejected::IdentityChanged);
+        }
+        let next = run
+            .state
+            .unwrap_or_else(|| AgentState::discovered(stamp.at))
+            .apply(Evidence::Screen(stamp, report));
+        run.state = Some(next);
+        let status = RunStatus {
+            activity: next.activity(),
+            input_kind: next.input_kind(),
+            result: next.result(),
+            source: next.source(),
+            rule: rule.filter(|_| next.source() == Some(Source::Screen)),
             ..run.status.clone()
         };
         if status == run.status {

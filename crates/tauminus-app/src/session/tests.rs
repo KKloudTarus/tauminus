@@ -4951,3 +4951,98 @@ async fn a_completion_needs_a_position_after_a_resize_or_a_picture() {
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_screen_reader_hears_every_byte_after_its_checkpoint_and_none_before() {
+    use crate::observer::feed::Feed;
+    use crate::observer::{ObservationHub, ObserverMode};
+    use crate::ports::ScreenCheckpoint;
+
+    // A long flush interval keeps a batch waiting while the reader is asked for.
+    let h = Harness::new(SessionConfig {
+        flush_interval: Duration::from_secs(60),
+        flush_bytes: 1 << 20,
+        ..config()
+    });
+    let hub = Arc::new(ObservationHub::new(ObserverMode::Passive));
+    hub.register_backend(
+        tauminus_domain::HostRef::Local,
+        crate::ports::ObserverCapability::Supported,
+    );
+    let (feed, _queues) = Feed::new(hub);
+    h.sessions.set_observer_feed(Arc::new(feed));
+    let (events_tx, events) = mpsc::channel(64);
+    let (input, _input) = mpsc::channel(64);
+    let id = h.sessions.attach(
+        h.sessions.reserve().unwrap(),
+        TerminalStream {
+            input,
+            events,
+            terminator: Box::new(Rooted),
+        },
+        h.sink.clone(),
+        SessionMeta::local(),
+    );
+    let print = |bytes: &'static [u8]| events_tx.send(TerminalEvent::Output(bytes.to_vec()));
+    print(b"\x1b]133;C\x07\x1b]2;a title\x07\x1b]9;4;3;\x07one ")
+        .await
+        .unwrap();
+    settle().await;
+    print(b"two ").await.unwrap();
+    settle().await;
+
+    let screen = Arc::clone(
+        h.sessions
+            .control(id)
+            .unwrap()
+            .observed
+            .as_ref()
+            .unwrap()
+            .screen(),
+    );
+    let from = Arc::<Mutex<Vec<ScreenCheckpoint>>>::default();
+    let ask = |tap: &Arc<RecordingTap>| {
+        let (tap, from) = (Arc::clone(tap), Arc::clone(&from));
+        screen.read(Box::new(move |checkpoint| {
+            lock(&from).push(checkpoint);
+            tap
+        }));
+    };
+    let first = Arc::<RecordingTap>::default();
+    ask(&first);
+    settle().await;
+    print(b"three").await.unwrap();
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    {
+        let from = lock(&from);
+        let drawn = String::from_utf8_lossy(&from[0].contents).into_owned();
+        assert!(drawn.contains("one") && drawn.contains("two"), "{drawn:?}");
+        assert!(!drawn.contains("three"), "{drawn:?}");
+        assert_eq!(
+            (from[0].title.as_str(), from[0].progress.as_str()),
+            ("a title", "4;3;")
+        );
+    }
+    assert_eq!(*lock(&first.output), b"three");
+
+    // The next command starts with no title or progress of the one before,
+    // and a second request ends the first reader.
+    print(b"\x1b]133;C\x07").await.unwrap();
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    let second = Arc::<RecordingTap>::default();
+    ask(&second);
+    settle().await;
+    assert_eq!(first.ended.load(Ordering::Relaxed), 1);
+    assert_eq!(lock(&from)[1].title, "");
+    assert_eq!(lock(&from)[1].progress, "");
+
+    events_tx
+        .send(TerminalEvent::Exited { code: Some(0) })
+        .await
+        .unwrap();
+    settle().await;
+    assert_eq!(second.ended.load(Ordering::Relaxed), 1);
+    ask(&Arc::default());
+    settle().await;
+    assert_eq!(lock(&from).len(), 2, "no reader after the end");
+}

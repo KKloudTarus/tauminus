@@ -46,7 +46,7 @@ use tauminus_app::observer::{
     ObservationSnapshot, ObservationStream, Observations, ObserverMode, PaneBadge, STREAM_CAPACITY,
     StreamItem,
 };
-use tauminus_app::ports::{ForegroundProbe, ObserverCapability, UnsupportedReason};
+use tauminus_app::ports::{ForegroundProbe, ObserverCapability, ScreenModel, UnsupportedReason};
 use tauminus_domain::HostRef;
 use tauminus_domain::agent_status::{Activity, InputKind, TurnResult};
 use tauri::State;
@@ -64,9 +64,14 @@ pub(crate) const OBSERVER_MODE: ObserverMode = ObserverMode::Passive;
 /// Starts the producer on this machine's probe when the switch is on:
 /// local sessions attached from now on are claimed and observed. With it
 /// off, nothing starts and no session is claimed.
-pub(crate) fn start_observer(sessions: &SessionManager, hub: &Arc<ObservationHub>) {
+pub(crate) fn start_observer(
+    sessions: &SessionManager,
+    hub: &Arc<ObservationHub>,
+    screens: Arc<dyn ScreenModel>,
+) {
     if OBSERVER_MODE == ObserverMode::Passive {
-        tauri::async_runtime::spawn(producer(sessions, hub, tauminus_pty::local_probe()));
+        let probe = tauminus_pty::local_probe();
+        tauri::async_runtime::spawn(producer(sessions, hub, probe, screens));
     }
 }
 
@@ -77,11 +82,14 @@ fn producer(
     sessions: &SessionManager,
     hub: &Arc<ObservationHub>,
     probe: Arc<dyn ForegroundProbe>,
+    screens: Arc<dyn ScreenModel>,
 ) -> impl Future<Output = ()> + Send + 'static {
     hub.register_backend(HostRef::Local, probe.capability());
     let (feed, queues) = Feed::new(Arc::clone(hub));
     sessions.set_observer_feed(Arc::new(feed));
-    Driver::new(Arc::clone(hub), probe, queues).run()
+    Driver::new(Arc::clone(hub), probe, queues)
+        .with_screens(screens)
+        .run()
 }
 
 /// Subscriptions the view may hold at once: one store per window, and

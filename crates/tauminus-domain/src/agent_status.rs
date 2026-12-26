@@ -833,6 +833,16 @@ impl AgentState {
         self
     }
 
+    /// Drops what screen rules said, for a run whose screen is read no more
+    /// while it reports itself (ADR 0051): a prompt seen before must not
+    /// outlive the reading.
+    #[must_use]
+    pub const fn forget_screen(mut self) -> Self {
+        self.screen_danger = None;
+        self.live &= !Source::Screen.bit();
+        self
+    }
+
     /// The source that holds the status: OSC 7501 while it is live, else the
     /// highest live source.
     fn holder(&self) -> Option<Source> {

@@ -26,7 +26,7 @@ Left out, because the catalog has no such product: `antigravity`, `devin`,
 
 | Change | Why |
 |---|---|
-| `live_blocked_form` takes "enter to confirm" only with a numbered choice on the screen | An answer that quoted the footer read as a question |
+| `live_blocked_form` takes "enter to confirm" only with a choice on the screen, marked `❯` or numbered | An answer that quoted the footer read as a question |
 | `bash_permission_prompt` and `generic_permission_prompt` have `kind = "permission"` | The row says what it waits for |
 | New rules `folder-trust` and `repository-trust` | Upstream misses the trust questions of 2.1.345 and 2.1.346 in narrow panes and linked worktrees |
 | New rules `prompt`, `compact-prompt` and `shortcuts-hint`: Idle | Upstream's `live_prompt_box` needs `❯`, which the console host built into Windows draws as `>`, and has no compact composer or shortcuts hint |

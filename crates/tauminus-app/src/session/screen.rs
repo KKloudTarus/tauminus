@@ -6,6 +6,7 @@
 
 use super::shell::{ShellState, ShellTracker};
 use super::{RECENT_OUTPUT, SessionError};
+use crate::ports::ScreenCheckpoint;
 use std::{fmt, sync::Arc, time::Instant};
 use tauminus_domain::TerminalSize;
 use tokio::sync::broadcast;
@@ -318,6 +319,21 @@ impl ScreenHistory {
         self.live
             .as_ref()
             .is_some_and(|sender| sender.receiver_count() != 0)
+    }
+
+    /// Where a reader of the screen starts (ADR 0051): what draws it, with
+    /// the title and progress the running command set.
+    pub(super) fn checkpoint(&mut self) -> Result<ScreenCheckpoint, SessionError> {
+        let snapshot = self.snapshot()?;
+        let (title, progress) = self.shell.said();
+        let mut contents = snapshot.contents.into_bytes();
+        contents.extend(snapshot.utf8_prefix);
+        Ok(ScreenCheckpoint {
+            size: snapshot.size,
+            contents,
+            title,
+            progress,
+        })
     }
 
     pub(super) fn snapshot(&mut self) -> Result<ScreenSnapshot, SessionError> {

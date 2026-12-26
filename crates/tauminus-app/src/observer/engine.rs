@@ -248,6 +248,8 @@ struct Pane {
     /// The bound run's process, and whether it is stale. Its status lives
     /// in the hub alone: another producer may have changed it since.
     bound: Option<(ProcessIdentity, bool)>,
+    /// The bound run's CLI.
+    cli: Option<CliId>,
     /// When the bound run was found, or rebound to this pane: a status
     /// report from before then is not the run's.
     found: u64,
@@ -310,6 +312,7 @@ impl Pane {
             interactive: None,
             pending: None,
             bound: None,
+            cli: None,
             found: 0,
             failures: 0,
             watch_missing: false,
@@ -548,6 +551,7 @@ impl Pane {
         self.pending = None;
         self.seen = None;
         self.bound = None;
+        self.cli = None;
         self.failures = 0;
         self.watch_missing = false;
         self.watch_failures = 0;
@@ -721,7 +725,8 @@ impl RunTracker {
         let old = self.panes.remove(&from);
         let mut pane = Pane::new(root, generation);
         let mut actions = vec![Action::DropWatch { session: from }];
-        if kept && let Some((process, _)) = old.and_then(|p| p.bound) {
+        if kept && let Some((process, cli)) = old.and_then(|p| Some((p.bound?.0, p.cli))) {
+            pane.cli = cli;
             pane.bound = Some((process, true));
             pane.found = now;
             actions.push(Action::WatchExit {
@@ -894,6 +899,15 @@ impl RunTracker {
         let pane = self.panes.get(&session)?;
         pane.bound
             .map(|(process, _)| (pane.generation, process, pane.found))
+    }
+
+    /// The bound run whose screen is to be read, and its CLI: not while its
+    /// link is down, nor while its program reports itself with OSC 7501.
+    pub fn screen_to_read(&self, session: SessionId) -> Option<(RunGeneration, &CliId)> {
+        let pane = self.panes.get(&session)?;
+        let cli = pane.cli.as_ref()?;
+        (pane.bound.is_some() && !pane.dropped && !pane.reported(cli))
+            .then_some((pane.generation, cli))
     }
 
     /// When the next read falls due, for the caller's timer.
@@ -1097,6 +1111,7 @@ impl RunTracker {
             // The run replaces the badge in the hub.
             pane.badge = None;
             pane.bound = Some((candidate.process, false));
+            pane.cli = Some(candidate.cli.clone());
             pane.found = now;
             pane.pending = None;
             pane.due.clear();

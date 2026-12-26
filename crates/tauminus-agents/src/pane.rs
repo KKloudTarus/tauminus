@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use tauminus_app::ports::{PaneSignal, RuleRef};
+use tauminus_app::ports::{PaneSignal, RuleRef, ScreenCheckpoint};
 use tauminus_domain::TerminalSize;
 use tauminus_domain::agent_status::{Evidence, HostTime, ScreenReport, Stamp};
 use tauminus_domain::osc_status::{OscScanner, OscSignal, StatusChange, StatusState};
@@ -124,6 +124,16 @@ impl PaneScreen {
         &self.screen
     }
 
+    /// Starts from `from`, the screen as the session had it. No report or
+    /// notification in it is read. O(n) for n bytes of it.
+    pub fn load(&mut self, from: &ScreenCheckpoint) {
+        self.screen = Screen::new(from.size);
+        self.screen.feed(&from.contents);
+        self.screen.set_said(&from.title, &from.progress);
+        self.forget();
+        self.dirty = true;
+    }
+
     fn stamp(&self, at: HostTime) -> Stamp {
         Stamp {
             seq: self.sequence.next(),
@@ -152,6 +162,12 @@ impl PaneScreen {
         rules: Option<&(Arc<RuleSet>, bool)>,
         out: &mut Vec<PaneSignal>,
     ) {
+        // The session's records hold what a CLI typed by hand reports, and
+        // its bells are no evidence (ADR 0051): the screen alone is read.
+        if self.typed_by_hand {
+            self.draw(bytes);
+            return;
+        }
         let mut found = Vec::new();
         self.osc.scan(bytes, &mut found);
         let (mut reported, mut weak, mut cleared) = (0, false, false);

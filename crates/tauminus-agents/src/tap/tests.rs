@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tauminus_app::pane_status::PaneStatus;
+use tauminus_app::ports::ScreenCheckpoint;
 use tauminus_domain::HostId;
 use tauminus_domain::agent_status::Evidence;
 
@@ -118,6 +119,10 @@ impl OutputTap for Session {
 
     fn resize(&self, size: TerminalSize) {
         self.tap.resize(size);
+    }
+
+    fn repainted(&self) {
+        self.tap.repainted();
     }
 
     fn end(&self) {
@@ -753,4 +758,58 @@ async fn idle_arrives_on_a_timer_with_no_more_output() {
     assert_eq!(drain(&mut receiver), NOTHING);
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(drain(&mut receiver), ["ready:Idle"]);
+}
+
+/// A reader of a CLI typed by hand, from `contents`.
+fn reader(
+    screens: &AgentScreens,
+    contents: Vec<u8>,
+) -> (Arc<dyn OutputTap>, mpsc::Receiver<PaneSignal>) {
+    let (signals, receiver) = mpsc::channel(64);
+    let from = ScreenCheckpoint {
+        size: size(),
+        contents,
+        title: String::new(),
+        progress: String::new(),
+    };
+    let tap = screens.read(&HostRef::Local, "demo", from, signals);
+    (tap, receiver)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reader_reads_no_report_of_its_checkpoint_or_after() {
+    let screens = screens();
+    // More than the queue holds, with a report and a bell in it.
+    let mut contents = b"\x1b]7501;app=demo:state=blocked\x07\x07".to_vec();
+    contents.extend(vec![b' '; QUEUE_BYTES]);
+    contents.extend_from_slice(b"\x1b[H\x1b[2J> ");
+    let (tap, mut receiver) = reader(&screens, contents);
+    settle().await;
+    assert_eq!(drain(&mut receiver), ["ready:Idle"]);
+    tap.output(b"\r\x1b[Kesc to interrupt\x1b]7501;app=demo:state=idle\x07\x07");
+    settle().await;
+    assert_eq!(drain(&mut receiver), ["busy:Working"]);
+    // A holder drew the screen anew: the reader has not seen it.
+    tap.repainted();
+    settle().await;
+    assert_eq!(drain(&mut receiver), ["gap"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reader_counts_silence_on_a_timer_and_an_agents_pane_does_not() {
+    let screens = screens();
+    let (_reader, mut heard) = reader(&screens, b"nothing".to_vec());
+    let (tap, mut managed) = watch(&screens, &HostRef::Local, "demo");
+    tap.output(b"nothing");
+    tokio::time::sleep(Duration::from_millis(2900)).await;
+    assert_eq!(drain(&mut heard), NOTHING);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(drain(&mut heard), ["no-rule-matched:Idle"]);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(drain(&mut heard), NOTHING);
+    assert_eq!(drain(&mut managed), NOTHING);
+    // An agent's pane keeps what it read over a repaint.
+    tap.repainted();
+    settle().await;
+    assert_eq!(drain(&mut managed), NOTHING);
 }

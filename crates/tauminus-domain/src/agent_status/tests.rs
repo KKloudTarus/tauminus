@@ -1499,3 +1499,19 @@ fn late_lines_after_the_exit_follow_the_same_rule() {
     let late = apply(exited, osc(3, StatusState::Error));
     assert_eq!(late.result(), Some(TurnResult::Failed));
 }
+
+#[test]
+fn a_forgotten_screen_holds_no_prompt_over_the_programs_report() {
+    let stamp = |seq| Stamp {
+        seq,
+        at: HostTime(seq),
+    };
+    let asked = AgentState::discovered(HostTime(0))
+        .apply(Evidence::Screen(stamp(1), ScreenReport::NeedsInput(None)));
+    let report = Evidence::Osc7501(stamp(1), StatusState::Working);
+    // Kept, the prompt would win (rule 8).
+    assert_eq!(asked.apply(report).activity(), Activity::NeedsInput);
+    let working = asked.forget_screen().apply(report);
+    assert_eq!(working.activity(), Activity::Working);
+    assert_eq!(working.source(), Some(Source::Osc7501));
+}
