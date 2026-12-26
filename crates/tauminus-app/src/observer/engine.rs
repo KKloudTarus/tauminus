@@ -98,8 +98,8 @@
 //! a watch failure from an older one changes nothing. A failed or
 //! unavailable read marks the run stale and retries at [`RETRIES_MS`], then
 //! waits for fresh evidence. An exit wait that could not be registered does
-//! the same on a counter of its own, and the read that verifies the run
-//! again asks for the wait again. A read of another process in front of a
+//! the same on a counter of its own, and every read that does not end the
+//! run asks for the wait again. A read of another process in front of a
 //! stale run goes on with the same retries. Disconnect and suspension, a
 //! stopped job included (#1086), are never an exit: a dropped link marks
 //! the run stale and stops reading until [`rebind`](RunTracker::rebind).
@@ -113,7 +113,6 @@ use tauminus_domain::SessionId;
 use super::{Batch, Rebound, Rejected, RunStatus};
 use crate::ports::{
     Candidate, CliId, ExitWatchError, ForegroundRead, ProbeRoot, ProcessIdentity, RunGeneration,
-    Unavailable,
 };
 
 /// How often a pane with a badge is read again, in milliseconds.
@@ -232,7 +231,7 @@ struct Pane {
     found: u64,
     /// Failed reads in a row.
     failures: usize,
-    /// The bound run has no exit wait: its registration failed.
+    /// The bound run has no exit wait: its registration failed, or it broke.
     watch_missing: bool,
     /// Failed exit registrations under this generation.
     watch_failures: usize,
@@ -358,7 +357,7 @@ impl Pane {
 
     /// Opens a window for evidence at `now`, unless one is still planning
     /// probes. A run with no exit wait asks for it again at each read that
-    /// verifies it, so its windows are spaced whatever the evidence.
+    /// does not end it, so its windows are spaced whatever the evidence.
     fn open(&mut self, now: u64) {
         if self.watch_missing {
             self.open_spaced(now);
@@ -463,7 +462,7 @@ impl Pane {
     }
 
     /// Asks for the bound run's exit wait again if it has none. The wait
-    /// checks the process itself, so any read that says it may live will do.
+    /// checks the process itself, so any read that did not end the run will do.
     fn wait_again(&mut self, session: SessionId) -> Option<Action> {
         let (process, _) = self.bound?;
         std::mem::take(&mut self.watch_missing).then_some(Action::WatchExit {
@@ -498,6 +497,27 @@ impl Pane {
             if let Some(edge) = edge {
                 self.at((edge + MODE_EDGE_MS).max(now));
             }
+        }
+    }
+
+    /// The run ended while a window looks on, for a command after it: the
+    /// window goes on with its remaining probes. A fresh mode edge since it
+    /// opened is the new run's interactive evidence.
+    fn run_replaced(&mut self, generation: RunGeneration) {
+        let (window, restart) = (self.window, self.restart);
+        let due = std::mem::take(&mut self.due);
+        self.advance(generation);
+        (self.window, self.restart, self.due) = (window, restart, due);
+        self.interactive = window.and_then(|w| self.last_edge.filter(|&edge| edge >= w.opened));
+    }
+
+    /// The run was found gone when its wait was asked for. A window with
+    /// probes left may be looking for the command after it.
+    fn run_gone(&mut self, generation: RunGeneration) {
+        if self.due.is_empty() {
+            self.advance(generation);
+        } else {
+            self.run_replaced(generation);
         }
     }
 
@@ -900,15 +920,11 @@ impl RunTracker {
                 if let Err(rejected) = self.failed(batch, session, now) {
                     return self.lost(session, rejected);
                 }
-                // In the background it may end without any input.
-                if read == ForegroundRead::Unavailable(Unavailable::Suspended)
-                    && let Some(pane) = self.panes.get_mut(&session)
-                {
-                    actions.extend(pane.wait_again(session));
-                }
             }
         }
         if let Some(pane) = self.panes.get_mut(&session) {
+            // Whatever is in front, the run may end without any input.
+            actions.extend(pane.wait_again(session));
             pane.settle(now);
         }
         actions
@@ -947,18 +963,11 @@ impl RunTracker {
                 }
                 pane.due.clear();
                 pane.restart = None;
-                actions.extend(pane.wait_again(session));
                 return Ok(actions);
             }
-            // Another identity ends the run; look for the new one with the
-            // window's remaining probes. A fresh mode edge since it opened
-            // is the new run's interactive evidence.
-            let (window, restart) = (pane.window, pane.restart);
-            let due = std::mem::take(&mut pane.due);
+            // Another identity ends the run; look for the new one.
             let next = batch.advance(session, pane.generation)?;
-            pane.advance(next);
-            (pane.window, pane.restart, pane.due) = (window, restart, due);
-            pane.interactive = window.and_then(|w| pane.last_edge.filter(|&edge| edge >= w.opened));
+            pane.run_replaced(next);
             actions.push(Action::DropWatch { session });
         }
         // The second read must have sampled at least MIN_APART_MS after
@@ -1059,6 +1068,17 @@ impl RunTracker {
         generation: RunGeneration,
         process: ProcessIdentity,
     ) -> Vec<Action> {
+        self.ended(batch, session, generation, process, Pane::advance)
+    }
+
+    fn ended(
+        &mut self,
+        batch: &mut Batch<'_>,
+        session: SessionId,
+        generation: RunGeneration,
+        process: ProcessIdentity,
+        go_on: impl FnOnce(&mut Pane, RunGeneration),
+    ) -> Vec<Action> {
         let Some(pane) = self.panes.get_mut(&session) else {
             return Vec::new();
         };
@@ -1067,7 +1087,7 @@ impl RunTracker {
         }
         match batch.exited(session, generation, process) {
             Ok(next) => {
-                pane.advance(next);
+                go_on(pane, next);
                 vec![Action::DropWatch { session }]
             }
             Err(Rejected::IdentityChanged) => Vec::new(),
@@ -1087,7 +1107,7 @@ impl RunTracker {
         now: u64,
     ) -> Vec<Action> {
         match error {
-            ExitWatchError::Gone => self.exited(batch, session, generation, process),
+            ExitWatchError::Gone => self.ended(batch, session, generation, process, Pane::run_gone),
             ExitWatchError::Unavailable(_) | ExitWatchError::Failed(_) => {
                 match self.watch_lost(batch, session, generation, process, now) {
                     Ok(()) => Vec::new(),
@@ -1098,11 +1118,10 @@ impl RunTracker {
     }
 
     /// The bound run has no exit wait. It is stale until a read verifies it
-    /// again. That read, or one that finds it in the background, asks for the
-    /// wait again. Retries run on their
-    /// own counter: a good read resets `failures`, so sharing it would
-    /// retry forever. When they run out, the run stays stale and the next
-    /// submit makes one more attempt.
+    /// again. That read, and any other that does not end the run, asks for the
+    /// wait again. Retries run on their own counter: a good read resets
+    /// `failures`, so sharing it would retry forever. When they run out, the
+    /// run stays stale and the reads after the next submit ask again.
     fn watch_lost(
         &mut self,
         batch: &mut Batch<'_>,

@@ -16,7 +16,8 @@ use crate::observer::fake::{FakeProbe, identity};
 use crate::observer::feed::{Feed, PaneFeed};
 use crate::observer::{ObservationHub, Observations, ObserverMode};
 use crate::ports::{
-    Candidate, CliId, ForegroundProbe, ForegroundRead, ObserverCapability, ProbeRoot, Unavailable,
+    Candidate, CliId, ForegroundProbe, ForegroundRead, ObserverCapability, ProbeRoot, ReadFailure,
+    Unavailable,
 };
 
 const CLAUDE: u32 = 10;
@@ -181,26 +182,34 @@ async fn a_lost_wait_is_asked_for_again_and_sees_the_exit() {
     assert_eq!(world.shown(1), None);
 }
 
-/// The same while the CLI is in the background, where no read finds it in
-/// front.
+/// The same while no read finds it in front: in the background, behind another
+/// program, or where the reads fail.
 #[tokio::test(start_paused = true)]
-async fn a_wait_lost_in_the_background_is_asked_for_again() {
-    let world = World::new();
-    let pane = world.attach(1);
-    starts(&world, &pane, 1, "claude-code", CLAUDE);
-    wait(3000).await;
-    world
-        .probe
-        .set(root(1), ForegroundRead::Unavailable(Unavailable::Suspended));
-    world.probe.lose_waits(identity(CLAUDE));
-    wait(30_000).await;
-    assert_eq!((world.stale(1), world.probe.waits()), (Some(true), 1));
-    let reads = world.probe.batches();
-    wait(60_000).await;
-    assert_eq!(world.probe.batches(), reads, "nothing is polled");
-    world.probe.exit(identity(CLAUDE));
-    wait(10).await;
-    assert_eq!(world.shown(1), None);
+async fn a_wait_lost_behind_something_else_is_asked_for_again() {
+    for read in [
+        ForegroundRead::Unavailable(Unavailable::Suspended),
+        ForegroundRead::OtherProcess,
+        ForegroundRead::Failed(ReadFailure::Identity),
+    ] {
+        let world = World::new();
+        let pane = world.attach(1);
+        starts(&world, &pane, 1, "claude-code", CLAUDE);
+        wait(3000).await;
+        world.probe.set(root(1), read.clone());
+        world.probe.lose_waits(identity(CLAUDE));
+        wait(30_000).await;
+        assert_eq!(
+            (world.stale(1), world.probe.waits()),
+            (Some(true), 1),
+            "{read:?}"
+        );
+        let reads = world.probe.batches();
+        wait(60_000).await;
+        assert_eq!(world.probe.batches(), reads, "nothing is polled");
+        world.probe.exit(identity(CLAUDE));
+        wait(10).await;
+        assert_eq!(world.shown(1), None, "{read:?}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

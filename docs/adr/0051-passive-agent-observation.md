@@ -521,8 +521,8 @@ macOS runs the Linux rules (`foreground/group.rs`) over its own calls
   before the parent reaps. A user event on the same kqueue ends it: a pipe
   could be inherited by a program started at that moment, and the drop would
   then wait for that program. A wait that breaks later is no exit: the run
-  turns stale, and the next read that finds it, in front or in the background,
-  asks for a new wait. Linux does the same.
+  turns stale, and the next read asks for a new wait, whatever is in front.
+  Linux does the same.
 - **A session that cannot be read** is no exit either. Only a missing record, a
   zombie or another start time is, on Linux too.
 
