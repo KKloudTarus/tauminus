@@ -1058,6 +1058,18 @@ impl SessionManager {
         Ok(lock(&self.control(id)?.recent).last(RECENT_OUTPUT))
     }
 
+    /// The text on the session's screen, for an agent's `read` (#1187). See
+    /// `ScreenHistory::screen_text`.
+    ///
+    /// # Errors
+    /// [`SessionError::NotFound`] for a session that has ended, and
+    /// [`SessionError::ScreenCheckpointUnavailable`] for a screen the model
+    /// cannot draw.
+    pub fn screen_text(&self, id: SessionId, asking: bool) -> Result<String, SessionError> {
+        let control = self.control(id)?;
+        lock(&control.screen).screen_text(asking)
+    }
+
     /// Whether what keeps the session is out of reach, so that input waits.
     pub fn away(&self, id: SessionId) -> Result<bool, SessionError> {
         Ok(self.control(id)?.away.load(Ordering::Relaxed))

@@ -159,6 +159,8 @@ fn plaintext_state_schema_has_only_reviewed_fields() {
         ("mappings", "session_id project_id"),
         ("inventory_cache", "host_id payload fetched_ms"),
         ("recents", "kind item used_ms"),
+        // Ids and the CLI's conversation reference (#1187).
+        ("agent_links", "session parent conversation"),
         (
             "diff_notes",
             "project_id id path side start_line end_line quoted body created_ms revision",
@@ -3008,7 +3010,54 @@ fn a_version_14_file_gains_project_diff_notes_and_keeps_its_settings() {
     drop(reopened);
     assert_eq!(
         schema::version(&Connection::open(dir.db()).unwrap()).unwrap(),
-        15
+        schema::latest()
+    );
+}
+
+#[test]
+fn a_version_15_file_gains_agent_links_and_keeps_its_settings() {
+    let dir = Dir::new("v15-to-v16");
+    fs::create_dir_all(&dir.0).unwrap();
+    {
+        let mut conn = Connection::open(dir.db()).unwrap();
+        schema::migrate(&mut conn, &schema::MIGRATIONS[..15]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO device_settings (id, value) VALUES ('theme', 'dark');
+             INSERT INTO diff_notes (project_id, id, path, side, start_line, end_line, quoted,
+                body, created_ms) VALUES ('p', 'n', 'src/lib.rs', 1, 2, 3, '', 'Keep', 42);",
+        )
+        .unwrap();
+    }
+
+    let opened = open(&dir);
+    assert!(opened.notice.is_none());
+    assert_eq!(
+        futures_block(opened.store.setting("theme".into()))
+            .unwrap()
+            .as_deref(),
+        Some("dark")
+    );
+    assert_eq!(
+        futures_block(opened.store.list_diff_notes("p".into()))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        futures_block(opened.store.agent_links()).unwrap(),
+        Vec::<tauminus_app::state::AgentLinkRecord>::new()
+    );
+    let link = tauminus_app::state::AgentLinkRecord {
+        session: "0123456789abcdef0123456789abcdef".into(),
+        parent: None,
+        conversation: Some("conv".into()),
+    };
+    futures_block(opened.store.put_agent_link(link.clone())).unwrap();
+    drop(opened);
+
+    assert_eq!(
+        futures_block(open(&dir).store.agent_links()).unwrap(),
+        [link]
     );
 }
 
