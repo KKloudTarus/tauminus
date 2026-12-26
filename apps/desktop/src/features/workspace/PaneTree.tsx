@@ -512,8 +512,13 @@ function TerminalPane({
   );
 
   const pane = useRef<HTMLElement>(null);
+  /** The pane is taking the keyboard by itself: no pick of the person's. */
+  const takingFocus = useRef(false);
   useEffect(() => {
-    if (focused && !pane.current?.contains(document.activeElement)) controller?.focus();
+    if (!focused || pane.current?.contains(document.activeElement)) return;
+    takingFocus.current = true;
+    controller?.focus();
+    takingFocus.current = false;
   }, [focused, controller]);
 
   const fills = filling === paneId;
@@ -554,8 +559,13 @@ function TerminalPane({
           "after:pointer-events-none after:absolute after:inset-0 after:z-[3] after:rounded-[inherit] after:border after:border-[var(--tm-share)]",
       )}
       onPointerDown={() => workspace.focusPane(paneId)}
-      onFocusCapture={() => {
-        if (!focused) workspace.focusPane(paneId, { focusTerminal: false });
+      onFocusCapture={(event) => {
+        // The person moved the keyboard here from another control. The pane and its question
+        // take it by themselves, and a window that comes back names no control the focus left.
+        const chosen =
+          !takingFocus.current && event.relatedTarget !== null && !event.target.closest("dialog");
+        if (!focused) workspace.focusPane(paneId, { focusTerminal: false, chosen });
+        else if (chosen) workspace.noteChoice();
       }}
     >
       {shell && <ShareBar shell={shell} tabId={tabId} paneId={paneId} />}

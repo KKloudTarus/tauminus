@@ -426,6 +426,8 @@ export class TabController {
    * tabs (`behind` true): the open file covers the work area or steps back.
    */
   setFileBehind(projectId: string, behind: boolean): void {
+    // A file tab is a tab too, though no tab of the workspace changes.
+    if (!behind) this.#app.workspace.noteChoice();
     const { filesBehind } = this.#state;
     if (filesBehind.has(projectId) === behind) return;
     const next = new Set(filesBehind);

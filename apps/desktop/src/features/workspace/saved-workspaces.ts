@@ -929,7 +929,7 @@ export class SavedWorkspaces {
     this.#keepStart = true;
     try {
       this.#openUnclaimed(live);
-      if (shown !== undefined) this.#app.workspace.activateTab(shown);
+      if (shown !== undefined) this.#app.workspace.activateTab(shown, { chosen: false });
     } finally {
       this.openingSaved = false;
       this.#keepStart = false;
@@ -1147,6 +1147,9 @@ export class SavedWorkspaces {
   /** The request the person asked for last, until something else is picked. */
   #wanted: string | undefined;
 
+  /** The workspace's count of picks when that request was made. */
+  #choicesThen = 0;
+
   /** Something else was picked to be shown: an agent still looked for gives way. */
   supersede(): void {
     this.#wanted = undefined;
@@ -1155,12 +1158,13 @@ export class SavedWorkspaces {
   /**
    * Shows the agent `key`, which no tab has, on the session it runs. Never
    * starts a process. False when it could not, with a toast that says why, or
-   * silently when a newer pick replaced it.
+   * silently when a newer pick, also of a tab or pane, replaced it.
    */
   reopenAgent(key: AgentKeyView): Promise<boolean> {
     // A request belongs to its layout: a pick after a switch does not join it.
     const id = `${this.#layout} ${agentKeyId(key)}`;
     this.#wanted = id;
+    this.#choicesThen = this.#app.workspace.choices;
     let opening = this.#reopening.get(id);
     if (!opening) {
       opening = this.#reopenAgent(key, id).finally(() => this.#reopening.delete(id));
@@ -1172,7 +1176,10 @@ export class SavedWorkspaces {
   async #reopenAgent(key: AgentKeyView, request: string): Promise<boolean> {
     const layout = this.#layout;
     // Asked before anything moves: a replaced request opens and attaches nothing.
-    const wanted = () => layout === this.#layout && this.#wanted === request;
+    const wanted = () =>
+      layout === this.#layout &&
+      this.#wanted === request &&
+      this.#app.workspace.choices === this.#choicesThen;
     let list: readonly LiveSessionView[];
     try {
       // A pane still opening an agent there does not know its key yet. The list

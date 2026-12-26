@@ -497,6 +497,7 @@ export class Workbench {
   }
 
   focusActivePane(): void {
+    this.workspace.noteChoice();
     // Wait a frame: a split or new tab mounts its view first.
     requestAnimationFrame(() => this.focusShownPane());
   }

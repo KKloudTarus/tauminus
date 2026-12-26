@@ -1468,6 +1468,10 @@ class Listed {
   lists = 0;
   failure: Error | undefined;
   #held: Promise<void> = Promise.resolve();
+  /** What the attached sessions were sent. */
+  readonly written: string[] = [];
+  /** A pane opened meanwhile asks for a password once this resolves. */
+  asks: Promise<void> | undefined;
 
   /** Holds every later answer until the returned function runs. */
   hold(): () => void {
@@ -1478,6 +1482,15 @@ class Listed {
 
   readonly client: SessionClient = {
     ...fakeSessions,
+    open: async (spec, size, events) => {
+      const asks = this.asks;
+      this.asks = undefined;
+      if (asks) {
+        await asks;
+        await events.onPrompt!({ kind: "password", endpoint: "me@dev" });
+      }
+      return fakeSessions.open(spec, size, events);
+    },
     list: async () => {
       this.lists += 1;
       await this.#held;
@@ -1504,7 +1517,7 @@ class Listed {
       events.onScreenSnapshot?.(SIZE, "Allow this command?", [], 0);
       return {
         id,
-        write: async () => {},
+        write: async (data) => void this.written.push(data),
         writeBytes: async () => {},
         resize: async () => {},
         acknowledge: async () => {},
@@ -2183,4 +2196,205 @@ describe("what a session is called", () => {
       .element(page.getByRole("option", { name: /^Split work/u }))
       .not.toBeInTheDocument();
   });
+});
+
+/** The element of the pane `pane`. */
+const paneView = (pane: PaneId) => document.querySelector<HTMLElement>(`[data-pane-id="${pane}"]`)!;
+
+/** Waits until the keyboard is in the pane `pane`. */
+async function focusIn(pane: PaneId) {
+  await waitFor(() => expect(paneView(pane)?.contains(document.activeElement)).toBe(true));
+}
+
+/** Splits the shown tab and goes back to its first pane. */
+async function splitShown(app: Workbench) {
+  const first = app.workspace.activeTab!.focused;
+  const second = shellBeside(app);
+  await allRunning(app, 2);
+  app.workspace.focusPane(first);
+  await focusIn(first);
+  return { first, second };
+}
+
+/** The list comes now, and the pick made meanwhile stands. */
+async function givesWay(
+  { app, backend, toasts, tabs }: Awaited<ReturnType<typeof paneless>>,
+  release: () => void,
+) {
+  await settle();
+  const count = tabs().length;
+  const shown = app.workspace.activeTab?.id;
+  release();
+  await settle();
+  expect(backend.attached).toEqual([]);
+  expect(tabs()).toHaveLength(count);
+  expect(app.workspace.activeTab?.id).toBe(shown);
+  expect(toasts).toEqual([]);
+}
+
+describe("a tab or pane picked while an agent is looked for", () => {
+  it.each([
+    "a click on a tab",
+    "a click in the pane already active",
+    "the next-tab key",
+    "the next-pane key",
+  ] as const)("gives way to %s", async (pick) => {
+    const made = await paneless();
+    const { app, backend } = made;
+    await openedWork(app);
+    const { first, second } = await splitShown(app);
+    const release = backend.hold();
+    await codexRow().click();
+    await waitFor(() => expect(backend.lists).toBe(1));
+    const picks = {
+      "a click on a tab": () => page.getByRole("tab", { name: /^work/u }).click(),
+      "a click in the pane already active": () => userEvent.click(paneView(first)),
+      "the next-tab key": () => userEvent.keyboard("{Control>}{Tab}{/Control}"),
+      "the next-pane key": async () => {
+        await userEvent.keyboard("{Alt>}{ArrowRight}{/Alt}");
+        expect(app.workspace.activeTab?.focused).toBe(second);
+      },
+    };
+    await picks[pick]();
+    await givesWay(made, release);
+  });
+
+  it.each([
+    "the shown tab chosen again",
+    "the active pane chosen again",
+    "the keyboard handed back to the pane",
+    "a diff tab opened",
+    "a file tab picked",
+  ] as const)("gives way to %s, with the keyboard in a pane already", async (pick) => {
+    const made = await paneless();
+    const { app, backend, key, lifecycle } = made;
+    const tab = app.workspace.activeTab!;
+    await userEvent.click(paneView(tab.focused));
+    await focusIn(tab.focused);
+    const release = backend.hold();
+    lifecycle.openAgentNotice(key);
+    await waitFor(() => expect(backend.lists).toBe(1));
+    const picks = {
+      "the shown tab chosen again": () => app.workspace.activateTab(tab.id),
+      "the active pane chosen again": () =>
+        app.workspace.focusPane(tab.focused, { focusTerminal: false }),
+      "the keyboard handed back to the pane": () => app.focusActivePane(),
+      "a diff tab opened": () =>
+        app.workspace.openDiff({ id: "home", host: null, path: "/home/me" }, "a.txt"),
+      "a file tab picked": () => app.tabs.setFileBehind("home", false),
+    };
+    picks[pick]();
+    await givesWay(made, release);
+  });
+
+  it.each(["the active pane", "another pane"] as const)(
+    "gives way to the keyboard moved into %s",
+    async (where) => {
+      const made = await paneless();
+      const { app, backend } = made;
+      const { first, second } = await splitShown(app);
+      const release = backend.hold();
+      await codexRow().click();
+      await waitFor(() => expect(backend.lists).toBe(1));
+      const pane = where === "the active pane" ? first : second;
+      app.workspace.terminal(pane)!.focus();
+      await focusIn(pane);
+      await givesWay(made, release);
+    },
+  );
+
+  it("leaves the keyboard and the next key in the pane picked meanwhile", async () => {
+    const { app, backend } = await paneless();
+    const work = await openedWork(app);
+    const release = backend.hold();
+    await codexRow().click();
+    await waitFor(() => expect(backend.lists).toBe(1));
+    await page.getByRole("tab", { name: /^work/u }).click();
+    await focusIn(work.pane);
+    release();
+    await settle();
+    await settle();
+    expect(app.workspace.activeTab?.id).toBe(work.tabId);
+    await focusIn(work.pane);
+    window.tauminusSentToHost = [];
+    await userEvent.keyboard("y");
+    await waitFor(() => expect([...backend.written, ...window.tauminusSentToHost!]).toEqual(["y"]));
+    expect(backend.written).toEqual([]);
+  });
+
+  it("gives way to a tab picked on the phone", async () => {
+    const original = { width: window.innerWidth, height: window.innerHeight };
+    try {
+      await page.viewport(390, 844);
+      const made = await paneless({ width: 390 });
+      const { app, backend } = made;
+      await openedWork(app);
+      const views = page.getByRole("navigation", { name: "Workspace views" });
+      await views.getByRole("button", { name: /^Agents/u }).click();
+      const release = backend.hold();
+      await page
+        .getByRole("main", { name: "Agents" })
+        .getByRole("button", { name: /^Codex\./u })
+        .click();
+      await waitFor(() => expect(backend.lists).toBe(1));
+      await views.getByRole("button", { name: /^Terminal/u }).click();
+      await page.getByRole("button", { name: /^Show \d+ tabs$/u }).click();
+      await page.getByRole("dialog").getByRole("button", { name: /^work/u }).click();
+      await givesWay(made, release);
+    } finally {
+      await page.viewport(original.width, original.height);
+    }
+  });
+
+  it("opens the agent picked again after a tab", async () => {
+    const { app, backend, tabs } = await paneless();
+    await openedWork(app);
+    const count = tabs().length;
+    const release = backend.hold();
+    await codexRow().click();
+    await page.getByRole("tab", { name: /^work/u }).click();
+    await codexRow().click();
+    release();
+    await waitFor(() => expect(backend.attached).toEqual(["session-1"]));
+    await settle();
+    expect(backend.lists).toBe(1);
+    expect(tabs()).toHaveLength(count + 1);
+  });
+
+  it("still opens the agent after the window lost the focus and got it back", async () => {
+    const { app, backend, key, lifecycle } = await paneless();
+    const pane = app.workspace.activeTab!.focused;
+    await userEvent.click(paneView(pane));
+    await focusIn(pane);
+    const release = backend.hold();
+    lifecycle.openAgentNotice(key);
+    await waitFor(() => expect(backend.lists).toBe(1));
+    // As a window does: the same element gets the focus again, from no other.
+    const input = app.workspace.terminal(pane)!.terminal.textarea!;
+    expect(document.activeElement).toBe(input);
+    input.blur();
+    input.focus();
+    release();
+    await waitFor(() => expect(backend.attached).toEqual(["session-1"]));
+  });
+
+  it.each(["the active pane", "another pane"] as const)(
+    "still opens the agent when %s asks a question by itself",
+    async (where) => {
+      const { app, backend } = await paneless();
+      let ask!: () => void;
+      backend.asks = new Promise<void>((resolve) => (ask = resolve));
+      const first = app.workspace.activeTab!.focused;
+      expect(app.workspace.split("row", { kind: "local", project: "home" }).ok).toBe(true);
+      const asking = app.workspace.activeTab!.focused;
+      if (where === "another pane") app.workspace.focusPane(first);
+      const release = backend.hold();
+      await codexRow().click();
+      await waitFor(() => expect(backend.lists).toBe(1));
+      ask();
+      await focusIn(asking);
+      release();
+      await waitFor(() => expect(backend.attached).toEqual(["session-1"]));
+    },
+  );
 });
