@@ -1402,3 +1402,9 @@ back.
   build pin.
 - No host is guarded. An agent on a host tagged `prod` starts as on any other
   host, and installing the helper there asks for no typed host name.
+
+## Amendment: the run modes are removed
+
+Amended 2026-12-26 for issue #1187. The helper no longer has the `run-parent`,
+`run-receiver`, `worker` and `worktree` modes of the two sections above, since
+nothing in the app started them.

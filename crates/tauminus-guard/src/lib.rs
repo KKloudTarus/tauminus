@@ -3,7 +3,7 @@
 
 //! `tauminus-guard`: the helper the desktop installs on a host (ADR 0045).
 //! It writes and streams the hook journal of agent status (ADR 0037),
-//! supervises Codex sessions and carries the agent's run requests.
+//! supervises Codex sessions and keeps terminals (ADR 0053).
 //!
 //! - `codex-supervised --codex P [-- ARGS]`: runs Codex behind a private app
 //!   server that releases only human approvals on a verified read-only thread.
@@ -12,9 +12,6 @@
 //! - `journal [--generation <n> --offset <n>]`: started by the desktop over
 //!   SSH, streams the journal from the stored position and follows it.
 //! - `version`: prints the helper version and the protocol number.
-//! - `worker-processes PID...`: observes up to 64 Linux worker PIDs for quota recovery.
-//! - An authorized Linux agent uses the installed `tauminus worker <agent> [mode]`
-//!   and `tauminus worktree <name> <setup|skip-setup>` commands.
 //!
 //! No mode prints a caller's command, working directory or frame.
 
@@ -24,8 +21,6 @@ mod codex;
 mod hold;
 #[cfg(unix)]
 mod journal;
-#[cfg(target_os = "linux")]
-mod run_receiver;
 #[cfg(unix)]
 mod status;
 #[cfg(unix)]
@@ -45,7 +40,7 @@ use std::process::ExitCode;
 
 use tauminus_domain::agent_journal::{HELPER_PROTOCOL, Position};
 
-/// Exit code of a refused supervised start or run request.
+/// Exit code of a refused supervised start.
 const DENY: u8 = 2;
 /// Exit code of a usage error.
 const USAGE: u8 = 64;
@@ -56,16 +51,6 @@ enum Mode {
         executable: PathBuf,
         args: Vec<OsString>,
     },
-    #[cfg(target_os = "linux")]
-    RunParent {
-        commitment: String,
-        executable: PathBuf,
-        args: Vec<OsString>,
-    },
-    #[cfg(target_os = "linux")]
-    RunReceiver,
-    #[cfg(target_os = "linux")]
-    RunRequest(Vec<u8>),
     #[cfg(unix)]
     Hold(hold::Task),
     Status,
@@ -81,40 +66,6 @@ enum Mode {
 fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Mode> {
     let mut args = args.into_iter();
     let mode = args.next()?;
-    #[cfg(target_os = "linux")]
-    match mode.to_str()? {
-        "run-parent" => {
-            let commitment = args.next()?.into_string().ok()?;
-            if args.next()? != "--" {
-                return None;
-            }
-            let executable = PathBuf::from(args.next()?);
-            return Some(Mode::RunParent {
-                commitment,
-                executable,
-                args: args.collect(),
-            });
-        }
-        "run-receiver" => return args.next().is_none().then_some(Mode::RunReceiver),
-        "worker" | "worktree" => {
-            let mut packet = mode.into_string().ok()?;
-            for word in args {
-                let word = word.to_str()?;
-                if word.is_empty()
-                    || word.bytes().any(|b| b.is_ascii_whitespace())
-                    || packet.len().saturating_add(word.len())
-                        >= tauminus_domain::agent_orchestration::request::MAX_RUN_REQUEST
-                {
-                    return None;
-                }
-                packet.push(' ');
-                packet.push_str(word);
-            }
-            tauminus_domain::agent_orchestration::request::RunOperation::parse(packet.as_bytes())?;
-            return Some(Mode::RunRequest(packet.into_bytes()));
-        }
-        _ => {}
-    }
     #[cfg(unix)]
     if hold::Task::knows(mode.to_str()?) {
         return hold::Task::parse(mode.to_str()?, args).map(Mode::Hold);
@@ -194,19 +145,6 @@ pub fn main_entry() -> ExitCode {
     run(mode)
 }
 
-#[cfg(target_os = "linux")]
-fn run_exit(success: bool) -> ExitCode {
-    if success {
-        ExitCode::SUCCESS
-    } else {
-        say(
-            io::stderr(),
-            format_args!("The run channel is unavailable or the request was refused."),
-        );
-        ExitCode::from(DENY)
-    }
-}
-
 #[cfg(any(unix, windows))]
 fn run_supervised(executable: &std::path::Path, args: &[OsString]) -> ExitCode {
     codex::supervised(executable, args).unwrap_or_else(|reason| {
@@ -218,16 +156,6 @@ fn run_supervised(executable: &std::path::Path, args: &[OsString]) -> ExitCode {
 #[cfg(unix)]
 fn run(mode: Mode) -> ExitCode {
     match mode {
-        #[cfg(target_os = "linux")]
-        Mode::RunParent {
-            commitment,
-            executable,
-            args,
-        } => run_exit(run_receiver::parent(&commitment, &executable, &args).is_ok()),
-        #[cfg(target_os = "linux")]
-        Mode::RunReceiver => run_exit(run_receiver::receiver().is_ok()),
-        #[cfg(target_os = "linux")]
-        Mode::RunRequest(packet) => run_receiver::request_exit(&packet),
         Mode::Hold(task) => task.run(),
         Mode::Version => {
             say(
@@ -440,6 +368,11 @@ mod tests {
             &["version", "--socket", "/s"],
             &["version", "--probe"],
             // The guard modes left the helper with the prod guard (#815).
+            // The Linux run modes left with the agent grants.
+            &["run-parent", "c", "--", "/bin/true"],
+            &["run-receiver"],
+            &["worker", "codex"],
+            &["worktree", "cart", "setup"],
             &["broker", "--socket", "/s"],
             &["check", "--socket", "/s", "--spool", "/p"],
             &["codex", "--codex", "/bin/codex"],
