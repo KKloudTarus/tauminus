@@ -31,7 +31,8 @@ contract first. This ADR is that contract; it adds no probe, no transport
 wiring, no store and no UI.
 
 Observation is passive (epic constraints 1 to 4): no injection, hooks,
-wrappers, synthetic input or polling at an idle prompt; an observed run
+wrappers, synthetic input or polling at an idle prompt (the one byte string
+written to a terminal is the answer to its own OSC 7501 query); an observed run
 supports focus, a seen mark and the explanation of its source only, never
 control, grants or automation; no PID, path, argument, environment,
 transcript or message reaches IPC or telemetry, and nothing observed is
@@ -76,8 +77,9 @@ key, not a process id: the Windows adapter resolves it to a verified shell
 and its descendants, a Linux adapter to the PTY's foreground process group.
 A stream mints no root when its shell's processes are not this machine's
 to read: a non-PTY transport, or a local PTY running `wsl.exe` or an SSH
-client. An agent is never inferred from those, and their panes stay on the
-legacy path.
+client. No process is ever inferred for those: their panes stay on the legacy
+path, and an agent shows in them only by what it reports (see Runs known by
+their reports alone).
 
 ### The adapter port
 
@@ -277,7 +279,8 @@ most eight subscriptions, and a page reload ends them all. The production
 build composes the hub with `ObserverMode::Passive` (#1046): local panes on
 Windows and Linux are claimed by the observer, and a host whose probe is
 unsupported, as macOS is until #1052, claims its panes `legacy` with
-`platform`. With `Legacy` every claim reads `legacy` with `disabled`.
+`platform` and follows their reports. With `Legacy` every claim reads `legacy`
+with `disabled`.
 
 ### Desktop store and pane ownership
 
@@ -325,7 +328,8 @@ the session is managed (`PaneAttach`):
   unsupported (`platform`, `remote`), or the stream has no probe root
   (`remote`: the shell's processes are outside this machine's process tree
   as the observer can read it, as for a serial line or a WSL shell); the
-  view keeps today's behaviour and the hub holds no row for the pane.
+  view keeps today's behaviour. The hub holds no row for the pane, except
+  one its reports alone make (see Runs known by their reports alone).
 - `managed`: the managed path owns and marks the pane; the view starts
   neither.
 
@@ -411,6 +415,54 @@ the interactive evidence it asks for and what an attach may use; a change
 that does so moves the slow windows and those checkpoints in the same pull
 request, with the reason.
 
+### Runs known by their reports alone
+
+A CLI typed into an SSH terminal, a WSL shell or, until #1052 reads macOS
+processes, any macOS terminal runs where no process can be read (#1184).
+There the report is the only evidence, so it makes the row. This is still
+only on this computer: the reports come out of the terminal's own output, and
+nothing is installed or asked on the host.
+
+The session path picks the kind at attach. An SSH session, and a local one
+whose stream minted no probe root or whose backend is unsupported, is claimed
+with `claim_reports`. The adapter gives no root to `wsl.exe`, Windows'
+`bash.exe`, a distro's launcher and transport clients, so a WSL shell is told
+from another local shell by that alone. Telnet, serial and Mosh panes are not
+followed. A pane is one kind for life: a run with a confirmed process and a
+report-only run never replace each other in it. The view is told the `legacy`
+claim and keeps the path it had.
+
+| Producer call | When | Effect |
+|---|---|---|
+| `followed_report(session, generation, report, stamp, painted)` | A change of the pane's records | An `app` naming a catalog product opens a run; the same product continues it; another replaces it under a new generation |
+| `followed_gap(session, generation)` | Changes of the records were lost | A turn end after it counts as a new result |
+| `mark_stale(session, generation)` | The held session's host cannot be reached | The run stays, marked last known, and counts nowhere |
+| `reports_back(session, generation)` | The same session is reached again | The same row is current |
+| `advance(session, generation)` | 3 s after a `clear` with no report since, or a return to the prompt | Removes the run |
+
+A `clear` makes the activity Unknown. Claude Code sends one after its trust
+question and `idle` 1.6 s later, so the run ends only 3 s after it
+(`CLEAR_ENDS_MS`), on a timer that no process read holds back and that stands
+still while the connection is down. A return to the prompt (OSC 133 `D` or
+primary `A`) ends the run at once. A new SSH shell is a new session and so a
+new row; an ended session loses its row. No probe, exit wait or screen reader
+runs for such a pane. A report a holder paints on reattach changes a run only
+where it differs, and a run it opens starts with its result seen, so it
+announces no result twice. The app's own launches over SSH are claimed
+`Managed` and never get a second row. One report notice per pane is on its way
+to the observer at a time, and the records keep a bounded number of changes,
+so a flood of reports grows nothing and leaves the queue to other panes.
+
+The app answers the OSC 7501 query over SSH as it does locally. A held
+session's holder answers for its own, and nothing is written to Telnet, serial
+or Mosh.
+
+**Known limit.** Without a readable process, any program that prints a valid
+report can create a row, such as a file printed with `cat`. It can add a wrong
+row and one notice for each cooldown. It opens no gate, sends nothing and
+starts nothing. The wrong row goes at the next prompt when shell integration
+is on, otherwise when the pane closes.
+
 ### Evidence slots
 
 What tells one product's interactive run from everything else that shares
@@ -461,8 +513,9 @@ through the status machine of ADR 0037, so report numbering, precedence and
 the `clear` release hold as for a managed launch, and a request's kind and a
 turn's result stay apart from its activity.
 
-A report from a pane with no confirmed process starts the check and waits in
-the records, and no row ever comes from a report alone. A record naming the
+A report from a pane with a probe root and no confirmed process starts the
+check and waits in the records, and no row of such a pane ever comes from a
+report alone. A record naming the
 product a read found is also the interactive evidence that binds it, so a CLI
 that asks before it turns any mode on is found. Binding comes first and the
 waiting changes are applied in the same batch, so the row starts at what the

@@ -205,6 +205,14 @@ Sources, in order of precedence:
   does not report itself with OSC 7501. For it alone, 3 s in which no rule
   matches a complete screen means Idle. A one-shot command is never read. An
   agent started from the app is always read, and silence never makes it Idle.
+- In an SSH or WSL terminal, and in a macOS one, no process can be read. There
+  a CLI is known by its OSC 7501 reports alone: the report's `app` names it,
+  and it has no screen rules. The app answers the status query over SSH, never
+  over Telnet, serial or Mosh. A `clear` makes the status Unknown, and the row
+  goes 3 s later unless a report follows, or at the next prompt with shell
+  integration. Any program that prints a valid report can make such a row and
+  one notification for each cooldown; a report opens no gate, sends nothing
+  and starts nothing ([ADR 0051](adr/0051-passive-agent-observation.md)).
 - Each agent's rule set is versioned, can be updated, and can be overridden
   per host (22.2).
 - **Explain status** in Session info shows the source in use, the rule that
@@ -771,7 +779,7 @@ rebound.
 
 - Gathers the agent sessions Tauminus opened on **every host the user has
   access to**, not only the selected project, and the runs found in this
-  computer's terminals
+  computer's terminals, its SSH terminals to other hosts included
   ([ADR 0051](adr/0051-passive-agent-observation.md)).
 - One table decides what a status looks like, and nothing else does. The first
   row that matches wins:
