@@ -157,7 +157,8 @@ impl SqliteStateStore {
     /// existing file with its WAL and shm file, then creates a fresh one.
     ///
     /// # Errors
-    /// As [`open`](Self::open).
+    /// As [`open`](Self::open), or [`StateError::Unavailable`] when the
+    /// workspace can be opened again and should be used after a restart.
     pub fn start_empty(dir: &Path, now_secs: u64) -> Result<StateOpened, StateError> {
         Self::open_with(dir, now_secs, true)
     }
@@ -166,13 +167,13 @@ impl SqliteStateStore {
         create_dir_private(dir)?;
         let lock = lock(dir)?;
         files::check_regular(dir)?;
-        // Starting empty also clears what stops a start: a record that
-        // cannot be read, or one whose resume fails, is moved aside and
-        // listed in the notice. Nothing is deleted.
+        // Starting empty can clear malformed or oversized records. A
+        // temporary read failure says nothing about their contents and
+        // must not authorize replacing the workspace.
         let mut earlier: Vec<String> = Vec::new();
         let mut record = match files::read_record(dir) {
             Ok(record) => record,
-            Err(_) if reset => {
+            Err(StateError::Quarantine(_) | StateError::TooLarge { .. }) if reset => {
                 earlier.push(files::archive_record(dir, now_secs)?);
                 None
             }
@@ -181,29 +182,44 @@ impl SqliteStateStore {
         let mut fresh_made = false;
         let mut resumed = false;
         if reset && let Some(current) = record.clone().filter(|r| r.phase != Phase::NoticePending) {
-            if let Ok((done, made)) = advance(dir, current.clone()) {
-                fresh_made = made;
-                resumed = true;
-                record = Some(done);
-            } else {
-                // The record is archived, so what it did is carried forward:
-                // its own paths and every file already moved under its
-                // stamp, which the record may not yet list. Files still at
-                // their original names are moved by the quarantine below.
-                // A set keeps this linear in the paths.
-                let mut seen: std::collections::HashSet<String> = earlier.iter().cloned().collect();
-                for path in current
-                    .paths
-                    .iter()
-                    .cloned()
-                    .chain(files::archived_paths(dir, &current.stamp))
-                {
-                    if seen.insert(path.clone()) {
-                        earlier.push(path);
-                    }
+            match advance(dir, current.clone()) {
+                Ok((done, made)) => {
+                    fresh_made = made;
+                    resumed = true;
+                    record = Some(done);
                 }
-                earlier.push(files::archive_record(dir, now_secs)?);
-                record = None;
+                Err(error)
+                    if !matches!(
+                        &error,
+                        StateError::Quarantine(_)
+                            | StateError::Corrupt(_)
+                            | StateError::NewerVersion { .. }
+                            | StateError::TooLarge { .. }
+                    ) =>
+                {
+                    return Err(error);
+                }
+                Err(_) => {
+                    // The record is archived, so what it did is carried forward:
+                    // its own paths and every file already moved under its
+                    // stamp, which the record may not yet list. Files still at
+                    // their original names are moved by the quarantine below.
+                    // A set keeps this linear in the paths.
+                    let mut seen: std::collections::HashSet<String> =
+                        earlier.iter().cloned().collect();
+                    for path in current
+                        .paths
+                        .iter()
+                        .cloned()
+                        .chain(files::archived_paths(dir, &current.stamp))
+                    {
+                        if seen.insert(path.clone()) {
+                            earlier.push(path);
+                        }
+                    }
+                    earlier.push(files::archive_record(dir, now_secs)?);
+                    record = None;
+                }
             }
         }
         if record.is_none()
@@ -218,16 +234,10 @@ impl SqliteStateStore {
                 .as_ref()
                 .is_none_or(|r| r.phase == Phase::NoticePending)
             && (files::any_exists(dir) || (reset && !earlier.is_empty()))
+            && needs_quarantine(dir, reset, !earlier.is_empty())?
         {
-            let damaged = reset || {
-                // Sidecars without a main file are quarantined too: a WAL
-                // can hold committed transactions.
-                !files::main_path(dir).exists() || files::diagnose(dir)? != Health::Healthy
-            };
-            if damaged {
-                earlier.extend(record.take().map(|r| r.paths).unwrap_or_default());
-                record = Some(files::begin(dir, now_secs, std::mem::take(&mut earlier))?);
-            }
+            earlier.extend(record.take().map(|r| r.paths).unwrap_or_default());
+            record = Some(files::begin(dir, now_secs, std::mem::take(&mut earlier))?);
         }
         if let Some(current) = record.take() {
             if current.phase == Phase::NoticePending {
@@ -537,6 +547,22 @@ fn setup_failure(error: &rusqlite::Error) -> Failure {
 /// preserved paths carry over into the new record.
 fn begin(dir: &Path, now_secs: u64, earlier: Option<Record>) -> Result<Record, StateError> {
     files::begin(dir, now_secs, earlier.map(|r| r.paths).unwrap_or_default())
+}
+
+/// Rechecks under the store lock: a launch-time refusal may have cleared.
+/// An unusable record still requires a choice; orphan sidecars may hold data.
+fn needs_quarantine(dir: &Path, reset: bool, record_unusable: bool) -> Result<bool, StateError> {
+    if (reset && record_unusable) || !files::main_path(dir).exists() {
+        return Ok(true);
+    }
+    match files::diagnose(dir) {
+        Ok(Health::Healthy) if reset => Err(StateError::Unavailable(
+            "the workspace can be opened again; quit and reopen Tauminus to use it".into(),
+        )),
+        Ok(health) => Ok(health != Health::Healthy),
+        Err(StateError::NewerVersion { .. } | StateError::TooLarge { .. }) if reset => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 /// Drives a record to phase 3: finishes the renames (phase 1), creates the

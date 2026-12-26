@@ -655,7 +655,7 @@ pub(super) fn done(dir: &Path) -> Result<(), StateError> {
 fn write_record(dir: &Path, record: &Record) -> Result<(), StateError> {
     let fail = |e: std::io::Error| {
         tracing::warn!(error = %e, dir = %dir.display(), "cannot write the quarantine record");
-        StateError::Quarantine(format!(
+        StateError::Unavailable(format!(
             "the quarantine record {RECORD} could not be written"
         ))
     };
@@ -806,7 +806,7 @@ pub(super) fn sync_dir(dir: &Path) -> Result<(), StateError> {
         }
         Err(e) => {
             tracing::warn!(dir = %dir.display(), error = %e, "cannot flush the state folder");
-            Err(StateError::Quarantine(
+            Err(StateError::Unavailable(
                 "the state folder could not be flushed to disk".into(),
             ))
         }

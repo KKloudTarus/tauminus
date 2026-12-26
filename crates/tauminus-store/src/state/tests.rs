@@ -2013,6 +2013,87 @@ fn clear_flush_hook() {
 }
 
 #[test]
+fn a_pending_notice_flush_failure_does_not_authorize_replacing_saved_state() {
+    let dir = Dir::new("healthy-pending-flush");
+    seeded(&dir);
+    let opened = open(&dir);
+    futures_block(opened.store.put_setting("theme".into(), "dark".into())).unwrap();
+    drop(opened);
+    write_record(&dir, 3, &[]);
+    let names = dir.names();
+    fail_flush_number(1);
+    let error = open_err(&dir);
+    clear_flush_hook();
+    assert!(matches!(error, StateError::Unavailable(_)), "{error:?}");
+    assert_eq!(dir.names(), names);
+    let reopened = open(&dir);
+    assert_eq!(
+        futures_block(reopened.store.setting("theme".into())).unwrap(),
+        Some("dark".into())
+    );
+    assert_eq!(
+        futures_block(reopened.store.workspaces()).unwrap(),
+        [workspace("w1")]
+    );
+}
+
+#[test]
+fn start_empty_does_not_bypass_a_temporary_resume_failure() {
+    let dir = Dir::new("healthy-resume-flush");
+    seeded(&dir);
+    write_record(&dir, 2, &[]);
+    let names = dir.names();
+    fail_flush_number(1);
+    let error = SqliteStateStore::start_empty(&dir.0, NOW).unwrap_err();
+    clear_flush_hook();
+    assert!(matches!(error, StateError::Unavailable(_)), "{error:?}");
+    assert_eq!(
+        dir.names(),
+        names,
+        "a temporary flush error must not archive the record or database"
+    );
+    let reopened = open(&dir);
+    assert_eq!(
+        futures_block(reopened.store.workspaces()).unwrap(),
+        [workspace("w1")]
+    );
+}
+
+#[test]
+fn start_empty_refuses_a_workspace_that_can_be_opened_again() {
+    let dir = Dir::new("healthy-reset-refused");
+    seeded(&dir);
+    write_record(&dir, 3, &[]);
+    let names = dir.names();
+    let error = SqliteStateStore::start_empty(&dir.0, NOW).unwrap_err();
+    assert!(matches!(error, StateError::Unavailable(_)), "{error:?}");
+    assert_eq!(dir.names(), names);
+    let reopened = open(&dir);
+    assert_eq!(
+        futures_block(reopened.store.workspaces()).unwrap(),
+        [workspace("w1")]
+    );
+}
+
+#[test]
+fn a_recovery_record_write_failure_is_retryable_and_keeps_saved_state() {
+    let dir = Dir::new("healthy-record-write");
+    seeded(&dir);
+    write_record(&dir, 2, &[]);
+    let temporary = dir.0.join("state.db.quarantine.tmp");
+    fs::create_dir(&temporary).unwrap();
+    let error = open_err(&dir);
+    assert!(matches!(error, StateError::Unavailable(_)), "{error:?}");
+    assert!(dir.names().iter().all(|name| !name.contains("broken")));
+    fs::remove_dir(temporary).unwrap();
+    let reopened = open(&dir);
+    assert_eq!(
+        futures_block(reopened.store.workspaces()).unwrap(),
+        [workspace("w1")]
+    );
+}
+
+#[test]
 fn a_failed_flush_before_the_moves_stops_the_quarantine_in_phase_one() {
     let dir = Dir::new("flush-first");
     fs::create_dir_all(&dir.0).unwrap();
@@ -2020,7 +2101,7 @@ fn a_failed_flush_before_the_moves_stops_the_quarantine_in_phase_one() {
     fail_flush_number(1); // after the record is written, before any move
     let error = open_err(&dir);
     clear_flush_hook();
-    assert!(matches!(error, StateError::Quarantine(_)), "{error:?}");
+    assert!(matches!(error, StateError::Unavailable(_)), "{error:?}");
     assert_eq!(fs::read(dir.db()).unwrap(), garbage(), "nothing moved");
     let record = fs::read_to_string(dir.0.join("state.db.quarantine")).unwrap();
     assert!(record.contains("\"phase\":1"), "{record}");
@@ -2042,7 +2123,7 @@ fn a_failed_flush_after_the_moves_keeps_the_record_in_phase_one() {
     fail_flush_number(3); // after the renames, before the record says so
     let error = open_err(&dir);
     clear_flush_hook();
-    assert!(matches!(error, StateError::Quarantine(_)), "{error:?}");
+    assert!(matches!(error, StateError::Unavailable(_)), "{error:?}");
     let record = fs::read_to_string(dir.0.join("state.db.quarantine")).unwrap();
     assert!(record.contains("\"phase\":1"), "{record}");
     assert!(
@@ -2065,7 +2146,7 @@ fn a_failed_flush_after_the_fresh_database_keeps_the_record_in_phase_two() {
     fail_flush_number(6); // writing the phase 3 record
     let error = open_err(&dir);
     clear_flush_hook();
-    assert!(matches!(error, StateError::Quarantine(_)), "{error:?}");
+    assert!(matches!(error, StateError::Unavailable(_)), "{error:?}");
     let opened = open(&dir);
     assert!(opened.notice.is_some(), "the restart reaches the notice");
 }
@@ -2091,7 +2172,7 @@ fn a_failed_flush_when_dismissing_is_reported() {
     fail_flush_number(1);
     let error = files::done(&dir.0).unwrap_err();
     clear_flush_hook();
-    assert!(matches!(error, StateError::Quarantine(_)));
+    assert!(matches!(error, StateError::Unavailable(_)));
     files::done(&dir.0).unwrap();
 }
 
@@ -2308,14 +2389,14 @@ fn a_restart_flushes_before_the_first_move_and_moves_nothing_if_it_fails() {
     // First start: the flush after the marker's rename fails, so the marker
     // is visible and not known durable.
     fail_flush_number(1);
-    assert!(matches!(open_err(&dir), StateError::Quarantine(_)));
+    assert!(matches!(open_err(&dir), StateError::Unavailable(_)));
     clear_flush_hook();
 
     // Restart: the flush fails again. The resume must not move anything.
     fail_every_flush();
     let error = open_err(&dir);
     clear_flush_hook();
-    assert!(matches!(error, StateError::Quarantine(_)), "{error:?}");
+    assert!(matches!(error, StateError::Unavailable(_)), "{error:?}");
     assert_eq!(
         fs::read(dir.db()).unwrap(),
         garbage(),
@@ -2348,7 +2429,7 @@ fn a_phase_two_restart_flushes_before_a_fresh_database_appears() {
     fail_every_flush();
     let error = open_err(&dir);
     clear_flush_hook();
-    assert!(matches!(error, StateError::Quarantine(_)), "{error:?}");
+    assert!(matches!(error, StateError::Unavailable(_)), "{error:?}");
     assert!(
         !dir.db().exists(),
         "no fresh database before the record is durable"
@@ -2367,7 +2448,7 @@ fn a_phase_three_restart_shows_the_notice_only_after_the_flush() {
     fail_every_flush();
     let error = open_err(&dir);
     clear_flush_hook();
-    assert!(matches!(error, StateError::Quarantine(_)), "{error:?}");
+    assert!(matches!(error, StateError::Unavailable(_)), "{error:?}");
     assert!(open(&dir).notice.is_some());
 }
 
@@ -2380,21 +2461,23 @@ fn start_empty_after_a_failed_post_move_flush_lists_every_archived_file() {
     // Phase 1 moves the database and the WAL, then the flush after the
     // moves fails: the record still lists nothing.
     fail_flush_number(3);
-    assert!(matches!(open_err(&dir), StateError::Quarantine(_)));
+    assert!(matches!(open_err(&dir), StateError::Unavailable(_)));
     clear_flush_hook();
     assert!(!dir.db().exists());
     assert!(dir.0.join(format!("state.db.broken-{STAMP}")).exists());
 
-    // Start empty: its resume fails at its first flush and the marker is
-    // archived. The notice must still name the files already moved.
+    // A temporary resume error must stop Start empty too. Once it clears,
+    // a retry resumes the same record and names every file already moved.
     fail_flush_number(1);
-    let opened = SqliteStateStore::start_empty(&dir.0, NOW).unwrap();
+    let refused = SqliteStateStore::start_empty(&dir.0, NOW).unwrap_err();
     clear_flush_hook();
+    assert!(matches!(refused, StateError::Unavailable(_)));
+    assert!(!aside(&dir, STAMP).exists(), "the durable record is kept");
+    let opened = SqliteStateStore::start_empty(&dir.0, NOW).unwrap();
     let notice = opened.notice.expect("the notice is pending");
     for name in [
         format!("state.db.broken-{STAMP}"),
         format!("state.db.broken-{STAMP}-wal"),
-        format!("state.db.quarantine.broken-{STAMP}"),
     ] {
         assert!(
             notice.files.contains(&name),
@@ -2419,15 +2502,18 @@ fn start_empty_with_nothing_moved_yet_moves_the_files_and_lists_them() {
     fs::write(dir.db(), garbage()).unwrap();
     fs::write(dir.0.join("state.db-wal"), b"wal bytes").unwrap();
     fail_flush_number(1); // the marker is written, nothing moved
-    assert!(matches!(open_err(&dir), StateError::Quarantine(_)));
+    assert!(matches!(open_err(&dir), StateError::Unavailable(_)));
     clear_flush_hook();
     assert!(dir.db().exists());
 
     fail_flush_number(1); // the resume inside start_empty fails before any move
-    let opened = SqliteStateStore::start_empty(&dir.0, NOW).unwrap();
+    let refused = SqliteStateStore::start_empty(&dir.0, NOW).unwrap_err();
     clear_flush_hook();
+    assert!(matches!(refused, StateError::Unavailable(_)));
+    assert!(dir.db().exists(), "the retryable failure moved nothing");
+    let opened = SqliteStateStore::start_empty(&dir.0, NOW).unwrap();
     let notice = opened.notice.unwrap();
-    assert_eq!(notice.files.len(), 3, "{notice:?}");
+    assert_eq!(notice.files.len(), 2, "{notice:?}");
     assert_eq!(
         fs::read(dir.0.join(format!("state.db.broken-{STAMP}-wal"))).unwrap(),
         b"wal bytes",
@@ -2474,11 +2560,10 @@ async fn make_durable_puts_earlier_writes_into_the_main_file() {
 #[test]
 fn a_flush_error_while_start_empty_archives_the_marker_never_leaves_a_silent_blank_database() {
     // Phase 1 moved the database and the WAL; the record does not list them.
-    // start_empty then fails twice: once in its resume (which sends it to
-    // archive the marker) and once at flush number `second`, which can land
-    // on the marker's move. Whatever the pair, the next normal open must
-    // refuse or show the notice with the preserved files: never create a
-    // blank database without one.
+    // A conflicting file makes the resume require a new marker. Inject a
+    // pair of flush failures across two explicit reset attempts. Each I/O
+    // failure stops its attempt; the next normal open must refuse or name
+    // every preserved file, never silently open an empty database.
     let pairs: [&'static [usize]; 12] = [
         &[1, 2],
         &[1, 3],
@@ -2499,13 +2584,15 @@ fn a_flush_error_while_start_empty_archives_the_marker_never_leaves_a_silent_bla
         fs::write(dir.db(), garbage()).unwrap();
         fs::write(dir.0.join("state.db-wal"), b"wal bytes").unwrap();
         fail_flush_number(3);
-        assert!(matches!(open_err(&dir), StateError::Quarantine(_)));
+        assert!(matches!(open_err(&dir), StateError::Unavailable(_)));
         clear_flush_hook();
 
+        fs::write(dir.db(), b"a second damaged database").unwrap();
         fail_flush_numbers(pair);
         let reset = SqliteStateStore::start_empty(&dir.0, NOW);
-        clear_flush_hook();
         drop(reset);
+        drop(SqliteStateStore::start_empty(&dir.0, NOW));
+        clear_flush_hook();
 
         match SqliteStateStore::open_at(&dir.0, NOW) {
             Err(_) => {}

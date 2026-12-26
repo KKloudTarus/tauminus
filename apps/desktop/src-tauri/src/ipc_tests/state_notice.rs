@@ -186,3 +186,76 @@ fn a_locked_recovery_record_cannot_reset_a_healthy_workspace() {
         "the pending notice survives the lock"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn a_start_empty_choice_is_rechecked_when_the_record_becomes_unreadable() {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+    use tauminus_app::state::StateStore;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let mut record = Vec::new();
+    let (app, scratch) = app_with_config("state-notice-lock-after-launch", |config| {
+        seed(config, "state.db", DAMAGED);
+        let opened = SqliteStateStore::open(config).unwrap();
+        runtime
+            .block_on(opened.store.put_setting("theme".into(), "dark".into()))
+            .unwrap();
+        drop(opened);
+        record = std::fs::read(config.join("state.db.quarantine")).unwrap();
+        seed(config, "state.db.quarantine", "not a record");
+    });
+    let config = config_of(&scratch);
+    assert_eq!(notice(&app)["canStartEmpty"], true);
+    let names = || {
+        let mut names: Vec<_> = std::fs::read_dir(&config)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort_unstable();
+        names
+    };
+    let before = names();
+    let held = OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(config.join("state.db.quarantine"))
+        .unwrap();
+    let refused = call(&app, "state_start_empty", json!({})).unwrap_err();
+    assert_eq!(refused["code"], "store_failed");
+    assert!(
+        refused["message"].as_str().unwrap().contains("unavailable"),
+        "{refused}"
+    );
+    assert_eq!(
+        names(),
+        before,
+        "no archive is created for the unreadable record"
+    );
+    drop(held);
+    std::fs::write(config.join("state.db.quarantine"), record).unwrap();
+    let recovered = call(&app, "state_start_empty", json!({})).unwrap_err();
+    assert_eq!(recovered["code"], "store_failed");
+    assert!(
+        recovered["message"]
+            .as_str()
+            .unwrap()
+            .contains("can be opened again"),
+        "{recovered}"
+    );
+    assert_eq!(
+        names(),
+        before,
+        "the launch-time choice cannot reset a repaired workspace"
+    );
+    let reopened = SqliteStateStore::open(&config).unwrap();
+    assert_eq!(
+        runtime
+            .block_on(reopened.store.setting("theme".into()))
+            .unwrap(),
+        Some("dark".into())
+    );
+}

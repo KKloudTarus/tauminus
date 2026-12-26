@@ -99,8 +99,10 @@ pub enum StateError {
     /// place, unchanged, and the next start retries.
     #[error("the workspace file could not be upgraded and was left as it was: {0}")]
     Migration(String),
-    /// The file is busy, locked, read-only, or the disk is full. Nothing is
-    /// quarantined; trying again later works.
+    /// The workspace or its recovery record is busy, locked, read-only, or
+    /// cannot be flushed, or the disk is full. Trying again later can work;
+    /// this error alone never authorizes replacing a potentially healthy
+    /// workspace.
     #[error("the workspace file is unavailable: {0}")]
     Unavailable(String),
     /// The file is damaged.
