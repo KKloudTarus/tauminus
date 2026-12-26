@@ -130,7 +130,7 @@ pub(super) fn ready(
     // Names are the same whatever their case.
     let mut env: Vec<(OsString, OsString)> = Vec::new();
     let set = |env: &mut Vec<(OsString, OsString)>, name: OsString, value: OsString| {
-        env.retain(|(old, _)| !same_name(old, &name));
+        env.retain(|(old, _)| !crate::winsys::same_name(old, &name));
         env.push((name, value));
     };
     if launch.account {
@@ -148,7 +148,9 @@ pub(super) fn ready(
         set(&mut env, name.into(), text(value)?.into());
     }
     let of = |name: &str| {
-        let found = env.iter().find(|(key, _)| same_name(key, name.as_ref()));
+        let found = env
+            .iter()
+            .find(|(key, _)| crate::winsys::same_name(key, name.as_ref()));
         found
             .and_then(|(_, value)| value.to_str())
             .map(str::to_owned)
@@ -176,16 +178,6 @@ pub(super) fn ready(
     );
     env.sort_by_key(|(name, _)| name.to_string_lossy().to_uppercase());
     Some(Ready { argv, cwd, env })
-}
-
-/// Whether Windows reads `a` and `b` as one variable's name: case does not
-/// matter, beyond ASCII too.
-#[cfg(windows)]
-fn same_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
-    a.eq_ignore_ascii_case(b)
-        || a.to_str()
-            .zip(b.to_str())
-            .is_some_and(|(a, b)| a.to_uppercase() == b.to_uppercase())
 }
 
 /// The file `name` starts, as a shell would find it: a path from `cwd`, or a
@@ -351,6 +343,10 @@ mod windows_tests {
         let env = [("\u{c4}", "old"), ("\u{e4}", "new")];
         let ready = super::ready(&launch(&["cmd.exe"], &env), []).unwrap();
         assert_eq!(ready.env, [("\u{e4}".into(), "new".into())]);
+        // One character for one: `ß` is not `SS`, as Rust would write it.
+        let env = [("STRASSE", "a"), ("STRA\u{df}E", "b")];
+        let ready = super::ready(&launch(&["cmd.exe"], &env), []).unwrap();
+        assert_eq!(ready.env.len(), 2);
     }
 
     #[test]
