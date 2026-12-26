@@ -17,8 +17,15 @@ use tokio::time::Instant;
 use crate::rules::{Input, RuleSet};
 use crate::screen::Screen;
 
-/// Screen rules run at most this often per pane.
+/// Screen rules run at most this often per pane, but for the waits below.
 pub const EVALUATE_EVERY: Duration = Duration::from_millis(100);
+/// Idle needs the same rule to match for this long (ADR 0037): a redraw can
+/// show an idle screen for a moment.
+pub const IDLE_AFTER: Duration = Duration::from_millis(300);
+/// No rule matching for this long means Idle, for a CLI typed by hand only.
+pub const SILENCE_AFTER: Duration = Duration::from_secs(3);
+/// The rule name a report of that silence carries.
+pub const NO_MATCH: &str = "no-rule-matched";
 
 /// Report numbers, shared by every pane: strictly increasing within each
 /// source as the domain asks, and across watches of the same pane.
@@ -43,6 +50,18 @@ impl Sequence {
 struct Outcome {
     rule: RuleRef,
     report: ScreenReport,
+    /// No rule matched for [`SILENCE_AFTER`].
+    silence: bool,
+}
+
+impl Outcome {
+    fn is(&self, report: ScreenReport, set: &RuleSet, rule: &str, overridden: bool) -> bool {
+        self.report == report
+            && self.rule.agent == set.agent()
+            && self.rule.version == set.version()
+            && self.rule.rule == rule
+            && self.rule.overridden == overridden
+    }
 }
 
 /// A pane's screen model: the grid, the scanner of its bells and
@@ -64,6 +83,13 @@ pub struct PaneScreen {
     dirty: bool,
     last_evaluated: Option<Instant>,
     reported: Option<Outcome>,
+    /// The Idle rule that matches, and since when, while it waits out
+    /// [`IDLE_AFTER`].
+    idle: Option<(Box<str>, Instant)>,
+    /// A CLI typed by hand: no rule matching for long means Idle.
+    typed_by_hand: bool,
+    /// Since when no rule has matched, on a CLI typed by hand.
+    silent: Option<Instant>,
 }
 
 impl PaneScreen {
@@ -78,6 +104,19 @@ impl PaneScreen {
             dirty: true,
             last_evaluated: None,
             reported: None,
+            idle: None,
+            typed_by_hand: false,
+            silent: None,
+        }
+    }
+
+    /// The pane of a CLI typed by hand (ADR 0051), where silence means Idle.
+    /// An agent started from the app never does: silence proves nothing for
+    /// its send gate.
+    pub fn typed_by_hand(size: TerminalSize, agent: &str, sequence: Arc<Sequence>) -> Self {
+        Self {
+            typed_by_hand: true,
+            ..Self::new(size, agent, sequence)
         }
     }
 
@@ -201,7 +240,7 @@ impl PaneScreen {
     pub fn gap(&mut self, size: TerminalSize) {
         self.screen = Screen::after_loss(size);
         self.osc = OscScanner::new();
-        self.reported = None;
+        self.forget();
         self.dirty = true;
     }
 
@@ -210,24 +249,43 @@ impl PaneScreen {
         self.dirty = true;
     }
 
+    fn forget(&mut self) {
+        self.reported = None;
+        self.idle = None;
+        self.silent = None;
+    }
+
     /// When screen rules should next run: now for the first evaluation,
-    /// then at most once per [`EVALUATE_EVERY`], and only after something
-    /// changed. `None` when nothing did.
+    /// then at most once per [`EVALUATE_EVERY`] after something changed, and
+    /// when an Idle or a silence has waited long enough. `None` when there is
+    /// nothing to do.
     pub fn due(&self, now: Instant) -> Option<Instant> {
-        if !self.dirty {
-            return None;
-        }
-        Some(
+        let changed = self.dirty.then(|| {
             self.last_evaluated
-                .map_or(now, |last| last + EVALUATE_EVERY),
-        )
+                .map_or(now, |last| last + EVALUATE_EVERY)
+        });
+        let idle = self.idle.as_ref().map(|&(_, since)| since + IDLE_AFTER);
+        // Told once: the next match starts the wait over.
+        let told = self.reported.as_ref().is_some_and(|last| last.silence);
+        let silent = self
+            .silent
+            .filter(|_| !told)
+            .map(|since| since + SILENCE_AFTER);
+        [changed, idle, silent].into_iter().flatten().min()
     }
 
     /// Runs `rules` (the set and whether it is an override) over the screen,
     /// the title and the progress report. Returns evidence when the outcome
-    /// differs from the one last reported; a screen no rule matches returns
-    /// nothing and forgets the last outcome, and one a rule only holds
-    /// returns nothing and keeps it. O(rows * cols) to read the rows plus
+    /// differs from the one last reported:
+    ///
+    /// - Working and Needs input at once, Idle once the same rule has matched
+    ///   for [`IDLE_AFTER`];
+    /// - for a CLI typed by hand, Idle after [`SILENCE_AFTER`] in which no
+    ///   rule matched.
+    ///
+    /// A screen no rule matches forgets the last outcome, and one a rule only
+    /// holds keeps it. A screen that is not whole, or no rules at all, stop
+    /// both waits. O(rows * cols) to read the rows plus
     /// [`RuleSet::evaluate`].
     pub fn evaluate(
         &mut self,
@@ -237,12 +295,9 @@ impl PaneScreen {
     ) -> Option<PaneSignal> {
         self.dirty = false;
         self.last_evaluated = Some(now);
-        if !self.screen.in_sync() {
-            self.reported = None;
-            return None;
-        }
-        let Some((set, overridden)) = rules else {
-            self.reported = None;
+        let rules = rules.filter(|(set, _)| !set.rules().is_empty());
+        let Some((set, overridden)) = rules.filter(|_| self.screen.in_sync()) else {
+            self.forget();
             return None;
         };
         self.screen.content(&mut self.content);
@@ -252,35 +307,78 @@ impl PaneScreen {
             progress: self.screen.progress(),
         };
         let Some(rule) = set.evaluate(input) else {
-            self.reported = None;
-            return None;
+            self.idle = None;
+            return self.no_match(now, at, set, *overridden);
         };
+        self.silent = None;
+        let idle = self.idle.take();
         let report = rule.report()?;
-        // A timer or typed prompt can change the matched text on every redraw.
-        // Only a different rule or report confirms a new screen outcome.
-        if self.reported.as_ref().is_some_and(|previous| {
-            previous.report == report
-                && previous.rule.agent == set.agent()
-                && previous.rule.version == set.version()
-                && previous.rule.rule == rule.name()
-                && previous.rule.overridden == *overridden
-        }) {
+        if self
+            .reported
+            .as_ref()
+            .is_some_and(|last| last.is(report, set, rule.name(), *overridden))
+        {
+            // A timer or typed prompt can change the matched text on every
+            // redraw. Only a different rule or report is a new outcome.
             return None;
         }
-        let matched = RuleRef {
+        if report == ScreenReport::Idle {
+            let since = idle
+                .filter(|(name, _)| **name == *rule.name())
+                .map_or(now, |(_, since)| since);
+            if now < since + IDLE_AFTER {
+                self.idle = Some((rule.name().into(), since));
+                return None;
+            }
+        }
+        Some(self.tell(at, report, set, rule.name(), *overridden, false))
+    }
+
+    /// Nothing matches. Output keeps a silence going: only a match ends it.
+    fn no_match(
+        &mut self,
+        now: Instant,
+        at: HostTime,
+        set: &RuleSet,
+        overridden: bool,
+    ) -> Option<PaneSignal> {
+        if !self.typed_by_hand {
+            self.reported = None;
+            return None;
+        }
+        let since = *self.silent.get_or_insert(now);
+        if self.reported.as_ref().is_some_and(|last| last.silence) {
+            return None;
+        }
+        self.reported = None;
+        (now >= since + SILENCE_AFTER)
+            .then(|| self.tell(at, ScreenReport::Idle, set, NO_MATCH, overridden, true))
+    }
+
+    fn tell(
+        &mut self,
+        at: HostTime,
+        report: ScreenReport,
+        set: &RuleSet,
+        rule: &str,
+        overridden: bool,
+        silence: bool,
+    ) -> PaneSignal {
+        let rule = RuleRef {
             agent: set.agent().to_owned(),
             version: set.version().to_owned(),
-            rule: rule.name().to_owned(),
-            overridden: *overridden,
+            rule: rule.to_owned(),
+            overridden,
         };
         self.reported = Some(Outcome {
-            rule: matched.clone(),
+            rule: rule.clone(),
             report,
+            silence,
         });
-        Some(PaneSignal::Evidence {
+        PaneSignal::Evidence {
             evidence: Evidence::Screen(self.stamp(at), report),
-            rule: Some(matched),
-        })
+            rule: Some(rule),
+        }
     }
 }
 

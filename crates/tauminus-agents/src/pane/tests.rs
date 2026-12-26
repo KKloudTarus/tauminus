@@ -87,9 +87,17 @@ fn feed(pane: &mut Pane, bytes: &[u8]) -> Vec<PaneSignal> {
     out
 }
 
-/// Evaluates now, whatever `due` says.
+/// Evaluates now, whatever `due` says, and again once an Idle has waited.
 fn evaluate(pane: &mut Pane, rules: &(Arc<RuleSet>, bool)) -> Option<(String, ScreenReport)> {
-    match pane.evaluate(Instant::now(), AT, Some(rules)) {
+    let now = Instant::now();
+    let found = pane
+        .evaluate(now, AT, Some(rules))
+        .or_else(|| pane.evaluate(now + IDLE_AFTER, AT, Some(rules)));
+    named(found)
+}
+
+fn named(signal: Option<PaneSignal>) -> Option<(String, ScreenReport)> {
+    match signal {
         Some(PaneSignal::Evidence {
             evidence: Evidence::Screen(_, report),
             rule: Some(rule),
@@ -425,7 +433,9 @@ fn stamps_increase_across_sources_and_panes() {
     let mut out = feed(&mut one, b"\x1b]7501;app=demo:state=working\x07> ");
     two.feed(b"\x07", AT, &mut out);
     out.iter().for_each(&mut take);
-    take(&one.evaluate(Instant::now(), AT, Some(&rules)).unwrap());
+    let now = Instant::now();
+    assert_eq!(one.evaluate(now, AT, Some(&rules)), None);
+    take(&one.evaluate(now + IDLE_AFTER, AT, Some(&rules)).unwrap());
     assert_eq!(seqs, [10, 11, 12]);
 }
 
@@ -525,9 +535,12 @@ fn the_rule_ref_names_the_set_and_whether_it_is_an_override() {
     let set = Arc::new(RuleSet::parse(SET).unwrap());
     let mut pane = pane();
     feed(&mut pane, b"> ");
+    let now = Instant::now();
+    let overridden = (Arc::clone(&set), true);
+    assert_eq!(pane.evaluate(now, AT, Some(&overridden)), None);
     let Some(PaneSignal::Evidence {
         rule: Some(rule), ..
-    }) = pane.evaluate(Instant::now(), AT, Some(&(Arc::clone(&set), true)))
+    }) = pane.evaluate(now + IDLE_AFTER, AT, Some(&overridden))
     else {
         panic!("no evidence");
     };
@@ -542,10 +555,9 @@ fn the_rule_ref_names_the_set_and_whether_it_is_an_override() {
     );
     // The same rule from the base set is another outcome.
     pane.rules_changed();
-    assert!(
-        pane.evaluate(Instant::now(), AT, Some(&(set, false)))
-            .is_some()
-    );
+    let base = (set, false);
+    assert_eq!(pane.evaluate(now, AT, Some(&base)), None);
+    assert!(pane.evaluate(now + IDLE_AFTER, AT, Some(&base)).is_some());
 }
 
 #[test]
@@ -573,4 +585,186 @@ fn a_root_question_from_the_panes_own_agent_reaches_the_list() {
         b"\x1b]7501;app=other:state=blocked:msg=Q29udGludWU/\x07",
     );
     assert_eq!(other, Vec::<PaneSignal>::new());
+}
+
+const MS: fn(u64) -> Duration = Duration::from_millis;
+
+/// A pane of a CLI typed by hand, and its rules.
+fn typed() -> Pane {
+    Pane {
+        screen: PaneScreen::typed_by_hand(size(40, 10), "demo", Arc::new(Sequence::new(1))),
+        status: PaneStatus::default(),
+    }
+}
+
+/// What the pane says at `ms` after `start`.
+fn at_ms(pane: &mut Pane, start: Instant, ms: u64) -> Option<(String, ScreenReport)> {
+    named(pane.evaluate(start + MS(ms), AT, Some(&rules())))
+}
+
+/// `name` reporting `report`.
+#[expect(clippy::unnecessary_wraps, reason = "compared with what a pane says")]
+fn says(name: &str, report: ScreenReport) -> Option<(String, ScreenReport)> {
+    Some((name.to_owned(), report))
+}
+
+#[test]
+fn idle_needs_the_same_rule_for_300_ms() {
+    let mut pane = pane();
+    let start = Instant::now();
+    feed(&mut pane, b"> ");
+    assert_eq!(at_ms(&mut pane, start, 0), None);
+    // No new output: the wait is due on its own.
+    assert_eq!(pane.due(start), Some(start + IDLE_AFTER));
+    assert_eq!(at_ms(&mut pane, start, 299), None);
+    assert_eq!(
+        at_ms(&mut pane, start, 300),
+        says("ready", ScreenReport::Idle)
+    );
+    assert_eq!(pane.due(start), None);
+}
+
+#[test]
+fn two_idle_rules_in_turn_do_not_add_up() {
+    let set = format!(
+        "{SET}\n[[rules]]\nid = \"composer\"\nstate = \"idle\"\npriority = 15\ncontains = [\"composer\"]\n"
+    );
+    let rules = (Arc::new(RuleSet::parse(&set).unwrap()), false);
+    let mut pane = pane();
+    let start = Instant::now();
+    feed(&mut pane, b"> ");
+    assert_eq!(pane.evaluate(start, AT, Some(&rules)), None);
+    feed(&mut pane, b"composer");
+    assert_eq!(pane.evaluate(start + MS(200), AT, Some(&rules)), None);
+    assert_eq!(pane.evaluate(start + MS(300), AT, Some(&rules)), None);
+    assert_eq!(
+        named(pane.evaluate(start + MS(500), AT, Some(&rules))),
+        says("composer", ScreenReport::Idle)
+    );
+}
+
+#[test]
+fn another_outcome_starts_the_idle_wait_over() {
+    let mut pane = pane();
+    let start = Instant::now();
+    // A screen no rule matches, and a turn in progress, both between.
+    for (other, told) in [
+        (&b"\x1b[2J\x1b[Hplain"[..], None),
+        (
+            b"\x1b[2J\x1b[Hesc to interrupt",
+            says("busy", ScreenReport::Working),
+        ),
+    ] {
+        feed(&mut pane, b"\x1b[2J\x1b[H> ");
+        assert_eq!(at_ms(&mut pane, start, 0), None);
+        feed(&mut pane, other);
+        assert_eq!(at_ms(&mut pane, start, 200), told);
+        feed(&mut pane, b"\x1b[2J\x1b[H> ");
+        assert_eq!(at_ms(&mut pane, start, 300), None, "{told:?}");
+        assert_eq!(at_ms(&mut pane, start, 599), None);
+        assert_eq!(
+            at_ms(&mut pane, start, 600),
+            says("ready", ScreenReport::Idle)
+        );
+        feed(&mut pane, b"\x1b[2J\x1b[Hnothing");
+        assert_eq!(at_ms(&mut pane, start, 700), None);
+    }
+}
+
+#[test]
+fn three_seconds_without_a_match_mean_idle_for_a_cli_typed_by_hand() {
+    let mut pane = typed();
+    let start = Instant::now();
+    feed(&mut pane, b"working on it");
+    assert_eq!(at_ms(&mut pane, start, 0), None);
+    assert_eq!(pane.due(start), Some(start + SILENCE_AFTER));
+    // Output that matches nothing does not keep it from ending.
+    for ms in (100..3000).step_by(100) {
+        feed(&mut pane, b".");
+        assert_eq!(at_ms(&mut pane, start, ms), None, "{ms}");
+    }
+    assert_eq!(
+        at_ms(&mut pane, start, 3000),
+        says(NO_MATCH, ScreenReport::Idle)
+    );
+    // Told once, however long it lasts.
+    assert_eq!(pane.due(start), None);
+    feed(&mut pane, b".");
+    assert_eq!(at_ms(&mut pane, start, 9000), None);
+}
+
+#[test]
+fn a_match_at_2_9_seconds_starts_the_silence_over() {
+    let mut pane = typed();
+    let start = Instant::now();
+    feed(&mut pane, b"nothing");
+    assert_eq!(at_ms(&mut pane, start, 0), None);
+    feed(&mut pane, b"\r\x1b[Kesc to interrupt");
+    assert_eq!(
+        at_ms(&mut pane, start, 2900),
+        says("busy", ScreenReport::Working)
+    );
+    assert_eq!(pane.due(start), None);
+    feed(&mut pane, b"\r\x1b[Knothing");
+    assert_eq!(at_ms(&mut pane, start, 3000), None);
+    assert_eq!(at_ms(&mut pane, start, 5999), None);
+    assert_eq!(
+        at_ms(&mut pane, start, 6000),
+        says(NO_MATCH, ScreenReport::Idle)
+    );
+}
+
+#[test]
+fn a_screen_that_is_not_whole_stops_the_silence() {
+    let mut pane = typed();
+    let start = Instant::now();
+    feed(&mut pane, b"nothing");
+    assert_eq!(at_ms(&mut pane, start, 0), None);
+    pane.gap(size(40, 10));
+    feed(&mut pane, b"nothing");
+    assert_eq!(at_ms(&mut pane, start, 1000), None);
+    assert_eq!(pane.due(start), None);
+    assert_eq!(at_ms(&mut pane, start, 9000), None);
+    // Whole again: the three seconds start here.
+    feed(&mut pane, b"\x1bcnothing");
+    assert_eq!(at_ms(&mut pane, start, 10_000), None);
+    assert_eq!(at_ms(&mut pane, start, 12_999), None);
+    assert!(at_ms(&mut pane, start, 13_000).is_some());
+}
+
+#[test]
+fn an_agent_started_from_the_app_never_reads_silence_as_idle() {
+    let mut pane = pane();
+    let start = Instant::now();
+    feed(&mut pane, b"nothing");
+    assert_eq!(at_ms(&mut pane, start, 0), None);
+    assert_eq!(pane.due(start), None);
+    assert_eq!(at_ms(&mut pane, start, 60_000), None);
+}
+
+#[test]
+fn a_prompt_that_stays_a_minute_stays_needs_input() {
+    let mut pane = typed();
+    let start = Instant::now();
+    feed(&mut pane, b"Allow?");
+    assert_eq!(
+        at_ms(&mut pane, start, 0),
+        says("ask", ScreenReport::NeedsInput(Some(InputKind::Permission)))
+    );
+    for ms in [3000, 30_000, 60_000] {
+        assert_eq!(at_ms(&mut pane, start, ms), None);
+        assert_eq!(pane.due(start), None);
+    }
+}
+
+#[test]
+fn an_empty_rule_set_is_unknown_and_never_idle() {
+    let mut pane = typed();
+    let empty = (Arc::new(RuleSet::parse_for("demo", "").unwrap()), true);
+    let start = Instant::now();
+    feed(&mut pane, b"> ");
+    for ms in [0, 300, 3000, 60_000] {
+        assert_eq!(pane.evaluate(start + MS(ms), AT, Some(&empty)), None);
+        assert_eq!(pane.due(start), None);
+    }
 }

@@ -799,7 +799,13 @@ pub(super) mod runtime {
             let at = HostTime(at);
             let mut signals = Vec::new();
             pane.feed(bytes, at, &mut signals);
-            signals.extend(pane.evaluate(tokio::time::Instant::now(), at, Some(&rules)));
+            let now = tokio::time::Instant::now();
+            signals.extend(pane.evaluate(now, at, Some(&rules)));
+            signals.extend(pane.evaluate(
+                now + tauminus_agents::pane::IDLE_AFTER,
+                at,
+                Some(&rules),
+            ));
             for signal in signals {
                 state.sessions.pane(agent.session, &signal).unwrap();
             }

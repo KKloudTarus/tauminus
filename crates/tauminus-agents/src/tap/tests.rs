@@ -225,7 +225,7 @@ async fn evaluation_runs_at_most_every_100_ms_per_pane() {
         let frame: &[u8] = if step % 2 == 0 {
             b"\r\x1b[K> esc to interrupt"
         } else {
-            b"\r\x1b[K> "
+            b"\r\x1b[KAllow?"
         };
         tap.output(frame);
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -742,4 +742,15 @@ async fn a_repeated_working_is_passed_on_as_still_working() {
     tap.output(b"\x1b]7501;app=demo:state=working\x07");
     settle().await;
     assert_eq!(drain(&mut receiver), ["still working"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_arrives_on_a_timer_with_no_more_output() {
+    let screens = screens();
+    let (tap, mut receiver) = watch(&screens, &HostRef::Local, "demo");
+    tap.output(b"> ");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(drain(&mut receiver), NOTHING);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(drain(&mut receiver), ["ready:Idle"]);
 }

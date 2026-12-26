@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tauminus_agents::RuleBook;
-use tauminus_agents::pane::{PaneScreen, Sequence};
+use tauminus_agents::pane::{IDLE_AFTER, PaneScreen, Sequence};
 use tauminus_app::ports::PaneSignal;
 use tauminus_domain::agent_status::{Activity, AgentState, HostTime, Source, TurnResult};
 use tauminus_domain::{HostRef, TerminalSize};
@@ -44,9 +44,12 @@ async fn a_quiet_screen_keeps_working_and_a_screen_only_finish_is_unconfirmed() 
             signals.is_empty(),
             "these screens must contain no status reports"
         );
-        let Some(PaneSignal::Evidence { evidence, .. }) =
-            pane.evaluate(Instant::now(), HostTime(time), Some(&rules))
-        else {
+        let now = Instant::now();
+        let found = pane
+            .evaluate(now, HostTime(time), Some(&rules))
+            // Idle waits for the same rule to hold.
+            .or_else(|| pane.evaluate(now + IDLE_AFTER, HostTime(time), Some(&rules)));
+        let Some(PaneSignal::Evidence { evidence, .. }) = found else {
             panic!("the visible Codex screen should match a built-in rule");
         };
         state = state.apply(evidence);

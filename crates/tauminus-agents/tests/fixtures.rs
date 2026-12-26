@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tauminus_agents::pane::{PaneScreen, Sequence};
+use tauminus_agents::pane::{IDLE_AFTER, PaneScreen, Sequence};
 use tauminus_agents::rules::{Input, Rule, RuleSet};
 use tauminus_agents::{RuleBook, Screen};
 use tauminus_app::observer::Observations;
@@ -199,8 +199,9 @@ fn windows_workspace_trust_reports_permission_until_the_composer_returns() {
         // The same dialog in the transcript above a live composer.
         let composer = format!("\x1b[{rows};1H\r\n? for shortcuts");
         pane.feed(composer.as_bytes(), HostTime(2), &mut signals);
+        assert_eq!(pane.evaluate(now, HostTime(2), Some(&rules)), None);
         assert!(matches!(
-            pane.evaluate(now, HostTime(2), Some(&rules)),
+            pane.evaluate(now + IDLE_AFTER, HostTime(2), Some(&rules)),
             Some(PaneSignal::Evidence {
                 evidence: Evidence::Screen(_, ScreenReport::Idle),
                 ..
@@ -266,6 +267,7 @@ fn declining_repository_permissions_returns_the_running_agent_to_idle() {
             };
             assert_eq!(rule.report(), Some(expected), "at {to}");
             signals.extend(pane.evaluate(now, at, Some(&rules)));
+            signals.extend(pane.evaluate(now + IDLE_AFTER, at, Some(&rules)));
             state = applied(state, &signals);
             if expected == PERMISSION {
                 assert_eq!(state.activity(), Activity::NeedsInput);
@@ -554,10 +556,10 @@ fn after_a_gap_mid_session_the_rules_stay_quiet() {
         let mut at = offset(agent, before);
         pane.feed(&stream[..at], HostTime(1), &mut out);
         let now = tokio::time::Instant::now();
-        assert!(
-            pane.evaluate(now, HostTime(1), Some(&rules)).is_some(),
-            "{agent}"
-        );
+        let first = pane
+            .evaluate(now, HostTime(1), Some(&rules))
+            .or_else(|| pane.evaluate(now + IDLE_AFTER, HostTime(1), Some(&rules)));
+        assert!(first.is_some(), "{agent}");
         pane.gap(size);
         for state in after {
             let to = offset(agent, state);
