@@ -421,11 +421,15 @@ impl StatusRecords {
         self.expected = None;
         self.changes.retain(|&(.., number)| number > mark);
         self.latest = self.latest.take().filter(|&(.., number)| number > mark);
-        if self.changes.is_empty()
-            && self.latest.is_none()
+        // What waits can end at a child that just went.
+        let last = self.latest.as_ref().or_else(|| self.changes.last());
+        let ends_at = last.map(|(report, ..)| report.state);
+        if ends_at != self.effective()
             && let Some(at) = self.last_at
         {
-            (self.shown, self.ended) = (None, false);
+            if ends_at.is_none() {
+                (self.shown, self.ended) = (None, false);
+            }
             self.show(at);
         }
     }

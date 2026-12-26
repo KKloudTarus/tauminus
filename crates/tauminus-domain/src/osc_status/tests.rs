@@ -1140,3 +1140,30 @@ fn a_working_shown_again_has_no_time() {
     assert!(records.replace(painted, HostTime(60)));
     assert_eq!(drained(&mut records), [(StatusState::Blocked(None), 60)]);
 }
+
+/// A child that was queued as the one that shows can be forgotten with the
+/// run that ended: what waits still ends at what the records show.
+#[test]
+fn what_waits_after_an_idle_read_ends_at_what_the_records_show() {
+    let mut records = StatusRecords::default();
+    for pairs in [
+        "app=codex:state=working",
+        "app=codex:id=a:state=blocked:kind=permission",
+        "app=codex:id=b:state=blocked:kind=question",
+    ] {
+        apply_pairs(&mut records, pairs);
+    }
+    drained(&mut records);
+    let mark = records.mark();
+    apply_pairs(&mut records, "app=codex:id=a:state=clear");
+    apply_pairs(&mut records, "app=codex:state=working");
+    records.forget_until(mark);
+    assert_eq!(records.effective(), Some(StatusState::Working));
+    assert_eq!(
+        drained(&mut records),
+        [
+            Some(StatusState::Blocked(Some(InputKind::Question))),
+            Some(StatusState::Working)
+        ]
+    );
+}
