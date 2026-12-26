@@ -80,11 +80,11 @@
   --tm-git-d: oklch(0.53 0 0);
   --tm-git-ignored: oklch(0.62 0 0);
   --tm-git-new: oklch(0.525 0.13 40);
-  --tm-status-attention: oklch(0.515 0.12 65);
-  --tm-status-progress: oklch(0.5 0.14 255);
-  --tm-status-completed: var(--tm-green);
-  --tm-status-idle: oklch(0.51 0.015 250);
-  --tm-status-unknown: oklch(0.48 0.15 300);
+  --tm-status-attention: oklch(0.52 0.196 24.7);
+  --tm-status-done: oklch(0.508 0.086 186.4);
+  --tm-status-working: oklch(0.497 0.105 74.7);
+  --tm-status-idle: oklch(0.505 0.129 148.9);
+  --tm-status-unknown: oklch(0.501 0.022 258.4);
   /* Vendor marks drawn in one color (design/brand.ts): the brand hex. */
   --tm-mark-ubuntu: #e95420;
   --tm-mark-debian: #a81d33;
@@ -209,11 +209,11 @@
     --tm-git-d: oklch(0.62 0 0);
     --tm-git-ignored: oklch(0.52 0 0);
     --tm-git-new: oklch(0.72 0.11 40);
-    --tm-status-attention: oklch(0.82 0.09 80);
-    --tm-status-progress: oklch(0.77 0.07 250);
-    --tm-status-completed: var(--tm-green);
-    --tm-status-idle: oklch(0.685 0 0);
-    --tm-status-unknown: oklch(0.78 0.08 300);
+    --tm-status-attention: oklch(0.756 0.13 2.8);
+    --tm-status-done: oklch(0.858 0.079 182.7);
+    --tm-status-working: oklch(0.919 0.07 86.5);
+    --tm-status-idle: oklch(0.858 0.109 142.7);
+    --tm-status-unknown: oklch(0.707 0.019 261.3);
     /* Vendor marks: a brand hex too dark to read here takes a lighter tint of
        the same hue, so the mark keeps its color on a dark surface. */
     --tm-mark-ubuntu: #e95420;
@@ -338,11 +338,11 @@
   --tm-git-d: oklch(0.62 0 0);
   --tm-git-ignored: oklch(0.52 0 0);
   --tm-git-new: oklch(0.72 0.11 40);
-  --tm-status-attention: oklch(0.82 0.09 80);
-  --tm-status-progress: oklch(0.77 0.07 250);
-  --tm-status-completed: var(--tm-green);
-  --tm-status-idle: oklch(0.685 0 0);
-  --tm-status-unknown: oklch(0.78 0.08 300);
+  --tm-status-attention: oklch(0.756 0.13 2.8);
+  --tm-status-done: oklch(0.858 0.079 182.7);
+  --tm-status-working: oklch(0.919 0.07 86.5);
+  --tm-status-idle: oklch(0.858 0.109 142.7);
+  --tm-status-unknown: oklch(0.707 0.019 261.3);
   /* Vendor marks: a brand hex too dark to read here takes a lighter tint of
      the same hue, so the mark keeps its color on a dark surface. */
   --tm-mark-ubuntu: #e95420;
@@ -466,11 +466,11 @@
   --tm-git-d: oklch(0.53 0 0);
   --tm-git-ignored: oklch(0.62 0 0);
   --tm-git-new: oklch(0.525 0.13 40);
-  --tm-status-attention: oklch(0.515 0.12 65);
-  --tm-status-progress: oklch(0.5 0.14 255);
-  --tm-status-completed: var(--tm-green);
-  --tm-status-idle: oklch(0.51 0.015 250);
-  --tm-status-unknown: oklch(0.48 0.15 300);
+  --tm-status-attention: oklch(0.52 0.196 24.7);
+  --tm-status-done: oklch(0.508 0.086 186.4);
+  --tm-status-working: oklch(0.497 0.105 74.7);
+  --tm-status-idle: oklch(0.505 0.129 148.9);
+  --tm-status-unknown: oklch(0.501 0.022 258.4);
   /* Vendor marks drawn in one color (design/brand.ts): the brand hex. */
   --tm-mark-ubuntu: #e95420;
   --tm-mark-debian: #a81d33;

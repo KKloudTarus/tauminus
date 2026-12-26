@@ -129,7 +129,7 @@ export function PhoneFrame({
               type="button"
               aria-label={
                 count
-                  ? `${t("Agents")}, ${count} ${t(count === 1 ? "needs input" : "need input")}`
+                  ? `${t("Agents")}, ${count} ${t(count === 1 ? "needs attention" : "need attention")}`
                   : t(name)
               }
               aria-current={active === name ? "page" : undefined}

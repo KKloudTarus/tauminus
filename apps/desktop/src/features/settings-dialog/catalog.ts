@@ -85,7 +85,7 @@ export const CATALOG: readonly Entry[] = [
   {
     id: "notify.completed",
     group: "notifications",
-    label: "Completed",
+    label: "Done",
     description: "An agent's task finished.",
   },
   {

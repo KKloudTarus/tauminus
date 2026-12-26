@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // The Agents list as the sidebar sees it, outside React: the rows the backend
-// streams, the fixed groups they fall in, and how many wait for input. The
-// backend owns the data; this store only keeps the last stream and hands out
-// an immutable snapshot for `useSyncExternalStore`.
+// streams and the fixed groups they fall in. The backend owns the data; this
+// store only keeps the last stream and hands out an immutable snapshot for
+// `useSyncExternalStore`.
 //
 // A row reported again without a change of group or unseen keeps its place, so
 // the list never reorders under the eye. Cost: O(n) per event for n rows, and
@@ -24,20 +24,19 @@ import { messageOf } from "@/features/hosts/hosts-store.ts";
 import {
   type AgentGroupRows,
   type ListedAgent,
-  groupOf,
-  inputCountLabel,
+  attentionCountLabel,
+  displayStatus,
   groupRows,
-  needsInputCount,
 } from "./agents-list.ts";
+import { attentionCount, type ObservedRun } from "./live-runs.ts";
 
 /** The Agents share on a device that saved none. */
 export const AGENTS_DEFAULT = 35;
 
-/** One reading of the Agents list: the rows, their groups, and the input badge. */
+/** One reading of the Agents list: the rows and their groups. */
 export interface AgentsSnapshot {
   readonly rows: ListedAgent[];
   readonly groups: AgentGroupRows[];
-  readonly needsInput: number;
   /** The stream has delivered at least one event; before that the list is still opening. */
   readonly loaded: boolean;
   /** Why the stream could not be opened, or `undefined` while it is healthy. */
@@ -47,9 +46,13 @@ export interface AgentsSnapshot {
 }
 
 /** An empty count is confirmed only after the initial subscription has supplied rows. */
-export function reportedInputLabel(snapshot: AgentsSnapshot | undefined): string {
+export function reportedAttentionLabel(
+  snapshot: AgentsSnapshot | undefined,
+  observed: readonly ObservedRun[],
+): string {
   if (!snapshot || snapshot.error !== undefined) return "Input status unavailable";
-  return snapshot.loaded ? inputCountLabel(snapshot.needsInput) : "Checking for input…";
+  if (!snapshot.loaded) return "Checking for input…";
+  return attentionCountLabel(attentionCount(snapshot.rows, observed));
 }
 
 /** The region's own chrome: the divider share and whether the region is collapsed. Memory only. */
@@ -62,7 +65,6 @@ interface AgentsChrome {
 const EMPTY: AgentsSnapshot = {
   rows: [],
   groups: [],
-  needsInput: 0,
   loaded: false,
   error: undefined,
   at: 0,
@@ -78,7 +80,8 @@ function needsRegroup(before: readonly ListedAgent[], rows: readonly ListedAgent
   const old = new Map(before.map((row) => [agentKeyId(row.key), row]));
   for (const row of rows) {
     const was = old.get(agentKeyId(row.key));
-    if (!was || was.unseen !== row.unseen || groupOf(was) !== groupOf(row)) return true;
+    if (!was || was.unseen !== row.unseen) return true;
+    if (displayStatus(was).group !== displayStatus(row).group) return true;
   }
   return false;
 }
@@ -312,7 +315,6 @@ export class AgentsStore {
     this.#set({
       rows,
       groups,
-      needsInput: needsInputCount(rows),
       loaded: true,
       error: undefined,
       at: Date.now(),
@@ -398,11 +400,11 @@ export class AgentsStore {
    * Marks `key` unread on this device, a memory-only override (the backend has
    * no unread call): the row counts as unseen for its mark and its sort until
    * it is opened, marked read, removed, or its activity or result changes. A
-   * row that is not finished (no Completed or Failed result) is ignored.
+   * row without a result, or with a cancelled one, is ignored.
    */
   markUnread(key: AgentKeyView): void {
     const row = this.#rows.get(agentKeyId(key));
-    if (!row || (row.result !== "completed" && row.result !== "failed")) return;
+    if (!row || row.result === null || row.result === "cancelled") return;
     this.#unread.set(agentKeyId(key), {
       activity: row.activity,
       result: row.result,
@@ -430,7 +432,6 @@ export class AgentsStore {
       ...this.#snapshot,
       rows,
       groups: groupRows(rows),
-      needsInput: needsInputCount(rows),
     });
   }
 

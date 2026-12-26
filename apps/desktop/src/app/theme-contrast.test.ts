@@ -126,10 +126,41 @@ describe.each([".dark", ".light"])("%s", (selector) => {
     expect(below(states, color(surface), 4.5)).toEqual([]);
     const git = ["--tm-git-m", "--tm-git-a", "--tm-git-d", "--tm-git-new"];
     expect(below(git, color(surface), 4.5)).toEqual([]);
-    const status = ["attention", "progress", "completed", "idle", "unknown"].map(
-      (n) => `--tm-status-${n}`,
+  });
+
+  // The status marks and group headings stand on every surface, on a hovered
+  // row of each, and on a selected one (spec 9.2).
+  const STATUS = ["attention", "done", "working", "idle", "unknown"].map((n) => `--tm-status-${n}`);
+  const BENEATH = [...SURFACES, "--tm-dialog-surface"];
+
+  test.each(BENEATH)("status colors read on %s, also hovered", (surface) => {
+    expect(below(STATUS, color(surface), 4.5)).toEqual([]);
+    expect(below(STATUS, solid("--tm-hover", surface), 4.5)).toEqual([]);
+  });
+
+  test("status colors read on a selected surface", () => {
+    expect(below(STATUS, color("--tm-select"), 4.5)).toEqual([]);
+  });
+
+  // The phone header's chips: the colour on its own tint (phone-header.css).
+  test.each([
+    ["attention", 0.14],
+    ["working", 0.12],
+  ] as const)("the %s chip reads on its tint", (name, share) => {
+    const ink = color(`--tm-status-${name}`);
+    const [r, g, b] = ink;
+    for (const surface of ["--tm-bg", "--tm-pane"]) {
+      expect(contrast(ink, over([r, g, b, share], color(surface)))).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  test("the attention count reads on the rail's and the phone's badge", () => {
+    expect(contrast(color("--tm-rail"), color("--tm-status-attention"))).toBeGreaterThanOrEqual(
+      4.5,
     );
-    expect(below(status, color(surface), 4.5)).toEqual([]);
+    expect(
+      contrast(color("--tm-on-accent"), color("--tm-status-attention")),
+    ).toBeGreaterThanOrEqual(4.5);
   });
 
   test("selection keeps text readable", () => {

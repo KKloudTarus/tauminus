@@ -314,7 +314,7 @@ export class FakeAgents implements AgentsClient {
       (patch.result !== old.result ||
         (patch.activity !== undefined && patch.activity !== old.activity) ||
         old.stale);
-    const unseen = patch.result === "completed" || patch.result === "failed";
+    const unseen = patch.result != null && patch.result !== "cancelled";
     this.#change(
       key,
       {

@@ -139,7 +139,7 @@ export async function openPhoneDemoProject(page: Page, capture?: Capture) {
     "page",
   );
   await launchAgents(page);
-  await expect(agentTab).toHaveAccessibleName("Agents, 2 need input");
+  await expect(agentTab).toHaveAccessibleName("Agents, 2 need attention");
   await newProjectShell(page, capture);
   return { ui, nav, agentTab };
 }
@@ -178,7 +178,7 @@ export async function runPhoneDemo(page: Page, capture?: Capture): Promise<void>
   await expect(ui.focusedScreen).toContainText(fileName);
 
   await agentTab.tap();
-  const waiting = page.getByRole("region", { name: /^Need attention \(\d+\)$/u });
+  const waiting = page.getByRole("region", { name: /^Needs input \(\d+\)$/u });
   const review = waiting.getByRole("button", { name: /^release-review\./u });
   await expect(review).toBeVisible();
   await capture?.("agents");
@@ -187,11 +187,11 @@ export async function runPhoneDemo(page: Page, capture?: Capture): Promise<void>
   await expect(answers.getByText(agents[0].question, { exact: true })).toBeVisible();
   const yes = answers.getByRole("button", { name: "y Use short notes, answer", exact: true });
   await expect(yes).toBeEnabled();
-  await expect(agentTab).toHaveAccessibleName("Agents, 2 need input");
+  await expect(agentTab).toHaveAccessibleName("Agents, 2 need attention");
   await capture?.("agent-smart-keys");
   await yes.tap();
   await expect(ui.focusedScreen).toContainText("Answer received: Use short notes");
-  await expect(agentTab).toHaveAccessibleName("Agents, 1 needs input");
+  await expect(agentTab).toHaveAccessibleName("Agents, 1 needs attention");
   await agentTab.tap();
   await expect(waiting.getByRole("button", { name: /^docs-review\./u })).toBeVisible();
   await expect(review).toHaveCount(0);
