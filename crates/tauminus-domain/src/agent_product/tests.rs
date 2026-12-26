@@ -729,6 +729,21 @@ fn windows_vendor_layouts_identify_their_product() {
     ] {
         assert_eq!(launcher(path).len(), 0, "{path}");
     }
+    // The script its own node runs, in a release's folder.
+    let script = |path: &str| by_entry_point(path, EntryKind::Script).collect::<Vec<_>>();
+    let versions = "/Users/dev/.local/share/cursor-agent/versions";
+    let release = format!("{versions}/2026.12.23-045d656");
+    assert_eq!(
+        script(&format!("{release}/index.js")),
+        [AgentProduct::CursorCli]
+    );
+    for path in [
+        format!("{versions}/index.js"),
+        format!("{release}/other/index.js"),
+        format!("{release}/worker.js"),
+    ] {
+        assert_eq!(script(&path).len(), 0, "{path}");
+    }
 }
 
 mod evidence_slots {

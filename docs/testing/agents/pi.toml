@@ -29,3 +29,12 @@ source = "npm @earendil-works/pi-coding-agent"
 inventory = { outcome = "pass", detail = "confirmed by its npm entry point; version 1.11.0 from the package metadata, source npm; the host check's own script, run on Linux without the desktop app (the_installed_agent_clis, 2026-12-25)" }
 presence = { outcome = "unsupported", detail = "never a run on Linux: Node replaces its arguments with the title pi once started, seen again 1.8 s after a start" }
 activity = { outcome = "blocked", detail = "no status report from start to Ctrl+C with no prompt sent in 20 s; only the query OSC 7501 ; ?, which the app does not answer" }
+
+[[run]]
+os = "macOS 27.2.1, Apple silicon"
+date = "2026-12-27"
+version = "1.12.0"
+source = "npm @earendil-works/pi-coding-agent"
+inventory = { outcome = "pass", detail = "confirmed by its npm entry point; version 1.12.0 from the package metadata, source npm; the host check's own script, run on macOS without the desktop app (the_installed_agent_clis, 2026-12-27)" }
+presence = { outcome = "unsupported", detail = "never a run on macOS, as on Linux: Node replaces its arguments with the title pi once started; no mark and no row in 20 of 20 starts, and --help, --version and echo gave none; the observer lab (#1046), 2026-12-27, 5 starts each with builds and tests running on the machine, no prompt sent" }
+activity = { outcome = "blocked", detail = "no row, so no activity shown; no prompt sent" }

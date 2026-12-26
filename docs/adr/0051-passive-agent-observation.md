@@ -531,13 +531,20 @@ that formula or cask, the prefix is one Homebrew uses and the file is the
 product's command (`agent_inventory::homebrew_program`): the inventory's
 rule, read for a running program on macOS and Linux alike.
 
-Installed another way than with Homebrew, some products are found on Linux and
-not on macOS yet (#1175). Oh My Pi, Goose and Kiro CLI are told there by a file
-they keep open, which the macOS reader does not list. Hermes and Aider were not
-tried in their macOS layout, and the macOS npm packages of Copilot CLI and Cline
-are not in the catalog. Pi retitles itself and is found on neither, nor is Oh My
-Pi's npm package, which runs under Bun. macOS marked some of them by name before;
-an observed pane does not.
+Installed another way than with Homebrew, the same products are found on macOS as
+on Linux (#1175). Oh My Pi, Goose and Kiro CLI are told by a file they keep open
+there too, among the 256 lowest descriptors, Aider by the script its Python runs
+and Hermes by the code its own Python starts with. Homebrew's and python.org's
+Python runs on as the `Python.app` inside its framework, which counts as Python.
+The npm packages of Copilot CLI and Cline start a macOS binary of their own,
+which the catalog names. Cursor CLI is found on macOS alone: it runs its
+release's `index.js` on the Node beside it, and Linux does not tell the program
+of its process.
+
+Not found on macOS: Pi, which retitles itself, and Oh My Pi's npm package, which
+runs under Bun, both as on Linux; and three from Homebrew, which run a script in
+their keg or cask with an interpreter: the `cursor-cli` cask and the `aider` and
+`hermes-agent` formulas. None of the three was measured.
 
 A one-shot command counts behind options too (#1154): the options a slot
 lists as taking a value are skipped with it, and one not listed is read with

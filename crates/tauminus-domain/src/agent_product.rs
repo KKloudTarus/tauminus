@@ -971,6 +971,9 @@ static CATALOG: [Profile; 18] = [
             launcher("AppData/Local/cursor-agent/agent.ps1"),
             // The release its launchers run, with the node.exe beside it.
             node("AppData/Local/cursor-agent/versions/{release}/index.js"),
+            // The same where its install script puts it (macOS, 2026-12-27).
+            // Linux refuses to name the program of its process.
+            node(".local/share/cursor-agent/versions/{release}/index.js"),
         ]),
         &[vendor(Fact::Unknown), cask("cursor-cli")],
         platforms(Os::Unknown, Os::Supported, Os::Supported),
@@ -992,6 +995,9 @@ static CATALOG: [Profile; 18] = [
             native("node_modules/@github/copilot-win32-x64/copilot.exe"),
             // And on Linux x64 (1.0.129).
             native("node_modules/@github/copilot-linux-x64/copilot"),
+            // And on macOS (1.0.129).
+            native("node_modules/@github/copilot-darwin-arm64/copilot"),
+            native("node_modules/@github/copilot-darwin-x64/copilot"),
         ]),
         &[
             npm("@github/copilot"),
@@ -1135,6 +1141,11 @@ static CATALOG: [Profile; 18] = [
             native("node_modules/@cline/cli-windows-x64/bin/cline.exe"),
             // On Linux x64 npm links `cline` to it directly (3.0.77).
             native("node_modules/@cline/cli-linux-x64/bin/cline"),
+            // On macOS the script starts a hidden copy beside it (3.0.77),
+            // or the platform package's binary where npm made none.
+            native("node_modules/cline/bin/.cline"),
+            native("node_modules/@cline/cli-darwin-arm64/bin/cline"),
+            native("node_modules/@cline/cli-darwin-x64/bin/cline"),
         ]),
         &[npm("cline")],
         platforms(Os::Unknown, Os::Unknown, Os::Unknown),

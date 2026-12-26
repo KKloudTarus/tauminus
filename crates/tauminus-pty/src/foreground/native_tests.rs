@@ -612,11 +612,10 @@ mod native {
 
     /// The sixteen expansion products (#1062 to #1077, #1130), each typed into
     /// a fresh pane at once and behind a one-second `sleep`, then left with
-    /// Ctrl+C; its `--help` must never be a run. A product whose Linux
-    /// process carries no evidence the catalog accepts must never be a run
-    /// either; which those are on macOS, where Homebrew's folders are
-    /// evidence, is not measured yet (#1130). Needs the CLIs on `PATH` and
-    /// `TAUMINUS_NATIVE_AGENTS=1`;
+    /// Ctrl+C; its `--help` must never be a run. A product whose process
+    /// carries no evidence the catalog accepts must never be a run either:
+    /// Pi, and Cursor CLI on Linux (#1130, #1175). Needs the CLIs on `PATH`
+    /// and `TAUMINUS_NATIVE_AGENTS=1`;
     /// `TAUMINUS_PRODUCTS` limits the ids. Sends no prompt.
     #[tokio::test]
     #[ignore = "runs the installed agent CLIs; set TAUMINUS_NATIVE_AGENTS=1"]
@@ -625,14 +624,14 @@ mod native {
         reason = "the measurements are the output, read with --nocapture"
     )]
     async fn every_expansion_product_is_found_and_its_exit_seen() {
-        // (command, id, found on Linux)
+        // (command, id, found)
         const PRODUCTS: [(&str, &str, bool); 16] = [
             ("hermes", "hermes", true),
             ("pi", "pi", false),
             ("omp", "omp", true),
             ("opencode", "opencode", true),
             ("gemini", "gemini-cli", true),
-            ("cursor-agent", "cursor", false),
+            ("cursor-agent", "cursor", cfg!(target_os = "macos")),
             ("copilot", "copilot-cli", true),
             ("qwen", "qwen-code", true),
             ("kiro-cli", "kiro-cli", true),
@@ -644,19 +643,6 @@ mod native {
             ("crush", "crush", true),
             ("auggie", "auggie", true),
         ];
-        // No evidence for them on macOS yet (#1175), so neither found nor
-        // refused there.
-        const NOT_YET_ON_MACOS: [&str; 9] = [
-            "hermes",
-            "pi",
-            "omp",
-            "cursor",
-            "copilot-cli",
-            "kiro-cli",
-            "goose",
-            "aider",
-            "cline",
-        ];
         if std::env::var_os("TAUMINUS_NATIVE_AGENTS").is_none() {
             return;
         }
@@ -667,10 +653,6 @@ mod native {
                 .as_deref()
                 .is_some_and(|ids| !ids.split(',').any(|id| id == cli))
             {
-                continue;
-            }
-            if cfg!(target_os = "macos") && NOT_YET_ON_MACOS.contains(&cli) {
-                println!("PRODUCT {cli}: no expectation on macOS yet");
                 continue;
             }
             if !found {
