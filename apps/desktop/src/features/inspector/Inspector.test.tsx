@@ -8,7 +8,7 @@ import { SessionCommandError, type SessionClient, type SessionEvents } from "@/i
 import { afterEach, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 import { page, userEvent } from "vitest/browser";
-import { Activity, act, type ReactNode } from "react";
+import { Activity, act, type ReactNode, useState } from "react";
 import { Workbench } from "@/app/workbench.ts";
 import { HostToolsDialog } from "@/features/hosts/HostToolsDialog.tsx";
 import { fakeSessions } from "@/ipc/fake.ts";
@@ -4962,6 +4962,146 @@ it("starts a question that follows a withdrawn one with empty fields", async () 
   await expect(second).resolves.toEqual({ kind: "responses", values: ["fresh"] });
 });
 
+it.each(["Escape", "Cancel", "Continue"])(
+  "gives focus back to Reconnect after %s, also after a second factor",
+  async (close) => {
+    const { view, ask } = await signIn();
+    const dialog = page.getByRole("dialog");
+    const reconnect = view.getByRole("button", { name: "Reconnect" });
+    const end = () =>
+      close === "Escape"
+        ? userEvent.keyboard("{Escape}")
+        : dialog.getByRole("button", { name: close }).click();
+    const password = ask({ kind: "password", endpoint: "me@saved" });
+    await expect.element(dialog.getByLabelText("Password", { exact: true })).toHaveFocus();
+    await end();
+    await password;
+    await expect.element(dialog).not.toBeInTheDocument();
+    await expect.element(reconnect).toHaveFocus();
+    const factor = ask(challenge("me@saved", "Verification code:"));
+    await expect.element(dialog.getByRole("textbox", { name: "Verification code:" })).toHaveFocus();
+    await end();
+    await factor;
+    await expect.element(dialog).not.toBeInTheDocument();
+    await expect.element(reconnect).toHaveFocus();
+  },
+);
+
+it("gives focus back to Reconnect when one question replaces another at once", async () => {
+  const { view, ask } = await signIn();
+  const dialog = page.getByRole("dialog");
+  const withdrawn = new AbortController();
+  const first = ask(challenge("me@a.example"), withdrawn.signal);
+  await expect.element(dialog.getByRole("textbox", { name: "Code:" })).toHaveFocus();
+  let second!: Promise<AnswerSpec>;
+  act(() => {
+    withdrawn.abort();
+    second = ask(challenge("me@a.example", "Next code:"));
+  });
+  await first;
+  await expect.element(dialog.getByRole("textbox", { name: "Next code:" })).toHaveFocus();
+  await userEvent.keyboard("{Escape}");
+  await expect(second).resolves.toEqual({ kind: "cancel" });
+  await expect.element(view.getByRole("button", { name: "Reconnect" })).toHaveFocus();
+});
+
+it("leaves focus in another pane when a sign-in question closes", async () => {
+  const { view, ask } = await signIn((inspector) => (
+    <>
+      <input aria-label="Another pane" />
+      {inspector}
+    </>
+  ));
+  const withdrawn = new AbortController();
+  const question = ask({ kind: "password", endpoint: "me@saved" }, withdrawn.signal);
+  await expect.element(page.getByRole("dialog")).toBeVisible();
+  const other = view.getByRole("textbox", { name: "Another pane" });
+  await other.click();
+  act(() => withdrawn.abort());
+  await question;
+  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+  await expect.element(other).toHaveFocus();
+});
+
+it("moves focus to the main landmark when Reconnect is gone once the question closes", async () => {
+  const { view, ask } = await signIn((inspector) => (
+    <>
+      <main>Terminal</main>
+      {inspector}
+    </>
+  ));
+  const question = ask({ kind: "password", endpoint: "me@saved" });
+  await expect
+    .element(page.getByRole("dialog").getByLabelText("Password", { exact: true }))
+    .toHaveFocus();
+  const reconnect = view.getByRole("button", { name: "Reconnect" }).element();
+  if (reconnect instanceof HTMLElement) reconnect.style.display = "none";
+  await userEvent.keyboard("{Escape}");
+  await question;
+  await expect.element(view.getByRole("main")).toHaveFocus();
+});
+
+/** The window's frame around one Inspector that stays mounted while it is closed. */
+function Closable({ children }: { children: ReactNode }) {
+  const [open, setOpen] = useState(true);
+  return (
+    <>
+      <button type="button" onClick={() => setOpen(!open)}>
+        Toggle Inspector
+      </button>
+      <FrameContext value={{ mode: "wide", dismiss: () => {}, inspectorVisible: open }}>
+        {children}
+      </FrameContext>
+    </>
+  );
+}
+
+it("answers cancel while the Inspector is closed, and asks again once it is shown", async () => {
+  const { view, ask } = await signIn((inspector) => <Closable>{inspector}</Closable>);
+  const toggle = view.getByRole("button", { name: "Toggle Inspector" });
+  const dialog = page.getByRole("dialog");
+  const open = ask({ kind: "password", endpoint: "me@saved" });
+  await expect.element(dialog).toBeVisible();
+  await toggle.click();
+  await expect(open).resolves.toEqual({ kind: "cancel" });
+  await expect.element(dialog).not.toBeInTheDocument();
+  await expect(ask({ kind: "password", endpoint: "me@saved" })).resolves.toEqual({
+    kind: "cancel",
+  });
+  expect(dialog.query()).toBeNull();
+  await toggle.click();
+  const again = ask({ kind: "password", endpoint: "me@saved" });
+  await expect.element(dialog).toBeVisible();
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(again).resolves.toEqual({ kind: "cancel" });
+});
+
+it("cancels the sign-in question when the window's Inspector sheet is closed", async () => {
+  const f = await fixture();
+  vi.mocked(f.client.list).mockRejectedValue(
+    new SessionCommandError({
+      code: "connect_failed",
+      message: "File listing needs a connection.",
+    }),
+  );
+  let asked: Ask | undefined;
+  vi.spyOn(f.shell.projects, "connect").mockImplementation((_host, prompt) => {
+    asked = prompt;
+    return new Promise(() => {});
+  });
+  const view = await render(<Framed f={f} selectedProject={{ ...project, host: "saved" }} />);
+  await view.getByRole("button", { name: "Show Inspector" }).click();
+  await view.getByRole("button", { name: "Reconnect" }).click();
+  await vi.waitFor(() => expect(asked).toBeDefined());
+  const sheet = view.getByRole("dialog", { name: "Inspector", exact: true });
+  // Closed before the question arrives.
+  await userEvent.keyboard("{Escape}");
+  await expect.element(sheet).not.toBeInTheDocument();
+  await expect(asked!({ kind: "password", endpoint: "me@saved" })).resolves.toEqual({
+    kind: "cancel",
+  });
+});
+
 it("shows a second factor that follows a password in the same connect", async () => {
   const { ask } = await signIn();
   const dialog = page.getByRole("dialog");
@@ -5151,6 +5291,54 @@ it("opens View diff on the first click from behind a folder outside the project"
     }),
   );
   expect(toast).not.toHaveBeenCalled();
+});
+
+it("opens View diff on the first click while Git is checked again", async () => {
+  const f = await fixture();
+  const editor = new EditorStore();
+  const shown = (visible: boolean) => (
+    <div style={{ height: 500, width: 340 }}>
+      <Inspector {...f} project={project} visible={visible} editor={editor} />
+    </div>
+  );
+  const view = await render(shown(true));
+  await expect.element(view.getByRole("tab", { name: "Changes", exact: true })).toBeEnabled();
+  await view.rerender(shown(false));
+  const gate = deferred<void>();
+  const status = f.gitStatus.getMockImplementation()!;
+  f.gitStatus.mockImplementation(async (...args) => {
+    await gate.promise;
+    return status(...args);
+  });
+  const calls = f.gitStatus.mock.calls.length;
+  await view.rerender(shown(true));
+  await vi.waitFor(() => expect(f.gitStatus.mock.calls.length).toBeGreaterThan(calls));
+  await vi.waitFor(() => expect(editor.getSnapshot().navigators.get("p")).toBeDefined());
+  const toast = vi.spyOn(f.shell, "toast");
+  act(() => editor.getSnapshot().navigators.get("p")?.diff("src/a.txt"));
+  gate.resolve();
+  await vi.waitFor(() =>
+    expect(f.shell.workspace.activeTab?.diff).toMatchObject({ path: "src/a.txt" }),
+  );
+  expect(toast).not.toHaveBeenCalled();
+});
+
+it("says why Open diff is off in a folder outside the project", async () => {
+  const f = await fixture();
+  const elsewhere = new FakeProjectFilesClient();
+  await elsewhere.create("p", "notes.md", "file");
+  outsideFolders(f, elsewhere);
+  const view = await render(
+    <div style={{ height: 500, width: 340 }}>
+      <Inspector {...f} project={project} visible followFolder="/tmp/out" />
+    </div>,
+  );
+  await expect.poll(() => row("notes.md")).toBeTruthy();
+  row("notes.md").focus();
+  await userEvent.keyboard("{Shift>}{F10}{/Shift}");
+  await expect
+    .element(view.getByRole("menuitem", { name: "Open diff" }))
+    .toHaveAccessibleDescription("Git is shown for projects only.");
 });
 
 it("drops a View diff still waiting for Git once the project's pane is hidden again", async () => {
