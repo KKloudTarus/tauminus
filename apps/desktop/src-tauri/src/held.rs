@@ -561,6 +561,7 @@ fn installed_helper(
     if let Some(image) = &*pinned {
         return Some(image.path().to_owned());
     }
+    let folder = &real_folder(folder)?;
     let build = digest.get(..16)?;
     let own = folder.join(build);
     let copy = own.join("tauminus-guard.exe");
@@ -578,6 +579,19 @@ fn installed_helper(
     *pinned = Some(image);
     forget_other_builds(folder, build);
     Some(path)
+}
+
+/// Where `folder` really is, made first. A copy is pinned only where no
+/// link leads to it, so a junction above it, as when the profile was moved
+/// to another drive, is followed here. A folder on another machine has
+/// none.
+#[cfg(windows)]
+fn real_folder(folder: &Path) -> Option<PathBuf> {
+    std::fs::create_dir_all(folder).ok()?;
+    let real = std::fs::canonicalize(folder).ok()?;
+    let text = real.to_str()?.strip_prefix(r"\\?\")?;
+    let drive = text.as_bytes();
+    (drive.get(1) == Some(&b':') && drive.get(2) == Some(&b'\\')).then(|| PathBuf::from(text))
 }
 
 /// Removes the copies of other builds of the helper below `folder`. One that
@@ -863,13 +877,45 @@ mod windows_tests {
                 .collect();
             calls.into_iter().map(|call| call.join().unwrap()).collect()
         });
-        let copy = folder.join(&digest[..16]).join("tauminus-guard.exe");
+        let copy = real_folder(&folder)
+            .unwrap()
+            .join(&digest[..16])
+            .join("tauminus-guard.exe");
         assert!(
             found
                 .iter()
                 .all(|one| one.as_deref() == Some(copy.as_path())),
             "{found:?}"
         );
+    }
+
+    /// A junction above the folder, as when the profile was moved to another
+    /// drive: the copy is pinned where the folder really is.
+    #[test]
+    fn a_junction_above_the_folder_is_followed() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("tauminus-guard.exe");
+        std::fs::write(&source, b"a helper").unwrap();
+        let digest = tauminus_app::ports::sha256_hex(b"a helper");
+        let real = root.path().join("moved");
+        std::fs::create_dir(&real).unwrap();
+        let link = root.path().join("local");
+        let made = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let pinned = std::sync::Mutex::new(None);
+        let copy = installed_helper(&source, &digest, &link.join("holder"), &pinned).unwrap();
+        let expected = real_folder(&real.join("holder"))
+            .unwrap()
+            .join(&digest[..16])
+            .join("tauminus-guard.exe");
+        assert_eq!(copy, expected);
+        assert_eq!(std::fs::read(&copy).unwrap(), b"a helper");
     }
 
     #[test]
@@ -882,7 +928,8 @@ mod windows_tests {
         let folder = root.path().join("holder");
         let pinned = std::sync::Mutex::new(None);
         let copy = installed_helper(&source, &digest, &folder, &pinned).unwrap();
-        assert_eq!(copy, folder.join(&digest[..16]).join("tauminus-guard.exe"));
+        let real = real_folder(&folder).unwrap();
+        assert_eq!(copy, real.join(&digest[..16]).join("tauminus-guard.exe"));
         assert_eq!(std::fs::read(&copy).unwrap(), b"a helper");
         // While the app runs, nobody replaces it.
         assert!(std::fs::write(&copy, b"another").is_err());
