@@ -425,26 +425,18 @@ pub(crate) fn borrow_socket<T: std::os::windows::io::AsRawSocket>(
     unsafe { std::os::windows::io::BorrowedSocket::borrow_raw(owner.as_raw_socket()) }
 }
 
-/// What [`poll`] waits for on a socket, and what came.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct PollSocket {
-    pub(crate) socket: RawSocket,
-    pub(crate) events: i16,
-    pub(crate) revents: i16,
+/// What [`poll`] waits for on `socket`.
+pub(crate) fn poll_entry(socket: RawSocket, events: i16) -> io::Result<WSAPOLLFD> {
+    Ok(WSAPOLLFD {
+        fd: usize::try_from(socket).map_err(|_| invalid())?,
+        events,
+        revents: 0,
+    })
 }
 
-/// `WSAPoll` over sockets. `None` waits for ever.
-pub(crate) fn poll(sockets: &mut [PollSocket], timeout_ms: Option<u32>) -> io::Result<usize> {
-    let mut fds: Vec<WSAPOLLFD> = sockets
-        .iter()
-        .map(|one| {
-            Ok(WSAPOLLFD {
-                fd: usize::try_from(one.socket).map_err(|_| invalid())?,
-                events: one.events,
-                revents: 0,
-            })
-        })
-        .collect::<io::Result<_>>()?;
+/// `WSAPoll` over sockets, which says in each `revents` what came. `None`
+/// waits for ever.
+pub(crate) fn poll(fds: &mut [WSAPOLLFD], timeout_ms: Option<u32>) -> io::Result<usize> {
     let timeout = timeout_ms.map_or(-1, |ms| i32::try_from(ms).unwrap_or(i32::MAX));
     let count = u32::try_from(fds.len()).map_err(|_| invalid())?;
     // SAFETY: fds is a live array of `count` initialized entries.
@@ -452,9 +444,6 @@ pub(crate) fn poll(sockets: &mut [PollSocket], timeout_ms: Option<u32>) -> io::R
     if ready == SOCKET_ERROR {
         // SAFETY: reads the calling thread's Winsock error at once.
         return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
-    }
-    for (one, fd) in sockets.iter_mut().zip(&fds) {
-        one.revents = fd.revents;
     }
     Ok(usize::try_from(ready).unwrap_or(0))
 }
