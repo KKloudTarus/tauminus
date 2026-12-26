@@ -390,6 +390,26 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
     };
   }, [shell]);
 
+  // An agent still looked for gives way to what the person does: moving the keyboard under their
+  // hands would send the rest to the agent. Counted here, where the input of every terminal,
+  // prompt and phone bar passes. What a terminal answers by itself raises none of these events.
+  useEffect(() => {
+    const note = () => shell.workspace.noteChoice();
+    // A click or a scroll counts only on a pane or its input bar.
+    const noteOnPane = ({ target }: Event) => {
+      if (target instanceof Element && target.closest("[data-pane-id], [data-pane-input]")) note();
+    };
+    const typed = ["keydown", "beforeinput", "compositionstart", "paste", "drop"] as const;
+    for (const type of typed) window.addEventListener(type, note, true);
+    window.addEventListener("click", noteOnPane, true);
+    window.addEventListener("wheel", noteOnPane, { capture: true, passive: true });
+    return () => {
+      for (const type of typed) window.removeEventListener(type, note, true);
+      window.removeEventListener("click", noteOnPane, true);
+      window.removeEventListener("wheel", noteOnPane, true);
+    };
+  }, [shell]);
+
   // Shortcuts that arrive while focus is outside a terminal, such as on the tab bar.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {

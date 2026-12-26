@@ -235,12 +235,15 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     this.#group = group;
   }
 
-  /** Counts the person's picks of a tab or pane: an agent still looked for gives way to one. */
+  /**
+   * Counts the person's picks of a tab or pane, and their input: an agent still looked for gives
+   * way to any.
+   */
   get choices(): number {
     return this.#choices;
   }
 
-  /** Counts a pick, also of what is shown already. */
+  /** Counts a pick, also of what is shown already, or an input. */
   noteChoice(): void {
     this.#choices += 1;
   }

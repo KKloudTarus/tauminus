@@ -21,7 +21,7 @@ import { hostKey, projectKey } from "@/features/hosts/tree-state.ts";
 import { FakeAgents, fakeAgents } from "@/ipc/fake-agents.ts";
 import type { AgentKeyView } from "@/ipc/agents.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
-import { type LiveSessionView, SessionCommandError } from "@/ipc/index.ts";
+import { type LiveSessionView, type PromptKind, SessionCommandError } from "@/ipc/index.ts";
 import type { SessionClient } from "@/ipc/sessions.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeProjects } from "@/ipc/fake-projects.ts";
@@ -1470,8 +1470,9 @@ class Listed {
   #held: Promise<void> = Promise.resolve();
   /** What the attached sessions were sent. */
   readonly written: string[] = [];
-  /** A pane opened meanwhile asks for a password once this resolves. */
+  /** A pane opened meanwhile asks this, a password unless said, once `asks` resolves. */
   asks: Promise<void> | undefined;
+  question: PromptKind = { kind: "password", endpoint: "me@dev" };
 
   /** Holds every later answer until the returned function runs. */
   hold(): () => void {
@@ -1487,7 +1488,7 @@ class Listed {
       this.asks = undefined;
       if (asks) {
         await asks;
-        await events.onPrompt!({ kind: "password", endpoint: "me@dev" });
+        await events.onPrompt!(this.question);
       }
       return fakeSessions.open(spec, size, events);
     },
@@ -2397,4 +2398,181 @@ describe("a tab or pane picked while an agent is looked for", () => {
       await waitFor(() => expect(backend.attached).toEqual(["session-1"]));
     },
   );
+});
+
+/** A Codex notice whose session list is held, with the keyboard already in the shown pane. */
+async function heldFromPane() {
+  const made = await paneless();
+  const pane = made.app.workspace.activeTab!.focused;
+  await allRunning(made.app, 1);
+  made.app.workspace.terminal(pane)!.focus();
+  await focusIn(pane);
+  const release = made.backend.hold();
+  made.lifecycle.openAgentNotice(made.key);
+  await waitFor(() => expect(made.backend.lists).toBe(1));
+  const input = made.app.workspace.terminal(pane)!.terminal.textarea!;
+  return { ...made, pane, input, release };
+}
+
+/** A pane beside the shown one asks `question`, then the held Codex row is clicked. */
+async function heldWithQuestion(question?: PromptKind) {
+  const made = await paneless();
+  if (question) made.backend.question = question;
+  let ask!: () => void;
+  made.backend.asks = new Promise<void>((resolve) => (ask = resolve));
+  expect(made.app.workspace.split("row", { kind: "local", project: "home" }).ok).toBe(true);
+  const asking = made.app.workspace.activeTab!.focused;
+  const release = made.backend.hold();
+  await codexRow().click();
+  await waitFor(() => expect(made.backend.lists).toBe(1));
+  ask();
+  // The question takes the keyboard by itself.
+  await waitFor(() => expect(document.activeElement?.closest("dialog")).toBeTruthy());
+  return { ...made, asking, release };
+}
+
+describe("what the person does in a pane while an agent is looked for", () => {
+  it("keeps both keys of a word in the pane typed into", async () => {
+    const { app, backend, key, lifecycle } = await paneless();
+    const work = await openedWork(app);
+    await page.getByRole("tab", { name: /^work/u }).click();
+    await focusIn(work.pane);
+    const release = backend.hold();
+    lifecycle.openAgentNotice(key);
+    await waitFor(() => expect(backend.lists).toBe(1));
+    window.tauminusSentToHost = [];
+    await userEvent.keyboard("x");
+    release();
+    await settle();
+    await settle();
+    await userEvent.keyboard("y");
+    await waitFor(() =>
+      expect([...backend.written, ...window.tauminusSentToHost!]).toEqual(["x", "y"]),
+    );
+    expect(backend.written).toEqual([]);
+    expect(backend.attached).toEqual([]);
+    expect(app.workspace.activeTab?.id).toBe(work.tabId);
+  });
+
+  it("keeps both keys of a password in the prompt that took the keyboard itself", async () => {
+    const { backend, release } = await heldWithQuestion();
+    const field = page.getByLabelText("Password");
+    await expect.element(field).toHaveFocus();
+    await userEvent.keyboard("x");
+    release();
+    await settle();
+    await settle();
+    await userEvent.keyboard("y");
+    await expect.element(field).toHaveValue("xy");
+    expect(backend.written).toEqual([]);
+    expect(backend.attached).toEqual([]);
+  });
+
+  it("gives way to a key in a host key question", async () => {
+    const made = await heldWithQuestion({
+      kind: "unknownHostKey",
+      host: "dev.test",
+      port: 22,
+      algorithm: "ssh-ed25519",
+      fingerprint: "SHA256:abc",
+      certificateExpected: false,
+    });
+    await userEvent.keyboard("{Tab}");
+    await givesWay(made, made.release);
+  });
+
+  it("gives way to a key in a paste question", async () => {
+    const made = await paneless();
+    const { app, backend, key, lifecycle } = made;
+    const pane = app.workspace.activeTab!.focused;
+    await allRunning(app, 1);
+    app.workspace.terminal(pane)!.type("one\ntwo\n", { paste: true });
+    await expect.element(page.getByTestId("paste-dialog")).toBeVisible();
+    const release = backend.hold();
+    lifecycle.openAgentNotice(key);
+    await waitFor(() => expect(backend.lists).toBe(1));
+    await userEvent.keyboard("a");
+    await givesWay(made, release);
+  });
+
+  it.each([
+    [
+      "a paste",
+      () => {
+        const clipboardData = new DataTransfer();
+        clipboardData.setData("text/plain", "ls");
+        return new ClipboardEvent("paste", { bubbles: true, clipboardData });
+      },
+    ],
+    ["an IME composition", () => new CompositionEvent("compositionstart", { bubbles: true })],
+    ["a drop", () => new DragEvent("drop", { bubbles: true, cancelable: true })],
+    ["a turn of the wheel", () => new WheelEvent("wheel", { bubbles: true, deltaY: 100 })],
+  ] as const)("gives way to %s", async (_, input) => {
+    const made = await heldFromPane();
+    made.input.dispatchEvent(input());
+    await givesWay(made, made.release);
+  });
+
+  it("gives way to a key in a pane that types to the others too", async () => {
+    const made = await paneless();
+    const { app, backend, key, lifecycle } = made;
+    const { first, second } = await splitShown(app);
+    app.terminalInput.broadcast.set([first, second]);
+    const release = backend.hold();
+    lifecycle.openAgentNotice(key);
+    await waitFor(() => expect(backend.lists).toBe(1));
+    await userEvent.keyboard("a");
+    await givesWay(made, release);
+  });
+
+  it("cancels nothing for what the terminal answers by itself", async () => {
+    const { app, backend, pane, input, release } = await heldFromPane();
+    const { terminal } = app.workspace.terminal(pane)!;
+    window.tauminusSentToHost = [];
+    const sent = () => window.tauminusSentToHost!.join("");
+    // Focus reports on, then the queries a program makes.
+    await new Promise<void>((done) => terminal.write("\u001b[?1004h\u001b[c", done));
+    input.blur();
+    input.focus();
+    await waitFor(() => expect(sent()).toContain("\u001b[I"));
+    await waitFor(() => expect(sent()).toContain("\u001b[?"));
+    const cols = terminal.cols;
+    const frame = document.querySelector<HTMLElement>("[data-pane-id]")!.closest("body > div > div");
+    (frame as HTMLElement).style.width = "900px";
+    await waitFor(() => expect(terminal.cols).toBeLessThan(cols));
+    release();
+    await waitFor(() => expect(backend.attached).toEqual(["session-1"]));
+  });
+
+  it.each(["{Enter}", " "])("still opens the agent picked with the key %j", async (press) => {
+    const { backend } = await paneless();
+    codexRow().element().focus();
+    await userEvent.keyboard(press);
+    await waitFor(() => expect(backend.attached).toEqual(["session-1"]));
+  });
+
+  it.each([
+    ["a key of the bar", () => page.getByRole("button", { name: "Tab", exact: true }).click()],
+    ["a word in the command field", () => page.getByLabelText("Command").fill("ls")],
+  ] as const)("gives way on the phone to %s", async (_, act) => {
+    const original = { width: window.innerWidth, height: window.innerHeight };
+    try {
+      await page.viewport(390, 844);
+      const made = await paneless({ width: 390 });
+      const { backend } = made;
+      const views = page.getByRole("navigation", { name: "Workspace views" });
+      await views.getByRole("button", { name: /^Agents/u }).click();
+      const release = backend.hold();
+      await page
+        .getByRole("main", { name: "Agents" })
+        .getByRole("button", { name: /^Codex\./u })
+        .click();
+      await waitFor(() => expect(backend.lists).toBe(1));
+      await views.getByRole("button", { name: /^Terminal/u }).click();
+      await act();
+      await givesWay(made, release);
+    } finally {
+      await page.viewport(original.width, original.height);
+    }
+  });
 });
