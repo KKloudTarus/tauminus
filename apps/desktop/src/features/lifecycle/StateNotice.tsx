@@ -30,6 +30,7 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
   const [notice, setNotice] = useState<StateNoticeView | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
+  const [loadFailed, setLoadFailed] = useState(false);
 
   useEffect(() => {
     let current = true;
@@ -37,22 +38,31 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
       (next) => {
         if (current) setNotice(next);
       },
-      (failure: unknown) => console.warn("state notice failed", failure),
+      (failure: unknown) => {
+        if (current) {
+          setLoadFailed(true);
+          setError(messageOf(failure));
+        }
+      },
     );
     return () => {
       current = false;
     };
   }, [client]);
 
-  if (!notice) return null;
+  if (!notice && !loadFailed) return null;
 
-  const close = () => setNotice(null);
+  const close = () => {
+    setNotice(null);
+    setLoadFailed(false);
+  };
   const act = async (action: () => Promise<void>) => {
     setBusy(true);
     setError(undefined);
     try {
       await action();
       setNotice(await client.read());
+      setLoadFailed(false);
     } catch (failure) {
       setError(messageOf(failure));
     } finally {
@@ -62,7 +72,7 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
 
   return (
     <Dialog
-      title={TITLES[notice.kind]}
+      title={notice ? TITLES[notice.kind] : "Your saved workspace notice could not be read"}
       icon={<Warning />}
       onClose={() => {
         // A failure of the running command must still have a place to show.
@@ -70,7 +80,17 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
       }}
       footer={
         <>
-          {notice.kind === "setAside" && (
+          {loadFailed && (
+            <Button
+              variant="primary"
+              busy={busy}
+              data-autofocus
+              onClick={() => void act(async () => {})}
+            >
+              Try again
+            </Button>
+          )}
+          {notice?.kind === "setAside" && (
             <Button
               variant="primary"
               busy={busy}
@@ -80,7 +100,7 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
               Don't show again
             </Button>
           )}
-          {notice.kind === "unavailable" && (
+          {notice?.kind === "unavailable" && (
             <>
               {notice.canStartEmpty && (
                 <Button busy={busy} onClick={() => void act(() => client.startEmpty())}>
@@ -92,7 +112,7 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
               </Button>
             </>
           )}
-          {notice.kind === "restartNeeded" && (
+          {notice?.kind === "restartNeeded" && (
             <Button
               variant="primary"
               data-autofocus
@@ -108,7 +128,7 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
       }
     >
       <div className="space-y-3 text-[13px]">
-        <NoticeBody notice={notice} />
+        {notice && <NoticeBody notice={notice} />}
         {error !== undefined && (
           <p role="alert" className="break-words text-danger">
             {error}

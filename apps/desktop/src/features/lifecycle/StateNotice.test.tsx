@@ -119,3 +119,34 @@ it("stays open while it starts empty, so a failure is not lost", async () => {
   fail(new Error("access denied"));
   await expect.element(dialog().getByRole("alert")).toHaveTextContent("access denied");
 });
+
+it("says when the notice could not be read and reads it again on request", async () => {
+  const client = fakeStateNotice(SET_ASIDE);
+  vi.spyOn(client, "read")
+    .mockRejectedValueOnce(new Error("the record is not readable"))
+    .mockRejectedValueOnce(new Error("still not readable"));
+  await render(<StateNotice client={client} onQuit={() => {}} />);
+  await expect.element(dialog().getByRole("alert")).toHaveTextContent("the record is not readable");
+  await dialog().getByRole("button", { name: "Try again" }).click();
+  await expect.element(dialog().getByRole("alert")).toHaveTextContent("still not readable");
+  await dialog().getByRole("button", { name: "Try again" }).click();
+  await expect.element(dialog().getByText(FOLDER)).toBeVisible();
+});
+
+it("keeps a pending notice retry open until its result can be shown", async () => {
+  const client = fakeStateNotice(SET_ASIDE);
+  let fail!: (reason: Error) => void;
+  const pending = new Promise<StateNoticeView | null>((_, reject) => {
+    fail = reject;
+  });
+  vi.spyOn(client, "read")
+    .mockRejectedValueOnce(new Error("the record is not readable"))
+    .mockReturnValueOnce(pending);
+  await render(<StateNotice client={client} onQuit={() => {}} />);
+  await dialog().getByRole("button", { name: "Try again" }).click();
+  await expect.element(dialog().getByRole("button", { name: "Try again" })).toBeDisabled();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(dialog()).toBeVisible();
+  fail(new Error("still not readable"));
+  await expect.element(dialog().getByRole("alert")).toHaveTextContent("still not readable");
+});
