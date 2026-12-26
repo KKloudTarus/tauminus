@@ -444,6 +444,15 @@ pub(super) fn read_record(dir: &Path) -> Result<Option<Record>, StateError> {
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() != std::io::ErrorKind::InvalidData => {
+            tracing::warn!(path = %path.display(), error = %e, "quarantine record temporarily unavailable");
+            // A sharing violation, permissions or another I/O failure says
+            // nothing about the record's contents. Never offer to replace a
+            // potentially healthy workspace because its record is locked.
+            return Err(StateError::Unavailable(format!(
+                "the quarantine record {RECORD} cannot be read: {e}"
+            )));
+        }
         Err(e) => {
             tracing::warn!(path = %path.display(), error = %e, "quarantine record unreadable");
             return Err(StateError::Quarantine(format!(

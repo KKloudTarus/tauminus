@@ -94,6 +94,27 @@ it("shows why starting empty failed and lets the user try again", async () => {
   await expect.element(dialog().getByText(/Quit Tauminus and open it again/)).toBeVisible();
 });
 
+it("focuses Quit after starting empty with the keyboard", async () => {
+  await render(<StateNotice client={fakeStateNotice(UNAVAILABLE)} onQuit={() => {}} />);
+  const start = dialog().getByRole("button", { name: "Start empty" });
+  await expect.element(start).toBeVisible();
+  start.element().focus();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(dialog().getByRole("button", { name: "Quit Tauminus" })).toHaveFocus();
+});
+
+it.each([
+  [SET_ASIDE, "Don't show again"],
+  [UNAVAILABLE, "Continue without saving"],
+] as const)("focuses the new action after retrying into %j", async (notice, action) => {
+  const client = fakeStateNotice(notice);
+  vi.spyOn(client, "read").mockRejectedValueOnce(new Error("temporarily unreadable"));
+  await render(<StateNotice client={client} onQuit={() => {}} />);
+  await expect.element(dialog().getByRole("button", { name: "Try again" })).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(dialog().getByRole("button", { name: action })).toHaveFocus();
+});
+
 it("offers no fresh start for a file that is only in use", async () => {
   const client = fakeStateNotice({ ...UNAVAILABLE, canStartEmpty: false });
   await render(<StateNotice client={client} onQuit={() => {}} />);

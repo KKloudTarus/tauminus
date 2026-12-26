@@ -139,3 +139,50 @@ fn a_working_state_file_is_never_replaced() {
         });
     assert!(!moved);
 }
+
+#[cfg(windows)]
+#[test]
+fn a_locked_recovery_record_cannot_reset_a_healthy_workspace() {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+    use tauminus_app::state::StateStore;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let mut held = None;
+    let (app, scratch) = app_with_config("state-notice-locked-record", |config| {
+        seed(config, "state.db", DAMAGED);
+        let opened = SqliteStateStore::open(config).unwrap();
+        runtime
+            .block_on(opened.store.put_setting("theme".into(), "dark".into()))
+            .unwrap();
+        drop(opened);
+        held = Some(
+            OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(config.join("state.db.quarantine"))
+                .unwrap(),
+        );
+    });
+
+    let shown = notice(&app);
+    assert_eq!(shown["kind"], "unavailable", "{shown}");
+    assert_eq!(shown["canStartEmpty"], false, "{shown}");
+    let refused = call(&app, "state_start_empty", json!({})).unwrap_err();
+    assert_eq!(refused["code"], "not_allowed");
+
+    drop(held);
+    let reopened = SqliteStateStore::open(&config_of(&scratch)).unwrap();
+    assert_eq!(
+        runtime
+            .block_on(reopened.store.setting("theme".into()))
+            .unwrap(),
+        Some("dark".into())
+    );
+    assert!(
+        reopened.notice.is_some(),
+        "the pending notice survives the lock"
+    );
+}

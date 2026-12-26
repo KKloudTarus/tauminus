@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { Button } from "@/design/Button.tsx";
 import { Dialog } from "@/design/Dialog.tsx";
@@ -31,6 +31,14 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [loadFailed, setLoadFailed] = useState(false);
+  const primary = useRef<HTMLButtonElement>(null);
+  const screen = loadFailed ? "loadFailed" : notice?.kind;
+
+  // The dialog remains mounted when an action replaces its contents. Keep
+  // keyboard focus on the new action instead of the button that was removed.
+  useLayoutEffect(() => {
+    if (screen) primary.current?.focus();
+  }, [screen]);
 
   useEffect(() => {
     let current = true;
@@ -82,6 +90,7 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
         <>
           {loadFailed && (
             <Button
+              ref={primary}
               variant="primary"
               busy={busy}
               data-autofocus
@@ -92,6 +101,7 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
           )}
           {notice?.kind === "setAside" && (
             <Button
+              ref={primary}
               variant="primary"
               busy={busy}
               data-autofocus
@@ -107,13 +117,20 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
                   Start empty
                 </Button>
               )}
-              <Button variant="primary" disabled={busy} data-autofocus onClick={close}>
+              <Button
+                ref={primary}
+                variant="primary"
+                disabled={busy}
+                data-autofocus
+                onClick={close}
+              >
                 Continue without saving
               </Button>
             </>
           )}
           {notice?.kind === "restartNeeded" && (
             <Button
+              ref={primary}
               variant="primary"
               data-autofocus
               onClick={() => {

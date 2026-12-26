@@ -993,6 +993,18 @@ fn a_garbage_record_with_no_database_still_ends_in_a_notice() {
 }
 
 #[test]
+fn a_record_with_invalid_utf8_is_still_recoverable() {
+    let dir = Dir::new("bad-record-utf8");
+    seeded(&dir);
+    let bytes = [0xff, 0xfe, 0xfd];
+    fs::write(dir.0.join("state.db.quarantine"), bytes).unwrap();
+    assert!(matches!(open_err(&dir), StateError::Quarantine(_)));
+    let opened = SqliteStateStore::start_empty(&dir.0, NOW).unwrap();
+    assert!(opened.notice.is_some());
+    assert_eq!(fs::read(aside(&dir, STAMP)).unwrap(), bytes);
+}
+
+#[test]
 fn a_phase_one_conflict_names_both_files_and_start_empty_clears_it() {
     let dir = Dir::new("both-exist");
     fs::create_dir_all(&dir.0).unwrap();
