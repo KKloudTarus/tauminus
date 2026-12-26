@@ -11,31 +11,27 @@ use tauminus_domain::agent_status::Evidence;
 use super::*;
 
 const SET: &str = r#"
-format = 1
-agent = "demo"
-version = 1
+id = "demo"
+version = "1"
 
-[[rule]]
-name = "ask"
-region = "rows"
-pattern = '^Allow\?$'
-priority = 30
-activity = "needs-input"
+[[rules]]
+id = "ask"
+state = "blocked"
 kind = "permission"
+priority = 30
+line_regex = ['^Allow\?$']
 
-[[rule]]
-name = "busy"
-region = "rows"
-pattern = 'esc to interrupt'
+[[rules]]
+id = "busy"
+state = "working"
 priority = 20
-activity = "working"
+contains = ["esc to interrupt"]
 
-[[rule]]
-name = "ready"
-region = "rows"
-pattern = '^>'
+[[rules]]
+id = "ready"
+state = "idle"
 priority = 10
-activity = "idle"
+line_regex = ['^>']
 "#;
 
 #[tokio::test(start_paused = true)]
@@ -529,7 +525,7 @@ async fn a_rule_update_reaches_live_panes_without_new_output() {
     settle().await;
     assert_eq!(drain(&mut receiver), NOTHING);
     let newer = SET
-        .replace("version = 1", "version = 2")
+        .replace("version = \"1\"", "version = \"2\"")
         .replace("'^>'", "'^\\$'");
     screens.update_rules(&newer).unwrap();
     settle().await;
@@ -544,7 +540,7 @@ async fn an_invalid_update_changes_nothing_for_live_panes() {
     settle().await;
     assert_eq!(drain(&mut receiver), ["ready:Idle"]);
     let broken = SET
-        .replace("version = 1", "version = 2")
+        .replace("version = \"1\"", "version = \"2\"")
         .replace("'^>'", "'(>'");
     assert!(screens.update_rules(&broken).is_err());
     settle().await;
@@ -555,7 +551,7 @@ async fn an_invalid_update_changes_nothing_for_live_panes() {
             .unwrap()
             .0
             .version(),
-        1
+        "1"
     );
 }
 
@@ -582,7 +578,7 @@ fn an_invalid_set_is_refused_without_taking_the_write_lock() {
     let screens = Arc::new(AgentScreens::new(book, runtime.handle().clone()));
     assert!(finishes_while_the_book_is_read(&screens, |screens| {
         let broken = SET
-            .replace("version = 1", "version = 2")
+            .replace("version = \"1\"", "version = \"2\"")
             .replace("'^>'", "'(>'");
         assert!(screens.update_rules(&broken).is_err());
     }));
@@ -607,7 +603,7 @@ async fn an_override_reaches_only_panes_on_its_host() {
     settle().await;
     assert_eq!(drain(&mut from_a), ["ready:Idle"]);
     assert_eq!(drain(&mut from_b), ["ready:Idle"]);
-    let mine = SET.replace("name = \"ready\"", "name = \"mine\"");
+    let mine = SET.replace("id = \"ready\"", "id = \"mine\"");
     screens.set_override(host("a"), "demo", &mine).unwrap();
     settle().await;
     assert_eq!(drain(&mut from_a), ["mine:Idle"]);

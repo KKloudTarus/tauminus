@@ -148,6 +148,9 @@ IDENTIFIERS = re.compile(
 NAMES = re.compile(r"tmux|herdr", re.IGNORECASE)
 NAMES_ALLOWED = (
     "crates/tauminus-agents/tests/supervised_codex",
+    # Screen rules from herdr, whose licence asks that they say so.
+    "crates/tauminus-agents/rules/",
+    "crates/tauminus-agents/src/manifest",
     "crates/tauminus-domain/src/trzsz",
     "crates/tauminus-guard/",
     "crates/tauminus-ssh/tests/trzsz_sshd.rs",

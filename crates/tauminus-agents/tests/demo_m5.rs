@@ -27,13 +27,13 @@ async fn a_quiet_screen_keeps_working_and_a_screen_only_finish_is_unconfirmed() 
     let mut state = AgentState::launched(HostTime(0));
     for (bytes, time, activity, result) in [
         (
-            b"* Working (esc to interrupt)".as_slice(),
+            "\x1b]0;demo\x07• Working (0s • esc to interrupt)".as_bytes(),
             0,
             Activity::Working,
             None,
         ),
         (
-            b"\x1b[2J\x1b[H? for shortcuts".as_slice(),
+            b"\x1b[2J\x1b[H".as_slice(),
             600_000,
             Activity::Idle,
             Some(TurnResult::Unconfirmed),

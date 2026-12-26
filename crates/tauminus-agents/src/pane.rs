@@ -14,8 +14,8 @@ use tauminus_domain::agent_status::{Evidence, HostTime, ScreenReport, Stamp};
 use tauminus_domain::osc_status::{OscScanner, OscSignal, StatusChange, StatusState};
 use tokio::time::Instant;
 
-use crate::rules::{MAX_ROWS, RuleSet, Verdict};
-use crate::screen::{Screen, Tail};
+use crate::rules::{Input, RuleSet};
+use crate::screen::Screen;
 
 /// Screen rules run at most this often per pane.
 pub const EVALUATE_EVERY: Duration = Duration::from_millis(100);
@@ -49,15 +49,16 @@ struct Outcome {
 /// notifications, and when screen rules next run. OSC 7501 is read by the
 /// session's scanner; [`Self::report`] takes its changes.
 ///
-/// Memory: the grid (see [`Screen`]) plus a [`Tail`] of at most 24 rows of
-/// the pane's width.
+/// Memory: the grid (see [`Screen`]) plus the text of its rows that the
+/// rules last read.
 #[derive(Debug)]
 pub struct PaneScreen {
     /// The agent this pane runs, which an OSC 7501 report must name.
     agent: Box<str>,
     screen: Screen,
     osc: OscScanner,
-    tail: Tail,
+    /// The rows the rules last read, kept so they reuse its buffer.
+    content: String,
     sequence: Arc<Sequence>,
     /// Output, a resize or new rules since the last evaluation.
     dirty: bool,
@@ -72,7 +73,7 @@ impl PaneScreen {
             agent: agent.into(),
             screen: Screen::new(size),
             osc: OscScanner::new(),
-            tail: Tail::default(),
+            content: String::new(),
             sequence,
             dirty: true,
             last_evaluated: None,
@@ -222,11 +223,12 @@ impl PaneScreen {
         )
     }
 
-    /// Runs `rules` (the set and whether it is an override) over the last
-    /// rows and the title. Returns evidence when the outcome differs from
-    /// the one last reported; a screen no rule matches, or an ambiguous
-    /// one, returns nothing and forgets the last outcome. O(rows * cols) to
-    /// read the rows plus [`RuleSet::evaluate`].
+    /// Runs `rules` (the set and whether it is an override) over the screen,
+    /// the title and the progress report. Returns evidence when the outcome
+    /// differs from the one last reported; a screen no rule matches returns
+    /// nothing and forgets the last outcome, and one a rule only holds
+    /// returns nothing and keeps it. O(rows * cols) to read the rows plus
+    /// [`RuleSet::evaluate`].
     pub fn evaluate(
         &mut self,
         now: Instant,
@@ -243,12 +245,17 @@ impl PaneScreen {
             self.reported = None;
             return None;
         };
-        self.screen.tail(MAX_ROWS, &mut self.tail);
-        let Verdict::Matched(rule) = set.evaluate(self.screen.title(), &self.tail) else {
+        self.screen.content(&mut self.content);
+        let input = Input {
+            screen: &self.content,
+            title: self.screen.title(),
+            progress: self.screen.progress(),
+        };
+        let Some(rule) = set.evaluate(input) else {
             self.reported = None;
             return None;
         };
-        let report = rule.report();
+        let report = rule.report()?;
         // A timer or typed prompt can change the matched text on every redraw.
         // Only a different rule or report confirms a new screen outcome.
         if self.reported.as_ref().is_some_and(|previous| {
@@ -262,9 +269,8 @@ impl PaneScreen {
         }
         let matched = RuleRef {
             agent: set.agent().to_owned(),
-            version: set.version(),
+            version: set.version().to_owned(),
             rule: rule.name().to_owned(),
-            evidence: rule.matched_text(self.screen.title(), &self.tail),
             overridden: *overridden,
         };
         self.reported = Some(Outcome {

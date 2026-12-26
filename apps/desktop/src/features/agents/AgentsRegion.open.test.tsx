@@ -1378,7 +1378,7 @@ describe("the row menu", () => {
         confirmed: {
           source: "screen",
           rule: "working",
-          version: 3,
+          version: "3",
           observedMs: 100,
           text: "Été\u200e" + body + "suite",
         },

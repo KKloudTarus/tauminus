@@ -399,6 +399,13 @@ fn old_records_map_to_products_and_back_without_rewriting() {
         Some(P::ClaudeCode)
     );
     assert_eq!(P::from_key(Key::RuleSet, "codex"), Some(P::Codex));
+    // The rest are keyed by their product id.
+    let screened: Vec<_> = P::ALL
+        .into_iter()
+        .filter_map(|p| p.key(Key::RuleSet).map(|key| (p.id(), key)))
+        .collect();
+    assert_eq!(screened.len(), 13);
+    assert!(screened.iter().all(|(id, key)| id == key));
     // Each space keeps its own keys.
     assert_eq!(P::from_key(Key::Foreground, "claude"), None);
     assert_eq!(P::from_key(Key::ProbeGroup, "claude-code"), None);
@@ -546,7 +553,7 @@ fn a_release_package_is_one_of_the_products_npm_sources() {
 }
 
 #[test]
-fn unmeasured_status_stays_unknown() {
+fn only_a_rule_set_gives_an_unmeasured_product_a_status_source() {
     for product in AgentProduct::ALL {
         let status = product.profile().status;
         match product {
@@ -557,7 +564,12 @@ fn unmeasured_status_stays_unknown() {
             AgentProduct::Codex => {
                 assert_eq!(status, Fact::Known(&[Source::Screen, Source::Osc7501][..]));
             }
-            _ => assert_eq!(status, Fact::Unknown, "{product:?}"),
+            AgentProduct::OhMyPi
+            | AgentProduct::Goose
+            | AgentProduct::Aider
+            | AgentProduct::Crush
+            | AgentProduct::Auggie => assert_eq!(status, Fact::Unknown, "{product:?}"),
+            _ => assert_eq!(status, Fact::Known(&[Source::Screen][..]), "{product:?}"),
         }
         if let Fact::Known(sources) = status {
             assert!(

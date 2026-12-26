@@ -384,7 +384,8 @@ pub struct Profile {
     pub installs: &'static [Install],
     pub platforms: Platforms,
     /// The status sources Tauminus reads from this product beyond its
-    /// process. Unknown until measured (ADR 0037).
+    /// process. Unknown until measured (ADR 0037), but for screen rules:
+    /// every product with a built-in rule set lists them.
     pub status: Fact<&'static [Source]>,
     /// The launch adapter, only where one exists.
     pub launch: Option<AgentCli>,
@@ -649,6 +650,15 @@ const fn badge(foreground: &'static str) -> LegacyKeys {
     }
 }
 
+/// `profile` with a built-in screen rule set under its id.
+const fn screened(mut profile: Profile) -> Profile {
+    if let Fact::Unknown = profile.status {
+        profile.status = Fact::Known(&[Source::Screen]);
+    }
+    profile.keys.rule_set = Some(profile.id);
+    profile
+}
+
 /// A product with no launch adapter: recognized, never launched.
 #[expect(
     clippy::too_many_arguments,
@@ -793,7 +803,7 @@ static CATALOG: [Profile; 18] = [
     // `%LOCALAPPDATA%\hermes\bin\hermes.exe`, in Hermes's own folder (seen
     // installing 1.0.8 on Windows 11, 2026-12-23).
     // The npm package `hermes-agent` is someone else's wrapper, not listed.
-    detected(
+    screened(detected(
         AgentProduct::HermesAgent,
         "hermes",
         "Hermes Agent",
@@ -805,11 +815,11 @@ static CATALOG: [Profile; 18] = [
         &[vendor(Fact::Known(Channel::SelfUpdate))],
         ALL_THREE,
         badge("hermes"),
-    ),
+    )),
     // https://github.com/earendil-works/pi and https://pi.dev: install
     // scripts for macOS, Linux and Windows, `pi update`, npm. The older
     // `@mariozechner/pi-coding-agent` is deprecated in favor of it.
-    detected(
+    screened(detected(
         AgentProduct::Pi,
         "pi",
         "Pi",
@@ -829,7 +839,7 @@ static CATALOG: [Profile; 18] = [
         ],
         ALL_THREE,
         badge("pi"),
-    ),
+    )),
     // https://github.com/can1357/oh-my-pi and https://omp.sh: install
     // scripts, Homebrew `can1357/tap/omp`, bun with the npm package; macOS,
     // Linux and Windows. Its npm `bin` was `pi` in 1.337.0 to 2.3.1337.
@@ -887,7 +897,7 @@ static CATALOG: [Profile; 18] = [
             formula("anomalyco/tap/opencode-v2"),
         ],
         platforms: ALL_THREE,
-        status: Fact::Unknown,
+        status: Fact::Known(&[Source::Screen]),
         launch: Some(AgentCli::OpenCode),
         permits: Permits {
             launch: Permit::Supported,
@@ -899,7 +909,7 @@ static CATALOG: [Profile; 18] = [
         keys: LegacyKeys {
             probe_group: Some("opencode"),
             foreground: Some("opencode"),
-            rule_set: None,
+            rule_set: Some("opencode"),
             release_package: Some("opencode-ai"),
         },
     },
@@ -917,7 +927,7 @@ static CATALOG: [Profile; 18] = [
         ]),
         installs: &[npm("@google/gemini-cli"), formula("gemini-cli")],
         platforms: ALL_THREE,
-        status: Fact::Unknown,
+        status: Fact::Known(&[Source::Screen]),
         launch: Some(AgentCli::GeminiCli),
         permits: Permits {
             launch: Permit::Supported,
@@ -929,7 +939,7 @@ static CATALOG: [Profile; 18] = [
         keys: LegacyKeys {
             probe_group: Some("gemini"),
             foreground: Some("gemini-cli"),
-            rule_set: None,
+            rule_set: Some("gemini-cli"),
             release_package: Some("@google/gemini-cli"),
         },
     },
@@ -941,7 +951,7 @@ static CATALOG: [Profile; 18] = [
     // own `%LOCALAPPDATA%\cursor-agent`, and runs the newest release under
     // `versions\` with the node.exe shipped there (seen installing it,
     // 2026-12-23).
-    detected(
+    screened(detected(
         AgentProduct::CursorCli,
         "cursor",
         "Cursor CLI",
@@ -964,12 +974,12 @@ static CATALOG: [Profile; 18] = [
         &[vendor(Fact::Unknown), cask("cursor-cli")],
         platforms(Os::Unknown, Os::Supported, Os::Supported),
         badge("cursor"),
-    ),
+    )),
     // https://docs.github.com/en/copilot/how-tos/set-up/install-copilot-cli:
     // npm, WinGet `GitHub.Copilot`, Homebrew cask `copilot-cli`, install
     // script, `copilot update`; Windows, macOS 14+, Linux. npm `bin`:
     // `index.js` up to 0.0.369, `npm-loader.js` after.
-    detected(
+    screened(detected(
         AgentProduct::CopilotCli,
         "copilot-cli",
         "GitHub Copilot CLI",
@@ -990,10 +1000,10 @@ static CATALOG: [Profile; 18] = [
         ],
         ALL_THREE,
         NO_KEYS,
-    ),
+    )),
     // https://github.com/QwenLM/qwen-code: install scripts for Linux, macOS
     // and Windows, `qwen update`, npm, Homebrew `qwen-code`.
-    detected(
+    screened(detected(
         AgentProduct::QwenCode,
         "qwen-code",
         "Qwen Code",
@@ -1006,12 +1016,12 @@ static CATALOG: [Profile; 18] = [
         ],
         ALL_THREE,
         NO_KEYS,
-    ),
+    )),
     // https://kiro.dev/docs/getting-started/installation: install scripts
     // and an MSI, one native `kiro-cli` binary; macOS, Windows 11, Linux.
     // Homebrew cask `kiro-cli`. The npm and PyPI packages named `kiro-cli`
     // are other projects.
-    detected(
+    screened(detected(
         AgentProduct::KiroCli,
         "kiro-cli",
         "Kiro CLI",
@@ -1021,7 +1031,7 @@ static CATALOG: [Profile; 18] = [
         &[vendor(Fact::Unknown), cask("kiro-cli")],
         ALL_THREE,
         NO_KEYS,
-    ),
+    )),
     // https://goose-docs.ai/docs/getting-started/installation: install
     // scripts, `goose update`, Homebrew `block-goose-cli`; macOS, Linux and
     // native Windows; WinGet `AgenticAIFoundation.gooseCLI` (installed with
@@ -1080,7 +1090,7 @@ static CATALOG: [Profile; 18] = [
     // That installer (`https://ampcode.com/install.ps1`) puts `amp.exe` in
     // Amp's own `~\.amp\bin` (seen installing it, 2026-12-23).
     // Homebrew `amp` is a text editor.
-    detected(
+    screened(detected(
         AgentProduct::Amp,
         "amp",
         "Amp",
@@ -1110,10 +1120,10 @@ static CATALOG: [Profile; 18] = [
         ],
         platforms(Os::Unknown, Os::Supported, Os::Supported),
         NO_KEYS,
-    ),
+    )),
     // https://docs.cline.bot/cline-cli/installation: npm `cline` only, with
     // `cline update`. Its platforms are not stated.
-    detected(
+    screened(detected(
         AgentProduct::Cline,
         "cline",
         "Cline",
@@ -1128,10 +1138,10 @@ static CATALOG: [Profile; 18] = [
         &[npm("cline")],
         platforms(Os::Unknown, Os::Unknown, Os::Unknown),
         NO_KEYS,
-    ),
+    )),
     // https://kilo.ai/docs/cli: npm `@kilocode/cli` (bins `kilo` and
     // `kilocode`), release archives for Linux, macOS and Windows.
-    detected(
+    screened(detected(
         AgentProduct::Kilo,
         "kilo",
         "Kilo CLI",
@@ -1146,7 +1156,7 @@ static CATALOG: [Profile; 18] = [
         &[npm("@kilocode/cli")],
         ALL_THREE,
         NO_KEYS,
-    ),
+    )),
     // https://github.com/charmbracelet/crush: Homebrew
     // `charmbracelet/tap/crush`, npm, WinGet `charmbracelet.crush` and more;
     // macOS, Linux, Windows and others.

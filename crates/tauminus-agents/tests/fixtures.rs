@@ -14,8 +14,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tauminus_agents::pane::{PaneScreen, Sequence};
-use tauminus_agents::rules::{MAX_ROWS, Verdict};
-use tauminus_agents::{RuleBook, Screen, Tail};
+use tauminus_agents::rules::{Input, Rule, RuleSet};
+use tauminus_agents::{RuleBook, Screen};
 use tauminus_app::observer::Observations;
 use tauminus_app::observer::fake::{FakeProducer, status};
 use tauminus_app::pane_status::PaneStatus;
@@ -32,22 +32,26 @@ const PERMISSION: ScreenReport = ScreenReport::NeedsInput(Some(InputKind::Permis
 /// The state, the rule expected to match, and its activity.
 const CLAUDE: [(&str, &str, ScreenReport); 8] = [
     ("start", "folder-trust", PERMISSION),
-    ("idle", "prompt", ScreenReport::Idle),
-    ("typed", "prompt", ScreenReport::Idle),
-    ("working", "working", ScreenReport::Working),
-    ("permission", "tool-permission", PERMISSION),
-    ("denied", "prompt", ScreenReport::Idle),
-    ("working2", "working", ScreenReport::Working),
-    ("answered", "prompt", ScreenReport::Idle),
+    ("idle", "live_prompt_box", ScreenReport::Idle),
+    ("typed", "live_prompt_box", ScreenReport::Idle),
+    ("working", "live_turn_working", ScreenReport::Working),
+    ("permission", "bash_permission_prompt", PERMISSION),
+    ("denied", "live_prompt_box", ScreenReport::Idle),
+    ("working2", "live_turn_working", ScreenReport::Working),
+    ("answered", "live_prompt_box", ScreenReport::Idle),
 ];
 
 const CODEX: [(&str, &str, ScreenReport); 6] = [
-    ("start", "shortcuts-hint", ScreenReport::Idle),
-    ("typed", "composer", ScreenReport::Idle),
-    ("working", "working", ScreenReport::Working),
-    ("permission", "command-approval", PERMISSION),
-    ("denied", "shortcuts-hint", ScreenReport::Idle),
-    ("answered", "shortcuts-hint", ScreenReport::Idle),
+    ("start", "osc_title_idle", ScreenReport::Idle),
+    ("typed", "osc_title_idle", ScreenReport::Idle),
+    ("working", "osc_title_working", ScreenReport::Working),
+    (
+        "permission",
+        "osc_title_blocked",
+        ScreenReport::NeedsInput(None),
+    ),
+    ("denied", "osc_title_idle", ScreenReport::Idle),
+    ("answered", "osc_title_idle", ScreenReport::Idle),
 ];
 
 struct Fixture {
@@ -56,6 +60,17 @@ struct Fixture {
     /// The rows the terminal showed.
     rows: Vec<String>,
     title: String,
+}
+
+/// The rule of `set` that matches `screen`.
+fn matching<'a>(set: &'a RuleSet, screen: &Screen) -> Option<&'a Rule> {
+    let mut content = String::new();
+    screen.content(&mut content);
+    set.evaluate(Input {
+        screen: &content,
+        title: screen.title(),
+        progress: screen.progress(),
+    })
 }
 
 fn dir(agent: &str) -> PathBuf {
@@ -117,51 +132,36 @@ fn the_grid_shows_what_the_terminal_showed() {
 
 #[test]
 fn a_five_column_prompt_matches_its_single_row_rule() {
-    let rule = tauminus_agents::rules::RuleSet::parse(
+    let set = RuleSet::parse(
         r#"
-format = 1
-agent = "codex"
-version = 1
-[[rule]]
-name = "prompt"
-region = "rows"
-rows = 2
-pattern = '^abc☰x$'
-priority = 1
-activity = "working"
+id = "codex"
+[[rules]]
+id = "prompt"
+state = "working"
+region = "bottom_non_empty_lines(2)"
+line_regex = ['^abc☰x$']
 "#,
     )
     .unwrap();
     let mut screen = Screen::new(TerminalSize::new(5, 2).unwrap());
     screen.feed("abc☰x".as_bytes());
-    let mut tail = Tail::default();
-    screen.tail(MAX_ROWS, &mut tail);
-    let Verdict::Matched(found) = rule.evaluate(screen.title(), &tail) else {
-        panic!("expected the five-column prompt on one row");
-    };
+    let found = matching(&set, &screen).expect("the five-column prompt on one row");
     assert_eq!(found.name(), "prompt");
-    assert_eq!(found.report(), ScreenReport::Working);
+    assert_eq!(found.report(), Some(ScreenReport::Working));
 }
 
 #[test]
 fn saved_screens_match_the_expected_rule_and_activity() {
     let book = RuleBook::built_in();
-    let mut tail = Tail::default();
+    let mut wrong = Vec::new();
     for (fixture, agent, rule, report) in fixtures() {
         let (set, _) = book.rules_for(&HostRef::Local, agent).unwrap();
-        fixture.screen.tail(MAX_ROWS, &mut tail);
-        match set.evaluate(fixture.screen.title(), &tail) {
-            Verdict::Matched(found) => {
-                assert_eq!(
-                    (found.name(), found.report()),
-                    (rule, report),
-                    "{}",
-                    fixture.name
-                );
-            }
-            other => panic!("{}: {other:?}", fixture.name),
+        let found = matching(&set, &fixture.screen).map(|found| (found.name(), found.report()));
+        if found != Some((rule, Some(report))) {
+            wrong.push((fixture.name.clone(), found.map(|(n, r)| (n.to_owned(), r))));
         }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Claude Code 2.1.345 on Windows `ConPTY` (#838). The 64-column capture
@@ -222,12 +222,10 @@ fn a_linked_worktree_reports_permission_at_both_repository_notice_sizes() {
         let path = dir("claude-code").join(format!("scope-{cols}x{rows}.bin"));
         let mut screen = Screen::new(TerminalSize::new(cols, rows).unwrap());
         screen.feed(&std::fs::read(path).unwrap());
-        let mut tail = Tail::default();
-        screen.tail(MAX_ROWS, &mut tail);
-        let Verdict::Matched(rule) = rules.evaluate(screen.title(), &tail) else {
+        let Some(rule) = matching(&rules, &screen) else {
             panic!("the {cols}-column repository trust controls must report permission");
         };
-        assert_eq!(rule.report(), PERMISSION);
+        assert_eq!(rule.report(), Some(PERMISSION));
     }
 }
 
@@ -263,12 +261,10 @@ fn declining_repository_permissions_returns_the_running_agent_to_idle() {
             from = to;
             // The pane deduplicates consecutive reports. Check each selection
             // still matches, as well as the activity its reports produce.
-            let mut tail = Tail::default();
-            pane.screen().tail(MAX_ROWS, &mut tail);
-            let Verdict::Matched(rule) = rules.0.evaluate(pane.screen().title(), &tail) else {
+            let Some(rule) = matching(&rules.0, pane.screen()) else {
                 panic!("no active screen rule at byte {to} on the {cols}-column screen");
             };
-            assert_eq!(rule.report(), expected, "at {to}");
+            assert_eq!(rule.report(), Some(expected), "at {to}");
             signals.extend(pane.evaluate(now, at, Some(&rules)));
             state = applied(state, &signals);
             if expected == PERMISSION {
@@ -290,9 +286,7 @@ fn a_short_composer_box_needs_its_live_mode_footer() {
     let is_idle = |cols, text: &str| {
         let mut screen = Screen::new(TerminalSize::new(cols, 24).unwrap());
         screen.feed(text.as_bytes());
-        let mut tail = Tail::default();
-        screen.tail(MAX_ROWS, &mut tail);
-        matches!(rules.evaluate(screen.title(), &tail), Verdict::Matched(rule) if rule.report() == ScreenReport::Idle)
+        matching(&rules, &screen).is_some_and(|rule| rule.report() == Some(ScreenReport::Idle))
     };
     let border = "─".repeat(14);
     let composer = format!("{border}\r\n>\r\n{border}");
@@ -359,12 +353,7 @@ fn quoting_trust_text_without_the_active_dialog_does_not_report_permission() {
     ] {
         let mut screen = Screen::new(TerminalSize::new(100, 24).unwrap());
         screen.feed(quote.as_bytes());
-        let mut tail = Tail::default();
-        screen.tail(MAX_ROWS, &mut tail);
-        assert!(matches!(
-            rules.evaluate(screen.title(), &tail),
-            Verdict::NoMatch
-        ));
+        assert!(matching(&rules, &screen).is_none(), "{quote}");
     }
 }
 
@@ -387,10 +376,8 @@ fn repository_trust_requires_the_notice_one_selection_and_a_live_footer() {
     ] {
         let mut screen = Screen::new(TerminalSize::new(100, 36).unwrap());
         screen.feed(quote.as_bytes());
-        let mut tail = Tail::default();
-        screen.tail(MAX_ROWS, &mut tail);
-        if let Verdict::Matched(rule) = rules.evaluate(screen.title(), &tail) {
-            assert_ne!(rule.report(), PERMISSION, "{quote}");
+        if let Some(rule) = matching(&rules, &screen) {
+            assert_ne!(rule.report(), Some(PERMISSION), "{quote}");
         }
     }
 }
@@ -400,12 +387,11 @@ fn a_shell_screen_matches_no_built_in_rule() {
     let book = RuleBook::built_in();
     let mut screen = Screen::new(TerminalSize::new(200, 50).unwrap());
     screen.feed(b"\x1b]2;user@host: ~\x07$ ls\r\nCargo.toml  src\r\n$ echo 'Do you want to proceed?'\r\nDo you want to proceed?\r\n$ ");
-    let mut tail = Tail::default();
-    screen.tail(MAX_ROWS, &mut tail);
-    for agent in ["claude-code", "codex"] {
+    // Codex says Idle with any title that shows no turn and no question.
+    for (agent, expected) in [("claude-code", None), ("codex", Some("osc_title_idle"))] {
         let (set, _) = book.rules_for(&HostRef::Local, agent).unwrap();
-        let verdict = set.evaluate(screen.title(), &tail);
-        assert!(matches!(verdict, Verdict::NoMatch), "{agent}: {verdict:?}");
+        let found = matching(&set, &screen).map(Rule::name);
+        assert_eq!(found, expected, "{agent}");
     }
 }
 
@@ -415,12 +401,10 @@ fn verdict_on(agent: &str, text: &str) -> (String, ScreenReport) {
     let (set, _) = book.rules_for(&HostRef::Local, agent).unwrap();
     let mut screen = Screen::new(TerminalSize::new(200, 50).unwrap());
     screen.feed(text.as_bytes());
-    let mut tail = Tail::default();
-    screen.tail(MAX_ROWS, &mut tail);
-    match set.evaluate(screen.title(), &tail) {
-        Verdict::Matched(rule) => (rule.name().to_owned(), rule.report()),
-        other => panic!("{agent}: {other:?}"),
-    }
+    let Some(rule) = matching(&set, &screen) else {
+        panic!("{agent}: no rule matches");
+    };
+    (rule.name().to_owned(), rule.report().unwrap())
 }
 
 #[test]
@@ -436,19 +420,22 @@ fn a_permission_dialog_quoted_above_the_idle_box_is_idle() {
     );
     assert_eq!(
         verdict_on("claude-code", &boxed),
-        ("prompt".to_owned(), ScreenReport::Idle)
+        ("live_prompt_box".to_owned(), ScreenReport::Idle)
     );
     let codex = "• The approval dialog reads:\r\n  Would you like to run the following command?\r\n  $ ls\r\n  Press enter to confirm or esc to cancel\r\n\r\n› \r\n\r\n  ? for shortcuts";
-    assert_eq!(
-        verdict_on("codex", codex),
-        ("shortcuts-hint".to_owned(), ScreenReport::Idle)
-    );
-    // The composer with a draft hides the hint; its status line remains.
+    // Codex has no Idle rule on the screen: its title says it. A quoted dialog
+    // above the composer matches nothing.
+    let quoted = |text: &str| {
+        let (set, _) = RuleBook::built_in()
+            .rules_for(&HostRef::Local, "codex")
+            .unwrap();
+        let mut screen = Screen::new(TerminalSize::new(200, 50).unwrap());
+        screen.feed(text.as_bytes());
+        matching(&set, &screen).map(|rule| rule.name().to_owned())
+    };
+    assert_eq!(quoted(codex), None);
     let drafted = "  Would you like to run the following command?\r\n  $ ls\r\n  Press enter to confirm or esc to cancel\r\n\r\n› run it\r\n  model low · ~/work";
-    assert_eq!(
-        verdict_on("codex", drafted),
-        ("composer".to_owned(), ScreenReport::Idle)
-    );
+    assert_eq!(quoted(drafted), None);
 }
 
 /// Needs input rules matched while the session replays, in order, with
@@ -459,15 +446,11 @@ fn outcomes(agent: &str) -> Vec<String> {
     let (set, _) = book.rules_for(&HostRef::Local, agent).unwrap();
     let stream = std::fs::read(dir(agent).join("stream.bin")).unwrap();
     let mut screen = Screen::new(TerminalSize::new(200, 50).unwrap());
-    let mut tail = Tail::default();
     let mut seen: Vec<String> = Vec::new();
     for chunk in stream.chunks(256) {
         screen.feed(chunk);
-        screen.tail(MAX_ROWS, &mut tail);
-        let now = match set.evaluate(screen.title(), &tail) {
-            Verdict::Matched(rule) if matches!(rule.report(), ScreenReport::NeedsInput(_)) => {
-                rule.name()
-            }
+        let now = match matching(&set, &screen) {
+            Some(rule) if matches!(rule.report(), Some(ScreenReport::NeedsInput(_))) => rule.name(),
             _ => "-",
         };
         if seen.last().map_or(now != "-", |last| last != now) {
@@ -485,12 +468,16 @@ fn a_replayed_session_needs_input_only_while_a_dialog_is_up() {
     // draws the dialog.
     assert_eq!(
         outcomes("claude-code"),
-        ["folder-trust", "-", "tool-permission", "-"]
+        [
+            "folder-trust",
+            "-",
+            "bash_permission_prompt",
+            // The same dialog, half erased.
+            "legacy_no_prompt_blocker",
+            "-"
+        ]
     );
-    assert_eq!(
-        outcomes("codex"),
-        ["action-required-title", "command-approval", "-"]
-    );
+    assert_eq!(outcomes("codex"), ["osc_title_blocked", "-"]);
 }
 
 #[test]
@@ -505,12 +492,10 @@ fn a_permission_dialog_quoted_in_the_transcript_is_no_prompt() {
         "❯ what does \"Do you want to proceed?\" mean\r\n● It is the permission dialog.\r\n· Thinking…\r\n  ⏸ manual mode on · esc to interrupt\r\n"
             .as_bytes(),
     );
-    let mut tail = Tail::default();
-    screen.tail(MAX_ROWS, &mut tail);
-    let Verdict::Matched(rule) = set.evaluate("", &tail) else {
+    let Some(rule) = matching(&set, &screen) else {
         panic!("no match");
     };
-    assert_eq!(rule.report(), ScreenReport::Working);
+    assert_eq!(rule.report(), Some(ScreenReport::Working));
 }
 
 /// Spec: evaluation takes under 1 ms on the fixture screens. Covers reading
@@ -520,14 +505,12 @@ fn a_permission_dialog_quoted_in_the_transcript_is_no_prompt() {
 fn evaluation_takes_under_a_millisecond() {
     const RUNS: u32 = 200;
     let book = RuleBook::built_in();
-    let mut tail = Tail::default();
     let mut slowest = (Duration::ZERO, String::new());
     for (fixture, agent, ..) in fixtures() {
         let (set, _) = book.rules_for(&HostRef::Local, agent).unwrap();
         let started = Instant::now();
         for _ in 0..RUNS {
-            fixture.screen.tail(MAX_ROWS, &mut tail);
-            std::hint::black_box(set.evaluate(fixture.screen.title(), &tail));
+            std::hint::black_box(matching(&set, &fixture.screen));
         }
         let each = started.elapsed() / RUNS;
         if each > slowest.0 {

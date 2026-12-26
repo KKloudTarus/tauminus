@@ -47,33 +47,29 @@ fn pane_of(size: TerminalSize, agent: &str) -> Pane {
 }
 
 const SET: &str = r#"
-format = 1
-agent = "demo"
-version = 7
+id = "demo"
+version = "7"
 
-[[rule]]
-name = "ask"
-region = "rows"
-pattern = '^Allow\?$'
-priority = 30
-activity = "needs-input"
+[[rules]]
+id = "ask"
+state = "blocked"
 kind = "permission"
+priority = 30
+line_regex = ['^Allow\?$']
 
-[[rule]]
-name = "busy"
-region = "rows"
-rows = 2
-pattern = 'esc to interrupt'
+[[rules]]
+id = "busy"
+state = "working"
 priority = 20
-activity = "working"
+region = "bottom_non_empty_lines(2)"
+contains = ["esc to interrupt"]
 
-[[rule]]
-name = "ready"
-region = "rows"
-rows = 2
-pattern = '^>'
+[[rules]]
+id = "ready"
+state = "idle"
 priority = 10
-activity = "idle"
+region = "bottom_non_empty_lines(2)"
+line_regex = ['^>']
 "#;
 
 fn rules() -> (Arc<RuleSet>, bool) {
@@ -157,30 +153,23 @@ fn a_codex_counter_tick_keeps_the_first_working_report() {
         .rules_for(&tauminus_domain::HostRef::Local, "codex")
         .unwrap();
     let mut pane = pane_of(size(80, 8), "codex");
-    feed(&mut pane, b"* Working (0s, esc to interrupt)");
-    let Some(PaneSignal::Evidence {
-        rule: Some(first), ..
-    }) = pane.evaluate(Instant::now(), AT, Some(&rules))
-    else {
-        panic!("missing initial working report")
-    };
-    assert_eq!(first.rule, "working");
-    assert_eq!(first.evidence, "* Working (0s, esc to interrupt)");
-    feed(&mut pane, b"\r* Working (1s, esc to interrupt)");
-    assert!(pane.evaluate(Instant::now(), AT, Some(&rules)).is_none());
-    feed(&mut pane, b"\r\x1b[K? for shortcuts");
+    feed(&mut pane, "• Working (0s • esc to interrupt)".as_bytes());
     assert_eq!(
         evaluate(&mut pane, &rules),
-        Some(("shortcuts-hint".into(), ScreenReport::Idle))
+        Some(("screen_working_fallback".into(), ScreenReport::Working))
     );
-    feed(&mut pane, b"\r\x1b[K* Working (2s, esc to interrupt)");
-    let Some(PaneSignal::Evidence {
-        rule: Some(next), ..
-    }) = pane.evaluate(Instant::now(), AT, Some(&rules))
-    else {
-        panic!("missing new working report")
-    };
-    assert_eq!(next.evidence, "* Working (2s, esc to interrupt)");
+    feed(&mut pane, "\r• Working (1s • esc to interrupt)".as_bytes());
+    assert_eq!(evaluate(&mut pane, &rules), None);
+    feed(&mut pane, b"\r\x1b[K\x1b]0;demo\x07");
+    assert_eq!(
+        evaluate(&mut pane, &rules),
+        Some(("osc_title_idle".into(), ScreenReport::Idle))
+    );
+    feed(&mut pane, "• Working (2s • esc to interrupt)".as_bytes());
+    assert_eq!(
+        evaluate(&mut pane, &rules),
+        Some(("screen_working_fallback".into(), ScreenReport::Working))
+    );
 }
 
 #[test]
@@ -200,11 +189,18 @@ fn a_screen_with_no_match_reports_nothing_and_forgets_the_last_outcome() {
 }
 
 #[test]
-fn an_ambiguous_screen_reports_nothing() {
-    let set = SET.replace("priority = 20", "priority = 30");
+fn a_rule_that_only_holds_reports_nothing_and_keeps_the_last_outcome() {
+    let set = format!(
+        "{SET}\n[[rules]]\nid = \"menu\"\nstate = \"unknown\"\nskip_state_update = true\npriority = 40\ncontains = [\"menu\"]\n"
+    );
     let rules = (Arc::new(RuleSet::parse(&set).unwrap()), false);
     let mut pane = pane();
-    feed(&mut pane, b"Allow?\r\nesc to interrupt");
+    feed(&mut pane, b"> ");
+    assert!(evaluate(&mut pane, &rules).is_some());
+    feed(&mut pane, b"\r\nmenu");
+    assert_eq!(evaluate(&mut pane, &rules), None);
+    // The menu closes: the screen says what it said before.
+    feed(&mut pane, b"\r\x1b[K");
     assert_eq!(evaluate(&mut pane, &rules), None);
 }
 
@@ -539,9 +535,8 @@ fn the_rule_ref_names_the_set_and_whether_it_is_an_override() {
         rule,
         RuleRef {
             agent: "demo".into(),
-            version: 7,
+            version: "7".into(),
             rule: "ready".into(),
-            evidence: ">".into(),
             overridden: true
         }
     );

@@ -1195,7 +1195,7 @@ export type AgentEvidenceView = {
 	observedMs: number | null,
 	text: string,
 	rule: string | null,
-	version: number | null,
+	version: string | null,
 };
 
 export type AgentExplanationView = {

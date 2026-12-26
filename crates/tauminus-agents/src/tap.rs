@@ -96,7 +96,7 @@ impl AgentScreens {
         agent: &str,
         src: &str,
     ) -> Result<Change, RuleBookError> {
-        let set = RuleSet::parse(src)?;
+        let set = RuleSet::parse_for(agent, src)?;
         self.edit(|book| book.set_override_with(host, agent, set))
     }
 

@@ -17,7 +17,7 @@ pub(crate) struct AgentEvidenceView {
     observed_ms: f64,
     text: String,
     rule: Option<String>,
-    version: Option<u32>,
+    version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Type)]
@@ -94,9 +94,9 @@ impl AgentEvidenceView {
         Self {
             source: report.source().into(),
             observed_ms,
-            text: rule.map_or_else(|| describe(report), |r| r.evidence.clone()),
+            text: describe(report),
             rule: rule.map(|r| r.rule.clone()),
-            version: rule.map(|r| r.version),
+            version: rule.map(|r| r.version.clone()),
         }
     }
 }
