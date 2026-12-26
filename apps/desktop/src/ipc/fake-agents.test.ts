@@ -241,7 +241,13 @@ it("marks a new result unseen on both devices and clears each for its observed s
   expect(result()).toMatchObject({ resultSerial: "3", unseen: true, phoneUnseen: true });
 });
 
-it.each(["cancelled", "interrupted", "unconfirmed", null] as const)(
+it.each(["interrupted", "unconfirmed"] as const)("marks a %s result unseen", (result) => {
+  const key = agents.openPlain(request);
+  agents.report(key, { activity: "idle", result });
+  expect([...rows.values()][0]).toMatchObject({ result, unseen: true, phoneUnseen: true });
+});
+
+it.each(["cancelled", null] as const)(
   "clears both unseen markers when the current result is %s",
   async (result) => {
     const key = agents.openPlain(request);

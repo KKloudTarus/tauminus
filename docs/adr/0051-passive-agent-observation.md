@@ -32,9 +32,10 @@ wiring, no store and no UI.
 
 Observation is passive (epic constraints 1 to 4): no injection, hooks,
 wrappers, synthetic input or polling at an idle prompt; an observed run
-supports focus and the explanation of its source only, never control,
-grants or automation; no PID, path, argument, environment, transcript or
-message reaches IPC or telemetry, and nothing observed is stored.
+supports focus, a seen mark and the explanation of its source only, never
+control, grants or automation; no PID, path, argument, environment,
+transcript or message reaches IPC or telemetry, and nothing observed is
+stored.
 
 ## Decision
 
@@ -179,8 +180,9 @@ never disagree with the runs.
 
 ### The snapshot and subscription port
 
-`Observations` is the consumer's port, read only: `capability(host)`,
-`detector(session)`, `subscribe()` and `snapshot()`.
+`Observations` is the consumer's port: `capability(host)`,
+`detector(session)`, `subscribe()` and `snapshot()` read, and `seen(id, serial)`
+takes a seen mark, the one thing a consumer writes.
 
 1. Subscribe, then take a snapshot. Its watermark is the number of the last
    change it includes.
@@ -227,6 +229,8 @@ exactly these keys, checked by a serialization test against an allowlist:
 | `cliId` | The catalog id |
 | `activity` | `ActivityView` |
 | `inputKind`, `result`, `source` | As on managed rows, or `null` |
+| `resultSerial` | The turn-end serial, as decimal text |
+| `unseen` | Boolean: a result, not Cancelled, this device has not shown |
 | `stale` | Boolean |
 | `revision` | Number |
 
@@ -254,7 +258,7 @@ publishes removals, then badges, then upserts.
 
 ### Commands
 
-Five desktop commands carry the views (#1047):
+Six desktop commands serve the views (#1047, #1182):
 
 | Command | Returns |
 |---|---|
@@ -263,6 +267,7 @@ Five desktop commands carry the views (#1047):
 | `observed_agents_release(subscription)` | Nothing; ends that subscription |
 | `observed_agents_capability(host)` | `ObserverCapabilityView` for a host, `null` for This computer |
 | `observed_agents_detector(session)` | `PaneDetectorView`, or `null` for a session with no claim |
+| `observed_agent_seen(observationId, serial)` | Nothing; marks the result seen (see Results, seen marks and notices) |
 
 `watch` subscribes before it returns, so a snapshot taken after it misses
 nothing the channel will not send. Each wake of the forwarding task sends
@@ -548,6 +553,25 @@ There is no reader while the run's records hold an OSC 7501 report, and what
 the screen said before goes with the first report. A row the screen set names
 its rule and the rule set's version, and no text of the screen reaches a row,
 IPC or a log. The 3 s without any match that mean Idle are in ADR 0037.
+
+### Results, seen marks and notices (#1182)
+
+A run counts its turn ends in a **result serial**, the status machine's, and
+keeps the serial this device last showed, its **seen mark**. `seen(id, serial)`
+takes only the serial on show: an older or a later one changes nothing. Both
+are part of what makes a row differ from the one published, so a change of the
+mark alone reaches the view. Both stay with the run through a rebind. Seen
+marks live in memory only, so after a restart of the app a held terminal's
+painted `done` is a new result, told once.
+
+A run reads as a managed agent does: one table of spec 9.2 gives its word, and
+it counts in the attention count. It also notifies as one (spec 17): Needs
+input and Failed at once, Done after 1.5 s if still unseen, with one gate, the
+same cooldowns and the same settings. The gate names a run by its pane's
+session, which the view reports for the selected pane, so a run found in the
+pane the user looks at raises nothing. Runs read in a new snapshot, at the
+start or after a gap, raise nothing. A click on a notice focuses the run's
+pane while that observation id still holds it, and otherwise nothing.
 
 ### WSL
 

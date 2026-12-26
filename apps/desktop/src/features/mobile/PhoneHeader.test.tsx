@@ -40,6 +40,28 @@ function agent(
   };
 }
 
+/** A run found in a terminal, as the views get it. */
+const found = (activity: "needsInput" | "working") => ({
+  row: {
+    observationId: activity,
+    sessionId: "1",
+    generation: 1,
+    cliId: "codex",
+    activity,
+    inputKind: null,
+    result: null,
+    resultSerial: "0",
+    unseen: false,
+    source: null,
+    rule: null,
+    stale: false,
+    revision: 1,
+  },
+  tabId: "t1",
+  pane: activity,
+  live: true,
+});
+
 afterEach(() => {
   document.documentElement.removeAttribute("data-motion");
 });
@@ -74,7 +96,7 @@ describe("Phone screen headers", () => {
 
   it("uses the list's actual groups, including failed idle agents", async () => {
     const groups = groupRows([
-      agent("a", "idle", "failed"),
+      { ...agent("a", "idle", "failed"), unseen: true },
       agent("b", "needsInput", null),
       agent("c", "working", null),
     ]);
@@ -85,6 +107,18 @@ describe("Phone screen headers", () => {
       <PhoneHeader screen="Agents" groups={groupRows([agent("c", "idle", null)])} />,
     );
     expect(view.getByText("1 running").query()).toBeNull();
+  });
+
+  it("counts the runs found in terminals with the list's rows", async () => {
+    const view = await render(
+      <PhoneHeader
+        screen="Agents"
+        groups={groupRows([agent("a", "needsInput", null)])}
+        observed={[found("needsInput"), found("working")]}
+      />,
+    );
+    await expect.element(view.getByText("2 need attention")).toBeVisible();
+    await expect.element(view.getByText("1 running")).toBeVisible();
   });
 
   it("collapses on the frame main and preserves the scroll range of a short list", async ({

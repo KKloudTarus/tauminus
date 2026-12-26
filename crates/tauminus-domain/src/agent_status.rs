@@ -662,13 +662,9 @@ impl AgentState {
         self.result_serial
     }
 
-    /// Whether the result is Completed or Failed and newer than the serial
-    /// this device last showed (spec 2.2-R4). Seen marks stay per device.
+    /// [`result_unseen`] for this status. Seen marks stay per device.
     pub fn is_unseen(&self, seen_serial: u64) -> bool {
-        matches!(
-            self.view.result,
-            Some(TurnResult::Completed | TurnResult::Failed)
-        ) && self.result_serial > seen_serial
+        result_unseen(self.view.result, self.result_serial, seen_serial)
     }
 
     /// The source of the latest report that changed or confirmed the status;
@@ -1128,6 +1124,12 @@ enum Stale {
     Connection,
     /// A number was skipped in this source, for example the hook journal.
     Gap(Source),
+}
+
+/// Whether the device that last showed serial `seen` has not seen `result`,
+/// numbered `serial`.
+pub fn result_unseen(result: Option<TurnResult>, serial: u64, seen: u64) -> bool {
+    result.is_some_and(|result| result != TurnResult::Cancelled) && serial > seen
 }
 
 /// `state.apply(evidence)`.

@@ -104,6 +104,8 @@ function row(sessionId: string, cliId: string, generation = 1, n = 1): ObservedA
     activity: "unknown",
     inputKind: null,
     result: null,
+    resultSerial: "0",
+    unseen: false,
     source: null,
     rule: null,
     stale: false,

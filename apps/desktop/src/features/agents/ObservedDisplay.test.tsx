@@ -13,6 +13,7 @@ import { fakeSessions } from "@/ipc/fake.ts";
 import { fakeAgents } from "@/ipc/fake-agents.ts";
 import type { AgentsClient } from "@/ipc/agents.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
+import { FakeLifecycle } from "@/ipc/fake-lifecycle.ts";
 import { FakeObservedAgents } from "@/ipc/fake-observed-agents.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import type { ObservedAgentView } from "@/ipc/observed-agents.ts";
@@ -39,6 +40,8 @@ function observed(patch: Partial<ObservedAgentView> & { sessionId: string }): Ob
     activity: "unknown",
     inputKind: null,
     result: null,
+    resultSerial: "0",
+    unseen: false,
     source: null,
     rule: null,
     stale: false,
@@ -47,13 +50,14 @@ function observed(patch: Partial<ObservedAgentView> & { sessionId: string }): Ob
   };
 }
 
-async function boot(agentSessions: AgentsClient = fakeAgents) {
+async function boot(agentSessions: AgentsClient = fakeAgents, lifecycle?: FakeLifecycle) {
   const shell = new Workbench({
     sessions: fakeSessions,
     hosts: fakeHosts(),
     vault: fakeVault(),
     agentSessions,
     observedAgents: source,
+    ...(lifecycle ? { lifecycle } : {}),
     userAgent: "test",
     storage: undefined,
     root: document.documentElement,
@@ -308,7 +312,7 @@ it("silences stale attention and clears indicators on removal and replacement", 
   shell.workspace.focusPane(paneIds(tab.root)[0]!);
   source.put(observed({ sessionId: b!, activity: "needsInput", stale: true }));
   const row = agents().getByRole("button", { name: /found in terminal/ });
-  await expect.element(row).toHaveAccessibleName(/Needs input\. Last known$/);
+  await expect.element(row).toHaveAccessibleName(/Unknown\. Last known$/);
   // Stale: grouped as Unknown, and no way to it from the tab as attention.
   await expect.element(agents().getByRole("heading", { name: "Unknown (1)" })).toBeVisible();
   expect(page.getByRole("button", { name: /^Go to / }).elements()).toHaveLength(0);
@@ -435,4 +439,49 @@ it("names the screen rule and its version in Session info, and no text of the sc
   source.put(observed({ sessionId: first!, source: "osc7501", revision: 2 }));
   await vi.waitFor(() => expect(field("Source")).toBe("OSC 7501"));
   expect(field("Matched rule")).toBeUndefined();
+});
+
+it("marks a found run's result seen once its pane is on show, and not before", async () => {
+  const shell = await boot();
+  shell.workspace.newTab(HOME_TERMINAL);
+  shell.workspace.newTab(HOME_TERMINAL);
+  const [behind, front] = await sessions(shell, 2);
+  const seen = vi.spyOn(source, "seen");
+  const done = { activity: "idle", result: "completed", resultSerial: "1", unseen: true } as const;
+  source.put(observed({ sessionId: behind!, ...done }));
+  const row = agents().getByRole("button", { name: /found in terminal/ });
+  await expect.element(row).toHaveAccessibleName(/\. Done$/);
+  await expect.element(agents().getByRole("heading", { name: "Done (1)" })).toBeVisible();
+  expect(seen).not.toHaveBeenCalled();
+
+  await row.click();
+  await expect.element(row).toHaveAccessibleName(/\. Idle$/);
+  expect(seen.mock.calls).toEqual([[`o${behind}`, "1"]]);
+
+  // A result that ends in the pane on show is seen at once.
+  source.put(observed({ sessionId: behind!, ...done, resultSerial: "2", revision: 3 }));
+  await expect.element(row).toHaveAccessibleName(/\. Idle$/);
+  expect(seen.mock.calls.at(-1)).toEqual([`o${behind}`, "2"]);
+  expect(front).not.toBe(behind);
+});
+
+it("focuses the pane of a found run's notice, and nothing once the run is replaced", async () => {
+  const lifecycle = new FakeLifecycle();
+  const shell = await boot(fakeAgents, lifecycle);
+  shell.workspace.newTab(HOME_TERMINAL);
+  shell.workspace.newTab(HOME_TERMINAL);
+  const [behind] = await sessions(shell, 2);
+  const front = shell.workspace.activeTab!.id;
+  const toasts: string[] = [];
+  shell.onToast((message) => toasts.push(message));
+  source.put(observed({ sessionId: behind!, observationId: "o9", generation: 2 }));
+  await expect.element(observedRows()).toBeVisible();
+
+  lifecycle.openObservedNotice("o8", 2);
+  lifecycle.openObservedNotice("o9", 3);
+  expect(shell.workspace.activeTab?.id).toBe(front);
+  expect(toasts).toEqual([]);
+
+  lifecycle.openObservedNotice("o9", 2);
+  expect(shell.workspace.activeTab?.id).not.toBe(front);
 });

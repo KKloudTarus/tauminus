@@ -26,7 +26,7 @@
 //! Rows are ephemeral and never stored.
 //!
 //! An observation id is not a managed agent key and grants nothing: a run
-//! supports focus and the explanation of its source only (ADR 0051).
+//! supports focus, a seen mark and the explanation of its source only (ADR 0051).
 //!
 //! # Generations
 //!
@@ -129,6 +129,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use tauminus_domain::agent_status::{
     Activity, AgentState, Evidence, InputKind, ScreenReport, Source, Stamp, TurnResult,
+    result_unseen,
 };
 use tauminus_domain::osc_status::{StatusReport, StatusState};
 use tauminus_domain::{HostRef, SessionId};
@@ -195,6 +196,11 @@ pub struct PaneAttach {
 pub struct ObservationId(u64);
 
 impl ObservationId {
+    /// The id the view names back; a number no run has names nothing.
+    pub const fn new(id: u64) -> Self {
+        Self(id)
+    }
+
     pub const fn get(self) -> u64 {
         self.0
     }
@@ -207,6 +213,9 @@ pub struct RunStatus {
     pub activity: Activity,
     pub input_kind: Option<InputKind>,
     pub result: Option<TurnResult>,
+    /// Counts the turn ends that changed the status, as
+    /// [`AgentState::result_serial`].
+    pub result_serial: u64,
     pub source: Option<Source>,
     /// The screen rule behind a [`Source::Screen`] status.
     pub rule: Option<RuleRef>,
@@ -223,6 +232,7 @@ impl RunStatus {
             activity: Activity::Unknown,
             input_kind: None,
             result: None,
+            result_serial: 0,
             source: None,
             rule: None,
             stale: false,
@@ -237,7 +247,20 @@ pub struct Observation {
     pub session: SessionId,
     pub generation: RunGeneration,
     pub status: RunStatus,
+    /// The result serial this device last showed.
+    pub seen_serial: u64,
     pub revision: u64,
+}
+
+impl Observation {
+    /// Whether this device has not seen the run's result.
+    pub fn unseen(&self) -> bool {
+        result_unseen(
+            self.status.result,
+            self.status.result_serial,
+            self.seen_serial,
+        )
+    }
 }
 
 /// One numbered change.
@@ -308,9 +331,9 @@ impl ObservationStream {
     }
 }
 
-/// The application port the desktop's IPC and store read (ADR 0051): read
-/// only. [`ObservationHub`] implements it; the producer (#1046) drives the
-/// hub through its own methods.
+/// The application port the desktop's IPC and store read (ADR 0051). The one
+/// thing a consumer writes is a seen mark. [`ObservationHub`] implements it;
+/// the producer (#1046) drives the hub through its own methods.
 pub trait Observations: Send + Sync + 'static {
     /// Whether runs on `host` can be observed at all. Never a row.
     fn capability(&self, host: &HostRef) -> ObserverCapability;
@@ -328,6 +351,10 @@ pub trait Observations: Send + Sync + 'static {
     fn subscribe(&self) -> ObservationStream;
 
     fn snapshot(&self) -> ObservationSnapshot;
+
+    /// This device showed the result numbered `serial` of run `id`; see
+    /// [`Batch::seen`].
+    fn seen(&self, id: ObservationId, serial: u64) -> Option<SessionId>;
 }
 
 /// A shared hub is read the same way.
@@ -346,6 +373,10 @@ impl<T: Observations + ?Sized> Observations for std::sync::Arc<T> {
 
     fn snapshot(&self) -> ObservationSnapshot {
         (**self).snapshot()
+    }
+
+    fn seen(&self, id: ObservationId, serial: u64) -> Option<SessionId> {
+        (**self).seen(id, serial)
     }
 }
 
@@ -418,6 +449,8 @@ struct Run {
     id: ObservationId,
     process: ProcessIdentity,
     status: RunStatus,
+    /// The result serial this device last showed; 0 until it showed one.
+    seen: u64,
     /// The status machine its activity evidence went through; `None` until
     /// the first report.
     state: Option<AgentState>,
@@ -612,6 +645,10 @@ impl Observations for ObservationHub {
         self.lock().recorded(session)
     }
 
+    fn seen(&self, id: ObservationId, serial: u64) -> Option<SessionId> {
+        self.batch(|batch| batch.seen(id, serial))
+    }
+
     fn subscribe(&self) -> ObservationStream {
         // Under the lock, so the subscription and a later snapshot agree.
         let _state = self.lock();
@@ -691,6 +728,7 @@ impl Batch<'_> {
                     id,
                     process,
                     status,
+                    seen: 0,
                     state: None,
                 });
                 state.runs.insert(id, session);
@@ -778,6 +816,7 @@ impl Batch<'_> {
             activity: next.activity(),
             input_kind: next.input_kind(),
             result: next.result(),
+            result_serial: next.result_serial(),
             source: next.source(),
             rule: None,
             ..run.status.clone()
@@ -831,6 +870,22 @@ impl Batch<'_> {
         run.status = status;
         self.touched.insert(run.id);
         Ok(true)
+    }
+
+    /// This device showed the result numbered `serial` of run `id`. Only the
+    /// serial on show counts: an older or a later one changes nothing.
+    /// Returns the run's session when the mark holds.
+    pub fn seen(&mut self, id: ObservationId, serial: u64) -> Option<SessionId> {
+        let session = *self.state.runs.get(&id)?;
+        let run = self.state.panes.get_mut(&session)?.run.as_mut()?;
+        if run.status.result_serial != serial {
+            return None;
+        }
+        if run.seen != serial {
+            run.seen = serial;
+            self.touched.insert(id);
+        }
+        Some(session)
     }
 
     /// Changes of the run's OSC 7501 records were lost before the next one:
@@ -1100,6 +1155,7 @@ fn publish(
                     old.session == pane.binding.session
                         && old.generation == pane.generation
                         && old.status == run.status
+                        && old.seen_serial == run.seen
                 });
                 if !unchanged {
                     upserts.push(Observation {
@@ -1107,6 +1163,7 @@ fn publish(
                         session: pane.binding.session,
                         generation: pane.generation,
                         status: run.status.clone(),
+                        seen_serial: run.seen,
                         revision: old.map_or(1, |old| old.revision + 1),
                     });
                 }

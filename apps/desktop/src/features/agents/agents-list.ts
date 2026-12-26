@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// The Agents list model: the fixed groups of spec 9.2, the words a row's
-// status icon carries, and the order inside a group. Pure, with no UI, so
-// the sidebar, the rail flyout and the mobile view share it.
+// The Agents list model: the fixed groups of spec 9.2, the one table of what
+// a status looks like, and the order inside a group. Pure, with no UI, so the
+// sidebar, the rail flyout, the tabs and the mobile view share it.
 
 import { type AgentRowView, agentKeyId } from "@/ipc/agents.ts";
 
 /** The groups of the Agents list, in the order they show (spec 9.2-R2). */
-export type AgentGroupId = "attention" | "progress" | "completed" | "idle" | "unknown";
+type AgentGroupId = "attention" | "done" | "working" | "idle" | "unknown";
 
 /** One group's heading and the colour token its heading uses (9.2-R3). */
 interface AgentGroup {
@@ -19,44 +19,28 @@ interface AgentGroup {
 }
 
 /**
- * Every group, in the order they show. A session sits in the first one it
- * matches (9.2-R2); empty groups are hidden by {@link groupRows}.
+ * Every group, in the order they show. A session sits in the group
+ * {@link displayStatus} names (9.2-R2); empty groups are hidden by {@link groupRows}.
  */
 export const AGENT_GROUPS: readonly AgentGroup[] = [
-  { id: "attention", heading: "Need attention", colourToken: "--tm-status-attention" },
-  { id: "progress", heading: "In progress", colourToken: "--tm-status-progress" },
-  { id: "completed", heading: "Completed", colourToken: "--tm-status-completed" },
+  { id: "attention", heading: "Needs input", colourToken: "--tm-status-attention" },
+  { id: "done", heading: "Done", colourToken: "--tm-status-done" },
+  { id: "working", heading: "Working", colourToken: "--tm-status-working" },
   { id: "idle", heading: "Idle", colourToken: "--tm-status-idle" },
   { id: "unknown", heading: "Unknown", colourToken: "--tm-status-unknown" },
 ];
 
 /** A backend row with the requesting device's pending cancel, when present. */
 export type ListedAgent = AgentRowView & { readonly cancelling?: true };
-type Status = Pick<ListedAgent, "activity" | "result" | "cancelling">;
 
-type Result = AgentRowView["result"];
-type ActivityRow = Pick<AgentRowView, "activity">;
+/** What the table reads of a run, started from the app or found in a terminal. */
+export type StatusRow = Pick<
+  ListedAgent,
+  "activity" | "result" | "unseen" | "stale" | "inputKind" | "cancelling"
+> & { readonly cli?: string | null; readonly cliId?: string };
 
-/** The group implied by activity alone, before results and the local pending cancel. */
-function activityGroup(activity: AgentRowView["activity"]): Exclude<AgentGroupId, "completed"> {
-  switch (activity) {
-    case "starting":
-    case "working":
-      return "progress";
-    case "needsInput":
-      return "attention";
-    case "idle":
-    case "unknown":
-      return activity;
-    default: {
-      const unreachable: never = activity;
-      return unreachable;
-    }
-  }
-}
-
-export function isInProgress(row: ActivityRow): boolean {
-  return activityGroup(row.activity) === "progress";
+export function isInProgress(row: Pick<AgentRowView, "activity">): boolean {
+  return row.activity === "starting" || row.activity === "working";
 }
 
 /** Matches AgentState::can_cancel while retaining the reason the UI displays. */
@@ -78,77 +62,65 @@ export function cancelRefusal(
   }
 }
 
-/** Every exact word a row's status icon can carry (9.2-R5). */
-export type StatusWord =
-  | "Needs input"
-  | "Starting"
-  | "Working"
-  | "Cancelling…"
-  | "Unknown"
-  | "Completed"
-  | "Failed"
-  | "Cancelled"
-  | "Interrupted"
-  | "Unconfirmed"
-  | "No result";
+/** Every word a status can carry (9.2-R5). */
+export type StatusWord = "Needs input" | "Failed" | "Done" | "Working" | "Idle" | "Unknown";
 
-/**
- * The group `row` shows in: the first of {@link AGENT_GROUPS} it matches.
- * Needs input, or a last result of Failed or Interrupted, comes first;
- * then Starting or Working; then an Idle row by its result. Unknown never
- * falls under Idle. O(1).
- */
-export function groupOf(row: Status): AgentGroupId {
-  const { result } = row;
-  if (row.activity === "needsInput" || result === "failed" || result === "interrupted")
-    return "attention";
-  if (row.cancelling) return "progress";
-  const group = activityGroup(row.activity);
-  if (group === "idle" && (result === "completed" || result === "cancelled")) return "completed";
-  return group;
+/** What a status looks like everywhere: its group and colour, its word and its tooltip. */
+interface DisplayStatus {
+  readonly group: AgentGroupId;
+  readonly word: StatusWord;
+  readonly tip: string;
 }
 
-/** The exact word a row shows for its current activity (9.2-R5). */
-const ACTIVITY_WORD: Record<Exclude<AgentRowView["activity"], "idle">, StatusWord> = {
-  needsInput: "Needs input",
-  starting: "Starting",
-  working: "Working",
-  unknown: "Unknown",
-};
+/** The CLIs whose status a report or a rule gives; the others have none. */
+const CLIS_WITH_STATUS = new Set(["claude-code", "codex", "opencode"]);
 
-/** The exact word an Idle row shows for its last result (9.2-R5). */
-const IDLE_WORD: Record<NonNullable<Result>, StatusWord> = {
-  completed: "Completed",
-  failed: "Failed",
-  cancelled: "Cancelled",
-  interrupted: "Interrupted",
-  unconfirmed: "Unconfirmed",
+const UNSEEN_RESULT: Partial<Record<NonNullable<AgentRowView["result"]>, DisplayStatus>> = {
+  failed: { group: "attention", word: "Failed", tip: "Failed" },
+  interrupted: { group: "attention", word: "Failed", tip: "Stopped unexpectedly" },
+  completed: { group: "done", word: "Done", tip: "Completed" },
+  unconfirmed: { group: "done", word: "Done", tip: "Finished. The CLI did not report a result" },
 };
 
 /**
- * The exact status word of `row`, for its icon's accessible name and
- * tooltip (9.2-R5). The current activity wins; an Idle row shows its last
- * result, or "No result" when there is none. A pending cancel takes precedence.
+ * The status table of spec 9.2: the first matching row wins. Nothing else
+ * decides what a status looks like. O(1).
  */
-export function statusWord(row: Status): StatusWord {
-  if (row.cancelling) return "Cancelling…";
-  if (row.activity === "idle") {
-    return row.result === null ? "No result" : IDLE_WORD[row.result];
+export function displayStatus(row: StatusRow): DisplayStatus {
+  const { activity } = row;
+  if (activity === "needsInput") {
+    if (row.stale) return { group: "unknown", word: "Unknown", tip: "Needs input (last known)" };
+    const kind = inputKindText(row.inputKind);
+    const tip = kind === null ? "Needs input" : `Needs input: ${kind}`;
+    return { group: "attention", word: "Needs input", tip };
   }
-  return ACTIVITY_WORD[row.activity];
+  if (row.cancelling) return { group: "working", word: "Working", tip: "Cancelling…" };
+  if (activity === "starting" || activity === "working") {
+    const tip = activity === "starting" ? "Starting" : "Working";
+    return { group: "working", word: "Working", tip };
+  }
+  // `unseen` is never set for a cancel, or without a result.
+  const unseen = row.unseen && row.result !== null ? UNSEEN_RESULT[row.result] : undefined;
+  if (unseen) return unseen;
+  if (activity === "idle") return { group: "idle", word: "Idle", tip: "Idle" };
+  const cli = row.cliId ?? row.cli;
+  const tip =
+    cli === undefined || (cli !== null && CLIS_WITH_STATUS.has(cli))
+      ? "No status report yet"
+      : "No status rules for this CLI";
+  return { group: "unknown", word: "Unknown", tip };
 }
 
-/** The exact activity and last result for the row's tooltip and accessible name. */
-export function statusLabel(
-  row: Pick<ListedAgent, "activity" | "result" | "inputKind" | "cancelling">,
-): string {
-  const word = statusWord(row);
-  if (row.cancelling) return word;
-  const input = waitingForInput(row) ? inputKindText(row.inputKind) : null;
-  const activity = input === null ? word : `${word}: ${input}`;
-  return row.activity !== "idle" && row.result !== null
-    ? `${activity}, last result ${IDLE_WORD[row.result]}`
-    : activity;
+/** A row's status in its accessible name: the word, with what waits or cancels. */
+export function statusLabel(row: StatusRow): string {
+  const { word, tip } = displayStatus(row);
+  return word === "Needs input" || row.cancelling ? tip : word;
+}
+
+/** A status mark's accessible name: always the word, then what its tooltip adds. */
+export function statusName(row: StatusRow): string {
+  const { word, tip } = displayStatus(row);
+  return tip.startsWith(word) ? tip : `${word}. ${tip}`;
 }
 
 const INPUT_KIND_TEXT: Record<NonNullable<AgentRowView["inputKind"]>, string> = {
@@ -209,12 +181,12 @@ function compareRows(a: AgentRowView, b: AgentRowView): number {
 export function groupRows(rows: readonly ListedAgent[]): AgentGroupRows[] {
   const byGroup: Record<AgentGroupId, ListedAgent[]> = {
     attention: [],
-    progress: [],
-    completed: [],
+    done: [],
+    working: [],
     idle: [],
     unknown: [],
   };
-  for (const row of rows.toSorted(compareRows)) byGroup[groupOf(row)].push(row);
+  for (const row of rows.toSorted(compareRows)) byGroup[displayStatus(row).group].push(row);
   return AGENT_GROUPS.flatMap((group) => {
     const members = byGroup[group.id];
     return members.length === 0 ? [] : [{ ...group, rows: members }];
@@ -238,11 +210,6 @@ export function groupByHost(rows: readonly ListedAgent[], label: (host: string |
   }));
 }
 
-/** Only sessions whose current status is Needs input enter the shared count and list. */
-export function waitingForInput(row: ActivityRow): boolean {
-  return activityGroup(row.activity) === "attention";
-}
-
 /** The host gave the text its own time; otherwise use the status transition. */
 export function questionTime(row: ListedAgent): number | null {
   const time = row.askedMs ?? row.changedMs;
@@ -251,19 +218,14 @@ export function questionTime(row: ListedAgent): number | null {
 }
 
 /** Missing times sort last. Equal times retain their order in the snapshot. */
-export function inputRows(rows: readonly ListedAgent[]): ListedAgent[] {
+export function attentionRows(rows: readonly ListedAgent[]): ListedAgent[] {
   return rows
-    .filter(waitingForInput)
+    .filter((row) => displayStatus(row).group === "attention")
     .toSorted((a, b) => (questionTime(a) ?? Infinity) - (questionTime(b) ?? Infinity));
 }
 
-/** The Needs input count in words, the same wherever it is shown or read out. */
-export function inputCountLabel(count: number): string {
-  if (count === 0) return "Nothing needs input";
-  return `${count} ${count === 1 ? "needs" : "need"} input`;
-}
-
-/** The number the rail badge shows: sessions waiting for input (7.4-R6). O(n). */
-export function needsInputCount(rows: readonly ListedAgent[]): number {
-  return rows.filter(waitingForInput).length;
+/** How many agents need attention, in words, the same wherever it is shown or read out. */
+export function attentionCountLabel(count: number): string {
+  if (count === 0) return "Nothing needs attention";
+  return `${count} ${count === 1 ? "needs" : "need"} attention`;
 }

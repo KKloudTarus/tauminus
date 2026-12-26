@@ -169,6 +169,10 @@ export class FakeLifecycle implements LifecycleClient {
     this.#emit({ kind: "agentNoticeOpened", key });
   }
 
+  openObservedNotice(observationId: string, generation: number): void {
+    this.#emit({ kind: "observedNoticeOpened", observationId, generation });
+  }
+
   #emit(event: LifecycleEvent): void {
     for (const listener of this.#listeners) listener(event);
   }

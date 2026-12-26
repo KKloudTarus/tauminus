@@ -1,6 +1,6 @@
 # ADR 0037: Agent status from evidence
 
-- Status: accepted, amended 2026-12-04 (`M5-04`: the status hook is a mode of the guard helper, and the journal reader's stream), amended 2026-11-30 (two layers, OSC 7501, screen rules), amended 2026-12-01 (herdr-core carries the OSC 7501 kind; a runtime that keeps its sessions keeps its instance), amended 2026-12-02 (spike `M5-01` results: one journal per host with generations, agent keys, Codex hook trust, OSC 7501 per agent and through tmux, Cancelling as a view state), amended 2026-12-11 (guarded hosts are deferred to #814); amended 2026-12-22 by [ADR 0052](0052-remove-tmux-and-herdr.md) (tmux and Herdr sessions are no longer a source of status or identity); amended 2026-12-24 by [ADR 0053](0053-session-holders.md) (a session kept by a holder is known by the id of that holder), amended 2026-12-26 by [#1181](https://github.com/KKloudTarus/tauminus/issues/1181) (the app answers the OSC 7501 query, OSC 7501 moves the activity over a hook, a turn starts at Working), amended 2026-12-26 by [#1183](https://github.com/KKloudTarus/tauminus/issues/1183) (screen rules in herdr's format; Idle from the screen waits 0.3 s; 3 s of silence means Idle for a CLI typed by hand)
+- Status: accepted, amended 2026-12-04 (`M5-04`: the status hook is a mode of the guard helper, and the journal reader's stream), amended 2026-11-30 (two layers, OSC 7501, screen rules), amended 2026-12-01 (herdr-core carries the OSC 7501 kind; a runtime that keeps its sessions keeps its instance), amended 2026-12-02 (spike `M5-01` results: one journal per host with generations, agent keys, Codex hook trust, OSC 7501 per agent and through tmux, Cancelling as a view state), amended 2026-12-11 (guarded hosts are deferred to #814); amended 2026-12-22 by [ADR 0052](0052-remove-tmux-and-herdr.md) (tmux and Herdr sessions are no longer a source of status or identity); amended 2026-12-24 by [ADR 0053](0053-session-holders.md) (a session kept by a holder is known by the id of that holder), amended 2026-12-26 by [#1181](https://github.com/KKloudTarus/tauminus/issues/1181) (the app answers the OSC 7501 query, OSC 7501 moves the activity over a hook, a turn starts at Working), amended 2026-12-26 by [#1182](https://github.com/KKloudTarus/tauminus/issues/1182) (every result but Cancelled is unseen), amended 2026-12-26 by [#1183](https://github.com/KKloudTarus/tauminus/issues/1183) (screen rules in herdr's format; Idle from the screen waits 0.3 s; 3 s of silence means Idle for a CLI typed by hand)
 - Date: 2026-11-30
 
 ## Context
@@ -44,8 +44,9 @@ A session always carries two independent values, plus metadata:
   - Interrupted means the agent stopped or died without anyone asking.
   - Cancelled follows only a confirmation; when none comes, the view returns
     to the evidenced activity with the reason (amended 2026-12-02 below).
-- **Unseen:** Completed and Failed stay marked unseen until the user opens the
-  session, counted per device.
+- **Unseen:** every result but Cancelled stays unseen until the user looks at
+  the session, counted per device (amended 2026-12-26 by #1182, which also
+  gives the words and groups of the list in spec 9.2).
 - **Changed at**, **confirmed at**, and **source** track the last change and
   the latest accepted report of the current status. Repeated reports update
   confirmation time, which the Agents list shows.

@@ -43,7 +43,11 @@ function AgentsHeader({ shell }: { shell: Workbench }) {
     shell.agentSessions?.getSnapshot(),
   );
   const groups = state?.loaded && state.error === undefined ? state.groups : undefined;
-  return <PhoneHeader screen="Agents" groups={groups} />;
+  const { runs } = useSyncExternalStore(
+    shell.observedRuns.subscribe,
+    shell.observedRuns.getSnapshot,
+  );
+  return <PhoneHeader screen="Agents" groups={groups} observed={runs} />;
 }
 
 export function PhoneScreenHeader({

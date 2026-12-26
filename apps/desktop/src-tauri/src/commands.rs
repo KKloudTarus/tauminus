@@ -116,6 +116,10 @@ pub(crate) async fn session_open<R: tauri::Runtime>(
     })
     .await
     .map_err(|e| CommandError::new(ErrorCode::Internal, e.to_string()))??;
+    // A run found in this terminal is told under its project (#1182).
+    if let Some(notices) = app.try_state::<crate::notices::agents::AgentNotices>() {
+        notices.opened_in(id, project);
+    }
     Ok(id.into())
 }
 

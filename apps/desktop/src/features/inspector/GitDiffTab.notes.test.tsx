@@ -1625,7 +1625,7 @@ describe("GitDiffTab diff line notes", () => {
     await expect.element(targetInfo.getByText("app", { exact: true })).toBeVisible();
     await expect
       .element(dialog.getByRole("button", { name: "Target session" }))
-      .toHaveTextContent("Claude Code (No result)");
+      .toHaveTextContent("Claude Code (Idle)");
     expect(harness.writesBySession.get(controller.sessionId!)).toEqual([]);
 
     // Confirming delivers in ONE bracketed paste with NO trailing \r or \n, and clears project notes.
@@ -1951,7 +1951,8 @@ describe("GitDiffTab diff line notes", () => {
     const options = [...document.querySelectorAll('[role="option"]')].map(
       (option) => option.textContent ?? "",
     );
-    expect(options).toEqual(["App Claude (Failed)"]);
+    // The agent's pane is on show, so its failure is seen at once.
+    expect(options).toEqual(["App Claude (Idle)"]);
   });
 
   it("sends notes from the active diff to a background pane on a production host once (AC #7)", async () => {

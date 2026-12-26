@@ -25,7 +25,6 @@ import {
   AgentMark,
   AsksInput,
   Check,
-  Dot,
   Layers,
   Server,
   Info,
@@ -49,16 +48,16 @@ import type { ProjectsSnapshot } from "@/features/hosts/projects-store.ts";
 
 import {
   AGENT_GROUPS,
+  attentionCountLabel,
   cliName,
+  displayStatus,
   groupByHost,
-  inputCountLabel,
   inputKindText,
   type ListedAgent,
   statusLabel,
-  waitingForInput,
 } from "./agents-list.ts";
 import { AgentStatusIcon } from "./AgentStatusIcon.tsx";
-import { type ObservedRun, type RunTarget, observedGroup } from "./live-runs.ts";
+import { type ObservedRun, type RunTarget, attentionCount } from "./live-runs.ts";
 import { activateRun } from "./run-activation.ts";
 import { ObservedAgentRow } from "./ObservedAgentRow.tsx";
 import { RegionHead } from "@/features/sidebar/RegionHead.tsx";
@@ -103,6 +102,24 @@ export function keyShare(share: number, key: string): number | undefined {
 export function dragShare(y: number, height: number): number {
   if (height <= 0) return AGENTS_DEFAULT;
   return clampShare(((height - y) / height) * 100);
+}
+
+const noSubscribe = () => () => {};
+
+/**
+ * The number every surface shows: managed and observed agents that need
+ * attention. O(n) for n agents.
+ */
+export function useAttentionCount(shell: Workbench): number {
+  const rows = useSyncExternalStore(
+    shell.agentSessions?.subscribe ?? noSubscribe,
+    () => shell.agentSessions?.getSnapshot().rows,
+  );
+  const { runs } = useSyncExternalStore(
+    shell.observedRuns.subscribe,
+    shell.observedRuns.getSnapshot,
+  );
+  return attentionCount(rows ?? [], runs);
 }
 
 /** A short relative form of `changedMs` against `now`, or `""` without one. O(1). */
@@ -248,7 +265,7 @@ const AgentRow = memo(function AgentRow({
   const subtitle = project && labels.sharedProject(project) ? place : (project ?? host);
   const cli = cliName(row.cli);
   const detail = `${cli} \u00b7 ${host}`;
-  const kind = !row.cancelling && waitingForInput(row) ? inputKindText(row.inputKind) : null;
+  const kind = displayStatus(row).word === "Needs input" ? inputKindText(row.inputKind) : null;
 
   // The accessible name (9.2): the session, its CLI, its place and host, the
   // status word, and whether it is unseen and last known.
@@ -274,7 +291,7 @@ const AgentRow = memo(function AgentRow({
   if (row.stale) nameParts.push("Last known");
   const accessible = nameParts.join(". ");
 
-  const finished = row.result === "completed" || row.result === "failed";
+  const finished = row.result !== null && row.result !== "cancelled";
   const unavailable = useSyncExternalStore(subscribeTabs, () => cancelReason(shell, row));
   const read: MenuItem = finished
     ? {
@@ -367,17 +384,6 @@ const AgentRow = memo(function AgentRow({
           >
             {session}
           </span>
-          {phone && row.unseen && (
-            <span
-              // oxlint-disable-next-line jsx-a11y/prefer-tag-over-role -- an inline SVG icon has no <img> src; the span carries its accessible name
-              role="img"
-              aria-label="Unseen"
-              data-tip="Unseen"
-              className="inline-flex shrink-0"
-            >
-              <Dot weight="fill" size={8} className="text-status-attention" aria-hidden />
-            </span>
-          )}
         </span>
         {phone ? (
           <span className="truncate text-muted">
@@ -590,7 +596,7 @@ export function AgentsList({
             colourToken: "--tm-muted",
           };
         }
-      : (run) => AGENT_GROUPS.find((group) => group.id === observedGroup(run.row))!,
+      : (run) => AGENT_GROUPS.find((group) => group.id === displayStatus(run.row).group)!,
   );
   const items = groups.flatMap((group) => {
     const heading = (
@@ -687,7 +693,7 @@ export function AgentsList({
 export function AgentsRegion({ store, shell }: { store: AgentsStore; shell: Workbench }) {
   const chrome = useSyncExternalStore(store.subscribeChrome, store.getChrome);
   const { byHost } = chrome;
-  const waiting = useSyncExternalStore(store.subscribe, () => store.getSnapshot().needsInput);
+  const waiting = useAttentionCount(shell);
   // The count shows once the list has loaded; before that it would say 0 for a while.
   const managedCount = useSyncExternalStore(store.subscribe, () => {
     const snapshot = store.getSnapshot();
@@ -718,8 +724,8 @@ export function AgentsRegion({ store, shell }: { store: AgentsStore; shell: Work
           <span
             // oxlint-disable-next-line jsx-a11y/prefer-tag-over-role -- an inline SVG icon has no <img> src; the span carries its accessible name
             role="img"
-            aria-label={inputCountLabel(waiting)}
-            data-tip={inputCountLabel(waiting)}
+            aria-label={attentionCountLabel(waiting)}
+            data-tip={attentionCountLabel(waiting)}
             className={cx(
               "ml-auto inline-flex pl-2 text-status-attention [&_svg]:size-3.5",
               !chrome.collapsed &&

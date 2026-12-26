@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { readFileSync } from "node:fs";
+
 import { describe, expect, it } from "vitest";
 
 import { fakeStartOrder } from "@/ipc/fake-agents.ts";
@@ -8,18 +10,17 @@ import type { AgentRowView } from "@/ipc/agents.ts";
 
 import {
   AGENT_GROUPS,
-  type AgentGroupId,
+  attentionCountLabel,
+  attentionRows,
   cancelRefusal,
-  groupOf,
+  displayStatus,
   groupByHost,
   groupRows,
-  inputCountLabel,
   inputKindText,
   isInProgress,
-  needsInputCount,
+  type StatusRow,
   statusLabel,
-  statusWord,
-  waitingForInput,
+  statusName,
 } from "./agents-list.ts";
 
 const BASE_KEY = { hostId: null, instance: "plain:1" };
@@ -53,64 +54,125 @@ function ids(rows: readonly AgentRowView[]): string[] {
   return rows.map((each) => each.key.runtimeId);
 }
 
-const PAIRS: readonly [AgentRowView["activity"], AgentRowView["result"], AgentGroupId][] = [
-  ["starting", null, "progress"],
-  ["starting", "completed", "progress"],
-  ["starting", "failed", "attention"],
-  ["starting", "cancelled", "progress"],
-  ["starting", "interrupted", "attention"],
-  ["starting", "unconfirmed", "progress"],
-  ["working", null, "progress"],
-  ["working", "completed", "progress"],
-  ["working", "failed", "attention"],
-  ["working", "cancelled", "progress"],
-  ["working", "interrupted", "attention"],
-  ["working", "unconfirmed", "progress"],
-  ["needsInput", null, "attention"],
-  ["needsInput", "completed", "attention"],
-  ["needsInput", "failed", "attention"],
-  ["needsInput", "cancelled", "attention"],
-  ["needsInput", "interrupted", "attention"],
-  ["needsInput", "unconfirmed", "attention"],
-  ["idle", null, "idle"],
-  ["idle", "completed", "completed"],
-  ["idle", "failed", "attention"],
-  ["idle", "cancelled", "completed"],
-  ["idle", "interrupted", "attention"],
-  ["idle", "unconfirmed", "idle"],
-  ["unknown", null, "unknown"],
-  ["unknown", "completed", "unknown"],
-  ["unknown", "failed", "attention"],
-  ["unknown", "cancelled", "unknown"],
-  ["unknown", "interrupted", "attention"],
-  ["unknown", "unconfirmed", "unknown"],
-];
-
-it("classifies current and stale activities for cancellation and the attention panel", () => {
-  for (const [activity, progress, waiting, freshRefusal, staleRefusal] of [
-    ["starting", true, false, undefined, "stale"],
-    ["working", true, false, undefined, "stale"],
-    ["needsInput", false, true, undefined, "stale"],
-    ["idle", false, false, "idle", "idle"],
-    ["unknown", false, false, "unknown", "unknown"],
+it("classifies current and stale activities for cancellation and the running list", () => {
+  for (const [activity, progress, freshRefusal, staleRefusal] of [
+    ["starting", true, undefined, "stale"],
+    ["working", true, undefined, "stale"],
+    ["needsInput", false, undefined, "stale"],
+    ["idle", false, "idle", "idle"],
+    ["unknown", false, "unknown", "unknown"],
   ] as const) {
     expect(isInProgress({ activity })).toBe(progress);
-    expect(waitingForInput({ activity })).toBe(waiting);
     expect(cancelRefusal({ activity, stale: false })).toBe(freshRefusal);
     expect(cancelRefusal({ activity, stale: true })).toBe(staleRefusal);
   }
 });
 
-describe("groupOf", () => {
-  it("puts every activity and result pair in the first matching group", () => {
-    for (const [activity, result, expected] of PAIRS) {
-      expect(groupOf(row("x", { activity, result })), `${activity} with ${result}`).toBe(expected);
-    }
+type Patch = Partial<AgentRowView> & { cancelling?: true };
+
+/** Each row of the table: what it matches, then the group, word and tooltip. */
+const TABLE: readonly [number, Patch, string, string, string][] = [
+  [1, { activity: "needsInput", stale: true }, "unknown", "Unknown", "Needs input (last known)"],
+  [2, { activity: "needsInput" }, "attention", "Needs input", "Needs input"],
+  [
+    2,
+    { activity: "needsInput", inputKind: "permission", cancelling: true },
+    "attention",
+    "Needs input",
+    "Needs input: permission",
+  ],
+  [
+    2,
+    { activity: "needsInput", inputKind: "question", result: "failed", unseen: true },
+    "attention",
+    "Needs input",
+    "Needs input: question",
+  ],
+  [
+    2,
+    { activity: "needsInput", inputKind: "signIn" },
+    "attention",
+    "Needs input",
+    "Needs input: sign-in",
+  ],
+  [3, { activity: "idle", cancelling: true }, "working", "Working", "Cancelling…"],
+  [
+    3,
+    { activity: "working", result: "failed", unseen: true, cancelling: true },
+    "working",
+    "Working",
+    "Cancelling…",
+  ],
+  [4, { activity: "starting", result: "failed", unseen: true }, "working", "Working", "Starting"],
+  [4, { activity: "working", result: "completed", unseen: true }, "working", "Working", "Working"],
+  [5, { result: "failed", unseen: true }, "attention", "Failed", "Failed"],
+  [5, { result: "interrupted", unseen: true }, "attention", "Failed", "Stopped unexpectedly"],
+  [
+    5,
+    { activity: "unknown", result: "interrupted", unseen: true },
+    "attention",
+    "Failed",
+    "Stopped unexpectedly",
+  ],
+  [6, { result: "completed", unseen: true }, "done", "Done", "Completed"],
+  [
+    6,
+    { activity: "unknown", result: "unconfirmed", unseen: true },
+    "done",
+    "Done",
+    "Finished. The CLI did not report a result",
+  ],
+  [7, {}, "idle", "Idle", "Idle"],
+  [7, { result: "completed" }, "idle", "Idle", "Idle"],
+  [7, { result: "failed" }, "idle", "Idle", "Idle"],
+  [7, { result: "interrupted" }, "idle", "Idle", "Idle"],
+  [7, { result: "unconfirmed" }, "idle", "Idle", "Idle"],
+  [7, { result: "cancelled" }, "idle", "Idle", "Idle"],
+  [8, { activity: "unknown" }, "unknown", "Unknown", "No status report yet"],
+  [8, { activity: "unknown", result: "failed" }, "unknown", "Unknown", "No status report yet"],
+];
+
+/** The same run as one found in a terminal: no managed field, its CLI as `cliId`. */
+function observed(patch: Patch): StatusRow {
+  const { activity, result, unseen, stale, inputKind, cli } = row("x", patch);
+  const found: StatusRow = { activity, result, unseen, stale, inputKind, cliId: cli! };
+  return patch.cancelling ? { ...found, cancelling: true } : found;
+}
+
+describe("displayStatus", () => {
+  it.each(TABLE)("row %i: %o", (_, patch, group, word, tip) => {
+    for (const run of [row("x", patch), observed(patch)])
+      expect(displayStatus(run)).toEqual({ group, word, tip });
   });
 
-  it("never shows an Unknown row under Idle", () => {
-    for (const [, result] of PAIRS.filter(([activity]) => activity === "unknown")) {
-      expect(groupOf(row("x", { activity: "unknown", result }))).not.toBe("idle");
+  it("says when no rule reads the CLI", () => {
+    for (const run of [
+      row("x", { activity: "unknown", cli: "gemini-cli" }),
+      row("x", { activity: "unknown", cli: "custom" }),
+      row("x", { activity: "unknown", cli: null }),
+      observed({ activity: "unknown", cli: "hermes" }),
+    ])
+      expect(displayStatus(run).tip).toBe("No status rules for this CLI");
+  });
+
+  it("names a row by its word, and a mark always by the word first", () => {
+    const names: [Patch, string, string][] = [
+      [
+        { activity: "needsInput", inputKind: "question" },
+        "Needs input: question",
+        "Needs input: question",
+      ],
+      [{ activity: "needsInput", stale: true }, "Unknown", "Unknown. Needs input (last known)"],
+      [{ activity: "idle", cancelling: true }, "Cancelling…", "Working. Cancelling…"],
+      [{ activity: "starting" }, "Working", "Working. Starting"],
+      [{ result: "failed", unseen: true }, "Failed", "Failed"],
+      [{ result: "interrupted", unseen: true }, "Failed", "Failed. Stopped unexpectedly"],
+      [{ result: "completed", unseen: true }, "Done", "Done. Completed"],
+      [{ activity: "working", result: "failed" }, "Working", "Working"],
+    ];
+    for (const [patch, label, name] of names) {
+      expect(statusLabel(row("x", patch))).toBe(label);
+      expect(statusName(row("x", patch))).toBe(name);
     }
   });
 });
@@ -118,43 +180,12 @@ describe("groupOf", () => {
 describe("AGENT_GROUPS", () => {
   it("lists the groups in order with their heading and colour token", () => {
     expect(AGENT_GROUPS.map((group) => [group.id, group.heading, group.colourToken])).toEqual([
-      ["attention", "Need attention", "--tm-status-attention"],
-      ["progress", "In progress", "--tm-status-progress"],
-      ["completed", "Completed", "--tm-status-completed"],
+      ["attention", "Needs input", "--tm-status-attention"],
+      ["done", "Done", "--tm-status-done"],
+      ["working", "Working", "--tm-status-working"],
       ["idle", "Idle", "--tm-status-idle"],
       ["unknown", "Unknown", "--tm-status-unknown"],
     ]);
-  });
-});
-
-describe("statusWord", () => {
-  it("explains an attention row whose process exited", () => {
-    const ended = row("x", { activity: "unknown", result: "interrupted" });
-    expect(groupOf(ended)).toBe("attention");
-    expect(statusLabel(ended)).toBe("Unknown, last result Interrupted");
-  });
-
-  it("names the current activity", () => {
-    expect(statusWord(row("x", { activity: "needsInput" }))).toBe("Needs input");
-    expect(statusWord(row("x", { activity: "starting" }))).toBe("Starting");
-    expect(statusWord(row("x", { activity: "working" }))).toBe("Working");
-    expect(statusWord(row("x", { activity: "unknown" }))).toBe("Unknown");
-    // A finished result of an earlier turn does not rename the current one.
-    expect(statusWord(row("x", { activity: "working", result: "failed" }))).toBe("Working");
-  });
-
-  it("names an Idle row by its last result, or No result", () => {
-    const words: readonly [AgentRowView["result"], string][] = [
-      [null, "No result"],
-      ["completed", "Completed"],
-      ["failed", "Failed"],
-      ["cancelled", "Cancelled"],
-      ["interrupted", "Interrupted"],
-      ["unconfirmed", "Unconfirmed"],
-    ];
-    for (const [result, expected] of words) {
-      expect(statusWord(row("x", { result })), `${result}`).toBe(expected);
-    }
   });
 });
 
@@ -168,16 +199,6 @@ describe("inputKindText", () => {
 });
 
 describe("groupRows", () => {
-  it("retains attention when cancellation is still pending", () => {
-    for (const patch of [
-      { activity: "needsInput" },
-      { result: "interrupted" },
-      { result: "failed" },
-    ] as const)
-      expect(groupOf({ ...row("a", patch), cancelling: true })).toBe("attention");
-    expect(groupOf({ ...row("a"), cancelling: true })).toBe("progress");
-  });
-
   it("regroups 15 sessions without changing identity or acknowledging unseen results", () => {
     const rows = [null, "web", "db"].flatMap((hostId) =>
       (["needsInput", "working", "idle", "idle", "unknown"] as const).map((activity, i) =>
@@ -185,13 +206,16 @@ describe("groupRows", () => {
           activity,
           key: { ...BASE_KEY, hostId, runtimeId: String(i) },
           result: i === 2 ? "completed" : null,
+          // The second idle row is seen and stays Idle.
           unseen: i === 2,
         }),
       ),
     );
     const before = groupRows(rows);
     const hosts = groupByHost(rows, () => "same label");
-    expect(before.map((g) => g.rows.length)).toEqual([3, 3, 3, 3, 3]);
+    expect(before.map((g) => [g.id, g.rows.length])).toEqual(
+      ["attention", "done", "working", "idle", "unknown"].map((id) => [id, 3]),
+    );
     expect(hosts.map((g) => g.rows.length)).toEqual([5, 5, 5]);
     expect(new Set(hosts.flatMap((g) => g.rows))).toEqual(new Set(rows));
     expect(hosts.every((g) => g.rows[0]?.unseen)).toBe(true);
@@ -214,9 +238,9 @@ describe("groupRows", () => {
     const d = row("d", { activity: "unknown", startOrder: fakeStartOrder(3) });
 
     const groups = groupRows([d, c, b, a]);
-    expect(groups.map((group) => group.id)).toEqual(["completed", "idle", "unknown"]);
-    expect(ids(groups[0]!.rows)).toEqual(["b", "c"]);
-    expect(ids(groups[1]!.rows)).toEqual(["a"]);
+    expect(groups.map((group) => group.id)).toEqual(["done", "idle", "unknown"]);
+    expect(ids(groups[0]!.rows)).toEqual(["b"]);
+    expect(ids(groups[1]!.rows)).toEqual(["a", "c"]);
     expect(ids(groups[2]!.rows)).toEqual(["d"]);
   });
 
@@ -240,22 +264,56 @@ describe("groupRows", () => {
   });
 });
 
-describe("inputCountLabel", () => {
+describe("attentionCountLabel", () => {
   it("agrees the verb with the count", () => {
-    expect(inputCountLabel(0)).toBe("Nothing needs input");
-    expect(inputCountLabel(1)).toBe("1 needs input");
-    expect(inputCountLabel(2)).toBe("2 need input");
+    expect(attentionCountLabel(0)).toBe("Nothing needs attention");
+    expect(attentionCountLabel(1)).toBe("1 needs attention");
+    expect(attentionCountLabel(2)).toBe("2 need attention");
   });
 });
 
-describe("needsInputCount", () => {
-  it("counts the sessions waiting for input", () => {
+describe("attentionRows", () => {
+  it("lists what needs attention, a failed turn included, oldest first", () => {
     const rows = [
-      row("a", { activity: "needsInput" }),
-      row("b", { activity: "needsInput", inputKind: "permission" }),
+      row("a", { activity: "needsInput", changedMs: 2 }),
+      row("b", { result: "failed", unseen: true, changedMs: 1 }),
       row("c", { activity: "working" }),
-      row("d"),
+      row("d", { activity: "needsInput", stale: true }),
     ];
-    expect(needsInputCount(rows)).toBe(2);
+    expect(ids(attentionRows(rows))).toEqual(["b", "a"]);
+  });
+});
+
+/**
+ * The records three real CLIs sent (`mock/recordings.js` of the status EPIC),
+ * the row each leaves and the word it must read. The observer's test
+ * `the_recorded_cli_sequences_leave_the_listed_rows` holds the rows.
+ */
+interface Sequence {
+  cli: string;
+  name: string;
+  steps: {
+    at: number;
+    note: string;
+    want: string;
+    row: Pick<AgentRowView, "activity" | "inputKind" | "result" | "unseen">;
+  }[];
+}
+
+const SEQUENCES: Sequence[] = JSON.parse(
+  readFileSync(
+    new URL("../../../../../crates/tauminus-app/src/observer/cli-sequences.json", import.meta.url),
+    "utf8",
+  ),
+);
+
+describe.each(SEQUENCES)("the sequence of $name", ({ cli, steps }) => {
+  it("reads the listed word at each step, and Idle once viewed", () => {
+    for (const { at, note, row: shown, want } of steps)
+      expect(displayStatus({ ...shown, cliId: cli, stale: false }).word, `${at}s ${note}`).toBe(
+        want,
+      );
+    const viewed = { ...steps.at(-1)!.row, unseen: false, cliId: cli, stale: false };
+    expect(displayStatus(viewed).word).toBe("Idle");
   });
 });
