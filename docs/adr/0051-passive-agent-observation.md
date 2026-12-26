@@ -520,20 +520,24 @@ macOS runs the Linux rules (`foreground/group.rs`) over its own calls
   against the start time after it is registered. It fires at the exit,
   before the parent reaps. A user event on the same kqueue ends it: a pipe
   could be inherited by a program started at that moment, and the drop would
-  then wait for that program.
+  then wait for that program. A wait that breaks later is no exit: the run
+  turns stale, and the next read that finds it, in front or in the background,
+  asks for a new wait. Linux does the same.
+- **A session that cannot be read** is no exit either. Only a missing record, a
+  zombie or another start time is, on Linux too.
 
 A program in a Homebrew keg or cask is its product when the catalog names
 that formula or cask, the prefix is one Homebrew uses and the file is the
 product's command (`agent_inventory::homebrew_program`): the inventory's
 rule, read for a running program on macOS and Linux alike.
 
-The products whose Linux process proves nothing the catalog accepts have
-none on macOS either: Pi retitles itself, Hermes runs as Python, and a
-binary in a shared folder such as `~/.local/bin` is only a name. Oh My Pi's
-npm package runs under Bun, which the rules do not read. macOS marked some
-of them by name before; an observed pane marks none. The macOS packages of
-the other products the catalog knows on Linux, such as Copilot CLI's and
-Cline's, are not in it yet (#1130).
+Installed another way than with Homebrew, some products are found on Linux and
+not on macOS yet (#1175). Oh My Pi, Goose and Kiro CLI are told there by a file
+they keep open, which the macOS reader does not list. Hermes and Aider were not
+tried in their macOS layout, and the macOS npm packages of Copilot CLI and Cline
+are not in the catalog. Pi retitles itself and is found on neither, nor is Oh My
+Pi's npm package, which runs under Bun. macOS marked some of them by name before;
+an observed pane does not.
 
 A one-shot command counts behind options too (#1154): the options a slot
 lists as taking a value are skipped with it, and one not listed is read with

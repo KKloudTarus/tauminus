@@ -82,7 +82,8 @@ fn the_exit_wait_fires_once_when_the_process_ends() {
     let watch = Procfs
         .watch(
             identity_of(&child),
-            Box::new(move || {
+            Box::new(move |end| {
+                assert_eq!(end, WaitEnd::Exited);
                 count.fetch_add(1, Ordering::SeqCst);
             }),
         )
@@ -103,7 +104,8 @@ fn a_wait_dropped_before_the_exit_never_fires() {
     let watch = Procfs
         .watch(
             identity_of(&child),
-            Box::new(move || {
+            Box::new(move |end| {
+                assert_eq!(end, WaitEnd::Exited);
                 count.fetch_add(1, Ordering::SeqCst);
             }),
         )
@@ -123,7 +125,8 @@ fn waits_dropped_while_their_processes_exit_fire_at_most_once() {
         let watch = Procfs
             .watch(
                 identity_of(&child),
-                Box::new(move || {
+                Box::new(move |end| {
+                    assert_eq!(end, WaitEnd::Exited);
                     count.fetch_add(1, Ordering::SeqCst);
                 }),
             )
@@ -145,7 +148,8 @@ fn fallback(child: &Child, fired: &Arc<AtomicUsize>) -> Box<dyn ExitWatch> {
     watch_with(
         identity_of(child),
         None,
-        Box::new(move || {
+        Box::new(move |end| {
+            assert_eq!(end, WaitEnd::Exited);
             count.fetch_add(1, Ordering::SeqCst);
         }),
     )
@@ -189,6 +193,32 @@ fn without_a_pidfd_a_dropped_wait_never_fires_and_a_live_one_waits() {
     assert!(!eventually(|| fired.load(Ordering::SeqCst) != 0));
 }
 
+/// A zombie has ended, whatever its record still says. A name that is not
+/// text hides no process.
+#[test]
+fn a_zombie_is_gone_and_a_name_of_any_bytes_is_read() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let mut child = sleeper();
+    child.kill().unwrap();
+    assert!(eventually(|| read_stat(child.id()) == Err(Refused::Gone)));
+    let passed = Procfs.processes().unwrap();
+    assert!(passed.iter().all(|stat| stat.pid != child.id()));
+    child.wait().unwrap();
+
+    let home = tempfile::tempdir().unwrap();
+    let program = home.path().join(std::ffi::OsStr::from_bytes(b"agent\xff"));
+    fs::copy("/bin/sleep", &program).unwrap();
+    let mut child = Command::new(&program).arg("30").spawn().unwrap();
+    assert!(eventually(|| {
+        fs::read_link(format!("/proc/{}/exe", child.id())).is_ok_and(|path| path == program)
+    }));
+    let stat = read_stat(child.id()).unwrap();
+    assert_eq!((stat.pid, stat.parent), (child.id(), std::process::id()));
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
 /// What a look without a pidfd reads as an end: another start time on the
 /// pid, or no entry. The process itself, running, is no end.
 #[test]
@@ -209,13 +239,13 @@ fn a_gone_or_reused_process_cannot_be_watched() {
     let identity = identity_of(&child);
     let wrong = ProcessIdentity::new(identity.pid(), identity.started() + 1);
     assert!(matches!(
-        Procfs.watch(wrong, Box::new(|| {})),
+        Procfs.watch(wrong, Box::new(|_| {})),
         Err(ExitWatchError::Gone)
     ));
     child.kill().unwrap();
     child.wait().unwrap();
     assert!(matches!(
-        Procfs.watch(identity, Box::new(|| {})),
+        Procfs.watch(identity, Box::new(|_| {})),
         Err(ExitWatchError::Gone)
     ));
 }

@@ -113,6 +113,7 @@ use tauminus_domain::SessionId;
 use super::{Batch, Rebound, Rejected, RunStatus};
 use crate::ports::{
     Candidate, CliId, ExitWatchError, ForegroundRead, ProbeRoot, ProcessIdentity, RunGeneration,
+    Unavailable,
 };
 
 /// How often a pane with a badge is read again, in milliseconds.
@@ -459,6 +460,17 @@ impl Pane {
         if let Some(delay) = delay {
             self.at(now + delay);
         }
+    }
+
+    /// Asks for the bound run's exit wait again if it has none. The wait
+    /// checks the process itself, so any read that says it may live will do.
+    fn wait_again(&mut self, session: SessionId) -> Option<Action> {
+        let (process, _) = self.bound?;
+        std::mem::take(&mut self.watch_missing).then_some(Action::WatchExit {
+            session,
+            generation: self.generation,
+            process,
+        })
     }
 
     /// A read issued at `issued` saw the command end: the evidence that
@@ -888,6 +900,12 @@ impl RunTracker {
                 if let Err(rejected) = self.failed(batch, session, now) {
                     return self.lost(session, rejected);
                 }
+                // In the background it may end without any input.
+                if read == ForegroundRead::Unavailable(Unavailable::Suspended)
+                    && let Some(pane) = self.panes.get_mut(&session)
+                {
+                    actions.extend(pane.wait_again(session));
+                }
             }
         }
         if let Some(pane) = self.panes.get_mut(&session) {
@@ -929,14 +947,7 @@ impl RunTracker {
                 }
                 pane.due.clear();
                 pane.restart = None;
-                if pane.watch_missing {
-                    pane.watch_missing = false;
-                    actions.push(Action::WatchExit {
-                        session,
-                        generation: pane.generation,
-                        process: *process,
-                    });
-                }
+                actions.extend(pane.wait_again(session));
                 return Ok(actions);
             }
             // Another identity ends the run; look for the new one with the
@@ -1064,7 +1075,8 @@ impl RunTracker {
         }
     }
 
-    /// A wait could not be registered for the run bound under `generation`.
+    /// A wait could not be registered for the run bound under `generation`, or
+    /// was lost since.
     pub fn watch_failed(
         &mut self,
         batch: &mut Batch<'_>,
@@ -1086,7 +1098,8 @@ impl RunTracker {
     }
 
     /// The bound run has no exit wait. It is stale until a read verifies it
-    /// again, and that read asks for the wait again. Retries run on their
+    /// again. That read, or one that finds it in the background, asks for the
+    /// wait again. Retries run on their
     /// own counter: a good read resets `failures`, so sharing it would
     /// retry forever. When they run out, the run stays stale and the next
     /// submit makes one more attempt.

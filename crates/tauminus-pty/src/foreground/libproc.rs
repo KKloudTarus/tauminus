@@ -28,9 +28,11 @@ use std::thread::JoinHandle;
 use nix::errno::Errno;
 use nix::libc;
 use nix::sys::event::{EventFilter, EventFlag, FilterFlag, KEvent, Kqueue};
-use tauminus_app::ports::{ExitCallback, ExitWatch, ExitWatchError, ProcessIdentity, ReadFailure};
+use tauminus_app::ports::{
+    ExitCallback, ExitWatch, ExitWatchError, ProcessIdentity, ReadFailure, WaitEnd,
+};
 
-use super::group::{ProcFs, Refused, Stat};
+use super::group::{NO_SESSION, ProcFs, Refused, Stat};
 use super::macos;
 
 /// The user event that ends a wait. Any number: the kqueue holds one.
@@ -100,6 +102,43 @@ fn retired(path: &str) -> bool {
     })
 }
 
+impl Libproc {
+    /// [`ProcFs::executable`], with the system call that tells the path.
+    fn executable_with(
+        &self,
+        pid: u32,
+        path_of: impl FnOnce(i32) -> Result<String, Errno>,
+    ) -> Result<String, Refused> {
+        let (process, image) = image_of(pid)?;
+        let read = path_of(raw(pid)?);
+        let mut paths = self.paths.lock().unwrap_or_else(PoisonError::into_inner);
+        match read {
+            Ok(path) => {
+                // An `exec` between the two reads would keep one program's
+                // path for another.
+                let known = paths
+                    .get(&process)
+                    .is_some_and(|had| had.path == path && had.image == image);
+                if !known && image_of(pid)? != (process, image.clone()) {
+                    return Err(Refused::Failed);
+                }
+                let program = Program::updated(paths.get(&process), path, image);
+                let path = program.path.clone();
+                paths.insert(process, program);
+                Ok(path)
+            }
+            // The file is gone. Another image is another program run since,
+            // which was never read.
+            Err(Errno::ENOENT) => paths
+                .get(&process)
+                .filter(|program| image.is_still(&program.image))
+                .map(|program| program.path.clone())
+                .ok_or(Refused::Failed),
+            Err(error) => Err(refused(error)),
+        }
+    }
+}
+
 impl ProcFs for Libproc {
     fn processes(&self) -> Option<Vec<Stat>> {
         let list = every_process()?;
@@ -120,30 +159,7 @@ impl ProcFs for Libproc {
     }
 
     fn executable(&self, pid: u32) -> Result<String, Refused> {
-        let record = read_record(pid)?;
-        let process = (pid, parse(&record).ok_or(Refused::Gone)?.start);
-        let image = Image {
-            name: short_name(&record).ok_or(Refused::Failed)?,
-            started_by: macos::started_by(raw(pid)?),
-        };
-        let read = macos::executable(raw(pid)?);
-        let mut paths = self.paths.lock().unwrap_or_else(PoisonError::into_inner);
-        match read {
-            Ok(path) => {
-                let program = Program::updated(paths.get(&process), path, image);
-                let path = program.path.clone();
-                paths.insert(process, program);
-                Ok(path)
-            }
-            // The file is gone. Another image is another program run since,
-            // which was never read.
-            Err(Errno::ENOENT) => paths
-                .get(&process)
-                .filter(|program| image.is_still(&program.image))
-                .map(|program| program.path.clone())
-                .ok_or(Refused::Failed),
-            Err(error) => Err(refused(error)),
-        }
+        self.executable_with(pid, macos::executable)
     }
 
     fn arguments(&self, pid: u32) -> Result<Vec<String>, Refused> {
@@ -224,8 +240,9 @@ impl KqueueWatch {
             Err(Errno::ESRCH) => return Err(ExitWatchError::Gone),
             Err(error) => return Err(failed(error)),
         }
-        // Whatever the registration holds must be the verified process.
-        match read_stat(process.pid()) {
+        // Whatever the registration holds must be the verified process. Its
+        // session does not matter here.
+        match read_record(process.pid()).and_then(|record| parse(&record)) {
             Ok(stat) if stat.start == process.started() => {}
             Ok(_) | Err(Refused::Gone) => return Err(ExitWatchError::Gone),
             Err(Refused::Denied | Refused::Failed) => return Err(failed(Errno::EPERM)),
@@ -273,7 +290,8 @@ impl Drop for KqueueWatch {
 }
 
 /// Waits for the process's exit or the watch's drop, whichever comes first.
-/// A drop seen at the same time as the exit wins: no callback after it.
+/// A drop seen at the same time as the exit wins: no callback after it. A
+/// wait that breaks says so.
 fn wait(queue: &Kqueue, exited: &Mutex<Option<ExitCallback>>) {
     let blank = KEvent::new(
         0,
@@ -287,8 +305,7 @@ fn wait(queue: &Kqueue, exited: &Mutex<Option<ExitCallback>>) {
         let mut events = [blank; 2];
         let count = match queue.kevent(&[], &mut events, None) {
             Err(Errno::EINTR) => continue,
-            // It cannot wait: the run stays until a read ends it.
-            Err(_) => return,
+            Err(_) => return tell(exited, WaitEnd::Lost),
             Ok(count) => count,
         };
         let is = |filter| {
@@ -300,12 +317,16 @@ fn wait(queue: &Kqueue, exited: &Mutex<Option<ExitCallback>>) {
             return;
         }
         if is(EventFilter::EVFILT_PROC) {
-            let mut exited = exited.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(exited) = exited.take() {
-                exited();
-            }
-            return;
+            return tell(exited, WaitEnd::Exited);
         }
+    }
+}
+
+/// Calls the callback, unless a drop took it, and holds the lock meanwhile.
+fn tell(exited: &Mutex<Option<ExitCallback>>, end: WaitEnd) {
+    let mut exited = exited.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(exited) = exited.take() {
+        exited(end);
     }
 }
 
@@ -326,14 +347,24 @@ const GROUP: usize = 564;
 const TERMINAL: usize = 572;
 const FOREGROUND: usize = 576;
 
-/// A record's fields, with no session: that takes a call of its own.
-/// `None` for a zombie, which has ended, and for a malformed record.
-fn parse(record: &[u8]) -> Option<Stat> {
+/// A record's fields, with no session: that takes a call of its own. No
+/// record or a zombie's is a process that ended; a malformed one says
+/// nothing.
+fn parse(record: &[u8]) -> Result<Stat, Refused> {
+    let ended =
+        record.is_empty() || (record.len() == RECORD && u32::from(record[STATE]) == libc::SZOMB);
+    if ended {
+        return Err(Refused::Gone);
+    }
+    fields(record).ok_or(Refused::Failed)
+}
+
+fn fields(record: &[u8]) -> Option<Stat> {
     let int = |at: usize| {
         let bytes = record.get(at..at + 4)?;
         Some(i32::from_ne_bytes(bytes.try_into().ok()?))
     };
-    if record.len() != RECORD || u32::from(record[STATE]) == libc::SZOMB {
+    if record.len() != RECORD {
         return None;
     }
     let seconds = record.get(START_SECONDS..START_SECONDS + 8)?;
@@ -343,7 +374,7 @@ fn parse(record: &[u8]) -> Option<Stat> {
         pid: u32::try_from(int(PID)?).ok()?,
         parent: u32::try_from(int(PARENT)?).ok()?,
         group: int(GROUP)?,
-        session: 0,
+        session: NO_SESSION,
         // NODEV, -1, is no terminal; `Stat` has 0 for that.
         tty: Some(int(TERMINAL)?).filter(|&tty| tty != -1).unwrap_or(0),
         foreground: int(FOREGROUND)?,
@@ -352,19 +383,33 @@ fn parse(record: &[u8]) -> Option<Stat> {
     })
 }
 
+/// The process that has `pid`, by its start time, and the program it runs.
+fn image_of(pid: u32) -> Result<((u32, u64), Image), Refused> {
+    let record = read_record(pid)?;
+    let process = (pid, parse(&record)?.start);
+    let image = Image {
+        name: short_name(&record).ok_or(Refused::Failed)?,
+        started_by: macos::started_by(raw(pid)?),
+    };
+    Ok((process, image))
+}
+
 /// The kernel's short name for the program in a record.
 fn short_name(record: &[u8]) -> Option<[u8; NAME_LEN]> {
     record.get(NAME..NAME + NAME_LEN)?.try_into().ok()
 }
 
-/// `stat` with its session, or `None` when it ended meanwhile. A process
+/// `stat` with its session, read by `session`, where that says it. A process
 /// with no terminal is in no pane and needs none.
-fn with_session(stat: Stat) -> Option<Stat> {
+fn with_session(stat: Stat, session: impl FnOnce(i32) -> Result<i32, Errno>) -> Stat {
     if stat.tty == 0 {
-        return Some(stat);
+        return stat;
     }
-    let session = macos::session(i32::try_from(stat.pid).ok()?)?;
-    Some(Stat { session, ..stat })
+    let session = raw(stat.pid).ok().and_then(|pid| session(pid).ok());
+    Stat {
+        session: session.unwrap_or(NO_SESSION),
+        ..stat
+    }
 }
 
 fn every_process() -> Option<Vec<Stat>> {
@@ -374,8 +419,8 @@ fn every_process() -> Option<Vec<Stat>> {
             .as_chunks::<RECORD>()
             .0
             .iter()
-            .filter_map(|record| parse(record))
-            .filter_map(with_session)
+            .filter_map(|record| parse(record).ok())
+            .map(|stat| with_session(stat, macos::session))
             .collect(),
     )
 }
@@ -386,8 +431,25 @@ fn read_record(pid: u32) -> Result<Vec<u8>, Refused> {
 }
 
 fn read_stat(pid: u32) -> Result<Stat, Refused> {
-    let record = read_record(pid)?;
-    parse(&record).and_then(with_session).ok_or(Refused::Gone)
+    read_stat_with(pid, macos::session)
+}
+
+/// A process on a terminal whose session is refused is not known to have
+/// ended, unless its record says so by now.
+fn read_stat_with(
+    pid: u32,
+    session: impl FnOnce(i32) -> Result<i32, Errno>,
+) -> Result<Stat, Refused> {
+    let stat = with_session(parse(&read_record(pid)?)?, session);
+    if stat.tty == 0 || stat.session != NO_SESSION {
+        return Ok(stat);
+    }
+    let now = parse(&read_record(pid)?)?;
+    Err(if now.start == stat.start {
+        Refused::Failed
+    } else {
+        Refused::Gone
+    })
 }
 
 fn raw(pid: u32) -> Result<i32, Refused> {

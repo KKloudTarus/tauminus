@@ -46,8 +46,9 @@
 //! still below the shell), and the shell's foreground group must not have
 //! moved.
 //!
-//! At the prompt, a stopped process in the shell's session, or a verified
-//! agent in one of its background jobs, makes the read
+//! At the prompt, a stopped process in the shell's session, the agent last
+//! found there by its pid and start time, or a verified agent in one of its
+//! background jobs, makes the read
 //! [`Unavailable::Suspended`] rather than [`ForegroundRead::NoForeground`]:
 //! Ctrl+Z and `bg` leave the agent alive, and only its exit wait or a later
 //! prompt with no such process ends its run.
@@ -58,7 +59,7 @@
 //! except as the opaque [`ProcessIdentity`] of a verified agent.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tauminus_app::ports::{
     ExitCallback, ExitWatch, ExitWatchError, ForegroundProbe, ForegroundRead, ObserverCapability,
@@ -74,6 +75,9 @@ use super::roots::{RootLease, Roots, Shell};
 /// How many processes one root's read may inspect.
 const MAX_INSPECTED: usize = 32;
 
+/// The session of a process whose session could not be read: it may be any.
+pub(crate) const NO_SESSION: i32 = -1;
+
 /// One process's `/proc/<pid>/stat` or its macOS record, the fields a read
 /// uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +86,7 @@ pub(crate) struct Stat {
     pub parent: u32,
     /// Its process group.
     pub group: i32,
+    /// Its session, or [`NO_SESSION`] when the system did not say.
     pub session: i32,
     /// Its controlling terminal's device number, 0 for none.
     pub tty: i32,
@@ -176,6 +181,9 @@ pub(crate) trait ProcFs: Send + Sync + 'static {
 pub(crate) struct GroupProbe<P> {
     fs: P,
     roots: Arc<Roots>,
+    /// The agent each root last read as a [`ForegroundRead::Candidate`], the
+    /// only one its run can be bound to.
+    found: Mutex<HashMap<ProbeRoot, ProcessIdentity>>,
 }
 
 impl<P: ProcFs> GroupProbe<P> {
@@ -183,6 +191,7 @@ impl<P: ProcFs> GroupProbe<P> {
         Self {
             fs,
             roots: Arc::default(),
+            found: Mutex::default(),
         }
     }
 
@@ -196,7 +205,13 @@ impl<P: ProcFs> GroupProbe<P> {
         }))
     }
 
-    fn read_shell(&self, table: &Table, shell: Shell) -> ForegroundRead {
+    /// Reads one shell. `last` is the agent it was last found with.
+    fn read_shell(
+        &self,
+        table: &Table,
+        shell: Shell,
+        last: Option<ProcessIdentity>,
+    ) -> ForegroundRead {
         let Some(me) = table.by_pid.get(&shell.pid) else {
             return ForegroundRead::Unavailable(Unavailable::RootUnknown);
         };
@@ -204,8 +219,9 @@ impl<P: ProcFs> GroupProbe<P> {
             // The id now names another process: the shell ended.
             return ForegroundRead::Unavailable(Unavailable::RootUnknown);
         }
-        if me.tty == 0 || me.foreground <= 0 {
-            // No controlling terminal: nothing can be in front of it.
+        if me.tty == 0 || me.foreground <= 0 || me.session == NO_SESSION {
+            // No controlling terminal: nothing can be in front of it. Or no
+            // session, so what is on the terminal cannot be told.
             return ForegroundRead::Failed(ReadFailure::Identity);
         }
         let own = me.foreground == me.group;
@@ -217,12 +233,12 @@ impl<P: ProcFs> GroupProbe<P> {
             .collect();
         if own {
             if members.is_empty() {
-                return self.at_prompt(table, me);
+                return self.at_prompt(table, me, last);
             }
             // A shell that cannot be read is no proof of a prompt.
             match self.is_pwsh(shell.pid) {
                 Err(reason) => return refusal(reason),
-                Ok(false) => return self.at_prompt(table, me),
+                Ok(false) => return self.at_prompt(table, me, last),
                 Ok(true) => {}
             }
         }
@@ -273,31 +289,54 @@ impl<P: ProcFs> GroupProbe<P> {
         }
         // Read both again: the agent is still that process in that group,
         // and the terminal's foreground did not move meanwhile.
-        let still = self
-            .fs
-            .stat(front.pid)
-            .is_ok_and(|now| now.start == front.start && now.group == me.foreground);
-        let unmoved = self
-            .fs
-            .stat(shell.pid)
-            .is_ok_and(|now| now.start == shell.created && now.foreground == me.foreground);
-        // The members come from one pass: a wrapper that exited since leaves
-        // an orphan in the shell's own group.
-        if !(still && unmoved && (!own || self.is_below(front.pid, shell.pid))) {
-            return ForegroundRead::OtherProcess;
+        let again = |pid, same: &dyn Fn(Stat) -> bool| match self.fs.stat(pid) {
+            Ok(now) => Ok(same(now)),
+            Err(Refused::Gone) => Ok(false),
+            // Neither the same nor another: it cannot be told.
+            Err(reason) => Err(reason),
+        };
+        let unchanged = again(front.pid, &|now| {
+            now.start == front.start && now.group == me.foreground
+        })
+        .and_then(|still| {
+            let unmoved = again(shell.pid, &|now| {
+                now.start == shell.created && now.foreground == me.foreground
+            })?;
+            // The members come from one pass: a wrapper that exited since
+            // leaves an orphan in the shell's own group.
+            Ok(still && unmoved && (!own || self.is_below(front.pid, shell.pid)?))
+        });
+        match unchanged {
+            Ok(true) => verified_read(product, run, front.identity()),
+            Ok(false) => ForegroundRead::OtherProcess,
+            Err(reason) => refusal(reason),
         }
-        verified_read(product, run, front.identity())
     }
 
     /// The shell's own group is in front. A stopped process in its session,
-    /// or a verified agent in a background job, still lives: suspended.
-    fn at_prompt(&self, table: &Table, me: &Stat) -> ForegroundRead {
+    /// or a verified agent in a background job, still lives: suspended. The
+    /// agent it was `last` found with needs no second look at its program:
+    /// its pid and start time in the pass are proof that it lives, however
+    /// many jobs there are and whichever of them cannot be read. If the pass
+    /// missed it, its own record tells.
+    fn at_prompt(&self, table: &Table, me: &Stat, last: Option<ProcessIdentity>) -> ForegroundRead {
         let jobs: Vec<&Stat> = table
             .on_terminal(me)
             .filter(|p| p.group != me.group)
             .collect();
-        if jobs.iter().any(|p| p.stopped) {
+        if jobs.iter().any(|p| p.stopped || last == Some(p.identity())) {
             return ForegroundRead::Unavailable(Unavailable::Suspended);
+        }
+        if let Some(last) = last
+            && !table.by_pid.contains_key(&last.pid())
+        {
+            match self.fs.stat(last.pid()) {
+                Ok(now) if now.identity() == last => {
+                    return ForegroundRead::Unavailable(Unavailable::Suspended);
+                }
+                Ok(_) | Err(Refused::Gone) => {}
+                Err(reason) => return refusal(reason),
+            }
         }
         let agent_alive = jobs
             .iter()
@@ -316,25 +355,30 @@ impl<P: ProcFs> GroupProbe<P> {
         Ok(path.rsplit('/').next() == Some("pwsh"))
     }
 
-    /// Whether `pid`'s parents, read now, reach `ancestor`. An unreadable
-    /// parent, a reused id or a chain past the bound is not below it.
-    fn is_below(&self, pid: u32, ancestor: u32) -> bool {
-        let Ok(mut child) = self.fs.stat(pid) else {
-            return false;
+    /// Whether `pid`'s parents, read now, reach `ancestor`. A parent that is
+    /// gone, a reused id or a chain past the bound is not below it.
+    fn is_below(&self, pid: u32, ancestor: u32) -> Result<bool, Refused> {
+        let stat = |pid| match self.fs.stat(pid) {
+            Ok(stat) => Ok(Some(stat)),
+            Err(Refused::Gone) => Ok(None),
+            Err(reason) => Err(reason),
+        };
+        let Some(mut child) = stat(pid)? else {
+            return Ok(false);
         };
         for _ in 0..MAX_INSPECTED {
-            let Ok(parent) = self.fs.stat(child.parent) else {
-                return false;
+            let Some(parent) = stat(child.parent)? else {
+                return Ok(false);
             };
             if self.fs.starts_in_order() && parent.start > child.start {
-                return false;
+                return Ok(false);
             }
             if parent.pid == ancestor {
-                return true;
+                return Ok(true);
             }
             child = parent;
         }
-        false
+        Ok(false)
     }
 
     fn kind(&self, pid: u32) -> Result<Kind, Refused> {
@@ -368,11 +412,20 @@ impl<P: ProcFs> ForegroundProbe for GroupProbe<P> {
                 .collect();
         };
         let table = Table::new(list, self.fs.starts_in_order());
-        shells
-            .into_iter()
-            .map(|shell| match shell {
-                Some(shell) => self.read_shell(&table, shell),
-                None => ForegroundRead::Unavailable(Unavailable::RootUnknown),
+        let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
+        found.retain(|&root, _| self.roots.get(root).is_some());
+        roots
+            .iter()
+            .zip(shells)
+            .map(|(&root, shell)| {
+                let Some(shell) = shell else {
+                    return ForegroundRead::Unavailable(Unavailable::RootUnknown);
+                };
+                let read = self.read_shell(&table, shell, found.get(&root).copied());
+                if let ForegroundRead::Candidate(agent) = &read {
+                    found.insert(root, agent.process);
+                }
+                read
             })
             .collect()
     }
@@ -401,12 +454,14 @@ impl Table {
         }
     }
 
-    /// The other processes in `me`'s session on its terminal, by pid.
+    /// The other processes in `me`'s session on its terminal, by pid, with any
+    /// there whose session is not known.
     fn on_terminal<'a>(&'a self, me: &'a Stat) -> impl Iterator<Item = &'a Stat> + 'a {
         let mut found: Vec<&Stat> = self
             .by_pid
             .values()
-            .filter(move |p| p.pid != me.pid && p.session == me.session && p.tty == me.tty)
+            .filter(move |p| p.pid != me.pid && p.tty == me.tty)
+            .filter(|p| p.session == me.session || p.session == NO_SESSION)
             .collect();
         found.sort_unstable_by_key(|p| p.pid);
         found.into_iter()

@@ -65,7 +65,8 @@ fn pause(time: Duration) {
 
 fn counted(fired: &Arc<AtomicUsize>) -> ExitCallback {
     let count = Arc::clone(fired);
-    Box::new(move || {
+    Box::new(move |end| {
+        assert_eq!(end, WaitEnd::Exited);
         count.fetch_add(1, Ordering::SeqCst);
     })
 }
@@ -134,15 +135,47 @@ fn malformed_records_and_zombies_are_no_process() {
     let good =
         macos::process_records(&[libc::KERN_PROC_PID, std::process::id().cast_signed()]).unwrap();
     assert_eq!(good.len(), RECORD);
-    assert!(parse(&good).is_some());
-    assert_eq!(parse(&good[..RECORD - 1]), None);
-    assert_eq!(parse(&[]), None);
+    assert!(parse(&good).is_ok());
+    // Cut short it says nothing; no record or a zombie's is an end.
+    assert_eq!(parse(&good[..RECORD - 1]), Err(Refused::Failed));
+    assert_eq!(parse(&[]), Err(Refused::Gone));
     let mut zombie = good.clone();
     zombie[STATE] = u8::try_from(libc::SZOMB).unwrap();
-    assert_eq!(parse(&zombie), None);
+    assert_eq!(parse(&zombie), Err(Refused::Gone));
     let mut stopped = good;
     stopped[STATE] = u8::try_from(libc::SSTOP).unwrap();
     assert!(parse(&stopped).unwrap().stopped);
+}
+
+/// The system may refuse a live process's session. That is no exit: only its
+/// record can say so.
+#[test]
+fn a_refused_session_is_not_an_end() {
+    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+
+    let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+    let mut command = CommandBuilder::new("/bin/sleep");
+    command.arg("30");
+    let mut shown = pair.slave.spawn_command(command).unwrap();
+    let pid = shown.process_id().unwrap();
+    let stat = read_stat(pid).unwrap();
+    assert_eq!(stat.session, pid.cast_signed(), "it leads its own");
+    for error in [Errno::ESRCH, Errno::EINVAL, Errno::EPERM] {
+        assert_eq!(read_stat_with(pid, |_| Err(error)), Err(Refused::Failed));
+        // In a pass it stays, with no session told.
+        let listed = with_session(stat, |_| Err(error));
+        assert_eq!(listed.session, NO_SESSION);
+        assert_eq!((listed.pid, listed.start), (stat.pid, stat.start));
+    }
+    // It ends while its session is asked for.
+    let mut pair = Some(pair);
+    let ended = read_stat_with(pid, |_| {
+        shown.kill().unwrap();
+        pair.take();
+        shown.wait().unwrap();
+        Err(Errno::ESRCH)
+    });
+    assert_eq!(ended, Err(Refused::Gone));
 }
 
 /// launchd is root's: listed, as a `sudo` in a job must be, and its
@@ -176,6 +209,30 @@ fn a_program_whose_file_is_gone_keeps_the_path_it_had() {
     end(&mut child);
     system.processes().unwrap();
     assert!(system.paths.lock().unwrap().is_empty());
+}
+
+/// A program started between the reads of the old one's name and path: its own
+/// path is not taken for the old program's, nor the other way round.
+#[test]
+fn an_exec_between_the_two_reads_is_no_answer() {
+    let mut child = started(
+        Path::new("/bin/bash"),
+        "echo up; read line; exec /bin/sleep 30",
+    );
+    let pid = child.id();
+    let system = Libproc::default();
+    let raced = system.executable_with(pid, |raw| {
+        let before = macos::executable(raw);
+        std::io::Write::write_all(child.stdin.as_mut().unwrap(), b"go\n").unwrap();
+        assert!(eventually(
+            || macos::executable(raw).as_deref() == Ok("/bin/sleep")
+        ));
+        before
+    });
+    assert_eq!(raced, Err(Refused::Failed));
+    assert!(system.paths.lock().unwrap().is_empty());
+    assert_eq!(system.executable(pid).unwrap(), "/bin/sleep");
+    end(&mut child);
 }
 
 /// npm renames a package's folder, then deletes it or, when the update
@@ -361,7 +418,7 @@ fn no_callback_runs_once_a_racing_drop_returns() {
     for turn in 0..40 {
         let mut child = sleeper();
         let (now, count) = (Arc::clone(&running), Arc::clone(&fired));
-        let slow = Box::new(move || {
+        let slow = Box::new(move |_| {
             now.fetch_add(1, Ordering::SeqCst);
             count.fetch_add(1, Ordering::SeqCst);
             pause(Duration::from_millis(5));
@@ -401,6 +458,28 @@ fn a_drop_that_cannot_cancel_leaves_nothing_to_call() {
     assert!(!eventually(|| fired.load(Ordering::SeqCst) != 0));
 }
 
+/// A wait whose events are lost says so: the process may live on.
+#[test]
+fn a_wait_that_breaks_is_told_apart_from_an_exit() {
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+
+    let queue = Kqueue::new().unwrap();
+    let null = fs::File::open("/dev/null").unwrap();
+    // Its descriptor no longer names a kqueue.
+    nix::unistd::dup2(null.as_raw_fd(), queue.as_fd().as_raw_fd()).unwrap();
+    let ends = Arc::new(Mutex::new(Vec::new()));
+    let told = Arc::clone(&ends);
+    let exited: Callback = Arc::new(Mutex::new(Some(Box::new(move |end| {
+        told.lock().unwrap().push(end);
+    }))));
+    wait(&queue, &exited);
+    assert_eq!(*ends.lock().unwrap(), [WaitEnd::Lost]);
+    // Dropped first, it says nothing.
+    *exited.lock().unwrap() = None;
+    wait(&queue, &exited);
+    assert_eq!(ends.lock().unwrap().len(), 1);
+}
+
 #[test]
 fn a_gone_reused_or_zombie_process_cannot_be_watched() {
     let system = Libproc::default();
@@ -408,7 +487,7 @@ fn a_gone_reused_or_zombie_process_cannot_be_watched() {
     let identity = identity_of(&child);
     let gone = |identity| {
         matches!(
-            system.watch(identity, Box::new(|| {})),
+            system.watch(identity, Box::new(|_| {})),
             Err(ExitWatchError::Gone)
         )
     };

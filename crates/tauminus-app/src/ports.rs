@@ -1022,15 +1022,27 @@ pub enum ReadFailure {
     Identity,
 }
 
-/// Runs once when a verified process exits, on a thread of the adapter's.
+/// Runs once when a verified process exits, or when the wait for that breaks,
+/// on a thread of the adapter's.
 /// It must not block or take a lock: it only signals the observer without
 /// waiting, and the observer then applies the exit in its own task. Anything
 /// more can deadlock against [`ExitWatch`]'s drop. The signal is never lost,
-/// since the wait fires once and nothing polls an idle prompt: the callback
-/// sets its watch's own flag and wakes the observer (an atomic and a
-/// `Notify`), and the observer collects every set flag. A bounded queue
+/// since the wait ends once and nothing polls an idle prompt: the callback
+/// says how in its watch's own cell and wakes the observer (a `OnceLock` only
+/// it writes and a `Notify`), and the observer collects every set cell. A
+/// bounded queue
 /// whose `try_send` can fail is not enough.
-pub type ExitCallback = Box<dyn FnOnce() + Send + 'static>;
+pub type ExitCallback = Box<dyn FnOnce(WaitEnd) + Send + 'static>;
+
+/// How a registered exit wait ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WaitEnd {
+    /// The process exited. A verified end of the run.
+    Exited,
+    /// The system no longer tells: the process may live on. As
+    /// [`ExitWatchError::Failed`]: the run stays, marked stale.
+    Lost,
+}
 
 /// A registered exit wait. Dropping it unregisters the wait and returns only
 /// once no callback can run any more, a callback already running included
@@ -1077,8 +1089,9 @@ pub trait ForegroundProbe: Send + Sync + 'static {
     /// is ever older than the last one applied.
     fn read(&self, roots: &[ProbeRoot]) -> Vec<ForegroundRead>;
 
-    /// Calls `exited` once when `process` exits, from any thread, unless the
-    /// returned watch is dropped first. Registering for a process that is
+    /// Calls `exited` once, from any thread, when `process` exits or when the
+    /// wait can no longer tell ([`WaitEnd`]), unless the returned watch is
+    /// dropped first. Registering for a process that is
     /// already gone returns [`ExitWatchError::Gone`] and never calls `exited`.
     ///
     /// # Errors

@@ -60,8 +60,9 @@ fn on_terminal(pid: i32, shell: Option<i32>, tty: u32) -> Foreground {
     let Some(before) = member(pid) else {
         return Foreground::Running;
     };
-    let session = session(pid);
-    if !before.leads(pid, tty) || session.is_none() || session != shell.and_then(self::session) {
+    let session = session(pid).ok();
+    let of_shell = shell.and_then(|shell| self::session(shell).ok());
+    if !before.leads(pid, tty) || session.is_none() || session != of_shell {
         return Foreground::Running;
     }
     while_same(before, || {
@@ -129,10 +130,11 @@ fn member(pid: i32) -> Option<Member> {
     unsafe_code,
     reason = "getsid takes a plain pid and returns a plain pid"
 )]
-pub(super) fn session(pid: i32) -> Option<i32> {
+pub(super) fn session(pid: i32) -> Result<i32, Errno> {
+    Errno::clear();
     // SAFETY: no pointers; an unknown or inaccessible pid returns -1.
     let sid = unsafe { libc::getsid(pid) };
-    (sid > 0).then_some(sid)
+    if sid > 0 { Ok(sid) } else { Err(Errno::last()) }
 }
 
 #[expect(

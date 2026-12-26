@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use tauminus_app::ports::{ExitCallback, ProcessIdentity};
+use tauminus_app::ports::{ExitCallback, ProcessIdentity, WaitEnd};
 
 use super::group::ProcFs as _;
 
@@ -236,7 +236,8 @@ pub(super) mod pty {
     pub(super) fn signal() -> (ExitCallback, std::sync::mpsc::Receiver<()>) {
         let (tx, rx) = std::sync::mpsc::channel();
         (
-            Box::new(move || {
+            Box::new(move |end| {
+                assert_eq!(end, WaitEnd::Exited);
                 let _ = tx.send(());
             }),
             rx,
@@ -722,7 +723,8 @@ mod native {
             let watch = system()
                 .watch(
                     identity_of(&child),
-                    Box::new(move || {
+                    Box::new(move |end| {
+                        assert_eq!(end, WaitEnd::Exited);
                         count.fetch_add(1, Ordering::SeqCst);
                     }),
                 )

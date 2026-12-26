@@ -16,7 +16,7 @@ use crate::observer::fake::{FakeProbe, identity};
 use crate::observer::feed::{Feed, PaneFeed};
 use crate::observer::{ObservationHub, Observations, ObserverMode};
 use crate::ports::{
-    Candidate, CliId, ForegroundProbe, ForegroundRead, ObserverCapability, ProbeRoot,
+    Candidate, CliId, ForegroundProbe, ForegroundRead, ObserverCapability, ProbeRoot, Unavailable,
 };
 
 const CLAUDE: u32 = 10;
@@ -94,6 +94,16 @@ impl World {
             .map(|row| row.status.activity)
     }
 
+    /// Whether the pane's run is stale.
+    fn stale(&self, session: u64) -> Option<bool> {
+        self.hub
+            .snapshot()
+            .rows
+            .into_iter()
+            .find(|row| row.session == SessionId::new(session.into()))
+            .map(|row| row.status.stale)
+    }
+
     /// The CLI the pane shows.
     fn shown(&self, session: u64) -> Option<String> {
         self.hub
@@ -141,6 +151,56 @@ async fn a_cli_started_by_hand_shows_and_goes_with_its_exit() {
     wait(10).await;
     assert_eq!(world.shown(1), None);
     assert_eq!(world.probe.waits(), 0);
+}
+
+/// The system stops telling of the exit: the row turns stale, the process is
+/// read and waited for again, and its exit is seen without any input.
+#[tokio::test(start_paused = true)]
+async fn a_lost_wait_is_asked_for_again_and_sees_the_exit() {
+    let world = World::new();
+    let pane = world.attach(1);
+    starts(&world, &pane, 1, "claude-code", CLAUDE);
+    wait(3000).await;
+    assert_eq!((world.stale(1), world.probe.waits()), (Some(false), 1));
+    let reads = world.probe.batches();
+
+    world.probe.lose_waits(identity(CLAUDE));
+    wait(1).await;
+    assert_eq!((world.stale(1), world.probe.waits()), (Some(true), 0));
+    wait(30_000).await;
+    assert_eq!((world.stale(1), world.probe.waits()), (Some(false), 1));
+    let again = world.probe.batches();
+    assert!(again > reads);
+    // Then nothing more is read.
+    wait(60_000).await;
+    assert_eq!(world.probe.batches(), again);
+
+    world.probe.set(root(1), ForegroundRead::NoForeground);
+    world.probe.exit(identity(CLAUDE));
+    wait(10).await;
+    assert_eq!(world.shown(1), None);
+}
+
+/// The same while the CLI is in the background, where no read finds it in
+/// front.
+#[tokio::test(start_paused = true)]
+async fn a_wait_lost_in_the_background_is_asked_for_again() {
+    let world = World::new();
+    let pane = world.attach(1);
+    starts(&world, &pane, 1, "claude-code", CLAUDE);
+    wait(3000).await;
+    world
+        .probe
+        .set(root(1), ForegroundRead::Unavailable(Unavailable::Suspended));
+    world.probe.lose_waits(identity(CLAUDE));
+    wait(30_000).await;
+    assert_eq!((world.stale(1), world.probe.waits()), (Some(true), 1));
+    let reads = world.probe.batches();
+    wait(60_000).await;
+    assert_eq!(world.probe.batches(), reads, "nothing is polled");
+    world.probe.exit(identity(CLAUDE));
+    wait(10).await;
+    assert_eq!(world.shown(1), None);
 }
 
 #[tokio::test(start_paused = true)]
