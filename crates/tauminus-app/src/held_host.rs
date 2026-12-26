@@ -29,6 +29,8 @@ use crate::ports::{BoxFuture, KeptSession, KeptState, SocketError, SshConnection
 /// How long the helper may take for one thing.
 const ANSWER: Duration = Duration::from_secs(15);
 const MAX_LINE: u64 = 64 * 1024;
+/// A host cannot fill memory: far more than any real list.
+const MAX_LIST: u64 = 64 * 1024 * 1024;
 /// How long a session waits for its host: until its tab is closed.
 const PATIENCE: Duration = Duration::from_hours(30 * 24);
 /// Printed after a list that is whole.
@@ -319,7 +321,7 @@ impl HolderDial for HostDial {
 }
 
 async fn read_list(pipe: impl tokio::io::AsyncRead + Unpin) -> Result<Listing, String> {
-    let mut reader = tokio::io::BufReader::new(pipe);
+    let mut reader = tokio::io::BufReader::new(pipe.take(MAX_LIST));
     let mut list = Listing::default();
     let mut line = Vec::new();
     loop {

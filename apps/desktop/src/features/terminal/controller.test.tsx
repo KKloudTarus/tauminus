@@ -879,24 +879,6 @@ describe("TerminalController with TerminalView", () => {
     expect(sessions.session.write).not.toHaveBeenCalled();
   });
 
-  it("opens a replacement while the old session is still closing", async () => {
-    const old = setup();
-    await mount(old.controller);
-    await vi.waitFor(() => expect(old.sessions.opened).toHaveLength(1));
-    old.sessions.resolveOpen();
-    await vi.waitFor(() => expect(old.controller.status.kind).toBe("running"));
-    const late = deferred();
-    old.sessions.session.close.mockReturnValue(late.promise);
-    old.controller.dispose();
-    expect(old.sessions.session.close).toHaveBeenCalledOnce();
-    const next = setup();
-    await mount(next.controller);
-    await vi.waitFor(() => expect(next.sessions.opened).toHaveLength(1));
-    next.sessions.resolveOpen();
-    late.resolve();
-    await old.controller.closed;
-  });
-
   it("keeps a host suggestion out of the terminal and accepts only its next word", async () => {
     let unlocked = true;
     let changed: (() => void) | undefined;

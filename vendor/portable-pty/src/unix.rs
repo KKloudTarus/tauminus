@@ -24,16 +24,19 @@ pub fn child_file_limit(soft: libc::rlim_t, hard: libc::rlim_t) {
 }
 
 pub fn restore_file_limit(cmd: &mut std::process::Command) {
-    if let Some(limit) = CHILD_NOFILE.get() {
-        // SAFETY: the child uses immutable static data and makes only the limit syscall.
-        unsafe {
-            cmd.pre_exec(move || {
-                if libc::setrlimit(libc::RLIMIT_NOFILE, limit) == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
+    if CHILD_NOFILE.get().is_some() {
+        // SAFETY: the child reads immutable static data and makes only the limit syscall.
+        unsafe { cmd.pre_exec(set_file_limit) };
+    }
+}
+
+fn set_file_limit() -> io::Result<()> {
+    match CHILD_NOFILE.get() {
+        // SAFETY: `limit` is a valid rlimit.
+        Some(limit) if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, limit) } == -1 => {
+            Err(io::Error::last_os_error())
         }
+        _ => Ok(()),
     }
 }
 
@@ -250,7 +253,6 @@ impl PtyFd {
         let configured_umask = builder.umask;
 
         let mut cmd = builder.as_command()?;
-        restore_file_limit(&mut cmd);
         let controlling_tty = builder.get_controlling_tty();
 
         unsafe {
@@ -296,6 +298,8 @@ impl PtyFd {
                     }
 
                     close_random_fds();
+                    // Listing the descriptors needs a free one under the limit.
+                    set_file_limit()?;
 
                     if let Some(mask) = configured_umask {
                         libc::umask(mask);
