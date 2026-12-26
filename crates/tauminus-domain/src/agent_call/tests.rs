@@ -329,62 +329,6 @@ fn ids_are_eight_digits_unless_two_start_the_same() {
 }
 
 #[test]
-fn a_missing_or_empty_limits_file_is_two_levels_and_any_number_of_workers() {
-    let defaults = Limits {
-        max_depth: 2,
-        max_children: None,
-    };
-    assert_eq!(Limits::default(), defaults);
-    for text in ["", "\n", "# nothing here\n", "{}", "~\n", "---\n"] {
-        assert_eq!(Limits::parse(text), Ok(defaults), "{text:?}");
-    }
-    assert_eq!(
-        Limits::parse("max_depth: 2\nmax_children: 4\n"),
-        Ok(Limits {
-            max_depth: 2,
-            max_children: Some(4)
-        })
-    );
-    assert_eq!(
-        Limits::parse("max_children: 0"),
-        Ok(Limits {
-            max_depth: 2,
-            max_children: Some(0)
-        })
-    );
-    assert_eq!(
-        Limits::parse("max_depth: 4294967295"),
-        Ok(Limits {
-            max_depth: u32::MAX,
-            max_children: None
-        })
-    );
-}
-
-#[test]
-fn an_invalid_limits_file_is_refused_with_its_line() {
-    for (text, line, says) in [
-        ("max_depth: 2\nmax_dept: 3\n", 2, "unknown field `max_dept`"),
-        ("max_depth: 2\nmax_depth: 3\n", 2, "duplicate"),
-        ("max_children: 1\nmax_children: 1\n", 2, "duplicate"),
-        ("max_depth: -1\n", 1, "max_depth"),
-        ("max_depth: 4294967296\n", 1, "max_depth"),
-        ("max_depth: 1.5\n", 1, "max_depth"),
-        ("max_depth: \"2\"\n", 1, "max_depth"),
-        ("max_children:\n", 1, "max_children"),
-        ("0: 3\n", 1, "unknown field"),
-        ("- 1\n- 2\n", 1, "mapping"),
-        ("two\n", 1, "mapping"),
-    ] {
-        let error = Limits::parse(text).expect_err(text);
-        assert_eq!(error.line, Some(line), "{text:?}: {error}");
-        assert!(error.why.contains(says), "{text:?}: {error}");
-    }
-    assert!(Limits::parse("max_depth: [").is_err());
-    assert!(Limits::parse("max_depth: 1\n---\nmax_depth: 2\n").is_err());
-}
-
-#[test]
 fn a_start_needs_room_in_depth_and_among_the_workers() {
     let defaults = Limits::default();
     assert_eq!(defaults.admit(0, 100), Ok(()));

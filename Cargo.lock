@@ -5512,6 +5512,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "yaml_serde",
  "zeroize",
  "zmodem2",
 ]
@@ -5632,11 +5633,9 @@ dependencies = [
  "png",
  "regex",
  "regex-syntax",
- "serde",
  "serde_json",
  "sha2",
  "thiserror 2.0.21",
- "yaml_serde",
  "zmodem2",
  "zune-jpeg",
 ]

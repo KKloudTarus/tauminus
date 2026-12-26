@@ -267,6 +267,8 @@ const LAYER_RULES: &[(&str, &[&str])] = &[
             "toml",
             "tracing",
             "url",
+            // yaml_serde decodes the text of `.tauminus/agents.yaml`, read elsewhere (#1187).
+            "yaml_serde",
             "zeroize",
         ],
     ),

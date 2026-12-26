@@ -28,6 +28,7 @@
 //! and the CLI's conversation reference, and the log neither.
 
 pub mod intro;
+pub mod limits;
 #[cfg(test)]
 mod tests;
 
@@ -1094,7 +1095,7 @@ impl AgentCalls {
             .await
             .map_err(broken)?
         {
-            Some(text) => Limits::parse(&text).map_err(|e| broken(e.to_string())),
+            Some(text) => limits::parse(&text).map_err(|e| broken(e.to_string())),
             None => Ok(Limits::default()),
         }
     }

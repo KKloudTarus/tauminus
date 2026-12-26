@@ -12,7 +12,6 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Deserializer, de};
 use thiserror::Error;
 
 use crate::agent_launch::{AgentCli, LaunchToken};
@@ -261,15 +260,6 @@ impl Default for Limits {
     }
 }
 
-/// Why `.tauminus/agents.yaml` cannot be used.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("{why}")]
-pub struct LimitsError {
-    /// Counted from 1.
-    pub line: Option<usize>,
-    pub why: String,
-}
-
 /// A start the limits refuse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum TreeLimit {
@@ -287,18 +277,6 @@ pub enum TreeLimit {
 }
 
 impl Limits {
-    /// A YAML mapping of the optional keys `max_depth` and `max_children`.
-    /// An empty file is the defaults.
-    ///
-    /// # Errors
-    /// Anything else, with the line when the parser knows it.
-    pub fn parse(text: &str) -> Result<Self, LimitsError> {
-        yaml_serde::from_str(text).map_err(|error| LimitsError {
-            line: error.location().map(|at| at.line()),
-            why: error.to_string(),
-        })
-    }
-
     /// Whether an opener at `depth` with `running` workers that have not
     /// ended may open one more.
     ///
@@ -315,80 +293,6 @@ impl Limits {
             Some(max) if running >= max as usize => Err(TreeLimit::Children { running, max }),
             _ => Ok(()),
         }
-    }
-}
-
-/// Reads one key. A key already taken is refused while the parser is still at
-/// it, so that the error has its line.
-struct Key {
-    depth_taken: bool,
-    children_taken: bool,
-}
-
-impl<'de> de::DeserializeSeed<'de> for Key {
-    /// Whether it is `max_depth`; else it is `max_children`.
-    type Value = bool;
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
-        deserializer.deserialize_identifier(self)
-    }
-}
-
-impl de::Visitor<'_> for Key {
-    type Value = bool;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("max_depth or max_children")
-    }
-
-    fn visit_str<E: de::Error>(self, key: &str) -> Result<bool, E> {
-        match key {
-            "max_depth" if self.depth_taken => Err(E::duplicate_field("max_depth")),
-            "max_depth" => Ok(true),
-            "max_children" if self.children_taken => Err(E::duplicate_field("max_children")),
-            "max_children" => Ok(false),
-            _ => Err(E::unknown_field(key, &["max_depth", "max_children"])),
-        }
-    }
-}
-
-struct LimitsVisitor;
-
-impl<'de> de::Visitor<'de> for LimitsVisitor {
-    type Value = Limits;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a mapping of max_depth and max_children")
-    }
-
-    // An empty document.
-    fn visit_none<E: de::Error>(self) -> Result<Limits, E> {
-        Ok(Limits::default())
-    }
-
-    fn visit_unit<E: de::Error>(self) -> Result<Limits, E> {
-        Ok(Limits::default())
-    }
-
-    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Limits, A::Error> {
-        let (mut depth, mut children) = (None, None);
-        while let Some(is_depth) = map.next_key_seed(Key {
-            depth_taken: depth.is_some(),
-            children_taken: children.is_some(),
-        })? {
-            let slot = if is_depth { &mut depth } else { &mut children };
-            *slot = Some(map.next_value::<u32>()?);
-        }
-        Ok(Limits {
-            max_depth: depth.unwrap_or(Limits::default().max_depth),
-            max_children: children,
-        })
-    }
-}
-
-impl<'de> Deserialize<'de> for Limits {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(LimitsVisitor)
     }
 }
 

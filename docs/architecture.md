@@ -356,7 +356,7 @@ The agent's text-only screen uses the desktop terminal's xterm Unicode 11 cell w
 | `x11rb-protocol@0.14.0` | Rust bindings to X11 | MIT OR Apache-2.0 | Active | 2026-12-14 | 513,842 |
 | `x509-parser@0.18.1` | X.509 certificate parser | MIT OR Apache-2.0 | Active | 2026-08-06 | 102,625 |
 | `xattr@1.7.0` | unix extended filesystem attributes | MIT OR Apache-2.0 | Active | 2026-12-01 | 14,250 |
-| `yaml_serde@0.10.7` | Decodes YAML errors from `gcloud` so the cloud adapter can recognize a refused VM launch, and reads the agent limits file `.tauminus/agents.yaml` in the domain | MIT OR Apache-2.0 | Active | 2026-08-18 | 72,752 |
+| `yaml_serde@0.10.7` | Decodes YAML errors from `gcloud` so the cloud adapter can recognize a refused VM launch, and reads the agent limits file `.tauminus/agents.yaml` in the app layer | MIT OR Apache-2.0 | Active | 2026-08-18 | 72,752 |
 | `zeroize@1.9.2` | Securely clear secrets from memory with a simple trait built on stable Rust primitives which guarantee memory is zeroed using an operation will not be 'optimized away' by the compiler. Uses a portable pure Rust implementation that works everywhere, even WASM, with `asm!` optimizations on select platforms | Apache-2.0 OR MIT | Active | 2026-12-07 | 30,529 |
 | `zune-core@0.5.4` | Core utilities for image processing in the zune family of crates | MIT OR Apache-2.0 OR Zlib | Active | 2026-12-07 | 30,963 |
 | `zune-jpeg@0.5.17` | A fast, correct and safe jpeg decoder | MIT OR Apache-2.0 OR Zlib | Active | 2026-12-25 | 221,844 |
