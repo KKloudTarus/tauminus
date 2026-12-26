@@ -150,13 +150,15 @@ fn listen(home: &Path, data: &Path) -> Option<String> {
     }
 }
 
-/// What local terminals are told. A test listens nowhere.
+/// What local terminals are told. Also manages the installed command as app
+/// state. A test listens nowhere.
 pub(crate) fn set_up<R: tauri::Runtime>(
     app: &tauri::App<R>,
     data: &Path,
     home: Option<&Path>,
 ) -> CallSetup {
     let helper = helper(app.path().resource_dir().ok(), data);
+    crate::command_line::manage(app, data, home, Arc::clone(&helper));
     let listening = home.filter(|_| !cfg!(test));
     CallSetup {
         endpoint: listening.and_then(|home| listen(home, data)),

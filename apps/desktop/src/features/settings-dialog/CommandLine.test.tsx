@@ -1,0 +1,60 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import { expect, it } from "vitest";
+import { render } from "vitest-browser-react";
+
+import type { CommandLineClient } from "@/ipc/command-line.ts";
+import { fakeCommandLine } from "@/ipc/fake-command-line.ts";
+import { fakeSettings } from "@/ipc/fake-settings.ts";
+
+import { CommandLine } from "./CommandLine.tsx";
+import { SettingsDialog } from "./SettingsDialog.tsx";
+
+const row = async (client: CommandLineClient) => {
+  const open = async () => client;
+  return render(<CommandLine client={open} />);
+};
+
+it("installs and removes the command and says where it stands", async () => {
+  const screen = await row(fakeCommandLine({ warning: "Add /home/u/.local/bin to your PATH." }));
+  await expect.element(screen.getByText("Not installed")).toBeVisible();
+  expect(screen.getByText(/to your PATH/).query()).toBeNull();
+  await screen.getByRole("button", { name: "Install", exact: true }).click();
+  await expect.element(screen.getByText("Installed", { exact: true })).toBeVisible();
+  await expect.element(screen.getByText("Add /home/u/.local/bin to your PATH.")).toBeVisible();
+  await screen.getByRole("button", { name: "Remove", exact: true }).click();
+  await expect.element(screen.getByText("Not installed")).toBeVisible();
+  expect(screen.getByRole("alert").query()).toBeNull();
+});
+
+it("shows why an install failed and stays as it was", async () => {
+  const screen = await row(fakeCommandLine({ refuse: "it is not Tauminus's" }));
+  await screen.getByRole("button", { name: "Install", exact: true }).click();
+  await expect
+    .element(screen.getByRole("alert"))
+    .toHaveTextContent("Could not install: it is not Tauminus's");
+  await expect.element(screen.getByText("Not installed")).toBeVisible();
+});
+
+const open = async () => fakeCommandLine();
+
+it.each([
+  ["this computer", undefined, true],
+  ["a saved host", "web", false],
+])("shows the row for %s only where it belongs", async (_name, host, shown) => {
+  const screen = await render(
+    <SettingsDialog
+      client={fakeSettings()}
+      hosts={[{ id: "web", name: "web" }]}
+      host={host}
+      group="agents"
+      commandLine={open}
+      onClose={() => undefined}
+    />,
+  );
+  await expect.element(screen.getByText("Custom command and launch arguments")).toBeVisible();
+  await expect
+    .poll(() => screen.getByRole("region", { name: "Command line" }).query() !== null)
+    .toBe(shown);
+});
