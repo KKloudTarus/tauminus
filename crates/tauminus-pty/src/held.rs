@@ -494,14 +494,25 @@ fn argv_of_in(
     let starts = crate::starts_as(&command);
     crate::check_cmd_working_directory(&command, starts.as_deref()).map_err(Unheld::Failed)?;
     folder_there_in(shell, folders.read).map_err(Unheld::Failed)?;
+    let mut argv = command
+        .get_argv()
+        .iter()
+        .map(|word| text(word))
+        .collect::<Result<Vec<_>, _>>()?;
+    // The program as this terminal found it, whole: a name such as
+    // `C:tool.exe`, or one found in a `PATH` folder such as `C:bin`, is in
+    // the folder this app has on that drive, which the holder does not
+    // share. The default program is the one ComSpec names, which the holder
+    // reads from the same environment.
+    if let Some(found) = (!command.is_default_prog())
+        .then(|| crate::resolved(&command))
+        .flatten()
+    {
+        let whole = std::path::absolute(&found).map_or(found, PathBuf::into_os_string);
+        argv[0] = text(&whole)?;
+    }
     Ok(Program {
-        // The default program is the one ComSpec names, which the holder
-        // reads from the same environment.
-        argv: command
-            .get_argv()
-            .iter()
-            .map(|word| text(word))
-            .collect::<Result<_, _>>()?,
+        argv,
         arg0: None,
         cwd: text(&folder)?,
         env: command
@@ -849,6 +860,50 @@ mod tests {
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
+
+    /// The holder is given the program as this terminal found it, whole: a
+    /// name relative to a drive, and a `PATH` folder named so, are in the
+    /// folder this app has on that drive, which the holder does not share.
+    #[test]
+    fn a_held_launch_names_its_program_whole() {
+        let here = std::env::current_dir().unwrap();
+        let drive = &here.to_str().unwrap()[..2];
+        let sub = tempfile::tempdir_in(&here).unwrap();
+        let whole = sub.path().join("tool.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &whole).unwrap();
+        let name = sub.path().file_name().unwrap().to_str().unwrap();
+        let plain = IntegratedPtyLauncher::new(crate::ShellIntegration::new(
+            sub.path().join("integration"),
+        ));
+        let relative = format!(r"{drive}{name}");
+        for (program, env) in [
+            (format!(r"{relative}\tool.exe"), vec![]),
+            (
+                "tool".to_owned(),
+                vec![
+                    ("PATH".to_owned(), relative.clone()),
+                    ("PATHEXT".to_owned(), ".EXE".to_owned()),
+                ],
+            ),
+        ] {
+            let shell = LocalShell {
+                program: Some(program.clone()),
+                cwd: Some(sub.path().to_owned()),
+                env,
+                ..LocalShell::default()
+            };
+            let command = plain.command(&shell);
+            let Ok(launch) = argv_of(&command, &shell) else {
+                panic!("{program} is held");
+            };
+            // The search spells the extension as `PATHEXT` does.
+            let found = String::from_utf8_lossy(&launch.argv[0]).into_owned();
+            assert!(
+                found.eq_ignore_ascii_case(&whole.to_string_lossy()),
+                "{program}: {found}"
+            );
+        }
+    }
 
     /// A held launch of cmd.exe, also for a batch file however its name is
     /// spelled, is refused a folder on another machine before that folder
