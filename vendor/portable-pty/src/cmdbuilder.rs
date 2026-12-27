@@ -630,10 +630,12 @@ impl CommandBuilder {
     }
 
     pub(crate) fn current_directory(&self) -> Option<Vec<u16>> {
-        let home: Option<&OsStr> = self
-            .get_env("USERPROFILE")
-            .filter(|path| Path::new(path).is_dir());
-        let dir: Option<&OsStr> = self.cwd.as_deref().or(home);
+        // The user's folder is looked at only when no folder is named: it
+        // may be on another machine.
+        let dir: Option<&OsStr> = self.cwd.as_deref().or_else(|| {
+            self.get_env("USERPROFILE")
+                .filter(|path| Path::new(path).is_dir())
+        });
 
         dir.map(|dir| {
             let mut wide = vec![];

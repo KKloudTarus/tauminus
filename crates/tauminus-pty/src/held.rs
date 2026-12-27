@@ -420,9 +420,18 @@ fn text_bytes(text: &OsStr) -> Option<Vec<u8>> {
 }
 
 /// The folder a shell would start in, if it is there.
+#[cfg(unix)]
 fn folder_there(shell: &LocalShell) -> Result<(), LaunchError> {
+    folder_there_in(shell, &|folder| std::fs::read_dir(folder).map(drop))
+}
+
+/// [`folder_there`], reading folders through `read`.
+fn folder_there_in(
+    shell: &LocalShell,
+    read: &dyn Fn(&Path) -> io::Result<()>,
+) -> Result<(), LaunchError> {
     if let Some(path) = &shell.cwd
-        && let Err(source) = std::fs::read_dir(path)
+        && let Err(source) = read(path)
     {
         return Err(LaunchError::FolderUnavailable {
             path: path.clone(),
@@ -436,9 +445,23 @@ fn folder_there(shell: &LocalShell) -> Result<(), LaunchError> {
 /// finds the program on the `PATH` given, as the app's terminal does.
 #[cfg(windows)]
 fn argv_of(command: &CommandBuilder, shell: &LocalShell) -> Result<Program, Unheld> {
-    folder_there(shell).map_err(Unheld::Failed)?;
+    argv_of_in(command, shell, &|folder| {
+        std::fs::read_dir(folder).map(drop)
+    })
+}
+
+/// [`argv_of`], reading folders through `read`. cmd.exe is refused a folder
+/// on another machine by its name first, so that folder is not read for a
+/// launch refused there.
+#[cfg(windows)]
+fn argv_of_in(
+    command: &CommandBuilder,
+    shell: &LocalShell,
+    read: &dyn Fn(&Path) -> io::Result<()>,
+) -> Result<Program, Unheld> {
     let starts = crate::starts_as(command);
     crate::check_cmd_working_directory(command, starts.as_deref()).map_err(Unheld::Failed)?;
+    folder_there_in(shell, read).map_err(Unheld::Failed)?;
     let not_text = || Unheld::Plain("its command is not text".into());
     let text = |word: &OsStr| text_bytes(word).ok_or_else(not_text);
     Ok(Program {
@@ -474,10 +497,12 @@ pub(crate) fn start_folder_in(
     command: &CommandBuilder,
     is_dir: &dyn Fn(&Path) -> bool,
 ) -> Option<std::ffi::OsString> {
-    let home = command
-        .get_env("USERPROFILE")
-        .filter(|home| is_dir(Path::new(home)));
-    let folder = command.get_cwd().map(OsStr::new).or(home);
+    // The user's folder is looked at only when no folder is named.
+    let folder = command.get_cwd().map(OsStr::new).or_else(|| {
+        command
+            .get_env("USERPROFILE")
+            .filter(|home| is_dir(Path::new(home)))
+    });
     let folder = folder.map_or_else(std::env::current_dir, std::path::absolute);
     folder.ok().map(PathBuf::into_os_string)
 }
@@ -794,6 +819,52 @@ mod tests {
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
+
+    /// A held launch of cmd.exe, also for a batch file however its name is
+    /// spelled, is refused a folder on another machine before that folder
+    /// is read. A local folder that is gone is still told as such.
+    #[test]
+    fn a_held_cmd_is_refused_a_share_without_reading_it() {
+        use std::cell::Cell;
+        let local = tempfile::tempdir().unwrap();
+        let script = local.path().join("sample.cmd");
+        std::fs::write(&script, "@echo off\r\n").unwrap();
+        let script = script.to_str().unwrap().to_owned();
+        let system = std::env::var("SystemRoot").unwrap();
+        let cmd = format!(r"{system}\System32\cmd.exe");
+        let plain = IntegratedPtyLauncher::new(crate::ShellIntegration::new(
+            local.path().join("integration"),
+        ));
+        let shell_in = |program: &str, folder: &Path| LocalShell {
+            program: Some(program.to_owned()),
+            cwd: Some(folder.to_owned()),
+            ..LocalShell::default()
+        };
+        for folder in [r"\\server\share\project", r"\\?\UNC\server\share\project"] {
+            for program in [cmd.clone(), script.clone(), format!(r"{script}\.")] {
+                let shell = shell_in(&program, Path::new(folder));
+                let command = plain.command(&shell);
+                let read = Cell::new(0);
+                let said = argv_of_in(&command, &shell, &|_| {
+                    read.set(read.get() + 1);
+                    Err(io::ErrorKind::NotFound.into())
+                });
+                assert!(
+                    matches!(&said, Err(Unheld::Failed(LaunchError::FolderUnavailable { source, .. }))
+                        if source.kind() == io::ErrorKind::Unsupported),
+                    "{program} in {folder}"
+                );
+                assert_eq!(read.get(), 0, "{program} in {folder}");
+            }
+        }
+        let gone = local.path().join("gone");
+        let shell = shell_in(&script, &gone);
+        let command = plain.command(&shell);
+        assert!(matches!(
+            argv_of(&command, &shell),
+            Err(Unheld::Failed(LaunchError::FolderUnavailable { path, .. })) if path == gone
+        ));
+    }
 
     #[test]
     fn a_launch_of_the_apps_own_terminal_can_be_read() {

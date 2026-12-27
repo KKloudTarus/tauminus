@@ -1294,9 +1294,9 @@ mod windows {
                 let mut here = CommandBuilder::new(program);
                 here.env("USERPROFILE", profile);
                 here.cwd(local.path());
-                let (said, _, read) = prepare_offline(&mut here);
+                let (said, looked, read) = prepare_offline(&mut here);
                 assert!(said.is_ok(), "{program} here: {said:?}");
-                assert_eq!(read, 0);
+                assert_eq!((looked, read), (0, 0), "{program} here");
             }
             let mut default = CommandBuilder::new_default_prog();
             default.env("USERPROFILE", profile);
