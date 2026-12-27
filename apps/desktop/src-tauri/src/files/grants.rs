@@ -157,12 +157,14 @@ impl TransferPlan {
         new_plan: bool,
         benchmark: Option<(Option<u32>, String)>,
         no_additions: bool,
+        confirmed: bool,
     ) -> Result<(), CommandError> {
         let mut scope = self
             .benchmark_download
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match (scope.as_mut(), benchmark) {
+            (Some(_), None) if confirmed => *scope = None,
             (None, Some((Some(session), path))) if new_plan => {
                 *scope = Some((session, path, None));
             }
@@ -174,6 +176,31 @@ impl TransferPlan {
             _ => return Err(unavailable()),
         }
         Ok(())
+    }
+
+    fn benchmark_selections(&self) -> Option<Vec<Arc<Selection>>> {
+        let selected = self
+            .selections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.benchmark_download
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+            .then(|| selected.clone())
+    }
+
+    /// `None` keeps the basename and disables the queue's interactive conflict choices.
+    pub(super) fn queue_choice<'a>(
+        &self,
+        name: &'a str,
+        approval: Option<tauminus_app::FileVersion>,
+    ) -> Option<(&'a str, Option<tauminus_app::FileVersion>)> {
+        self.benchmark_download
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none()
+            .then_some((name, approval))
     }
 
     pub(super) fn check_existing(
@@ -213,6 +240,13 @@ impl TransferPlan {
         spec: &super::SftpCopySpec,
         operation: Option<u32>,
     ) -> Result<(), CommandError> {
+        if !self.allows_file(spec) {
+            return Err(unavailable());
+        }
+        self.begin_receipt(operation)
+    }
+
+    fn allows_file(&self, spec: &super::SftpCopySpec) -> bool {
         let restricted = self
             .benchmark_download
             .lock()
@@ -225,9 +259,9 @@ impl TransferPlan {
                 || spec.name != "payload.bin"
                 || spec.replace.is_some())
         {
-            return Err(unavailable());
+            return false;
         }
-        self.begin_receipt(operation)
+        true
     }
 
     fn begin_receipt(&self, operation: Option<u32>) -> Result<(), CommandError> {
@@ -530,7 +564,7 @@ impl TransferGrants {
         retained: Vec<Arc<Selection>>,
         new: Vec<Selection>,
     ) -> Result<u32, CommandError> {
-        self.retain_scoped_selection(generation, plan, retained, new, None)
+        self.retain_scoped_selection(generation, plan, retained, new, None, false)
     }
 
     fn retain_scoped_selection(
@@ -540,6 +574,7 @@ impl TransferGrants {
         retained: Vec<Arc<Selection>>,
         new: Vec<Selection>,
         benchmark: Option<(Option<u32>, String)>,
+        confirmed: bool,
     ) -> Result<u32, CommandError> {
         if let Some((Some(session), path)) = &benchmark
             && !matches!(new.as_slice(), [Selection::Remote { session: selected, name, access: TransferAccess::Read, directory: false }] if selected == session && name == path)
@@ -582,6 +617,14 @@ impl TransferGrants {
             .selections
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if confirmed
+            && (retained.len() != held.len()
+                || held
+                    .iter()
+                    .any(|one| !retained.iter().any(|known| Arc::ptr_eq(one, known))))
+        {
+            return Err(unavailable());
+        }
         let mut additions = Vec::<Arc<Selection>>::new();
         for selected in retained {
             if !held
@@ -611,7 +654,7 @@ impl TransferGrants {
             ));
         }
         // Validation is complete. Consume picker entries and install the entire batch together.
-        target.bind_benchmark(plan.is_none(), benchmark, additions.is_empty())?;
+        target.bind_benchmark(plan.is_none(), benchmark, additions.is_empty(), confirmed)?;
         plans
             .picked
             .retain(|picked| !additions.iter().any(|entry| Arc::ptr_eq(entry, picked)));
@@ -1139,7 +1182,13 @@ pub(crate) async fn transfer_authorize<R: tauri::Runtime>(
     }
     let benchmark_approved =
         benchmark_authorized(&grants, &files, id, access, &pending, active.as_deref()).await?;
+    let mut confirmed = false;
     if !benchmark_approved {
+        if let Some(selected) = active.as_ref().and_then(|plan| plan.benchmark_selections()) {
+            confirm_selections(app.clone(), &files, &selected).await?;
+            retained = selected;
+            confirmed = true;
+        }
         confirm_transfer(app.clone(), &files, id, access, &pending).await?;
     }
     if let Some(id) = id {
@@ -1172,7 +1221,54 @@ pub(crate) async fn transfer_authorize<R: tauri::Runtime>(
         retained,
         selected_locations,
         benchmark_path.map(|path| (id, path)),
+        confirmed,
     )
+}
+
+pub(super) async fn file_plan<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    registry: &TransferGrants,
+    files: &Files,
+    id: u32,
+    spec: &super::SftpCopySpec,
+) -> Result<Arc<TransferPlan>, CommandError> {
+    let generation = registry.generation();
+    let plan = registry.plan(id)?;
+    if !plan.allows_file(spec)
+        && let Some(selected) = plan.benchmark_selections()
+    {
+        let _prompt = registry
+            .prompt
+            .try_lock()
+            .map_err(|_| invalid("Finish the open transfer approval first"))?;
+        confirm_selections(app, files, &selected).await?;
+        registry.retain_scoped_selection(generation, Some(id), selected, Vec::new(), None, true)?;
+    }
+    Ok(plan)
+}
+
+async fn confirm_selections<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    files: &Files,
+    selected: &[Arc<Selection>],
+) -> Result<(), CommandError> {
+    for selected in selected {
+        let (id, path, access) = match &**selected {
+            Selection::Remote {
+                session,
+                name,
+                access,
+                ..
+            } => (Some(*session), name.clone(), *access),
+            Selection::Local { name, access, .. } => (
+                None,
+                name.to_str().ok_or_else(unavailable)?.to_owned(),
+                *access,
+            ),
+        };
+        confirm_transfer(app.clone(), files, id, access, &[path]).await?;
+    }
+    Ok(())
 }
 
 async fn benchmark_authorized(
@@ -1385,7 +1481,8 @@ mod tests {
                         access: TransferAccess::Read,
                         directory: true,
                     }],
-                    Some((Some(7), path.into()))
+                    Some((Some(7), path.into())),
+                    false
                 )
                 .is_err()
         );
@@ -1401,6 +1498,7 @@ mod tests {
             Some("received".into()),
         ));
         assert!(plan.begin_enqueue(None).is_err());
+        assert!(plan.queue_choice("payload.bin", None).is_none());
         assert!(
             plan.check_existing(None, "received", &["payload.bin".into()])
                 .is_ok()
@@ -1434,6 +1532,167 @@ mod tests {
         spec.from = Some(7);
         spec.path.push_str("/child");
         assert!(plan.begin_file(&spec, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn explicit_consent_can_upgrade_the_entire_unchanged_benchmark_selection() {
+        let grants = TransferGrants::default();
+        let source = "/fixture/source/payload.bin";
+        let id = grants
+            .retain_scoped_selection(
+                grants.generation(),
+                None,
+                Vec::new(),
+                vec![Selection::Remote {
+                    session: 7,
+                    name: source.into(),
+                    access: TransferAccess::Read,
+                    directory: false,
+                }],
+                Some((Some(7), source.into())),
+                false,
+            )
+            .unwrap();
+        let plan = grants.plan(id).unwrap();
+        let selected = plan.benchmark_selections().unwrap();
+        assert!(
+            grants
+                .retain_scoped_selection(
+                    grants.generation(),
+                    Some(id),
+                    selected.clone(),
+                    vec![Selection::Remote {
+                        session: 8,
+                        name: "/other".into(),
+                        access: TransferAccess::Write,
+                        directory: true,
+                    }],
+                    None,
+                    false
+                )
+                .is_err()
+        );
+        assert!(
+            grants
+                .retain_scoped_selection(
+                    grants.generation(),
+                    Some(id),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    true
+                )
+                .is_err()
+        );
+        assert!(plan.queue_choice("renamed.bin", None).is_none());
+        grants
+            .retain_scoped_selection(
+                grants.generation(),
+                Some(id),
+                selected,
+                vec![Selection::Remote {
+                    session: 8,
+                    name: "/other".into(),
+                    access: TransferAccess::Write,
+                    directory: true,
+                }],
+                None,
+                true,
+            )
+            .unwrap();
+        assert!(plan.benchmark_selections().is_none());
+        assert!(plan.queue_choice("renamed.bin", None).is_some());
+        assert!(
+            plan.begin_file(
+                &super::super::SftpCopySpec {
+                    from: Some(7),
+                    path: source.into(),
+                    to: Some(8),
+                    into: "/other".into(),
+                    name: "renamed.bin".into(),
+                    replace: None,
+                },
+                None
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn changing_a_restricted_copy_requires_consent_for_every_implicit_selection() {
+        struct Decide {
+            allow: bool,
+            questions: Mutex<Vec<String>>,
+        }
+        impl ApproveTransfer for Decide {
+            fn approve(&self, question: String) -> BoxFuture<'_, bool> {
+                self.questions.lock().unwrap().push(question);
+                Box::pin(async { self.allow })
+            }
+        }
+        for allow in [false, true] {
+            let consent = Arc::new(Decide {
+                allow,
+                questions: Mutex::default(),
+            });
+            let (app, _scratch) = crate::ipc_tests::app_with_builder(
+                if allow {
+                    "consented-copy-upgrade"
+                } else {
+                    "refused-copy-upgrade"
+                },
+                |_| {},
+                tauri::test::mock_builder().manage(TransferConsent(consent.clone())),
+            );
+            let home = app.state::<super::super::Home>().0.clone().unwrap();
+            let source = home.join("payload.bin");
+            let destination = home.join("received");
+            std::fs::write(&source, b"fixture").unwrap();
+            std::fs::create_dir_all(&destination).unwrap();
+            let registry = app.state::<TransferGrants>();
+            let id = tauri::async_runtime::block_on(async {
+                registry.selected_plan(&source, &destination)
+            });
+            let plan = registry.plan(id).unwrap();
+            // Exercise the upgrade boundary with real pinned local selections;
+            // registration of the remote fixture is covered separately.
+            *plan.benchmark_download.lock().unwrap() = Some((
+                7,
+                "/fixture/source/payload.bin".into(),
+                Some(destination.display().to_string()),
+            ));
+            let result = crate::ipc_tests::call(
+                &app,
+                "transfer_sftp_file",
+                serde_json::json!({
+                    "spec": {"from": null, "to": null, "path": source, "into": destination, "name": "renamed.bin", "replace": null},
+                    "plan": id, "operation": 1
+                }),
+            );
+            if allow {
+                assert!(result.unwrap().is_number());
+                assert!(plan.benchmark_selections().is_none());
+                tauri::async_runtime::block_on(async {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        while !destination.join("renamed.bin").exists() {
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                });
+                assert_eq!(
+                    std::fs::read(destination.join("renamed.bin")).unwrap(),
+                    b"fixture"
+                );
+                assert_eq!(consent.questions.lock().unwrap().len(), 2);
+            } else {
+                assert_eq!(result.unwrap_err()["code"], "cancelled");
+                assert!(plan.benchmark_selections().is_some());
+                assert!(!destination.join("renamed.bin").exists());
+                assert_eq!(consent.questions.lock().unwrap().len(), 1);
+            }
+        }
     }
 
     #[cfg(feature = "bench-mixed-profile")]

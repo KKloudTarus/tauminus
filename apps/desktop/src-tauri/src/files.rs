@@ -852,7 +852,12 @@ impl FileVersionSpec {
 
 #[tauri::command]
 #[specta::specta]
-pub(crate) async fn transfer_sftp_file(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Tauri injects services separately from the wire fields"
+)]
+pub(crate) async fn transfer_sftp_file<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     grants: State<'_, TransferGrants>,
     files: State<'_, Arc<Files>>,
     project_files: State<'_, Arc<ProjectFiles>>,
@@ -861,14 +866,14 @@ pub(crate) async fn transfer_sftp_file(
     plan: u32,
     operation: Option<u32>,
 ) -> Result<u32, CommandError> {
-    let grants = grants.plan(plan)?;
+    let grants = grants::file_plan(app, &grants, &files, plan, &spec).await?;
     grants.begin_file(&spec, operation)?;
     let result = async {
         let path = checked(&spec.path)?;
         let into = checked(&spec.into)?;
         let name = checked(&spec.name)?;
         let approval = spec.replace.map(FileVersionSpec::parse).transpose()?;
-        let selected = Some((name, approval));
+        let selected = grants.queue_choice(name, approval);
         let id = if let Some(to) = spec.to {
             let parent_row = grants
                 .remote(&files, to, into, TransferAccess::Write)
