@@ -849,7 +849,9 @@ mod tests {
         };
         let command = IntegratedPtyLauncher::new(crate::ShellIntegration::new("/nowhere".into()))
             .command(&shell);
-        let program = argv_of(&command, &shell).unwrap();
+        let Ok(program) = argv_of(&command, &shell) else {
+            panic!("the command of a plain shell has a program");
+        };
         for (name, value) in &shell.env {
             let pair = (name.clone().into_bytes(), value.clone().into_bytes());
             assert!(program.env.contains(&pair), "{name}");
