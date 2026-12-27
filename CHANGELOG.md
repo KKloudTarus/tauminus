@@ -106,6 +106,10 @@ and this project adheres to
   ([#918](https://github.com/KKloudTarus/tauminus/pull/918)).
 - The Broadcast paused badge stays readable beside the pane controls
   ([#936](https://github.com/KKloudTarus/tauminus/pull/936)).
+- Codex and GitHub Copilot CLI installed with npm on Linux ARM, and Cline
+  installed with npm on Linux, are listed under **Agents** when they are started
+  in a terminal
+  ([#1218](https://github.com/KKloudTarus/tauminus/issues/1218)).
 
 ## [0.1.0] - 2026-12-13
 
