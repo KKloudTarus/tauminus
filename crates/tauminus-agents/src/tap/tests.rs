@@ -768,21 +768,30 @@ async fn reports_the_full_queue_holds_back_keep_the_bound_of_one_batch() {
     }
 }
 
-/// A `working` said again is no change: held back by a full queue, eight of
-/// them before a turn's end cost no report, in one chunk or in eight.
+/// A `working` said again, or a `clear` after a `clear`, is no change: held
+/// back by a full queue, eight of them before a turn's end cost no report, in
+/// one chunk or in one chunk each.
 #[tokio::test(start_paused = true)]
-async fn repeated_working_reports_do_not_count_against_the_bound() {
+async fn repeated_reports_do_not_count_against_the_bound() {
     use tauminus_domain::agent_status::{AgentState, HostTime, Source, TurnResult};
 
     let report = |state: &str| format!("\x1b]7501;app=demo:state={state}\x07");
+    let eight = |state| std::iter::repeat_n(state, 8);
     for (ends, result) in [
-        (["done", "idle"], Some(TurnResult::Completed)),
-        (["idle", "working"], None),
+        (
+            eight("working").chain(["done", "idle"]).collect::<Vec<_>>(),
+            Some(TurnResult::Completed),
+        ),
+        (eight("working").chain(["idle", "working"]).collect(), None),
+        (
+            std::iter::once("working")
+                .chain(eight("clear"))
+                .chain(["done", "idle"])
+                .collect(),
+            Some(TurnResult::Completed),
+        ),
     ] {
-        let reports: Vec<String> = std::iter::repeat_n("working", 8)
-            .chain(ends)
-            .map(report)
-            .collect();
+        let reports: Vec<String> = ends.iter().copied().map(report).collect();
         let mut seen = Vec::new();
         for together in [true, false] {
             let screens = screens();
