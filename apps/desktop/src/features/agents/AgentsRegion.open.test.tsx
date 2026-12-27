@@ -2197,6 +2197,24 @@ describe("what a session is called", () => {
       .element(page.getByRole("option", { name: /^Split work/u }))
       .not.toBeInTheDocument();
   });
+
+  it("is its tab's name in the palette once it exited and the pane stayed", async () => {
+    const { app, agents, host, pane, key, tabId } = await hostRow();
+    app.workspace.renameTab(tabId, "Reviewer");
+    const controller = app.workspace.terminal(pane)!;
+    // A pane with a conversation to resume outlives its agent.
+    controller.rememberConversation({ hostId: host.id, cli: "claude-code", id: "c1" });
+    controller.type("exit\r");
+    await waitFor(() => expect(controller.getStatus().kind).toBe("exited"));
+    await waitFor(() => expect(agents.rows()).toEqual([]));
+    agents.restore(key, "claude-code");
+    app.setPaletteOpen(true);
+    await page.getByRole("combobox").fill("agent session");
+    // The tab's own entry and the agent's.
+    await expect
+      .poll(() => page.getByRole("option", { name: /^Reviewer/u }).elements())
+      .toHaveLength(2);
+  });
 });
 
 /** The element of the pane `pane`. */
@@ -2479,6 +2497,7 @@ describe("what the person does in a pane while an agent is looked for", () => {
     });
     await userEvent.keyboard("{Tab}");
     await givesWay(made, made.release);
+    expect(document.activeElement?.closest("dialog")).toBeTruthy();
   });
 
   it("gives way to a key in a paste question", async () => {
@@ -2511,6 +2530,7 @@ describe("what the person does in a pane while an agent is looked for", () => {
     const made = await heldFromPane();
     made.input.dispatchEvent(input());
     await givesWay(made, made.release);
+    expect(made.backend.written).toEqual([]);
   });
 
   it("gives way to a key in a pane that types to the others too", async () => {
@@ -2529,16 +2549,20 @@ describe("what the person does in a pane while an agent is looked for", () => {
     const { app, backend, pane, input, release } = await heldFromPane();
     const { terminal } = app.workspace.terminal(pane)!;
     window.tauminusSentToHost = [];
-    const sent = () => window.tauminusSentToHost!.join("");
     // Focus reports on, then the queries a program makes.
     await new Promise<void>((done) => terminal.write("\u001b[?1004h\u001b[c", done));
     input.blur();
     input.focus();
-    await waitFor(() => expect(sent()).toContain("\u001b[I"));
-    await waitFor(() => expect(sent()).toContain("\u001b[?"));
+    await waitFor(() => {
+      const sent = window.tauminusSentToHost!.join("");
+      expect(sent).toContain("\u001b[I");
+      expect(sent).toContain("\u001b[?");
+    });
     const cols = terminal.cols;
-    const frame = document.querySelector<HTMLElement>("[data-pane-id]")!.closest("body > div > div");
-    (frame as HTMLElement).style.width = "900px";
+    const frame = document
+      .querySelector("[data-pane-id]")!
+      .closest<HTMLElement>("body > div > div");
+    frame!.style.width = "900px";
     await waitFor(() => expect(terminal.cols).toBeLessThan(cols));
     release();
     await waitFor(() => expect(backend.attached).toEqual(["session-1"]));
@@ -2586,22 +2610,23 @@ async function keepsFocus(dialog: () => Element | null | undefined, release: () 
   expect(dialog()?.contains(document.activeElement)).toBe(true);
 }
 
-describe("a dialog opened while an agent is looked for", () => {
-  /** A second agent that asks for something, so Needs input has a flyout to open. */
-  async function asking() {
-    const made = await paneless();
-    made.agents.report(made.agents.openPlain(startRequest), {
-      activity: "needsInput",
-      inputKind: "permission",
-    });
-    return made;
-  }
-  const trigger = () => page.getByRole("button", { name: "1 needs input", exact: true });
-  const flyout = () => page.getByRole("dialog", { name: "Needs input", exact: true });
-  const shownFlyout = () => flyout().query();
+/** A second agent that asks for something, so Needs input has a flyout to open. */
+async function withFlyout() {
+  const made = await paneless();
+  made.agents.report(made.agents.openPlain(startRequest), {
+    activity: "needsInput",
+    inputKind: "permission",
+  });
+  return made;
+}
 
+const trigger = () => page.getByRole("button", { name: "1 needs input", exact: true });
+const flyout = () => page.getByRole("dialog", { name: "Needs input", exact: true });
+const shownFlyout = () => flyout().query();
+
+describe("a dialog opened while an agent is looked for", () => {
   it("keeps the keyboard when the session gets a new tab", async () => {
-    const { app, backend, tabs, before } = await asking();
+    const { app, backend, tabs, before } = await withFlyout();
     const release = backend.hold();
     await codexRow().click();
     await waitFor(() => expect(backend.lists).toBe(1));
@@ -2614,7 +2639,7 @@ describe("a dialog opened while an agent is looked for", () => {
   });
 
   it("keeps the keyboard when the shown pane took the session meanwhile", async () => {
-    const { app, backend } = await asking();
+    const { app, backend } = await withFlyout();
     const release = backend.hold();
     await codexRow().click();
     await waitFor(() => expect(backend.lists).toBe(1));

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { formatEndpoint } from "@/features/ssh/destination.ts";
-import { agentSessionName, labelsOf } from "@/features/agents/AgentsRegion.tsx";
+import { labelsOf } from "@/features/agents/AgentsRegion.tsx";
 import { type AgentsSnapshot, reportedInputLabel } from "@/features/agents/agents-store.ts";
 import { cliName } from "@/features/agents/agents-list.ts";
 import { agentKeyId, type AgentRowView } from "@/ipc/agents.ts";
@@ -69,7 +69,9 @@ export function paletteCommands(
   const agents = openAgent
     ? (agentList?.rows ?? []).map((row): Command => {
         const id = agentKeyId(row.key);
-        const session = agentSessionName(row, agentNames);
+        // An agent that exited has no plain name, but its pane keeps the tab's.
+        const held = shell.agentActivity.agentPane(row.key);
+        const session = agentNames.get(id) ?? (held && names.get(held.tab.id)) ?? cliName(row.cli);
         const project = labels.project(row);
         const host = labels.host(row.key.hostId);
         const place = project ? `${project} on ${host}` : host;
