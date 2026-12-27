@@ -516,8 +516,9 @@ mod windows {
                 Err(error)
             }
         })?;
-        drop((input, says, null));
-        started.resume()?;
+        // It runs from its start, so nothing is left suspended if this
+        // ends now.
+        drop((started, input, says, null));
         hear(File::from(said))
     }
 
