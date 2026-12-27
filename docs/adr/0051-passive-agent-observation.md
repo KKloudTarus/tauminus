@@ -394,7 +394,8 @@ mode on, in two cases: it turned on the keyboard protocol alone, which the
 holder does not keep, or a line was entered before the first read after the
 picture. When the picture makes up for output the app missed, a line entered
 before the gap counts as well, because the shell may have read it after the
-picture was taken.
+picture was taken. When another agent is found in the place of the listed one,
+the modes in that picture count as the new one's, with the same two exceptions.
 
 Panes share one bounded queue for their evidence, and the terminal never waits
 for it. A picture, and whatever finds no room, waits beside the queue and wakes

@@ -539,6 +539,129 @@ async fn a_picture_keeps_the_run_it_shows() {
     }
 }
 
+/// While the observer was behind, another agent took the place of the one that
+/// is listed, which still runs. The modes of the picture are the new one's,
+/// unless a line came after them.
+#[tokio::test(start_paused = true)]
+async fn a_picture_shows_the_agent_that_took_the_place_of_another() {
+    for (modes, enter, listed) in [
+        (true, false, true),
+        (true, true, false),
+        (false, false, false),
+    ] {
+        let world = World::new();
+        let pane = world.attach(1);
+        let paint = |fresh, picture: &[u8]| {
+            pane.repaint(&Repaint::Start { fresh });
+            pane.repaint(&Repaint::Bytes(picture.to_vec()));
+            pane.repaint(&Repaint::End { same: false });
+        };
+        world.probe.set(root(1), agent("claude-code", CLAUDE));
+        paint(true, b"\x1b[?1049h\x1b[?2004h");
+        wait(3000).await;
+        assert_eq!(world.shown(1).as_deref(), Some("claude-code"));
+        assert_eq!(world.probe.waits(), 1);
+
+        world.probe.set(root(1), agent("codex", CODEX));
+        let picture: &[u8] = if modes {
+            b"\x1b[?1049h\x1b[?2004hcodex"
+        } else {
+            b"codex"
+        };
+        paint(false, picture);
+        if enter {
+            pane.submitted_lines(1);
+        }
+        wait(3000).await;
+        let codex = || Some("codex".to_owned());
+        assert_eq!(
+            (world.shown(1), world.badge(1), world.probe.waits()),
+            (
+                listed.then(codex).flatten(),
+                (!listed).then(codex).flatten(),
+                usize::from(listed)
+            ),
+            "modes: {modes}, Enter after them: {enter}"
+        );
+    }
+}
+
+/// The modes of a picture count until the next picture, or until a line that
+/// found no room in the queue, also while an agent is still listed.
+#[tokio::test(start_paused = true)]
+async fn a_later_picture_or_a_lost_line_outdates_the_modes_of_a_picture() {
+    for lost_line in [true, false] {
+        let world = World::new();
+        let noisy = world.attach(9);
+        let pane = world.attach(1);
+        let paint = |picture: &[u8]| {
+            pane.repaint(&Repaint::Start { fresh: false });
+            pane.repaint(&Repaint::Bytes(picture.to_vec()));
+            pane.repaint(&Repaint::End { same: false });
+        };
+        world.probe.set(root(1), agent("claude-code", CLAUDE));
+        paint(b"\x1b[?1049h\x1b[?2004h");
+        wait(3000).await;
+        assert_eq!(world.shown(1).as_deref(), Some("claude-code"));
+        // The agent was stopped, and the shell's line editor is in front.
+        paint(b"$ \x1b[?2004h");
+        wait(10).await;
+        if lost_line {
+            for _ in 0..crate::observer::feed::EVIDENCE_QUEUE {
+                noisy.submitted_lines(1);
+            }
+            pane.submitted_lines(1);
+        } else {
+            paint(b"working");
+        }
+        world.probe.set(root(1), agent("codex", CODEX));
+        wait(3000).await;
+        assert_eq!(world.shown(1), None, "lost line: {lost_line}");
+        assert_eq!(world.badge(1).as_deref(), Some("codex"));
+        assert_eq!(world.probe.waits(), 0, "lost line: {lost_line}");
+    }
+}
+
+/// The same when the evidence of the new agent finds no room in the queue.
+#[tokio::test(start_paused = true)]
+async fn a_full_queue_loses_no_agent_that_took_the_place_of_another() {
+    let queue = crate::observer::feed::EVIDENCE_QUEUE;
+    for queued in [0].into_iter().chain(queue - 5..=queue) {
+        for own in [true, false] {
+            let world = World::new();
+            let noisy = world.attach(9);
+            let pane = world.attach(1);
+            starts(&world, &pane, 1, "claude-code", CLAUDE);
+            wait(3000).await;
+            assert_eq!(world.shown(1).as_deref(), Some("claude-code"));
+
+            for _ in 0..queued {
+                noisy.submitted_lines(1);
+            }
+            world.probe.set(root(1), agent("codex", CODEX));
+            pane.output(b"\x1b[?1049l\x1b[?2004l");
+            pane.output(b"\x1b]133;A\x07");
+            pane.submitted_lines(1);
+            pane.output(if own {
+                b"\x1b]133;C\x07\x1b[?1049h"
+            } else {
+                b"\x1b]133;C\x07"
+            });
+            wait(3000).await;
+            let codex = || Some("codex".to_owned());
+            assert_eq!(
+                (world.shown(1), world.badge(1), world.probe.waits()),
+                (
+                    own.then(codex).flatten(),
+                    (!own).then(codex).flatten(),
+                    usize::from(own)
+                ),
+                "{queued} queued before, modes of its own: {own}"
+            );
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_submit_with_no_interactive_evidence_binds_nothing() {
     let world = World::new();

@@ -247,8 +247,8 @@ struct Pane {
     watch_failures: usize,
     /// When a submit to a fresh run last made a check read.
     last_check: Option<u64>,
-    /// When the last fresh mode edge came, even while a run was in front:
-    /// a run that replaces it may have caused it.
+    /// When the last fresh mode edge or trusted attach state came, even while
+    /// a run was in front: a run that replaces it may have caused it.
     last_edge: Option<Moment>,
     /// The latest submit or command start made, with no fresh run, while a
     /// window was still planning probes: the next window starts from it.
@@ -696,9 +696,10 @@ impl RunTracker {
         };
         match evidence {
             Evidence::Attach { interactive } => {
-                if interactive {
-                    pane.interactive = pane.interactive.max(Some(seen));
-                }
+                // It stands for all that came before it. The run in front may
+                // have been replaced unseen, so it counts for the next one too.
+                pane.interactive = interactive.then_some(seen);
+                pane.last_edge = pane.interactive;
                 pane.open(now);
             }
             Evidence::Reconnect => pane.open(now),
@@ -957,8 +958,8 @@ impl RunTracker {
                 return Ok(actions);
             }
             // Another identity ends the run; look for the new one with the
-            // window's remaining probes. A fresh mode edge since it opened
-            // is the new run's interactive evidence.
+            // window's remaining probes. A fresh mode edge or an attach state
+            // since it opened is the new run's interactive evidence.
             let (window, restart) = (pane.window, pane.restart);
             let due = std::mem::take(&mut pane.due);
             let next = batch.advance(session, pane.generation)?;
