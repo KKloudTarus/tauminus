@@ -237,6 +237,11 @@ fn renews(host: Option<&HostId>) -> bool {
     host.is_some() || cfg!(unix)
 }
 
+/// The releases the holders of a place run, as the updates panel lists them.
+fn kept_of(all: &[SessionSummary], host: Option<&HostId>) -> Vec<KeptReleaseView> {
+    releases(all, host, renews(host))
+}
+
 fn releases(all: &[SessionSummary], host: Option<&HostId>, renews: bool) -> Vec<KeptReleaseView> {
     let mut kept: Vec<KeptReleaseView> = Vec::new();
     for one in all.iter().filter(|one| one.meta.saved_host() == host) {
@@ -272,7 +277,7 @@ pub(crate) fn kept_releases(
     let host = place(host)?;
     Ok(KeptReleasesView {
         current: HELPER_VERSION.to_owned(),
-        kept: releases(&sessions.list(), host.as_ref(), renews(host.as_ref())),
+        kept: kept_of(&sessions.list(), host.as_ref()),
     })
 }
 
@@ -663,24 +668,14 @@ fn key_in_file(path: &Path) -> std::io::Result<Secret> {
     Ok(Secret::from_bytes(*key))
 }
 
-#[cfg(all(unix, test))]
-mod tests {
-    use std::os::unix::fs::PermissionsExt as _;
-    use std::path::PathBuf;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    use tauminus_app::agents::AgentSessions;
-    use tauminus_app::held::Looks;
-    use tauminus_app::ports::{HeldNote, KeptSession, KeptShells, KeptState, TerminalStream};
-    use tauminus_app::{LocalShells, SessionConfig, SessionManager, SessionSummary};
-    use tauminus_domain::SessionKind;
+/// How releases are told apart and offered, on every system.
+#[cfg(test)]
+mod release_tests {
+    use tauminus_app::SessionSummary;
     use tauminus_domain::agent_journal::HELPER_VERSION;
-    use tauminus_domain::hold::{Rgb, Upgrade};
-    use tauminus_domain::{SessionId, SessionMeta, TerminalSize};
-    use tauminus_pty::{IntegratedPtyLauncher, ShellIntegration};
+    use tauminus_domain::{HostId, SessionId, SessionMeta};
 
-    use super::{Kept, TerminalLooks, key_in_file, release, releases, renews};
+    use super::{kept_of, release, releases, renews};
 
     #[test]
     fn kept_terminals_are_counted_by_release_and_the_old_ones_come_first() {
@@ -716,13 +711,13 @@ mod tests {
         assert_eq!(got(true), want(true));
         // Older, yet kept as it is until its terminal ends.
         assert_eq!(got(false), want(false));
-        let host = tauminus_domain::HostId::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let host = HostId::parse("0123456789abcdef0123456789abcdef").unwrap();
         assert_eq!(releases(&all, Some(&host), true), []);
     }
 
     #[test]
     fn only_the_holders_of_this_computer_on_windows_keep_their_release() {
-        let host = tauminus_domain::HostId::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let host = HostId::parse("0123456789abcdef0123456789abcdef").unwrap();
         assert!(renews(Some(&host)));
         assert_eq!(renews(None), cfg!(unix));
     }
@@ -734,6 +729,53 @@ mod tests {
         assert_eq!(release("00ff"), None);
         assert_eq!(release(&"zz".repeat(32)), None);
     }
+
+    /// What the panel offers: the older holders of a host can update, those
+    /// of this computer only where it is not Windows.
+    #[test]
+    fn older_holders_update_where_their_system_lets_them() {
+        let host = HostId::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let older = |id, host: Option<&HostId>| SessionSummary {
+            id: SessionId::new(id),
+            meta: SessionMeta {
+                opened_from: host.cloned(),
+                ..SessionMeta::local()
+            },
+            outlives: true,
+            keeper: Some("0.0.1".to_owned()),
+            end: None,
+            seen: false,
+        };
+        let all = [older(1, None), older(2, Some(&host))];
+        let offered = |host| -> Vec<_> {
+            kept_of(&all, host)
+                .into_iter()
+                .map(|one| (one.version, one.older, one.updatable))
+                .collect()
+        };
+        let older = |updatable| vec![("0.0.1".to_owned(), true, updatable)];
+        assert_eq!(offered(None), older(!cfg!(windows)));
+        assert_eq!(offered(Some(&host)), older(true));
+    }
+}
+
+#[cfg(all(unix, test))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use tauminus_app::agents::AgentSessions;
+    use tauminus_app::held::Looks;
+    use tauminus_app::ports::{HeldNote, KeptSession, KeptShells, KeptState, TerminalStream};
+    use tauminus_app::{LocalShells, SessionConfig, SessionManager};
+    use tauminus_domain::SessionKind;
+    use tauminus_domain::hold::{Rgb, Upgrade};
+    use tauminus_domain::{SessionId, TerminalSize};
+    use tauminus_pty::{IntegratedPtyLauncher, ShellIntegration};
+
+    use super::{Kept, TerminalLooks, key_in_file};
 
     #[test]
     fn the_history_setting_is_what_a_holder_may_keep() {

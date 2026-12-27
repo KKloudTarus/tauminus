@@ -51,6 +51,7 @@ describe("the terminals that go on without the app", () => {
     expect(text()).toContain("2 terminals");
     expect(text()).toContain("Helper 0.0.6, available 0.0.7");
     expect(text()).toContain("1 terminal");
+    expect(text()).toContain("Updating them does not stop their programs.");
 
     await update().click();
     await expect.element(page.getByRole("button", { name: "Updating…" })).toBeDisabled();
@@ -88,6 +89,7 @@ describe("the terminals that go on without the app", () => {
     expect(releases.mock.calls).toEqual([[null]]);
     expect(text()).toContain("Helper 0.0.6, new terminals use 0.0.7");
     expect(text()).not.toContain("Update available");
+    expect(text()).not.toContain("Updating them");
     expect(update().query()).toBeNull();
   });
 
