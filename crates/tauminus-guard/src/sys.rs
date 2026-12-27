@@ -63,13 +63,23 @@ pub(crate) fn noted_start(pid: u32) -> Option<u64> {
 /// Whether the process that has the number `pid` now is the one whose start
 /// was noted. False when nobody can tell.
 pub(crate) fn is_same(pid: u32, noted: Option<u64>) -> bool {
-    let Some(noted) = noted else { return false };
+    let Some((started, noted)) = started(pid).zip(noted) else {
+        return false;
+    };
     if cfg!(target_os = "linux") {
-        return start_ticks(pid) == Some(noted);
+        return started == noted;
+    }
+    started_near(started, noted)
+}
+
+/// When the process that has the number `pid` now started, `None` when nobody
+/// can tell. The system keeps it, so each answer about one process is the same.
+pub(crate) fn started(pid: u32) -> Option<u64> {
+    if cfg!(target_os = "linux") {
+        return start_ticks(pid);
     }
     // Asked twice, for one failure must not make it another process.
-    let started = now_seconds().zip(age_seconds(pid).or_else(|| age_seconds(pid)));
-    started.is_some_and(|(now, age)| started_near(now.saturating_sub(age), noted))
+    start_seconds(pid).or_else(|| start_seconds(pid))
 }
 
 /// Whether a process that started at `started` is the one that was noted soon
@@ -93,30 +103,39 @@ fn now_seconds() -> Option<u64> {
     now.ok().map(|now| now.as_secs())
 }
 
-/// How long the process has run. There is no safe call for it.
-fn age_seconds(pid: u32) -> Option<u64> {
+/// The clock's time when the process started. There is no safe call for it.
+/// Not from how long it has run: `ps` can answer late on a busy machine.
+fn start_seconds(pid: u32) -> Option<u64> {
     #[expect(clippy::disallowed_methods, reason = "no async runtime in the helper")]
     let out = std::process::Command::new("/bin/ps")
-        .args(["-o", "etime=", "-p", &pid.to_string()])
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
         .env_clear()
+        .env("TZ", "UTC0")
         .stdin(std::process::Stdio::null())
         .output()
         .ok()?;
-    age(std::str::from_utf8(&out.stdout).ok()?.trim())
+    seconds(std::str::from_utf8(&out.stdout).ok()?)
 }
 
-/// `[[days-]hours:]minutes:seconds`.
-fn age(text: &str) -> Option<u64> {
-    let (days, time) = text.split_once('-').unwrap_or(("0", text));
-    let parts = time.split(':').collect::<Vec<_>>();
-    if !(2..=3).contains(&parts.len()) {
+/// `Sun Dec 27 06:44:12 2026`, in UTC, as seconds since 1970.
+fn seconds(text: &str) -> Option<u64> {
+    const MONTHS: [&str; 12] = [
+        "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec", "Jan", "Feb",
+    ];
+    let words = text.split_whitespace().collect::<Vec<_>>();
+    let [_, month, day, time, year] = words[..] else {
         return None;
-    }
-    let time = parts.iter().try_fold(0_u64, |sum, part| {
-        sum.checked_mul(60)?.checked_add(part.parse().ok()?)
-    })?;
-    let days = days.parse::<u64>().ok()?.checked_mul(24 * 60 * 60)?;
-    days.checked_add(time)
+    };
+    // Years that begin in March have their extra day at the end.
+    let month = u64::try_from(MONTHS.iter().position(|name| *name == month)?).ok()?;
+    let year = u64::from(year.parse::<u16>().ok()?).checked_sub(u64::from(month > 9))?;
+    let days = 365 * year + year / 4 - year / 100 + year / 400 + (153 * month + 2) / 5;
+    let days = (days + u64::from(day.parse::<u8>().ok()?)).checked_sub(719_469)?;
+    let parts = time.split(':').map(str::parse::<u8>);
+    let [Ok(hours), Ok(minutes), Ok(seconds)] = parts.collect::<Vec<_>>()[..] else {
+        return None;
+    };
+    Some(((days * 24 + u64::from(hours)) * 60 + u64::from(minutes)) * 60 + u64::from(seconds))
 }
 
 /// Why a folder or a socket fails its rule.
@@ -275,18 +294,24 @@ mod tests {
         // One that got the number later, also when the clock was set back.
         assert!(!started_near(1_000_002, 1_000_000));
         assert!(!started_near(1_000_000 - 3600, 1_000_000));
-        assert_eq!(age("00:07"), Some(7));
-        assert_eq!(age("01:02:03"), Some(3723));
-        assert_eq!(age("2-01:02:03"), Some(2 * 86_400 + 3723));
+        // Each look gives the same, or a stop would take it for another one.
+        let first = started(me).unwrap();
+        for _ in 0..20 {
+            assert_eq!(started(me), Some(first));
+        }
+        assert_eq!(seconds("Thu Jan  1 00:00:00 1970\n"), Some(0));
+        assert_eq!(seconds("Thu Feb 29 23:59:59 2024"), Some(1_709_251_199));
+        assert_eq!(seconds("Fri Mar  1 00:00:00 2024"), Some(1_709_251_200));
+        assert_eq!(seconds("Sun Dec 27 06:44:12 2026"), Some(1_798_353_852));
         for wrong in [
             "",
-            "7",
-            "a:b",
-            "1:2:3:4",
-            "x-01:02",
-            "99999999999999999999:1",
+            "Sun Dec 27 06:44:12",
+            "Sun Dez 27 06:44:12 2026",
+            "Sun Dec 27 06:44 2026",
+            "Sun Dec 27 06:44:12 1969",
+            "Sun Dec 27 06:44:12 99999999999999999999",
         ] {
-            assert_eq!(age(wrong), None, "{wrong}");
+            assert_eq!(seconds(wrong), None, "{wrong}");
         }
     }
 
