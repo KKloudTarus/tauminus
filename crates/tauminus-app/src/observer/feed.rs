@@ -391,6 +391,7 @@ impl Feed {
         }
     }
 }
+
 /// The most [`Evidence::Submit`] one write sends: more lines than this typed
 /// ahead in one write are counted as this many.
 pub const MAX_SUBMITS: usize = 8;
@@ -740,7 +741,11 @@ impl PaneFeed {
                 }
                 Pending::Report(report) => changed |= self.status.report(report),
                 Pending::Returned => {
-                    self.clear(state, at);
+                    let active = self.clear(state, at);
+                    if self.reports_only && active {
+                        kept.retain(|&earlier| earlier != Evidence::PromptReturn);
+                        kept.push(Evidence::PromptReturn);
+                    }
                     changed = false;
                 }
             }
@@ -759,10 +764,13 @@ impl PaneFeed {
 
     /// The command ended, and its records go. A run of that command still
     /// hears what waited, such as its `done`; with no such run it is lost.
-    fn clear(&self, state: &mut PaneState, at: Instant) {
-        let (command, changes) = {
+    /// Returns whether the records named a program before clearing.
+    fn clear(&self, state: &mut PaneState, at: Instant) -> bool {
+        let (named, command, changes) = {
             let mut records = self.status.records();
-            (records.command(), records.end_command())
+            let named = records.app().is_some();
+            let command = records.command();
+            (named, command, records.end_command())
         };
         // What the next command reports gets a notice behind this return.
         self.status.noticed.store(false, Ordering::Release);
@@ -775,6 +783,7 @@ impl PaneFeed {
             };
             self.owe(state, item);
         }
+        named
     }
 
     /// The session's records changed by other than its output: its holder

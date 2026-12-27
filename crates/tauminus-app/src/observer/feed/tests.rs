@@ -697,3 +697,12 @@ async fn a_prompt_after_lost_evidence_reaches_the_driver_with_the_resync() {
         Ok(Some(Observed::Resync { returned: true, .. }))
     ));
 }
+
+#[test]
+fn a_pane_with_a_process_gets_no_prompt_return_from_a_first_a() {
+    let (_hub, feed, mut queues) = passive(64);
+    let pane = pane(&feed, &mut queues, 1);
+    pane.output(b"\x1b]7501;state=blocked:app=claude-code\x07");
+    pane.output(b"\x1b]133;A\x07");
+    assert_eq!(drain(&mut queues), []);
+}

@@ -1329,3 +1329,112 @@ async fn a_resync_keeps_the_reports_of_an_unbound_pane() {
     wait(30_000).await;
     assert_eq!(world.activity(1), Some(Activity::NeedsInput));
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_first_primary_prompt_removes_a_startup_report_on_a_followed_pane() {
+    let world = World::new();
+    let pane = follows(&world, 1);
+    says(&pane, "state=blocked:app=claude-code");
+    wait(10).await;
+    assert_eq!(world.activity(1), Some(Activity::NeedsInput));
+    pane.output(b"\x1b]133;A\x07");
+    wait(10).await;
+    assert_eq!(world.shown(1), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_normal_d_and_a_in_two_outputs_ends_a_followed_run_once() {
+    let world = World::new();
+    let pane = follows(&world, 1);
+    pane.submitted_lines(1);
+    says(&pane, "state=working:app=claude-code");
+    wait(10).await;
+    let first = world.row(1).unwrap();
+    pane.output(b"\x1b]133;D\x07");
+    pane.output(b"\x1b]133;A\x07");
+    wait(10).await;
+    assert_eq!(world.shown(1), None);
+    says(&pane, "state=working:app=codex");
+    wait(10).await;
+    let second = world.row(1).unwrap();
+    assert_eq!(second.status.cli.as_str(), "codex");
+    assert_eq!(second.generation.get(), first.generation.get() + 1);
+}
+
+/// A blocked followed run in pane 1, and a quiet local pane 2, with room for
+/// eight items.
+async fn blocked_followed_and_another() -> (World, Arc<PaneFeed>, Arc<PaneFeed>) {
+    let world = World::with_capacity(crate::observer::feed::MAX_SUBMITS);
+    let pane = follows(&world, 1);
+    let other = world.attach(2);
+    wait(3000).await;
+    pane.submitted_lines(1);
+    says(&pane, "state=blocked:app=claude-code");
+    wait(10).await;
+    assert_eq!(world.activity(1), Some(Activity::NeedsInput));
+    (world, pane, other)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_final_clear_with_no_room_ends_a_followed_run_after_three_seconds() {
+    let (world, pane, other) = blocked_followed_and_another().await;
+    fill(&other);
+    says(&pane, "state=clear");
+    wait(10).await;
+    assert_eq!(world.activity(1), Some(Activity::Unknown));
+    wait(2900).await;
+    assert_eq!(world.shown(1).as_deref(), Some("claude-code"));
+    wait(200).await;
+    assert_eq!(world.shown(1), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_primary_prompt_with_no_room_ends_a_followed_run_at_once() {
+    let (world, pane, other) = blocked_followed_and_another().await;
+    fill(&other);
+    pane.output(b"\x1b]133;A\x07");
+    wait(10).await;
+    assert_eq!(world.shown(1), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_working_report_with_no_room_updates_a_followed_run() {
+    let (world, pane, other) = blocked_followed_and_another().await;
+    fill(&other);
+    says(&pane, "state=working:app=claude-code");
+    wait(10).await;
+    assert_eq!(world.activity(1), Some(Activity::Working));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_repaint_of_another_product_replaces_the_followed_run() {
+    let world = World::new();
+    let pane = follows(&world, 1);
+    says(&pane, "state=working:app=claude-code");
+    wait(10).await;
+    let first = world.row(1).unwrap();
+    assert_eq!(first.status.cli.as_str(), "claude-code");
+    assert_eq!(first.status.activity, Activity::Working);
+
+    link(&pane, false);
+    wait(10).await;
+    assert!(world.row(1).unwrap().status.stale);
+    link(&pane, true);
+    paints(&pane, "state=working:app=codex");
+    wait(10).await;
+    let second = world.row(1).unwrap();
+    assert_ne!(second.id, first.id);
+    assert_ne!(second.generation, first.generation);
+    assert_eq!(second.status.cli.as_str(), "codex");
+    assert_eq!(second.status.activity, Activity::Working);
+    assert!(!second.status.stale);
+
+    let mut changes = world.hub.subscribe();
+    paints(&pane, "state=working:app=codex");
+    wait(10).await;
+    assert_eq!(world.row(1).unwrap(), second);
+    assert!(
+        changes.try_next().is_none(),
+        "no change on the same picture"
+    );
+}
