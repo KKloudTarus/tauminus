@@ -211,6 +211,8 @@ export interface AttachedState {
   readonly shell: ShellStateView;
   /** The input epoch the view before had reached. */
   readonly inputEpoch: number;
+  readonly end?: { exitCode: number | null; lost: boolean } | null;
+  readonly recovery?: boolean;
 }
 
 export interface SessionEvents {
@@ -349,6 +351,8 @@ export interface SessionClient {
   ): Promise<TerminalSession>;
   /** The sessions `attach` takes. */
   list?(): Promise<LiveSessionView[]>;
+  /** Known sessions, with whether absence from the list proves a session is gone. */
+  discovery?(): Promise<{ sessions: LiveSessionView[]; complete: boolean }>;
   /** Whether terminals on a host go on without the app, `null` while that is not known. */
   hostTerminals?(host: string): Promise<HostTerminalsView | null>;
   /** The helper releases that keep the terminals of a host, `null` for This computer. */
@@ -539,7 +543,12 @@ function conversationOf(key: AgentKeyView, cli: string, id: string): Conversatio
 }
 
 /** What the view `view` of the session does through the backend. */
-function sessionOf(opened: OpenedSession, view: number, fills: boolean): TerminalSession {
+function sessionOf(
+  opened: OpenedSession,
+  view: number,
+  fills: boolean,
+  recovery = false,
+): TerminalSession {
   const { id } = opened;
   return {
     ...opened,
@@ -564,7 +573,7 @@ function sessionOf(opened: OpenedSession, view: number, fills: boolean): Termina
     writeBytes: (data) => done(commands.sessionWriteBytes(id, [...data])),
     resize: (next) => done(commands.sessionResize(id, next)),
     acknowledge: (bytes) => done(commands.sessionAcknowledge(id, view, bytes)),
-    shown: () => done(commands.sessionAcknowledge(id, view, 0)),
+    ...(recovery ? { shown: () => done(commands.sessionAcknowledge(id, view, 0)) } : {}),
     close: () => done(commands.sessionClose(id)),
     foreground: () => unwrap(commands.sessionForeground(id)),
     ...(fills
@@ -666,6 +675,8 @@ export const tauriSessions: SessionClient = {
         at: attached.at,
         shell: attached.shell,
         inputEpoch: attached.inputEpoch,
+        end: attached.end,
+        recovery: attached.recovery,
       });
     } catch (error) {
       stream.drop();
@@ -686,9 +697,19 @@ export const tauriSessions: SessionClient = {
       },
       attached.view,
       attached.kind !== "local",
+      attached.recovery,
     );
   },
-  list: () => unwrap(commands.sessionList()),
+  async list() {
+    const listed = await unwrap(commands.sessionList());
+    if (!listed.complete)
+      throw new SessionCommandError({
+        code: "unavailable",
+        message: "The terminals that go on without the app could not all be listed.",
+      });
+    return listed.sessions;
+  },
+  discovery: () => unwrap(commands.sessionList()),
   hostTerminals: (host) => commands.hostTerminalsOutlive(host),
   keptReleases: (host) => unwrap(commands.keptReleases(host)),
   keptRenew: (host) => unwrap(commands.keptRenew(host)),

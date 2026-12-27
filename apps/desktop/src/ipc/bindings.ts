@@ -91,9 +91,9 @@ export const commands = {
 	sessionAttach: (id: SessionHandle, kind: "local" | "ssh" | "telnet" | "serial" | "mosh" | null, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { answered: true } | { away: boolean } | { screenSnapshot: string, at: number, size: GridSize, utf8Prefix: number[], above: { rows: string, fresh: boolean, shell: ShellStateView | null } | null }>, onExit: Channel<SessionExit>) => typedError<AttachedSessionView, CommandError>(__TAURI_INVOKE("session_attach", { id, kind, onOutput, onExit })),
 	/**
 	 *  The sessions there are, so a restored workspace can match its tabs to
-	 *  them and find those no tab knows. Fails when that is not known.
+	 *  them and find those no tab knows, without inferring absence from a partial list.
 	 */
-	sessionList: () => typedError<LiveSessionView[], CommandError>(__TAURI_INVOKE("session_list")),
+	sessionList: () => typedError<SessionListingView, CommandError>(__TAURI_INVOKE("session_list")),
 	/**
 	 *  What the last terminal on `host` showed of it, `null` before the first in
 	 *  this run of the app.
@@ -1475,6 +1475,8 @@ export type AttachedSessionView = {
 	/**  How it had ended already; `null` while it runs. */
 	end: SessionEndView | null,
 	shell: ShellStateView,
+	/**  A durable recovery warning must be shown before its record is dismissed. */
+	recovery: boolean,
 	/**  The input epoch the page before had reached. */
 	inputEpoch: number,
 	agent: LiveAgentView | null,
@@ -4021,6 +4023,13 @@ export type SessionExit = {
 export type SessionHandle = string;
 
 export type SessionKindView = "local" | "ssh" | "telnet" | "serial" | "mosh";
+
+/**  Known sessions remain useful even when discovery could not list them all. */
+export type SessionListingView = {
+	sessions: LiveSessionView[],
+	/**  Only a complete list proves that an absent session is gone. */
+	complete: boolean,
+};
 
 /**  What a setting accepts. */
 export type SettingKindSpec = { type: "bool" } | { type: "int"; min: number; max: number } | { type: "choice"; options: string[] } | { type: "text"; max: number };

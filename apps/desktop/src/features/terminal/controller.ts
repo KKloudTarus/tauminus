@@ -15,7 +15,7 @@ import { type IDisposable, type IMarker, type ITheme, Terminal } from "@xterm/xt
 import { SerializeAddon } from "@xterm/addon-serialize";
 
 import { snapshot } from "@/features/recording/snapshot.ts";
-import { screenIsVisible, screenTextIsVisible } from "./visible-screen.ts";
+import { screenIsVisible, screenText, screenTextIsVisible } from "./visible-screen.ts";
 import type { RecordingView } from "@/ipc/recordings.ts";
 import { describePort } from "@/ipc/serial.ts";
 import { sessionHost } from "@/features/workspace/session-place.ts";
@@ -3265,6 +3265,7 @@ export class TerminalController {
     at: number,
     above?: ScreenAbove,
   ): void {
+    if (this.#recoveryPending) this.#recoveryText = undefined;
     this.#checkpointUnavailable = false;
     this.#lastPhysicalGrid = size;
     // A newly attached view receives its checkpoint before its first live byte.
@@ -3327,6 +3328,7 @@ export class TerminalController {
       this.#screenGap = false;
       this.#adding = false;
       this.#painted = true;
+      if (this.#recoveryPending) this.#recoveryText = screenText(this.terminal.buffer.active);
       // Nothing takes the text before the open is over.
       if (this.#session) this.#unshown = false;
       // The offset the backend compares a password fill with.
@@ -3385,6 +3387,7 @@ export class TerminalController {
 
   /** What the session said before this view came, apart from its screen. */
   #receiveAttached(state: AttachedState): void {
+    this.#recoveryPending = state.recovery === true && state.end?.lost === true;
     const { shell } = state;
     this.#attached = state;
     // Someone may have typed in it before.
@@ -4194,6 +4197,8 @@ export class TerminalController {
       this.#resizeSession();
     });
     this.#observer = new ResizeObserver((entries) => {
+      const ended = this.#ended;
+      if (ended && !this.#canConfirmShown(ended)) this.#cancelShown();
       // Ancestors affect clipping; only the host owns the terminal's grid.
       if (entries.some((entry) => entry.target === host)) this.#scheduleFit();
       this.#confirmShown();
@@ -4230,6 +4235,40 @@ export class TerminalController {
   #shownFrame: number | undefined;
   #shownRetry: ReturnType<typeof setTimeout> | undefined;
   #shownEpoch = 0;
+  #shownFailures = 0;
+  #recoveryPending = false;
+  #recoveryText: string | undefined;
+  #recoveryResizing = false;
+  #recoveryGrid: GridSize | undefined;
+  #keptRecovery: TerminalSession[] = [];
+  #closingSessions = new Map<string, Promise<void>>();
+  #coveringDialogs: MutationObserver | undefined;
+
+  #watchCoveringDialogs(): void {
+    const document = this.#host?.ownerDocument;
+    if (!document || this.#coveringDialogs) return;
+    const dialog = 'dialog, [role="dialog"], [role="alertdialog"]';
+    const containsDialog = (node: Node): boolean =>
+      node instanceof Element && (node.matches(dialog) || node.querySelector(dialog) !== null);
+    this.#coveringDialogs = new MutationObserver((records) => {
+      if (
+        !records.some((record) =>
+          record.type === "attributes"
+            ? record.target instanceof Element && record.target.matches(dialog)
+            : [...record.addedNodes, ...record.removedNodes].some(containsDialog),
+        )
+      )
+        return;
+      this.#cancelShown();
+      this.#confirmShown();
+    });
+    this.#coveringDialogs.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["open", "aria-modal", "hidden"],
+    });
+  }
 
   #cancelShown(): void {
     this.#shownEpoch += 1;
@@ -4250,6 +4289,7 @@ export class TerminalController {
       this.#opening ||
       this.#ended !== session ||
       !this.#painted ||
+      this.#recoveryResizing ||
       this.#screenGap ||
       this.#unseen ||
       !host?.isConnected ||
@@ -4257,7 +4297,11 @@ export class TerminalController {
     )
       return false;
     return (
-      screenIsVisible(host) && screenTextIsVisible(this.terminal.buffer.active, this.terminal.rows)
+      screenIsVisible(host) &&
+      screenTextIsVisible(this.terminal.buffer.active, this.terminal.rows) &&
+      (this.#recoveryText === undefined ||
+        screenText(this.terminal.buffer.active).replace(/\s/g, "") ===
+          this.#recoveryText.replace(/\s/g, ""))
     );
   }
 
@@ -4265,32 +4309,43 @@ export class TerminalController {
   #confirmShown = (): void => {
     const session = this.#ended;
     const confirm = session?.shown?.bind(session);
-    if (
-      !session ||
-      !confirm ||
-      this.#shownEnd === session ||
-      this.#shownFrame !== undefined ||
-      !this.#canConfirmShown(session)
-    )
-      return;
+    if (!session || !confirm || this.#shownEnd === session) return;
+    this.#watchCoveringDialogs();
+    if (this.#shownFrame !== undefined || !this.#canConfirmShown(session)) return;
     const epoch = this.#shownEpoch;
     this.#shownFrame = requestAnimationFrame(() => {
       if (epoch !== this.#shownEpoch) return;
+      if (!this.#canConfirmShown(session)) {
+        this.#shownFrame = undefined;
+        // A clip and reveal in one layout turn need not notify ResizeObserver.
+        // Check once more after layout settles; a still-hidden pane stops here.
+        this.#shownRetry = setTimeout(this.#confirmShown, ACK_RETRY_MS);
+        return;
+      }
       this.#shownFrame = requestAnimationFrame(() => {
         if (epoch !== this.#shownEpoch) return;
         this.#shownFrame = undefined;
         if (!this.#canConfirmShown(session)) {
           if (this.#ended !== session) this.#confirmShown();
+          else this.#shownRetry = setTimeout(this.#confirmShown, ACK_RETRY_MS);
           return;
         }
         this.#shownEnd = session;
         void Promise.resolve()
           .then(() => confirm())
+          .then(() => {
+            if (this.#disposed || this.#ended !== session) return;
+            this.#shownFailures = 0;
+            this.#recoveryPending = false;
+            this.#coveringDialogs?.disconnect();
+            this.#coveringDialogs = undefined;
+          })
           .catch((error: unknown) => {
             if (this.#disposed || this.#ended !== session || isEndedSession(error)) return;
             this.#shownEnd = undefined;
             clearTimeout(this.#shownRetry);
-            this.#shownRetry = setTimeout(this.#confirmShown, ACK_RETRY_MS);
+            const delay = [ACK_RETRY_MS, 500][this.#shownFailures++];
+            if (delay !== undefined) this.#shownRetry = setTimeout(this.#confirmShown, delay);
           });
       });
     });
@@ -4310,6 +4365,8 @@ export class TerminalController {
   detach(): void {
     this.#host?.ownerDocument.removeEventListener("visibilitychange", this.#visibilityChanged);
     this.#cancelShown();
+    this.#coveringDialogs?.disconnect();
+    this.#coveringDialogs = undefined;
     this.find.setAttached(false);
     this.#observer?.disconnect();
     this.#observer = undefined;
@@ -4327,12 +4384,32 @@ export class TerminalController {
   /** A hidden recovery warning must survive the scrollback command. */
   clearScrollback(): void {
     if (
-      this.#status.kind === "exited" &&
-      this.#status.lost &&
-      (!this.#ended || this.#shownEnd !== this.#ended)
+      this.#recoveryPending ||
+      (this.#status.kind === "exited" &&
+        this.#status.lost &&
+        (!this.#ended || (this.#ended.shown && this.#shownEnd !== this.#ended)))
     )
       return;
     this.terminal.clear();
+  }
+
+  #closeSession(session: Pick<TerminalSession, "id" | "close">): Promise<void> {
+    const previous = this.#closingSessions.get(session.id);
+    if (previous) return previous;
+    const retry = (): Promise<void> => {
+      const attempt = (async () => {
+        try {
+          await session.close();
+        } catch (error) {
+          if (isEndedSession(error)) return;
+          if (this.#closeFailed) this.#closeFailed(retry);
+          else ignoreEndedSession(error);
+        }
+      })();
+      this.#closingSessions.set(session.id, attempt);
+      return attempt;
+    };
+    return retry();
   }
 
   /** Closes the session and frees the terminal. The controller is unusable after. */
@@ -4385,16 +4462,13 @@ export class TerminalController {
         (!this.#session && !this.#ended && this.#adopt !== undefined));
     this.#preserveRecovery = preserveRecovery;
     const closingSession = this.#session ?? (preserveRecovery ? undefined : this.#ended);
-    const retryClose = async (): Promise<void> => {
-      try {
-        await closingSession?.close();
-      } catch (error) {
-        if (isEndedSession(error)) return;
-        if (this.#closeFailed) this.#closeFailed(retryClose);
-        else ignoreEndedSession(error);
-      }
-    };
-    const closing = closingSession ? retryClose() : undefined;
+    const closing = Promise.all([
+      ...(closingSession ? [this.#closeSession(closingSession)] : []),
+      ...(options?.preserveRecovery
+        ? []
+        : this.#keptRecovery.map((one) => this.#closeSession(one))),
+    ]);
+    this.#keptRecovery = [];
     this.#ended = undefined;
     // A session it was made for and has yet to show ends with its tab as well.
     // One that only may still run does not: nobody was asked, and the next
@@ -4404,9 +4478,16 @@ export class TerminalController {
       adopt === undefined
         ? undefined
         : Promise.resolve(this.#inflight).then(() =>
-            this.#sessions.end?.(adopt).catch((error: unknown) => {
-              if (this.#unsure) this.#leftRunning?.();
-              ignoreEndedSession(error);
+            this.#closeSession({
+              id: adopt,
+              close: async () => {
+                try {
+                  await this.#sessions.end?.(adopt);
+                } catch (error) {
+                  if (this.#unsure) this.#leftRunning?.();
+                  throw error;
+                }
+              },
             }),
           );
     this.closed = Promise.all([this.#inflight, closing, ending]).then(() => undefined);
@@ -4441,10 +4522,22 @@ export class TerminalController {
   }
 
   #open(): void {
+    this.#cancelShown();
+    this.#coveringDialogs?.disconnect();
+    this.#coveringDialogs = undefined;
+    this.#shownFailures = 0;
     const abort = new AbortController();
     this.#openingAbort = abort;
     // The screen it left makes way for the next session.
-    void this.#ended?.close().catch(ignoreEndedSession);
+    if (this.#ended) {
+      if (this.#recoveryPending || (this.#ended.shown && this.#shownEnd !== this.#ended))
+        this.#keptRecovery.push(this.#ended);
+      else void this.#closeSession(this.#ended);
+    }
+    this.#recoveryPending = false;
+    this.#recoveryText = undefined;
+    this.#recoveryResizing = false;
+    this.#recoveryGrid = undefined;
     this.#ended = undefined;
     this.#attached = undefined;
     this.#lateMarks = undefined;
@@ -4646,7 +4739,7 @@ export class TerminalController {
         if (!current()) {
           // Stopped or gone while connecting.
           // The pane that took this one's place waits for this close too.
-          if (!this.#preserveRecovery) return opened.close().catch(ignoreEndedSession);
+          if (!this.#preserveRecovery) return this.#closeSession(opened);
           return undefined;
         }
         this.#opening = false;
@@ -5150,8 +5243,14 @@ export class TerminalController {
 
   /** Resize events arrive in bursts while a window is dragged; apply one per frame. */
   #fitGrid(proposed = this.#fit.proposeDimensions()): void {
+    // A checkpoint's remaining cursor instructions still address its original grid.
+    if (this.#checkpointWriting || this.#screenReplay) return;
     // A shared PTY resizes its screen at the writer's ordered acknowledgement.
     if (this.#orderedGrid && (this.#session || this.#opening)) return;
+    if (this.#recoveryResizing && proposed) {
+      this.#recoveryGrid = proposed;
+      return;
+    }
     if (this.#desktopControl?.local === false) {
       if (this.#watchSize) this.terminal.resize(this.#watchSize.cols, this.#watchSize.rows);
     } else if (
@@ -5160,6 +5259,32 @@ export class TerminalController {
       Number.isFinite(proposed.rows) &&
       (proposed.cols !== this.terminal.cols || proposed.rows !== this.terminal.rows)
     ) {
+      if (this.#recoveryPending && this.#recoveryText !== undefined) {
+        this.#recoveryGrid = proposed;
+        if (this.#recoveryResizing) return;
+        this.#cancelShown();
+        this.#recoveryResizing = true;
+        this.#painted = false;
+        const epoch = this.#openEpoch;
+        const words = this.#recoveryText;
+        // ANSI cursor positions describe the old grid. Keep the complete system
+        // notice and wrap its characters afresh, rather than resizing fragments.
+        this.terminal.reset();
+        this.terminal.resize(proposed.cols, proposed.rows);
+        this.terminal.write(words, () => {
+          if (this.#disposed || this.#openEpoch !== epoch) return;
+          this.#recoveryResizing = false;
+          const next = this.#recoveryGrid;
+          if (next && (next.cols !== this.terminal.cols || next.rows !== this.terminal.rows)) {
+            this.#fitGrid(next);
+            return;
+          }
+          this.#painted = true;
+          this.#confirmShown();
+          this.#notify();
+        });
+        return;
+      }
       // FitAddon.fit clears every painted row before xterm schedules the next frame.
       // Resize the measured grid directly so the old frame stays visible until repaint.
       this.terminal.resize(proposed.cols, proposed.rows);

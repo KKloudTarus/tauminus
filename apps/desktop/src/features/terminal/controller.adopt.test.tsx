@@ -4,8 +4,10 @@
 import { useLayoutEffect, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
+import recoveryCheckpoint from "../../../../../ci/fixtures/terminal/lost-session-recovery.json";
 
 import "@/app/styles.css";
+import { Dialog } from "@/design/Dialog.tsx";
 import {
   type GridSize,
   type SessionClient,
@@ -26,6 +28,8 @@ import { TerminalView } from "./TerminalView.tsx";
 
 const ID = "0123456789abcdef0123456789abcdef";
 const SIZE: GridSize = { cols: 60, rows: 12 };
+const RECOVERY_WARNING =
+  "This session was lost: the process that kept it is gone. Its program still runs (process 4711), without a terminal.";
 const encoder = new TextEncoder();
 const frames = () =>
   new Promise<void>((resolve) =>
@@ -63,11 +67,11 @@ class LiveSession implements SessionClient {
   extra: Partial<TerminalSession> = {};
   begin: (events: SessionEvents) => void;
 
-  constructor(contents: string, shell: Partial<ShellStateView> = {}, at = 1000) {
+  constructor(contents: string, shell: Partial<ShellStateView> = {}, at = 1000, size = SIZE) {
     this.at = at;
     this.begin = (events) => {
       const state: AttachedState = {
-        size: SIZE,
+        size,
         at,
         shell: {
           title: null,
@@ -81,9 +85,9 @@ class LiveSession implements SessionClient {
         },
         inputEpoch: 3,
       };
-      events.onGrid?.(SIZE);
+      events.onGrid?.(size);
       events.onAttached?.(state);
-      events.onScreenSnapshot?.(SIZE, contents, [], at);
+      events.onScreenSnapshot?.(size, contents, [], at);
     };
   }
 
@@ -138,16 +142,20 @@ function adopt(sessions: LiveSession, options: Options = {}): TerminalController
   return controller;
 }
 
-function lostSession(): LiveSession {
-  const sessions = new LiveSession(
-    "This session was lost. Its program still runs (process 4711).",
-    {},
-    0,
-  );
+function lostSession(
+  size = SIZE,
+  delayedExit = false,
+  contents = "This session was lost. Its program still runs (process 4711).",
+): LiveSession {
+  const sessions = new LiveSession(contents, {}, 0, size);
   const begin = sessions.begin;
   sessions.begin = (events) => {
-    begin(events);
-    events.onExit(null, true, 0);
+    begin({
+      ...events,
+      onAttached: (state) =>
+        events.onAttached?.({ ...state, recovery: true, end: { exitCode: null, lost: true } }),
+    });
+    if (!delayedExit) events.onExit(null, true, 0);
   };
   return sessions;
 }
@@ -226,6 +234,257 @@ const scrollback = (shell: Partial<ShellStateView> = SHELL, rows = "older\r\n"):
 });
 
 describe("a terminal that shows a session already running", () => {
+  it.each([
+    ["dom", false],
+    ["dom", true],
+    ["webgl", false],
+    ["webgl", true],
+  ] as const)(
+    "restores the real recovery checkpoint after enlarging a clipped pane (%s, Clear %s)",
+    async (renderer, clear) => {
+      const sessions = lostSession(recoveryCheckpoint.size, false, recoveryCheckpoint.contents);
+      const controller = adopt(sessions, { renderer });
+      await render(
+        <div data-real-warning style={{ width: 150, height: 95, overflow: "hidden" }}>
+          <TerminalView controller={controller} className="h-full w-full" />
+        </div>,
+      );
+      await vi.waitFor(() => expect(controller.status.kind).toBe("exited"));
+      await frames();
+      await frames();
+      expect(sessions.session.shown).not.toHaveBeenCalled();
+      if (clear) controller.clearScrollback();
+      document.querySelector<HTMLElement>("[data-real-warning]")!.style.height = "300px";
+      await vi.waitFor(() => expect(sessions.session.shown).toHaveBeenCalledTimes(1));
+      expect(screen(controller).join("").replace(/\s/g, "")).toBe(
+        RECOVERY_WARNING.replace(/\s/g, ""),
+      );
+    },
+  );
+
+  it.each(["first", "between"] as const)(
+    "rechecks clipping at the %s frame boundary and waits for stable display",
+    async (where) => {
+      const sessions = lostSession();
+      const controller = adopt(sessions, { renderer: "dom" });
+      controller.setUnseen(true);
+      await render(
+        <div data-frame-clip style={{ width: 600, height: 300, overflow: "hidden" }}>
+          <TerminalView controller={controller} className="h-[300px] w-[600px]" />
+        </div>,
+      );
+      await vi.waitFor(() => expect(controller.status.kind).toBe("exited"));
+      await frames();
+      const callbacks = new Map<number, FrameRequestCallback>();
+      const paint = globalThis.requestAnimationFrame.bind(globalThis);
+      let serial = 0;
+      const request = vi
+        .spyOn(globalThis, "requestAnimationFrame")
+        .mockImplementation((callback) => {
+          callbacks.set(++serial, callback);
+          return serial;
+        });
+      const cancel = vi.spyOn(globalThis, "cancelAnimationFrame").mockImplementation((id) => {
+        callbacks.delete(id);
+      });
+      const flush = () => {
+        const pending = [...callbacks.values()];
+        callbacks.clear();
+        for (const callback of pending) callback(performance.now());
+      };
+      const clip = document.querySelector<HTMLElement>("[data-frame-clip]")!;
+      try {
+        controller.setUnseen(false);
+        if (where === "between") {
+          flush();
+          clip.style.height = "2px";
+          await new Promise<void>((resolve) => paint(() => paint(() => resolve())));
+        } else {
+          clip.style.height = "2px";
+          flush();
+        }
+        clip.style.height = "300px";
+        flush();
+        clip.style.height = "2px";
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(sessions.session.shown).not.toHaveBeenCalled();
+        clip.style.height = "300px";
+        await vi.waitFor(() => {
+          flush();
+          expect(sessions.session.shown).toHaveBeenCalledTimes(1);
+        });
+      } finally {
+        request.mockRestore();
+        cancel.mockRestore();
+      }
+    },
+  );
+
+  it("offers one retry when a tab closes before a late recovery attach can clean up", async () => {
+    const sessions = lostSession();
+    sessions.session.close.mockRejectedValueOnce(new Error("cleanup unavailable"));
+    const attach = sessions.attach.bind(sessions);
+    let finish: (() => void) | undefined;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    sessions.attach = async (...args) => {
+      const session = await attach(...args);
+      await pending;
+      return session;
+    };
+    let retry: (() => Promise<void>) | undefined;
+    const closeFailed = vi.fn<(again: () => Promise<void>) => void>((again) => {
+      retry = again;
+    });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const controller = adopt(sessions, { renderer: "dom", closeFailed });
+    await render(<TerminalView controller={controller} className="h-[300px] w-[600px]" />);
+    await vi.waitFor(() => expect(sessions.attached).toHaveLength(1));
+    controller.dispose();
+    finish!();
+    await controller.closed;
+    expect(sessions.session.close).toHaveBeenCalledTimes(1);
+    expect(sessions.ended).toEqual([]);
+    expect(closeFailed).toHaveBeenCalledTimes(1);
+    expect(retry).toBeDefined();
+    await retry!();
+    expect(sessions.session.close).toHaveBeenCalledTimes(2);
+    expect(sessions.ended).toEqual([]);
+  });
+
+  it.each(["dom", "webgl"] as const)(
+    "keeps the entire recovery checkpoint through a narrow five-column resize (%s)",
+    async (renderer) => {
+      const sessions = lostSession(recoveryCheckpoint.size, false, recoveryCheckpoint.contents);
+      const controller = adopt(sessions, { renderer });
+      await render(
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "8fr repeat(4, 23fr)",
+            width: 1100,
+            height: 500,
+          }}
+        >
+          <div data-column-warning style={{ minWidth: 0, overflow: "hidden" }}>
+            <TerminalView controller={controller} className="h-full w-full" />
+          </div>
+          <div />
+          <div />
+          <div />
+          <div />
+        </div>,
+      );
+      await vi.waitFor(() => expect(controller.status.kind).toBe("exited"));
+      await frames();
+      await frames();
+      await vi.waitFor(() =>
+        expect(screen(controller).join("").replace(/\s/g, "")).toBe(
+          RECOVERY_WARNING.replace(/\s/g, ""),
+        ),
+      );
+      document.querySelector<HTMLElement>("[data-column-warning]")!.style.gridColumn = "1 / -1";
+      await vi.waitFor(() => expect(sessions.session.shown).toHaveBeenCalledTimes(1));
+      expect(screen(controller).join("").replace(/\s/g, "")).toBe(
+        RECOVERY_WARNING.replace(/\s/g, ""),
+      );
+    },
+  );
+
+  it("protects the recovery checkpoint from Clear before the exit channel arrives", async () => {
+    const sessions = lostSession(SIZE, true);
+    const controller = adopt(sessions, { renderer: "dom" });
+    controller.setUnseen(true);
+    await render(<TerminalView controller={controller} className="h-[300px] w-[600px]" />);
+    await painted(controller);
+    const before = screen(controller);
+    controller.clearScrollback();
+    expect(screen(controller)).toEqual(before);
+    sessions.events.onExit(null, true, sessions.at);
+    controller.setUnseen(false);
+    await vi.waitFor(() => expect(sessions.session.shown).toHaveBeenCalledTimes(1));
+    expect(screen(controller).join("")).toContain("This session was lost.");
+  });
+
+  it("keeps an unread recovery record when Start new shell replaces its screen", async () => {
+    const sessions = lostSession();
+    const controller = adopt(sessions, {
+      renderer: "dom",
+      spec: { kind: "local", project: "home" },
+    });
+    controller.setUnseen(true);
+    await render(<TerminalView controller={controller} className="h-[300px] w-[600px]" />);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("exited"));
+    controller.startNewShell();
+    await vi.waitFor(() => expect(sessions.opened).toHaveLength(1));
+    expect(sessions.session.close).not.toHaveBeenCalled();
+    expect(sessions.session.shown).not.toHaveBeenCalled();
+  });
+
+  it("waits until a covering Settings dialog is dismissed before confirming recovery", async () => {
+    const sessions = lostSession();
+    const controller = adopt(sessions, { renderer: "dom" });
+    controller.setUnseen(true);
+    function Covered() {
+      const [settings, setSettings] = useState(true);
+      return (
+        <>
+          <TerminalView controller={controller} className="h-[300px] w-[600px]" />
+          {settings && (
+            <Dialog title="Settings" size="lg" onClose={() => setSettings(false)}>
+              <button onClick={() => setSettings(false)}>Close settings</button>
+            </Dialog>
+          )}
+        </>
+      );
+    }
+    const page = await render(<Covered />);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("exited"));
+    controller.setUnseen(false);
+    await frames();
+    await frames();
+    expect(sessions.session.shown).not.toHaveBeenCalled();
+    await page.getByRole("button", { name: "Close settings" }).click();
+    await vi.waitFor(() => expect(sessions.session.shown).toHaveBeenCalledTimes(1));
+  });
+
+  it("caps automatic display cleanup retries and allows another attempt after revealing the pane", async () => {
+    const sessions = lostSession();
+    sessions.session.shown.mockRejectedValue(new Error("cleanup stays unavailable"));
+    const controller = adopt(sessions, { renderer: "dom" });
+    await render(<TerminalView controller={controller} className="h-[300px] w-[600px]" />);
+    await vi.waitFor(() => expect(sessions.session.shown).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    expect(sessions.session.shown.mock.calls.length).toBeLessThanOrEqual(3);
+    const attempts = sessions.session.shown.mock.calls.length;
+    sessions.session.shown.mockResolvedValue(undefined);
+    controller.setUnseen(true);
+    controller.setUnseen(false);
+    await vi.waitFor(() => expect(sessions.session.shown).toHaveBeenCalledTimes(attempts + 1));
+    expect(sessions.session.close).not.toHaveBeenCalled();
+  });
+
+  it("can clear ordinary lost output with history above the visible screen", async () => {
+    const sessions = new LiveSession("ordinary output");
+    const attach = sessions.attach.bind(sessions);
+    vi.spyOn(sessions, "attach").mockImplementation(async (...args) => {
+      const session = await attach(...args);
+      delete session.shown;
+      return session;
+    });
+    const controller = adopt(sessions, { renderer: "dom" });
+    await render(<TerminalView controller={controller} className="h-[300px] w-[600px]" />);
+    await painted(controller);
+    await print(controller, sessions, "\r\nolder output".repeat(80));
+    sessions.events.onExit(null, true, sessions.at);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("exited"));
+    expect(controller.terminal.buffer.active.baseY).toBeGreaterThan(0);
+    controller.clearScrollback();
+    expect(controller.terminal.buffer.active.baseY).toBe(0);
+  });
+
   it("keeps an unread lost warning eligible for the retained panes list", async () => {
     const sessions = lostSession();
     const controller = adopt(sessions, { renderer: "dom" });
@@ -1035,7 +1294,8 @@ describe("a terminal that shows a session already running", () => {
     controller.dispose();
     release();
     await controller.closed;
-    expect(sessions.ended).toEqual([ID]);
+    expect(sessions.session.close).toHaveBeenCalledTimes(1);
+    expect(sessions.ended).toEqual([]);
   });
 
   it("types what was typed before a session was shown into it, once and in order", async () => {

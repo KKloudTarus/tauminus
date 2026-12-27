@@ -405,6 +405,17 @@ mod tests {
         }
         fn send_exit(&self, _: Option<u32>) {}
         fn send_screen(&self, _: u64, snapshot: crate::ScreenSnapshot) -> bool {
+            let expected: serde_json::Value = serde_json::from_str(include_str!(
+                "../../../ci/fixtures/terminal/lost-session-recovery.json"
+            ))
+            .unwrap();
+            assert_eq!(
+                serde_json::json!({
+                    "size": { "cols": snapshot.size.cols(), "rows": snapshot.size.rows() },
+                    "contents": snapshot.contents,
+                }),
+                expected
+            );
             assert!(snapshot.contents.contains("This session was lost"));
             assert!(snapshot.contents.contains("4711"));
             assert!(snapshot.contents.contains("still runs"));
@@ -485,8 +496,16 @@ mod tests {
             .await
             .unwrap();
         assert!(shown.end.unwrap().lost);
+        assert!(shown.recovery);
         assert_eq!(record.list().unwrap().len(), 1);
         app.sessions.confirm_display(id, shown.view).await.unwrap();
+        assert!(
+            !app.sessions
+                .attach_view(id, RecoveryView(true, None))
+                .await
+                .unwrap()
+                .recovery
+        );
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while !record.list().unwrap().is_empty() {
                 tokio::task::yield_now().await;

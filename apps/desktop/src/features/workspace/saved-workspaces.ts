@@ -754,14 +754,19 @@ export class SavedWorkspaces {
   /** The sessions that run without a pane of this page. */
   async #liveSessions(): Promise<LiveSessions> {
     let list: readonly LiveSessionView[] | undefined = [];
+    let complete = true;
     try {
-      if (this.#sessions.list) list = await this.#sessions.list();
+      if (this.#sessions.discovery) {
+        const discovered = await this.#sessions.discovery();
+        list = discovered.sessions;
+        complete = discovered.complete;
+      } else if (this.#sessions.list) list = await this.#sessions.list();
     } catch (error) {
       // The tabs still ask for their own sessions by id.
       console.warn("could not list the running sessions", error);
       list = undefined;
     }
-    const live = new LiveSessions(list);
+    const live = new LiveSessions(list, complete);
     this.#forgetShown(live);
     return live;
   }
@@ -829,10 +834,6 @@ export class SavedWorkspaces {
    */
   #openUnclaimed(live: LiveSessions): void {
     this.#unlisted = live.unknown;
-    if (live.unknown) {
-      this.#lookAgain();
-      return;
-    }
     for (const one of live.unclaimed()) {
       this.#app.workspace.openTemplate(
         { kind: "pane", spec: this.#unclaimedSpec(one), session: one.id },
@@ -846,6 +847,7 @@ export class SavedWorkspaces {
       this.#sessions.end?.(id).catch((error: unknown) => {
         console.warn("could not close a session that ended", error);
       });
+    if (live.unknown) this.#lookAgain();
   }
 
   /**

@@ -3,6 +3,15 @@
 
 import type { IBuffer } from "@xterm/xterm";
 
+/** The recovery notice as visible characters, independent of its old ANSI grid. */
+export function screenText(buffer: IBuffer): string {
+  const lines: string[] = [];
+  for (let line = 0; line < buffer.length; line++)
+    lines.push(buffer.getLine(line)?.translateToString(true) ?? "");
+  while (lines.at(-1) === "") lines.pop();
+  return lines.join("\r\n");
+}
+
 /** A narrow terminal may have reflowed warning lines above its viewport. */
 export function screenTextIsVisible(buffer: IBuffer, rows: number): boolean {
   for (let line = 0; line < buffer.length; line++) {
@@ -14,6 +23,11 @@ export function screenTextIsVisible(buffer: IBuffer, rows: number): boolean {
 
 /** Require the checkpoint's screen, including wrapped warning lines, to fit. */
 export function screenIsVisible(host: HTMLElement): boolean {
+  for (const dialog of host.ownerDocument.querySelectorAll(
+    'dialog[open], [role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]',
+  )) {
+    if (dialog.getClientRects().length && !dialog.contains(host)) return false;
+  }
   const screen = host.querySelector<HTMLElement>(".xterm-screen");
   if (!screen) return false;
   const bounds = screen.getBoundingClientRect();

@@ -28,8 +28,8 @@ export class LiveSessions {
   /** The list could not be read: a pane asks for its session and hears whether it runs. */
   readonly #unknown: boolean;
 
-  constructor(list: readonly LiveSessionView[] | undefined) {
-    this.#unknown = list === undefined;
+  constructor(list: readonly LiveSessionView[] | undefined, complete = true) {
+    this.#unknown = list === undefined || !complete;
     this.#waiting = new Map((list ?? []).map((one) => [one.id, one]));
   }
 

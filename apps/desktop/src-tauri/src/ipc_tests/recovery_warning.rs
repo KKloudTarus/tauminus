@@ -78,7 +78,18 @@ fn native_display_and_close_report_cleanup_failure_and_allow_retry() {
         assert!(app.state::<LocalShells>().restore(&kept, None));
         sessions.attach_view(id, View).await.unwrap()
     });
-    let confirm = serde_json::json!({ "id": id.hex(), "view": attached.view, "bytes": 0 });
+    assert!(attached.recovery);
+    let native_attached = super::call(
+        &app,
+        "session_attach",
+        serde_json::json!({
+            "id": id.hex(), "kind": "local", "onOutput": "__CHANNEL__:52", "onExit": "__CHANNEL__:53"
+        }),
+    )
+    .unwrap();
+    assert_eq!(native_attached["recovery"], true);
+    let confirm =
+        serde_json::json!({ "id": id.hex(), "view": native_attached["view"], "bytes": 0 });
     let refused = super::call(&app, "session_acknowledge", confirm.clone()).unwrap_err();
     assert_eq!(refused["code"], "unavailable");
     assert!(record.present.load(Ordering::SeqCst));

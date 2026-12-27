@@ -64,6 +64,8 @@ pub struct AttachedView {
     pub at: u64,
     /// Set when the stream had ended already.
     pub end: Option<SessionEnd>,
+    /// A durable recovery warning needs an explicit display acknowledgement.
+    pub recovery: bool,
     pub shell: ShellState,
     pub meta: SessionMeta,
 }
@@ -238,6 +240,7 @@ impl EndedSessions {
             size: ended.screen.size(),
             at: ended.at,
             end: Some(ended.end),
+            recovery: ended.record.is_some(),
             shell,
             meta: ended.meta.clone(),
         };
@@ -537,6 +540,7 @@ impl Pump {
             size,
             at: self.delivered,
             end: None,
+            recovery: false,
             shell,
             meta: self.meta.clone(),
         })

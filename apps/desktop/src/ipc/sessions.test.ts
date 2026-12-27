@@ -25,6 +25,7 @@ const commands = vi.hoisted(() => ({
     .fn<typeof wireCommands.hostConnect>()
     .mockResolvedValue({ status: "ok", data: "44" }),
   sessionAttach: vi.fn<typeof wireCommands.sessionAttach>(),
+  sessionList: vi.fn<typeof wireCommands.sessionList>(),
   sessionAcknowledge: vi
     .fn<typeof wireCommands.sessionAcknowledge>()
     .mockResolvedValue({ status: "ok", data: null }),
@@ -121,6 +122,14 @@ function listener() {
 }
 
 describe("a session that runs already", () => {
+  it("exposes partial discovery without claiming absent sessions are gone", async () => {
+    const partial = { sessions: [], complete: false };
+    commands.sessionList.mockResolvedValueOnce({ status: "ok", data: partial });
+    await expect(tauriSessions.discovery!()).resolves.toEqual(partial);
+    commands.sessionList.mockResolvedValueOnce({ status: "ok", data: partial });
+    await expect(tauriSessions.list!()).rejects.toMatchObject({ code: "unavailable" });
+  });
+
   const size = { cols: 100, rows: 30 };
   const ID = "0123456789abcdef0123456789abcdef";
   const attached: AttachedSessionView = {
@@ -129,6 +138,7 @@ describe("a session that runs already", () => {
     size,
     at: 2 ** 32 + 5,
     end: null,
+    recovery: false,
     shell: {
       title: "vim",
       folder: null,
@@ -206,6 +216,19 @@ describe("a session that runs already", () => {
     );
     await first.acknowledge(3);
     expect(commands.sessionAcknowledge).toHaveBeenLastCalledWith("1", 1, 3);
+    expect(session).not.toHaveProperty("shown");
+    expect(first).not.toHaveProperty("shown");
+  });
+
+  it("only asks for display acknowledgement of a durable recovery warning", async () => {
+    commands.sessionAttach.mockResolvedValueOnce({
+      status: "ok",
+      data: { ...attached, recovery: true, end: { exitCode: null, lost: true } },
+    });
+    const session = await tauriSessions.attach!(ID, listener().events, "local");
+    expect(session).toHaveProperty("shown", expect.any(Function));
+    await session.shown!();
+    expect(commands.sessionAcknowledge).toHaveBeenLastCalledWith(ID, attached.view, 0);
   });
 
   it("names the agent it runs", async () => {

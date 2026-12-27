@@ -211,6 +211,34 @@ function lines(terminal: ReturnType<typeof terminals>[number]): string[] {
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 describe("a page that loads while sessions run", () => {
+  it("restores known unclaimed sessions while partial discovery keeps missing saved IDs uncertain", async () => {
+    const backend = new Backend();
+    const store = fakeWorkspace();
+    const saved = backend.run();
+    await load(backend, store);
+    await settle();
+    const known = backend.run({ kind: "ssh", hostId: "web", outlives: true });
+    const page = backend.page.bind(backend);
+    vi.spyOn(backend, "page").mockImplementation(() => {
+      const made = page();
+      made.client.discovery = async () => ({ sessions: [known.view], complete: false });
+      made.client.list = async () => {
+        throw new SessionCommandError({ code: "unavailable", message: "partial discovery" });
+      };
+      return made;
+    });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const app = await load(backend, store);
+    await vi.waitFor(() =>
+      expect(new Set(terminals(app).map((one) => one.keptSession))).toEqual(
+        new Set([saved.view.id, known.view.id]),
+      ),
+    );
+    expect(terminals(app)).toHaveLength(2);
+    await vi.waitFor(() => expect(known.attaches).toBe(1));
+    expect(backend.started).toBe(2);
+  });
+
   it("offers Try again through the workspace toast when closing a recovery record fails", async () => {
     const backend = new Backend();
     const held = backend.run({ end: { exitCode: null, lost: true } });
