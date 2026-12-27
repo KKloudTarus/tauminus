@@ -174,6 +174,7 @@ export function TaskFileReview({
             {(control) => (
               <Textarea
                 {...control}
+                spellCheck
                 ref={input}
                 value={draft.body}
                 maxLength={MAX_DIFF_NOTE_BYTES}

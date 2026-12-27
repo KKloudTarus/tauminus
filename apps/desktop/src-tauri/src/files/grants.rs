@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauminus_app::Files;
 use tauminus_app::ports::{DirIdentity, EntryKind, ProjectFs, TransferLocalPath};
+use tauminus_domain::project_files::sanitize_display_name;
 use tauminus_pty::TransferDirectory;
 use tauri::{Manager, State};
 
@@ -984,6 +985,17 @@ pub(crate) async fn transfer_authorize<R: tauri::Runtime>(
     grants.retain_selection(generation, plan, retained, selected_locations)
 }
 
+/// How the question names a host: as the user did, and always with its
+/// address. The label is quoted like the paths, so one that looks like an
+/// address or an answer stays a name. A host deleted meanwhile has only the
+/// address.
+fn named_endpoint(label: Option<&str>, address: &str) -> String {
+    match label.filter(|label| !label.is_empty()) {
+        Some(label) => format!("{label:?} ({address})"),
+        None => address.to_owned(),
+    }
+}
+
 async fn confirm_transfer<R: tauri::Runtime>(
     dialog: tauri::AppHandle<R>,
     files: &Files,
@@ -995,7 +1007,14 @@ async fn confirm_transfer<R: tauri::Runtime>(
     // contact a network filesystem such as a Windows UNC share.
     let names: Vec<_> = paths.iter().map(|path| format!("{path:?}")).collect();
     let endpoint = match id {
-        Some(id) => files.transfer_endpoint(id.into())?,
+        Some(id) => {
+            let (host, address) = files.transfer_endpoint(id.into())?;
+            let hosts = dialog.try_state::<crate::hosts::Hosts>();
+            let label = hosts
+                .and_then(|hosts| hosts.book().ok().and_then(|book| book.label(&host)))
+                .map(|label| sanitize_display_name(label.as_str()));
+            named_endpoint(label.as_deref(), &address)
+        }
         None => "This computer".into(),
     };
     let action = match access {
@@ -1086,6 +1105,29 @@ async fn approved_selection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_transfer_question_names_a_host_as_the_user_did() {
+        assert_eq!(
+            named_endpoint(Some("Build box"), "ops@10.0.0.4:22"),
+            "\"Build box\" (ops@10.0.0.4:22)"
+        );
+        // A label from an imported file may imitate the rest of the question.
+        assert_eq!(
+            named_endpoint(Some("prod (ops@10.0.0.4:22)?"), "eve@192.0.2.7:22"),
+            "\"prod (ops@10.0.0.4:22)?\" (eve@192.0.2.7:22)"
+        );
+        assert_eq!(
+            named_endpoint(Some("a\" (b"), "ops@10.0.0.4:22"),
+            "\"a\\\" (b\" (ops@10.0.0.4:22)"
+        );
+        // Deleted meanwhile, or a label of nothing that can be shown.
+        assert_eq!(named_endpoint(None, "ops@10.0.0.4:22"), "ops@10.0.0.4:22");
+        assert_eq!(
+            named_endpoint(Some(""), "ops@10.0.0.4:22"),
+            "ops@10.0.0.4:22"
+        );
+    }
 
     #[test]
     fn enqueue_receipts_belong_to_one_plan_and_remain_bounded() {

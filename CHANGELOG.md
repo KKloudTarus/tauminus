@@ -106,6 +106,17 @@ and this project adheres to
   ([#918](https://github.com/KKloudTarus/tauminus/pull/918)).
 - The Broadcast paused badge stays readable beside the pane controls
   ([#936](https://github.com/KKloudTarus/tauminus/pull/936)).
+- **New tab** works while a diff tab is shown, and opens in the diff's project
+  ([#1216](https://github.com/KKloudTarus/tauminus/issues/1216)).
+- A terminal that ended with its connection no longer offers **Reconnect host**
+  once the host is connected again. **New terminal** starts one
+  ([#1216](https://github.com/KKloudTarus/tauminus/issues/1216)).
+- The question **Allow transfer access** names a saved host by its name instead
+  of an internal id ([#1216](https://github.com/KKloudTarus/tauminus/issues/1216)).
+- One Escape closes the command palette and the dialogs on macOS, also while a
+  word is being typed in a name, a path or a command. Those fields are no longer
+  spell checked; messages, descriptions and notes still are
+  ([#1216](https://github.com/KKloudTarus/tauminus/issues/1216)).
 
 ## [0.1.0] - 2026-12-13
 
