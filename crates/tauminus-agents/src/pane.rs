@@ -178,6 +178,27 @@ impl PaneScreen {
         }
     }
 
+    /// A picture of the whole screen, as a restore paints it, and the status
+    /// changes that came with it. The picture is the screen at its end, so
+    /// it is read before any change counts: a prompt it shows is seen
+    /// before a report says the agent works. O(n) for n bytes plus the grid
+    /// work they ask for.
+    pub fn picture(
+        &mut self,
+        bytes: &[u8],
+        changes: Vec<StatusChange>,
+        (now, at): (Instant, HostTime),
+        rules: Option<&(Arc<RuleSet>, bool)>,
+        out: &mut Vec<PaneSignal>,
+    ) {
+        self.screen = Screen::new(self.screen.size());
+        self.osc = OscScanner::new();
+        self.reported = None;
+        self.draw(bytes);
+        out.extend(self.evaluate(now, at, rules));
+        self.report(changes, out);
+    }
+
     fn draw(&mut self, bytes: &[u8]) {
         if !bytes.is_empty() {
             self.screen.feed(bytes);

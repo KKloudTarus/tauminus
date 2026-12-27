@@ -5081,6 +5081,57 @@ async fn a_tap_set_as_the_stream_ends_hears_what_waited() {
     );
 }
 
+/// What a tap hears of a picture, in order.
+#[derive(Default)]
+struct PictureTap {
+    status: Mutex<Option<Arc<PaneStatus>>>,
+    heard: Mutex<Vec<String>>,
+}
+
+impl OutputTap for PictureTap {
+    fn output(&self, _: &[u8]) {}
+    fn resize(&self, _: TerminalSize) {}
+    fn repaint(&self, paint: &Repaint) {
+        let part = match paint {
+            Repaint::Start { .. } => "start".to_owned(),
+            Repaint::Rows(_) => "rows".to_owned(),
+            Repaint::Bytes(bytes) => format!("bytes {}", bytes.len()),
+            Repaint::End { same } => format!("end {same}"),
+        };
+        lock(&self.heard).push(part);
+    }
+    fn reported(&self) {
+        let held = lock(&self.status).clone().unwrap();
+        let changes = held.records().drain().len();
+        lock(&self.heard).push(format!("reported {changes}"));
+    }
+    fn end(&self) {}
+}
+
+/// A tap hears a picture whole and in order, and its end once the records
+/// took the picture's report, before it is told of that report.
+#[tokio::test(start_paused = true)]
+async fn a_tap_hears_a_picture_before_the_report_it_brought() {
+    let manager = SessionManager::new(config());
+    let (id, events, _) = kept_agent(&manager);
+    let tap = Arc::new(PictureTap::default());
+    *lock(&tap.status) = Some(manager.status(id).unwrap());
+    manager
+        .set_tap(id, TapKind::Agent, Some(tap.clone()))
+        .unwrap();
+    settle().await;
+    paint(&events, BLOCKED_PICTURE).await;
+    assert_eq!(
+        *lock(&tap.heard),
+        [
+            "start".to_owned(),
+            format!("bytes {}", BLOCKED_PICTURE.len()),
+            "end false".to_owned(),
+            "reported 1".to_owned(),
+        ]
+    );
+}
+
 /// The picture and the tap in either order: the report is heard once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tap_that_races_a_repaint_hears_it_once() {
