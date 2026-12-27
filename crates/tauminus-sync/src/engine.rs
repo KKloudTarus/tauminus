@@ -743,6 +743,8 @@ impl SyncRemote for Remote {
     fn merge(&self, local: SyncData) -> BoxFuture<'_, Result<Merged, SyncError>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
+            // For the Git of a target.
+            tauminus_app::search_path::settled().await;
             tokio::task::spawn_blocking(move || inner.merge(local))
                 .await
                 .map_err(|e| SyncError::Target(e.to_string()))?
@@ -769,6 +771,7 @@ impl SyncRemote for Remote {
     fn publish(&self) -> BoxFuture<'_, Result<(), SyncError>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
+            tauminus_app::search_path::settled().await;
             tokio::task::spawn_blocking(move || inner.publish())
                 .await
                 .map_err(|e| SyncError::Target(e.to_string()))?

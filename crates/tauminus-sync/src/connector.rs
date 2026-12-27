@@ -109,6 +109,8 @@ impl Connector {
         work: impl FnOnce(&dyn Target) -> Result<T, SyncError> + Send + 'static,
     ) -> Result<T, SyncError> {
         let target = self.target(spec)?;
+        // For the Git of a target.
+        tauminus_app::search_path::settled().await;
         tokio::task::spawn_blocking(move || work(&*target))
             .await
             .map_err(|e| SyncError::Target(e.to_string()))?

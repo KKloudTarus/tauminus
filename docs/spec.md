@@ -370,7 +370,9 @@ permission, unsupported platform. Each class has its own message and action.
   applies to new terminals and never changes a running session.
 - **Agent CLIs:** finds which are installed, their executables and versions,
   and whether they run for the connected account. *Installed* is told apart
-  from *signed in and ready* where the CLI allows the check.
+  from *signed in and ready* where the CLI allows the check. On a Mac an app
+  opened from Finder looks on the `PATH` of the login shell, as a terminal does
+  ([ADR 0054](adr/0054-path-from-the-login-shell.md)).
 - Finding, choosing and installing a session runtime is withdrawn
   ([ADR 0052](adr/0052-remove-tmux-and-herdr.md)).
 - Preflight and every background check never install or upgrade anything,
