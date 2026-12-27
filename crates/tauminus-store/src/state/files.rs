@@ -660,13 +660,20 @@ pub(super) fn finish_renames(dir: &Path, mut record: Record) -> Result<Record, S
             }
         })?;
     }
-    sync_dir(dir)?;
     for suffix in SUFFIXES {
         let moved = target(dir, &record.stamp, suffix);
         if moved.exists() {
-            record.paths.push(moved.display().to_string());
+            let name = moved.display().to_string();
+            if !record.paths.contains(&name) {
+                record.paths.push(name);
+            }
         }
     }
+    // Persist actual ownership while still in phase 1. If this flush fails
+    // and the source is later restored, these moved files remain attributable
+    // to the old attempt instead of being confused with foreign destinations.
+    // The flush also makes all moves durable before phase 2 is published.
+    write_record(dir, &record)?;
     record.phase = Phase::Creating;
     write_record(dir, &record)?;
     Ok(record)
@@ -674,28 +681,39 @@ pub(super) fn finish_renames(dir: &Path, mut record: Record) -> Result<Record, S
 
 /// Refuse a conflicting member before moving any part of a SQLite file set.
 pub(super) fn check_destinations(dir: &Path, stamp: &str) -> Result<(), StateError> {
+    let main_unmoved = main_path(dir).exists();
     for suffix in SUFFIXES {
         let from = dir.join(format!("{DB}{suffix}"));
         let to = target(dir, stamp, suffix);
-        if from.exists() && lexists(&to) && !same_file(&from, &to) {
-            return Err(StateError::Quarantine(format!(
-                "{} and {} both exist",
-                short_name(&from),
-                short_name(&to)
-            )));
+        let source_exists = from.exists();
+        if (main_unmoved || source_exists) && lexists(&to) && !same_file(&from, &to) {
+            let reason = if source_exists {
+                format!("{} and {} both exist", short_name(&from), short_name(&to))
+            } else {
+                format!(
+                    "{} already exists and must be kept separate",
+                    short_name(&to)
+                )
+            };
+            return Err(StateError::Quarantine(reason));
         }
     }
     Ok(())
 }
 
-/// Full paths of the files already archived under `stamp`: the targets that
-/// exist now. A record that is discarded or archived must carry these
-/// forward, or moves it had made but not yet written down would go
-/// unlisted in the notice.
-pub(super) fn archived_paths(dir: &Path, stamp: &str) -> Vec<String> {
+/// Paths attributable to this record's moves. If the phase-1 database is
+/// still present, a distinct target cannot belong to this attempt: moves
+/// start with the database. Only a proven interrupted hard link is kept.
+/// Otherwise, carry forward partial moves not yet written into the record.
+pub(super) fn archived_paths(dir: &Path, record: &Record) -> Vec<String> {
+    let main_unmoved = record.phase == Phase::Renaming && main_path(dir).exists();
     SUFFIXES
         .iter()
-        .map(|suffix| target(dir, stamp, suffix))
+        .filter_map(|suffix| {
+            let path = target(dir, &record.stamp, suffix);
+            let from = dir.join(format!("{DB}{suffix}"));
+            (!main_unmoved || same_file(&from, &path)).then_some(path)
+        })
         .filter(|path| lexists(path))
         .map(|path| path.display().to_string())
         .collect()

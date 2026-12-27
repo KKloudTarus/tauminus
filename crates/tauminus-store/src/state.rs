@@ -604,7 +604,7 @@ fn carry_forward(dir: &Path, current: &Record, earlier: &mut Vec<String>) {
         .paths
         .iter()
         .cloned()
-        .chain(files::archived_paths(dir, &current.stamp))
+        .chain(files::archived_paths(dir, current))
     {
         if seen.insert(path.clone()) {
             earlier.push(path);
@@ -662,7 +662,12 @@ fn recheck_choice(dir: &Path, expected: &StateError) -> Result<(), StateError> {
                         ));
                     }
                 },
-                Ok(Health::Healthy) => return Ok(()),
+                Ok(Health::Healthy) => {
+                    return Err(StateError::Unavailable(
+                        "the workspace can be opened again; quit and reopen Tauminus to use it"
+                            .into(),
+                    ));
+                }
                 Err(error) => return Err(error),
             }
         }

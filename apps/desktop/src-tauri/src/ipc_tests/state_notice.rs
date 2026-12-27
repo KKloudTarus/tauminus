@@ -34,6 +34,68 @@ fn a_healthy_start_has_no_state_notice() {
 }
 
 #[test]
+fn a_healthy_phase_two_replacement_rejects_the_old_window_reset_and_keeps_its_theme() {
+    use tauminus_app::state::StateStore;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let record = r#"{"phase":2,"time":"20261201T000000Z","paths":[]}"#;
+    let mut healthy = Vec::new();
+    let (app, scratch) = app_with_config("state-notice-healthy-phase-two", |config| {
+        let opened = SqliteStateStore::open(config).unwrap();
+        runtime
+            .block_on(opened.store.put_setting("theme".into(), "dark".into()))
+            .unwrap();
+        drop(opened);
+        healthy = std::fs::read(config.join("state.db")).unwrap();
+        let mut newer = healthy.clone();
+        newer[60..64].copy_from_slice(&999_i32.to_be_bytes());
+        std::fs::write(config.join("state.db"), newer).unwrap();
+        seed(config, "state.db.quarantine", record);
+    });
+    let shown = notice(&app);
+    assert_eq!(shown["canStartEmpty"], true);
+    assert!(shown["reason"].as_str().unwrap().contains("schema 999"));
+    let config = config_of(&scratch);
+    std::fs::write(config.join("state.db"), &healthy).unwrap();
+    for _ in 0..2 {
+        let error = call(&app, "state_start_empty", json!({})).unwrap_err();
+        assert_eq!(error["code"], "store_failed");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("quit and reopen")
+        );
+        assert_eq!(
+            notice(&app)["kind"],
+            "unavailable",
+            "no false restart-needed success"
+        );
+        assert_eq!(std::fs::read(config.join("state.db")).unwrap(), healthy);
+        assert_eq!(
+            std::fs::read_to_string(config.join("state.db.quarantine")).unwrap(),
+            record
+        );
+        assert!(!std::fs::read_dir(&config).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".broken-")
+        }));
+    }
+    let reopened = SqliteStateStore::open(&config).unwrap();
+    assert_eq!(
+        runtime
+            .block_on(reopened.store.setting("theme".into()))
+            .unwrap(),
+        Some("dark".into())
+    );
+}
+
+#[test]
 fn a_newer_database_under_phase_one_is_refused_until_a_fresh_start_empty_choice() {
     let mut original = Vec::new();
     let record = r#"{"phase":1,"time":"20261201T000000Z","paths":[]}"#;

@@ -1470,6 +1470,89 @@ fn a_wal_destination_collision_preserves_one_readable_archive_set() {
 }
 
 #[test]
+fn an_unrelated_wal_without_an_active_source_is_never_paired_with_the_archive() {
+    let dir = Dir::new("standalone-db-foreign-wal");
+    fs::create_dir_all(&dir.0).unwrap();
+    let conn = Connection::open(dir.db()).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE quarantine_theme (theme TEXT);
+         INSERT INTO quarantine_theme VALUES ('dark');
+         PRAGMA user_version=999;",
+    )
+    .unwrap();
+    drop(conn);
+    let foreign = Dir::new("foreign-wal-source");
+    fs::create_dir_all(&foreign.0).unwrap();
+    fs::copy(dir.db(), foreign.db()).unwrap();
+    let conn = Connection::open(foreign.db()).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA wal_autocheckpoint=0;
+         UPDATE quarantine_theme SET theme='foreign';",
+    )
+    .unwrap();
+    let wal = fs::read(foreign.0.join("state.db-wal")).unwrap();
+    drop(conn);
+    write_record(&dir, 1, &[]);
+    let unrelated = preserved(&dir, "-wal");
+    fs::write(&unrelated, &wal).unwrap();
+    assert!(!dir.0.join("state.db-wal").exists());
+    let expected = open_err(&dir);
+    let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &expected).unwrap();
+    let names = opened.notice.unwrap().files;
+    let archived = names
+        .iter()
+        .find(|name| {
+            name.starts_with("state.db.broken-")
+                && !name.ends_with("-wal")
+                && !name.ends_with("-shm")
+        })
+        .unwrap();
+    let theme: String = Connection::open(dir.0.join(archived))
+        .unwrap()
+        .query_row("SELECT theme FROM quarantine_theme", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        theme, "dark",
+        "an unrelated WAL must never supply archived data"
+    );
+    assert_eq!(archived, "state.db.broken-20261201T000010Z");
+    assert!(!names.contains(&format!("state.db.broken-{STAMP}-wal")));
+    assert_eq!(
+        fs::read(unrelated).unwrap(),
+        wal,
+        "opening the archive leaves the foreign WAL intact"
+    );
+}
+
+#[test]
+fn a_healthy_phase_two_replacement_requires_reopening_instead_of_an_old_reset_choice() {
+    let dir = Dir::new("phase-two-healthy-choice");
+    seeded(&dir);
+    let healthy = fs::read(dir.db()).unwrap();
+    raw(&dir).pragma_update(None, "user_version", 999).unwrap();
+    write_record(&dir, 2, &[]);
+    let expected = open_err(&dir);
+    assert!(matches!(expected, StateError::NewerVersion { .. }));
+    fs::write(dir.db(), &healthy).unwrap();
+    let journal = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+    let names = dir.names();
+    for now in [NOW + 10, NOW + 11] {
+        let error = SqliteStateStore::start_empty_after(&dir.0, now, &expected).unwrap_err();
+        assert!(matches!(error, StateError::Unavailable(_)), "{error:?}");
+        assert!(error.to_string().contains("reopen"), "{error:?}");
+        assert_eq!(dir.names(), names);
+        assert_eq!(fs::read(dir.db()).unwrap(), healthy);
+        assert_eq!(
+            fs::read(dir.0.join("state.db.quarantine")).unwrap(),
+            journal
+        );
+    }
+    let reopened = open(&dir);
+    assert_eq!(futures_block(reopened.store.workspaces()).unwrap().len(), 1);
+}
+
+#[test]
 fn a_failed_retarget_flush_keeps_the_original_set_and_a_resumable_journal() {
     for flush in [1, 2, 3] {
         let dir = Dir::new("retarget-flush");
