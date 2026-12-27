@@ -669,9 +669,9 @@ impl Writer {
         };
         // The part file is final: its bytes, and its type, mode, owner,
         // time and size as the server reports them. The record says so
-        // before the rename that publishes it, so a publish whose next
-        // record is lost can be told from any other file. One that cannot
-        // be written stops the copy, and the original goes back.
+        // before the rename that publishes it. If the next record is lost,
+        // the user can be told whether the target looks like this copy. One
+        // that cannot be written stops the copy, and the original goes back.
         let proof = self
             .digest()
             .and_then(|digest| Proof::of(&attrs, digest))
@@ -1037,11 +1037,11 @@ struct Swap {
     exclusive: bool,
     state: SwapState,
     /// The finished part file's digest and attributes, written after its
-    /// mode and time are set and before the rename that publishes it, so a
-    /// copy published but not recorded as such can be told from any other
-    /// file. `None` before that point, and when the part file's bytes are
-    /// not all known (a continued part file) or the server left out an
-    /// attribute.
+    /// mode and time are set and before the rename that publishes it. It
+    /// tells a copy published but not recorded as such from a file with
+    /// other attributes, which only chooses what the user is told. `None`
+    /// before that point, and when the part file's bytes are not all known
+    /// (a continued part file) or the server left out an attribute.
     proof: Option<Proof>,
     /// The destination's login fingerprint: a swap of another is not ours.
     host: Option<String>,
@@ -1055,10 +1055,9 @@ const STANDARD_SWAP: &str = "tauminus-swap 6";
 const EXCLUSIVE_SWAP: &str = "tauminus-exclusive-swap 6";
 
 /// The file a swap publishes: its bytes (SHA-256) and the attributes the
-/// server reported for the finished part file. A target is taken for it
-/// only when both match: equal bytes with a wider mode, another owner or
-/// another time are not the copy, and neither are equal attributes with
-/// other bytes.
+/// server reported for the finished part file. A target with all these
+/// attributes is taken for it, which only decides what the user is told.
+/// The digest is recorded and not compared.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Proof {
     size: u64,
@@ -1429,14 +1428,13 @@ pub(super) async fn reconcile_swap(
         (true, true) => match swap.state {
             SwapState::Published => Err(done_but_kept(&swap)),
             // The publish may have succeeded with the record of it lost: a
-            // target with the bytes and every attribute of the finished
-            // part file is that file. Anything else (the same bytes with a
-            // wider mode included) is not proven ours.
+            // target with every attribute of the finished part file is
+            // taken for it. That decides only what the user is told, so
+            // its bytes are not read.
             SwapState::Moved => {
-                let ours = match (&target, swap.proof) {
-                    (Some(attrs), Some(proof)) => holds(sftp, &swap.target, attrs, proof).await?,
-                    _ => false,
-                };
+                let ours = target
+                    .zip(swap.proof)
+                    .is_some_and(|(attrs, proof)| proof.matches(&attrs));
                 Err(if ours {
                     done_but_kept(&swap)
                 } else {
@@ -1463,92 +1461,6 @@ pub(super) async fn reconcile_swap(
     }
 }
 
-/// Whether the file at `path` is the one `proof` describes: a regular
-/// file, not a link, with its mode, owner, group, time and size (the
-/// cheap filter, nothing is read otherwise) and its SHA-256. After the
-/// read, the open file's attributes and then the path's are checked again
-/// against the proof. A lost link is [`SftpError::Closed`], so the queue
-/// tries again; any other failure is a no, and the original stays.
-///
-/// It decides only what the user is told, never what is deleted: SFTP
-/// reports no file identity (inode), so a file put at the path with every
-/// attribute of the copy is taken for it.
-///
-/// Cost: O(size) bytes read and hashed, in chunks of the server's read
-/// length, so memory is O(chunk) whatever the size. It runs only on this
-/// recovery path (a `moved` record with both files there), never on a
-/// normal copy.
-async fn holds(
-    sftp: &Sftp,
-    path: &str,
-    attrs: &FileAttributes,
-    proof: Proof,
-) -> Result<bool, SftpError> {
-    if attrs.is_symlink() || !proof.matches(attrs) {
-        return Ok(false);
-    }
-    let handle = match sftp
-        .raw
-        .open(path, OpenFlags::READ, FileAttributes::default())
-        .await
-    {
-        Ok(opened) => opened.handle,
-        Err(error) => return lost_or_no(error),
-    };
-    let read = digest_of(sftp, &handle, proof.size).await;
-    #[cfg(any(test, feature = "testing"))]
-    crate::testing::reached(crate::testing::Step::VerifyRead, path);
-    // The file read must still be the published one after the read: a
-    // mode, owner, time or size changed meanwhile is not the copy.
-    let open = sftp.raw.fstat(handle.as_str()).await.map(|a| a.attrs);
-    let _ = sftp.raw.close(handle.as_str()).await;
-    let read_ours = match (read, open) {
-        (Ok(Some(digest)), Ok(open)) => digest == proof.digest && proof.matches(&open),
-        (Err(error), _) | (_, Err(error)) => return lost_or_no(error),
-        (Ok(None), Ok(_)) => false,
-    };
-    if !read_ours {
-        return Ok(false);
-    }
-    // And the path must still name a file like it: the handle keeps a file
-    // that was renamed away, and the path may name another one now.
-    match sftp.raw.lstat(path).await {
-        Ok(now) => Ok(!now.attrs.is_symlink() && proof.matches(&now.attrs)),
-        Err(error) => lost_or_no(error),
-    }
-}
-
-/// The SHA-256 of `[0, size)` of an open file, or `None` when it ends
-/// before `size`.
-async fn digest_of(
-    sftp: &Sftp,
-    handle: &str,
-    size: u64,
-) -> Result<Option<[u8; 32]>, russh_sftp::client::error::Error> {
-    let mut sha = Sha256::new();
-    let mut at = 0;
-    while at < size {
-        let len = u32::try_from((size - at).min(u64::from(sftp.read_len))).unwrap_or(u32::MAX);
-        match sftp.raw.read(handle, at, len).await {
-            Ok(data) if !data.data.is_empty() && data.data.len() <= len as usize => {
-                sha.update(&data.data);
-                at += data.data.len() as u64;
-            }
-            Ok(_) => return Ok(None),
-            Err(error) if is_eof(&error) => return Ok(None),
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(Some(sha.finalize().into()))
-}
-
-fn lost_or_no(error: russh_sftp::client::error::Error) -> Result<bool, SftpError> {
-    match server_error(error) {
-        SftpError::Closed => Err(SftpError::Closed),
-        _ => Ok(false),
-    }
-}
-
 /// The folder that holds `path`.
 fn folder_of(path: &str) -> &str {
     match path.rsplit_once('/') {
@@ -1569,13 +1481,19 @@ fn copy_is_gone(swap: &Swap) -> SftpError {
     ))
 }
 
-/// The copy is in place, and the file it replaced is still beside it.
+/// The copy was put in place, and the file it replaced is still beside it.
+/// Neither is known to be as it was then.
 fn done_but_kept(swap: &Swap) -> SftpError {
+    let put = match swap.state {
+        SwapState::Published => "put",
+        // Only its attributes say so.
+        SwapState::Moved => "seems to have put",
+    };
     SftpError::Server(format!(
-        "an earlier try finished the transfer to {target}, so nothing has to be sent again unless \
-         the source changed. The file it replaced is still there as {aside}. It may have changed \
-         since, so it was not deleted. Delete it if you do not need it, or give it another name: \
-         until then no transfer replaces {target}",
+        "an earlier try {put} the new file at {target}. The file it replaced is still there as \
+         {aside}. Either may have changed since, so nothing was deleted. Check {target}: if it is \
+         the file you want, delete {aside} or give it another name; if not, move {aside} back to \
+         {target}. Until then no transfer replaces {target}",
         target = swap.target,
         aside = swap.aside
     ))

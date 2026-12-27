@@ -4343,7 +4343,7 @@ mod host_to_host {
                 panic!("{what}, {step}: {result:?}");
             };
             let said = if target.is_some() {
-                "nothing has to be sent again"
+                "the new file at"
             } else {
                 "where nothing is now"
             };
@@ -4509,21 +4509,27 @@ mod host_to_host {
             .unwrap();
     }
 
-    /// A retry and a discard both keep the original and the record, and
-    /// say why.
-    async fn both_keep_the_original(a: &Setup, b: &Setup, aside: &Path, record: &Path, what: &str) {
+    /// A retry and a discard both keep the original and the record, and ask
+    /// the user to check the target. They say `said` of it.
+    async fn both_keep_the_original(
+        (a, b): (&Setup, &Setup),
+        (aside, record): (&Path, &Path),
+        said: &str,
+        what: &str,
+    ) {
+        let asks = |why: &str| why.contains("Check /") && why.contains(said);
         let copy_job = job(a, b, "source", "target");
         let target = std::fs::read(b.scratch.path("target")).unwrap();
         let retry = copy(&*a.sftp, &*b.sftp, &copy_job, progress().0, never()).await;
         assert!(
-            matches!(&retry, Err(SftpError::Server(why)) if why.contains("cannot prove")),
+            matches!(&retry, Err(SftpError::Server(why)) if asks(why)),
             "{what}: retry {retry:?}"
         );
         assert_eq!(std::fs::read(aside).unwrap(), b"original", "{what}: retry");
         assert!(record.exists(), "{what}: retry keeps the record");
         let discarded = b.sftp.discard(&TransferJob::Copy(copy_job)).await;
         assert!(
-            matches!(&discarded, Err(SftpError::Server(why)) if why.contains("cannot prove")),
+            matches!(&discarded, Err(SftpError::Server(why)) if asks(why)),
             "{what}: discard {discarded:?}"
         );
         assert_eq!(
@@ -4555,7 +4561,7 @@ mod host_to_host {
         let mode = std::fs::metadata(&target).unwrap().permissions().mode();
         assert_eq!(mode & 0o7777, 0o600, "the copy kept the original's mode");
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
-        both_keep_the_original(&a, &b, &aside, &record, "0640").await;
+        both_keep_the_original((&a, &b), (&aside, &record), "cannot prove", "0640").await;
     }
 
     #[tokio::test]
@@ -4570,7 +4576,7 @@ mod host_to_host {
         let target = b.scratch.path("target");
         let time = std::fs::metadata(&target).unwrap().modified().unwrap();
         set_time(&target, time + Duration::from_secs(60));
-        both_keep_the_original(&a, &b, &aside, &record, "mtime + 60 s").await;
+        both_keep_the_original((&a, &b), (&aside, &record), "cannot prove", "mtime + 60 s").await;
     }
 
     #[tokio::test]
@@ -4596,124 +4602,13 @@ mod host_to_host {
             std::fs::metadata(&target).unwrap().modified().unwrap(),
             time
         );
-        both_keep_the_original(&a, &b, &aside, &record, "one byte flipped").await;
-    }
-
-    /// What a hook does to the target while the recovery reads it back.
-    #[derive(Clone, Copy, Debug)]
-    enum DuringRead {
-        /// The target turns 0640.
-        Chmod,
-        /// The path gets another file with the same bytes and time, 0640;
-        /// the file read is renamed away untouched.
-        PathReplaced,
-        /// The file read turns 0640 and is renamed away; the path gets
-        /// one with its bytes, time and old mode.
-        ReadFileChanged,
-    }
-
-    fn put(path: &Path, bytes: &[u8], mode: u32, time: std::time::SystemTime) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(path, bytes).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
-        set_time(path, time);
-    }
-
-    /// A change to the target while the recovery reads it, made by the
-    /// hook between the read and the checks after it, keeps the original
-    /// for a retry and for a discard alike.
-    async fn a_change_during_the_read_keeps_the_original(change: DuringRead) {
-        use std::os::unix::fs::PermissionsExt;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        let (Some(a), Some(b)) = (setup().await, setup().await) else {
-            return;
-        };
-        write_pattern(&a.scratch.path("source"), MIB).await;
-        let Some((_, aside, record)) = published_unrecorded(&a, &b).await else {
-            panic!("the folder never turned read-only in time");
-        };
-        let target = b.scratch.path("target");
-        let away = b.scratch.path("target.away");
-        let bytes = std::fs::read(&target).unwrap();
-        let time = std::fs::metadata(&target).unwrap().modified().unwrap();
-        let (armed, ran) = (
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicUsize::new(0)),
-        );
-        let _hook = {
-            let (armed, ran) = (Arc::clone(&armed), Arc::clone(&ran));
-            let (target, away, bytes) = (target.clone(), away.clone(), bytes.clone());
-            tauminus_ssh::testing::after_verify_read(&b.remote("target"), move || {
-                if !armed.swap(false, Ordering::SeqCst) {
-                    return;
-                }
-                ran.fetch_add(1, Ordering::SeqCst);
-                let narrow = std::fs::Permissions::from_mode(0o640);
-                match change {
-                    DuringRead::Chmod => std::fs::set_permissions(&target, narrow).unwrap(),
-                    DuringRead::PathReplaced => {
-                        std::fs::rename(&target, &away).unwrap();
-                        put(&target, &bytes, 0o640, time);
-                    }
-                    DuringRead::ReadFileChanged => {
-                        std::fs::set_permissions(&target, narrow).unwrap();
-                        std::fs::rename(&target, &away).unwrap();
-                        put(&target, &bytes, 0o600, time);
-                    }
-                }
-            })
-        };
-        let copy_job = job(&a, &b, "source", "target");
-        for step in ["retry", "discard"] {
-            // The published file as it was, for each step.
-            std::fs::remove_file(&away).ok();
-            std::fs::remove_file(&target).unwrap();
-            put(&target, &bytes, 0o600, time);
-            armed.store(true, Ordering::SeqCst);
-            let result = if step == "retry" {
-                copy(&*a.sftp, &*b.sftp, &copy_job, progress().0, never())
-                    .await
-                    .map(drop)
-            } else {
-                b.sftp.discard(&TransferJob::Copy(copy_job.clone())).await
-            };
-            let what = format!("{change:?} {step}");
-            assert_eq!(
-                ran.load(Ordering::SeqCst),
-                usize::from(step == "discard") + 1,
-                "{what}: read"
-            );
-            assert!(
-                matches!(&result, Err(SftpError::Server(why)) if why.contains("cannot prove")),
-                "{what}: {result:?}"
-            );
-            assert_eq!(
-                std::fs::read(&aside).unwrap(),
-                b"original",
-                "{what}: original"
-            );
-            assert!(record.exists(), "{what}: the record stays");
-            assert_eq!(
-                std::fs::read(&target).unwrap(),
-                bytes,
-                "{what}: target untouched"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn a_mode_change_while_the_copy_is_read_back_keeps_the_original() {
-        a_change_during_the_read_keeps_the_original(DuringRead::Chmod).await;
-    }
-
-    #[tokio::test]
-    async fn a_path_replaced_while_the_copy_is_read_back_keeps_the_original() {
-        a_change_during_the_read_keeps_the_original(DuringRead::PathReplaced).await;
-    }
-
-    #[tokio::test]
-    async fn a_read_file_changed_and_moved_away_keeps_the_original() {
-        a_change_during_the_read_keeps_the_original(DuringRead::ReadFileChanged).await;
+        both_keep_the_original(
+            (&a, &b),
+            (&aside, &record),
+            "seems to have put",
+            "one byte flipped",
+        )
+        .await;
     }
 
     #[tokio::test]
