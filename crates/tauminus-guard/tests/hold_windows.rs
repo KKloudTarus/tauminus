@@ -18,10 +18,12 @@ use std::time::{Duration, Instant};
 
 use tauminus_domain::TerminalSize;
 use tauminus_domain::hold::{
-    Attach, Attached, Decoder, Exit, Frame, Greeting, HeldId, Hello, Launch, Launched, Profile,
-    Role, Secret, Side, Signal, StartFailure, VERSIONS,
+    Attach, Attached, Control, Decoder, Exit, Frame, Greeting, HeldId, Hello, Launch, Launched,
+    Profile, Role, Secret, Side, Signal, StartFailure, VERSIONS,
 };
 use uds_windows::UnixStream;
+
+mod windows_fixture;
 
 const GUARD: &str = env!("CARGO_BIN_EXE_tauminus-guard");
 const SOON: Duration = Duration::from_secs(20);
@@ -60,27 +62,64 @@ fn alive(pid: u32) -> bool {
     String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
 }
 
-fn end(pid: u32) {
-    let _ = Command::new("taskkill")
-        .args(["/F", "/PID"])
-        .arg(pid.to_string())
-        .output();
+/// A holder a test started, by a handle opened while it waits for its
+/// first client. While the handle is open Windows gives its number to no
+/// other process, so ending it can never end another program.
+struct Started {
+    pid: u32,
+    handle: std::os::windows::io::OwnedHandle,
+}
+
+impl Started {
+    #[expect(unsafe_code, reason = "OpenProcess has no safe binding")]
+    fn open(pid: u32) -> Self {
+        use std::os::windows::io::FromRawHandle as _;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        };
+        // SAFETY: OpenProcess returns a new handle or null.
+        let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid) };
+        assert!(!raw.is_null(), "{}", std::io::Error::last_os_error());
+        // SAFETY: a new handle that nothing else owns.
+        let handle = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(raw) };
+        Self { pid, handle }
+    }
+
+    /// Ends it if it still runs. One that ended is left alone.
+    #[expect(unsafe_code, reason = "the process calls have no safe binding")]
+    fn end(&self) {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+        use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+        let handle = self.handle.as_raw_handle();
+        // SAFETY: the handle is open for as long as `self`.
+        if unsafe { WaitForSingleObject(handle, 0) } == WAIT_TIMEOUT {
+            // SAFETY: as above.
+            unsafe { TerminateProcess(handle, 1) };
+        }
+    }
 }
 
 /// A folder of holders. What a failed test left running ends with it.
 struct Place {
     root: PathBuf,
-    pids: std::cell::RefCell<Vec<u32>>,
+    started: std::cell::RefCell<Vec<Started>>,
+    /// The helper that holds: this build's, or the one `TAUMINUS_HOLDER`
+    /// names, as a measurement of a release build does.
+    program: PathBuf,
 }
 
 impl Place {
     fn new() -> Self {
         let name = u64::from_ne_bytes(random());
-        let root = std::env::temp_dir().join(format!("th-{name:016x}"));
+        let extra = r"\th-0123456789abcdef\hold\0123456789abcdef0123456789abcdef.sock".len();
+        let root = windows_fixture::short_base(extra).join(format!("th-{name:016x}"));
         std::fs::create_dir(&root).unwrap();
         Self {
             root,
-            pids: std::cell::RefCell::default(),
+            started: std::cell::RefCell::default(),
+            program: std::env::var_os("TAUMINUS_HOLDER")
+                .map_or_else(|| GUARD.into(), PathBuf::from),
         }
     }
 
@@ -112,6 +151,19 @@ impl Place {
         }
     }
 
+    fn powershell(&self, script: &str) -> Launch {
+        let system = std::env::var("SystemRoot").unwrap();
+        let program = format!(r"{system}\System32\WindowsPowerShell\v1.0\powershell.exe");
+        let encoded = windows_fixture::encoded_command(script);
+        self.launch(&[
+            &program,
+            "-NoLogo",
+            "-NoProfile",
+            "-EncodedCommand",
+            &encoded,
+        ])
+    }
+
     fn cmd(&self, script: &str) -> Launch {
         let cmd = format!(r"{}\System32\cmd.exe", std::env::var("SystemRoot").unwrap());
         self.launch(&[&cmd, "/d", "/s", "/c", script])
@@ -120,7 +172,7 @@ impl Place {
     fn start(&self, launch: &Launch) -> Result<Held, String> {
         // As the app starts it: with nothing of its environment, from the
         // root, and without a window.
-        let mut child = Command::new(GUARD)
+        let mut child = Command::new(&self.program)
             .arg("hold")
             .env_clear()
             .current_dir("/")
@@ -148,7 +200,7 @@ impl Place {
         assert!(status.success(), "{answer:?}");
         match answer {
             Launched::Ready { pid, socket } => {
-                self.pids.borrow_mut().push(pid);
+                self.started.borrow_mut().push(Started::open(pid));
                 Ok(Held {
                     pid,
                     socket: PathBuf::from(String::from_utf8(socket).unwrap()),
@@ -193,6 +245,16 @@ impl Place {
         names
     }
 
+    /// Ends a holder it started, through its handle.
+    fn end(&self, held: &Held) {
+        let started = self.started.borrow();
+        started
+            .iter()
+            .find(|one| one.pid == held.pid)
+            .unwrap()
+            .end();
+    }
+
     fn stop(&self, held: &Held) -> std::process::Output {
         Command::new(GUARD)
             .args(["hold-stop", "--folder"])
@@ -205,8 +267,8 @@ impl Place {
 
 impl Drop for Place {
     fn drop(&mut self) {
-        for &pid in self.pids.borrow().iter() {
-            end(pid);
+        for started in self.started.borrow().iter() {
+            started.end();
         }
         let until = Instant::now() + Duration::from_secs(5);
         while std::fs::remove_dir_all(&self.root).is_err() && Instant::now() < until {
@@ -530,7 +592,7 @@ fn a_holder_that_dies_takes_its_program_along() {
         .unwrap();
     let (mut client, attached) = held.attach();
     client.until("up");
-    end(held.pid);
+    place.end(&held);
     eventually("the end of the program", || {
         (!alive(attached.pid)).then_some(())
     });
@@ -670,4 +732,80 @@ fn ctrl_c_goes_before_what_was_typed() {
     }
     client.send(&Frame::Signal(Signal::Interrupt));
     client.until("after");
+}
+
+/// What one held shell costs, with its console host: run by hand with a
+/// release build, `TAUMINUS_HOLDER` naming its `tauminus-guard.exe`.
+#[test]
+#[ignore = "a measurement"]
+#[expect(clippy::print_stderr, reason = "a measure to read")]
+fn what_a_held_shell_costs() {
+    let place = Place::new();
+    let held =
+        place
+            .start(&place.cmd(
+                "(for /l %i in (1,1,2000) do @echo line %i of the output of a shell) & set /p a=",
+            ))
+            .unwrap();
+    let (mut client, _) = held.attach();
+    client.until("line 2000 of");
+    // The app is gone, as while it is closed.
+    drop(client);
+    std::thread::sleep(Duration::from_secs(3));
+    let pid = held.pid;
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-Command"])
+        .arg(format!(
+            "$all = @(Get-Process -Id {pid}) + @(Get-CimInstance Win32_Process -Filter 'ParentProcessId={pid}' \
+             | Where-Object Name -match '^(conhost|OpenConsole)' | ForEach-Object {{ Get-Process -Id $_.ProcessId }}); \
+             foreach ($p in $all) {{ '{{0}} {{1:N2}} {{2:N2}}' -f $p.ProcessName, ($p.WorkingSet64 / 1MB), ($p.PrivateMemorySize64 / 1MB) }}"
+        ))
+        .output()
+        .unwrap();
+    eprintln!(
+        "process, working set MiB, private MiB\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+/// A watcher sees what the program writes, and nothing it sends reaches the
+/// program: the controller's shell goes on as if it were not there.
+#[test]
+fn a_watcher_changes_nothing() {
+    let place = Place::new();
+    let held = place
+        .start(&place.powershell(
+            "function size { $s = $Host.UI.RawUI.WindowSize; 'size {0}x{1}' -f $s.Width, $s.Height }; \
+             size; $a = Read-Host; \"got <$a>\"; size; Read-Host",
+        ))
+        .unwrap();
+    let (mut owner, _) = held.attach();
+    owner.until("size 80x24");
+    let mut watcher = held.proven(Role::Watch);
+    watcher.send(&Frame::Attach(Attach {
+        size: Some(size(10, 5)),
+        ..asks(2)
+    }));
+    assert!(!watcher.attached().control);
+    watcher.send(&Frame::Control(Control::Take));
+    watcher.type_in("evil\r");
+    watcher.send(&Frame::Resize(size(10, 5)));
+    watcher.send(&Frame::Signal(Signal::Interrupt));
+    watcher.send(&Frame::Signal(Signal::Kill));
+    watcher.send(&Frame::Kill);
+    watcher.send(&Frame::ExitAck);
+    watcher.send(&Frame::InfoRequest);
+    while !matches!(watcher.next(), Some(Frame::Info(_))) {}
+    owner.type_in("good\r");
+    owner.until("got <good>");
+    watcher.until("got <good>");
+    while String::from_utf8_lossy(&owner.seen)
+        .matches("size 80x24")
+        .count()
+        < 2
+    {
+        owner.next().unwrap();
+    }
+    assert!(!owner.sees("evil"));
+    assert_eq!(place.state(&held).unwrap(), "running");
 }
