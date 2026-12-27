@@ -315,10 +315,8 @@ fn show_native<R: Runtime>(app: &AppHandle<R>, notice: &AgentNotification) {
     let cli = notice.cli.map_or("Agent", AgentCli::name);
     let body = agent_body(cli, &host, &project);
     let title = format!("Tauminus - {}", notice.kind.label());
-    if let Err(error) = super::activity::native(app, &title, &body, notice.sound)
-        .extra("agentSession", AgentKeyView::from(&notice.key))
-        .show()
-    {
+    let agent = AgentKeyView::from(&notice.key);
+    if let Err(error) = super::activity::show(app, &title, &body, notice.sound, Some(&agent)) {
         tracing::warn!(%error, "could not show agent notification");
     }
 }
@@ -334,6 +332,15 @@ fn opened_session(action: &tauri_plugin_notification::ActionPerformed) -> Option
 pub(crate) fn listen<R: Runtime>(app: &AppHandle<R>) -> tauri_plugin_notification::Result<()> {
     use tauri_plugin_notification::NotificationExt as _;
     let handle = app.clone();
+    #[cfg(target_os = "macos")]
+    {
+        let handle = handle.clone();
+        let settings = app.state::<Settings>();
+        let on = settings
+            .book()
+            .is_ok_and(|book| enabled(book, "notify.os", None));
+        super::mac::listen(on, move |key| activate_session(&handle, key));
+    }
     app.notification().on_action(move |action| {
         if let Some(key) = opened_session(action) {
             activate_session(&handle, key);
@@ -347,7 +354,7 @@ pub(crate) fn activate_session<R: Runtime>(app: &AppHandle<R>, key: AgentKeyView
         crate::lifecycle::restore_main_window(&handle);
         handle
             .state::<crate::lifecycle::LifecycleState>()
-            .send(crate::lifecycle::LifecycleEvent::AgentNoticeOpened { key });
+            .open_agent(key);
     }) {
         tracing::warn!(%error, "could not activate the agent notification on the main thread");
     }

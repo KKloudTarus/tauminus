@@ -137,7 +137,10 @@ arboard.workspace = true
 # Hide the native traffic lights of the main window, whose frame keeps the
 # rounded corners and shadow; the header draws its own buttons.
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSButton", "NSControl", "NSResponder", "NSView", "NSWindow"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSButton", "NSControl", "NSResponder", "NSView", "NSWindow"] }
+# Native notices, whose clicks come to the app itself (`notices::mac`).
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSBundle", "NSDictionary", "NSNotification", "NSObject", "NSString", "NSUUID", "NSUserNotification"] }
 
 [dev-dependencies]
 tauminus-managed = { path = "../../../crates/tauminus-managed" }

@@ -1419,6 +1419,8 @@ fn raise_file_limit() -> nix::Result<()> {
 }
 
 fn init_process() {
+    #[cfg(target_os = "macos")]
+    notices::mac::watch_launch();
     init_logging();
     #[cfg(unix)]
     if let Err(error) = raise_file_limit() {
@@ -1494,8 +1496,7 @@ pub fn run() -> anyhow::Result<()> {
             let notifier = app.handle().clone();
             app.state::<notices::Notices>()
                 .set_show(Box::new(move |title, body, sound| {
-                    notices::activity::native(&notifier, &title, &body, sound)
-                        .show()
+                    notices::activity::show(&notifier, &title, &body, sound, None)
                         .map_err(|e| e.to_string())
                 }));
             if let Some(window) = app.get_webview_window("main") {
