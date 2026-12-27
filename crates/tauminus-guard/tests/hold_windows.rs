@@ -857,7 +857,7 @@ fn a_watcher_changes_nothing() {
     watcher.send(&Frame::Kill);
     watcher.send(&Frame::ExitAck);
     watcher.send(&Frame::InfoRequest);
-    while !matches!(watcher.next(), Some(Frame::Info(_))) {}
+    while !matches!(watcher.next().expect("the info"), Frame::Info(_)) {}
     owner.type_in("good\r");
     owner.until("got <good>");
     watcher.until("got <good>");
