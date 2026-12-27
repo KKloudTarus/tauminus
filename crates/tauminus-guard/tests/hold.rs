@@ -401,7 +401,10 @@ impl Client {
     }
 
     fn until(&mut self, text: &str) {
-        while !self.sees(text) {
+        // Only what is new, and as much before it as `text` may begin in.
+        let mut from = 0;
+        while !String::from_utf8_lossy(&self.seen[from..]).contains(text) {
+            from = self.seen.len().saturating_sub(text.len());
             let frame = self.next();
             assert!(
                 frame.is_some(),
