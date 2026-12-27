@@ -57,10 +57,13 @@ pub(super) fn connect(path: &Path) -> io::Result<(UnixStream, u32)> {
 }
 
 /// The app's end of a bridge. Dropping it closes the socket at once, which
-/// wakes both threads even while the holder takes nothing.
+/// wakes both threads even while the holder takes nothing. Shutting it down
+/// first is done once what the app wrote has gone to the holder.
 pub(super) struct Bridged {
     stream: DuplexStream,
     socket: UnixStream,
+    /// How the writing thread ended, once it has.
+    sent: Option<tokio::sync::oneshot::Receiver<io::Result<()>>>,
 }
 
 impl Drop for Bridged {
@@ -93,7 +96,15 @@ impl AsyncWrite for Bridged {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+        let this = self.get_mut();
+        std::task::ready!(Pin::new(&mut this.stream).poll_shutdown(cx))?;
+        let Some(sent) = this.sent.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        let sent = std::task::ready!(Pin::new(sent).poll(cx));
+        this.sent = None;
+        // A thread that ended without a word did not send it all.
+        Poll::Ready(sent.unwrap_or_else(|_| Err(io::ErrorKind::BrokenPipe.into())))
     }
 }
 
@@ -121,25 +132,33 @@ pub(super) fn bridge(stream: UnixStream, runtime: &tokio::runtime::Handle) -> io
             let _ = incoming.shutdown(Shutdown::Read);
         })?;
     let writer = runtime.clone();
+    let (told, sent) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("held-write".into())
         .spawn(move || {
             let mut buffer = vec![0; BUFFER];
             let mut outgoing = outgoing;
-            loop {
+            let ended = loop {
                 match writer.block_on(from_app.read(&mut buffer)) {
-                    Ok(n @ 1..) if outgoing.write_all(&buffer[..n]).is_ok() => {}
-                    _ => break,
+                    Ok(0) => break Ok(()),
+                    Ok(n) => {
+                        if let Err(error) = outgoing.write_all(&buffer[..n]) {
+                            break Err(error);
+                        }
+                    }
+                    Err(error) => break Err(error),
                 }
-            }
+            };
             // The holder sees the app's end of writing. Its reading goes on:
             // what the holder sends after, as its last output and its exit,
             // still comes. Dropping the app's side closes the rest.
             let _ = outgoing.shutdown(Shutdown::Write);
+            let _ = told.send(ended);
         })?;
     Ok(Bridged {
         stream: app,
         socket,
+        sent: Some(sent),
     })
 }
 
@@ -415,6 +434,35 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(rest, Vec::<u8>::new());
+    }
+
+    /// A shutdown is done once what the app wrote before it has gone to the
+    /// holder: dropping the bridge right after loses none of it.
+    #[tokio::test]
+    async fn what_the_app_wrote_before_its_shutdown_all_comes() {
+        let (_outer, folder) = holders_folder("");
+        let path = folder.join("s");
+        let listener = uds_windows::UnixListener::bind(&path).unwrap();
+        let dialled = {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || connect(&path))
+        };
+        let (mut holder, _) = listener.accept().unwrap();
+        let (stream, _) = dialled.await.unwrap().unwrap();
+        let mut app = bridge(stream, &tokio::runtime::Handle::current()).unwrap();
+        let sent = vec![7; 8 * BUFFER];
+        // The holder takes it in small pieces, so some waits in the bridge.
+        let holder = tokio::task::spawn_blocking(move || {
+            let (mut got, mut piece) = (0, [0; 512]);
+            while let Ok(n @ 1..) = holder.read(&mut piece) {
+                got += n;
+            }
+            got
+        });
+        app.write_all(&sent).await.unwrap();
+        app.shutdown().await.unwrap();
+        drop(app);
+        assert_eq!(holder.await.unwrap(), sent.len());
     }
 
     /// The app's end of writing is not its end of reading: what the holder
