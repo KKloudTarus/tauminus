@@ -25,6 +25,8 @@ use uds_windows::UnixStream;
 
 mod windows_fixture;
 
+use windows_fixture::alive;
+
 const GUARD: &str = env!("CARGO_BIN_EXE_tauminus-guard");
 const SOON: Duration = Duration::from_secs(20);
 
@@ -51,15 +53,6 @@ fn eventually<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
         assert!(Instant::now() < until, "{what} did not happen");
         std::thread::sleep(Duration::from_millis(20));
     }
-}
-
-fn alive(pid: u32) -> bool {
-    let out = Command::new("tasklist")
-        .args(["/NH", "/FO", "CSV", "/FI"])
-        .arg(format!("PID eq {pid}"))
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
 }
 
 /// A folder of holders. What a failed test left running ends with it.
@@ -523,12 +516,16 @@ fn an_end_asked_for_closes_the_console() {
         .start(&place.cmd("echo up & ping -n 1000 127.0.0.1 > nul"))
         .unwrap();
     let (mut client, attached) = held.attach();
+    let program = windows_fixture::Opened::open(attached.pid, None).expect("the program runs");
     client.until("up");
     client.send(&Frame::Kill);
     client.exit();
     client.closed();
     clean(&place, &held);
-    assert!(!alive(attached.pid));
+    assert!(
+        program.ends_within(SOON),
+        "the program outlived its console"
+    );
 }
 
 #[test]
@@ -669,12 +666,14 @@ fn a_program_that_outlives_its_console_costs_the_holder_nothing() {
         .start(&place.launch(&[&wscript, "//B", "//Nologo", script.to_str().unwrap()]))
         .unwrap();
     let (mut client, attached) = held.attach();
-    eventually("the program", || alive(attached.pid).then_some(()));
+    let program = eventually("the program", || {
+        windows_fixture::Opened::open(attached.pid, None)
+    });
     let before = processor_time(held.pid);
     client.send(&Frame::Kill);
     // The console closes at once, and the program is ended a second later.
     std::thread::sleep(Duration::from_millis(700));
-    assert!(alive(attached.pid));
+    assert!(program.runs());
     let after = processor_time(held.pid);
     assert!(
         after.saturating_sub(before) < Duration::from_millis(150),
@@ -683,7 +682,7 @@ fn a_program_that_outlives_its_console_costs_the_holder_nothing() {
     client.exit();
     client.closed();
     clean(&place, &held);
-    assert!(!alive(attached.pid));
+    assert!(program.ends_within(SOON), "the program was never ended");
 }
 
 #[test]
