@@ -848,6 +848,39 @@ fn a_batch_file_from_the_root_of_the_drive_runs() {
     }
 }
 
+/// Forty connections that never prove anything do not keep the app out:
+/// the one attached is still answered, and once they close another can
+/// attach.
+#[test]
+fn many_connections_do_not_shut_the_app_out_for_long() {
+    let place = Place::new();
+    let held = place.start(&place.cmd("set /p a=")).unwrap();
+    let (mut client, _) = held.attach();
+    let idle: Vec<UnixStream> = (0..40)
+        .filter_map(|_| UnixStream::connect(&held.socket).ok())
+        .collect();
+    assert!(!idle.is_empty());
+    client.send(&Frame::InfoRequest);
+    while !matches!(client.next(), Some(Frame::Info(_))) {}
+    drop(idle);
+    let (_again, attached) = eventually("room again", || {
+        std::panic::catch_unwind(|| held.attach()).ok()
+    });
+    assert!(attached.control);
+}
+
+/// A holder nobody attaches to ends by itself after a while, without
+/// running its program and without leaving the files of its session.
+#[test]
+fn a_holder_nobody_uses_ends_without_running_anything() {
+    let place = Place::new();
+    let held = place.start(&place.cmd("type nul > ran")).unwrap();
+    let start = Instant::now();
+    clean(&place, &held);
+    assert!(start.elapsed() > Duration::from_secs(5));
+    assert!(!place.root.join("ran").exists());
+}
+
 /// What one held shell costs, with its console host: run by hand with a
 /// release build, `TAUMINUS_HOLDER` naming its `tauminus-guard.exe`.
 #[test]
