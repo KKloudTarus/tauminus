@@ -107,9 +107,9 @@
 //! Binding applies the waiting changes in the same batch, and no report ever
 //! makes a row without a confirmed process. The reports go when the prompt
 //! returns (the feed), or the process exits or another replaces it before its
-//! command ended. A read that finds nothing in front drops the ones that came
-//! before it was issued, and only those: their program is gone, and what came
-//! since is the next one's.
+//! command ended. A read that finds nothing in front, or another process in
+//! the run's place, drops the ones that came before it was issued, and only
+//! those: their program is gone, and what came since is the next one's.
 //!
 //! Each return to the prompt ends a command, and a run takes the changes of
 //! its own command only: the one the records held when the read that found it
@@ -608,6 +608,22 @@ impl Pane {
         self.advance(generation);
         (self.window, self.restart, self.due) = (window, restart, due);
         self.interactive = window.and_then(|w| self.last_edge.filter(|edge| edge.at >= w.opened));
+    }
+
+    /// A read found another process in the bound run's place. The reports up
+    /// to `mark`, taken when it left, were the old program's. What the new one
+    /// reported since is kept, and a window finds its run.
+    fn replaced(&mut self, generation: RunGeneration, mark: u64, now: u64) {
+        if let Some(status) = &self.status {
+            let mut records = status.records();
+            if records.command() == self.command {
+                records.forget_until(mark);
+            }
+        }
+        self.run_replaced(generation);
+        if self.shows_reports() {
+            self.open(now);
+        }
     }
 
     /// The run's exit wait told its end. The attach state may show what came
@@ -1289,8 +1305,7 @@ impl RunTracker {
             }
             // Another identity ends the run; look for the new one.
             let next = batch.advance(session, pane.generation)?;
-            pane.forget_reports();
-            pane.run_replaced(next);
+            pane.replaced(next, probe.reports, now);
             actions.push(Action::DropWatch { session });
         }
         // The second read must have sampled at least MIN_APART_MS after
