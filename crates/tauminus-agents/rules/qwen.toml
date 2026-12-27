@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Herdr contributors
+# SPDX-FileCopyrightText: 2026 Tauminus contributors
 # SPDX-License-Identifier: Apache-2.0
-# From herdr at fc0f99a5, src/detect/manifests/qwen.toml.
+# From herdr at fc0f99a5, src/detect/manifests/qwen.toml. Changed: see UPSTREAM.md.
 
 id = "qwen"
 version = "2026.08.14.1"
@@ -57,6 +58,7 @@ priority = 990
 region = "bottom_non_empty_lines(20)"
 visible_blocker = true
 contains = ["yes, allow once"]
+line_regex = ['(?i)^\s*(?:│\s*\d+\.\s*|(?:│\s*)?[❯›>●]\s*(?:\d+\.\s*)?)(?:yes|no|allow|deny)\b']
 any = [
   { contains = ["apply this change?"] },
   { contains = ["allow execution of:"] },

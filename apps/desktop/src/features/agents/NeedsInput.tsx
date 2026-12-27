@@ -45,9 +45,8 @@ export function NeedsInputButton({ shell, phone = false }: { shell: Workbench; p
   );
   const openNotice = useOpenRow(shell, () => {
     const tab = shell.workspace.activeTab;
-    shell.savedWorkspaces.closeStart(false);
     if (tab) shell.tabs.revealTab(tab.id);
-    shell.focusShownPane();
+    shell.agentActivity.showNoticePane();
   });
   useEffect(() => {
     if (!target || !loaded) return;
@@ -147,19 +146,14 @@ function NeedsInputPopover({ shell, opener }: { shell: Workbench; opener: HTMLEl
   return (
     <AttentionPanel opener={opener} close={close}>
       <h2 className="tm-flyout-head py-2 font-semibold">
-        Needs input{" "}
-        {snapshot?.loaded && snapshot.error === undefined && (
-          <span className="text-muted">{rows.length + found.length}</span>
-        )}
+        {snapshot?.loaded && snapshot.error === undefined
+          ? reportedAttentionLabel(snapshot, runs)
+          : "Needs input"}
       </h2>
       <div className="tm-flyout-body">
-        {rows.length + found.length === 0 && (
+        {rows.length + found.length === 0 && (!snapshot?.loaded || snapshot.error) && (
           <p className="px-2 py-2 text-muted">
-            {snapshot?.error
-              ? visibleText(snapshot.error)
-              : snapshot && !snapshot.loaded
-                ? "Loading agent sessions…"
-                : reportedAttentionLabel(snapshot, runs)}
+            {snapshot?.error ? visibleText(snapshot.error) : "Loading agent sessions…"}
           </p>
         )}
         <ul>

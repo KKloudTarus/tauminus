@@ -266,6 +266,25 @@ async fn open_assigns_unique_ids() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_project_belongs_only_to_a_live_terminal() {
+    let h = Harness::new(config());
+    let (id, remote) = h.open_ok();
+    let project = ProjectId::parse("home").unwrap();
+    h.sessions.set_project(id, project.clone());
+    assert_eq!(h.sessions.project(id).as_ref(), Some(&project));
+    remote
+        .events
+        .send(TerminalEvent::Exited { code: Some(0) })
+        .await
+        .unwrap();
+    settle().await;
+    assert_eq!(h.sessions.project(id), None);
+    // The shell can exit before its open command returns.
+    h.sessions.set_project(id, project);
+    assert_eq!(h.sessions.project(id), None);
+}
+
+#[tokio::test(start_paused = true)]
 async fn echo_after_quiet_period_is_sent_without_waiting() {
     let h = Harness::new(config());
     let (_, remote) = h.open_ok();
@@ -5114,4 +5133,93 @@ async fn a_screen_reader_hears_every_byte_after_its_checkpoint_and_none_before()
     settle().await;
     assert_eq!(lock(&from).len(), 2);
     assert!(screen.take_wanted().is_none(), "no reader after the end");
+}
+
+fn kept_agent(
+    manager: &SessionManager,
+) -> (SessionId, mpsc::Sender<TerminalEvent>, Arc<StatusTap>) {
+    let (sender, events) = mpsc::channel(16);
+    let (input, _receiver) = mpsc::channel(16);
+    let stream = TerminalStream {
+        input,
+        events,
+        terminator: Box::new(Kept),
+    };
+    let meta = SessionMeta {
+        agent: true,
+        ..SessionMeta::local()
+    };
+    let id = manager.attach_kept(manager.reserve().unwrap(), stream, meta, None);
+    let tap = Arc::new(StatusTap::default());
+    *lock(&tap.status) = Some(manager.status(id).unwrap());
+    (id, sender, tap)
+}
+
+const BLOCKED_PICTURE: &[u8] =
+    b"\x1b]7501;state=clear\x1b\\\x1b]7501;state=blocked:app=codex\x1b\\";
+
+/// A quiet restored agent owes its first tap the picture's change.
+#[tokio::test(start_paused = true)]
+async fn a_tap_that_comes_after_a_repaint_hears_it_once() {
+    let manager = SessionManager::new(config());
+    let (id, events, tap) = kept_agent(&manager);
+    paint(&events, BLOCKED_PICTURE).await;
+    manager
+        .set_tap(id, TapKind::Agent, Some(tap.clone()))
+        .unwrap();
+    assert_eq!(
+        *lock(&tap.seen),
+        [("repaint", vec![StatusState::Blocked(None)])]
+    );
+    paint(&events, BLOCKED_PICTURE).await;
+    assert_eq!(lock(&tap.seen).len(), 1);
+}
+
+/// The picture and the tap in either order: the report is heard once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tap_that_races_a_repaint_hears_it_once() {
+    for round in 0..32 {
+        let manager = SessionManager::new(config());
+        let (id, events, tap) = kept_agent(&manager);
+        for paint in [
+            Repaint::Start { fresh: true },
+            Repaint::Bytes(BLOCKED_PICTURE.to_vec()),
+            Repaint::End { same: false },
+        ] {
+            events.send(TerminalEvent::Repaint(paint)).await.unwrap();
+        }
+        manager
+            .set_tap(id, TapKind::Agent, Some(tap.clone()))
+            .unwrap();
+        // Wait for the pump to finish so a second, empty callback counts too.
+        events.send(TerminalEvent::Closed).await.unwrap();
+        events.closed().await;
+        assert_eq!(
+            *lock(&tap.seen),
+            [("repaint", vec![StatusState::Blocked(None)])],
+            "round {round}"
+        );
+    }
+}
+
+/// An accepted position moves the followed cursor as it moves the real one.
+#[tokio::test(start_paused = true)]
+async fn a_completion_is_refused_over_a_position_that_ends_a_pending_wrap() {
+    // Five columns: the position ends the wrap `abcde` leaves, so `f` lands on
+    // the first row, and the cursor then moves to the second.
+    assert!(!goes_out(5, b"abcde", b"\x1b[1;5Hf\x1b[2;2H", b"f").await);
+    // Without that last move the echo is where it was followed to.
+    assert!(goes_out(5, b"abcde", b"\x1b[1;5Hf\x1b[1;5H", b"f").await);
+    assert!(!goes_out(5, b"abcde", b"\x1b[1;6H", b"").await);
+    assert!(!goes_out(5, b"abcde", b"\x1b[1;5;1H", b"").await);
+}
+
+/// In origin mode a position is counted from the top margin: the cursor's own
+/// row and column name another place.
+#[tokio::test(start_paused = true)]
+async fn a_completion_is_refused_over_a_position_in_origin_mode() {
+    let before = b"\x1b[3;8r\x1b[?6h\x1b[2;2H";
+    assert!(!goes_out(30, before, b"\x1b[4;2H", b"").await);
+    // With the margin at the top the two counts agree.
+    assert!(goes_out(30, b"\x1b[?6h\x1b[4;2H", b"\x1b[4;2H", b"").await);
 }

@@ -213,6 +213,20 @@ it("refuses an explicit send without a known agent row", async () => {
   });
 });
 
+it("delivers one Failed notice for a fresh background failure", async () => {
+  const key = agents.openPlain(request);
+  const failed = { activity: "idle", result: "failed" } as const;
+  await agents.noticePane(key);
+  agents.report(key, failed);
+  await agents.noticePane(null);
+  agents.report(key, failed);
+  expect(agents.deliveredNotices).toEqual([]);
+  agents.report(key, { activity: "working" });
+  agents.report(key, failed);
+  agents.report(key, failed);
+  expect(agents.deliveredNotices).toEqual([{ kind: "failed", key }]);
+});
+
 // These transitions mirror a_result_stays_unseen_until_the_device_saw_its_serial
 // and a_finished_turn_is_unseen_until_this_device_shows_it.
 it("marks a new result unseen on both devices and clears each for its observed serial", async () => {

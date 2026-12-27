@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Herdr contributors
+# SPDX-FileCopyrightText: 2026 Tauminus contributors
 # SPDX-License-Identifier: Apache-2.0
-# From herdr at fc0f99a5, src/detect/manifests/kiro.toml.
+# From herdr at fc0f99a5, src/detect/manifests/kiro.toml. Changed: see UPSTREAM.md.
 
 id = "kiro"
 version = "2026.09.19.1"
@@ -75,6 +76,7 @@ priority = 1030
 region = "bottom_non_empty_lines(8)"
 visible_blocker = true
 contains = ["to navigate", "to submit", "esc to cancel"]
+line_regex = ['(?i)(?:[↑↓←→].*to navigate|(?:^|[·│])\s*(?:enter to submit|esc to cancel)\b)']
 
 [[rules]]
 id = "live_working_footer"

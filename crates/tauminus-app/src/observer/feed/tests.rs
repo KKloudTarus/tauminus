@@ -468,6 +468,62 @@ fn a_report_with_no_room_waits_without_a_resync() {
     assert_eq!(pane.status().records().drain().len(), 2);
 }
 
+/// The queue was full at the return to the prompt, so the return and the
+/// next command's notice wait as owed items. Once there is room, the next
+/// output sends both, and one notice is on its way so no more go.
+#[test]
+fn a_held_notice_and_its_return_go_with_a_later_report() {
+    let (_hub, feed, mut queues) = passive(2);
+    let pane = feed
+        .attach(session(1), &SessionMeta::of(SessionKind::Ssh), None)
+        .unwrap();
+    let mut after_output = |bytes: &[u8]| {
+        pane.output(bytes);
+        let mut out = Vec::new();
+        while let Ok(item) = queues.evidence.try_recv() {
+            out.push(match item {
+                Observed::Resync { .. } => "resync",
+                Observed::Status {
+                    command: 0,
+                    painted: false,
+                    ..
+                } => "status-0",
+                Observed::Status {
+                    command: 1,
+                    painted: false,
+                    ..
+                } => "status-1",
+                Observed::Status { .. } => "status-other",
+                Observed::Cleared { command: 0, .. } => "cleared-0",
+                Observed::Evidence {
+                    evidence: Evidence::PromptReturn,
+                    ..
+                } => "prompt",
+                Observed::Evidence { .. } | Observed::Cleared { .. } => "other",
+            });
+        }
+        out
+    };
+    pane.submitted_lines(1);
+    // The first notice and what the return clears fill the queue: the return
+    // and the report after it find no room.
+    pane.output(b"\x1b]7501;state=working:app=codex\x07");
+    pane.output(b"\x1b]133;D\x07");
+    assert_eq!(
+        after_output(b"\x1b]7501;state=working:app=codex\x07"),
+        ["status-0", "cleared-0"]
+    );
+    assert_eq!(
+        after_output(b"\x1b]7501;state=blocked:app=codex\x07"),
+        ["prompt", "status-1"]
+    );
+    // One notice is on its way: no more.
+    assert_eq!(
+        after_output(b"\x1b]7501;state=working:app=codex\x07"),
+        [""; 0]
+    );
+}
+
 /// A return to the prompt ends the reports of the command that ran, in
 /// output order: one after it stays.
 #[test]
@@ -556,7 +612,10 @@ async fn a_repaint_notice_with_no_room_goes_when_there_is_room() {
         Some(Observed::Evidence { .. })
     ));
     let next = tokio::time::timeout(std::time::Duration::from_secs(5), queues.evidence.recv());
-    assert!(matches!(next.await, Ok(Some(Observed::Status { .. }))));
+    assert!(matches!(
+        next.await,
+        Ok(Some(Observed::Status { painted: true, .. }))
+    ));
 }
 
 /// The observer stops a reader while the session's pump is still making it.
@@ -579,4 +638,62 @@ fn a_reader_made_for_a_stopped_request_is_ended() {
     slot.install(number, Arc::clone(&tap) as Arc<dyn OutputTap>);
     assert_eq!(tap.0.load(Ordering::Relaxed), 1);
     assert!(slot.reader().is_none());
+}
+
+/// One free slot at a time, with no further output from either pane.
+#[tokio::test(start_paused = true)]
+async fn a_quiet_pane_delivers_its_clear_prompt_and_latest_notice_in_order() {
+    let (_hub, feed, mut queues) = passive(1);
+    let first = pane(&feed, &mut queues, 1);
+    let other = pane(&feed, &mut queues, 2);
+    first.submitted_lines(1);
+    drain(&mut queues);
+    other.submitted_lines(1);
+    first.output(b"\x1b]7501;state=working:app=codex\x07");
+    first.output(b"\x1b]7501;state=done:app=codex\x07\x1b]133;D;0\x07");
+    first.output(b"\x1b]7501;state=blocked:app=codex\x07");
+    for _ in 0..100 {
+        first.reported();
+    }
+    assert_eq!(drain(&mut queues), [Ok(Evidence::Submit)]);
+    let receive = async {
+        assert!(matches!(
+            queues.evidence.recv().await,
+            Some(Observed::Cleared { command: 0, changes, .. }) if changes.len() == 2
+        ));
+        assert!(matches!(
+            queues.evidence.recv().await,
+            Some(Observed::Evidence {
+                evidence: Evidence::PromptReturn,
+                ..
+            })
+        ));
+        assert!(matches!(
+            queues.evidence.recv().await,
+            Some(Observed::Status {
+                command: 1,
+                painted: false,
+                ..
+            })
+        ));
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(1), receive)
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    assert!(queues.evidence.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_prompt_after_lost_evidence_reaches_the_driver_with_the_resync() {
+    let (_hub, feed, mut queues) = passive(1);
+    let first = pane(&feed, &mut queues, 1);
+    first.submitted_lines(2);
+    first.output(b"\x1b]133;D;0\x07");
+    assert_eq!(drain(&mut queues), [Ok(Evidence::Submit)]);
+    let next = tokio::time::timeout(std::time::Duration::from_secs(1), queues.evidence.recv());
+    assert!(matches!(
+        next.await,
+        Ok(Some(Observed::Resync { returned: true, .. }))
+    ));
 }

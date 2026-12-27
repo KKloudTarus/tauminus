@@ -602,6 +602,10 @@ and no report in old output is read as new. A reader goes with its run, its
 generation and its pane. One that lost output, or whose holder drew the screen
 anew, is replaced from a new checkpoint after 1 s.
 
+An OSC 133 output mark starts a fresh title and progress record. Without
+marks, submitting a line starts that record, even if the reader starts before
+the command prints anything. The terminal view keeps its last title.
+
 There is no reader while the run's records hold an OSC 7501 report, and what
 the screen said before goes with the first report. A row the screen set names
 its rule and the rule set's version, and no text of the screen reaches a row,

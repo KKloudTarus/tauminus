@@ -1079,6 +1079,80 @@ const GEMINI_WORKING: &str = "⠋ Thinking (esc to cancel, 3s)";
 const GEMINI_ASKS: &str = "│ Allow execution of: ping?\r\n│ 1. Yes, allow once";
 
 #[tokio::test(start_paused = true)]
+async fn gemini_waits_for_a_selection_but_not_a_quoted_answer() {
+    for cols in [80, 60] {
+        let typed = Typed::open(TerminalSize::new(cols, 24).unwrap()).await;
+        typed
+            .types(ForegroundRead::Candidate(candidate("gemini-cli")))
+            .await;
+        typed.shows(&format!("\x1b[?1049h{GEMINI_WORKING}")).await;
+        wait(1500).await;
+        assert_eq!(typed.activity(), Some(Activity::Working));
+        typed
+            .shows("esc to interrupt\r\nDo you want to proceed?\r\n1. Yes 2. No")
+            .await;
+        wait(200).await;
+        assert_eq!(typed.activity(), Some(Activity::Working), "{cols}");
+        typed.output(b"\r\n\r\n> Type your message").await;
+        wait(200).await;
+        assert_eq!(typed.activity(), Some(Activity::Working), "{cols}");
+        wait(4800).await;
+        assert_eq!(typed.activity(), Some(Activity::Idle), "{cols}");
+        assert_eq!(typed.rule().as_deref(), Some(NO_MATCH));
+
+        typed.enter().await;
+        typed.shows(GEMINI_WORKING).await;
+        wait(200).await;
+        assert_eq!(typed.activity(), Some(Activity::Working));
+        typed
+            .shows("│ Do you want to proceed?\r\n│ ❯ 1. Yes, allow once\r\n│   2. No")
+            .await;
+        wait(200).await;
+        assert_eq!(typed.activity(), Some(Activity::NeedsInput), "{cols}");
+        wait(60_000).await;
+        assert_eq!(typed.activity(), Some(Activity::NeedsInput), "{cols}");
+        typed.enter().await;
+        typed.shows(GEMINI_WORKING).await;
+        wait(200).await;
+        assert_eq!(typed.activity(), Some(Activity::Working));
+    }
+}
+
+/// Two commands in a shell without OSC 133. Kiro has no matching screen text.
+async fn kiro_after_progress(own: &str) -> Typed {
+    let typed = Typed::open(TerminalSize::new(80, 24).unwrap()).await;
+    typed.enter().await;
+    typed.output(b"\x1b]2;/ kiro: old\x07\x1b]9;4;3;\x07").await;
+    wait(3000).await;
+    typed
+        .types(ForegroundRead::Candidate(candidate("kiro-cli")))
+        .await;
+    typed.shows(&format!("\x1b[?1049h{own}")).await;
+    wait(50).await;
+    typed.output(b"Ready").await;
+    wait(1500).await;
+    assert_eq!(typed.started(), 1);
+    typed
+}
+
+#[tokio::test(start_paused = true)]
+async fn kiro_does_not_inherit_an_earlier_commands_title_or_progress() {
+    let typed = kiro_after_progress("").await;
+    assert_eq!(typed.activity(), Some(Activity::Unknown));
+    wait(3000).await;
+    assert_eq!(typed.activity(), Some(Activity::Idle));
+    assert_eq!(typed.rule().as_deref(), Some(NO_MATCH));
+}
+
+#[tokio::test(start_paused = true)]
+async fn kiros_own_progress_survives_the_submission() {
+    let typed = kiro_after_progress("\x1b]9;4;3;\x07").await;
+    wait(3000).await;
+    assert_eq!(typed.activity(), Some(Activity::Working));
+    assert_eq!(typed.rule().as_deref(), Some("osc_progress_working"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_cli_typed_by_hand_is_read_from_the_screen_it_already_shows() {
     let typed = running("gemini-cli", GEMINI_WORKING).await;
     // Nothing was written since the run was found.
@@ -1148,6 +1222,20 @@ async fn the_screen_is_not_read_while_the_cli_reports_itself() {
     assert_eq!(typed.started(), 2);
     assert_eq!(typed.activity(), Some(Activity::NeedsInput));
     assert_eq!(typed.row().unwrap().source, Some(Source::Screen));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_headless_candidate_without_interactive_evidence_has_no_reader() {
+    let typed = Typed::open(TerminalSize::new(80, 24).unwrap()).await;
+    let cli = candidate("gemini-cli");
+    typed.types(ForegroundRead::Candidate(cli.clone())).await;
+    typed.shows(GEMINI_ASKS).await;
+    wait(5000).await;
+    let snapshot = typed.hub.snapshot();
+    assert_eq!(snapshot.badges.len(), 1);
+    assert_eq!(snapshot.badges[0].cli, cli.cli);
+    assert_eq!(snapshot.rows, []);
+    assert_eq!(typed.started(), 0);
 }
 
 #[tokio::test(start_paused = true)]

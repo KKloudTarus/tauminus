@@ -15,6 +15,20 @@ file is copied as it is under a licence header, but for the changes below.
 Left out, because the catalog has no such product: `antigravity`, `devin`,
 `droid`, `grok`, `kimi`, `letta`, `maki`, `muse` and `qodercli`.
 
+### Questions quoted in answers
+
+An answer can repeat the question and even print "1. Yes 2. No". These
+rules also look for the controls the user would use to answer it.
+
+| File | Rules | What must be visible |
+|---|---|---|
+| Gemini, Qwen | `apply_or_allow_change`, `tool_confirmation` | A marked choice or a numbered choice in the dialog border |
+| Amp, Cline | `approval_footer`, `tool_permission` | A marked choice or a key hint |
+| Claude | `dynamic_workflow_prompt`, `bash_permission_prompt`, `generic_permission_prompt`, `legacy_no_prompt_blocker` | A selection, or the combined shortcuts left while the old dialog clears |
+| Codex | `trust_directory`, `live_strong_blocker`, `weak_blocker` | A choice, key binding or footer |
+| Hermes | `dangerous_command_approval`, `clarification_prompt`, `credential_prompt` | A selector, key hint or input prompt |
+| Kiro | `question_panel` | Navigation arrows or a footer key |
+
 ### opencode.toml
 
 | Change | Why | Recordings that need it |

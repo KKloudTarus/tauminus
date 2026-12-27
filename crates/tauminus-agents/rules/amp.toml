@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Herdr contributors
+# SPDX-FileCopyrightText: 2026 Tauminus contributors
 # SPDX-License-Identifier: Apache-2.0
-# From herdr at fc0f99a5, src/detect/manifests/amp.toml.
+# From herdr at fc0f99a5, src/detect/manifests/amp.toml. Changed: see UPSTREAM.md.
 
 id = "amp"
 version = "2026.07.09.1"
@@ -30,6 +31,7 @@ state = "blocked"
 priority = 300
 region = "whole_recent"
 visible_blocker = true
+line_regex = ['(?i)^\s*[│┃]?\s*(?:[❯›>●]\s*(?:\d+\.\s*)?(?:approve|allow|deny|reject|yes|no)\b|(?:\[y\]|\(y\)|enter to (?:approve|confirm)))']
 any = [
   { contains = ["waiting for approval"] },
   { contains = ["invoke tool"] },

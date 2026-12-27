@@ -29,7 +29,8 @@ and this project adheres to
   starts. A report is applied over a hook's, a question before any work (a
   folder trust prompt) leaves no result, and **Send text** stays refused while
   a hook says the agent waits, until a later hook report or a later OSC 7501
-  `working`. A terminal that goes on without the app keeps its status
+  `working`. When a child agent asks a question, the parent's answer keys
+  disappear. A terminal that goes on without the app keeps its status
   ([#1181](https://github.com/KKloudTarus/tauminus/issues/1181)).
 - Terminals and agents go on when Tauminus quits, crashes or updates, on macOS
   and Linux ([ADR 0053](docs/adr/0053-session-holders.md)). They come back in
@@ -51,8 +52,9 @@ and this project adheres to
   at is **Done**, also without a reported result, and a failed or stopped one
   is **Failed**. The rail, the Agents heading, the status bar, its popover and
   the phone layout show one count, "1 needs attention", and typed CLIs raise
-  notifications too. The **Interrupted** notification setting is gone: **Failed**
-  covers it
+  notifications too. Clicking a notification on a narrow screen opens the
+  terminal while the run is still there. The **Failed** notification setting
+  now covers **Interrupted** too
   ([#1182](https://github.com/KKloudTarus/tauminus/issues/1182)).
 - On Windows, local terminals run in Microsoft's console host from Windows
   Terminal 1.25 (`conpty.dll` and `OpenConsole.exe`, MIT), shipped with the
@@ -94,6 +96,10 @@ and this project adheres to
 
 ### Fixed
 
+- A CLI that quotes a permission question in its answer no longer asks for
+  input on those words alone. A new command in a shell without command marks
+  no longer inherits the previous command's title or progress in its status
+  ([#1183](https://github.com/KKloudTarus/tauminus/issues/1183)).
 - **Transfers** says when a file's folder has not been published yet. A
   collapsed queue stays collapsed when you switch hosts or sections in
   **Host tools** ([#1158](https://github.com/KKloudTarus/tauminus/issues/1158)).

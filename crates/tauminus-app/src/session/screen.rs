@@ -127,8 +127,9 @@ pub(super) struct ScreenHistory {
     journal: Vec<(ScreenFrame, Instant, bool)>,
     bytes: usize,
     shell: ShellTracker,
-    /// No line was sent to the session yet.
-    untouched: bool,
+    /// Frames before the last submission, or None until the first. Only
+    /// the last boundary matters for the running command's reports.
+    submitted_after: Option<usize>,
     emulator: Option<avt::Terminal>,
     prefix: Vec<u8>,
     // The next live scalar may combine with this glyph. Replay it after the
@@ -165,7 +166,7 @@ impl ScreenHistory {
             journal: Vec::new(),
             bytes: 0,
             shell: ShellTracker::new(),
-            untouched: true,
+            submitted_after: None,
             emulator: None,
             prefix: Vec::new(),
             last_glyph: String::new(),
@@ -193,7 +194,8 @@ impl ScreenHistory {
         emulator.keep_erased_screen(false);
         // And has more rows above it than this one.
         emulator.count_scrollback(tauminus_domain::hold::SCROLLBACK);
-        for (frame, came, untouched) in std::mem::take(&mut self.journal) {
+        let journal = std::mem::take(&mut self.journal);
+        for (index, (frame, came, untouched)) in journal.into_iter().enumerate() {
             match frame {
                 ScreenFrame::Grid(grid) => {
                     emulator.feed(self.last_glyph.as_str());
@@ -211,6 +213,9 @@ impl ScreenHistory {
                     .bytes(&data, came, untouched);
                 }
             }
+            if self.submitted_after == Some(index + 1) {
+                self.shell.submitted();
+            }
         }
         self.emulator = Some(emulator);
         self.bytes = 0;
@@ -218,7 +223,10 @@ impl ScreenHistory {
 
     /// A line was sent to the session before the output from here on.
     pub(super) fn line_sent(&mut self) {
-        self.untouched = false;
+        self.submitted_after = Some(self.journal.len());
+        if self.emulator.is_some() {
+            self.shell.submitted();
+        }
     }
 
     pub(super) fn output(&mut self, bytes: &[u8]) {
@@ -232,6 +240,7 @@ impl ScreenHistory {
         } else {
             None
         };
+        let untouched = self.submitted_after.is_none();
         if let Some(emulator) = &mut self.emulator {
             Feed {
                 emulator,
@@ -239,10 +248,10 @@ impl ScreenHistory {
                 prefix: &mut self.prefix,
                 shell: &mut self.shell,
             }
-            .bytes(bytes, Instant::now(), self.untouched);
+            .bytes(bytes, Instant::now(), untouched);
         } else if let Some(frame) = &frame {
             self.journal
-                .push((frame.clone(), Instant::now(), self.untouched));
+                .push((frame.clone(), Instant::now(), untouched));
             self.bytes += bytes.len();
         }
         if let (Some(live), Some(frame)) = (&self.live, frame) {
@@ -583,6 +592,38 @@ impl Feed<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enter_inside_a_marked_command_keeps_its_reports() {
+        let mut history = ScreenHistory::default();
+        history.output(b"\x1b]133;C\x07\x1b]2;running\x07\x1b]9;4;3;\x07");
+        history.line_sent();
+        let from = history.checkpoint().unwrap();
+        assert_eq!(from.title, "running");
+        assert_eq!(from.progress, "4;3;");
+    }
+
+    #[test]
+    fn a_submission_resets_only_the_running_commands_reports() {
+        for materialized in [false, true] {
+            let mut history = ScreenHistory::default();
+            history.output(b"\x1b]2;old\x07\x1b]9;4;3;\x07");
+            if materialized {
+                history.materialize();
+            }
+            history.line_sent();
+            let from = history.checkpoint().unwrap();
+            assert!(from.title.is_empty() && from.progress.is_empty());
+            assert_eq!(history.shell().title.as_deref(), Some("old"));
+            history.output(b"\x1b]0;new\x07\x1b]9;4;3;\x07");
+            history.output(b"more");
+            let from = history.checkpoint().unwrap();
+            assert_eq!(
+                (from.title.as_str(), from.progress.as_str()),
+                ("new", "4;3;")
+            );
+        }
+    }
 
     /// `base`, seven fixed marks, then `eighth` and `ninth`: nine marks, so
     /// the last two leave the cell's inline slots.

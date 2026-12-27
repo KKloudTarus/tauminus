@@ -101,10 +101,15 @@
 //! asks before it turns any mode on, such as at a trust question, is found.
 //! Binding applies the waiting changes in the same batch, and no report ever
 //! makes a row without a confirmed process. The reports go when the prompt
-//! returns (the feed), the process exits, another product replaces it or a
-//! new generation starts. A read that finds nothing in front drops the ones
-//! that came before it was issued, and only those: their program is gone,
-//! and what came since is the next one's.
+//! returns (the feed), or the process exits or another replaces it before its
+//! command ended. A read that finds nothing in front drops the ones that came
+//! before it was issued, and only those: their program is gone, and what came
+//! since is the next one's.
+//!
+//! Each return to the prompt ends a command, and a run takes the changes of
+//! its own command only: the one the records held when the read that found it
+//! was issued. Later reports wait in the records until a read finds the
+//! run's process still in front, or confirms the next one.
 //!
 //! # Generations and failures
 //!
@@ -232,6 +237,8 @@ pub struct Probe {
     issued: u64,
     /// The number of the pane's last status report then.
     reports: u64,
+    /// The command whose reports the records held then.
+    command: u64,
 }
 
 /// What the caller does about exit waits after a call.
@@ -275,6 +282,9 @@ struct Pane {
     bound: Option<(ProcessIdentity, bool)>,
     /// The bound run's CLI.
     cli: Option<CliId>,
+    /// The command the bound run is in: the records' when the latest read
+    /// that found it was issued. It takes the changes of no other.
+    command: u64,
     /// When the bound run was found, or rebound to this pane: a status
     /// report from before then is not the run's.
     found: u64,
@@ -338,6 +348,7 @@ impl Pane {
             pending: None,
             bound: None,
             cli: None,
+            command: 0,
             found: 0,
             failures: 0,
             watch_missing: false,
@@ -356,17 +367,32 @@ impl Pane {
     }
 
     /// Whether the records name `cli` and show a state.
-    fn reported(&self, cli: &CliId) -> bool {
+    fn reported(&self, cli: &CliId, command: u64) -> bool {
         self.status.as_ref().is_some_and(|status| {
             let records = status.records();
-            records.app() == Some(cli.as_str()) && records.effective().is_some()
+            records.command() == command
+                && records.app() == Some(cli.as_str())
+                && records.effective().is_some()
         })
     }
 
+    /// The bound run's process is gone, and its command's reports with it. A
+    /// later command's stay for its own.
     fn forget_reports(&self) {
         if let Some(status) = &self.status {
-            status.records().reset();
+            let mut records = status.records();
+            if records.command() == self.command {
+                records.reset();
+            }
         }
+    }
+
+    /// Whether the records show a later command than `command`.
+    fn holds_later(&self, command: u64) -> bool {
+        self.status.as_ref().is_some_and(|status| {
+            let records = status.records();
+            records.command() > command && records.effective().is_some()
+        })
     }
 
     fn shows_reports(&self) -> bool {
@@ -767,18 +793,6 @@ impl RunTracker {
         }
     }
 
-    /// Evidence of a followed pane was lost: with its records gone, the
-    /// prompt returned meanwhile.
-    pub fn resync_followed(&mut self, batch: &mut Batch<'_>, session: SessionId) {
-        let returned = self
-            .followed
-            .get(&session)
-            .is_some_and(|pane| pane.status.records().app().is_none());
-        if returned {
-            self.end_followed(batch, session);
-        }
-    }
-
     /// When the next followed run ends by its `clear`.
     pub fn next_end(&self) -> Option<u64> {
         self.followed
@@ -801,17 +815,23 @@ impl RunTracker {
         }
     }
 
-    /// The pane's records have a change. For a bound run, the changes to
-    /// [`apply_report`](Self::apply_report), one batch each; for a followed
-    /// pane, to [`follow_report`](Self::follow_report). Otherwise they stay
-    /// in the records, and a window opens at `now` to find the run.
-    pub fn reported(&mut self, session: SessionId, now: u64) -> Vec<StatusChange> {
+    /// The pane's records have a change. For a bound run of the records'
+    /// command, the changes to [`apply_report`](Self::apply_report), one batch
+    /// each; for a followed pane, to [`follow_report`](Self::follow_report)
+    /// when the records are still on `command`. Otherwise they stay in the
+    /// records, and a window opens at `now` to find the run, or to see whether
+    /// the bound one is still in front.
+    pub fn reported(&mut self, session: SessionId, command: u64, now: u64) -> Vec<StatusChange> {
         if let Some(pane) = self.followed.get(&session) {
+            let mut records = pane.status.records();
+            if records.command() != command {
+                return Vec::new();
+            }
             // Before the drain: what comes during it gets a notice of its own.
             pane.status
                 .noticed
                 .store(false, std::sync::atomic::Ordering::Release);
-            return pane.status.records().drain();
+            return records.drain();
         }
         let Some(pane) = self.panes.get_mut(&session) else {
             return Vec::new();
@@ -819,14 +839,28 @@ impl RunTracker {
         let Some(status) = pane.status.clone() else {
             return Vec::new();
         };
-        if pane.bound.is_some() {
-            return status.records().drain();
-        }
-        let shows = status.records().effective().is_some();
+        let shows = {
+            let mut records = status.records();
+            if records.command() != command {
+                return Vec::new();
+            }
+            if pane.bound.is_some() && command == pane.command {
+                return records.drain();
+            }
+            pane.bound.is_some() || records.effective().is_some()
+        };
         if shows && !pane.dropped {
             pane.open(now);
         }
         Vec::new()
+    }
+
+    /// Whether the pane's bound run is in `command`, so what that command left
+    /// is its own.
+    pub fn runs(&self, session: SessionId, command: u64) -> bool {
+        self.panes
+            .get(&session)
+            .is_some_and(|pane| pane.bound.is_some() && pane.command == command)
     }
 
     /// Applies one change of the pane's records to its bound run. A report
@@ -861,18 +895,24 @@ impl RunTracker {
         };
     }
 
-    /// Applies what waits in the records of a pane with a bound run: what
-    /// was queued at this moment, so output never holds a bind or an exit.
-    fn apply_kept(&mut self, batch: &mut Batch<'_>, session: SessionId) {
-        let Some(status) = self
-            .panes
-            .get(&session)
-            .filter(|pane| pane.bound.is_some())
-            .and_then(|pane| pane.status.clone())
-        else {
+    /// Applies what waits in the records of a pane with a bound run of their
+    /// command: what was queued at this moment, so output never holds a bind or
+    /// an exit.
+    fn apply_kept(&mut self, batch: &mut Batch<'_>, session: SessionId, cli: &CliId) {
+        let Some(pane) = self.panes.get(&session) else {
             return;
         };
-        let changes = status.records().drain();
+        let Some(status) = &pane.status else {
+            return;
+        };
+        let changes = {
+            let mut records = status.records();
+            if records.command() != pane.command {
+                return;
+            }
+            records.expect(cli.as_str());
+            records.drain()
+        };
         for change in changes {
             self.apply_report(batch, session, change);
         }
@@ -914,15 +954,17 @@ impl RunTracker {
         actions
     }
 
-    /// A reset of the pane, in the hub and here at once: its run goes, a new
-    /// generation starts, and nothing is looked for until new evidence.
+    /// Start a new generation. An unbound pane keeps its early reports
+    /// across a resync because the pump recorded them before queuing notices.
     pub fn reset(&mut self, batch: &mut Batch<'_>, session: SessionId) -> Vec<Action> {
         let Some(pane) = self.panes.get_mut(&session) else {
             return Vec::new();
         };
         match batch.advance(session, pane.generation) {
             Ok(next) => {
-                pane.forget_reports();
+                if pane.bound.is_some() {
+                    pane.forget_reports();
+                }
                 pane.advance(next);
                 vec![Action::DropWatch { session }]
             }
@@ -1085,7 +1127,7 @@ impl RunTracker {
     pub fn screen_to_read(&self, session: SessionId) -> Option<(RunGeneration, &CliId)> {
         let pane = self.panes.get(&session)?;
         let cli = pane.cli.as_ref()?;
-        (pane.bound.is_some() && !pane.dropped && !pane.reported(cli))
+        (pane.bound.is_some() && !pane.dropped && !pane.reported(cli, pane.command))
             .then_some((pane.generation, cli))
     }
 
@@ -1115,6 +1157,10 @@ impl RunTracker {
             pane.issued(now);
             self.last_ticket += 1;
             pane.in_flight = Some(self.last_ticket);
+            let (reports, command) = pane.status.as_ref().map_or((0, 0), |status| {
+                let records = status.records();
+                (records.mark(), records.command())
+            });
             probes.insert(
                 session,
                 Probe {
@@ -1123,10 +1169,8 @@ impl RunTracker {
                     generation: pane.generation,
                     ticket: self.last_ticket,
                     issued: now,
-                    reports: pane
-                        .status
-                        .as_ref()
-                        .map_or(0, |status| status.records().mark()),
+                    reports,
+                    command,
                 },
             );
         }
@@ -1154,7 +1198,10 @@ impl RunTracker {
         match read {
             ForegroundRead::NoForeground => {
                 if let Some(status) = &pane.status {
-                    status.records().forget_until(probe.reports);
+                    let mut records = status.records();
+                    if records.command() == probe.command {
+                        records.forget_until(probe.reports);
+                    }
                 }
                 pane.failures = 0;
                 pane.pending = None;
@@ -1202,7 +1249,7 @@ impl RunTracker {
             }
             ForegroundRead::Candidate(candidate) => {
                 pane.failures = 0;
-                match self.candidate(batch, session, candidate, probe.issued, now) {
+                match self.candidate(batch, candidate, probe, now) {
                     Ok(more) => actions.extend(more),
                     Err(rejected) => return self.lost(session, rejected),
                 }
@@ -1218,6 +1265,11 @@ impl RunTracker {
         }
         if let Some(pane) = self.panes.get_mut(&session) {
             pane.settle(now);
+            // A command ended while the read was out: what the next one
+            // reported waits for a read of its own.
+            if !pane.dropped && pane.holds_later(probe.command) {
+                pane.open(now);
+            }
         }
         actions
     }
@@ -1225,11 +1277,11 @@ impl RunTracker {
     fn candidate(
         &mut self,
         batch: &mut Batch<'_>,
-        session: SessionId,
         candidate: Candidate,
-        issued: u64,
+        probe: Probe,
         now: u64,
     ) -> Result<Vec<Action>, Rejected> {
+        let session = probe.session;
         let Some(pane) = self.panes.get_mut(&session) else {
             return Ok(Vec::new());
         };
@@ -1263,6 +1315,12 @@ impl RunTracker {
                         process: *process,
                     });
                 }
+                // Still in front after what the records took for a command's
+                // end, such as a mark it wrote itself.
+                if pane.command != probe.command {
+                    pane.command = probe.command;
+                    self.apply_kept(batch, session, &candidate.cli);
+                }
                 return Ok(actions);
             }
             // Another identity ends the run; look for the new one with the
@@ -1279,11 +1337,13 @@ impl RunTracker {
         }
         // The second read must have sampled at least MIN_APART_MS after
         // the first was applied: a slow first read may have sampled late.
-        let confirmed = pane
+        let sampled = pane
             .pending
             .as_ref()
-            .is_some_and(|(first, at)| *first == candidate && issued >= *at + MIN_APART_MS);
-        let interactive = pane.interactive.is_some() || pane.reported(&candidate.cli);
+            .and_then(|(first, at)| (*first == candidate).then_some(*at));
+        let confirmed = sampled.is_some_and(|at| probe.issued >= at + MIN_APART_MS);
+        let interactive =
+            pane.interactive.is_some() || pane.reported(&candidate.cli, probe.command);
         if confirmed && interactive {
             let status = RunStatus::found(candidate.cli.clone());
             batch.report(session, pane.generation, candidate.process, status)?;
@@ -1291,6 +1351,7 @@ impl RunTracker {
             pane.badge = None;
             pane.bound = Some((candidate.process, false));
             pane.cli = Some(candidate.cli.clone());
+            pane.command = probe.command;
             pane.found = now;
             pane.pending = None;
             pane.due.clear();
@@ -1302,10 +1363,7 @@ impl RunTracker {
             });
             // Bind first, then what the CLI reported meanwhile: the row
             // starts at it.
-            if let Some(status) = &pane.status {
-                status.records().expect(candidate.cli.as_str());
-            }
-            self.apply_kept(batch, session);
+            self.apply_kept(batch, session, &candidate.cli);
             return Ok(actions);
         }
         if confirmed && pane.badge.as_ref() != Some(&candidate.cli) {
@@ -1316,11 +1374,7 @@ impl RunTracker {
             batch.recognize(session, pane.generation, Some(candidate.cli.clone()))?;
             pane.badge = Some(candidate.cli.clone());
         }
-        let same = pane
-            .pending
-            .as_ref()
-            .is_some_and(|(first, _)| *first == candidate);
-        if !same {
+        if sampled.is_none() {
             // A new identity: evidence from before the latest submit or
             // command start may be an earlier command's. With none
             // recorded, everything stays. A later Enter changes nothing,
@@ -1336,7 +1390,7 @@ impl RunTracker {
         // to arrive; a confirmation alone cannot supply it. After the last
         // planned probe only one confirmation is allowed, so an identity
         // that keeps changing cannot keep the window reading.
-        let first = pane.pending.as_ref().map_or(now, |(_, at)| *at);
+        let first = sampled.unwrap_or(now);
         let confirm = first + CONFIRM_MS;
         let soon = pane
             .due
@@ -1382,6 +1436,7 @@ impl RunTracker {
         session: SessionId,
         generation: RunGeneration,
         process: ProcessIdentity,
+        now: u64,
     ) -> Vec<Action> {
         let Some(pane) = self.panes.get_mut(&session) else {
             return Vec::new();
@@ -1393,6 +1448,9 @@ impl RunTracker {
             Ok(next) => {
                 pane.forget_reports();
                 pane.advance(next);
+                if !pane.dropped && pane.shows_reports() {
+                    pane.open(now);
+                }
                 vec![Action::DropWatch { session }]
             }
             Err(Rejected::IdentityChanged) => Vec::new(),
@@ -1411,7 +1469,7 @@ impl RunTracker {
         now: u64,
     ) -> Vec<Action> {
         match error {
-            ExitWatchError::Gone => self.exited(batch, session, generation, process),
+            ExitWatchError::Gone => self.exited(batch, session, generation, process, now),
             ExitWatchError::Unavailable(_) | ExitWatchError::Failed(_) => {
                 match self.watch_lost(batch, session, generation, process, now) {
                     Ok(()) => Vec::new(),

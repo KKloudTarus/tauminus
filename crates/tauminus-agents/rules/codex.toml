@@ -42,6 +42,7 @@ state = "blocked"
 priority = 950
 region = "top_non_empty_lines(20)"
 visible_blocker = true
+line_regex = ['(?i)^\s*(?:[›❯>]\s*(?:\d+\.|trust\b|yes\b|no\b)|(?:press )?enter (?:to )?continue\b)']
 all = [
   { any = [
     { regex = ['\A> You are in [^\r\n]+(?:\r?\n|$)'] },
@@ -86,11 +87,10 @@ priority = 900
 region = "after_last_prompt_marker"
 visible_blocker = true
 any = [
-  { contains = ["press enter to confirm or esc to cancel"] },
-  { contains = ["enter to submit answer"] },
-  { contains = ["enter to submit all"] },
-  { contains = ["allow command?"] },
-  { contains = ["All Results", "Filesystem Only", "Plugins"] },
+  { line_regex = ['(?i)^\s*press enter to confirm or esc to cancel\s*$'] },
+  { line_regex = ['(?i)(?:^|[·•])\s*enter to submit (?:answer|all)\s*(?:[·•]|$)'] },
+  { contains = ["allow command?"], line_regex = ['(?i)(?:^\s*[❯>]\s*\S|\[y/n\]|\(y\))'] },
+  { contains = ["All Results", "Filesystem Only", "Plugins"], line_regex = ['^\s*[❯>]\s*\S'] },
 ]
 
 [[rules]]
@@ -103,8 +103,8 @@ not = [{ regex = ['(?m)^›[⠁⠂⠄⠈⠐⠠⡀⢀][^\n]*(?:\n(?:[^•■✗�
 any = [
   { contains = ["[y/n]"] },
   { contains = ["yes (y)"] },
-  { contains = ["do you want to"], any = [{ contains = ["yes"] }, { contains = ["❯"] }] },
-  { contains = ["would you like to"], any = [{ contains = ["yes"] }, { contains = ["❯"] }] },
+  { contains = ["do you want to"], line_regex = ['(?i)^\s*[❯>]\s*(?:\d+\.\s*)?(?:yes|no)\b'] },
+  { contains = ["would you like to"], line_regex = ['(?i)^\s*[❯>]\s*(?:\d+\.\s*)?(?:yes|no)\b'] },
 ]
 
 [[rules]]
