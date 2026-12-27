@@ -62,7 +62,10 @@
 //!    written before the exit can arrive after it.
 //! 7. A stale mark ends when the source it names reports again, or when a
 //!    hook, OSC 7501 or screen report holds the status. Weak and process
-//!    reports never end it.
+//!    reports never end it. Lost screen output is the exception: the prompt
+//!    it may have shown is unknown until the screen is read again, so only a
+//!    screen report or a checked redraw ([`AgentState::screen_redrawn`]) ends
+//!    that mark.
 //!
 //! 8. A permission prompt the screen shows cannot be hidden from the terminal
 //!    stream. OSC 7501 reaches the app through the pane's own output, so any
@@ -536,6 +539,9 @@ pub struct AgentState {
     confirmed_at: HostTime,
     confirmation_revision: u32,
     stale: Option<Stale>,
+    /// Screen output was lost and the screen has not been read since. Kept
+    /// apart from `stale`, which other sources end (module rule 7).
+    screen_lost: bool,
     /// Bit set over [`Source::index`] of the hook, OSC 7501 and screen
     /// sources that hold precedence in this run.
     live: u8,
@@ -587,6 +593,7 @@ impl AgentState {
             confirmed_at: at,
             confirmation_revision: 0,
             stale: None,
+            screen_lost: false,
             live: 0,
             last_seq: [None; Source::ALL.len()],
             hook_resync: false,
@@ -709,7 +716,7 @@ impl AgentState {
     /// Whether evidence may have been missed: a lost connection or a journal
     /// gap. Cleared as module rule 7 says.
     pub const fn is_stale(&self) -> bool {
-        self.stale.is_some()
+        self.stale.is_some() || self.screen_lost
     }
 
     /// The source a journal gap was found in, for Explain status; `None` when
@@ -717,6 +724,7 @@ impl AgentState {
     pub const fn stale_source(&self) -> Option<Source> {
         match self.stale {
             Some(Stale::Gap(source)) => Some(source),
+            _ if self.screen_lost => Some(Source::Screen),
             Some(Stale::Connection) | None => None,
         }
     }
@@ -794,7 +802,7 @@ impl AgentState {
     /// neither Cancelled nor Interrupted (spec 2.2-R3). O(1).
     #[must_use]
     pub const fn mark_stale(mut self) -> Self {
-        if self.stale.is_none() {
+        if !self.is_stale() {
             self.prompt_revision = self.prompt_revision.wrapping_add(1);
         }
         self.stale = Some(Stale::Connection);
@@ -804,12 +812,28 @@ impl AgentState {
     /// Marks the state stale for a gap in the numbers of `source`, for
     /// example a skipped hook journal line, and changes nothing else. The
     /// next report from `source` ends the mark. O(1).
+    ///
+    /// A gap in the screen source is lost output: the next screen report or
+    /// [`Self::screen_redrawn`] ends it, and no other source does, since a
+    /// report from one cannot say that a prompt the lost output drew is gone.
     #[must_use]
     pub const fn mark_gap(mut self, source: Source) -> Self {
-        if self.stale.is_none() {
+        if !self.is_stale() {
             self.prompt_revision = self.prompt_revision.wrapping_add(1);
         }
-        self.stale = Some(Stale::Gap(source));
+        if matches!(source, Source::Screen) {
+            self.screen_lost = true;
+        } else {
+            self.stale = Some(Stale::Gap(source));
+        }
+        self
+    }
+
+    /// The screen was read again after lost output and matched no rule: it
+    /// shows no prompt, which ends the screen's gap. O(1).
+    #[must_use]
+    pub const fn screen_redrawn(mut self) -> Self {
+        self.screen_lost = false;
         self
     }
 
@@ -887,6 +911,9 @@ impl AgentState {
         }
         if gap_ends {
             self.stale = None;
+        }
+        if source == Source::Screen {
+            self.screen_lost = false;
         }
         self
     }

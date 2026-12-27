@@ -63,6 +63,8 @@ pub struct PaneScreen {
     dirty: bool,
     last_evaluated: Option<Instant>,
     reported: Option<Outcome>,
+    /// Output was lost and the screen has not been read in sync since.
+    lost: bool,
 }
 
 impl PaneScreen {
@@ -77,6 +79,7 @@ impl PaneScreen {
             dirty: true,
             last_evaluated: None,
             reported: None,
+            lost: false,
         }
     }
 
@@ -201,6 +204,7 @@ impl PaneScreen {
         self.screen = Screen::after_loss(size);
         self.osc = OscScanner::new();
         self.reported = None;
+        self.lost = true;
         self.dirty = true;
     }
 
@@ -225,7 +229,9 @@ impl PaneScreen {
     /// Runs `rules` (the set and whether it is an override) over the last
     /// rows and the title. Returns evidence when the outcome differs from
     /// the one last reported; a screen no rule matches, or an ambiguous
-    /// one, returns nothing and forgets the last outcome. O(rows * cols) to
+    /// one, returns nothing and forgets the last outcome, except that the
+    /// first such read in sync after a [`Self::gap`] returns
+    /// [`PaneSignal::Redrawn`]. O(rows * cols) to
     /// read the rows plus [`RuleSet::evaluate`].
     pub fn evaluate(
         &mut self,
@@ -239,14 +245,17 @@ impl PaneScreen {
             self.reported = None;
             return None;
         }
+        // The first read in sync after a loss: one that matches no rule ends
+        // the gap, as a match does.
+        let redrawn = std::mem::take(&mut self.lost).then_some(PaneSignal::Redrawn);
         let Some((set, overridden)) = rules else {
             self.reported = None;
-            return None;
+            return redrawn;
         };
         self.screen.tail(MAX_ROWS, &mut self.tail);
         let Verdict::Matched(rule) = set.evaluate(self.screen.title(), &self.tail) else {
             self.reported = None;
-            return None;
+            return redrawn;
         };
         let report = rule.report();
         // A timer or typed prompt can change the matched text on every redraw.
@@ -258,7 +267,7 @@ impl PaneScreen {
                 && previous.rule.rule == rule.name()
                 && previous.rule.overridden == *overridden
         }) {
-            return None;
+            return redrawn;
         }
         let matched = RuleRef {
             agent: set.agent().to_owned(),

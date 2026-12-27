@@ -90,7 +90,7 @@ async fn assert_resized_worktree_refusal(stream: &[u8], version: &str) {
                     state = state.apply(evidence);
                 }
                 PaneSignal::StillWorking(evidence) => state = state.apply(evidence),
-                PaneSignal::Gap | PaneSignal::ReportsLost => {
+                PaneSignal::Gap | PaneSignal::ReportsLost | PaneSignal::Redrawn => {
                     panic!("lost the recorded redraw at {cols} x {rows}")
                 }
             }
@@ -186,6 +186,7 @@ fn drain(receiver: &mut mpsc::Receiver<PaneSignal>) -> Vec<String> {
         seen.push(match signal {
             PaneSignal::Gap => "gap".to_owned(),
             PaneSignal::ReportsLost => "lost".to_owned(),
+            PaneSignal::Redrawn => "redrawn".to_owned(),
             PaneSignal::StillWorking(_) => "still working".to_owned(),
             PaneSignal::Evidence {
                 evidence: Evidence::Screen(_, report),
@@ -332,7 +333,8 @@ async fn a_resize_while_output_is_lost_reaches_the_gap() {
     tap.output(&[b'a'; 80]);
     tap.output(b"> ");
     settle().await;
-    assert_eq!(drain(&mut receiver), NOTHING);
+    // The redraw is read at the new size and shows no prompt.
+    assert_eq!(drain(&mut receiver), ["redrawn"]);
     tap.output(b"\r\n> ");
     settle().await;
     assert_eq!(drain(&mut receiver), ["ready:Idle"]);
@@ -732,6 +734,89 @@ async fn reports_of_dropped_output_still_come() {
     tap.output(&flood);
     settle().await;
     assert_eq!(drain(&mut receiver), ["gap", "osc:Working"]);
+}
+
+/// Fills every slot of the queue, so the tap drops what comes next.
+fn fill(tap: &Arc<dyn OutputTap>) {
+    for _ in 0..QUEUE_MESSAGES {
+        tap.output(b" ");
+    }
+}
+
+/// Claude Code's permission prompt, lost to a full queue, is not answered by
+/// the `working` it reports next: sending stays refused, as when the prompt
+/// was seen.
+#[tokio::test(start_paused = true)]
+async fn a_working_report_does_not_open_sending_over_a_prompt_the_tap_lost() {
+    use tauminus_domain::agent_gate::{Refusal, check_user_send};
+    use tauminus_domain::agent_status::{Activity, AgentState, HostTime, Source};
+
+    let stream = include_bytes!("../../tests/fixtures/claude-code/resized-worktree-2.1.345.bin");
+    let working = b"\x1b]7501;app=claude-code:state=working\x07";
+    for full in [false, true] {
+        let screens = AgentScreens::new(RuleBook::built_in(), Handle::current());
+        let (signals, mut receiver) = mpsc::channel(256);
+        let size = TerminalSize::new(100, 36).unwrap();
+        let tap = session(&screens, &HostRef::Local, "claude-code", size, signals);
+        settle().await;
+        if full {
+            fill(&tap);
+        }
+        tap.output(&stream[..2035]);
+        settle().await;
+        tap.output(working);
+        settle().await;
+        let mut state = AgentState::launched(HostTime(0));
+        while let Ok(signal) = receiver.try_recv() {
+            state = match signal {
+                PaneSignal::Evidence { evidence, .. }
+                | PaneSignal::Question { evidence, .. }
+                | PaneSignal::StillWorking(evidence) => state.apply(evidence),
+                PaneSignal::Gap => state.mark_gap(Source::Screen),
+                PaneSignal::ReportsLost => state.mark_gap(Source::Osc7501),
+                PaneSignal::Redrawn => state.screen_redrawn(),
+            };
+        }
+        let refusal = if full {
+            assert_eq!(state.activity(), Activity::Working);
+            Refusal::Stale
+        } else {
+            assert_eq!(state.activity(), Activity::NeedsInput);
+            Refusal::NeedsInput
+        };
+        assert_eq!(check_user_send(&state), Err(refusal), "full {full}");
+    }
+}
+
+/// After lost output, the first read of a whole redraw that shows no prompt
+/// ends the screen's gap; one that shows a rule's match is its evidence.
+#[tokio::test(start_paused = true)]
+async fn a_redraw_after_a_loss_is_reported_once() {
+    let screens = screens();
+    let (tap, mut receiver) = watch(&screens, &HostRef::Local, "demo");
+    settle().await;
+    fill(&tap);
+    tap.output(b"Allow?");
+    settle().await;
+    assert_eq!(drain(&mut receiver), ["gap"]);
+    // Not in sync yet: nothing.
+    tap.output(b"text");
+    settle().await;
+    assert_eq!(drain(&mut receiver), NOTHING);
+    tap.output(b"\x1bc plain");
+    settle().await;
+    assert_eq!(drain(&mut receiver), ["redrawn"]);
+    tap.output(b" more");
+    settle().await;
+    assert_eq!(drain(&mut receiver), NOTHING);
+    // A redraw that shows a prompt reports it, as before.
+    fill(&tap);
+    tap.output(b"lost");
+    settle().await;
+    assert_eq!(drain(&mut receiver), ["gap"]);
+    tap.output(b"\x1bcAllow?");
+    settle().await;
+    assert_eq!(drain(&mut receiver), ["ask:NeedsInput(Some(Permission))"]);
 }
 
 /// The same `working` again reaches the consumer as said again, not as a

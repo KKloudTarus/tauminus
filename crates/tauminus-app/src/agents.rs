@@ -718,6 +718,7 @@ impl AgentSessions {
                 PaneSignal::Question { evidence, .. } => record.state.apply(*evidence),
                 PaneSignal::Gap => record.state.mark_gap(Source::Screen),
                 PaneSignal::ReportsLost => record.state.mark_gap(Source::Osc7501),
+                PaneSignal::Redrawn => record.state.screen_redrawn(),
                 // Taken above.
                 PaneSignal::StillWorking(_) => record.state,
             };

@@ -706,6 +706,40 @@ fn an_osc_clear_in_a_turn_ends_it_unconfirmed() {
     assert!(!idle.is_unseen(0));
 }
 
+/// Lost screen output may have drawn a prompt: no OSC 7501 or hook report
+/// says it is gone, only the screen read again.
+#[test]
+fn a_screen_gap_ends_only_when_the_screen_is_read_again() {
+    let lost = start().mark_gap(Source::Screen);
+    assert!(lost.is_stale());
+    assert_eq!(lost.stale_source(), Some(Source::Screen));
+    let reported = run(
+        lost,
+        &[
+            osc(1, StatusState::Working),
+            hook(1, HookReport::Working),
+            osc(2, StatusState::Idle),
+        ],
+    );
+    assert!(reported.is_stale());
+    assert_eq!(reported.stale_source(), Some(Source::Screen));
+    assert_eq!(
+        crate::agent_gate::check_user_send(&reported),
+        Err(crate::agent_gate::Refusal::Stale)
+    );
+    // A gap in another source neither replaces nor ends it.
+    let both = apply(
+        reported.mark_gap(Source::Osc7501),
+        osc(3, StatusState::Working),
+    );
+    assert_eq!(both.stale_source(), Some(Source::Screen));
+    // A redraw that shows no prompt ends it, as a screen report does.
+    assert!(!reported.screen_redrawn().is_stale());
+    assert!(!apply(reported, screen(1, ScreenReport::Working)).is_stale());
+    // A lost connection is its own mark.
+    assert!(reported.mark_stale().screen_redrawn().is_stale());
+}
+
 #[test]
 fn a_gap_mark_survives_reports_that_do_not_hold_and_ends_when_osc_7501_holds() {
     let working = run(start(), &[hook(1, HookReport::Working)]);
