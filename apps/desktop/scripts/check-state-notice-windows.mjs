@@ -682,6 +682,88 @@ try {
     "every advertised partial-set database reads (2, dark) in order; the old database and unrelated WAL remain byte-identical",
   );
 
+  const recordedPartial = createProfile("recorded-db-only-foreign-wal-current");
+  const recordedDb = path.join(recordedPartial.config, "state.db.broken-20261201T000000Z");
+  const recordedWal = `${recordedDb}-wal`;
+  fs.writeFileSync(recordedDb, partialBase);
+  fs.writeFileSync(recordedWal, partialForeignWal);
+  fs.writeFileSync(
+    path.join(recordedPartial.config, "state.db.quarantine"),
+    JSON.stringify({
+      phase: 1,
+      time: "20261201T000000Z",
+      paths: [recordedDb],
+    }),
+  );
+  app = await start(recordedPartial);
+  await app.page.getByRole("button", { name: "Start empty", exact: true }).click();
+  await focused(app.page.getByRole("button", { name: "Quit Tauminus", exact: true }));
+  await closeNative(app);
+  app = undefined;
+  app = await start(recordedPartial);
+  const recordedList = app.page.getByRole("list", { name: "Files kept" });
+  await recordedList.waitFor();
+  const recordedNames = (await recordedList.getByRole("listitem").allTextContents()).map((name) =>
+    name.trim(),
+  );
+  assert.equal(recordedNames.includes(path.basename(recordedDb)), false);
+  assert.equal(recordedNames.includes(path.basename(recordedWal)), false);
+  const recordedDatabases = recordedNames.filter((name) =>
+    /^state\.db\.broken-\d{8}T\d{6}Z$/.test(name),
+  );
+  assert.equal(recordedDatabases.length, 1);
+  for (const name of recordedDatabases) {
+    const database = new DatabaseSync(path.join(recordedPartial.config, name));
+    assert.equal(database.prepare("SELECT value FROM quarantine_theme").get().value, "dark");
+    database.close();
+  }
+  assert.ok(fs.readFileSync(recordedDb).equals(partialBase));
+  assert.ok(fs.readFileSync(recordedWal).equals(partialForeignWal));
+  await closeNative(app);
+  app = undefined;
+  note(
+    "a recorded partial DB with no active WAL is rebuilt without adopting an unrecorded WAL; originals remain byte-identical",
+  );
+
+  const orphaned = createProfile("phase-two-orphaned-wal-current");
+  const orphanArchive = path.join(orphaned.config, "state.db.broken-20261201T000000Z");
+  const orphanWalPath = path.join(orphaned.config, "state.db-wal");
+  const orphanJournal = path.join(orphaned.config, "state.db.quarantine");
+  const orphanSourcePath = path.join(orphaned.root, "foreign.db");
+  fs.writeFileSync(orphanSourcePath, healthy);
+  const orphanSource = new DatabaseSync(orphanSourcePath);
+  orphanSource.exec(
+    "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; INSERT OR REPLACE INTO device_settings(id,value) VALUES('theme','foreign');",
+  );
+  const orphanBytes = fs.readFileSync(`${orphanSourcePath}-wal`);
+  orphanSource.close();
+  const orphanRecord = JSON.stringify({
+    phase: 2,
+    time: "20261201T000000Z",
+    paths: [orphanArchive],
+  });
+  fs.writeFileSync(orphanArchive, healthy);
+  fs.writeFileSync(orphanWalPath, orphanBytes);
+  fs.writeFileSync(orphanJournal, orphanRecord);
+  for (let restart = 0; restart < 2; restart += 1) {
+    app = await start(orphaned);
+    const orphanNotice = await app.page.evaluate(() =>
+      window["__TAURI_INTERNALS__"].invoke("state_notice"),
+    );
+    assert.equal(orphanNotice.kind, "unavailable");
+    assert.equal(orphanNotice.canStartEmpty, false);
+    assert.ok(orphanNotice.reason.includes("state.db-wal"));
+    assert.equal(fs.existsSync(path.join(orphaned.config, "state.db")), false);
+    assert.ok(fs.readFileSync(orphanWalPath).equals(orphanBytes));
+    assert.ok(fs.readFileSync(orphanArchive).equals(healthy));
+    assert.equal(fs.readFileSync(orphanJournal, "utf8"), orphanRecord);
+    await closeNative(app);
+    app = undefined;
+  }
+  note(
+    "two phase-two restarts refuse an orphaned WAL before installing a DB; WAL, archive and journal remain byte-identical",
+  );
+
   const b = createProfile("start-empty-current", true);
   app = await start(b);
   const startEmpty = app.page.getByRole("button", { name: "Start empty", exact: true });

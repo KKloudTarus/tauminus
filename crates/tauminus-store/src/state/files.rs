@@ -600,7 +600,11 @@ pub(super) fn retarget(
     for suffix in SUFFIXES {
         let active = dir.join(format!("{DB}{suffix}"));
         let old = target(dir, &previous.stamp, suffix);
-        if partly_moved && !active.exists() && old.exists() {
+        if partly_moved
+            && !active.exists()
+            && old.exists()
+            && (suffix.is_empty() || recorded(previous, &old))
+        {
             let new = target(dir, &stamp, suffix);
             copy_no_replace(&old, &new).map_err(|error| {
                 tracing::warn!(error = %error, "cannot preserve a partially moved set");
@@ -642,7 +646,7 @@ fn copy_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 /// A rename failed, or a source and its target both exist. The record stays
 /// in phase 1.
 pub(super) fn finish_renames(dir: &Path, mut record: Record) -> Result<Record, StateError> {
-    check_destinations(dir, &record.stamp)?;
+    check_destinations(dir, &record)?;
     // A record that is visible is not yet known to be durable: the flush that
     // followed its rename may have failed. Flush before the first move, and
     // move nothing if that fails, so a power loss cannot leave a partly
@@ -695,13 +699,17 @@ pub(super) fn finish_renames(dir: &Path, mut record: Record) -> Result<Record, S
 }
 
 /// Refuse a conflicting member before moving any part of a SQLite file set.
-pub(super) fn check_destinations(dir: &Path, stamp: &str) -> Result<(), StateError> {
+pub(super) fn check_destinations(dir: &Path, record: &Record) -> Result<(), StateError> {
     let main_unmoved = main_path(dir).exists();
     for suffix in SUFFIXES {
         let from = dir.join(format!("{DB}{suffix}"));
-        let to = target(dir, stamp, suffix);
+        let to = target(dir, &record.stamp, suffix);
         let source_exists = from.exists();
-        if (main_unmoved || source_exists) && lexists(&to) && !same_file(&from, &to) {
+        let unrecorded_sidecar = !suffix.is_empty() && !recorded(record, &to);
+        if (main_unmoved || source_exists || unrecorded_sidecar)
+            && lexists(&to)
+            && !same_file(&from, &to)
+        {
             let reason = if source_exists {
                 format!("{} and {} both exist", short_name(&from), short_name(&to))
             } else {
@@ -719,7 +727,8 @@ pub(super) fn check_destinations(dir: &Path, stamp: &str) -> Result<(), StateErr
 /// Paths attributable to this record's moves. If the phase-1 database is
 /// still present, a distinct target cannot belong to this attempt: moves
 /// start with the database. Only a proven interrupted hard link is kept.
-/// Otherwise, carry forward partial moves not yet written into the record.
+/// The moved DB can be inferred from move ordering, but absent sidecars
+/// require recorded ownership or a proven interrupted hard link.
 pub(super) fn archived_paths(dir: &Path, record: &Record) -> Vec<String> {
     let main_unmoved = record.phase == Phase::Renaming && main_path(dir).exists();
     SUFFIXES
@@ -727,11 +736,24 @@ pub(super) fn archived_paths(dir: &Path, record: &Record) -> Vec<String> {
         .filter_map(|suffix| {
             let path = target(dir, &record.stamp, suffix);
             let from = dir.join(format!("{DB}{suffix}"));
-            (!main_unmoved || same_file(&from, &path)).then_some(path)
+            let linked = same_file(&from, &path);
+            let owned = if main_unmoved {
+                linked
+            } else {
+                suffix.is_empty() || recorded(record, &path) || linked
+            };
+            owned.then_some(path)
         })
         .filter(|path| lexists(path))
         .map(|path| path.display().to_string())
         .collect()
+}
+
+fn recorded(record: &Record, path: &Path) -> bool {
+    record
+        .paths
+        .iter()
+        .any(|name| Path::new(name).file_name() == path.file_name())
 }
 
 /// Phase 3: the fresh database is committed.

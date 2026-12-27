@@ -654,7 +654,7 @@ fn recheck_choice(dir: &Path, expected: &StateError) -> Result<(), StateError> {
                         "the fresh state.db is unusable; starting empty sets it aside".into(),
                     )
                 }
-                Ok(Health::Corrupt(_)) => match files::check_destinations(dir, &record.stamp) {
+                Ok(Health::Corrupt(_)) => match files::check_destinations(dir, &record) {
                     Err(error) => error,
                     Ok(()) => {
                         return Err(StateError::Unavailable(
@@ -727,6 +727,14 @@ fn create_fresh(dir: &Path) -> Result<bool, StateError> {
                 ))
             }
         };
+    }
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = dir.join(format!("state.db{suffix}"));
+        if files::lexists(&sidecar) {
+            return Err(StateError::Unavailable(format!(
+                "state.db{suffix} has no database; keep it separately before restarting recovery"
+            )));
+        }
     }
     let building = dir.join("state.db.creating");
     files::remove_stray_creating(dir);

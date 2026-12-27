@@ -882,11 +882,11 @@ fn the_layout_class_check_rejects_an_unknown_class_in_the_file() {
 }
 
 #[test]
-fn a_restart_right_after_the_final_rename_creates_the_fresh_database() {
+fn a_restart_after_the_final_rename_keeps_recorded_sidecars() {
     let dir = Dir::new("after-rename");
     fs::create_dir_all(&dir.0).unwrap();
-    // Phase 1 record, every file already moved, no state.db yet.
-    write_record(&dir, 1, &[]);
+    // Phase 1 has durably recorded its moves, but not published phase 2.
+    write_record(&dir, 1, &[preserved(&dir, ""), preserved(&dir, "-wal")]);
     fs::write(dir.0.join(format!("state.db.broken-{STAMP}")), garbage()).unwrap();
     fs::write(dir.0.join(format!("state.db.broken-{STAMP}-wal")), b"wal").unwrap();
     assert!(!dir.db().exists());
@@ -1630,6 +1630,92 @@ fn every_listed_database_in_a_rebuilt_partial_set_has_independent_correct_data()
             foreign_wal,
             "the unrelated WAL remains byte-identical after every listed database was closed"
         );
+    }
+}
+
+#[test]
+fn a_recorded_partial_database_does_not_adopt_an_unrecorded_wal() {
+    for recorded in [false, true] {
+        let dir = Dir::new("recorded-db-unowned-wal");
+        let (original, foreign_wal) = partial_archive_with_distinct_wals(&dir);
+        fs::remove_file(dir.0.join("state.db-wal")).unwrap();
+        fs::remove_file(dir.0.join("state.db-shm")).unwrap();
+        let paths = if recorded {
+            vec![preserved(&dir, "")]
+        } else {
+            vec![]
+        };
+        write_record(&dir, 1, &paths);
+        let record = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+        let expected = open_err(&dir);
+        assert!(
+            matches!(expected, StateError::Quarantine(_)),
+            "{expected:?}"
+        );
+        assert_eq!(fs::read(dir.0.join("state.db.quarantine")).unwrap(), record);
+        assert_eq!(fs::read(preserved(&dir, "-wal")).unwrap(), foreign_wal);
+        let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &expected).unwrap();
+        let names = opened.notice.unwrap().files;
+        let databases: Vec<_> = names
+            .iter()
+            .filter(|name| {
+                name.starts_with("state.db.broken-")
+                    && !name.ends_with("-wal")
+                    && !name.ends_with("-shm")
+            })
+            .collect();
+        assert_eq!(databases.len(), 1, "{names:?}");
+        assert_eq!(databases[0], "state.db.broken-20261201T000010Z");
+        let archived = Connection::open(dir.0.join(databases[0])).unwrap();
+        let theme: String = archived
+            .query_row("SELECT value FROM quarantine_theme", [], |row| row.get(0))
+            .unwrap();
+        drop(archived);
+        assert_eq!(theme, "dark");
+        assert!(!names.contains(&format!("state.db.broken-{STAMP}-wal")));
+        assert_eq!(fs::read(preserved(&dir, "")).unwrap(), original);
+        assert_eq!(fs::read(preserved(&dir, "-wal")).unwrap(), foreign_wal);
+    }
+}
+
+#[test]
+fn a_phase_two_restart_keeps_orphaned_sidecars_before_installing_a_database() {
+    for suffixes in [vec!["-wal"], vec!["-shm"], vec!["-wal", "-shm"]] {
+        let foreign = Dir::new("phase-two-foreign-wal-source");
+        seeded(&foreign);
+        let source = Connection::open(foreign.db()).unwrap();
+        source.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; INSERT OR REPLACE INTO device_settings (id, value) VALUES ('theme', 'foreign');").unwrap();
+        let wal = fs::read(foreign.0.join("state.db-wal")).unwrap();
+        let shm = fs::read(foreign.0.join("state.db-shm")).unwrap();
+        drop(source);
+        let dir = Dir::new("phase-two-orphaned-sidecars");
+        seeded(&dir);
+        fs::rename(dir.db(), preserved(&dir, "")).unwrap();
+        write_record(&dir, 2, &[preserved(&dir, "")]);
+        let record = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+        let archive = fs::read(preserved(&dir, "")).unwrap();
+        for suffix in &suffixes {
+            fs::write(
+                dir.0.join(format!("state.db{suffix}")),
+                if *suffix == "-wal" { &wal } else { &shm },
+            )
+            .unwrap();
+        }
+        let names = dir.names();
+        for _ in 0..2 {
+            let error = open_err(&dir);
+            assert!(matches!(error, StateError::Unavailable(_)), "{error:?}");
+            assert!(!dir.db().exists());
+            assert_eq!(dir.names(), names);
+            assert_eq!(fs::read(dir.0.join("state.db.quarantine")).unwrap(), record);
+            assert_eq!(fs::read(preserved(&dir, "")).unwrap(), archive);
+            for suffix in &suffixes {
+                assert_eq!(
+                    fs::read(dir.0.join(format!("state.db{suffix}"))).unwrap(),
+                    if *suffix == "-wal" { &wal } else { &shm }.as_slice()
+                );
+            }
+        }
     }
 }
 
