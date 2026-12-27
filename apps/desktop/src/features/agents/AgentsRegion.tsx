@@ -37,6 +37,7 @@ import {
 } from "@/design/icons.tsx";
 import { IconButton } from "@/design/Button.tsx";
 import { cx } from "@/design/cx.ts";
+import { noneOpenedSince } from "@/design/focus.ts";
 import { AgentIcon } from "@/design/BrandMark.tsx";
 import { type MenuItem, Menu, useMenu } from "@/design/Menu.tsx";
 import { PhoneAgentRow } from "./PhoneAgentRow.tsx";
@@ -154,30 +155,29 @@ export function labelsOf(hosts: HostsState, projects: ProjectsSnapshot): Labels 
   };
 }
 
-/** The dialogs, sheets and flyouts open now. */
-const overlays = () => Array.from(document.querySelectorAll('dialog[open], [role="dialog"]'));
-
 /**
  * Opens a row: shows the tab whose pane holds the agent, also when the agent
  * ended or its host is not connected, and focuses that pane. An agent with no
  * pane gets a tab on its running session. `dismiss` runs once the agent is
- * shown. A dialog opened while its session was looked for keeps the keyboard,
- * and `dismiss` does not run. `accept` is asked first and may refuse.
+ * shown. A dialog or menu opened since the pick keeps the keyboard, and
+ * `dismiss` does not run: `noneNewer` says whether there is none, and is passed
+ * on for what takes the keyboard later. `accept` is asked first and may refuse.
  */
-export function useOpenRow(shell: Workbench, dismiss: () => void) {
+export function useOpenRow(shell: Workbench, dismiss: (noneNewer: () => boolean) => void) {
   return useCallback(
-    (row: AgentRowView, accept?: () => boolean) => {
+    (
+      { key }: Pick<AgentRowView, "key">,
+      accept?: () => boolean,
+      noneNewer: () => boolean = noneOpenedSince(),
+    ) => {
       if (accept && !accept()) return;
-      if (shell.savedWorkspaces.showAgent(row.key)) {
-        dismiss();
+      if (shell.savedWorkspaces.showAgent(key, noneNewer)) {
+        if (noneNewer()) dismiss(noneNewer);
         return;
       }
-      // Weak, as the lookup keeps this check: a dialog that closes meanwhile goes, with what was typed.
-      const asked = new WeakSet(overlays());
-      const noneNewer = () => overlays().every((one) => asked.has(one));
-      void shell.savedWorkspaces.reopenAgent(row.key, noneNewer).then((shown) => {
+      void shell.savedWorkspaces.reopenAgent(key, noneNewer).then((shown) => {
         // `dismiss` must not close a surface other than the one that asked.
-        if (shown && noneNewer()) shell.finishPick(dismiss);
+        if (shown && noneNewer()) shell.finishPick(() => dismiss(noneNewer));
       });
     },
     [dismiss, shell],

@@ -28,7 +28,16 @@ import {
 
 const noSubscribe = () => () => {};
 
-export function NeedsInputButton({ shell, phone = false }: { shell: Workbench; phone?: boolean }) {
+export function NeedsInputButton({
+  shell,
+  phone = false,
+  onShowWorkspace,
+}: {
+  shell: Workbench;
+  phone?: boolean;
+  /** Puts away the navigation over the terminals. */
+  onShowWorkspace: (mayFocus: () => boolean) => void;
+}) {
   const [button, setButton] = useState<HTMLButtonElement | null>(null);
   const target = useSyncExternalStore(shell.subscribe, () => shell.getState().notificationTarget);
   const loaded = useSyncExternalStore(
@@ -39,20 +48,27 @@ export function NeedsInputButton({ shell, phone = false }: { shell: Workbench; p
     shell.agentSessions?.subscribe ?? noSubscribe,
     () => shell.agentSessions?.getSnapshot().error !== undefined,
   );
-  const openNotice = useOpenRow(shell, () => {
+  const openNotice = useOpenRow(shell, (noneNewer) => {
     const tab = shell.workspace.activeTab;
-    shell.savedWorkspaces.closeStart(false);
+    onShowWorkspace(noneNewer);
     if (tab) shell.tabs.revealTab(tab.id);
-    shell.focusShownPane();
   });
   useEffect(() => {
     if (!target || !loaded) return;
-    const row = shell.agentSessions
+    const { agentActivity } = shell;
+    const listed = shell.agentSessions
       ?.backendRows()
-      .find((item) => agentKeyId(item.key) === agentKeyId(target));
-    if (row) openNotice(row, () => shell.agentActivity.takeNotificationTarget(target));
+      .some((item) => agentKeyId(item.key) === agentKeyId(target));
     // A list that failed says nothing about the agent: the notice waits for Retry.
-    else if (!failed && shell.agentActivity.takeNotificationTarget(target, true)) {
+    if (!listed && failed) return;
+    // The pane of an agent that has ended keeps its last screen.
+    if (listed || agentActivity.agentPane(target)) {
+      openNotice(
+        { key: target },
+        () => agentActivity.takeNotificationTarget(target),
+        agentActivity.noneSinceNotice,
+      );
+    } else if (agentActivity.takeNotificationTarget(target, true)) {
       shell.savedWorkspaces.supersede();
       shell.toast("This agent session has ended");
     }

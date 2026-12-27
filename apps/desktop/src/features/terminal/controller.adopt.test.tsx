@@ -791,6 +791,23 @@ describe("a terminal that shows a session already running", () => {
     expect(sessions.session.close).toHaveBeenCalledOnce();
   });
 
+  it("does not take a pane that cannot be opened again for an agent's when its session has none", async () => {
+    const sessions = new LiveSession("bye");
+    const begin = sessions.begin;
+    sessions.begin = (events) => {
+      begin(events);
+      events.onExit(0, false, 0);
+    };
+    const saved = { kind: "unavailable", label: "Serial port", reason: "notRestorable" } as const;
+    const spec = { kind: "unavailable", label: "Serial port", message: "", saved } as const;
+    const foundAgent = vi.fn<NonNullable<Options["foundAgent"]>>();
+    const controller = adopt(sessions, { spec, foundAgent });
+    await vi.waitFor(() => expect(controller.status).toMatchObject({ kind: "exited", code: 0 }));
+    expect(controller.spec).toBe(spec);
+    expect(controller.keepAfterExit).toBe(false);
+    expect(foundAgent).not.toHaveBeenCalled();
+  });
+
   it("leaves the full-screen program's screen when the connection went unwatched", async () => {
     const sessions = new LiveSession("$ vim\r\n\x1b[?1049h\x1b[HFILE");
     const begin = sessions.begin;

@@ -4,6 +4,7 @@
 import type { AgentKeyView } from "@/ipc/index.ts";
 import type { PaneAttention } from "@/features/terminal/activity.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
+import { noneOpenedSince } from "@/design/focus.ts";
 import { isLive } from "@/features/workspace/close-tab.ts";
 import { type PaneId, paneIds } from "@/features/workspace/layout.ts";
 import type { Tab } from "@/features/workspace/workspace.ts";
@@ -57,14 +58,34 @@ export class AgentActivityController {
     this.#app.setState({ ...this.#state });
   }
 
-  /** The workspace's count of picks, and the question with the keyboard, at the last notice. */
-  #atNotice: { choices: number; question?: WeakRef<Element> | undefined } = { choices: 0 };
+  /**
+   * At the last notice: the workspace's count of picks and the question with the keyboard. Since:
+   * whether no dialog or menu opened, and the person went to no other screen of the phone.
+   */
+  #atNotice: {
+    choices: number;
+    question?: WeakRef<Element> | undefined;
+    noneNewer: () => boolean;
+  } = { choices: 0, noneNewer: () => true };
+
+  /** Whether nothing opened over the terminals since the last notice came. */
+  get noneSinceNotice(): () => boolean {
+    return this.#atNotice.noneNewer;
+  }
 
   /** A newer notice replaces one still waiting, as a newer pick does, and another agent still looked for. */
   queueNotification(key: AgentKeyView): void {
     this.#app.savedWorkspaces.supersede(key);
     const { choices } = this.#app.workspace;
-    this.#atNotice = { choices, question: this.#app.openQuestion() };
+    const { windowLayout } = this.#app;
+    const { visits } = windowLayout;
+    const noneOpened = noneOpenedSince();
+    this.#atNotice = {
+      choices,
+      question: this.#app.openQuestion(),
+      noneNewer: () =>
+        noneOpened() && (this.#phoneTerminalVisible || windowLayout.visits === visits),
+    };
     this.#app.setState({ ...this.#state, notificationTarget: key });
   }
 

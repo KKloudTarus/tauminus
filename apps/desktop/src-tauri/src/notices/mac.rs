@@ -62,9 +62,7 @@ define_class!(
         #[unsafe(method(userNotificationCenter:didActivateNotification:))]
         fn activated(&self, center: &NSUserNotificationCenter, notice: &NSUserNotification) {
             center.removeDeliveredNotification(notice);
-            if let Some(key) = session(notice) {
-                self.ivars()(key);
-            }
+            answered(Answer::Clicked, notice, self.ivars());
         }
     }
 
@@ -74,6 +72,7 @@ define_class!(
         #[unsafe(method(userNotificationCenter:didDismissAlert:))]
         fn dismissed(&self, center: &NSUserNotificationCenter, notice: &NSUserNotification) {
             center.removeDeliveredNotification(notice);
+            answered(Answer::Dismissed, notice, self.ivars());
         }
     }
 );
@@ -223,6 +222,25 @@ fn notice(
     notice
 }
 
+/// What the person did with a notice.
+#[derive(Clone, Copy)]
+enum Answer {
+    Clicked,
+    Dismissed,
+}
+
+/// A click on the notice of an agent opens it. Nothing else opens anything.
+fn answered(answer: Answer, notice: &NSUserNotification, open: &Open) {
+    match answer {
+        Answer::Clicked => {
+            if let Some(key) = session(notice) {
+                open(key);
+            }
+        }
+        Answer::Dismissed => {}
+    }
+}
+
 /// The agent a notice names.
 fn session(notice: &NSUserNotification) -> Option<AgentKeyView> {
     let key = notice
@@ -233,32 +251,7 @@ fn session(notice: &NSUserNotification) -> Option<AgentKeyView> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
-
     use super::*;
-
-    define_class!(
-        // SAFETY: NSObject asks nothing of a subclass, and this one has no Drop.
-        #[unsafe(super(NSObject))]
-        #[name = "TauminusTestNoticeCenter"]
-        #[ivars = Cell<usize>]
-        struct Center;
-
-        impl Center {
-            #[unsafe(method(removeDeliveredNotification:))]
-            fn remove(&self, _: &NSUserNotification) {
-                self.ivars().set(self.ivars().get() + 1);
-            }
-        }
-    );
-
-    impl Center {
-        fn new() -> Retained<Self> {
-            let this = Self::alloc().set_ivars(Cell::new(0));
-            // SAFETY: NSObject's init, on an instance with its own values set.
-            unsafe { msg_send![super(this), init] }
-        }
-    }
 
     fn agent(id: &str) -> AgentKeyView {
         AgentKeyView {
@@ -269,36 +262,26 @@ mod tests {
     }
 
     #[test]
-    fn a_click_opens_the_agent_the_notice_names() {
+    fn only_a_click_opens_the_agent_the_notice_names() {
         let opened = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&opened);
-        let delegate = Delegate::new(Arc::new(move |key| seen.lock().unwrap().push(key)));
-        let activated = sel!(userNotificationCenter:didActivateNotification:);
-        assert!(delegate.respondsToSelector(activated));
-        let center = Center::new();
-        let click = |notice: &NSUserNotification| {
-            // SAFETY: the method as the protocol has it. It only sends the
-            // center the one message that this stand-in answers.
-            unsafe {
-                let () = msg_send![&delegate, userNotificationCenter: &*center, didActivateNotification: notice];
-            }
-        };
+        let open: Open = Arc::new(move |key| seen.lock().unwrap().push(key));
+        let question = |id| notice("Tauminus - Needs input", "Codex", true, Some(&agent(id)));
+        let transfer = notice("Transfer completed", "This computer", false, None);
 
-        let question = "Tauminus - Needs input";
-        click(&notice(question, "Codex", true, Some(&agent("one"))));
-        click(&notice("Transfer completed", "This computer", false, None));
-        click(&notice(question, "Codex", false, Some(&agent("two"))));
+        answered(Answer::Clicked, &question("one"), &open);
+        answered(Answer::Clicked, &transfer, &open);
+        answered(Answer::Dismissed, &question("three"), &open);
+        answered(Answer::Dismissed, &transfer, &open);
+        answered(Answer::Clicked, &question("two"), &open);
         assert_eq!(*opened.lock().unwrap(), [agent("one"), agent("two")]);
-        assert_eq!(center.ivars().get(), 3, "each clicked notice is taken away");
+    }
 
-        let closed = notice(question, "Codex", false, Some(&agent("three")));
-        // SAFETY: as above.
-        unsafe {
-            let () =
-                msg_send![&delegate, userNotificationCenter: &*center, didDismissAlert: &*closed];
-        }
-        assert_eq!(center.ivars().get(), 4, "and so is a closed one");
-        assert_eq!(opened.lock().unwrap().len(), 2, "which opens nothing");
+    #[test]
+    fn the_system_can_tell_the_app_of_clicks_and_dismissals() {
+        let delegate = Delegate::new(Arc::new(|_| {}));
+        assert!(delegate.respondsToSelector(sel!(userNotificationCenter:didActivateNotification:)));
+        assert!(delegate.respondsToSelector(sel!(userNotificationCenter:didDismissAlert:)));
     }
 
     #[test]

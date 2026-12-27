@@ -8,6 +8,7 @@ import { type PaneId, paneIds } from "@/features/workspace/layout.ts";
 import { HOME_PROJECT, HOME_TERMINAL, type Placement } from "@/features/workspace/workspace.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import { cliName } from "@/features/agents/agents-list.ts";
+import { overlayHasFocus } from "@/design/focus.ts";
 import { agentKeyId } from "@/ipc/agents.ts";
 import { SessionCommandError } from "@/ipc/index.ts";
 import type {
@@ -16,6 +17,7 @@ import type {
   LoadedWorkspaceView,
   PaneLaunchSpec,
   PaneTreeSpec,
+  PlainAgentSpec,
   RecentsClient,
   SessionClient,
   SessionSpec,
@@ -140,15 +142,20 @@ export class SavedWorkspaces {
   openStart(): void {
     if (this.#app.start.getSnapshot().open) return;
     if (this.#state.navSheet) this.#app.setState({ ...this.#state, navSheet: false });
+    // An agent still looked for would close it again.
+    this.#app.workspace.noteChoice();
     this.#app.start.setOpen(true);
     void this.#readRecents();
   }
 
-  /** Puts Start away and, with `focus`, hands the keyboard to the active pane. */
+  /**
+   * Puts Start away and, with `focus`, hands the keyboard to the active pane,
+   * unless a menu or dialog over Start has it.
+   */
   closeStart(focus = true): void {
     if (!this.#app.start.getSnapshot().open) return;
     this.#app.start.setOpen(false);
-    if (focus) this.#app.focusActivePane();
+    if (focus) this.#app.focusActivePane(() => !overlayHasFocus());
   }
 
   async #readRecents(): Promise<void> {
@@ -375,6 +382,8 @@ export class SavedWorkspaces {
   async restoreSession(): Promise<void> {
     const held = this.#heldWorkspace;
     if (!held) return;
+    // Counted now, as it takes a while, and again once it is done.
+    this.#app.workspace.noteChoice();
     if (this.#app.hosts.getSnapshot().status === "loading") await this.#app.hosts.load();
     // The workspace is read again: a retry finds what was repaired since.
     let loaded: LoadedWorkspaceView;
@@ -389,6 +398,7 @@ export class SavedWorkspaces {
     // A second press while the workspace loaded found it taken already.
     if (this.#heldWorkspace !== held) return;
     this.#heldWorkspace = undefined;
+    this.#app.workspace.noteChoice();
     // Start stays up while the tabs open, so a restore that opens nothing
     // usable can say why on the screen the person clicked Restore on.
     this.#keepStart = true;
@@ -808,12 +818,23 @@ export class SavedWorkspaces {
     return this.#terminals().filter((terminal) => terminal.creating && !terminal.getPrompt());
   }
 
+  /**
+   * What a pane is that was saved as `label`, one that cannot be opened again, once its session
+   * says that it runs an agent, or ran one, on `hostId`.
+   */
+  foundAgent(pane: PaneId, hostId: string | null, label: string): PlainAgentSpec {
+    const tabs = this.#app.workspace.getSharedSnapshot().tabs;
+    const tab = tabs.find((one) => paneIds(one.root).includes(pane));
+    const saved = { kind: "unavailable", label, reason: "notRestorable" } as const;
+    return this.#liveAgent({ agent: null, hostId }, tab, saved);
+  }
+
   /** What the pane of a running agent opens: nothing new, since the agent runs. */
   #liveAgent(
     live: Pick<LiveSessionView, "agent" | "hostId">,
     placement: Placement | undefined,
     saved?: Extract<PaneLaunchSpec, { kind: "unavailable" }>,
-  ): SessionSpec {
+  ): PlainAgentSpec {
     const { agent, hostId } = live;
     const host = this.#app.hosts.getSnapshot().view.hosts.find((one) => one.id === hostId);
     const conversation =
@@ -1064,6 +1085,8 @@ export class SavedWorkspaces {
       const held = this.#heldWorkspace !== undefined;
       this.#heldWorkspace = undefined;
       this.#layout += 1;
+      // Counted here, as the workspace may have no tab it showed last.
+      this.#app.workspace.noteChoice();
       this.#app.workspace.leaveLayout(keepTerminalOnSwitch);
       this.#app.workspace.restoreNamedRatios(loaded.workspace.tabs);
       // A named workspace starts its own sessions.

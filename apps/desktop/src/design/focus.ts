@@ -41,6 +41,26 @@ export const LAYER_ATTR = "data-tm-layer";
 /** A destructive dialog ignores Enter for this long after it opens, so the Enter that opened it cannot confirm. */
 export const ENTER_GUARD_MS = 300;
 
+/** What lies over the page and may have the keyboard: a dialog, flyout, sheet, menu or listbox. */
+const OVERLAY = `dialog, [role="dialog"], [${LAYER_ATTR}]`;
+
+/** Whether one of those has the keyboard. */
+export const overlayHasFocus = () => !!document.activeElement?.closest(OVERLAY);
+
+const openOverlays = () =>
+  typeof document === "undefined"
+    ? []
+    : Array.from(document.querySelectorAll(OVERLAY)).filter(
+        (one) => !one.matches("dialog:not([open])"),
+      );
+
+/** Answers whether none of those opened after this call. */
+export function noneOpenedSince(): () => boolean {
+  // Weak, as the answer may be kept for long: a dialog that closes meanwhile goes, with what was typed.
+  const then = new WeakSet(openOverlays());
+  return () => openOverlays().every((one) => then.has(one));
+}
+
 /** True while a dialog, sheet, menu or listbox is open. Global shortcuts check it. */
 export function layerOpen(): boolean {
   return document.querySelector(`[${LAYER_ATTR}]`) !== null;

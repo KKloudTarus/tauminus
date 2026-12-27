@@ -136,12 +136,12 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
     shell.serialPicker.getSnapshot,
   );
   const [phoneTab, setPhoneTab] = useState<PhoneTab>("Terminal");
-  const showWorkspace = () => {
+  const showWorkspace = (mayFocus?: () => boolean) => {
     shell.tabs.closeTabLauncher(false);
     setPhoneTab("Terminal");
     shell.windowLayout.setNavSheet(false);
     shell.savedWorkspaces.closeStart(false);
-    shell.focusActivePane();
+    shell.focusActivePane(mayFocus);
   };
   const phone = useSyncExternalStore(watchPhoneLayout, phoneLayout);
   const inspectorRequest = useSyncExternalStore(
@@ -586,7 +586,7 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
             <ShareStatus shell={shell} />
             <WorkStatus shell={shell} />
             <ConnectionCounts client={shell.hostLinks} hosts={sshHosts} />
-            <NeedsInputButton shell={shell} phone={phone} />
+            <NeedsInputButton shell={shell} phone={phone} onShowWorkspace={showWorkspace} />
             {clipboardSkipped && (
               <output>
                 Skipped {clipboardSkipped.count} older clipboard

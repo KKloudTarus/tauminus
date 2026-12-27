@@ -64,10 +64,14 @@ function Queue({ client, shell, host }: { client: FilesClient; shell: Workbench;
       stop();
     };
   }, [queue, expanded, browse]);
+  const browseFiles = (next: typeof browse) => {
+    shell.windowLayout.noteVisit();
+    setBrowse(next);
+  };
   if (browse)
     return (
       <>
-        <Button ref={backButton} onClick={() => setBrowse(undefined)}>
+        <Button ref={backButton} onClick={() => browseFiles(undefined)}>
           Back to transfers
         </Button>
         <SftpPage
@@ -89,11 +93,11 @@ function Queue({ client, shell, host }: { client: FilesClient; shell: Workbench;
         store={queue}
         expanded={expanded}
         toggle={() => setExpanded(!expanded)}
-        reveal={(row) => setBrowse({ row })}
+        reveal={(row) => browseFiles({ row })}
         hostNames={names}
       />
       {error && <p role="alert">{visibleText(error)}</p>}
-      <Button ref={newTransfer} onClick={() => setBrowse({})}>
+      <Button ref={newTransfer} onClick={() => browseFiles({})}>
         New transfer
       </Button>
       {prompt && (

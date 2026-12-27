@@ -23,7 +23,7 @@ import { FakeAgents, fakeAgents } from "@/ipc/fake-agents.ts";
 import type { AgentKeyView } from "@/ipc/agents.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
 import { type LiveSessionView, type PromptKind, SessionCommandError } from "@/ipc/index.ts";
-import type { SessionClient } from "@/ipc/sessions.ts";
+import type { SessionClient, SessionEvents } from "@/ipc/sessions.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
@@ -1474,6 +1474,8 @@ class Listed {
   #held: Promise<void> = Promise.resolve();
   /** What the attached sessions were sent. */
   readonly written: string[] = [];
+  /** Of the session attached last. */
+  events: SessionEvents | undefined;
   /** A pane opened meanwhile asks this, a password unless said, once `asks` resolves. */
   asks: Promise<void> | undefined;
   question: PromptKind = { kind: "password", endpoint: "me@dev" };
@@ -1504,6 +1506,7 @@ class Listed {
     },
     attach: async (id, events) => {
       this.attached.push(id);
+      this.events = events;
       events.onGrid?.(SIZE);
       events.onAttached?.({
         size: SIZE,
@@ -1569,9 +1572,14 @@ function screen(app: Workbench, pane: PaneId): string {
 /**
  * Two restored tabs with the Home terminal shown. The agent's saved pane still
  * attaches, and its restore had no list to learn the agent's key from. The
- * list asked for by a pick is held, and fails.
+ * list asked for by a pick is held, and fails. An agent with no conversation
+ * is saved as `notRestorable`. With `ends` it ends before the attach answers,
+ * which does not name it if it was gone before.
  */
-async function restoredAttaching() {
+async function restoredAttaching(
+  reason: "plainAgent" | "notRestorable" = "plainAgent",
+  ends?: "named" | "gone",
+) {
   const backend = new Listed();
   const key = fakeAgents.openPlain(codex);
   backend.live.push(running("session-1", key));
@@ -1596,7 +1604,7 @@ async function restoredAttaching() {
         kind: "agent",
         tree: {
           kind: "pane",
-          launch: { kind: "unavailable", label: "Codex", reason: "plainAgent" },
+          launch: { kind: "unavailable", label: "Codex", reason },
           session: "session-1",
         },
       },
@@ -1609,7 +1617,9 @@ async function restoredAttaching() {
       ...backend.client,
       attach: async (id, events, kind) => {
         await answered;
-        return { ...(await backend.client.attach!(id, events, kind)), agentKey: key };
+        const attached = await backend.client.attach!(id, events, kind);
+        if (ends) events.onExit(0);
+        return { ...attached, agentHost: null, ...(ends === "gone" ? {} : { agentKey: key }) };
       },
     },
   });
@@ -1625,7 +1635,10 @@ async function restoredAttaching() {
   const attach = async () => {
     await waitFor(() => expect(backend.lists).toBe(1));
     answer();
-    await waitFor(() => expect(made.app.agentActivity.agentPane(key)).toBeDefined());
+    await waitFor(() => {
+      expect(made.app.workspace.terminal(agent!.focused)?.spec.kind).toBe("plain-agent");
+      expect(made.app.agentActivity.agentPane(key) === undefined).toBe(ends === "gone");
+    });
   };
   const tabs = () => made.app.workspace.getSnapshot().tabs;
   return { ...made, backend, key, toasts, tabs, shell: shell!, agent: agent!, attach, release };
@@ -1848,10 +1861,14 @@ describe("opening a row whose agent has no pane", () => {
     expect(toasts).toEqual([]);
   });
 
-  it.each(["row", "palette", "Needs input", "notice"] as const)(
-    "shows the pane that attached while the list failed, picked from the %s",
-    async (from) => {
-      const made = await restoredAttaching();
+  it.each(
+    (["plainAgent", "notRestorable"] as const).flatMap((reason) =>
+      (["row", "palette", "Needs input", "notice"] as const).map((from) => [reason, from] as const),
+    ),
+  )(
+    "shows the pane saved as %s that attached while the list failed, picked from the %s",
+    async (reason, from) => {
+      const made = await restoredAttaching(reason);
       const { app, agents, key, lifecycle, backend, toasts, tabs, agent } = made;
       if (from === "row") await codexRow().click();
       else if (from === "notice") lifecycle.openAgentNotice(key);
@@ -1874,6 +1891,31 @@ describe("opening a row whose agent has no pane", () => {
       expect(toasts).toEqual([]);
       expect(backend.attached).toEqual(["session-1"]);
       expect(tabs()).toHaveLength(2);
+    },
+  );
+
+  it.each([
+    ["after the attach", undefined],
+    ["before the attach answers", "named"],
+    ["before anything asked for it", "gone"],
+  ] as const)(
+    "keeps the last screen of an agent with no conversation that ends %s",
+    async (_when, ends) => {
+      const { app, backend, attach, release, tabs, agent } = await restoredAttaching(
+        "notRestorable",
+        ends,
+      );
+      await codexRow().click();
+      await attach();
+      release();
+      if (!ends) backend.events!.onExit(0);
+      const terminal = app.workspace.terminal(agent.focused)!;
+      await waitFor(() => expect(terminal.getStatus()).toEqual({ kind: "exited", code: 0 }));
+      await settle();
+      expect(tabs().map((tab) => tab.id)).toContain(agent.id);
+      expect(screen(app, agent.focused)).toContain("Allow this command?");
+      expect(terminal.spec).toMatchObject({ kind: "plain-agent", label: "Codex", exited: true });
+      expect(backend.attached).toEqual(["session-1"]);
     },
   );
 
@@ -2358,15 +2400,42 @@ describe("opening a row whose agent has no pane", () => {
     lifecycle.openAgentNotice(key);
     await waitFor(() => expect(backend.attached).toEqual(["session-1"]));
   });
+
+  it.each([0, 1])(
+    "shows the last screen of the agent a notice names, which exited with %i",
+    async (code) => {
+      const { app, agents, backend, lifecycle, toasts } = await paneless();
+      const work = await openedWork(app);
+      const terminal = app.workspace.terminal(work.pane)!;
+      terminal.type("juniper\r");
+      terminal.type(code === 0 ? "exit\r" : `exit ${code}\r`);
+      await waitFor(() => expect(terminal.getStatus()).toMatchObject({ kind: "exited", code }));
+      await waitFor(() => expect(agents.rows().map((row) => row.key)).not.toContainEqual(work.key));
+      expect(app.workspace.activeTab?.id).not.toBe(work.tabId);
+      const starts = agents.starts.length;
+      lifecycle.openAgentNotice(work.key);
+      await waitFor(() => expect(app.workspace.activeTab?.id).toBe(work.tabId));
+      await focusIn(work.pane);
+      expect(screen(app, work.pane)).toContain("juniper");
+      expect(toasts).toEqual([]);
+      expect(backend.attached).toEqual([]);
+      expect(agents.starts).toHaveLength(starts);
+    },
+  );
 });
 
-/** Lists no agent before the returned function runs, as a first list still on its way. */
-function holdFirstList(): () => void {
+/** Lists no agent before the returned function runs, as a first list still on its way. It may fail. */
+function holdFirstList(fails = false): () => void {
   let release!: () => void;
   const held = new Promise<void>((resolve) => (release = resolve));
   const list = fakeAgents.list.bind(fakeAgents);
+  let failing = fails;
   const spy = vi.spyOn(fakeAgents, "list").mockImplementation(async (onEvent) => {
     await held;
+    if (failing) {
+      failing = false;
+      throw new Error("Agent list unavailable");
+    }
     return list(onEvent);
   });
   onTestFinished(() => spy.mockRestore());
@@ -2374,9 +2443,9 @@ function holdFirstList(): () => void {
 }
 
 /** The keyboard in the agent "work", with no agent listed yet. */
-async function beforeFirstList() {
-  const listAgents = holdFirstList();
-  const made = await paneless();
+async function beforeFirstList({ fails, ...options }: SetupOptions & { fails?: boolean } = {}) {
+  const listAgents = holdFirstList(fails);
+  const made = await paneless(options);
   expect(made.app.tabs.openPlainAgent(startRequest, "review", "This computer").ok).toBe(true);
   const review = await agentIn(made.app, made.app.workspace.activeTab!.id);
   const work = await openedWork(made.app);
@@ -2386,7 +2455,94 @@ async function beforeFirstList() {
   return { ...made, listAgents, review, work };
 }
 
+/** The agents are listed at last, after a failure that Retry follows if `fails`. */
+async function listedAtLast(app: Workbench, listAgents: () => void, fails: boolean) {
+  listAgents();
+  if (fails) {
+    await vi.waitUntil(() => app.agentSessions!.getSnapshot().error !== undefined);
+    app.agentSessions!.retry();
+  }
+  await waitFor(() => expect(app.getState().notificationTarget).toBeUndefined());
+  await settle();
+  await settle();
+}
+
+/** Agents with and without a pane, listed by the first list or by Retry after it failed. */
+const WAITING = [
+  ["no pane", "the first list", false],
+  ["a pane", "the first list", false],
+  ["no pane", "Retry", true],
+  ["a pane", "Retry", true],
+] as const;
+
 describe("a notice that arrives before the first list of agents", () => {
+  it.each(WAITING)(
+    "leaves the keys to Needs input opened since, for an agent with %s that %s lists",
+    async (where, _by, fails) => {
+      const { app, listAgents, backend, key, review, work, lifecycle } = await beforeFirstList({
+        fails,
+      });
+      lifecycle.openAgentNotice(where === "no pane" ? key : review.key);
+      await page.getByRole("button", { name: "Checking for input…" }).click();
+      await waitFor(() => expect(shownFlyout()?.contains(document.activeElement)).toBe(true));
+      await listedAtLast(app, listAgents, fails);
+      // The agent is shown behind it.
+      expect(app.workspace.activeTab?.id).not.toBe(work.tabId);
+      expect(shownFlyout()?.contains(document.activeElement)).toBe(true);
+      await userEvent.keyboard("{ArrowDown}{Enter}");
+      await settle();
+      expect([...backend.written, ...window.tauminusSentToHost!]).toEqual([]);
+    },
+  );
+
+  it.each([
+    ["an empty workspace", "open"],
+    ["a workspace that shows none of its tabs", "open"],
+    ["the last session again", "restore"],
+  ] as const)("is dropped once the person opened %s", async (what, action) => {
+    const store = fakeWorkspace();
+    const tab = { title: "", hostId: null, projectId: "home", folder: null };
+    const tree = { kind: "pane", launch: { kind: "local" } } as const;
+    const kept = {
+      tabs:
+        what === "an empty workspace" ? [] : [{ ...tab, id: "a", kind: "terminal", tree } as const],
+      activeTab: null,
+    };
+    const { app, listAgents, backend, key, lifecycle } = await beforeFirstList({ store });
+    const last = fakeWorkspace();
+    if (action === "open") {
+      await store.saveNamed("Other", kept);
+      app.savedWorkspaces.setWorkspaceAction("open");
+    } else {
+      await last.save(kept);
+      last.relaunch();
+      const live = backend.live.splice(0);
+      await app.savedWorkspaces.restoreWorkspace(last, false);
+      backend.live.push(...live);
+    }
+    lifecycle.openAgentNotice(key);
+    const before = app.workspace.activeTab?.id;
+    if (action === "open") {
+      const [other] = await store.listNamed();
+      await app.savedWorkspaces.openNamedWorkspace(other!.id);
+      app.savedWorkspaces.setWorkspaceAction(undefined);
+    } else await app.savedWorkspaces.restoreSession();
+    const shown = app.workspace.activeTab!;
+    expect(shown.id).not.toBe(before);
+    // As the dialog does when it closes.
+    await waitFor(() => {
+      app.finishPick(() => app.focusShownPane());
+      expect(paneView(shown.focused)?.contains(document.activeElement)).toBe(true);
+    });
+    window.tauminusSentToHost = [];
+    await listedAtLast(app, listAgents, false);
+    await userEvent.keyboard("q");
+    await waitFor(() => expect([...backend.written, ...window.tauminusSentToHost!]).toEqual(["q"]));
+    expect(backend.written).toEqual([]);
+    expect(backend.attached).toEqual([]);
+    expect(app.workspace.activeTab?.id).toBe(shown.id);
+  });
+
   it.each(["no pane", "a pane"] as const)(
     "is dropped once the person typed, for an agent with %s",
     async (where) => {
@@ -3216,6 +3372,180 @@ describe("what the person does in a pane while an agent is looked for", () => {
   });
 });
 
+/** A page in a narrow window or, at 390 px, on the phone, with one agent in a pane and one without. */
+async function narrow(width: 390 | 540, waits: boolean, fails = false) {
+  const original = { width: window.innerWidth, height: window.innerHeight };
+  onTestFinished(() => page.viewport(original.width, original.height));
+  if (width === 390) await page.viewport(390, 844);
+  const listAgents = waits ? holdFirstList(fails) : () => {};
+  const made = await paneless({ width });
+  const work = await openedWork(made.app);
+  window.tauminusSentToHost = [];
+  const click = (where: "no pane" | "a pane") =>
+    made.lifecycle.openAgentNotice(where === "no pane" ? made.key : work.key);
+  /** The agent of the notice is shown and takes the next key. */
+  const takesKeys = async (where: "no pane" | "a pane") => {
+    await waitFor(() =>
+      expect(
+        made.app.workspace.terminal(made.app.workspace.activeTab!.focused)?.spec,
+      ).toMatchObject({ key: where === "no pane" ? made.key : work.key }),
+    );
+    await focusIn(made.app.workspace.activeTab!.focused);
+    await userEvent.keyboard("y");
+    const sent = where === "no pane" ? made.backend.written : window.tauminusSentToHost!;
+    await waitFor(() => expect(sent).toEqual(["y"]));
+    expect(made.backend.attached).toEqual(where === "no pane" ? ["session-1"] : []);
+  };
+  return { ...made, work, listAgents, click, takesKeys };
+}
+
+const views = () => page.getByRole("navigation", { name: "Workspace views" });
+const view = (name: string) => views().getByRole("button", { name: new RegExp(`^${name}`, "u") });
+
+describe("a notice clicked behind the navigation", () => {
+  it.each([
+    ["no pane", "at once", false, false],
+    ["a pane", "at once", false, false],
+    ["no pane", "with the first list", true, false],
+    ["a pane", "with the first list", true, false],
+    ["no pane", "with Retry", true, true],
+    ["a pane", "with Retry", true, true],
+  ] as const)(
+    "puts the sidebar sheet away for an agent with %s, %s",
+    async (where, _when, waits, fails) => {
+      const { app, listAgents, click, takesKeys } = await narrow(540, waits, fails);
+      app.windowLayout.setNavSheet(true);
+      const sheet = page.getByRole("dialog", { name: "Sidebar" });
+      await expect.element(sheet).toBeVisible();
+      click(where);
+      if (waits) await listedAtLast(app, listAgents, fails);
+      await takesKeys(where);
+      expect(app.getState().navSheet).toBe(false);
+      await expect.element(sheet).not.toBeInTheDocument();
+    },
+  );
+
+  it.each(["no pane", "a pane"] as const)(
+    "leaves a sidebar sheet opened since the click open, for an agent with %s",
+    async (where) => {
+      const { app, backend, listAgents, click } = await narrow(540, true);
+      click(where);
+      app.windowLayout.setNavSheet(true);
+      const sheet = page.getByRole("dialog", { name: "Sidebar" });
+      await waitFor(() => expect(sheet.query()?.contains(document.activeElement)).toBe(true));
+      await listedAtLast(app, listAgents, false);
+      expect(app.getState().navSheet).toBe(true);
+      expect(sheet.query()?.contains(document.activeElement)).toBe(true);
+      await userEvent.keyboard("y");
+      await settle();
+      expect([...backend.written, ...window.tauminusSentToHost!]).toEqual([]);
+    },
+  );
+
+  it.each(
+    (["Agents", "More", "Hosts", "New tab"] as const).flatMap((from) =>
+      (["no pane", "a pane"] as const).map((where) => [from, where] as const),
+    ),
+  )("goes from the phone's %s to the terminal, for an agent with %s", async (from, where) => {
+    const { app, click, takesKeys } = await narrow(390, false);
+    if (from === "New tab")
+      await page.getByRole("button", { name: "New tab", exact: true }).click();
+    else await view(from).click();
+    await waitFor(() => expect(app.agentActivity.phoneTerminalVisible).toBe(false));
+    click(where);
+    await waitFor(() => expect(app.agentActivity.phoneTerminalVisible).toBe(true));
+    await expect.element(view("Terminal")).toHaveAttribute("aria-current", "page");
+    await takesKeys(where);
+  });
+
+  it.each([
+    ["More", ["More"]],
+    ["Agents", ["More", "Agents"]],
+    ["Hosts", ["Hosts"]],
+  ] as const)("leaves the phone's %s open, gone to since the click", async (shown, visits) => {
+    const { app, listAgents, click } = await narrow(390, true);
+    await view("Agents").click();
+    click("a pane");
+    for (const name of visits) {
+      // oxlint-disable-next-line no-await-in-loop -- one screen after the other
+      await view(name).click();
+    }
+    await listedAtLast(app, listAgents, false);
+    await expect.element(view(shown)).toHaveAttribute("aria-current", "page");
+    expect(app.agentActivity.phoneTerminalVisible).toBe(false);
+  });
+});
+
+/** Of the first list, which comes once the person did something else. */
+async function dropped(
+  { app, listAgents, backend }: Awaited<ReturnType<typeof beforeFirstList>>,
+  tabId: string | undefined,
+) {
+  await listedAtLast(app, listAgents, false);
+  expect(app.workspace.activeTab?.id).toBe(tabId);
+  expect(backend.attached).toEqual([]);
+}
+
+describe("a notice that waits", () => {
+  it("gives way to Start opened since", async () => {
+    const made = await beforeFirstList();
+    const { app, key, lifecycle, work } = made;
+    lifecycle.openAgentNotice(key);
+    app.savedWorkspaces.openStart();
+    await dropped(made, work.tabId);
+    expect(app.start.getSnapshot().open).toBe(true);
+  });
+
+  it("gives way to a project with no tab picked since", async () => {
+    const made = await beforeFirstList();
+    const { app, projects, key, lifecycle } = made;
+    projects.setFolder({ host: null, path: "/srv/bare" });
+    const { added } = await app.projects.add({ host: null, path: "/srv/bare", name: "Bare" });
+    lifecycle.openAgentNotice(key);
+    app.tabs.selectProject(added);
+    await dropped(made, undefined);
+    expect(app.getState().pickedProject).toBe(added.id);
+  });
+
+  it("gives way to Restore session while that still loads", async () => {
+    const made = await beforeFirstList();
+    const { app, backend, key, lifecycle } = made;
+    const last = fakeWorkspace();
+    const tab = { title: "", hostId: null, projectId: "home", folder: null };
+    const tree = { kind: "pane", launch: { kind: "local" } } as const;
+    await last.save({ tabs: [{ ...tab, id: "a", kind: "terminal", tree }], activeTab: "a" });
+    last.relaunch();
+    const live = backend.live.splice(0);
+    await app.savedWorkspaces.restoreWorkspace(last, false);
+    backend.live.push(...live);
+    const shown = app.workspace.activeTab?.id;
+    lifecycle.openAgentNotice(key);
+    const release = backend.hold();
+    const restoring = app.savedWorkspaces.restoreSession();
+    await dropped(made, shown);
+    release();
+    await restoring;
+    await settle();
+    expect(backend.attached).toEqual([]);
+    expect(app.workspace.activeTab?.id).not.toBe(shown);
+    expect(app.workspace.activeTab?.kind).toBe("terminal");
+  });
+
+  it("leaves a screen opened from the phone's More since", async () => {
+    const { app, listAgents, click } = await narrow(390, true);
+    await view("More").click();
+    click("a pane");
+    await page.getByRole("button", { name: "Transfers", exact: true }).click();
+    const heading = page.getByRole("heading", { level: 1, name: "Transfers" });
+    await expect.element(heading).toBeVisible();
+    await listedAtLast(app, listAgents, false);
+    await expect.element(heading).toBeVisible();
+    expect(app.agentActivity.phoneTerminalVisible).toBe(false);
+  });
+});
+
+const openMenu = () => document.querySelector('[role="menu"]');
+
 /** The dialog holds the keyboard, before and after the late session came. */
 async function keepsFocus(dialog: () => Element | null | undefined, release: () => void) {
   await waitFor(() => expect(dialog()?.contains(document.activeElement)).toBe(true));
@@ -3270,6 +3600,48 @@ describe("a dialog opened while an agent is looked for", () => {
     await keepsFocus(shownFlyout, release);
     expect(app.workspace.activeTab?.focused).toBe(taken);
     await expect.element(flyout()).toBeVisible();
+  });
+
+  it.each(["a new tab", "the pane that attached while the list failed"] as const)(
+    "keeps the keys when it is a menu and the session gets %s",
+    async (where) => {
+      const made =
+        where === "the pane that attached while the list failed"
+          ? await restoredAttaching()
+          : { ...(await paneless()), attach: undefined };
+      const { app, agents, backend } = made;
+      agents.openPlain(startRequest);
+      const release = made.attach ? made.release : backend.hold();
+      await codexRow().click();
+      await waitFor(() => expect(backend.lists).toBe(1));
+      await made.attach?.();
+      await rowButton(/^Claude Code\./u).click({ button: "right" });
+      window.tauminusSentToHost = [];
+      await keepsFocus(openMenu, release);
+      expect(app.workspace.activeTab?.kind).toBe("agent");
+      await userEvent.keyboard("{ArrowDown}");
+      expect(openMenu()?.contains(document.activeElement)).toBe(true);
+      await userEvent.keyboard("{Enter}");
+      await settle();
+      expect([...backend.written, ...window.tauminusSentToHost]).toEqual([]);
+      expect(backend.attached).toEqual(["session-1"]);
+    },
+  );
+
+  it("keeps the keys when it is a menu over Start", async () => {
+    const { app, backend, key, lifecycle } = await paneless();
+    app.savedWorkspaces.openStart();
+    const release = backend.hold();
+    lifecycle.openAgentNotice(key);
+    await waitFor(() => expect(backend.lists).toBe(1));
+    await page.getByRole("button", { name: "tauminus", exact: true }).click();
+    await keepsFocus(openMenu, release);
+    await waitFor(() => expect(app.start.getSnapshot().open).toBe(false));
+    await settle();
+    await userEvent.keyboard("{ArrowDown}");
+    expect(openMenu()?.contains(document.activeElement)).toBe(true);
+    expect(backend.attached).toEqual(["session-1"]);
+    expect(backend.written).toEqual([]);
   });
 
   it("keeps the keyboard when it opens once the tab is shown, before the next frame", async () => {

@@ -144,6 +144,7 @@ export class TabController {
       return;
     }
     this.#app.savedWorkspaces.supersede();
+    this.#app.workspace.noteChoice();
     this.#app.savedWorkspaces.noteRecent(project.id);
     // Its strip is empty, so no tab of another project stays shown, or
     // takes the keys meant for the shown one.
@@ -579,6 +580,7 @@ export class TabController {
       fromStrip: !project,
       ...(checkFolder && { worktreeUnavailable: "Checking the saved project folder…" }),
     };
+    this.#app.windowLayout.noteVisit();
     this.#app.setState({
       ...this.#state,
       navSheet: this.#app.windowLayout.isPhone ? false : this.#state.navSheet,
