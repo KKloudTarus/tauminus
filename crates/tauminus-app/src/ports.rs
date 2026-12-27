@@ -2109,6 +2109,11 @@ pub trait OutputTap: Send + Sync + 'static {
     /// OSC 7501 changes from a repaint or pending at agent registration.
     /// Called by the pump, between batches. It must never wait.
     fn reported(&self) {}
+    /// A picture of a screen the app did not have, every part from `Start`
+    /// to `End` in order. `End` comes once the records took the picture's
+    /// reports and before [`Self::reported`] says so. Called by the pump. It
+    /// must never wait.
+    fn repaint(&self, _paint: &Repaint) {}
     /// The session ended, or the tap was taken off.
     fn end(&self);
 }

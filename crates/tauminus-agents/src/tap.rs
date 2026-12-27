@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tauminus_app::pane_status::PaneStatus;
-use tauminus_app::ports::{OutputTap, PaneSignal, ScreenModel};
+use tauminus_app::ports::{OutputTap, PaneSignal, Repaint, ScreenModel};
 use tauminus_domain::agent_status::HostTime;
 use tauminus_domain::osc_status::{MAX_CHANGES, StatusChange};
 use tauminus_domain::{HostRef, TerminalSize};
@@ -142,6 +142,7 @@ impl AgentScreens {
                 lost: false,
                 size,
                 owed: Vec::new(),
+                picture: None,
             }),
             wake: Notify::new(),
         });
@@ -166,6 +167,8 @@ impl AgentScreens {
 enum Message {
     Output(Vec<u8>),
     Resize(TerminalSize),
+    /// The whole screen, as a restore paints it.
+    Picture(Vec<u8>),
 }
 
 /// One message in the queue.
@@ -203,6 +206,9 @@ struct Inlet {
     size: TerminalSize,
     /// Status changes no queued message carries yet.
     owed: Vec<StatusChange>,
+    /// The picture being painted, from its start; `None` past
+    /// [`QUEUE_BYTES`], which counts as lost output.
+    picture: Option<Vec<u8>>,
 }
 
 /// Keeps `changes` for later, behind what `owed` holds. As the records do
@@ -315,7 +321,7 @@ impl PaneTap {
         let gap = std::mem::take(&mut inlet.lost).then_some(inlet.size);
         let message = make();
         // A resize comes between batches, and carries none.
-        let changes = if matches!(message, Message::Output(_)) {
+        let changes = if matches!(message, Message::Output(_) | Message::Picture(_)) {
             owe(&mut inlet.owed, self.status.records().drain());
             std::mem::take(&mut inlet.owed)
         } else {
@@ -340,6 +346,40 @@ impl OutputTap for PaneTap {
     fn resize(&self, size: TerminalSize) {
         lock(&self.shared.inlet).size = size;
         self.offer(0, || Message::Resize(size));
+    }
+
+    /// A picture the screen model takes whole at its end, with the reports
+    /// the records took from it. One that shows nothing new is left out.
+    fn repaint(&self, paint: &Repaint) {
+        let picture = {
+            let mut inlet = lock(&self.shared.inlet);
+            match paint {
+                Repaint::Start { .. } => {
+                    inlet.picture = Some(Vec::new());
+                    return;
+                }
+                Repaint::Rows(_) => return,
+                Repaint::Bytes(bytes) => {
+                    let whole = inlet
+                        .picture
+                        .as_ref()
+                        .is_some_and(|picture| picture.len() + bytes.len() <= QUEUE_BYTES);
+                    match inlet.picture.as_mut() {
+                        Some(picture) if whole => picture.extend_from_slice(bytes),
+                        Some(_) => {
+                            inlet.picture = None;
+                            inlet.lost = true;
+                        }
+                        None => {}
+                    }
+                    return;
+                }
+                Repaint::End { same } => inlet.picture.take().filter(|_| !same),
+            }
+        };
+        if let Some(picture) = picture {
+            self.offer(picture.len(), || Message::Picture(picture));
+        }
     }
 
     /// The changes wait for the queue to empty, behind what was printed
@@ -473,6 +513,13 @@ impl Worker {
                 self.take(&bytes, queued.changes, out);
             }
             Message::Resize(size) => self.pane.resize(size),
+            Message::Picture(bytes) => {
+                self.shared.queued.fetch_sub(bytes.len(), Ordering::Relaxed);
+                let rules = read(&self.book).rules_for(&self.host, &self.agent);
+                let times = (Instant::now(), now());
+                self.pane
+                    .picture(&bytes, queued.changes, times, rules.as_ref(), out);
+            }
         }
     }
 }
