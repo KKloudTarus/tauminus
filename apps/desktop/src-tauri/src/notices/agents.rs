@@ -505,9 +505,7 @@ async fn deliver_observed<R: Runtime>(
             return;
         };
         let notices = app.state::<AgentNotices>();
-        let project = app
-            .state::<Arc<tauminus_app::SessionManager>>()
-            .project(row.session);
+        let project = app.state::<Arc<SessionManager>>().project(row.session);
         let host = pane_host(&app, row.session);
         let key = NoticeKey::Observed(row.session);
         let mut device = notices.lock();
@@ -587,7 +585,7 @@ struct AgentNotification {
     sound: bool,
 }
 
-fn show_native<R: Runtime>(app: &AppHandle<R>, notice: &AgentNotification) {
+fn notice_body<R: Runtime>(app: &AppHandle<R>, notice: &AgentNotification) -> String {
     let host = notice.host.as_ref().map_or_else(
         || "This computer".to_owned(),
         |id| {
@@ -606,7 +604,11 @@ fn show_native<R: Runtime>(app: &AppHandle<R>, notice: &AgentNotification) {
             || "Unassigned".to_owned(),
             |label| label.as_str().to_owned(),
         );
-    let body = agent_body(&host, &project);
+    agent_body(&host, &project)
+}
+
+fn show_native<R: Runtime>(app: &AppHandle<R>, notice: &AgentNotification) {
+    let body = notice_body(app, notice);
     let title = format!("Tauminus - {}", notice.kind.label());
     let native = super::activity::native(app, &title, &body, notice.sound);
     let native = match &notice.target {
@@ -1031,6 +1033,7 @@ pub(crate) mod tests {
         managed: Watcher,
         observed: ObservedWatcher,
         shown: Arc<Mutex<Vec<(NoticeTarget, Notice)>>>,
+        bodies: Arc<Mutex<Vec<String>>>,
         _scratch: crate::ipc_tests::Scratch,
     }
 
@@ -1057,19 +1060,24 @@ pub(crate) mod tests {
             managed: Watcher::default(),
             observed: ObservedWatcher::default(),
             shown: Arc::default(),
+            bodies: Arc::default(),
             _scratch: scratch,
         };
         (desk, runtime)
     }
 
-    fn write(app: &tauri::App<tauri::test::MockRuntime>, id: &str, value: bool) {
+    fn write_in(app: &tauri::App<tauri::test::MockRuntime>, scope: &Scope, id: &str, value: bool) {
         let settings = app.state::<Settings>();
         tauri::async_runtime::block_on(settings.book().unwrap().write(
-            &Scope::App,
+            scope,
             id,
             Value::Bool(value),
         ))
         .unwrap();
+    }
+
+    fn write(app: &tauri::App<tauri::test::MockRuntime>, id: &str, value: bool) {
+        write_in(app, &Scope::App, id, value);
     }
 
     impl Desk {
@@ -1078,12 +1086,18 @@ pub(crate) mod tests {
         ) -> impl FnOnce(&AppHandle<tauri::test::MockRuntime>, &AgentNotification) + Send + 'static
         {
             let shown = Arc::clone(&self.shown);
-            move |_, notice| {
+            let bodies = Arc::clone(&self.bodies);
+            move |app, notice| {
+                bodies.lock().unwrap().push(notice_body(app, notice));
                 shown
                     .lock()
                     .unwrap()
                     .push((notice.target.clone(), notice.kind));
             }
+        }
+
+        fn bodies(&self) -> Vec<String> {
+            std::mem::take(&mut *self.bodies.lock().unwrap())
         }
 
         /// Gives both watchers every change waiting for them.
@@ -1538,7 +1552,7 @@ pub(crate) mod tests {
                     fn terminate(&self) {}
                 }
 
-                let sessions = desk.app.state::<Arc<tauminus_app::SessionManager>>();
+                let sessions = desk.app.state::<Arc<SessionManager>>();
                 let id = SessionId::new(session);
                 let (input, receiver) = tokio::sync::mpsc::channel(1);
                 let (sender, events) = tokio::sync::mpsc::channel(1);
@@ -1669,6 +1683,136 @@ pub(crate) mod tests {
                 told.extend(desk.after(100).await);
             }
             assert_eq!(told.len(), 1, "{told:?}");
+        });
+    }
+
+    fn ssh_terminals(
+        app: &tauri::App<tauri::test::MockRuntime>,
+        hosts: [(u128, &HostId); 2],
+    ) -> impl Sized + use<> {
+        use tauminus_app::ports::{TerminalStream, Terminator};
+        use tauminus_domain::{SessionKind, SessionMeta};
+
+        struct Shell;
+        impl Terminator for Shell {
+            fn terminate(&self) {}
+        }
+
+        let sessions = app.state::<Arc<SessionManager>>();
+        hosts.map(|(raw, host)| {
+            let id = SessionId::new(raw);
+            let (input, receiver) = tokio::sync::mpsc::channel(1);
+            let (sender, events) = tokio::sync::mpsc::channel(1);
+            sessions.attach_kept(
+                sessions.reserve_as(id).unwrap(),
+                TerminalStream {
+                    input,
+                    events,
+                    terminator: Box::new(Shell),
+                },
+                SessionMeta {
+                    opened_from: Some(host.clone()),
+                    ..SessionMeta::of(SessionKind::Ssh)
+                },
+                None,
+            );
+            (sender, receiver)
+        })
+    }
+
+    #[test]
+    fn a_followed_agent_on_a_saved_host_uses_that_hosts_name_and_settings() {
+        use tauminus_domain::{Host, HostName, Label};
+
+        let (mut desk, runtime) = desk("notice-followed-saved-host");
+        let prod = HostId::parse("prod").unwrap();
+        let staging = HostId::parse("staging").unwrap();
+        tauri::async_runtime::block_on(desk.app.state::<Hosts>().book().unwrap().edit(
+            |inventory| {
+                inventory.put_host(Host::new(
+                    prod.clone(),
+                    Label::parse("Production").unwrap(),
+                    HostName::parse("prod.example").unwrap(),
+                ))?;
+                inventory.put_host(Host::new(
+                    staging.clone(),
+                    Label::parse("Staging").unwrap(),
+                    HostName::parse("staging.example").unwrap(),
+                ))
+            },
+        ))
+        .unwrap();
+        write_in(
+            &desk.app,
+            &Scope::Host(staging.clone()),
+            "notify.input",
+            false,
+        );
+        write_in(
+            &desk.app,
+            &Scope::Host(prod.clone()),
+            "notify.completed",
+            false,
+        );
+
+        let hub = Arc::clone(&desk.producer.hub);
+        runtime.block_on(async {
+            let _terminals = ssh_terminals(&desk.app, [(1, &prod), (2, &staging)]);
+            let claim = |raw: u128, host: &HostId| {
+                let binding = PaneBinding {
+                    host: HostRef::Saved(host.clone()),
+                    instance: ConnectionInstance::LOCAL,
+                    session: SessionId::new(raw),
+                    pane: None,
+                };
+                hub.claim_reports(binding, false).unwrap()
+            };
+            let mut prod_gen = claim(1, &prod);
+            let mut staging_gen = claim(2, &staging);
+            let report = |session: u128,
+                          generation: RunGeneration,
+                          seq: u64,
+                          state: StatusState| {
+                let report = StatusReport {
+                    state,
+                    question: None,
+                    app: Some("codex".to_owned()),
+                    id: None,
+                };
+                let stamp = Stamp {
+                    seq,
+                    at: HostTime(seq),
+                };
+                hub.batch(|b| {
+                    b.followed_report(SessionId::new(session), generation, &report, stamp, false)
+                        .unwrap()
+                })
+            };
+            let target = |raw: u128| {
+                let row = hub
+                    .snapshot()
+                    .rows
+                    .into_iter()
+                    .find(|row| row.session == SessionId::new(raw))
+                    .unwrap();
+                NoticeTarget::Observed(ObservedRunView::from(&row))
+            };
+
+            // Staging has notify.input off; Production still notifies and names itself.
+            prod_gen = report(1, prod_gen, 1, StatusState::Blocked(None));
+            staging_gen = report(2, staging_gen, 1, StatusState::Blocked(None));
+            assert_eq!(desk.after(10).await, [(target(1), Notice::NeedsInput)]);
+            assert_eq!(desk.bodies(), ["Production / Unassigned"]);
+
+            // Past the cooldown, Production has notify.completed off; Staging still notifies.
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            prod_gen = report(1, prod_gen, 2, StatusState::Working);
+            staging_gen = report(2, staging_gen, 2, StatusState::Working);
+            desk.pump().await;
+            report(1, prod_gen, 3, StatusState::Done);
+            report(2, staging_gen, 3, StatusState::Done);
+            assert_eq!(desk.after(2_000).await, [(target(2), Notice::Completed)]);
+            assert_eq!(desk.bodies(), ["Staging / Unassigned"]);
         });
     }
 
