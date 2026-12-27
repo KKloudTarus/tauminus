@@ -1896,6 +1896,12 @@ mod tests {
                             break;
                         }
                         Ok(_) => tokio::task::yield_now().await,
+                        // It ended between the open and the read.
+                        Err(e)
+                            if e.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) =>
+                        {
+                            break;
+                        }
                         Err(e) => panic!("reading the fixture child: {e}"),
                     }
                 }
