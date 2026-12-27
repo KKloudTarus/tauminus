@@ -92,8 +92,10 @@ other agents and to talk to them; `tauminus guide` lists its commands. Install
 it once in **Settings ?+' Agents & sessions ?+' Command line**. On Windows this adds
 a folder of Tauminus to your user `Path`, so open a new terminal afterwards. On
 macOS and Linux it links `~/.local/bin/tauminus`, which your shell must have on
-its `PATH`. **Remove** takes away only what Install added. A file or link of
-another program in that place is left as it is.
+its `PATH`. **Remove** takes away only what Install added. The command is a copy
+in a `bin` folder of Tauminus's data. If a `tauminus` that Tauminus did not write
+is there, or another program's file or link is at `~/.local/bin/tauminus`,
+Install refuses and never replaces it. Move it and try again.
 
 A host needs no extra software for terminals. Without the guard helper on the
 host, an SSH terminal or remote agent ends with its connection. With it, most of

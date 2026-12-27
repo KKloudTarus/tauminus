@@ -311,6 +311,7 @@ pub(super) mod tests {
     pub(crate) struct Memory {
         pub(crate) value: Mutex<Option<Stored>>,
         pub(crate) unreadable: Mutex<bool>,
+        pub(crate) unwritable: Mutex<bool>,
         pub(crate) writes: Mutex<u32>,
         pub(crate) told: Mutex<u32>,
     }
@@ -324,6 +325,9 @@ pub(super) mod tests {
         }
 
         fn write(&self, value: &Stored) -> Result<(), String> {
+            if *self.unwritable.lock().unwrap() {
+                return Err("cannot write".into());
+            }
             *self.writes.lock().unwrap() += 1;
             *self.value.lock().unwrap() = Some(value.clone());
             Ok(())

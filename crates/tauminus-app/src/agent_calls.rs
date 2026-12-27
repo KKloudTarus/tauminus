@@ -61,6 +61,9 @@ pub const WAIT_LIMIT: Duration = Duration::from_secs(50);
 /// The most of a limits file that is read.
 const MAX_LIMITS_BYTES: u64 = 64 * 1024;
 
+/// Reported when a headless worker has no conversation reference to resume.
+const NO_CONVERSATION: &str = "This CLI cannot go on with its conversation.";
+
 /// The checkout a start asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Worktree {
@@ -478,35 +481,51 @@ impl Book {
             .collect()
     }
 
-    /// `full` as it is printed among the ids in use.
-    fn shown(&self, full: &str) -> String {
-        let shells: Vec<String> = self.shells().into_iter().map(SessionId::hex).collect();
-        let tokens = self.agents.values().map(|entry| entry.node.token.as_str());
-        shown_id(full, tokens.chain(shells.iter().map(String::as_str))).to_owned()
+    /// Every id `caller` can see: kept agents (with their tokens) and plain
+    /// terminals that opened one, plus `caller` itself when it is a plain
+    /// terminal.
+    fn visible_ids(&self, caller: Option<SessionId>) -> Vec<(String, Option<LaunchToken>)> {
+        let mut shells = self.shells();
+        if let Some(caller) = caller
+            && !self.agents.contains_key(&caller)
+        {
+            shells.insert(caller);
+        }
+        let agents = self
+            .agents
+            .values()
+            .filter(|entry| entry.kept)
+            .map(|entry| {
+                (
+                    entry.node.token.as_str().to_owned(),
+                    Some(entry.node.token.clone()),
+                )
+            });
+        let shells = shells.into_iter().map(|session| (session.hex(), None));
+        agents.chain(shells).collect()
     }
 
-    /// The printed id of what runs in `session`.
-    fn name(&self, session: SessionId) -> String {
+    /// `full` as `caller` sees it printed among the ids in use.
+    fn shown(&self, full: &str, caller: Option<SessionId>) -> String {
+        let visible = self.visible_ids(caller);
+        shown_id(full, visible.iter().map(|(id, _)| id.as_str())).to_owned()
+    }
+
+    /// The printed id of what runs in `session`, as `caller` sees it.
+    fn name(&self, session: SessionId, caller: Option<SessionId>) -> String {
         match self.agents.get(&session) {
-            Some(entry) => self.shown(entry.node.token.as_str()),
-            None => self.shown(&session.hex()),
+            Some(entry) => self.shown(entry.node.token.as_str(), caller),
+            None => self.shown(&session.hex(), caller),
         }
     }
 
     /// What `query` names: an agent, or `None` for a plain terminal.
     fn target(&self, query: &str, caller: SessionId) -> Result<Option<LaunchToken>, CallError> {
-        let mut shells = self.shells();
-        if !self.agents.contains_key(&caller) {
-            shells.insert(caller);
-        }
-        let shells: Vec<String> = shells.into_iter().map(SessionId::hex).collect();
-        let agents = self
-            .agents
-            .values()
-            .filter(|entry| entry.kept)
-            .map(|entry| (entry.node.token.as_str(), Some(entry.node.token.clone())));
-        let shells = shells.iter().map(|hex| (hex.as_str(), None));
-        Ok(find_id(query, agents.chain(shells))?)
+        let visible = self.visible_ids(Some(caller));
+        let ids = visible
+            .iter()
+            .map(|(id, token)| (id.as_str(), token.clone()));
+        Ok(find_id(query, ids)?)
     }
 
     fn agent(&self, query: &str, caller: SessionId) -> Result<&Entry, CallError> {
@@ -514,8 +533,8 @@ impl Book {
         self.find(&token).ok_or(CallError::NotFound)
     }
 
-    fn status(&self, entry: &Entry, now: u64) -> Status {
-        let id = self.shown(entry.node.token.as_str());
+    fn status(&self, entry: &Entry, now: u64, caller: Option<SessionId>) -> Status {
+        let id = self.shown(entry.node.token.as_str(), caller);
         let settled = matches!(entry.node.state, CallState::Idle | CallState::Ended);
         let report = entry.node.last_stop.as_ref().filter(|_| settled);
         Status {
@@ -598,11 +617,14 @@ impl AgentCalls {
         Ok(entries
             .into_iter()
             .map(|entry| Listed {
-                id: book.shown(entry.node.token.as_str()),
+                id: book.shown(entry.node.token.as_str(), Some(caller)),
                 cli: entry.node.cli.command().unwrap_or(entry.node.cli.id()),
                 state: entry.node.state,
                 elapsed: entry.node.elapsed_ms(now).map(elapsed_text),
-                parent: entry.node.parent.map(|parent| book.name(parent)),
+                parent: entry
+                    .node
+                    .parent
+                    .map(|parent| book.name(parent, Some(caller))),
             })
             .collect())
     }
@@ -636,9 +658,9 @@ impl AgentCalls {
             .find(|cli| cli.command() == Some(request.cli.as_str()))
             .ok_or_else(unavailable)?;
         // The limits are the root's: its host and launch folder.
-        let (host, root) = match self.lock().agents.get(&caller) {
-            Some(entry) => (entry.node.host.clone(), entry.root.clone()),
-            None => (terminal.host, terminal.folder),
+        let (host, root, caller_was_agent) = match self.lock().agents.get(&caller) {
+            Some(entry) => (entry.node.host.clone(), entry.root.clone(), true),
+            None => (terminal.host, terminal.folder, false),
         };
         let clis = self.worker_clis(&host).await?;
         let offered = clis.iter().any(|worker| {
@@ -664,7 +686,12 @@ impl AgentCalls {
         let intro = intro::intro(&clis);
         let (id, run) = {
             let mut book = self.lock();
-            let depth = book.agents.get(&caller).map_or(0, |entry| entry.depth);
+            self.caller(caller)?;
+            let depth = match (caller_was_agent, book.agents.get(&caller)) {
+                (_, Some(entry)) if !entry.ended() => entry.depth,
+                (_, Some(_)) | (true, None) => return Err(CallError::NotInSession),
+                (false, None) => 0,
+            };
             let running = book
                 .agents
                 .values()
@@ -677,7 +704,7 @@ impl AgentCalls {
                 folder: request.folder.clone(),
                 args: request.args,
                 intro: intro.clone(),
-                task: marked(&book.name(caller), &request.task),
+                task: marked(&book.name(caller, Some(caller)), &request.task),
                 resume: None,
                 headless: request.headless,
                 adapter: Arc::clone(&adapter),
@@ -697,7 +724,7 @@ impl AgentCalls {
             entry.root = root;
             self.write(LinkWrite::Put(entry.link()));
             book.insert(entry);
-            (book.shown(token.as_str()), run)
+            (book.shown(token.as_str(), Some(caller)), run)
         };
         let calls = self.clone();
         tokio::spawn(async move {
@@ -722,7 +749,11 @@ impl AgentCalls {
             let (watch, named) = if let Some(id) = id {
                 let entry = book.agent(id, caller)?;
                 if !entry.node.state.is_busy() {
-                    return Ok(Waited::Changed(book.status(entry, self.now())));
+                    return Ok(Waited::Changed(book.status(
+                        entry,
+                        self.now(),
+                        Some(caller),
+                    )));
                 }
                 let token = entry.node.token.clone();
                 (HashSet::from([token.clone()]), Some(token))
@@ -763,7 +794,7 @@ impl AgentCalls {
         let book = self.lock();
         let entry = named.and_then(|token| book.find(&token));
         Ok(Waited::StillRunning(
-            entry.map(|entry| book.status(entry, now)),
+            entry.map(|entry| book.status(entry, now, Some(caller))),
         ))
     }
 
@@ -813,7 +844,7 @@ impl AgentCalls {
             let token = book.target(id, caller)?.ok_or_else(|| {
                 CallError::CannotReceive("A plain terminal cannot receive messages.".into())
             })?;
-            (token, marked(&book.name(caller), text))
+            (token, marked(&book.name(caller, Some(caller)), text))
         };
         self.post(&token, text).await
     }
@@ -1155,38 +1186,50 @@ impl AgentCalls {
     /// Completes the waits on a node that is no longer busy, and owes its
     /// opener the report of a stop or an end.
     fn settle(&self, book: &mut Book, session: SessionId, change: Change) -> Option<Arc<Debt>> {
-        let entry = book.agents.get(&session)?;
-        if entry.node.state.is_busy() {
-            return None;
-        }
-        let token = entry.node.token.clone();
-        let parent = entry.node.parent;
-        let status = book.status(entry, self.now());
-        let report = entry.node.last_stop.as_ref();
-        let report = report.filter(|_| matches!(change, Change::Stopped | Change::Ended));
-        let opener = parent.and_then(|parent| book.agents.get(&parent));
-        let debt = opener
-            .filter(|opener| !opener.ended())
-            .zip(report)
-            .map(|(opener, report)| {
-                Arc::new(Debt {
-                    calls: self.clone(),
-                    opener: opener.node.token.clone(),
-                    text: report.message(&status.id),
-                    paid: AtomicBool::new(false),
-                })
-            });
+        let (token, parent, debt) = book.agents.get(&session).and_then(|entry| {
+            if entry.node.state.is_busy() {
+                return None;
+            }
+            let token = entry.node.token.clone();
+            let parent = entry.node.parent;
+            let report = entry
+                .node
+                .last_stop
+                .as_ref()
+                .filter(|_| matches!(change, Change::Stopped | Change::Ended));
+            let opener = parent.and_then(|parent| book.agents.get(&parent));
+            let debt =
+                opener
+                    .filter(|opener| !opener.ended())
+                    .zip(report)
+                    .map(|(opener, report)| {
+                        let id = book.shown(token.as_str(), parent);
+                        Arc::new(Debt {
+                            calls: self.clone(),
+                            opener: opener.node.token.clone(),
+                            text: report.message(&id),
+                            paid: AtomicBool::new(false),
+                        })
+                    });
+            Some((token, parent, debt))
+        })?;
+        let now = self.now();
         let woken: Vec<u64> = book
             .waits
             .iter()
             .filter(|(_, wait)| wait.watch.contains(&token))
             .map(|(key, _)| *key)
             .collect();
-        for key in woken {
-            if let Some(wait) = book.waits.remove(&key) {
+        let waits: Vec<Waiting> = woken
+            .into_iter()
+            .filter_map(|key| book.waits.remove(&key))
+            .collect();
+        if let Some(entry) = book.agents.get(&session) {
+            for wait in waits {
                 let own = Some(wait.caller) == parent;
+                let status = book.status(entry, now, Some(wait.caller));
                 let _ = wait.done.send(Woken {
-                    status: status.clone(),
+                    status,
                     debt: debt.clone().filter(|_| own),
                 });
             }
@@ -1303,16 +1346,19 @@ impl AgentCalls {
                 entry.node.held.push(text);
                 return Ok(Sent::Held);
             } else if entry.node.conversation.is_none() {
-                return Err(CallError::CannotReceive(
-                    "This CLI cannot go on with its conversation.".into(),
-                ));
+                return Err(CallError::CannotReceive(NO_CONVERSATION.into()));
             } else {
                 entry.resuming = true;
                 None
             }
         };
         let Some((adapter, order)) = channel else {
-            self.resume(token, text, false).await?;
+            // Once accepted, the resume finishes even if the client disconnects.
+            let calls = self.clone();
+            let token = token.clone();
+            let task = tokio::spawn(async move { calls.resume(&token, text, false).await });
+            task.await
+                .map_err(|error| CallError::Failed(error.to_string()))??;
             return Ok(Sent::Delivered);
         };
         let _order = order.lock().await;
@@ -1352,23 +1398,36 @@ impl AgentCalls {
     /// `resuming`. `held` texts were already accepted, so a run that does not
     /// start is their turn's error.
     async fn resume(&self, token: &LaunchToken, text: String, held: bool) -> Result<(), CallError> {
+        let conversation = {
+            let mut book = self.lock();
+            let entry = book.find_mut(token).ok_or(CallError::NotRunning)?;
+            if entry.ended() {
+                entry.resuming = false;
+                return Err(CallError::NotRunning);
+            }
+            let Some(conversation) = entry.node.conversation.clone() else {
+                let debt =
+                    self.abort_resume(&mut book, token, held, NO_CONVERSATION.to_owned(), None);
+                drop(book);
+                drop(debt);
+                return Err(CallError::CannotReceive(NO_CONVERSATION.into()));
+            };
+            conversation
+        };
         let reserved = self.shared.launcher.reserve(Some(token));
         let (slot, run, before) = {
             let mut book = self.lock();
             let entry = book.find_mut(token).ok_or(CallError::NotRunning)?;
             if entry.ended() {
+                entry.resuming = false;
                 return Err(CallError::NotRunning);
             }
             let slot = match reserved {
                 Ok(slot) => slot,
                 Err(cause) => {
-                    entry.resuming = false;
-                    let session = entry.node.session;
-                    if held {
-                        let debt = self.fail_turn(&mut book, session, cause.clone());
-                        drop(book);
-                        drop(debt);
-                    }
+                    let debt = self.abort_resume(&mut book, token, held, cause.clone(), None);
+                    drop(book);
+                    drop(debt);
                     return Err(CallError::Failed(cause));
                 }
             };
@@ -1380,7 +1439,7 @@ impl AgentCalls {
                 args: Vec::new(),
                 intro: entry.intro.clone(),
                 task: text,
-                resume: before.conversation.clone(),
+                resume: Some(conversation),
                 headless: true,
                 adapter: Arc::clone(&entry.adapter),
             };
@@ -1394,34 +1453,64 @@ impl AgentCalls {
             let Some(entry) = book.find_mut(token) else {
                 return Ok(());
             };
-            entry.resuming = false;
             match opened {
-                Ok(()) => (None, Ok(())),
+                Ok(()) => {
+                    entry.resuming = false;
+                    (None, Ok(()))
+                }
                 Err(unopened) if !entry.ended() => {
-                    // Closed while the run was starting: nothing else ends it now.
-                    let closing = entry.closing.take();
-                    let promised = held || !entry.node.held.is_empty();
-                    entry.node.restore_turn(&before);
-                    entry.node.held.clear();
-                    self.rekey(&mut book, session, before.session);
                     let (error, cause): (fn(String) -> CallError, String) = match unopened {
                         Unopened::Adapter(cause) => (CallError::CannotReceive, cause),
                         Unopened::Terminal(cause) => (CallError::Failed, cause),
                     };
-                    let debt = if let Some(reason) = closing {
-                        self.apply(&mut book, before.session, AgentEvent::Ended(reason))
-                    } else if promised {
-                        self.fail_turn(&mut book, before.session, cause.clone())
-                    } else {
-                        None
-                    };
+                    let debt = self.abort_resume(
+                        &mut book,
+                        token,
+                        held,
+                        cause.clone(),
+                        Some((session, &before)),
+                    );
                     (debt, Err(error(cause)))
                 }
-                Err(unopened) => (None, Err(CallError::Failed(unopened.cause()))),
+                Err(unopened) => {
+                    entry.resuming = false;
+                    (None, Err(CallError::Failed(unopened.cause())))
+                }
             }
         };
         drop(debt);
         result
+    }
+
+    /// Undoes a headless resume that could not start, waking waits and telling
+    /// the opener when an accepted message or pending close requires it.
+    fn abort_resume(
+        &self,
+        book: &mut Book,
+        token: &LaunchToken,
+        held: bool,
+        cause: String,
+        rekeyed: Option<(SessionId, &AgentNode)>,
+    ) -> Option<Arc<Debt>> {
+        let entry = book.find_mut(token)?;
+        entry.resuming = false;
+        let closing = entry.closing.take();
+        let promised = held || !entry.node.held.is_empty();
+        entry.node.held.clear();
+        let session = if let Some((from, before)) = rekeyed {
+            entry.node.restore_turn(before);
+            self.rekey(book, from, before.session);
+            before.session
+        } else {
+            entry.node.session
+        };
+        if let Some(reason) = closing {
+            self.apply(book, session, AgentEvent::Ended(reason))
+        } else if promised {
+            self.fail_turn(book, session, cause)
+        } else {
+            self.settle(book, session, Change::Updated)
+        }
     }
 
     /// Reports a turn that could not start.

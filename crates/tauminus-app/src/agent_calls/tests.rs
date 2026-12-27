@@ -1990,6 +1990,169 @@ async fn ids_are_long_only_where_two_start_the_same() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_plain_caller_shares_collision_checks_between_ls_and_wait() {
+    let world = world();
+    let root = world.root(0).await;
+    let plain = SessionId::new(u128::from(0xe0e0_e0e0_u32) << 96);
+    world.terminals.run(plain);
+    let full = "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0";
+
+    let rows = world.calls.ls(plain).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, full);
+    assert_eq!(
+        world.calls.wait(plain, Some("e0e0e0e0")).await,
+        Err(CallError::Ambiguous)
+    );
+    let status = changed(world.calls.wait(plain, Some(&rows[0].id)).await.unwrap());
+    assert_eq!((status.id.as_str(), status.state), (full, CallState::Idle));
+
+    world.hook(root, "UserPromptSubmit", json!({})).await;
+    let wait = world.waiting(plain, Some(&rows[0].id)).await;
+    world
+        .hook(root, "Stop", json!({"last_assistant_message": "ok"}))
+        .await;
+    let status = changed(wait.await.unwrap().unwrap());
+    assert_eq!((status.id.as_str(), status.state), (full, CallState::Idle));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pruned_caller_is_refused_and_never_becomes_depth_zero() {
+    let world = world();
+    world.limits("max_depth: 1\n");
+    let root = world.root(0).await;
+    let child = world.start(root, "x").await;
+    let child_session = world.session(&child);
+    assert_eq!(world.launches().len(), 1);
+
+    world.files.gate.close();
+    let calls = world.calls.clone();
+    let start = tokio::spawn(async move {
+        calls
+            .start(child_session, request("codex", false, "y"))
+            .await
+    });
+    world.files.gate.holds(1).await;
+    world.exits(&child, 0).await;
+    lock(&world.terminals.live).remove(&root);
+    world.calls.session_ended(root, Some(0), None);
+    settle().await;
+    world.files.gate.release(1);
+
+    assert_eq!(start.await.unwrap(), Err(CallError::NotInSession));
+    settle().await;
+    assert_eq!(world.launches().len(), 1);
+
+    // A plain shell that never had a row can still start a worker.
+    let shell = world.shell();
+    world.files.gate.release(1);
+    let from_shell = world.start(shell, "from shell").await;
+    assert_eq!(world.launches().len(), 2);
+    assert_eq!(world.state(shell, &from_shell).await, CallState::Opening);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_message_without_a_conversation_reports_an_error_and_does_not_relaunch() {
+    let world = world();
+    let root = world.root(0).await;
+    let id = world.headless(root, "x").await;
+    assert_eq!(
+        world.calls.send(root, &id, "follow up").await,
+        Ok(Sent::Held)
+    );
+    world.exits(&id, 1).await;
+
+    assert_eq!(world.launches().len(), 1);
+    assert_eq!(world.state(root, &id).await, CallState::Idle);
+    assert_eq!(
+        world.delivered(),
+        [
+            (0, format!("[tauminus from {id}]\nerror: exit code 1")),
+            (0, format!("[tauminus from {id}]\nerror: {NO_CONVERSATION}")),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_idle_send_does_not_leave_a_headless_worker_stuck_resuming() {
+    for fail_launch in [false, true] {
+        let world = world();
+        let shell = world.shell();
+        let id = world.headless(shell, "x").await;
+        world.works(&id).await;
+        world.exits(&id, 0).await;
+
+        world.adapters.launch_gate.close();
+        if fail_launch {
+            *lock(&world.adapters.launch_error) = Some("boom".into());
+        }
+        let calls = world.calls.clone();
+        let target = id.clone();
+        let send = tokio::spawn(async move { calls.send(shell, &target, "first").await });
+        world.adapters.launch_gate.holds(1).await;
+        send.abort();
+        settle().await;
+        world.adapters.launch_gate.release(10);
+        settle().await;
+
+        if fail_launch {
+            assert_eq!(world.state(shell, &id).await, CallState::Idle);
+            *lock(&world.adapters.launch_error) = None;
+        } else {
+            assert_eq!(world.launches().len(), 2);
+            assert_eq!(world.state(shell, &id).await, CallState::Working);
+            world.exits(&id, 0).await;
+        }
+
+        assert_eq!(
+            world.calls.send(shell, &id, "retry").await,
+            Ok(Sent::Delivered)
+        );
+        world.exits(&id, 0).await;
+        assert_eq!(world.calls.stop(shell, &id).await, Ok(()));
+        assert_eq!(world.state(shell, &id).await, CallState::Ended);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_headless_resume_wakes_waits_without_repeating_the_last_report() {
+    let world = world();
+    let root = world.root(0).await;
+    let id = world.headless(root, "x").await;
+    world.works(&id).await;
+    world.stops(&id, "GOLD").await;
+    world.exits(&id, 0).await;
+    let first_report = (0, format!("[tauminus from {id}]\nfinished\nGOLD"));
+    assert_eq!(world.delivered(), std::slice::from_ref(&first_report));
+
+    world.launcher.open_gate.close();
+    *lock(&world.launcher.open_error) = Some("boom".into());
+    let calls = world.calls.clone();
+    let target = id.clone();
+    let send = tokio::spawn(async move { calls.send(root, &target, "again").await });
+    world.launcher.open_gate.holds(1).await;
+
+    let named = world.waiting(root, Some(&id)).await;
+    let direct = world.waiting(root, None).await;
+    assert!(!named.is_finished());
+    assert!(!direct.is_finished());
+
+    world.launcher.open_gate.release(1);
+    assert_eq!(send.await.unwrap().unwrap_err().code(), "failed");
+    settle().await;
+    assert!(named.is_finished());
+    assert!(direct.is_finished());
+    for wait in [named, direct] {
+        let status = changed(wait.await.unwrap().unwrap());
+        assert_eq!(status.id, id);
+        assert_eq!(status.state, CallState::Idle);
+        assert_eq!(report(&status), ("finished", Some("GOLD"), None));
+    }
+    assert_eq!(world.calls.registered_waits(), 0);
+    assert_eq!(world.delivered(), [first_report]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn no_content_reaches_the_store_or_a_debug_form() {
     let world = world();
     let root = world.root(0).await;

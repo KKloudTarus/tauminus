@@ -12,7 +12,8 @@ and this project adheres to
 
 - The `tauminus` command for agents. Install it on your `PATH` in **Settings ?+'
   Agents & sessions ?+' Command line**; every terminal on this computer is told how
-  to reach Tauminus with it
+  to reach Tauminus with it. A `tauminus` file or link that Tauminus did not
+  make, where Install would put its own, is refused and never replaced
   ([#1187](https://github.com/KKloudTarus/tauminus/issues/1187)).
 - Terminals and agents go on when Tauminus quits, crashes or updates, on macOS
   and Linux ([ADR 0053](docs/adr/0053-session-holders.md)). They come back in
