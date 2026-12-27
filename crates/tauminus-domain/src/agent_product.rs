@@ -704,8 +704,9 @@ static CATALOG: [Profile; 18] = [
             node("node_modules/@anthropic-ai/claude-code/cli.js"),
             native("node_modules/@anthropic-ai/claude-code/bin/claude.exe"),
             native(".local/share/claude/versions/{version}"),
-            // The Linux x64 package's binary (`npm pack`, 2.1.355).
+            // The Linux packages' binary (`npm pack`; x64 2.1.355, ARM 2.1.358).
             native("node_modules/@anthropic-ai/claude-code-linux-x64/claude"),
+            native("node_modules/@anthropic-ai/claude-code-linux-arm64/claude"),
             // The macOS packages' binary (`npm pack`, 2.1.358).
             native("node_modules/@anthropic-ai/claude-code-darwin-arm64/claude"),
             native("node_modules/@anthropic-ai/claude-code-darwin-x64/claude"),
@@ -761,9 +762,12 @@ static CATALOG: [Profile; 18] = [
             native(".codex/packages/standalone/releases/{release}/bin/codex"),
             native(".codex/packages/standalone/releases/{release}/bin/codex.exe"),
             native(".codex/packages/standalone/releases/{release}/codex.exe"),
-            // The Linux x64 package's binary (`npm pack`, 0.154.0).
+            // The Linux packages' binary (`npm pack` and `npm install`, 0.154.0).
             native(
                 "node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex",
+            ),
+            native(
+                "node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex",
             ),
             // The macOS packages' binary (`npm pack`, 0.180.0).
             native("node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex"),
@@ -986,8 +990,9 @@ static CATALOG: [Profile; 18] = [
             node("node_modules/@github/copilot/index.js"),
             // The binary `npm-loader.js` starts on Windows x64 (1.0.129).
             native("node_modules/@github/copilot-win32-x64/copilot.exe"),
-            // And on Linux x64 (1.0.129).
+            // And on Linux with glibc (1.0.129).
             native("node_modules/@github/copilot-linux-x64/copilot"),
+            native("node_modules/@github/copilot-linux-arm64/copilot"),
             // And on macOS (1.0.129).
             native("node_modules/@github/copilot-darwin-arm64/copilot"),
             native("node_modules/@github/copilot-darwin-x64/copilot"),
@@ -1132,10 +1137,13 @@ static CATALOG: [Profile; 18] = [
             node("node_modules/cline/bin/cline"),
             // The binary the script starts on Windows x64 (3.0.77).
             native("node_modules/@cline/cli-windows-x64/bin/cline.exe"),
-            // On Linux x64 npm links `cline` to it directly (3.0.77).
+            // On Linux x64 npm links `cline` to it directly (3.0.77). The ARM
+            // package has the same layout.
             native("node_modules/@cline/cli-linux-x64/bin/cline"),
-            // On macOS the script starts a hidden copy beside it (3.0.77),
-            // or the platform package's binary where npm made none.
+            native("node_modules/@cline/cli-linux-arm64/bin/cline"),
+            // On macOS and Linux ARM the script starts the copy its install step
+            // made beside it (3.0.77), or the platform package's binary where npm
+            // made none.
             native("node_modules/cline/bin/.cline"),
             native("node_modules/@cline/cli-darwin-arm64/bin/cline"),
             native("node_modules/@cline/cli-darwin-x64/bin/cline"),
