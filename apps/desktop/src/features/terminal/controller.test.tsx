@@ -3264,7 +3264,11 @@ describe("saved panes with a host link", () => {
         }),
       )
       .toBeVisible();
+    const again = view.getByRole("button", { name: "Reconnect host" });
+    await expect.element(again).toBeVisible();
     publish?.(linkStatus({ kind: "connected" }));
+    // The host is up: connecting once more would bring nothing back.
+    await expect.element(again).not.toBeInTheDocument();
     globalThis.dispatchEvent(new Event("online"));
     expect(sessions.opened).toHaveLength(1);
     expect(sessions.session.write.mock.calls).toEqual([["before\r"]]);

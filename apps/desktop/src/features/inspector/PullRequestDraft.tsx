@@ -97,6 +97,7 @@ export function PullRequestDraft({
                 {(control) => (
                   <Textarea
                     {...control}
+                    spellCheck
                     value={text}
                     rows={8}
                     onChange={(e) => change({ text: e.target.value })}

@@ -32,7 +32,12 @@ export function TaskCommitDraft({ read }: { read: () => Promise<GitStatusView> }
         <>
           <Field label="Task commit message">
             {(control) => (
-              <Textarea {...control} value={draft} onChange={(e) => setDraft(e.target.value)} />
+              <Textarea
+                {...control}
+                spellCheck
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+              />
             )}
           </Field>
           <Button onClick={() => setDraft(undefined)}>Discard commit draft</Button>

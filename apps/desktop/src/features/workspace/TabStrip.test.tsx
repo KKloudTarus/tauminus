@@ -1425,6 +1425,19 @@ describe("New tab launcher", () => {
     await expect.element(dialog).not.toBeInTheDocument();
   });
 
+  it("opens from a diff tab, on the project of the diff", async () => {
+    const { app } = await setup();
+    const { added: notes } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
+    app.workspace.openDiff(notes, "todo.md");
+    await show(app);
+    expect(app.workspace.activeTab?.diff?.path).toBe("todo.md");
+    await openLauncher();
+    expect(app.getState().tabLauncher?.target).toEqual({
+      kind: "project",
+      project: expect.objectContaining({ id: notes.id }),
+    });
+  });
+
   it("keeps creation disabled during a failed refresh and retries on the next open", async () => {
     const { app, projectsClient } = await setup();
     const { added: notes } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
