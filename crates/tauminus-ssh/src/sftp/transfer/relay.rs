@@ -11,7 +11,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use tokio::sync::watch;
 
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
@@ -199,6 +199,15 @@ struct Writer {
     /// [`RemoteWrite::finish`] ran: nothing is left to keep or remove.
     ended: AtomicBool,
     hashing: Mutex<Hashing>,
+    /// What the user has to know of the finished copy.
+    note: OnceLock<String>,
+}
+
+/// What a look at the file moved aside found.
+struct Judged {
+    mode: Option<u32>,
+    /// A program may still write to it.
+    keep: bool,
 }
 
 /// Publishes the part written by the upload pipeline through the same
@@ -211,7 +220,7 @@ pub(super) async fn finish_upload(
     (part, handle, owner): (String, String, Option<u32>),
     hashing: Hashing,
     meta: CopyMeta,
-) -> Result<(), SftpError> {
+) -> Result<Option<String>, SftpError> {
     let size = now.size;
     let writer = Writer {
         interactive: true,
@@ -230,12 +239,13 @@ pub(super) async fn finish_upload(
         acked: AtomicU64::new(size),
         ended: AtomicBool::new(false),
         hashing: Mutex::new(hashing),
+        note: OnceLock::new(),
     };
     let result = writer.finish(meta).await;
     if result.is_err() {
         writer.abort(writer.job.resume).await;
     }
-    result
+    result.map(|()| writer.warning())
 }
 
 /// Opens the destination of `job`: the part file its record names when it
@@ -327,6 +337,7 @@ pub(in crate::sftp) async fn open_write(
         acked: AtomicU64::new(offset),
         ended: AtomicBool::new(false),
         hashing: Mutex::new(Hashing::from(offset)),
+        note: OnceLock::new(),
     }))
 }
 
@@ -498,64 +509,120 @@ impl Writer {
             Err(error) if is_absent(&error) => self.clear_swap().await,
             Err(error) => {
                 tracing::warn!(%old, ?error, "the file a copy replaced could not be removed");
+                let _ = self.note.set(format!(
+                    "The file this replaced could not be deleted and may still be there as \
+                     {old}. The next transfer to {} tries again, so copy it first if you \
+                     need it.",
+                    self.job.to
+                ));
             }
         }
         self.forget().await;
         Ok(())
     }
 
+    /// What is left to do once the part file was published, or was not. `aside`
+    /// is the file it replaces, and whether that is to be kept.
+    async fn settle(
+        &self,
+        published: Result<(), SftpError>,
+        proof: Option<Proof>,
+        aside: Option<(String, bool)>,
+        (part, handle): (&str, &str),
+    ) -> Result<(), SftpError> {
+        match (published, aside) {
+            (Ok(()), None) => {
+                self.forget().await;
+                Ok(())
+            }
+            (Ok(()), Some((old, true))) => {
+                self.clear_swap().await;
+                self.forget().await;
+                let _ = self.note.set(format!(
+                    "Another program may still write to the file this replaced, so it was \
+                     kept as {old}. Delete it if you do not need it."
+                ));
+                Ok(())
+            }
+            (Ok(()), Some((old, false))) => self.finish_swap(&old, proof).await,
+            (Err(error @ SftpError::Exists(_)), None)
+                if self.interactive && !self.job.overwrite =>
+            {
+                Err(error)
+            }
+            (Err(SftpError::Exists(_)), None) if !self.job.overwrite => {
+                self.conflict(part, handle).await
+            }
+            (Err(SftpError::Exists(_)), None) => Err(SftpError::Server(
+                "a file appeared at the target while the copy was finishing, \
+                 so it was not replaced; try again"
+                    .into(),
+            )),
+            (Err(SftpError::Exists(_)), Some((old, _))) => Err(SftpError::Server(format!(
+                "a file appeared at {} while the copy was finishing, so it was not \
+                 replaced; the file it was to replace is kept as {old}",
+                self.job.to
+            ))),
+            (Err(error), Some((old, _))) => Err(self.restore(&old, error).await),
+            (Err(error), None) => Err(error),
+        }
+    }
+
     /// The mode of the file moved aside, which the copy is judged by: its
     /// permissions, or nothing for a link (replaced, not followed). A file
     /// whose permissions are not reported is put back, and the copy fails.
-    async fn judge_aside(&self, old: &str) -> Result<Option<u32>, SftpError> {
+    /// Also whether that file has to be kept.
+    async fn judge_aside(&self, old: &str) -> Result<Judged, SftpError> {
         let looked = target_state(self.sftp.raw.lstat(old).await.map(|a| a.attrs), true);
         let approved = match (&looked, self.approval) {
             (Ok(attrs), Some(approval)) => {
                 if approval_matches(self.approval, attrs.as_ref()) {
                     self.is_version(old, approval).await
                 } else {
-                    Ok(false)
+                    Ok(None)
                 }
             }
-            _ => Ok(true),
+            _ => Ok(Some(false)),
         };
-        match approved {
-            Ok(true) => {}
-            Ok(false) => {
+        let keep = match approved {
+            Ok(Some(keep)) => keep,
+            Ok(None) => {
                 return Err(self
                     .restore(old, SftpError::Exists(self.job.to.clone()))
                     .await);
             }
             Err(error) => return Err(self.restore(old, error).await),
-        }
-        match looked {
-            Ok(Some(attrs)) if attrs.is_symlink() => Ok(None),
-            Ok(Some(attrs)) => Ok(attrs.permissions),
-            Ok(None) => Ok(None),
-            Err(error) => Err(self.restore(old, error).await),
-        }
+        };
+        let mode = match looked {
+            Ok(Some(attrs)) if attrs.is_symlink() => None,
+            Ok(Some(attrs)) => attrs.permissions,
+            Ok(None) => None,
+            Err(error) => return Err(self.restore(old, error).await),
+        };
+        Ok(Judged { mode, keep })
     }
 
-    /// Whether the file moved aside is still the version the user approved. The
-    /// host reads its contents: until the copy is in its place nobody finds a
-    /// file there, and a download would take the longest part of that.
+    /// Looks whether the file moved aside is still the version the user
+    /// approved, and `None` if not. The host reads its contents: until the copy
+    /// is in its place nobody finds a file there, and a download would take the
+    /// longest part of that. Then whether to keep that file, as a program may
+    /// have it open and write to it later, or did where no look can tell.
     async fn is_version(
         &self,
         old: &str,
         approval: tauminus_app::FileVersion,
-    ) -> Result<bool, SftpError> {
+    ) -> Result<Option<bool>, SftpError> {
         let Some(attrs) = self.sftp.snapshot_metadata(old).await? else {
-            return Ok(false);
+            return Ok(None);
         };
-        let digest = match self.sftp.digest_on_host(old).await {
-            Ok(digest) => digest,
-            Err(SftpError::Changed) => return Ok(false),
+        let (digest, sole) = match self.sftp.digest_on_host(old).await {
+            Ok(found) => found,
+            Err(SftpError::Changed) => return Ok(None),
             Err(error) => return Err(error),
         };
-        Ok(
-            tauminus_app::FileVersion::of_remote(&attrs, digest) == Some(approval)
-                && self.sftp.snapshot_metadata(old).await? == Some(attrs),
-        )
+        let same = tauminus_app::FileVersion::of_remote(&attrs, digest) == Some(approval)
+            && self.sftp.snapshot_metadata(old).await? == Some(attrs);
+        Ok(same.then_some(!sole))
     }
 
     /// Puts the file moved aside back with a rename that fails if
@@ -591,7 +658,8 @@ impl Writer {
     }
 
     /// Sets the part file's mode and time, records the proof of it when it
-    /// replaces a file moved aside as `old`, and moves it to the target.
+    /// replaces a file moved aside as `old`, unless that is to be kept, which
+    /// `old` says too, and moves it to the target.
     /// Returns the outcome and the proof recorded.
     async fn publish(
         &self,
@@ -599,7 +667,7 @@ impl Writer {
         handle: &str,
         mode: u32,
         meta: &CopyMeta,
-        old: Option<&str>,
+        old: Option<(&str, bool)>,
         stop: Option<&watch::Receiver<()>>,
     ) -> (Result<(), SftpError>, Option<Proof>) {
         let stage_read = if self.interactive && !self.job.overwrite && mode & 0o400 == 0 {
@@ -614,7 +682,9 @@ impl Writer {
             Ok(attrs) => attrs,
             Err(error) => return (Err(error), None),
         };
-        let Some(old) = old else {
+        // The record of one that is kept stays without a proof: then no later
+        // try deletes that file.
+        let Some((old, false)) = old else {
             return (self.place(part, handle, stop, stage_read).await, None);
         };
         // The part file is final: its bytes, and its type, mode, owner,
@@ -889,8 +959,9 @@ impl RemoteWrite for Writer {
                 .await?;
                 match self.move_file(&self.job.to, &name).await {
                     Ok(()) => {
-                        judged_by = self.judge_aside(&name).await?;
-                        aside = Some(name);
+                        let judged = self.judge_aside(&name).await?;
+                        judged_by = judged.mode;
+                        aside = Some((name, judged.keep));
                     }
                     // Gone meanwhile: nothing was moved.
                     Err(SftpError::Changed) => {
@@ -910,38 +981,17 @@ impl RemoteWrite for Writer {
                 &handle,
                 mode,
                 &meta,
-                aside.as_deref(),
+                aside.as_ref().map(|(old, keep)| (old.as_str(), *keep)),
                 stop.as_ref(),
             ))
             .await;
-            match (published, aside) {
-                (Ok(()), None) => {
-                    self.forget().await;
-                    Ok(())
-                }
-                (Ok(()), Some(old)) => self.finish_swap(&old, proof).await,
-                (Err(error @ SftpError::Exists(_)), None)
-                    if self.interactive && !self.job.overwrite =>
-                {
-                    Err(error)
-                }
-                (Err(SftpError::Exists(_)), None) if !self.job.overwrite => {
-                    self.conflict(&part, &handle).await
-                }
-                (Err(SftpError::Exists(_)), None) => Err(SftpError::Server(
-                    "a file appeared at the target while the copy was finishing, \
-                     so it was not replaced; try again"
-                        .into(),
-                )),
-                (Err(SftpError::Exists(_)), Some(old)) => Err(SftpError::Server(format!(
-                    "a file appeared at {} while the copy was finishing, so it was not \
-                     replaced; the file it was to replace is kept as {old}",
-                    self.job.to
-                ))),
-                (Err(error), Some(old)) => Err(self.restore(&old, error).await),
-                (Err(error), None) => Err(error),
-            }
+            let part = (part.as_str(), handle.as_str());
+            Box::pin(self.settle(published, proof, aside, part)).await
         })
+    }
+
+    fn warning(&self) -> Option<String> {
+        self.note.get().cloned()
     }
 
     fn abort(&self, keep: bool) -> BoxFuture<'_, ()> {
@@ -1399,11 +1449,7 @@ pub(super) async fn reconcile_swap(
             // This swap published the file at the target: only the old
             // file is left to delete.
             SwapState::Published => {
-                match sftp.raw.remove(swap.aside.as_str()).await {
-                    Ok(_) => {}
-                    Err(error) if is_absent(&error) => {}
-                    Err(error) => return Err(server_error(error)),
-                }
+                delete_aside(sftp, &swap).await?;
                 done().await;
                 Ok(())
             }
@@ -1421,11 +1467,7 @@ pub(super) async fn reconcile_swap(
                 if !ours {
                     return Err(kept_aside(&swap));
                 }
-                match sftp.raw.remove(swap.aside.as_str()).await {
-                    Ok(_) => {}
-                    Err(error) if is_absent(&error) => {}
-                    Err(error) => return Err(server_error(error)),
-                }
+                delete_aside(sftp, &swap).await?;
                 tracing::info!(aside = %swap.aside, "settled a replacement whose record was lost");
                 done().await;
                 Ok(())
@@ -1530,10 +1572,32 @@ fn lost_or_no(error: russh_sftp::client::error::Error) -> Result<bool, SftpError
     }
 }
 
+/// Deletes the file a swap moved aside, whose copy is in place.
+async fn delete_aside(sftp: &Sftp, swap: &Swap) -> Result<(), SftpError> {
+    match sftp.raw.remove(swap.aside.as_str()).await {
+        Ok(_) => Ok(()),
+        Err(error) if is_absent(&error) => Ok(()),
+        Err(error) => Err(match server_error(error) {
+            SftpError::Closed => SftpError::Closed,
+            error => SftpError::Server(format!(
+                "the file that an earlier transfer replaced could not be deleted ({error}). \
+                 Delete {}, then try again",
+                swap.aside
+            )),
+        }),
+    }
+}
+
 fn kept_aside(swap: &Swap) -> SftpError {
+    // An original that has to be kept has no proof either.
+    let writer = if swap.exclusive && swap.proof.is_none() {
+        ", and another program may still write to it"
+    } else {
+        ""
+    };
     SftpError::Server(format!(
         "a file is at {target} that this copy cannot prove it made; the file it was to \
-         replace is kept as {aside}. Check {target}: if it is the file you want, delete \
+         replace is kept as {aside}{writer}. Check {target}: if it is the file you want, delete \
          {aside}; if not, move {aside} back to {target}. Then try again",
         target = swap.target,
         aside = swap.aside

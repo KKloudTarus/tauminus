@@ -914,12 +914,205 @@ async fn replace_over_a_slow_network_does_not_read_the_original_back() {
     write(&original);
     replace().await.unwrap();
     assert_eq!(std::fs::read(&job.remote).unwrap(), b"incoming content");
-    let left: Vec<_> = std::fs::read_dir(&setup.scratch.0)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .filter(|name| name.contains("tauminus-old") || name.contains("tauminus-part"))
-        .collect();
-    assert_eq!(left, [""; 0]);
+    let kept = left_in(&setup.scratch.0, "tauminus-old");
+    assert_eq!(
+        kept.len(),
+        usize::from(!host_tells_of_writers(&setup.scratch.0))
+    );
+    for kept in kept {
+        assert_eq!(std::fs::read(kept).unwrap(), original);
+    }
+    let part = left_in(&setup.scratch.0, "tauminus-part");
+    assert_eq!(part, Vec::<std::path::PathBuf>::new());
+}
+
+fn left_in(folder: &Path, name: &str) -> Vec<std::path::PathBuf> {
+    let all = std::fs::read_dir(folder).unwrap();
+    all.map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().contains(name))
+        .collect()
+}
+
+/// Only some file systems of Linux tell that no program can write to a file.
+fn host_tells_of_writers(folder: &Path) -> bool {
+    let kind = |folder| tool("stat", &["-f", "-c", "%T", folder]);
+    cfg!(target_os = "linux")
+        && ["ext2/ext3", "xfs", "btrfs", "tmpfs"].contains(&kind(folder.to_str().unwrap()).trim())
+}
+
+/// A program that has a file mapped and nothing open. It changes the first
+/// byte, also on the disk, when it is told to.
+struct Mapped(std::process::Child);
+
+impl Mapped {
+    fn new(file: &str) -> Self {
+        // The mmap of Python would keep a descriptor.
+        let script = "import ctypes, os, sys
+from ctypes import c_int, c_long, c_size_t, c_void_p
+libc = ctypes.CDLL(None)
+libc.mmap.restype = c_void_p
+libc.mmap.argtypes = [c_void_p, c_size_t, c_int, c_int, c_int, c_long]
+libc.msync.argtypes = [c_void_p, c_size_t, c_int]
+file = os.open(sys.argv[1], os.O_RDWR)
+size = os.fstat(file).st_size
+mapping = libc.mmap(None, size, 3, 1, file, 0)
+first = os.read(file, 1)
+os.close(file)
+ctypes.memset(mapping, ord(first), 1)
+for byte in sys.stdin:
+    print('there', flush=True)
+    if byte.strip():
+        ctypes.memset(mapping, ord(byte.strip()), 1)
+        assert libc.msync(mapping, size, 4 if sys.platform == 'linux' else 16) == 0
+        print('written', flush=True)
+";
+        let child = std::process::Command::new("python3")
+            .args(["-c", script, file])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut mapped = Self(child);
+        mapped.say("", "there");
+        mapped
+    }
+
+    fn say(&mut self, line: &str, until: &str) {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        writeln!(self.0.stdin.as_mut().unwrap(), "{line}").unwrap();
+        // One line at a time, so nothing is read ahead and lost.
+        let out = BufReader::with_capacity(1, self.0.stdout.as_mut().unwrap());
+        assert!(out.lines().any(|line| line.unwrap() == until));
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Neither the times of the file nor a second look tell of a write through a
+/// mapping, which can also come when everything is over.
+#[tokio::test]
+async fn replace_keeps_a_file_that_a_program_may_still_write_to() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Some(setup) = setup().await else { return };
+    let mut job = upload(&setup, "incoming", "target");
+    job.destination_login = Some("test-login".into());
+    let state = std::fs::Permissions::from_mode;
+    std::fs::create_dir_all(&job.state).unwrap();
+    for cut in [false, true] {
+        std::fs::write(&job.local, b"incoming content").unwrap();
+        std::fs::write(&job.remote, b"original").unwrap();
+        let mut writer = Mapped::new(&job.remote);
+        let mut attempt = tauminus_app::ports::UploadAttempt {
+            interactive: true,
+            approval: tauminus_app::FileVersion::remote(setup.sftp.as_ref(), &job.remote)
+                .await
+                .unwrap(),
+            ..Default::default()
+        };
+        // The record of the swap stays as it is once the file is aside, as when
+        // the app is gone before it is over.
+        let cutter = async {
+            while cut && Path::new(&job.remote).exists() {
+                tokio::task::yield_now().await;
+            }
+            if cut {
+                std::fs::set_permissions(&job.state, state(0o500)).unwrap();
+            }
+            std::future::pending::<()>().await;
+        };
+        let replace = setup
+            .sftp
+            .upload_attempt(&job, progress().0, never(), &mut attempt);
+        let replaced = tokio::select! {
+            replaced = replace => replaced,
+            () = cutter => unreachable!(),
+        };
+        std::fs::set_permissions(&job.state, state(0o700)).unwrap();
+        replaced.unwrap();
+        assert_eq!(std::fs::read(&job.remote).unwrap(), b"incoming content");
+
+        writer.say("B", "written");
+        let kept = left_in(&setup.scratch.0, "tauminus-old");
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), b"Briginal");
+        let warning = attempt.warning.unwrap();
+        let name = kept[0].file_name().unwrap().to_str().unwrap();
+        assert!(warning.contains(name), "{warning}");
+
+        let swaps = left_in(&job.state, ".swap");
+        assert_eq!(swaps.len(), usize::from(cut), "{swaps:?}");
+        if cut {
+            let approval = tauminus_app::FileVersion::remote(setup.sftp.as_ref(), &job.remote)
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                let again = setup
+                    .sftp
+                    .upload_interactive(&job, progress().0, never(), approval)
+                    .await;
+                let Err(SftpError::Server(reason)) = again else {
+                    panic!("{again:?}");
+                };
+                assert!(reason.contains(name), "{reason}");
+                assert!(reason.contains("may still write"), "{reason}");
+                assert_eq!(std::fs::read(&kept[0]).unwrap(), b"Briginal");
+            }
+        }
+        std::fs::remove_file(&kept[0]).unwrap();
+    }
+}
+
+/// A server can refuse to delete the original, also when nobody writes to it.
+/// Then its name is all the user has.
+#[tokio::test]
+async fn replace_names_an_original_that_cannot_be_deleted() {
+    let Some(setup) = setup_with("internal-sftp -P remove").await else {
+        return;
+    };
+    if !host_tells_of_writers(&setup.scratch.0) {
+        return;
+    }
+    let mut job = upload(&setup, "incoming", "target");
+    job.destination_login = Some("test-login".into());
+    std::fs::write(&job.local, b"incoming content").unwrap();
+    std::fs::write(&job.remote, b"original").unwrap();
+    let approval = || tauminus_app::FileVersion::remote(setup.sftp.as_ref(), &job.remote);
+    let mut attempt = tauminus_app::ports::UploadAttempt {
+        interactive: true,
+        approval: approval().await.unwrap(),
+        ..Default::default()
+    };
+    let replace = setup
+        .sftp
+        .upload_attempt(&job, progress().0, never(), &mut attempt);
+    replace.await.unwrap();
+    assert_eq!(std::fs::read(&job.remote).unwrap(), b"incoming content");
+    let old = left_in(&setup.scratch.0, "tauminus-old").remove(0);
+    assert_eq!(std::fs::read(&old).unwrap(), b"original");
+    let name = old.file_name().unwrap().to_str().unwrap();
+    let warning = attempt.warning.unwrap();
+    assert!(warning.contains("could not be deleted"), "{warning}");
+    assert!(warning.contains(name), "{warning}");
+
+    let replace_again = async || {
+        let approval = approval().await.unwrap();
+        let (report, _) = progress();
+        setup
+            .sftp
+            .upload_interactive(&job, report, never(), approval)
+            .await
+    };
+    let Err(SftpError::Server(reason)) = replace_again().await else {
+        panic!("the original is still there");
+    };
+    assert!(reason.contains(name), "{reason}");
+    std::fs::remove_file(&old).unwrap();
+    replace_again().await.unwrap();
 }
 
 /// The processes that compute a digest of a file in `folder` for Replace.

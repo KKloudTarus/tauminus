@@ -96,10 +96,11 @@ with tempfile.TemporaryDirectory() as folder:
 
 #[cfg(all(test, unix))]
 #[test]
-fn a_digest_is_only_of_a_regular_file_that_stays_the_same() {
+#[expect(clippy::too_many_lines, reason = "one script that tries the helper")]
+fn a_digest_is_only_of_a_regular_file_that_stays_the_same_and_tells_of_writers() {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
-    let fixture = r#"import contextlib, hashlib, io, itertools, os, pathlib, sys, tempfile, time
+    let fixture = r#"import contextlib, ctypes, hashlib, io, itertools, os, pathlib, subprocess, sys, tempfile, time
 helper = sys.stdin.read()
 def said(path):
     sys.argv = ["helper", b"digest-file".hex(), os.fsencode(path).hex()]
@@ -110,13 +111,19 @@ def said(path):
 def digest(path):
     return said(path)[-2]
 with tempfile.TemporaryDirectory() as folder:
+    kind = ""
+    if sys.platform == "linux":
+        kind = subprocess.check_output(["stat", "-f", "-c", "%T", folder], text=True).strip()
+    told = kind in ("ext2/ext3", "xfs", "btrfs", "tmpfs")
+    def found(contents, sole=told):
+        return "DIGEST " + hashlib.sha256(contents).hexdigest() + (" SOLE" if sole else " OPEN")
     root = pathlib.Path(folder)
     old = root / "old"
     contents = bytes(range(256)) * 10240
     old.write_bytes(contents)
-    assert digest(old) == "DIGEST " + hashlib.sha256(contents).hexdigest()
+    assert digest(old) == found(contents)
     (root / "empty").write_bytes(b"")
-    assert digest(root / "empty") == "DIGEST " + hashlib.sha256(b"").hexdigest()
+    assert digest(root / "empty") == found(b"")
     (root / "link").symlink_to(old)
     assert not digest(root / "link").startswith("DIGEST")
     os.mkfifo(root / "pipe")
@@ -163,13 +170,59 @@ with tempfile.TemporaryDirectory() as folder:
     os.read = once
     assert digest(old) == "CHANGED"
     assert old.read_bytes()[:4] == b"edit"
+    # A program that has it open can write to it later. One that only reads cannot.
+    old.write_bytes(contents)
+    assert digest(old) == found(contents, sole=False)
     os.close(writer)
+    with old.open("rb"):
+        assert digest(old) == found(contents)
+    # Nor does the time of the file tell of a write to a page that was written
+    # before, through a mapping. The file is on the disk with it. The mmap of Python
+    # would keep a descriptor.
+    old.write_bytes(b"A" * len(contents))
+    libc = ctypes.CDLL(None)
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, *[ctypes.c_int] * 3, ctypes.c_long]
+    libc.msync.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    file = os.open(old, os.O_RDWR)
+    mapping = libc.mmap(None, len(contents), 3, 1, file, 0)
+    os.close(file)
+    if sys.platform == "linux":
+        links = pathlib.Path("/proc/self/fd").iterdir()
+        assert str(old) not in [os.readlink(link) for link in links if link.is_symlink()]
+    def dirty(byte):
+        ctypes.memset(mapping, ord(byte), 1)
+        assert libc.msync(mapping, len(contents), 4 if sys.platform == "linux" else 16) == 0
+    dirty("A")
+    written = []
+    def once(fd, count):
+        os.read = read
+        chunk = read(fd, count)
+        assert 0 < len(chunk) < len(contents)
+        dirty("B")
+        written.append(old.read_bytes()[:1])
+        return chunk
+    os.read = once
+    # Another system may notice it.
+    assert digest(old) in ("CHANGED", found(b"A" * len(contents), sole=False))
+    assert written == [b"B"]
+    assert digest(old) == found(b"B" + b"A" * (len(contents) - 1), sole=False)
+    assert libc.munmap(mapping, len(contents)) == 0
+    # A program that comes to write meanwhile waits, and this does not rely on it.
+    old.write_bytes(contents)
+    def late():
+        try:
+            os.close(os.open(old, os.O_WRONLY | os.O_NONBLOCK))
+        except BlockingIOError:
+            assert sys.platform == "linux"
+    assert during(late) == found(contents, sole=False)
     # A slow disk: each look at the clock is five seconds later.
     clock = itertools.count(step=5)
     time.monotonic = lambda: next(clock)
     old.write_bytes(contents)
     assert said(old)[:3] == ["reading", "reading", "reading"]
-    assert digest(old) == "DIGEST " + hashlib.sha256(contents).hexdigest()
+    assert digest(old) == found(contents)
 "#;
     let mut python = Command::new("python3")
         .args(["-c", fixture])
@@ -420,9 +473,10 @@ impl Sftp {
     }
 
     /// The SHA-256 of the file at `path`, which the host reads itself: its
-    /// contents do not cross the connection. [`SftpError::Changed`] when the
+    /// contents do not cross the connection. Also whether it is certain that no
+    /// program has the file open for writing. [`SftpError::Changed`] when the
     /// file is not a regular one or changes meanwhile.
-    pub(super) async fn digest_on_host(&self, path: &str) -> Result<[u8; 32], SftpError> {
+    pub(super) async fn digest_on_host(&self, path: &str) -> Result<([u8; 32], bool), SftpError> {
         let unread = |reason: &str| {
             tracing::warn!(%path, reason, "the server could not read a file to compare it");
             SftpError::Server("The server could not read the existing file to check it".into())
@@ -441,8 +495,11 @@ impl Sftp {
             })?;
         reply
             .strip_prefix("DIGEST ")
-            .and_then(|digest| HEXLOWER.decode(digest.as_bytes()).ok())
-            .and_then(|digest| digest.try_into().ok())
+            .and_then(|found| found.split_once(' '))
+            .and_then(|(digest, writers)| {
+                let digest = HEXLOWER.decode(digest.as_bytes()).ok()?;
+                Some((digest.try_into().ok()?, writers == "SOLE"))
+            })
             .ok_or_else(|| unread("no digest"))
     }
 

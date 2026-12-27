@@ -198,12 +198,34 @@ On the two-pane SFTP page, Replace authorizes one version of a regular
 file. The transfer moves the original aside and checks its digest before
 publishing. Nobody finds a file at the path until then, so on an SSH host the
 Python helper computes that digest there: a download of the original would keep
-the path empty for as long as it takes. The helper reports while it reads, and
-after 20 seconds without a word the original is put back. A program that had the
-file open can still write to it. The helper sees that until its reading ends, also
-when the modification time is set back, but may miss a write through a memory
-mapping. What is written after that is deleted with the original. On Windows the
-transfer copies the original DACL to the staged replacement.
+the path empty for as long as it takes. The helper reports while it reads. After
+20 seconds without a word, or when the digest is another, the transfer tries to
+put the original back. If something else has taken the path meanwhile, that stays,
+and the original stays beside it as `<name>.tauminus-old-<tag>`, which the error
+names.
+
+A program that had the file open can still write to it, and a write through a
+memory mapping need not show in the file's times. So the helper takes a read lease
+on the original before it reads. Linux gives one only while nobody has the file
+open for writing. On ext4, XFS, Btrfs and tmpfs a writable mapping counts as well,
+also after its file was closed, and the helper takes a lease only there. On
+overlayfs, the root of most containers, such a mapping does not count. With the
+lease held until the digest is there, the original is deleted after publication.
+
+Without a lease the file is replaced too, but the original is kept under that
+name, no retry deletes it, and the finished transfer names it. That is so while a
+program has the file open for writing, for a file of another account unless the
+login is root, on other file systems, and on hosts that are not Linux. macOS has
+leases, but refused one to an ordinary program when we tried.
+
+What the lease cannot rule out is a program that starts to write once the digest is
+there: one that opens the original at its new name, one that had it open for reading
+and opens it again through `/proc`, or an NFSv3 client of a folder the host exports.
+That edit is deleted with the original, normally a few requests later. If the
+deletion fails, the finished transfer names the file, and the next transfer to that
+path deletes it without another look.
+
+On Windows the transfer copies the original DACL to the staged replacement.
 If a local restore cannot put the original back, the error reports its path
 under `.tauminus-replace-*/original/<basename>` beside the destination.
 For a remote replacement, the transfer records the target and backup paths
