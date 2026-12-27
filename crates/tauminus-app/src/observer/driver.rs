@@ -22,7 +22,8 @@
 //!
 //! What found no room in the evidence queue waits beside it. The task takes both
 //! together, and also before it applies a read, so a read never decides on less
-//! than what had come by then. What an ended command left goes first, then a
+//! than what had come by then. Before it applies an exit it takes both too, and
+//! applies the ending run's reports first. What an ended command left goes first, then a
 //! resync, and older evidence of its pane is then passed over.
 //!
 //! Times are milliseconds since the task started, as the tracker takes
@@ -192,9 +193,17 @@ impl Driver {
         }
     }
 
-    /// Takes everything there is by now: `first`, which is off the evidence
-    /// queue already, the rest of the queue, and what waits beside it.
+    /// Applies everything there is by now.
     fn catch_up(&mut self, first: Option<Observed>) {
+        for item in self.waiting(first) {
+            self.observed(item);
+        }
+    }
+
+    /// Takes everything there is by now, in the order to apply it: `first`,
+    /// which is off the evidence queue already, the rest of the queue, and
+    /// what waits beside it. Claims and ends are applied here.
+    fn waiting(&mut self, first: Option<Observed>) -> Vec<Observed> {
         // Counted before the updates are taken: a resync that came before one
         // of these items is among them then.
         let queued = self.queues.evidence.len();
@@ -207,24 +216,17 @@ impl Driver {
         let ended = updates
             .iter_mut()
             .flat_map(|pane| std::mem::take(&mut pane.cleared));
-        for cleared in ended.flatten() {
-            self.observed(cleared);
-        }
-        for resync in updates.iter_mut().filter_map(|pane| pane.resync.take()) {
-            self.observed(resync);
-        }
-        if let Some(item) = first {
-            self.observed(item);
-        }
+        let mut items: Vec<Observed> = ended.flatten().collect();
+        items.extend(updates.iter_mut().filter_map(|pane| pane.resync.take()));
+        items.extend(first);
         for _ in 0..queued {
             let Ok(item) = self.queues.evidence.try_recv() else {
                 break;
             };
-            self.observed(item);
+            items.push(item);
         }
-        for report in updates.into_iter().filter_map(|pane| pane.report) {
-            self.observed(report);
-        }
+        items.extend(updates.into_iter().filter_map(|pane| pane.report));
+        items
     }
 
     fn observed(&mut self, item: Observed) {
@@ -350,6 +352,21 @@ impl Driver {
             .iter()
             .filter_map(|(session, watch)| Some((*session, *watch.ended.get()?)))
             .collect();
+        if ended.is_empty() {
+            return;
+        }
+        // What an ending run said counts before its end. All else comes after,
+        // as an exit also ends what had been seen of a next command.
+        let (last, rest): (Vec<_>, Vec<_>) =
+            self.waiting(None).into_iter().partition(|item| match item {
+                Observed::Status { session, .. } | Observed::Cleared { session, .. } => {
+                    ended.iter().any(|(ending, _)| ending == session)
+                }
+                Observed::Evidence { .. } | Observed::Resync { .. } => false,
+            });
+        for item in last {
+            self.observed(item);
+        }
         for (session, end) in ended {
             let Some(watch) = self.watches.remove(&session) else {
                 continue;
@@ -373,6 +390,9 @@ impl Driver {
                 })
             };
             self.perform(actions);
+        }
+        for item in rest {
+            self.observed(item);
         }
     }
 

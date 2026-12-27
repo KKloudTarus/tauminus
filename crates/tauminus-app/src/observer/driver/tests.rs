@@ -1494,3 +1494,78 @@ async fn another_products_picture_is_not_a_later_runs() {
     assert_eq!(world.shown(1).as_deref(), Some("codex"));
     assert_eq!(world.activity(1), Some(Activity::Unknown));
 }
+
+/// A row published, with its result, or a removal.
+#[derive(Debug, PartialEq)]
+enum Published {
+    Row(Option<TurnResult>),
+    Removed,
+}
+
+fn endings(changes: &mut crate::observer::ObservationStream) -> Vec<Published> {
+    let mut seen = Vec::new();
+    while let Some(crate::observer::StreamItem::Change(change)) = changes.try_next() {
+        match change.kind {
+            crate::observer::ChangeKind::Upsert(row) => {
+                seen.push(Published::Row(row.status.result));
+            }
+            crate::observer::ChangeKind::Removed(_) => seen.push(Published::Removed),
+            crate::observer::ChangeKind::Badge { .. } => {}
+        }
+    }
+    seen
+}
+
+const DONE: &[u8] = b"\x1b]7501;state=done:app=codex\x07";
+
+/// A working Codex writes `last` and exits `delay` ms later. Gives what was
+/// published from there on.
+async fn codex_exits(last: &[u8], mark: bool, delay: u64) -> Vec<Published> {
+    let world = World::new();
+    let pane = world.attach(1);
+    wait(3000).await;
+    starts(&world, &pane, 1, "codex", CODEX);
+    wait(3000).await;
+    pane.output(b"\x1b]7501;state=working:app=codex\x07");
+    wait(10).await;
+    assert_eq!(world.activity(1), Some(Activity::Working));
+    let mut changes = world.hub.subscribe();
+    let done: &[u8] = if mark { b"\x1b]133;D;0\x07" } else { b"" };
+    pane.output(&[last, done].concat());
+    if delay > 0 {
+        wait(delay).await;
+    }
+    world.probe.set(root(1), ForegroundRead::NoForeground);
+    world.probe.exit(identity(CODEX));
+    wait(3000).await;
+    endings(&mut changes)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_done_just_before_the_exit_is_published_before_the_removal() {
+    for mark in [false, true] {
+        for delay in [0, 2000] {
+            assert_eq!(
+                codex_exits(DONE, mark, delay).await,
+                [
+                    Published::Row(Some(TurnResult::Completed)),
+                    Published::Removed
+                ],
+                "mark: {mark}, delay: {delay}"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_exit_with_no_done_gives_no_result() {
+    for mark in [false, true] {
+        for delay in [0, 2000] {
+            assert_eq!(
+                codex_exits(b"bye", mark, delay).await,
+                [Published::Removed],
+                "mark: {mark}, delay: {delay}"
+            );
+        }
+    }
+}
