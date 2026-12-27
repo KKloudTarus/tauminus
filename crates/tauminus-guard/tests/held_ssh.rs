@@ -41,10 +41,7 @@ use tauminus_store::HostSessionFiles;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 const GUARD: &str = env!("CARGO_BIN_EXE_tauminus-guard");
-/// How long a test waits for what must come. A holder whose program ended with
-/// nobody there stays for 30 s (`LINGER` in `hold/server.rs`), and a busy
-/// machine adds to that.
-const SOON: Duration = Duration::from_secs(90);
+const SOON: Duration = Duration::from_secs(30);
 
 fn random<const N: usize>() -> [u8; N] {
     let mut bytes = [0; N];
