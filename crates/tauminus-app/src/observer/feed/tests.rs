@@ -539,3 +539,57 @@ async fn a_repaint_notice_with_no_room_goes_when_there_is_room() {
     let next = tokio::time::timeout(std::time::Duration::from_secs(5), queues.evidence.recv());
     assert!(matches!(next.await, Ok(Some(Observed::Status { .. }))));
 }
+
+/// One free slot at a time, with no further output from either pane.
+#[tokio::test(start_paused = true)]
+async fn a_quiet_pane_delivers_its_clear_prompt_and_latest_notice_in_order() {
+    let (_hub, feed, mut queues) = passive(1);
+    let first = pane(&feed, &mut queues, 1);
+    let other = pane(&feed, &mut queues, 2);
+    first.submitted_lines(1);
+    drain(&mut queues);
+    other.submitted_lines(1);
+    first.output(b"\x1b]7501;state=working:app=codex\x07");
+    first.output(b"\x1b]7501;state=done:app=codex\x07\x1b]133;D;0\x07");
+    first.output(b"\x1b]7501;state=blocked:app=codex\x07");
+    for _ in 0..100 {
+        first.reported();
+    }
+    assert_eq!(drain(&mut queues), [Ok(Evidence::Submit)]);
+    let receive = async {
+        assert!(matches!(
+            queues.evidence.recv().await,
+            Some(Observed::Cleared { command: 0, changes, .. }) if changes.len() == 2
+        ));
+        assert!(matches!(
+            queues.evidence.recv().await,
+            Some(Observed::Evidence {
+                evidence: Evidence::PromptReturn,
+                ..
+            })
+        ));
+        assert!(matches!(
+            queues.evidence.recv().await,
+            Some(Observed::Status { command: 1, .. })
+        ));
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(1), receive)
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    assert!(queues.evidence.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_prompt_after_lost_evidence_reaches_the_driver_with_the_resync() {
+    let (_hub, feed, mut queues) = passive(1);
+    let first = pane(&feed, &mut queues, 1);
+    first.submitted_lines(2);
+    first.output(b"\x1b]133;D;0\x07");
+    assert_eq!(drain(&mut queues), [Ok(Evidence::Submit)]);
+    let next = tokio::time::timeout(std::time::Duration::from_secs(1), queues.evidence.recv());
+    assert!(matches!(
+        next.await,
+        Ok(Some(Observed::Resync { returned: true, .. }))
+    ));
+}

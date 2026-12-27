@@ -19,19 +19,23 @@
 //! ([`PaneStatus`]), and the feed puts them into the session's records in
 //! output order with the marks: a return to the prompt, each OSC 133 `D` or
 //! primary `A`, ends the reports of the command that ran. No question text
-//! is kept. [`Observed::Status`] only says that a change waits in the
-//! records; the observer drains them once the pane's run is found, so
-//! reports that came before are kept and shown then (ADR 0051, #1181). The
-//! feed says whether a batch asked the status query; the session answers it.
+//! is kept. [`Observed::Status`] names the command whose changes wait in the
+//! records. The observer drains them once that command's process is found
+//! (ADR 0051, #1181). What still waited at a return goes with
+//! [`Observed::Cleared`] under the same command number.
+//! The feed says whether a batch asked the status query. The session answers it.
 //! Notifications and BEL are not evidence of an observed run's activity and
 //! go nowhere.
 //!
 //! What it finds goes out as [`Observed`] items on one bounded queue
 //! ([`EVIDENCE_QUEUE`]), with `try_send`: the pump and the writers never
-//! wait for the observer. A full queue loses the item and every later one
-//! until a [`Observed::Resync`] fits, which tells the observer to drop the
-//! pane's evidence and start again from the modes the output set, so no
-//! window opens on half the evidence. Claims and session ends go on a
+//! wait for the observer. When submits or mode changes are lost, a
+//! [`Observed::Resync`] gives the observer the current modes and any
+//! pending return to the prompt.
+//!
+//! The pane keeps any resync, status, clear or prompt it owes.
+//! One wake-up per pane sends them as soon as there is room, with no
+//! further output and no polling. Claims and session ends go on a
 //! queue of their own that is never full: one item at each end of a
 //! session, so it holds at most two per session alive.
 //!
@@ -65,20 +69,20 @@
 //! edge for that mode. A resync reports this set, never the shell's own
 //! modes.
 //!
-//! A lost item is made up for by the next item the session has: a pane
-//! whose only evidence was lost waits for its next line, mark or switch.
 //!
 //! The scanning runs on the session's pump, as the outputs tap's does: it
 //! reads each byte once, and copying the output to another task would cost
 //! more than reading it. Process reads, matching and IPC stay with the
 //! observer's task.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tauminus_domain::interactive_modes::{ModeScanner, Modes, Switch};
 use tauminus_domain::osc_status::{OscSignal, StatusChange, StatusReport};
 use tauminus_domain::shell_marks::{Mark, MarkScanner, ScanEvent};
 use tauminus_domain::{HostRef, SessionId, SessionKind, SessionMeta};
+use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
@@ -122,13 +126,21 @@ pub enum Observed {
     Resync {
         session: SessionId,
         interactive: bool,
+        /// A prompt also came while the queue was full.
+        returned: bool,
         at: Instant,
     },
     /// The session's OSC 7501 records have a change to drain.
-    Status { session: SessionId, at: Instant },
+    Status {
+        session: SessionId,
+        command: u64,
+        at: Instant,
+    },
     /// What waited in the records when a return to the prompt cleared them.
     Cleared {
         session: SessionId,
+        /// The number of the command that ended (`StatusRecords::command`).
+        command: u64,
         changes: Vec<StatusChange>,
         at: Instant,
     },
@@ -208,7 +220,8 @@ impl Feed {
             session,
             status,
             evidence: self.evidence.clone(),
-            state: Mutex::new(PaneState::default()),
+            runtime: Handle::try_current().ok(),
+            state: Arc::default(),
             paste: Mutex::new(Paste::default()),
         }))
     }
@@ -342,7 +355,10 @@ pub struct PaneFeed {
     session: SessionId,
     status: Arc<PaneStatus>,
     evidence: mpsc::Sender<Observed>,
-    state: Mutex<PaneState>,
+    /// Writers may run outside the runtime that attached the pane.
+    runtime: Option<Handle>,
+    /// Shared with the pane's wake-up.
+    state: Arc<Mutex<PaneState>>,
     /// Kept apart from `state`: input never waits for an output scan.
     paste: Mutex<Paste>,
 }
@@ -361,10 +377,10 @@ struct PaneState {
     at_prompt: bool,
     /// An item was lost; a resync goes before the next.
     lost: bool,
-    /// The latest status notice that found no room. The records keep the
-    /// changes, so losing it owes no resync: it is sent again once there is
-    /// room, unless a newer one replaced it.
-    held: Option<Observed>,
+    /// At most two ended commands, one prompt and one live status.
+    owed: VecDeque<Observed>,
+    /// The pane's wake-up waits for room.
+    waking: bool,
     found_marks: Vec<ScanEvent>,
     found_switches: Vec<(usize, Switch)>,
     found_reports: Vec<(usize, OscSignal)>,
@@ -378,7 +394,8 @@ impl Default for PaneState {
             modes: Modes::default(),
             fresh: Modes::default(),
             at_prompt: true,
-            held: None,
+            owed: VecDeque::new(),
+            waking: false,
             lost: false,
             found_marks: Vec::new(),
             found_switches: Vec::new(),
@@ -400,6 +417,53 @@ impl PaneState {
         self.found_switches.shrink_to(KEPT_CAPACITY);
         self.found_reports.shrink_to(KEPT_CAPACITY);
     }
+
+    /// A clear takes the place of the status it drained. Keep the first
+    /// ended command (the bound run's) and the most recent one.
+    fn keep(&mut self, notice: Observed) {
+        let mut first = true;
+        self.owed.retain(|old| match (&notice, old) {
+            (Observed::Cleared { .. }, Observed::Cleared { .. }) => std::mem::take(&mut first),
+            (Observed::Cleared { .. } | Observed::Status { .. }, Observed::Status { .. })
+            | (Observed::Evidence { .. }, Observed::Evidence { .. }) => false,
+            _ => true,
+        });
+        self.owed.push_back(notice);
+    }
+
+    /// Finish the old command before a resync starts checking the next.
+    fn next_owed(&mut self, session: SessionId, now: Instant) -> Option<Observed> {
+        if matches!(self.owed.front(), Some(Observed::Cleared { .. })) {
+            return self.owed.pop_front();
+        }
+        if std::mem::take(&mut self.lost) {
+            let returned = matches!(
+                self.owed.front(),
+                Some(Observed::Evidence {
+                    evidence: Evidence::PromptReturn,
+                    ..
+                })
+            );
+            if returned {
+                self.owed.pop_front();
+            }
+            return Some(Observed::Resync {
+                session,
+                interactive: self.fresh.any(),
+                returned,
+                at: now,
+            });
+        }
+        self.owed.pop_front()
+    }
+
+    fn owes(&self) -> bool {
+        self.lost || !self.owed.is_empty()
+    }
+}
+
+fn lock(state: &Mutex<PaneState>) -> MutexGuard<'_, PaneState> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl PaneFeed {
@@ -411,10 +475,12 @@ impl PaneFeed {
     /// The view is shown `bytes`. Called on the session's pump. Returns
     /// whether they asked the status query.
     pub fn output(&self, bytes: &[u8]) -> bool {
-        let mut state = self.lock();
+        let mut state = lock(&self.state);
         let state = &mut *state;
-        // A notice held for room goes first: it is older than this chunk.
-        self.flush(state);
+        // A notice owed goes first: it is older than this chunk.
+        if !state.lost {
+            self.flush(state);
+        }
         state.found_marks.clear();
         state.found_switches.clear();
         let _ = state.marks.scan(bytes, &mut state.found_marks);
@@ -490,50 +556,43 @@ impl PaneFeed {
             self.send(state, evidence, at);
         }
         if changed {
-            let item = Observed::Status {
-                session: self.session,
-                at,
-            };
-            self.queue(state, item, at);
+            self.status_notice(state, at);
         }
         state.shrink();
         asked
     }
 
-    /// The command ended, and its records go. A run bound to it still hears
-    /// what waited, such as its `done`: with no room, or no run, it is lost.
+    /// The command ended, and its records go. A run of that command still
+    /// hears what waited, such as its `done`; with no such run it is lost.
     fn clear(&self, state: &mut PaneState, at: Instant) {
-        let changes = {
+        let (command, changes) = {
             let mut records = self.status.records();
-            let changes = records.drain();
-            records.reset();
-            changes
+            (records.command(), records.end_command())
         };
         if !changes.is_empty() {
-            self.resynced(state, at);
-            let _ = self.offer(Observed::Cleared {
+            let item = Observed::Cleared {
                 session: self.session,
+                command,
                 changes,
                 at,
-            });
+            };
+            self.owe(state, item);
         }
     }
 
     /// The session's records changed by other than its output: its holder
-    /// painted them. No output may follow, so with no room the notice waits
-    /// for it in a task of its own. Called on the session's pump.
+    /// painted them. Called on the session's pump.
     pub fn reported(&self) {
+        self.status_notice(&mut lock(&self.state), Instant::now());
+    }
+
+    fn status_notice(&self, state: &mut PaneState, at: Instant) {
         let item = Observed::Status {
             session: self.session,
-            at: Instant::now(),
+            command: self.status.records().command(),
+            at,
         };
-        if let Some(item) = self.try_offer(item) {
-            let queue = self.evidence.clone();
-            tokio::spawn(async move {
-                // A gone observer reads nothing.
-                let _ = queue.send(item).await;
-            });
-        }
+        self.owe(state, item);
     }
 
     /// How many lines input the session is about to write submits: each CR
@@ -551,7 +610,7 @@ impl PaneFeed {
     /// [`Evidence::Submit`] each, at most [`MAX_SUBMITS`], so a long paste
     /// without brackets cannot fill the queue.
     pub fn submitted_lines(&self, lines: usize) {
-        let mut state = self.lock();
+        let mut state = lock(&self.state);
         state.at_prompt = false;
         let at = Instant::now();
         for _ in 0..lines.min(MAX_SUBMITS) {
@@ -568,66 +627,76 @@ impl PaneFeed {
             evidence,
             at,
         };
-        if self.resynced(state, at) && edge {
+        if evidence == Evidence::PromptReturn {
+            self.owe(state, item);
             return;
         }
-        if !state.lost && !self.offer(item) {
+        let lost = state.lost;
+        self.flush(state);
+        if state.lost || (lost && edge) {
+            return;
+        }
+        if !state.owed.is_empty()
+            || matches!(
+                self.evidence.try_send(item),
+                Err(mpsc::error::TrySendError::Full(_))
+            )
+        {
             state.lost = true;
+            self.wake(state);
         }
     }
 
-    /// A status notice: the latest one waits for room, the others are
-    /// replaced by it.
-    fn queue(&self, state: &mut PaneState, item: Observed, at: Instant) {
-        self.resynced(state, at);
-        state.held = Some(item);
+    fn owe(&self, state: &mut PaneState, item: Observed) {
+        state.keep(item);
         self.flush(state);
     }
 
-    /// Sends the held notice, after any resync owed, when there is room.
+    /// Reserve first, so the pump and the wake-up take the same next item.
     fn flush(&self, state: &mut PaneState) {
-        if state.lost {
+        while state.owes() {
+            match self.evidence.try_reserve() {
+                Ok(room) => {
+                    if let Some(item) = state.next_owed(self.session, Instant::now()) {
+                        room.send(item);
+                    }
+                }
+                Err(mpsc::error::TrySendError::Closed(())) => {
+                    state.owed.clear();
+                    state.lost = false;
+                }
+                Err(mpsc::error::TrySendError::Full(())) => {
+                    self.wake(state);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// One task per backed-up pane waits for capacity without holding the lock.
+    fn wake(&self, state: &mut PaneState) {
+        if state.waking {
             return;
         }
-        if let Some(held) = state.held.take() {
-            state.held = self.try_offer(held);
-        }
-    }
-
-    /// Sends the resync a lost item owes, when there is room. Whether it
-    /// was sent now; `state.lost` stays set when it could not be.
-    fn resynced(&self, state: &mut PaneState, at: Instant) -> bool {
-        if state.lost {
-            let resync = Observed::Resync {
-                session: self.session,
-                interactive: state.fresh.any(),
-                at,
-            };
-            if !self.offer(resync) {
-                return false;
+        let Some(runtime) = self.runtime.clone().or_else(|| Handle::try_current().ok()) else {
+            return;
+        };
+        state.waking = true;
+        let (queue, shared) = (self.evidence.clone(), Arc::clone(&self.state));
+        let session = self.session;
+        runtime.spawn(async move {
+            // A gone observer reads nothing.
+            while let Ok(room) = queue.reserve().await {
+                let mut state = lock(&shared);
+                if let Some(item) = state.next_owed(session, Instant::now()) {
+                    room.send(item);
+                }
+                if !state.owes() {
+                    state.waking = false;
+                    return;
+                }
             }
-            state.lost = false;
-            return true;
-        }
-        false
-    }
-
-    /// Whether the item was queued, or needs no queue: an observer that is
-    /// gone reads nothing.
-    fn offer(&self, item: Observed) -> bool {
-        self.try_offer(item).is_none()
-    }
-
-    /// Queues the item, or gives it back when there is no room.
-    fn try_offer(&self, item: Observed) -> Option<Observed> {
-        match self.evidence.try_send(item) {
-            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => None,
-            Err(mpsc::error::TrySendError::Full(item)) => Some(item),
-        }
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, PaneState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        });
     }
 }
 

@@ -23,9 +23,10 @@
 //! Times are milliseconds since the task started, as the tracker takes
 //! them; evidence keeps the time the session path saw it.
 //!
-//! The changes of a pane's OSC 7501 records go to its bound run, each in a
-//! batch of its own, so every one is published in order. With no bound run
-//! they stay in the records until the tracker binds one (ADR 0051).
+//! The changes of a pane's OSC 7501 records go to the bound run of their
+//! command, each in a batch of its own, so every one is published in order.
+//! With no such run they stay in the records until the tracker binds one
+//! (ADR 0051).
 //!
 //! [`Feed`]: super::feed::Feed
 
@@ -191,6 +192,7 @@ impl Driver {
             Observed::Resync {
                 session,
                 interactive,
+                returned,
                 at,
             } => {
                 // A bound run is checked by a read, as at attach: the same
@@ -205,20 +207,33 @@ impl Driver {
                     self.perform(actions);
                 }
                 let at = self.ms(at);
+                if returned {
+                    self.tracker.evidence(session, Evidence::PromptReturn, at);
+                }
                 self.tracker
                     .evidence(session, Evidence::Attach { interactive }, at);
             }
-            Observed::Status { session, at } => {
+            Observed::Status {
+                session,
+                command,
+                at,
+            } => {
                 let at = self.ms(at);
-                for change in self.tracker.reported(session, at) {
+                for change in self.tracker.reported(session, command, at) {
                     self.apply_report(session, change);
                 }
             }
             Observed::Cleared {
-                session, changes, ..
+                session,
+                command,
+                changes,
+                ..
             } => {
-                for change in changes {
-                    self.apply_report(session, change);
+                // Only to a run of the command that ended.
+                if self.tracker.runs(session, command) {
+                    for change in changes {
+                        self.apply_report(session, change);
+                    }
                 }
             }
         }
@@ -282,10 +297,11 @@ impl Driver {
             } = watch;
             // The wait fired: dropping it returns at once.
             drop(watch);
+            let now = self.now();
             let actions = {
                 let tracker = &mut self.tracker;
                 self.hub
-                    .batch(|batch| tracker.exited(batch, session, generation, process))
+                    .batch(|batch| tracker.exited(batch, session, generation, process, now))
             };
             self.perform(actions);
         }

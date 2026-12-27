@@ -99,8 +99,9 @@ impl Output {
                 (model, state.1)
             } else {
                 let mut model = Model::new(size, profile, history, ring.end());
-                // A report the hand-over cut in two ends in what follows.
-                let longest = MAX_OSC_PAYLOAD as u64 + 2;
+                // A split report can include ESC ], the full payload and
+                // the first ESC of the terminator.
+                let longest = MAX_OSC_PAYLOAD as u64 + 3;
                 let from = ring.end().saturating_sub(longest).max(ring.start());
                 if let Some(tail) = ring.since(from) {
                     model.hear(&tail);
@@ -1367,6 +1368,25 @@ mod tests {
         let state = serde_json::from_value(state).unwrap();
         let mut next = Output::load(state, &mut parts, 100).unwrap();
         next.push(b"p=codex\x07");
+        while next.step().0 {}
+        let records = next.model.records();
+        assert!(records.contains("state=done:app=codex"), "{records:?}");
+    }
+
+    /// The longest report, cut between the two bytes of its terminator.
+    #[test]
+    fn the_longest_report_cut_by_a_hand_over_is_read_whole() {
+        let pairs = "state=done:app=codex:x=";
+        let value = "a".repeat(MAX_OSC_PAYLOAD - "7501;".len() - pairs.len());
+        let mut output = Output::new(size(80, 24), Profile::default(), 100);
+        output.push(b"\x1b]7501;state=working:app=codex\x07");
+        output.push(format!("\x1b]7501;{pairs}{value}\x1b").as_bytes());
+        while output.step().0 {}
+        let mut parts = Parts::default();
+        let mut state = output.save(&mut parts).unwrap();
+        state.model = None;
+        let mut next = Output::load(state, &mut parts, 100).unwrap();
+        next.push(b"\\");
         while next.step().0 {}
         let records = next.model.records();
         assert!(records.contains("state=done:app=codex"), "{records:?}");
