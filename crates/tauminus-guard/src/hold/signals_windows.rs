@@ -26,8 +26,12 @@ const STOP: u8 = 2;
 
 /// The name of the event that asks holder `pid` to stop, while it runs.
 pub(super) fn stop_event(pid: u32) -> Option<String> {
-    let start = crate::sys::noted_start(pid)?;
-    Some(format!("tauminus-hold-stop-{pid}-{start}"))
+    Some(stop_event_of(pid, crate::sys::noted_start(pid)?))
+}
+
+/// The name of the event of the holder `pid` that started at `start`.
+pub(super) fn stop_event_of(pid: u32, start: u64) -> String {
+    format!("tauminus-hold-stop-{pid}-{start}")
 }
 
 /// What came since the last look.

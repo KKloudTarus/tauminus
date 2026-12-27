@@ -834,6 +834,12 @@ impl Event {
         // SAFETY: the handle is open for as long as `self`.
         unsafe { WaitForSingleObject(self.0.as_raw_handle(), u32::MAX) };
     }
+
+    #[cfg(test)]
+    pub(crate) fn is_set(&self) -> bool {
+        // SAFETY: the handle is open for as long as `self`.
+        unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+    }
 }
 
 /// Whether Windows reads `a` and `b` as the same name of a variable: case
