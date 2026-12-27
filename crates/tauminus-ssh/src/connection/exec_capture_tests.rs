@@ -187,6 +187,18 @@ impl server::Handler for TestServer {
         if command == b"wait" {
             return Ok(());
         }
+        if command == b"talks" {
+            let talk = session.handle();
+            tokio::spawn(async move {
+                for _ in 0..6 {
+                    sleep(Duration::from_millis(250)).await;
+                    let _ = talk.data(channel, b".".as_slice()).await;
+                }
+                let _ = talk.exit_status_request(channel, 0).await;
+                let _ = talk.close(channel).await;
+            });
+            return Ok(());
+        }
         if command == b"slow" {
             sleep(Duration::from_millis(600)).await;
         }
@@ -256,7 +268,7 @@ async fn capture(
     let permit = Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap();
     capture_exec(
         &tokio::runtime::Handle::current(),
-        Instant::now() + deadline,
+        (Patience::Total(deadline), Instant::now() + deadline),
         permit,
         closed,
         limit,
@@ -376,7 +388,7 @@ async fn cancellation_while_opening_the_native_helper_channel_skips_dispatch() {
         connection
             .exec_capture_if(
                 || (!receiver.has_changed().unwrap_or(true)).then_some("ok"),
-                Duration::from_secs(5),
+                Patience::Total(Duration::from_secs(5)),
                 32,
             )
             .await
@@ -394,6 +406,22 @@ async fn cancellation_while_opening_the_native_helper_channel_skips_dispatch() {
             .load(Ordering::Relaxed),
         0
     );
+}
+
+#[tokio::test]
+async fn a_command_may_take_longer_than_its_silence() {
+    let connection = connected_fixture(Arc::new(Fixture::default())).await;
+    let second = Duration::from_secs(1);
+    for (command, patience, said) in [
+        ("talks", Patience::Silence(second), Some("......")),
+        ("talks", Patience::Total(second), None),
+        ("wait", Patience::Silence(second), None),
+    ] {
+        let run = connection.exec_capture_if(|| Some(command), patience, 32);
+        let run = run.await.map(|run| run.unwrap().stdout);
+        let expected = said.map(|said| said.as_bytes().to_vec());
+        assert_eq!(run, expected.ok_or_else(|| EXEC_TIMEOUT.to_owned()));
+    }
 }
 
 #[tokio::test]

@@ -71,9 +71,25 @@ impl Drop for CloseOnDrop {
     }
 }
 
+/// How long a remote command may take.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Patience {
+    /// From its start to its end.
+    Total(Duration),
+    /// Until its first output, and after each part of it.
+    Silence(Duration),
+}
+
+impl Patience {
+    fn first(self) -> Instant {
+        let (Self::Total(time) | Self::Silence(time)) = self;
+        Instant::now() + time
+    }
+}
+
 async fn capture_exec<'a>(
     runtime: &tokio::runtime::Handle,
-    deadline: Instant,
+    (patience, deadline): (Patience, Instant),
     permit: OwnedSemaphorePermit,
     mut closed: watch::Receiver<bool>,
     max_bytes: usize,
@@ -107,19 +123,23 @@ async fn capture_exec<'a>(
         guard.finish(deadline).await;
         return Ok(None);
     };
-    let result = timeout_at(deadline, read_exec(guard.channel(), command, max_bytes)).await;
+    let mut deadline = deadline;
+    let result = read_exec(guard.channel(), command, max_bytes, patience, &mut deadline).await;
     guard.finish(deadline).await;
-    result.map_err(timed_out)?.map(Some)
+    result.map(Some)
 }
 
 async fn read_exec(
     channel: &mut Channel<Msg>,
     command: &str,
     max_bytes: usize,
+    patience: Patience,
+    deadline: &mut Instant,
 ) -> Result<ExecCapture, String> {
-    channel
-        .exec(true, command)
+    let timed_out = |_| EXEC_TIMEOUT.to_owned();
+    timeout_at(*deadline, channel.exec(true, command))
         .await
+        .map_err(timed_out)?
         .map_err(|error| error.to_string())?;
     let mut capture = ExecCapture {
         stdout: Vec::new(),
@@ -127,9 +147,15 @@ async fn read_exec(
         signaled: false,
     };
     let mut eof = false;
-    while let Some(message) = channel.wait().await {
+    while let Some(message) = timeout_at(*deadline, channel.wait())
+        .await
+        .map_err(timed_out)?
+    {
         match message {
             ChannelMsg::Data { data } => {
+                if matches!(patience, Patience::Silence(_)) {
+                    *deadline = patience.first();
+                }
                 if data.len() > max_bytes - capture.stdout.len() {
                     return Err("remote command output exceeded limit".into());
                 }
@@ -301,7 +327,7 @@ impl Connection {
         timeout: Duration,
         max_bytes: usize,
     ) -> Result<ExecCapture, String> {
-        self.exec_capture_if(|| Some(command), timeout, max_bytes)
+        self.exec_capture_if(|| Some(command), Patience::Total(timeout), max_bytes)
             .await?
             .ok_or_else(|| "Command was cancelled before dispatch".to_owned())
     }
@@ -310,10 +336,10 @@ impl Connection {
     pub(crate) async fn exec_capture_if<'a>(
         &self,
         command: impl FnOnce() -> Option<&'a str>,
-        timeout: Duration,
+        patience: Patience,
         max_bytes: usize,
     ) -> Result<Option<ExecCapture>, String> {
-        let deadline = Instant::now() + timeout;
+        let deadline = patience.first();
         let permit = timeout_at(deadline, Arc::clone(&self.exec_opens).acquire_owned())
             .await
             .map_err(|_| EXEC_TIMEOUT.to_owned())?
@@ -327,7 +353,7 @@ impl Connection {
         let (interest, _caller) = oneshot::channel::<()>();
         capture_exec(
             &self.runtime,
-            deadline,
+            (patience, deadline),
             permit,
             self.closed_watch(),
             max_bytes,

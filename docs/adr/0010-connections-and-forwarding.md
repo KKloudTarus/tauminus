@@ -196,7 +196,11 @@ never counts against the account once per transfer. Two downloads to one local f
 
 On the two-pane SFTP page, Replace authorizes one version of a regular
 file. The transfer moves the original aside and checks its digest before
-publishing. On Windows it copies the original DACL to the staged replacement.
+publishing. Nobody finds a file at the path until then, so on an SSH host the
+Python helper computes that digest there: a download of the original would keep
+the path empty for as long as it takes. The helper reports while it reads, and
+after 20 seconds without a word the original is put back. On Windows the transfer
+copies the original DACL to the staged replacement.
 If a local restore cannot put the original back, the error reports its path
 under `.tauminus-replace-*/original/<basename>` beside the destination.
 For a remote replacement, the transfer records the target and backup paths

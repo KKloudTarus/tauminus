@@ -14,6 +14,7 @@ mod support;
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -25,7 +26,7 @@ use tauminus_app::ports::{
 use tauminus_app::project_files::contract::run_project_fs_contract;
 use tauminus_domain::{HostPath, Route};
 use tauminus_ssh::{AgentSource, HostKeyStore, RusshConnector};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
 
 const MIB: usize = 1024 * 1024;
@@ -58,6 +59,63 @@ impl Setup {
 }
 
 impl Setup {
+    /// SFTP through a network that brings only `rate` bytes a second from the
+    /// server, and how many those were.
+    async fn slowly(
+        &self,
+        rate: u32,
+    ) -> (Arc<dyn SshConnection>, Arc<dyn SftpPort>, Arc<AtomicU64>) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let (port, server) = (listener.local_addr().unwrap().port(), self.sshd.port);
+        let received = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&received);
+        tokio::spawn(async move {
+            let (client, _) = listener.accept().await.unwrap();
+            let server = tokio::net::TcpStream::connect(("127.0.0.1", server))
+                .await
+                .unwrap();
+            let (mut from_client, mut to_client) = client.into_split();
+            let (mut from_server, mut to_server) = server.into_split();
+            tokio::spawn(async move { tokio::io::copy(&mut from_client, &mut to_server).await });
+            let mut bytes = vec![0; 16 * 1024];
+            while let Ok(read @ 1..) = from_server.read(&mut bytes).await {
+                let read = u32::try_from(read).unwrap();
+                count.fetch_add(read.into(), Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_secs(1) * read / rate).await;
+                let read = read as usize;
+                if to_client.write_all(&bytes[..read]).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let known = format!("[127.0.0.1]:{port} {}\n", self.sshd.host_public_key());
+        std::fs::write(self.scratch.path("known_slow"), known).unwrap();
+        let store = HostKeyStore::new(
+            vec![self.scratch.path("known_slow")],
+            self.scratch.path("tauminus_known_slow"),
+        );
+        let connector = RusshConnector::new(store, Some(self.scratch.0.clone()), AgentSource::None);
+        let target = target(
+            endpoint("127.0.0.1", port),
+            vec![],
+            Route::Direct,
+            key_auth(&[self.scratch.path("id")]),
+        );
+        let connection = connector
+            .connection(
+                &target,
+                ScriptedPrompter::new(vec![]),
+                Arc::default(),
+                false,
+            )
+            .await
+            .expect("logs in over the slow network");
+        let sftp = connection.open_sftp().await.expect("sftp starts");
+        (connection, sftp, received)
+    }
+
     /// A path in the scratch directory, as a string for the server.
     fn remote(&self, name: &str) -> String {
         self.scratch.path(name).to_string_lossy().into_owned()
@@ -688,7 +746,7 @@ async fn unavailable_upload_cleanup_retains_only_a_deletion_receipt() {
     })
     .await;
     drop(retry);
-    assert!(!retired.load(std::sync::atomic::Ordering::Acquire));
+    assert!(!retired.load(Ordering::Acquire));
     assert!(!Path::new(&job.remote).exists());
     let tauminus_domain::Start::Resume { offset } = setup
         .sftp
@@ -809,6 +867,59 @@ async fn interactive_upload_publishes_only_over_the_approved_remote_version() {
         .unwrap();
     assert_eq!(std::fs::read(&job.remote).unwrap(), b"incoming content");
     assert_eq!(std::fs::read_dir(&job.state).unwrap().count(), 0);
+}
+
+/// While Replace looks at the original, nobody finds a file at its path. That
+/// must not last as long as a download of it.
+#[tokio::test]
+async fn replace_over_a_slow_network_does_not_read_the_original_back() {
+    let Some(setup) = setup().await else { return };
+    let (_connection, slow, received) = setup.slowly(1024 * 1024).await;
+    let mut job = upload(&setup, "incoming", "target");
+    job.destination_login = Some("test-login".into());
+    std::fs::write(&job.local, b"incoming content").unwrap();
+    let original = vec![b'o'; 4 * MIB];
+    std::fs::write(&job.remote, &original).unwrap();
+    let approval = tauminus_app::FileVersion::remote(setup.sftp.as_ref(), &job.remote)
+        .await
+        .unwrap()
+        .unwrap();
+    let replace = || async {
+        let before = received.load(Ordering::Relaxed);
+        let result = slow
+            .upload_interactive(&job, progress().0, never(), Some(approval))
+            .await;
+        let read = received.load(Ordering::Relaxed) - before;
+        assert!(read < original.len() as u64 / 16, "{read} bytes came back");
+        result
+    };
+
+    // Only its contents tell that it changed. It is put back.
+    let time = std::fs::metadata(&job.remote).unwrap().modified().unwrap();
+    let mut changed = original.clone();
+    changed[3 * MIB] = b'c';
+    let write = |contents: &[u8]| {
+        std::fs::write(&job.remote, contents).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&job.remote)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    };
+    write(&changed);
+    assert!(matches!(replace().await, Err(SftpError::Exists(_))));
+    assert_eq!(std::fs::read(&job.remote).unwrap(), changed);
+
+    write(&original);
+    replace().await.unwrap();
+    assert_eq!(std::fs::read(&job.remote).unwrap(), b"incoming content");
+    let left: Vec<_> = std::fs::read_dir(&setup.scratch.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.contains("tauminus-old") || name.contains("tauminus-part"))
+        .collect();
+    assert_eq!(left, [""; 0]);
 }
 
 #[tokio::test]

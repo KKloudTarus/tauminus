@@ -18,7 +18,7 @@ use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use sha2::{Digest, Sha256};
 use tauminus_app::ports::{
     BoxFuture, CopyMeta, CopyPublication, EntryKind, HostCopy, RemoteEntry, RemoteMetadata,
-    RemoteRead, RemoteWrite, SftpError,
+    RemoteRead, RemoteWrite, SftpError, SftpPort as _,
 };
 use tauminus_domain::{Source, Start, copy_mode, plan, remote_join, remote_parent};
 
@@ -509,26 +509,53 @@ impl Writer {
     /// whose permissions are not reported is put back, and the copy fails.
     async fn judge_aside(&self, old: &str) -> Result<Option<u32>, SftpError> {
         let looked = target_state(self.sftp.raw.lstat(old).await.map(|a| a.attrs), true);
-        if let Some(approval) = self.approval {
-            match tauminus_app::FileVersion::remote(&self.sftp, old).await {
-                Ok(Some(found)) if found == approval => {}
-                Ok(_) => {
-                    return Err(self
-                        .restore(old, SftpError::Exists(self.job.to.clone()))
-                        .await);
+        let approved = match (&looked, self.approval) {
+            (Ok(attrs), Some(approval)) => {
+                if approval_matches(self.approval, attrs.as_ref()) {
+                    self.is_version(old, approval).await
+                } else {
+                    Ok(false)
                 }
-                Err(error) => return Err(self.restore(old, error).await),
             }
+            _ => Ok(true),
+        };
+        match approved {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(self
+                    .restore(old, SftpError::Exists(self.job.to.clone()))
+                    .await);
+            }
+            Err(error) => return Err(self.restore(old, error).await),
         }
         match looked {
-            Ok(ref attrs) if !approval_matches(self.approval, attrs.as_ref()) => Err(self
-                .restore(old, SftpError::Exists(self.job.to.clone()))
-                .await),
             Ok(Some(attrs)) if attrs.is_symlink() => Ok(None),
             Ok(Some(attrs)) => Ok(attrs.permissions),
             Ok(None) => Ok(None),
             Err(error) => Err(self.restore(old, error).await),
         }
+    }
+
+    /// Whether the file moved aside is still the version the user approved. The
+    /// host reads its contents: until the copy is in its place nobody finds a
+    /// file there, and a download would take the longest part of that.
+    async fn is_version(
+        &self,
+        old: &str,
+        approval: tauminus_app::FileVersion,
+    ) -> Result<bool, SftpError> {
+        let Some(attrs) = self.sftp.snapshot_metadata(old).await? else {
+            return Ok(false);
+        };
+        let digest = match self.sftp.digest_on_host(old).await {
+            Ok(digest) => digest,
+            Err(SftpError::Changed) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        Ok(
+            tauminus_app::FileVersion::of_remote(&attrs, digest) == Some(approval)
+                && self.sftp.snapshot_metadata(old).await? == Some(attrs),
+        )
     }
 
     /// Puts the file moved aside back with a rename that fails if
