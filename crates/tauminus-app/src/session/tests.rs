@@ -4166,7 +4166,7 @@ impl Terminator for Rooted {
 #[tokio::test(start_paused = true)]
 async fn an_observed_pane_feeds_the_observer() {
     use crate::observer::engine::Evidence;
-    use crate::observer::feed::{Feed, Lifecycle, Observed};
+    use crate::observer::feed::{Feed, Lifecycle, Observed, Update};
     use crate::observer::{ObservationHub, ObserverMode};
 
     let h = Harness::new(config());
@@ -4240,11 +4240,17 @@ async fn an_observed_pane_feeds_the_observer() {
             events_tx.send(TerminalEvent::Repaint(paint)).await.unwrap();
         }
         settle().await;
-        assert!(matches!(
-            queues.evidence.try_recv(),
-            Ok(Observed::Resync { session, interactive, .. })
-                if session == id && interactive == counts
-        ));
+        let updates = queues.updates.take();
+        assert!(
+            matches!(
+                updates[..],
+                [Update {
+                    resync: Some(Observed::Resync { session, interactive, .. }),
+                    report: None,
+                }] if session == id && interactive == counts
+            ),
+            "{updates:?}"
+        );
         assert!(queues.evidence.try_recv().is_err());
     }
 

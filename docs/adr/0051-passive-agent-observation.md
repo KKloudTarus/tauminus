@@ -396,6 +396,16 @@ picture. When the picture makes up for output the app missed, a line entered
 before the gap counts as well, because the shell may have read it after the
 picture was taken.
 
+Panes share one bounded queue for their evidence, and the terminal never waits
+for it. A picture, and whatever finds no room, waits beside the queue and wakes
+the observer: for each pane the latest resync and the latest status report. So
+nothing depends on the pane having more to say. The observer takes all that has
+come before a read decides on a run. A resync stands for all older evidence of
+its pane, also for what is still queued. A line that found no room voids the
+modes from before it, unless the shell said that a command reads it. An agent
+that Enter was sent to just then may have only its badge until it next turns a
+mode on.
+
 Two scenarios test a late read: "late read after reset" and "out-of-order
 read". Each slows the read that would confirm the agent under the epic's
 proposed schedule (probes at 150, 550, 1300 and 2000 ms, and its two-sample

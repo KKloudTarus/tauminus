@@ -90,7 +90,8 @@
 //! In any shell, an Enter read by a pager looks like a line typed ahead,
 //! and costs at most one extra window at a prompt return; so does each
 //! line of an unbracketed paste a program reads rather than the shell. More
-//! lines than `feed::MAX_SUBMITS` in one write count as that many.
+//! lines than `feed::MAX_SUBMITS` in one write count as that many, and lines
+//! typed before evidence was lost as one at most.
 //!
 //! # Generations and failures
 //!

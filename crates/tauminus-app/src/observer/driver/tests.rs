@@ -215,15 +215,12 @@ async fn a_lost_item_resyncs_the_pane_from_its_modes() {
         world.probe.set(root(1), agent("claude-code", CLAUDE));
         pane.output(b"\x1b]133;C\x07\x1b[?1049h");
         wait(3000).await;
-        // A keystroke line in the CLI, which alone proves nothing.
-        pane.submitted_lines(1);
-        wait(3000).await;
         world.shown(1)
     }
     // Nothing lost: the fresh edge binds.
     assert_eq!(run(64).await.as_deref(), Some("claude-code"));
-    // Lost: the resync before the next item carries the modes on now, a
-    // trusted interactive state, and with the verified identity it binds.
+    // Lost: the resync carries the modes on now, a trusted interactive state,
+    // and with the verified identity it binds. The pane says nothing more.
     assert_eq!(run(2).await.as_deref(), Some("claude-code"));
 }
 
@@ -309,6 +306,216 @@ async fn a_line_typed_right_after_the_picture_outdates_its_modes() {
             );
         }
     }
+}
+
+/// Another pane fills the shared queue before the observer reads it. Whatever
+/// finds no room there reaches it all the same, also when the pane says nothing
+/// more: the picture of an agent, and Enter at a prompt after the picture.
+#[tokio::test(start_paused = true)]
+async fn a_full_queue_loses_neither_the_picture_nor_the_line_after_it() {
+    let queue = crate::observer::feed::EVIDENCE_QUEUE;
+    for queued in queue - 3..=queue {
+        let world = World::new();
+        let noisy = world.attach(9);
+        for _ in 0..queued {
+            noisy.submitted_lines(1);
+        }
+        let paint = |session, picture: &[u8]| {
+            let pane = world.attach(session);
+            pane.repaint(&Repaint::Start { fresh: true });
+            pane.repaint(&Repaint::Bytes(picture.to_vec()));
+            pane.repaint(&Repaint::End { same: false });
+            pane
+        };
+        let _agent = paint(1, b"\x1b[?2004h");
+        world.probe.set(root(1), agent("claude-code", CLAUDE));
+        // One-shot, behind the line editor's bracketed paste.
+        let prompt = paint(2, b"$ \x1b[?2004h");
+        prompt.submitted_lines(1);
+        prompt.output(b"\x1b[?2004l");
+        world.probe.set(root(2), agent("codex", CODEX));
+        // The same, and its editor's mode stays on.
+        let still = paint(3, b"$ \x1b[?2004h");
+        still.submitted_lines(1);
+        world.probe.set(root(3), agent("codex", CODEX + 1));
+        wait(3000).await;
+        assert_eq!(
+            [1, 2, 3].map(|pane| (world.shown(pane), world.badge(pane))),
+            [
+                (Some("claude-code".to_owned()), None),
+                (None, Some("codex".to_owned())),
+                (None, Some("codex".to_owned())),
+            ],
+            "{queued} queued before"
+        );
+        assert_eq!(world.probe.waits(), 1, "{queued} queued before");
+    }
+}
+
+/// Nothing is read of an idle pane and nothing is queued: the picture alone
+/// wakes the observer.
+#[tokio::test(start_paused = true)]
+async fn a_picture_is_enough_to_look_again() {
+    let world = World::new();
+    let pane = world.attach(1);
+    wait(60_000).await;
+    world.probe.set(root(1), agent("claude-code", CLAUDE));
+    pane.repaint(&Repaint::Start { fresh: false });
+    pane.repaint(&Repaint::Bytes(b"\x1b[?1049h".to_vec()));
+    pane.repaint(&Repaint::End { same: false });
+    wait(3000).await;
+    assert_eq!(world.shown(1).as_deref(), Some("claude-code"));
+}
+
+/// What is still queued when a line finds no room came before that line: a mode
+/// an earlier program turned on is not the evidence of the one it starts.
+#[tokio::test(start_paused = true)]
+async fn a_lost_line_outdates_what_is_still_queued() {
+    let world = World::with_capacity(2);
+    let pane = world.attach(1);
+    pane.submitted_lines(1);
+    pane.output(b"\x1b[?2004h");
+    pane.submitted_lines(1);
+    world.probe.set(root(1), agent("codex", CODEX));
+    wait(3000).await;
+    assert_eq!(world.shown(1), None);
+    assert_eq!(world.badge(1).as_deref(), Some("codex"));
+    // What it turns on itself is.
+    pane.output(b"\x1b[?1049h");
+    wait(3000).await;
+    assert_eq!(world.shown(1).as_deref(), Some("codex"));
+}
+
+/// The observer's task taken step by step, with a pane that has codex in front.
+struct Steps {
+    hub: Arc<ObservationHub>,
+    probe: Arc<FakeProbe>,
+    driver: Driver,
+    pane: Arc<PaneFeed>,
+    _feed: Feed,
+}
+
+impl Steps {
+    fn new(capacity: usize) -> Self {
+        let hub = Arc::new(ObservationHub::new(ObserverMode::Passive));
+        let probe = Arc::new(FakeProbe::new(ObserverCapability::Supported));
+        hub.register_backend(HostRef::Local, probe.capability());
+        let (feed, queues) = Feed::with_capacity(Arc::clone(&hub), capacity);
+        let driver = Driver::new(
+            Arc::clone(&hub),
+            Arc::clone(&probe) as Arc<dyn ForegroundProbe>,
+            queues,
+        );
+        probe.set(root(1), agent("codex", CODEX));
+        let pane = feed
+            .attach(SessionId::new(1), &SessionMeta::local(), Some(root(1)))
+            .unwrap();
+        Self {
+            hub,
+            probe,
+            driver,
+            pane,
+            _feed: feed,
+        }
+    }
+
+    /// The picture of the restored terminal: a mode that programs turn on is on.
+    fn picture(&self) {
+        self.pane.repaint(&Repaint::Start { fresh: true });
+        self.pane
+            .repaint(&Repaint::Bytes(b"$ \x1b[?2004h".to_vec()));
+        self.pane.repaint(&Repaint::End { same: false });
+    }
+
+    /// The reads of the next seconds, and how many those were. `meanwhile` gets
+    /// the number of the one that is under way.
+    async fn read(&mut self, meanwhile: impl Fn(&PaneFeed, usize)) -> usize {
+        let mut reads = 0;
+        for _ in 0..8 {
+            wait(500).await;
+            let probes = self.driver.tracker.due(self.driver.now());
+            if !probes.is_empty() {
+                reads += 1;
+                meanwhile(&self.pane, reads);
+            }
+            let found = vec![agent("codex", CODEX); probes.len()];
+            self.driver.applied(probes, Some(found));
+        }
+        reads
+    }
+}
+
+/// Enter comes after the picture of a prompt, while a read is under way: the
+/// read decides nothing before the line is known, wherever that waits. Only a
+/// line that found room after the first read changes nothing, as in any pane.
+#[tokio::test(start_paused = true)]
+async fn a_read_decides_after_all_that_came_before_it() {
+    for (lines, at) in [(1, 1), (2, 1), (2, 2)] {
+        let mut steps = Steps::new(1);
+        steps.picture();
+        steps.driver.catch_up(None);
+        let enter = |pane: &PaneFeed, read| {
+            if read == at {
+                pane.submitted_lines(lines);
+            }
+        };
+        assert!(steps.read(enter).await > 2);
+        assert_eq!(steps.hub.snapshot().rows, [], "{lines} lines, read {at}");
+        assert_eq!(steps.probe.waits(), 0);
+    }
+}
+
+/// The claim of a pane and its first items can both come right before those are
+/// taken off the queue.
+#[tokio::test(start_paused = true)]
+async fn the_first_items_of_a_pane_count_when_its_claim_is_still_queued() {
+    let mut steps = Steps::new(2);
+    steps.pane.submitted_lines(1);
+    steps.pane.output(b"\x1b[?1049h");
+    steps.driver.catch_up(None);
+    steps.read(|_, _| ()).await;
+    assert_eq!(steps.hub.snapshot().rows.len(), 1);
+}
+
+/// The task counts the queue, a report finds room there, and the pane's next
+/// one waits beside it before the task takes that.
+#[tokio::test(start_paused = true)]
+async fn an_older_status_report_does_not_undo_a_newer_one() {
+    let mut steps = Steps::new(1);
+    steps.picture();
+    steps.driver.catch_up(None);
+    steps.read(|_, _| ()).await;
+    steps
+        .pane
+        .output(b"\x1b]7501;state=working:app=codex\x1b\\");
+    steps.pane.output(b"\x1b]7501;state=idle:app=codex\x1b\\");
+    let older = steps.driver.queues.evidence.try_recv().unwrap();
+    steps.driver.catch_up(None);
+    steps.driver.observed(older);
+    assert_eq!(steps.hub.snapshot().rows[0].status.activity, Activity::Idle);
+}
+
+/// A run's last report counts although it found no room and the run says
+/// nothing more, and an older one that is still queued does not undo it.
+#[tokio::test(start_paused = true)]
+async fn the_last_status_report_counts_when_the_queue_was_full() {
+    let world = World::with_capacity(2);
+    let pane = world.attach(1);
+    wait(3000).await;
+    starts(&world, &pane, 1, "codex", CODEX);
+    wait(3000).await;
+    assert_eq!(world.shown(1).as_deref(), Some("codex"));
+    pane.output(b"\x1b]7501;state=idle:app=codex\x1b\\");
+    pane.output(b"\x1b]7501;state=idle:app=codex\x1b\\");
+    pane.output(b"\x1b]7501;state=working:app=codex\x1b\\");
+    wait(10).await;
+    assert_eq!(world.activity(1), Some(Activity::Working));
+    // One the run refuses, as another product's, undoes none before it.
+    pane.output(b"\x1b]7501;state=working:app=codex\x1b\\");
+    pane.output(b"\x1b]7501;state=idle:app=codex\x1b\\");
+    pane.output(b"\x1b]7501;state=working:app=claude-code\x1b\\");
+    wait(10).await;
+    assert_eq!(world.activity(1), Some(Activity::Idle));
 }
 
 /// A session that fell behind is painted anew while its agent runs: the same
