@@ -148,7 +148,9 @@ esac"#
         for (script, deadline, expected) in [
             (
                 "echo $$ > pid; exec sleep 20",
-                Duration::from_millis(300),
+                // macOS checks a new program before its first start, which
+                // takes up to half a second.
+                Duration::from_secs(3),
                 ErrorCode::TimedOut,
             ),
             (

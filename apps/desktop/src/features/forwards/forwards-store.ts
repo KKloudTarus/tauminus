@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { messageOf } from "@/features/hosts/hosts-store.ts";
+import type { PromptHandler } from "@/ipc/sessions.ts";
 import {
   type AnswerSpec,
   type ForwardState,
@@ -147,14 +148,14 @@ export class ForwardsStore {
   }
 
   /** Starts a stopped rule, or stops one that runs or is starting. */
-  toggle(host: string, rule: string): Promise<void> {
+  toggle(host: string, rule: string, onPrompt?: PromptHandler): Promise<void> {
     return this.isRunning(host, rule) || this.isStarting(host, rule)
       ? this.stop(host, rule)
-      : this.start(host, rule);
+      : this.start(host, rule, onPrompt);
   }
 
-  async start(host: string, rule: string): Promise<void> {
-    return this.#run(host, rule, "start");
+  async start(host: string, rule: string, onPrompt?: PromptHandler): Promise<void> {
+    return this.#run(host, rule, "start", onPrompt);
   }
 
   async apply(host: string, rule: string): Promise<void> {
@@ -170,19 +171,26 @@ export class ForwardsStore {
     await this.refresh();
   }
 
-  async #run(host: string, rule: string, action: "start" | "apply"): Promise<void> {
+  async #run(
+    host: string,
+    rule: string,
+    action: "start" | "apply",
+    onPrompt?: PromptHandler,
+  ): Promise<void> {
     const key = ruleKey(host, rule);
     if (this.#state.busy.has(key)) return;
     this.#mark(key, true);
     const mine = new Set<PendingPrompt>();
     try {
-      await this.#client[action](host, rule, (prompt, withdrawn) =>
-        this.#ask(prompt, mine, withdrawn),
+      await this.#client[action](
+        host,
+        rule,
+        onPrompt ?? ((prompt, withdrawn) => this.#ask(prompt, mine, withdrawn)),
       );
       this.#setError(key, undefined);
     } catch (error) {
       if (error instanceof SessionCommandError && error.code === "vault_locked") {
-        this.#unlock(() => void this.#run(host, rule, action));
+        this.#unlock(() => void this.#run(host, rule, action, onPrompt));
       } else if (!(error instanceof SessionCommandError && error.code === "cancelled")) {
         this.#setError(key, messageOf(error));
       }
