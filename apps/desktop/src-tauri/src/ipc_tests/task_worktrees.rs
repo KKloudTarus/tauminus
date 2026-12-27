@@ -2530,6 +2530,24 @@ impl BoundHostExec for FaultyCheckout {
         self.inner.run_worktree_move(request, git_dir)
     }
 
+    fn remove_emptied_checkout<'a>(
+        &'a self,
+        folder: &'a str,
+        identity: DirIdentity,
+        aside: &'a str,
+    ) -> BoxFuture<'a, Result<bool, ExecError>> {
+        self.inner.remove_emptied_checkout(folder, identity, aside)
+    }
+
+    fn settle_checkout_link<'a>(
+        &'a self,
+        folder: &'a str,
+        aside: &'a str,
+        restore: bool,
+    ) -> BoxFuture<'a, Result<(), ExecError>> {
+        self.inner.settle_checkout_link(folder, aside, restore)
+    }
+
     fn dir_identity<'a>(
         &'a self,
         path: &'a str,
@@ -2574,9 +2592,13 @@ fn has_words(request: &ExecRequest, words: &[&str]) -> bool {
     request.argv.windows(words.len()).any(|at| at == words)
 }
 
-/// The checkout `git worktree remove` is asked to delete: it was moved aside by then.
-fn removed_checkout(request: &ExecRequest) -> std::path::PathBuf {
-    request.argv.last().unwrap().into()
+/// Git takes the tracked files out of the checkout, which was moved aside by then.
+const EMPTYING: [&str; 3] = ["read-tree", "-m", "-u"];
+
+/// The folder a Git request runs in.
+fn folder_of(request: &ExecRequest) -> std::path::PathBuf {
+    let mut words = request.argv.iter().skip_while(|word| *word != "-C");
+    words.nth(1).unwrap().into()
 }
 
 /// Git from inside a fault, which already runs on the async runtime.
@@ -2922,7 +2944,7 @@ fn agent_worktree_without_work_is_removed_with_its_branch() {
     let held = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = Arc::clone(&held);
     f.break_git(move |request| {
-        if has_words(request, &["worktree", "remove"]) || has_words(request, &["branch", "-d"]) {
+        if has_words(request, &["worktree", "remove"]) || has_words(request, &["update-ref"]) {
             let file = std::fs::OpenOptions::new().write(true).open(&lock).unwrap();
             seen.lock().unwrap().push(file.try_lock().is_err());
         }
@@ -3017,11 +3039,12 @@ fn agent_worktree_is_kept_when_a_check_fails_or_its_answer_is_lost() {
     let f = AgentFixture::new("agent-worktree-doubt");
     let mut made = f.create("cart");
     let path = Path::new(made.tree.path.as_str()).to_owned();
-    let checks: [&[&str]; 5] = [
+    let checks: [&[&str]; 6] = [
         &["worktree", "list"],
         &["--verify", "HEAD^{commit}"],
         &["ls-files", "-v"],
         &["status"],
+        &EMPTYING,
         &["worktree", "remove"],
     ];
     for words in checks {
@@ -3042,14 +3065,26 @@ fn agent_worktree_is_kept_when_a_check_fails_or_its_answer_is_lost() {
                     }
                 })
             });
-            f.assert_kept(&made, f.finish(&made));
+            let why = f.assert_kept(&made, f.finish(&made));
+            // Each fault must be reached, not stopped at the look at the checkout.
+            assert!(
+                !matches!(why, TaskWorktreeError::Selection),
+                "{words:?} {lost}: {why:?}"
+            );
+            // The folder put back after Git did not drop its record is a new one.
+            if words == ["worktree", "remove"] {
+                f.mend_git();
+                run_test_git(&f.root, &["worktree", "remove", made.tree.path.as_str()]);
+                run_test_git(&f.root, &["branch", "-d", "task/cart"]);
+                made = f.create("cart");
+            }
         }
     }
 
     // Git changed under the checks: nothing is removed from another branch.
     f.break_git(|request| {
-        if has_words(request, &["worktree", "remove"]) {
-            git_now(&removed_checkout(request), &["switch", "-c", "late"]);
+        if has_words(request, &EMPTYING) {
+            git_now(&folder_of(request), &["switch", "-c", "late"]);
         }
         None
     });
@@ -3057,11 +3092,11 @@ fn agent_worktree_is_kept_when_a_check_fails_or_its_answer_is_lost() {
     f.mend_git();
     run_test_git(&path, &["switch", "task/cart"]);
 
-    // A file written after the checks: Git itself refuses, as nothing is forced.
+    // A file written after the checks: its folder is not removed.
     let written = path.join("late.txt");
     f.break_git(|request| {
-        if has_words(request, &["worktree", "remove"]) {
-            std::fs::write(removed_checkout(request).join("late.txt"), b"late").unwrap();
+        if has_words(request, &EMPTYING) {
+            std::fs::write(folder_of(request).join("late.txt"), b"late").unwrap();
         }
         None
     });
@@ -3077,7 +3112,7 @@ fn agent_worktree_is_kept_when_a_check_fails_or_its_answer_is_lost() {
     let root = f.root.clone();
     f.break_git(move |request| {
         has_words(request, &["worktree", "remove"]).then(|| {
-            let checkout = removed_checkout(request);
+            let checkout = std::path::PathBuf::from(request.argv.last().unwrap());
             git_now(&root, &["worktree", "remove", checkout.to_str().unwrap()]);
             Err(ExecError::Unresolved("lost".into()))
         })
@@ -3135,23 +3170,16 @@ fn agent_worktree_branch_git_does_not_delete_is_reported() {
 
     let lost = f.create("lost");
     f.break_git(|request| {
-        has_words(request, &["branch", "-d"]).then(|| Err(ExecError::Unresolved("lost".into())))
+        has_words(request, &["update-ref"]).then(|| Err(ExecError::Unresolved("lost".into())))
     });
     left(&lost);
     f.mend_git();
 
-    // Another ref already stands where the stand-in upstream goes.
-    let taken = f.create("taken");
-    let stand_in = "refs/tauminus/removing/task/taken";
-    run_test_git(&f.root, &["update-ref", stand_in, "HEAD"]);
-    left(&taken);
-    run_test_git(&f.root, &["update-ref", "-d", stand_in]);
-
     // A commit made after the checks keeps its branch.
     let late = f.create("late");
     f.break_git(|request| {
-        if has_words(request, &["worktree", "remove"]) {
-            let checkout = removed_checkout(request);
+        if has_words(request, &EMPTYING) {
+            let checkout = folder_of(request);
             git_now(&checkout, &["commit", "--allow-empty", "-m", "late"]);
         }
         None
@@ -3162,11 +3190,7 @@ fn agent_worktree_branch_git_does_not_delete_is_reported() {
         git_text(&f.root, &["log", "-1", "--format=%s", "task/late"]),
         "late"
     );
-    assert_eq!(
-        f.task_branches(),
-        "task/late\ntask/locked\ntask/lost\ntask/taken"
-    );
-    assert_eq!(git_text(&f.root, &["for-each-ref", "refs/tauminus/"]), "");
+    assert_eq!(f.task_branches(), "task/late\ntask/locked\ntask/lost");
 }
 
 #[test]
@@ -3188,17 +3212,6 @@ fn agent_worktree_from_a_linked_checkout_with_its_own_commit_ends_clean() {
     assert!(!Path::new(made.tree.path.as_str()).exists());
     let listed = git_text(&f.root, &["worktree", "list", "--porcelain"]);
     assert!(!listed.contains("task-cart"), "{listed}");
-    assert_eq!(f.task_branches(), "");
-    assert_eq!(git_text(&f.root, &["for-each-ref", "refs/tauminus/"]), "");
-
-    // The answer to the stand-in's removal is lost: the deletion of the branch stands.
-    let made = create_in(&f.projects, &other, Some("cart")).unwrap();
-    f.break_git(|request| {
-        has_words(request, &["update-ref", "--no-deref", "-d"])
-            .then(|| Err(ExecError::Unresolved("lost".into())))
-    });
-    let end = f.finish(&made);
-    assert!(matches!(end, AgentWorktreeEnd::Removed), "{end:?}");
     assert_eq!(f.task_branches(), "");
 }
 
@@ -3415,7 +3428,7 @@ fn agent_worktree_never_writes_through_a_symbolic_task_branch() {
     let made = f.create("late");
     let root = f.root.clone();
     f.break_git(move |request| {
-        if has_words(request, &["branch", "-d"]) {
+        if has_words(request, &["update-ref"]) {
             symbolic(&root, "late", "refs/heads/main");
         }
         None

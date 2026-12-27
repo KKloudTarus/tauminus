@@ -149,21 +149,15 @@ pub(super) async fn register(
         Err(error @ TaskWorktreeError::Interrupted { .. }) => return Err(error),
         Err(error) => error,
     };
-    // Git did not make the checkout: take back the ref made above, if it is still that one.
-    let mut delete = crate::project_git::request(
-        &common,
-        &["update-ref", "--no-deref", "-d", &reference, &commit],
-        1024,
-        Duration::from_secs(15),
-    );
-    delete.pins.push(store);
-    if mutate(bound, tree, delete).await?.code == Some(0) {
-        return Err(failure);
+    // Git did not make the checkout: take back the ref made above, as the end of a
+    // checkout deletes it, so one that another worktree switched to stays.
+    match super::delete_task_branch(bound, &common, &tree.branch, &commit, &[store]).await {
+        Ok(()) => Err(failure),
+        Err(error) => Err(interrupted(
+            tree,
+            ExecError::Unresolved(format!("The task ref stays. {error}")),
+        )),
     }
-    Err(interrupted(
-        tree,
-        ExecError::Unresolved("The task ref could not be taken back.".into()),
-    ))
 }
 
 #[cfg(test)]
@@ -349,7 +343,7 @@ mod tests {
         let collision = failed(vec![("branch", present)]).await;
         assert!(matches!(collision, TaskWorktreeError::BranchExists));
         // What the removal of the ref made for the failed checkout answers: only an
-        // exit status of 0 shows it is gone.
+        // exit status of 0 shows it is gone. Git's refusal ends the removal there.
         for (after, unconfirmed) in [
             (output(Some(0)), false),
             (output(Some(1)), true),
@@ -362,20 +356,44 @@ mod tests {
                 true,
             ),
         ] {
-            let error = failed(vec![
+            let refused = after.code.is_some_and(|code| code != 0);
+            let mut replies = vec![
                 ("branch", output(Some(0))),
                 common(),
                 commit(),
                 ("update-ref", output(Some(0))),
                 ("add", output(Some(128))),
+                ("list", output(Some(0))),
+                ("symbolic-ref", output(Some(1))),
                 ("update-ref", after),
-            ])
-            .await;
+            ];
+            if !refused {
+                replies.push(("list", output(Some(0))));
+            }
+            let error = failed(replies).await;
             assert_eq!(
                 matches!(error, TaskWorktreeError::Interrupted { .. }),
                 unconfirmed,
                 "{error}"
             );
         }
+        // A worktree already has the branch: no deletion is tried.
+        let taken = ExecOutput {
+            stdout: b"worktree /project\0branch refs/heads/task/review\0\0".to_vec(),
+            ..output(Some(0))
+        };
+        let error = failed(vec![
+            ("branch", output(Some(0))),
+            common(),
+            commit(),
+            ("update-ref", output(Some(0))),
+            ("add", output(Some(128))),
+            ("list", taken),
+        ])
+        .await;
+        assert!(
+            matches!(error, TaskWorktreeError::Interrupted { .. }),
+            "{error}"
+        );
     }
 }

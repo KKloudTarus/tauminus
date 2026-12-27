@@ -205,6 +205,34 @@ impl BoundHostExec for LocalBoundExec {
         local_run(&self.slots, request, cancel, None)
     }
 
+    fn remove_emptied_checkout<'a>(
+        &'a self,
+        folder: &'a str,
+        identity: DirIdentity,
+        aside: &'a str,
+    ) -> BoxFuture<'a, Result<bool, ExecError>> {
+        let (folder, aside) = (PathBuf::from(folder), PathBuf::from(aside));
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || remove_emptied_checkout(&folder, identity, &aside))
+                .await
+                .map_err(|error| ExecError::ScopeChanged(error.to_string()))?
+        })
+    }
+
+    fn settle_checkout_link<'a>(
+        &'a self,
+        folder: &'a str,
+        aside: &'a str,
+        restore: bool,
+    ) -> BoxFuture<'a, Result<(), ExecError>> {
+        let (folder, aside) = (PathBuf::from(folder), PathBuf::from(aside));
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || settle_checkout_link(&folder, &aside, restore))
+                .await
+                .map_err(|error| ExecError::ScopeChanged(error.to_string()))?
+        })
+    }
+
     fn run_git_branch_merge(
         &self,
         request: ExecRequest,
@@ -252,6 +280,76 @@ impl BoundHostExec for LocalBoundExec {
     ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
         local_run(&self.slots, request, None, Some(git_dir))
     }
+}
+
+/// See `BoundHostExec::remove_emptied_checkout`. Nothing here deletes a file: every folder
+/// goes by plain `rmdir`, which keeps one that holds a file or a link.
+fn remove_emptied_checkout(
+    folder: &Path,
+    identity: DirIdentity,
+    aside: &Path,
+) -> Result<bool, ExecError> {
+    if directory_pin(folder)? != identity {
+        return Err(ExecError::ScopeChanged(
+            "the checkout folder changed".into(),
+        ));
+    }
+    let link = folder.join(".git");
+    for entry in std::fs::read_dir(folder).map_err(not_removed)? {
+        let entry = entry.map_err(not_removed)?;
+        // A link to a folder is not a folder here, so it is not followed.
+        if entry.path() != link && entry.file_type().map_err(not_removed)?.is_dir() {
+            remove_empty_folders(&entry.path()).map_err(not_removed)?;
+        }
+    }
+    move_unless_taken(&link, aside).map_err(not_removed)?;
+    let Err(error) = std::fs::remove_dir(folder) else {
+        return Ok(true);
+    };
+    move_unless_taken(aside, &link).map_err(not_removed)?;
+    if error.kind() == std::io::ErrorKind::DirectoryNotEmpty {
+        Ok(false)
+    } else {
+        Err(not_removed(error))
+    }
+}
+
+/// Removes `folder` and the folders in it, as far as they hold no file.
+fn remove_empty_folders(folder: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            remove_empty_folders(&entry.path())?;
+        }
+    }
+    match std::fs::remove_dir(folder) {
+        Err(error) if error.kind() != std::io::ErrorKind::DirectoryNotEmpty => Err(error),
+        _ => Ok(()),
+    }
+}
+/// See `BoundHostExec::settle_checkout_link`.
+fn settle_checkout_link(folder: &Path, aside: &Path, restore: bool) -> Result<(), ExecError> {
+    if !restore {
+        return std::fs::remove_file(aside).map_err(not_removed);
+    }
+    match std::fs::create_dir(folder) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => Err(not_removed(error)),
+        _ => move_unless_taken(aside, &folder.join(".git")).map_err(not_removed),
+    }
+}
+
+/// Renames `from` to `to` while nothing is at `to`.
+fn move_unless_taken(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(to) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::fs::rename(from, to),
+        Err(error) => Err(error),
+        Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
+    }
+}
+
+#[expect(clippy::needless_pass_by_value, reason = "handed to `map_err`")]
+fn not_removed(error: std::io::Error) -> ExecError {
+    ExecError::ScopeChanged(format!("could not remove the checkout: {error}"))
 }
 
 /// Whether a junction or folder link lies in or below `folder`. A link is not followed.

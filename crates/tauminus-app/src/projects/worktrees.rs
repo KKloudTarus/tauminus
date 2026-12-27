@@ -8,7 +8,7 @@ mod setup;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tauminus_domain::git_status::{DiffScope, FileDiff};
+use tauminus_domain::git_status::{DiffScope, EMPTY_TREE_SHA1, EMPTY_TREE_SHA256, FileDiff};
 use tauminus_domain::{HostPath, HostRef, Project, ProjectId};
 use thiserror::Error;
 
@@ -633,13 +633,16 @@ impl Projects {
             &mut pins,
         )
         .await?;
-        verify_sole_user(bound, &repository.common_dir, &tree.branch, &shared).await?;
+        // Only the checkout being removed may have the branch.
+        if branch_users(bound, &repository.common_dir, &tree.branch, &shared).await? != 1 {
+            return Err(TaskWorktreeError::BranchInUse);
+        }
         self.verify_left_nothing(id, bound, (&checkout, &repository), base, &pins)
             .await?;
 
-        // Git deletes an ignored file without asking, and a writer may add one after the
-        // checks. Moving the checkout aside shuts out the writers that name it by path; the
-        // checks run again where it now is, and any doubt puts it back under its name.
+        // A writer may add a file after the checks. Moving the checkout aside shuts out the
+        // writers that name it by path; the checks run again where it now is, and any doubt
+        // puts it back under its name.
         let parent = checkout.parent().ok_or(TaskWorktreeError::Selection)?;
         let waiting = WorktreeRecovery {
             folder_pin: directory_pin(bound, &parent).await?,
@@ -719,9 +722,10 @@ impl Projects {
         Ok(())
     }
 
-    /// Checks the checkout again at `waiting`, where `relocate` moved it, and removes it there.
-    /// Git's own check of the folder runs right before its deletion; only an ignored file
-    /// that a process working inside the folder adds in between can still go with it.
+    /// Checks the checkout again at `waiting`, where `relocate` moved it, and removes it there
+    /// without deleting a folder with what is in it: Git takes away the tracked files that are
+    /// still as committed, the host takes away the folder only if nothing else is left, and Git
+    /// then drops its record. A file that shows up stays, and so does the checkout.
     async fn remove_moved(
         &self,
         id: &ProjectId,
@@ -729,25 +733,70 @@ impl Projects {
         waiting: &HostPath,
         held: &Removal<'_>,
     ) -> Result<(), TaskWorktreeError> {
-        let pins = pins_at(bound, waiting, held).await?;
+        let mut pins = pins_at(bound, waiting, held).await?;
         self.verify_left_nothing(id, bound, (waiting, held.repository), held.base, &pins)
             .await?;
-        let mut remove = crate::project_git::request(
+        // `read-tree` refuses a file whose stat data is stale, changed or not.
+        checkout_write(bound, waiting, &["update-index", "-q", "--refresh"], &pins)
+            .await
+            .map_err(TaskWorktreeError::Execution)?;
+        let empty = empty_tree(held.base);
+        let emptied = ["read-tree", "-m", "-u", held.base, empty];
+        match checkout_write(bound, waiting, &emptied, &pins).await {
+            Ok(output) if output.code == Some(0) => {}
+            // Git checks every file before it takes the first one.
+            Ok(_) => return Err(TaskWorktreeError::Remove),
+            Err(error) => {
+                refill(bound, waiting, held).await;
+                return Err(TaskWorktreeError::Execution(error));
+            }
+        }
+        let aside = link_aside(waiting)?;
+        let removed = bound
+            .remove_emptied_checkout(waiting.as_str(), held.checkout_id, aside.as_str())
+            .await;
+        if !matches!(removed, Ok(true)) {
+            refill(bound, waiting, held).await;
+            return Err(match removed {
+                Ok(_) => TaskWorktreeError::Dirty,
+                Err(_) => TaskWorktreeError::Remove,
+            });
+        }
+        // The folder and its link are gone; the other pins hold through the record's removal.
+        let link = git_path(waiting, ".git")?;
+        pins.retain(|pin| {
+            !matches!(pin, PathPin::Dir { path, .. } | PathPin::FileSnapshot { path, .. }
+                if path == waiting.as_str() || path == link.as_str())
+        });
+        pins.push(PathPin::Absent {
+            path: waiting.as_str().to_owned(),
+        });
+        let mut forget = crate::project_git::request(
             held.root,
             &["worktree", "remove", "--", waiting.as_str()],
             16_384,
             Duration::from_secs(120),
         );
-        // Git deletes what these name, so they are checked only up to dispatch.
-        remove.dispatch_pins = pins;
-        let removed = bound
-            .run(remove)
-            .await
-            .map_err(TaskWorktreeError::Execution)?;
-        if removed.code != Some(0) {
-            return Err(TaskWorktreeError::Remove);
+        forget.dispatch_pins = pins;
+        let failure = match bound.run(forget).await {
+            Ok(output) if output.code == Some(0) => None,
+            // Refused before Git ran: something is at the folder again.
+            Ok(_) | Err(ExecError::ScopeChanged(_)) => Some(TaskWorktreeError::Remove),
+            Err(error) => Some(TaskWorktreeError::Execution(error)),
+        };
+        // With Git's record gone there is no checkout to put back.
+        let restore = failure.is_some()
+            && !matches!(
+                bound.path_absent(held.repository.git_dir.as_str()).await,
+                Ok(true)
+            );
+        let settled = bound
+            .settle_checkout_link(waiting.as_str(), aside.as_str(), restore)
+            .await;
+        if restore && settled.is_ok() {
+            refill(bound, waiting, held).await;
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 
     /// Creates a new branch and sibling checkout without reusing an existing branch.
@@ -1541,6 +1590,15 @@ fn aside_path(checkout: &HostPath) -> Result<HostPath, TaskWorktreeError> {
         .ok_or(TaskWorktreeError::Selection)
 }
 
+/// Where the `.git` link of the checkout at `waiting` is kept while its folder is removed.
+fn link_aside(waiting: &HostPath) -> Result<HostPath, TaskWorktreeError> {
+    let name = waiting.file_name().ok_or(TaskWorktreeError::Selection)?;
+    waiting
+        .parent()
+        .and_then(|parent| parent.join(&format!("{name}.link")).ok())
+        .ok_or(TaskWorktreeError::Selection)
+}
+
 /// Pins on the checkout where `relocate` moved it: the same folder, linked to the same
 /// repository, on the same branch.
 async fn pins_at(
@@ -1595,14 +1653,13 @@ async fn move_checkout(
     }
 }
 
-/// Fails unless the checkout being removed is the only worktree with `branch` checked out:
-/// the full list, from the pinned common directory.
-async fn verify_sole_user(
+/// How many worktrees have `branch` checked out: the full list, from the common directory.
+async fn branch_users(
     bound: &dyn BoundHostExec,
     common: &HostPath,
     branch: &str,
     pins: &[PathPin],
-) -> Result<(), TaskWorktreeError> {
+) -> Result<usize, TaskWorktreeError> {
     let list = pinned_read(
         bound,
         common,
@@ -1612,66 +1669,84 @@ async fn verify_sole_user(
     )
     .await?;
     let line = format!("branch refs/heads/{branch}");
-    let users = list
+    Ok(list
         .stdout
         .split(|byte| *byte == 0)
         .filter(|record| *record == line.as_bytes())
-        .count();
-    if users == 1 {
-        Ok(())
-    } else {
-        Err(TaskWorktreeError::BranchInUse)
-    }
+        .count())
 }
 
-/// Deletes the task branch if it is not a symbolic ref and still at `base`. Git's own
-/// `branch -d` refuses one checked out in any worktree, which `update-ref -d` does not. It
-/// also refuses one that moved past its upstream, for which a ref at `base` stands in: without
-/// one Git asks HEAD of the main checkout, which may lack `base`. It all runs in the pinned
-/// common directory, never through `root/.git`, which can be replaced after the pins.
+/// Deletes the task branch only while it is a plain ref at `commit` that no worktree has
+/// checked out. `update-ref -d` checks the commit in one step with the deletion, but not the
+/// worktrees: they are read before and again after, and a branch that one took meanwhile is
+/// made again. It all runs in the pinned common directory, never through `root/.git`, which
+/// can be replaced after the pins.
 async fn delete_task_branch(
     bound: &dyn BoundHostExec,
     common: &HostPath,
     branch: &str,
-    base: &str,
-    shared: &[PathPin],
+    commit: &str,
+    pins: &[PathPin],
 ) -> Result<(), TaskWorktreeError> {
     let reference = format!("refs/heads/{branch}");
-    if symbolic_branch(bound, common, &reference, shared).await? {
+    if branch_users(bound, common, branch, pins).await? != 0 {
+        return Err(TaskWorktreeError::BranchInUse);
+    }
+    if symbolic_branch(bound, common, &reference, pins).await? {
         return Err(TaskWorktreeError::BranchDelete);
     }
-    let tip = pinned_read(
-        bound,
-        common,
-        &["rev-parse", "--verify", &format!("{reference}^{{commit}}")],
-        256,
-        shared,
-    )
-    .await;
-    if !matches!(&tip, Ok(tip) if object_id(&tip.stdout) == Some(base)) {
-        return Err(TaskWorktreeError::BranchDelete);
-    }
-    let run = |args: &[&str]| {
-        let mut request =
-            crate::project_git::request(common, args, 16_384, Duration::from_secs(15));
-        request.dispatch_pins = shared.to_vec();
-        bound.run(request)
-    };
-    let upstream = format!("refs/tauminus/removing/{branch}");
-    let made = run(&["update-ref", "--no-deref", &upstream, base, ""]).await;
-    if !matches!(made, Ok(output) if output.code == Some(0)) {
-        return Err(TaskWorktreeError::BranchDelete);
-    }
-    let remote = format!("branch.{branch}.remote=.");
-    let merge = format!("branch.{branch}.merge={upstream}");
-    let deleted = run(&["-c", &remote, "-c", &merge, "branch", "-d", "--", branch]).await;
-    // The deletion's result stands. A ref left here only keeps a later branch of this name.
-    let _ = run(&["update-ref", "--no-deref", "-d", &upstream, base]).await;
-    match deleted {
-        Ok(output) if output.code == Some(0) => Ok(()),
+    let delete = ["update-ref", "--no-deref", "-d", &reference, commit];
+    let deleted = match checkout_write(bound, common, &delete, pins).await {
+        Ok(output) if output.code == Some(0) && output.post_pin_error.is_none() => Ok(()),
+        // Git refused: the ref is where it was, or where someone else moved it.
+        Ok(output) if output.code.is_some_and(|code| code != 0) => {
+            return Err(TaskWorktreeError::BranchDelete);
+        }
         Ok(_) => Err(TaskWorktreeError::BranchDelete),
         Err(error) => Err(TaskWorktreeError::Execution(error)),
+    };
+    match branch_users(bound, common, branch, pins).await {
+        Ok(0) => deleted,
+        users => {
+            // Expecting no ref, so this never writes over one.
+            let remake = ["update-ref", "--no-deref", &reference, commit, ""];
+            let _ = checkout_write(bound, common, &remake, pins).await;
+            Err(users.err().unwrap_or(TaskWorktreeError::BranchInUse))
+        }
     }
+}
+
+/// A Git command that changes the checkout or repository at `path`, pinned up to dispatch.
+async fn checkout_write(
+    bound: &dyn BoundHostExec,
+    path: &HostPath,
+    args: &[&str],
+    pins: &[PathPin],
+) -> Result<ExecOutput, ExecError> {
+    let mut request = crate::project_git::request(path, args, 16_384, Duration::from_secs(120));
+    request.dispatch_pins = pins.to_vec();
+    bound.run(request).await
+}
+
+fn empty_tree(commit: &str) -> &'static str {
+    if commit.len() == EMPTY_TREE_SHA1.len() {
+        EMPTY_TREE_SHA1
+    } else {
+        EMPTY_TREE_SHA256
+    }
+}
+
+/// Puts the tracked files of the checkout at `place` back: the missing ones, and never over a
+/// file. What cannot be put back stays in Git, at the commit the kept branch names.
+async fn refill(bound: &dyn BoundHostExec, place: &HostPath, held: &Removal<'_>) {
+    let Ok((mut pins, _, _)) = checkout_pins(bound, held.root, place, None).await else {
+        return;
+    };
+    pins.extend(held.shared.iter().cloned());
+    // From the empty tree, Git replaces an empty index only, so no staged change is lost.
+    let index = ["read-tree", "-m", empty_tree(held.base), held.base];
+    let _ = checkout_write(bound, place, &index, &pins).await;
+    let _ = checkout_write(bound, place, &["checkout-index", "-a", "-q"], &pins).await;
 }
 
 /// A busy SSH connection refused the command before the host ran it. Report that

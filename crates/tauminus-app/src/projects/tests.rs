@@ -1800,6 +1800,24 @@ impl crate::ports::BoundHostExec for WorktreeGit {
         self.run_cancellable(request, None)
     }
 
+    fn remove_emptied_checkout<'a>(
+        &'a self,
+        _: &'a str,
+        _: crate::ports::DirIdentity,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<bool, ExecError>> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn settle_checkout_link<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: bool,
+    ) -> BoxFuture<'a, Result<(), ExecError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn git_config_pin<'a>(
         &'a self,
         path: &'a str,
@@ -1847,10 +1865,18 @@ impl crate::ports::BoundHostExec for WorktreeGit {
         } else if has("--is-inside-work-tree") {
             ok(0, "true\n")
         } else if has("worktree") && has("list") {
-            ok(
-                0,
-                "worktree /srv/api-task-clean\0branch refs/heads/task/clean\0\0",
-            )
+            let calls = self.calls.lock().unwrap();
+            if calls
+                .iter()
+                .any(|argv| argv.iter().any(|arg| arg == "remove"))
+            {
+                ok(0, "")
+            } else {
+                ok(
+                    0,
+                    "worktree /srv/api-task-clean\0branch refs/heads/task/clean\0\0",
+                )
+            }
         } else if [
             "--show-origin",
             "status",
@@ -1861,6 +1887,7 @@ impl crate::ports::BoundHostExec for WorktreeGit {
         ]
         .into_iter()
         .chain(["update-ref", "move", "remove"])
+        .chain(["update-index", "read-tree", "checkout-index"])
         .any(has)
         {
             ok(0, "")

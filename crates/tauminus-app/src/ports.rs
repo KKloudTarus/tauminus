@@ -4097,6 +4097,38 @@ pub trait BoundHostExec: Send + Sync + 'static {
         Box::pin(async { Ok(false) })
     }
 
+    /// Removes the folder of a checkout that holds no tracked file any more, without deleting
+    /// a file: empty folders go, and the link file `.git` waits at `aside`. `false` when the
+    /// folder holds anything else: the link is then where it was. `identity` is the folder's.
+    fn remove_emptied_checkout<'a>(
+        &'a self,
+        _folder: &'a str,
+        _identity: DirIdentity,
+        _aside: &'a str,
+    ) -> BoxFuture<'a, Result<bool, ExecError>> {
+        Box::pin(async {
+            Err(ExecError::Unresolved(
+                "guarded checkout removal unavailable".into(),
+            ))
+        })
+    }
+
+    /// Ends `remove_emptied_checkout`: `restore` puts the link file at `aside` back into
+    /// `folder`, making the folder if it is gone, and never over a file. Otherwise the link
+    /// file is deleted.
+    fn settle_checkout_link<'a>(
+        &'a self,
+        _folder: &'a str,
+        _aside: &'a str,
+        _restore: bool,
+    ) -> BoxFuture<'a, Result<(), ExecError>> {
+        Box::pin(async {
+            Err(ExecError::Unresolved(
+                "guarded checkout removal unavailable".into(),
+            ))
+        })
+    }
+
     /// Whether a junction or folder link lies in or below `folder`: Git for Windows deletes
     /// through one. Only a Windows host has them, so any other reports none.
     fn has_folder_links<'a>(&'a self, _folder: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
