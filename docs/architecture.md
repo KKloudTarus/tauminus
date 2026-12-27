@@ -808,10 +808,15 @@ Pump ─tap─► PaneTap (never waits) ─bounded queue (256 KiB, 64 messages)�
 
 - The grid is a `char` per cell with the main and alternate screens and no
   scrollback: about 80 KiB at 50 x 200 with both screens allocated.
-- OSC 7501 reports go out at once. Of the reports in one chunk, the last
-  turn end (`done` or `error`) and the last report after it go out, in
-  output order, so a turn end followed by `idle` keeps both. OSC 9, OSC 777
-  and BEL in one chunk go out as one weak report.
+- OSC 7501 changes go out in output order, every one of them (ADR 0037):
+  at most eight wait to be read, and past that the first eight, a gap and
+  the latest state are kept. Changes the full queue held back across several
+  batches keep the same bound. OSC 9, OSC 777 and BEL in one chunk go out as
+  one weak report.
+- Dropped output marks the screen source stale. Only the screen read again
+  ends that mark, by a rule's match or by a whole redraw that matches none,
+  so a later OSC 7501 or hook report cannot open sending over a prompt the
+  lost output drew.
 - A named root OSC 7501 `blocked` report with `kind=question` and display
   text may include the optional Tauminus extension `tauminuskeys`. Its
   comma-separated entries pair one ASCII letter or digit with a base64 UTF-8
