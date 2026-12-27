@@ -646,7 +646,7 @@ pub(crate) fn starts_as(command: &CommandBuilder) -> Option<std::path::PathBuf> 
     if command.is_default_prog() {
         return None;
     }
-    let program = resolved(command);
+    let program = resolved(command).unwrap_or_else(|| command.get_argv()[0].clone());
     let named = Path::new(&program)
         .is_absolute()
         .then(|| std::path::absolute(&program).ok())
@@ -660,25 +660,23 @@ pub(crate) fn starts_as(command: &CommandBuilder) -> Option<std::path::PathBuf> 
 
 /// The program `command` names, found as the holder finds it, so a held
 /// terminal starts what this one would: see
-/// [`tauminus_domain::windows_command::find_program`]. The name itself when
-/// nothing is found, which then fails to start.
+/// [`tauminus_domain::windows_command::find_program`]. Nothing when it is
+/// not found, or when its name, `PATH` or folder is not text and so cannot
+/// be looked for that way.
 #[cfg(windows)]
-fn resolved(command: &CommandBuilder) -> std::ffi::OsString {
+pub(crate) fn resolved(command: &CommandBuilder) -> Option<std::ffi::OsString> {
     use std::ffi::OsStr;
-    let name = &command.get_argv()[0];
-    let cwd = held::start_folder(command).and_then(|folder| folder.into_string().ok());
-    let (Some(text), Some(cwd)) = (name.to_str(), cwd) else {
-        return name.clone();
-    };
+    let name = command.get_argv()[0].to_str()?;
+    let cwd = held::start_folder(command)?.into_string().ok()?;
     let env = |key: &str| command.get_env(key).and_then(OsStr::to_str);
     tauminus_domain::windows_command::find_program(
-        text,
+        name,
         env("PATH"),
         env("PATHEXT"),
         &cwd,
         |file| std::path::Path::new(file).is_file(),
     )
-    .map_or_else(|| name.clone(), Into::into)
+    .map(Into::into)
 }
 
 /// Even when `CreateProcessW` accepts a UNC cwd, cmd.exe silently changes to
@@ -731,7 +729,10 @@ fn quote_for_batch(
     if command.is_default_prog() {
         return Ok(None);
     }
-    let program = resolved(command);
+    let found = resolved(command);
+    let program = found
+        .clone()
+        .unwrap_or_else(|| command.get_argv()[0].clone());
     // As Windows reads it: `x.cmd\.` and `x.cmd .` are `x.cmd`.
     let full = Path::new(&program)
         .is_absolute()
@@ -742,7 +743,11 @@ fn quote_for_batch(
         .map_or(program.as_os_str(), |full| full.as_os_str());
     if !windows_command::is_batch(&named.to_string_lossy()) {
         let starts = std::path::PathBuf::from(named);
-        command.launch_as(program, None);
+        // Not found that way, as with a `PATH` that is not text: the
+        // system's own search, which takes any name, looks for it.
+        if found.is_some() {
+            command.launch_as(program, None);
+        }
         return Ok(Some(starts));
     }
     let refused = |source: io::Error| LaunchError::Spawn {

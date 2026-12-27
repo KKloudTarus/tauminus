@@ -1362,6 +1362,44 @@ mod windows {
         (output, code)
     }
 
+    /// A `PATH`, or a folder to start in, that is not text is no reason not
+    /// to find the program: the system's own search finds it, as before the
+    /// app looked for programs itself.
+    #[tokio::test]
+    async fn a_program_is_found_past_a_path_or_folder_that_is_not_text() {
+        use std::os::windows::ffi::OsStringExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let system = std::env::var("SystemRoot").unwrap();
+        std::fs::copy(
+            format!(r"{system}\System32\whoami.exe"),
+            bin.join("tool.exe"),
+        )
+        .unwrap();
+        // `x` and half of a surrogate pair: a name Windows keeps, but no text.
+        let odd = dir
+            .path()
+            .join(std::ffi::OsString::from_wide(&[u16::from(b'x'), 0xD800]));
+        std::fs::create_dir(&odd).unwrap();
+        let mut odd_path = odd.clone().into_os_string();
+        odd_path.push(";");
+        odd_path.push(&bin);
+        for (path, cwd) in [
+            (odd_path, dir.path().to_owned()),
+            (bin.clone().into_os_string(), odd.clone()),
+        ] {
+            let mut command = CommandBuilder::new("tool");
+            command.env("PATH", &path);
+            command.env("PATHEXT", ".EXE");
+            command.cwd(&cwd);
+            let mut stream = spawn(command, &LocalShell::default(), TerminalSize::default())
+                .unwrap_or_else(|error| panic!("{path:?} in {cwd:?}: {error}"));
+            let (_, code) = collect_answering_cursor_queries(&mut stream).await;
+            assert_eq!(code, Some(0), "{path:?} in {cwd:?}");
+        }
+    }
+
     /// A batch file named from the root of the drive, or found in a `PATH`
     /// folder named so, is on the drive of the folder it starts from.
     #[tokio::test]
