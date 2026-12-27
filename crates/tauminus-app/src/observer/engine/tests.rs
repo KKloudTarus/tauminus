@@ -157,7 +157,7 @@ impl Sim {
         let tracker = &mut self.tracker;
         let actions = self
             .hub
-            .batch(|b| tracker.exited(b, sid(session), generation, process));
+            .batch(|b| tracker.exited(b, sid(session), generation, process, self.now));
         self.act(actions);
     }
 
@@ -590,7 +590,7 @@ fn a_stale_exit_callback_or_watch_failure_changes_nothing() {
     let tracker = &mut sim.tracker;
     let late = sim
         .hub
-        .batch(|b| tracker.exited(b, sid(1), old, identity(CODEX)));
+        .batch(|b| tracker.exited(b, sid(1), old, identity(CODEX), sim.now));
     assert_eq!(late, []);
     let tracker = &mut sim.tracker;
     let failed = sim.hub.batch(|b| {
@@ -2078,7 +2078,8 @@ impl Reports {
             app: Some("codex".into()),
             id: None,
         });
-        for change in sim.tracker.reported(sid(session), sim.now) {
+        let command = self.0.records().command();
+        for change in sim.tracker.reported(sid(session), command, sim.now) {
             let tracker = &mut sim.tracker;
             sim.hub
                 .batch(|batch| tracker.apply_report(batch, sid(session), change));
@@ -2170,5 +2171,39 @@ fn a_cli_confirmed_late_still_gets_its_report() {
     *front.borrow_mut() = agent("codex", CODEX);
     sim.evidence(1, Evidence::Submit);
     sim.run(30_000);
+    assert_eq!(activity(&sim), Some(Activity::NeedsInput));
+}
+
+#[test]
+fn a_late_notice_cannot_drain_a_new_commands_reports() {
+    let mut sim = Sim::new(starts("codex", CODEX, 0));
+    sim.attach(local(1), true);
+    let reports = Reports::keep(&mut sim, 1);
+    reports.0.records().end_command();
+    sim.run(3000);
+    assert_eq!(activity(&sim), Some(Activity::Unknown));
+    reports.0.output(b"\x1b]7501;state=blocked:app=codex\x07");
+    assert_eq!(sim.tracker.reported(sid(1), 0, sim.now), []);
+    assert_eq!(sim.tracker.reported(sid(1), 1, sim.now).len(), 1);
+}
+
+#[test]
+fn a_confirmation_in_flight_cannot_bind_the_next_programs_records() {
+    let (front, world) = front();
+    let mut sim = Sim::new(world);
+    sim.delay = Box::new(|_| 300);
+    *front.borrow_mut() = agent("codex", CODEX);
+    sim.attach(local(1), true);
+    let reports = Reports::keep(&mut sim, 1);
+    sim.run(900);
+    assert!(sim.tracker.reading(sid(1)));
+    reports.0.records().end_command();
+    *front.borrow_mut() = agent("claude-code", CLAUDE);
+    reports
+        .0
+        .output(b"\x1b]7501;state=blocked:app=claude-code\x07");
+    assert_eq!(sim.tracker.reported(sid(1), 1, sim.now), []);
+    sim.run(6000);
+    assert_eq!(sim.agent(1).as_deref(), Some("claude-code"));
     assert_eq!(activity(&sim), Some(Activity::NeedsInput));
 }

@@ -149,9 +149,8 @@ impl PartialEq for Child {
 /// The OSC 7501 records of one pane: the root record and at most
 /// [`MAX_WAITING`] waiting children of one program (`app`).
 ///
-/// A `working` said again is no change either; it is given once, as
-/// [`StatusChange::StillWorking`], when no change waits, since it answers a
-/// question a hook may still hold (#1181).
+/// A repeated `working` updates the time of the waiting change or goes out
+/// as [`StatusChange::StillWorking`]. It may answer a hook's question (#1181).
 ///
 /// A child counts only while it is `blocked`, and then it shows over the
 /// root's state; when the last one leaves, the root's own state shows again,
@@ -176,6 +175,8 @@ pub struct StatusRecords {
     waiting: Vec<Child>,
     /// Reports taken, which numbers them. It outlives a reset.
     taken: u64,
+    /// Commands ended, which numbers them. It outlives a reset.
+    command: u64,
     /// The number of the root's last report.
     root_number: u64,
     /// The state of the last change.
@@ -237,6 +238,7 @@ impl StatusRecords {
         self.taken += 1;
         if let Some(id) = id {
             let had = !self.waiting.is_empty();
+            let hides_question = !had && matches!(self.root, Some((_, Some(_))));
             let place = self.waiting.iter().position(|one| one.id == id);
             let number = self.taken;
             match (state, place) {
@@ -255,7 +257,7 @@ impl StatusRecords {
             return match self.waiting.first() {
                 Some(child) => {
                     let state = StatusState::Blocked(child.kind);
-                    self.shown != Some(state) && self.change(state, None, at)
+                    (hides_question || self.shown != Some(state)) && self.change(state, None, at)
                 }
                 None if had => {
                     // A child that leaves by saying `working` was answered.
@@ -278,8 +280,14 @@ impl StatusRecords {
         let root = Some((state, question));
         self.root_number = self.taken;
         if self.root == root {
-            if state == StatusState::Working && self.waiting.is_empty() && self.changes.is_empty() {
-                self.again = Some(at);
+            if state == StatusState::Working && self.waiting.is_empty() {
+                let pending = self.latest.as_mut().or_else(|| self.changes.last_mut());
+                if let Some((_, time, number)) = pending {
+                    (*time, *number) = (at, self.taken);
+                    self.last_at = Some(at);
+                } else {
+                    self.again = Some(at);
+                }
             }
             return false;
         }
@@ -338,6 +346,25 @@ impl StatusRecords {
         true
     }
 
+    /// The number of the command the records are of. Never goes back.
+    pub const fn command(&self) -> u64 {
+        self.command
+    }
+
+    /// The command ended: its records go. Returns the changes that waited,
+    /// which are that command's.
+    pub fn end_command(&mut self) -> Vec<StatusChange> {
+        let changes = self.drain();
+        self.reset();
+        self.command += 1;
+        changes
+    }
+
+    /// Whether a tap registering now has changes to take.
+    pub fn has_pending(&self) -> bool {
+        !self.changes.is_empty() || self.latest.is_some() || self.again.is_some()
+    }
+
     /// The changes that wait, oldest first.
     pub fn drain(&mut self) -> Vec<StatusChange> {
         let report = |(report, at, _)| StatusChange::Report { report, at };
@@ -372,7 +399,8 @@ impl StatusRecords {
             return false;
         }
         let before = self.view();
-        self.ended = self.ended && self.root == painted.root;
+        let replaced = painted.app.is_some() && self.app != painted.app;
+        self.ended = self.ended && !replaced && self.root == painted.root;
         self.seen |= painted.seen;
         if painted.app.is_some() {
             self.app = painted.app;
@@ -385,7 +413,7 @@ impl StatusRecords {
         for child in &mut self.waiting {
             child.number = self.taken;
         }
-        if self.view() == before {
+        if !replaced && self.view() == before {
             return false;
         }
         self.show(at)
@@ -423,8 +451,9 @@ impl StatusRecords {
         self.latest = self.latest.take().filter(|&(.., number)| number > mark);
         // What waits can end at a child that just went.
         let last = self.latest.as_ref().or_else(|| self.changes.last());
-        let ends_at = last.map(|(report, ..)| report.state);
-        if ends_at != self.effective()
+        let ends_at = last.map(|(report, ..)| (report.state, report.question.clone()));
+        let (state, question) = self.view();
+        if ends_at != state.map(|state| (state, question))
             && let Some(at) = self.last_at
         {
             if ends_at.is_none() {
@@ -482,6 +511,7 @@ impl StatusRecords {
     pub fn reset(&mut self) {
         *self = Self {
             taken: self.taken,
+            command: self.command,
             ..Self::default()
         };
     }

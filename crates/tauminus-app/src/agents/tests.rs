@@ -1907,6 +1907,67 @@ mod streams {
         assert!(duplicate.is_err());
     }
 
+    /// A child's question of the same kind hides the root's: the keys the root
+    /// offered are refused at dispatch.
+    #[tokio::test]
+    async fn a_childs_question_withdraws_the_roots_keys() {
+        use tauminus_domain::osc_status::{OscSignal, StatusChange, StatusRecords, parse_osc};
+
+        let world = world();
+        let host = HostRef::Local;
+        let token = LaunchToken::from_bytes([3; 16]);
+        let key = world.agents.reserve_plain(&host, &token);
+        world
+            .agents
+            .record_plain(request(&host), key.clone(), token.clone(), None, None)
+            .unwrap();
+        let (session, _stream, mut receiver) = gate_stream_with_input(&world, true);
+        world.agents.attach(&key, session).unwrap();
+        let mut records = StatusRecords::default();
+        let mut seq = 0;
+        let mut report = |pairs: &str| {
+            let payload = format!("7501;{pairs}:app=codex");
+            let Some(OscSignal::Status(report)) = parse_osc(payload.as_bytes()) else {
+                panic!("{pairs}");
+            };
+            records.apply(report, HostTime(100));
+            for change in records.drain() {
+                let StatusChange::Report { report, at } = change else {
+                    panic!("{change:?}");
+                };
+                seq += 1;
+                let evidence = Evidence::Osc7501(Stamp { seq, at }, report.state);
+                let signal = match report.question {
+                    Some(question) => PaneSignal::Question { evidence, question },
+                    None => PaneSignal::Evidence {
+                        evidence,
+                        rule: None,
+                    },
+                };
+                world.agents.pane(session, &signal).unwrap();
+            }
+        };
+        report("state=blocked:kind=question:msg=SGk:tauminuskeys=y.WWVz,n.Tm8");
+        let asked = row(&world.agents, &key);
+        assert_eq!(asked.question.unwrap().1.keys.len(), 2);
+        let revision = asked.state.prompt_revision();
+        let (answer, written) = tokio::join!(
+            world
+                .agents
+                .answer_question(key.clone(), session, revision, 'y'),
+            async {
+                let pending = receiver.recv().await.unwrap();
+                report("state=blocked:kind=question:id=a");
+                let hidden = row(&world.agents, &key);
+                assert_eq!(hidden.question, None);
+                assert_ne!(hidden.state.prompt_revision(), revision);
+                report("state=working");
+                pending.at_writer()
+            },
+        );
+        assert!(answer.is_err() && written.is_none());
+    }
+
     #[tokio::test]
     async fn plain_cancel_refuses_a_stream_lost_before_its_writer_takes_the_key() {
         let world = world();
