@@ -3002,8 +3002,14 @@ export type InventoryView_Serialize = {
 export type KeptReleaseView = {
 	version: string,
 	terminals: number,
-	/**  They can go on with the one this app has. */
+	/**  They run an earlier release than this app has. */
 	older: boolean,
+	/**
+	 *  They can go on with the one this app has while their programs run.
+	 *  A holder on Windows cannot, so one there keeps its release until its
+	 *  terminal ends.
+	 */
+	updatable: boolean,
 };
 
 export type KeptReleasesView = {

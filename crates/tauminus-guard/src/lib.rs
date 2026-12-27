@@ -16,14 +16,19 @@
 
 #[cfg(any(unix, windows))]
 mod call;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod hold;
 #[cfg(unix)]
 mod sys;
-#[cfg(all(test, unix))]
+#[cfg(windows)]
+#[path = "sys_windows.rs"]
+mod sys;
+#[cfg(all(test, any(unix, windows)))]
 mod testdir;
 #[cfg(windows)]
 pub mod windows_image;
+#[cfg(windows)]
+mod winsys;
 
 use std::ffi::OsString;
 use std::fmt;
@@ -38,7 +43,7 @@ const USAGE: u8 = 64;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Mode {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Hold(hold::Task),
     /// A command of the agent calls.
     #[cfg(any(unix, windows))]
@@ -54,15 +59,15 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Mode> {
     if let Some(name) = mode.to_str().filter(|name| call::knows(name)) {
         return Some(Mode::Call(call::parse(name, args)));
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if hold::Task::knows(mode.to_str()?) {
         return hold::Task::parse(mode.to_str()?, args).map(Mode::Hold);
     }
     (mode == "version" && args.next().is_none()).then_some(Mode::Version)
 }
 
-/// What this system's helper can be started with. Windows keeps no terminals.
-const MODES: &str = if cfg!(unix) {
+/// What this system's helper can be started with.
+const MODES: &str = if cfg!(any(unix, windows)) {
     "<hold | hold-list [--folder P] | hold-forget [--folder P] ID | hold-stop [--folder P] ID | hold-connect [--folder P] ID | version>"
 } else {
     "version"
@@ -101,7 +106,7 @@ pub fn main_entry() -> ExitCode {
 
 fn run(mode: Mode) -> ExitCode {
     match mode {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         Mode::Hold(task) => task.run(),
         #[cfg(any(unix, windows))]
         Mode::Call(command) => call::run(command),
@@ -188,6 +193,6 @@ mod tests {
         ] {
             assert_eq!(args(bad), None, "{bad:?}");
         }
-        assert_eq!(MODES.contains("hold"), cfg!(unix));
+        assert_eq!(MODES.contains("hold"), cfg!(any(unix, windows)));
     }
 }

@@ -280,20 +280,24 @@ const LAYER_RULES: &[(&str, &[&str])] = &[
     // and terminal control with owned descriptors. serde and serde_json: what a
     // holder hands to its next build and what it lists, and the requests and
     // replies of the command. sha2: the digest of that build. On Windows only:
-    // windows-sys for the pinned image and the command's pipe. embed-resource, a
-    // Windows build dependency, compiles the helper's version information
-    // (ADR 0033).
+    // windows-sys for the pseudo console, the job object, the stop event, the
+    // socket folder's access list, the pinned image and the command's pipe,
+    // uds_windows for the holder's AF_UNIX socket, and getrandom for its secrets
+    // and names. embed-resource, a Windows build dependency, compiles the
+    // helper's version information (ADR 0033).
     (
         "tauminus-guard",
         &[
             "avt",
             "embed-resource",
+            "getrandom",
             "nix",
             "rustix",
             "serde",
             "serde_json",
             "sha2",
             "tauminus-domain",
+            "uds_windows",
             "windows-sys",
         ],
     ),
