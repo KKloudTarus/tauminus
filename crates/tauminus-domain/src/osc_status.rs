@@ -190,6 +190,17 @@ pub struct StatusRecords {
     changes: Vec<(StatusReport, HostTime, u64)>,
     /// The latest change past [`MAX_CHANGES`].
     latest: Option<(StatusReport, HostTime, u64)>,
+    /// What may be the next program's while one is expected: a picture's
+    /// records, or another program's reports. Nothing shows or counts it.
+    aside: Option<Box<Aside>>,
+}
+
+/// One program's records. Their `taken` is the number of the latest report.
+#[derive(Debug, Clone)]
+struct Aside {
+    records: StatusRecords,
+    /// The number at which it was set aside.
+    since: u64,
 }
 
 impl StatusRecords {
@@ -211,6 +222,9 @@ impl StatusRecords {
     /// before. A report that names no program counts only as a `clear`.
     /// O([`MAX_WAITING`]).
     pub fn apply(&mut self, report: StatusReport, at: HostTime) -> bool {
+        if self.expected.is_some() && self.keep_aside(&report, at) {
+            return false;
+        }
         let StatusReport {
             state,
             question,
@@ -220,9 +234,6 @@ impl StatusRecords {
         let blocked = matches!(state, StatusState::Blocked(_));
         match app {
             Some(app) => {
-                if self.expected.as_ref().is_some_and(|known| *known != app) {
-                    return false;
-                }
                 if self.app.as_ref() != Some(&app) {
                     if state == StatusState::Clear || (id.is_some() && !blocked) {
                         return false;
@@ -294,6 +305,36 @@ impl StatusRecords {
         self.root = root;
         self.ended = false;
         self.waiting.is_empty() && self.show_root(at)
+    }
+
+    /// Keeps another program's report aside, and lets what is there follow its
+    /// program's. Returns whether the report is another program's.
+    fn keep_aside(&mut self, report: &StatusReport, at: HostTime) -> bool {
+        let other = report.app.is_some() && report.app != self.expected;
+        let follows = self
+            .aside
+            .as_ref()
+            .is_some_and(|aside| report.app.is_none() || report.app == aside.records.app);
+        if !other && !follows {
+            return false;
+        }
+        self.taken += 1;
+        if !follows {
+            let child = report.id.is_some() && !matches!(report.state, StatusState::Blocked(_));
+            if report.state == StatusState::Clear || child {
+                return true;
+            }
+            self.aside = Some(Box::new(Aside {
+                records: Self::default(),
+                since: self.taken,
+            }));
+        }
+        if let Some(aside) = &mut self.aside {
+            aside.records.apply(report.clone(), at);
+            aside.records.drain();
+            aside.records.taken = self.taken;
+        }
+        other
     }
 
     /// The time of a root shown again at `at`. Its `working` was not said
@@ -393,6 +434,19 @@ impl StatusRecords {
     /// `done` or `error` already given is not given again. Returns whether a
     /// change now waits that did not before.
     pub fn replace(&mut self, painted: Self, at: HostTime) -> bool {
+        if self.expected.is_some() {
+            // The picture may be of a program that took this one's place.
+            self.taken += 1;
+            self.aside = painted.app.is_some().then(|| {
+                let mut records = painted.clone();
+                records.drain();
+                (records.taken, records.last_at) = (self.taken, Some(at));
+                Box::new(Aside {
+                    records,
+                    since: self.taken,
+                })
+            });
+        }
         if let (Some(known), Some(app)) = (&self.expected, &painted.app)
             && known != app
         {
@@ -431,6 +485,34 @@ impl StatusRecords {
     /// The number of the last report taken. Never goes back.
     pub const fn mark(&self) -> u64 {
         self.taken
+    }
+
+    /// A read issued after `mark` found the expected program still there, so
+    /// what was set aside by then is not a later one's.
+    pub fn drop_aside(&mut self, mark: u64) {
+        if self.aside.as_ref().is_some_and(|aside| aside.since <= mark) {
+            self.aside = None;
+        }
+    }
+
+    /// The expected program is gone: [`Self::forget_until`], then what is
+    /// aside takes the records' place, unless another program reported here
+    /// after it.
+    pub fn hand_over(&mut self, mark: u64) {
+        let aside = self.aside.take();
+        self.forget_until(mark);
+        let Some(Aside { records, .. }) = aside.map(|aside| *aside) else {
+            return;
+        };
+        let children = self.waiting.iter().map(|child| child.number);
+        let root = self.root.as_ref().map(|_| self.root_number);
+        let newest = children.chain(root).max();
+        let newer = self.app != records.app && newest.is_some_and(|number| number > records.taken);
+        if records.effective().is_some() && !newer {
+            let at = records.last_at.unwrap_or(HostTime(0));
+            self.reset();
+            self.replace(records, at);
+        }
     }
 
     /// Drops what came with the reports up to `mark`: a read that found
@@ -490,7 +572,7 @@ impl StatusRecords {
     }
 
     /// The program the pane is known to run: records of another one go, and
-    /// its later reports are dropped. Changes that wait stay.
+    /// its later reports wait aside. Changes that wait stay.
     pub fn expect(&mut self, app: &str) {
         if self.app.as_deref() != Some(app) {
             self.forget();

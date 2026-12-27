@@ -111,6 +111,11 @@
 //! the run's place, drops the ones that came before it was issued, and only
 //! those: their program is gone, and what came since is the next one's.
 //!
+//! While a run is bound, a holder's picture and another product's reports are
+//! also kept aside, and nothing shows the latter. A read that finds the run
+//! still in front drops them; once its process is gone they are the pane's
+//! records, for the next run of that product.
+//!
 //! Each return to the prompt ends a command, and a run takes the changes of
 //! its own command only: the one the records held when the read that found it
 //! was issued. Later reports wait in the records until a read finds the
@@ -374,13 +379,14 @@ impl Pane {
         })
     }
 
-    /// The bound run's process is gone, and its command's reports with it. A
-    /// later command's stay for its own.
-    fn forget_reports(&self) {
+    /// The bound run's process is gone, and its command's reports with it,
+    /// up to `mark`, or all with none. A later command's stay for its own.
+    fn forget_reports(&self, mark: Option<u64>) {
         if let Some(status) = &self.status {
             let mut records = status.records();
             if records.command() == self.command {
-                records.reset();
+                let mark = mark.unwrap_or_else(|| records.mark());
+                records.hand_over(mark);
             }
         }
     }
@@ -614,12 +620,7 @@ impl Pane {
     /// to `mark`, taken when it left, were the old program's. What the new one
     /// reported since is kept, and a window finds its run.
     fn replaced(&mut self, generation: RunGeneration, mark: u64, now: u64) {
-        if let Some(status) = &self.status {
-            let mut records = status.records();
-            if records.command() == self.command {
-                records.forget_until(mark);
-            }
-        }
+        self.forget_reports(Some(mark));
         self.run_replaced(generation);
         if self.shows_reports() {
             self.open(now);
@@ -928,7 +929,7 @@ impl RunTracker {
         match batch.advance(session, pane.generation) {
             Ok(next) => {
                 if pane.bound.is_some() {
-                    pane.forget_reports();
+                    pane.forget_reports(None);
                 }
                 pane.advance(next);
                 vec![Action::DropWatch { session }]
@@ -1168,7 +1169,8 @@ impl RunTracker {
                 if let Some(status) = &pane.status {
                     let mut records = status.records();
                     if records.command() == probe.command {
-                        records.forget_until(probe.reports);
+                        records.drop_aside(probe.reports);
+                        records.hand_over(probe.reports);
                     }
                 }
                 pane.failures = 0;
@@ -1286,6 +1288,9 @@ impl RunTracker {
                     batch.mark_fresh(session, pane.generation, *process)?;
                 }
                 let process = *process;
+                if let Some(status) = &pane.status {
+                    status.records().drop_aside(probe.reports);
+                }
                 pane.found_again(probe.issued, now);
                 if pane.watch_missing {
                     pane.watch_missing = false;
@@ -1431,7 +1436,7 @@ impl RunTracker {
         }
         match batch.exited(session, generation, process) {
             Ok(next) => {
-                pane.forget_reports();
+                pane.forget_reports(None);
                 go_on(pane, next);
                 if !pane.dropped && pane.shows_reports() {
                     pane.open(now);

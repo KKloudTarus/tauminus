@@ -2682,3 +2682,25 @@ fn a_confirmation_in_flight_cannot_bind_the_next_programs_records() {
     assert_eq!(sim.agent(1).as_deref(), Some("claude-code"));
     assert_eq!(activity(&sim), Some(Activity::NeedsInput));
 }
+
+/// Another product takes the run's place and asks while the read that will
+/// name it is still due. The listed run does not show the question.
+#[test]
+fn another_products_report_waits_for_the_read_that_names_it() {
+    let (front, world) = front();
+    let mut sim = Sim::new(world);
+    sim.delay = Box::new(|_| 500);
+    *front.borrow_mut() = agent("claude-code", CLAUDE);
+    sim.attach(local(1), true);
+    let reports = Reports::keep(&mut sim, 1);
+    reports.0.records().expect("claude-code");
+    sim.run(3000);
+    assert_eq!(sim.watches[&sid(1)].1, identity(CLAUDE));
+    *front.borrow_mut() = agent("codex", CODEX);
+    sim.evidence(1, Evidence::Submit);
+    reports.blocked(&mut sim, 1);
+    assert_eq!(activity(&sim), Some(Activity::Unknown));
+    sim.run(9000);
+    assert_eq!(sim.watches[&sid(1)].1, identity(CODEX));
+    assert_eq!(activity(&sim), Some(Activity::NeedsInput));
+}
