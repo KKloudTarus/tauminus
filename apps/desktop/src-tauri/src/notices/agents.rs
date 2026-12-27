@@ -300,6 +300,7 @@ struct Found {
     activity: Activity,
     serial: u64,
     input: Option<InputKind>,
+    request: u64,
     stale: bool,
 }
 
@@ -310,6 +311,7 @@ impl From<&ObservedRun> for Found {
             activity: settled(row.status.activity),
             serial: row.status.result_serial,
             input: row.status.input_kind,
+            request: row.request,
             stale: row.status.stale,
         }
     }
@@ -407,8 +409,8 @@ impl ObservedWatcher {
         }
         // A run can be found with a result: it starts at what the CLI said.
         let finished = last.map_or(current.serial != 0, |l| l.serial != current.serial);
-        let asks = current.activity.needs_input()
-            && last.is_none_or(|l| l.activity != current.activity || l.input != current.input);
+        let asks =
+            current.activity.needs_input() && last.is_none_or(|l| l.request != current.request);
         let kind = if asks {
             Some(Notice::NeedsInput)
         } else if finished && !current.activity.is_working() {
@@ -1456,7 +1458,8 @@ pub(crate) mod tests {
                         .unwrap();
                 }
                 assert_eq!(desk.after(749).await, [], "{end:?} {case:?}");
-                let done = (case == Meanwhile::Recovered).then(|| (desk.run(id), Notice::Completed));
+                let done =
+                    (case == Meanwhile::Recovered).then(|| (desk.run(id), Notice::Completed));
                 assert_eq!(
                     desk.after(2).await,
                     Vec::from_iter(done),
@@ -1502,6 +1505,36 @@ pub(crate) mod tests {
                 desk.pump().await;
                 screen(PaneSignal::Redrawn);
                 assert_eq!(desk.after(10_000).await, [], "{end:?} redrawn again");
+            }
+        });
+    }
+
+    #[test]
+    fn a_new_question_of_an_observed_run_is_told_and_a_repeat_is_not() {
+        use tauminus_domain::osc_status::AgentQuestion;
+
+        let (mut desk, runtime) = desk("notice-observed-questions");
+        runtime.block_on(async {
+            let (id, generation) = desk.find(1);
+            for (seq, text, told) in [
+                (1, "First?", true),
+                (2, "First?", false),
+                (3, "Second?", true),
+            ] {
+                let report = StatusReport {
+                    state: StatusState::Blocked(Some(InputKind::Question)),
+                    question: Some(AgentQuestion {
+                        text: text.into(),
+                        keys: vec![],
+                    }),
+                    app: Some("codex".to_owned()),
+                    id: None,
+                };
+                desk.producer
+                    .status_report(1, generation, 1, &report, seq)
+                    .unwrap();
+                let told = told.then(|| (desk.run(id), Notice::NeedsInput));
+                assert_eq!(desk.after(6_000).await, Vec::from_iter(told), "{seq}");
             }
         });
     }

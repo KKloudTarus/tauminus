@@ -4541,7 +4541,12 @@ async fn an_observed_pane_tells_the_observer_of_a_repaint() {
     let [StatusChange::Report { report, .. }] = changes.as_slice() else {
         panic!("{changes:?}");
     };
-    assert_eq!(report.question, None);
+    // The message is "Hi".
+    let question = report.question.as_ref().expect("what stands for it");
+    assert!(
+        question.text != "Hi" && question.keys.is_empty(),
+        "{question:?}"
+    );
 }
 
 /// Whether a write to another pane goes out when the source, `cols` wide,

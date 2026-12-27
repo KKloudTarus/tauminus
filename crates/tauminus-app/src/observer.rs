@@ -130,7 +130,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use tauminus_domain::agent_status::{
     Activity, AgentState, Evidence, InputKind, Source, Stamp, TurnResult, result_unseen,
 };
-use tauminus_domain::osc_status::{StatusReport, StatusState};
+use tauminus_domain::osc_status::{AgentQuestion, StatusReport, StatusState};
 use tauminus_domain::{HostRef, SessionId};
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
@@ -245,6 +245,9 @@ pub struct Observation {
     pub status: RunStatus,
     /// The result serial this device last showed.
     pub seen_serial: u64,
+    /// Counts the requests the run reported, so two of one kind read apart.
+    /// No view carries it.
+    pub request: u64,
     pub revision: u64,
 }
 
@@ -450,6 +453,10 @@ struct Run {
     /// The status machine its activity evidence went through; `None` until
     /// the first report.
     state: Option<AgentState>,
+    /// See [`Observation::request`].
+    request: u64,
+    /// Stands for the last question asked; the feed keeps no text of it.
+    question: Option<AgentQuestion>,
 }
 
 impl ObservationHub {
@@ -726,6 +733,8 @@ impl Batch<'_> {
                     status,
                     seen: 0,
                     state: None,
+                    request: 0,
+                    question: None,
                 });
                 state.runs.insert(id, session);
                 id
@@ -798,11 +807,27 @@ impl Batch<'_> {
         {
             return Err(Rejected::Unbound);
         }
-        let next = run
+        let last = run
             .state
-            .unwrap_or_else(|| AgentState::discovered(stamp.at))
-            .apply(Evidence::Osc7501(stamp, report.state));
+            .unwrap_or_else(|| AgentState::discovered(stamp.at));
+        let next = last.apply(Evidence::Osc7501(stamp, report.state));
         run.state = Some(next);
+        let taken = next.confirmation_revision() != last.confirmation_revision();
+        let new_question = report
+            .question
+            .as_ref()
+            .filter(|&question| taken && run.question.as_ref() != Some(question));
+        let asked = taken
+            && next.activity().needs_input()
+            && (new_question.is_some()
+                || !run.status.activity.needs_input()
+                || run.status.input_kind != next.input_kind());
+        if new_question.is_some() {
+            run.question.clone_from(&report.question);
+        }
+        if asked {
+            run.request += 1;
+        }
         let status = RunStatus {
             activity: next.activity(),
             input_kind: next.input_kind(),
@@ -811,7 +836,7 @@ impl Batch<'_> {
             source: next.source(),
             ..run.status.clone()
         };
-        if status == run.status {
+        if status == run.status && !asked {
             return Ok(false);
         }
         run.status = status;
@@ -1103,6 +1128,7 @@ fn publish(
                         && old.generation == pane.generation
                         && old.status == run.status
                         && old.seen_serial == run.seen
+                        && old.request == run.request
                 });
                 if !unchanged {
                     upserts.push(Observation {
@@ -1111,6 +1137,7 @@ fn publish(
                         generation: pane.generation,
                         status: run.status.clone(),
                         seen_serial: run.seen,
+                        request: run.request,
                         revision: old.map_or(1, |old| old.revision + 1),
                     });
                 }
