@@ -639,7 +639,7 @@ fn forget_other_builds(folder: &Path, own: &str) {
         let build = name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit());
         // A link is neither a folder nor a file here: it is not followed.
         if build && name != own && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            forget_build(&entry.path());
+            forget_build(&entry.path(), || {});
         }
     }
 }
@@ -661,9 +661,16 @@ fn partial(name: &str) -> bool {
 }
 
 /// Removes the copy in `build` and a partial one, then the folder if that
-/// left it empty.
+/// left it empty. The folder and those above it are held, as no link, while
+/// its files go: nothing can move it or put another folder or a link in its
+/// place, so what such a change would put there is never touched. `held`
+/// runs once they are held: a test tries that change there.
 #[cfg(windows)]
-fn forget_build(build: &Path) {
+fn forget_build(build: &Path, held: impl FnOnce()) {
+    let Ok(pinned) = tauminus_guard::windows_image::PinnedFolder::pin(build) else {
+        return;
+    };
+    held();
     let Ok(entries) = std::fs::read_dir(build) else {
         return;
     };
@@ -675,6 +682,9 @@ fn forget_build(build: &Path) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
+    // Let go, `build` may be something else by now: removing a folder
+    // removes only an empty one, and removing a link leaves where it leads.
+    drop(pinned);
     let _ = std::fs::remove_dir(build);
 }
 
@@ -1053,6 +1063,38 @@ mod windows_tests {
         assert_eq!(installed_helper(&source, &digest, &folder, &pinned), None);
         assert_eq!(std::fs::read(&fixture).unwrap(), b"keep");
         assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 1);
+    }
+
+    /// An old build's folder that something tries to move away, and put a
+    /// junction in its place, while it is cleaned up: the change fails, the
+    /// old copy goes, and what the junction would lead to stays.
+    #[test]
+    fn an_old_build_changed_during_cleanup_leaves_what_would_replace_it() {
+        let root = tempfile::tempdir().unwrap();
+        let build = root.path().join("holder").join("0123456789abcdef");
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::write(build.join("tauminus-guard.exe"), b"old").unwrap();
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let fixture = elsewhere.join("tauminus-guard.exe");
+        std::fs::write(&fixture, b"keep").unwrap();
+        let mut moved = None;
+        forget_build(&build, || {
+            moved = Some(std::fs::rename(&build, root.path().join("moved")));
+            if moved.as_ref().is_some_and(Result::is_ok) {
+                let made = std::process::Command::new("cmd.exe")
+                    .args(["/d", "/c", "mklink", "/J"])
+                    .arg(&build)
+                    .arg(&elsewhere)
+                    .stdout(std::process::Stdio::null())
+                    .status()
+                    .unwrap();
+                assert!(made.success());
+            }
+        });
+        assert_eq!(std::fs::read(&fixture).unwrap(), b"keep");
+        assert!(moved.unwrap().is_err(), "the folder was moved while held");
+        assert!(!build.exists());
     }
 
     #[test]

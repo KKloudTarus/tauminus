@@ -551,10 +551,10 @@ fn a_session_can_be_stopped_without_its_secret() {
     assert_eq!(lines.next().unwrap().unwrap(), "watching");
     let out = place.stop(&held);
     assert!(out.status.success(), "{out:?}");
-    held.gone();
     // It was asked, and ended by itself: one made to end exits with 1.
     assert_eq!(lines.next().unwrap().unwrap().trim(), "0");
     watch.wait().unwrap();
+    held.gone();
     // The session's job ends with its holder.
     eventually("the end of the program", || {
         (!alive(attached.pid)).then_some(())

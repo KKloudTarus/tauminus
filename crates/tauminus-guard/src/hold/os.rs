@@ -193,8 +193,9 @@ mod imp {
 
     thread_local! {
         /// The entries asked for, by their place, and what is given to
-        /// `WSAPoll`: kept from one wait to the next, so the loop does not
-        /// allocate.
+        /// `WSAPoll`: kept from one wait to the next, so a wait reuses them
+        /// instead of making new ones. The caller's own list of entries is
+        /// its own.
         static ASKED: RefCell<(Vec<usize>, Vec<WSAPOLLFD>)> = const {
             RefCell::new((Vec::new(), Vec::new()))
         };
