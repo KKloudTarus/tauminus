@@ -367,6 +367,7 @@ const Bookmarks = memo(function Bookmarks({
       </form>
       <textarea
         aria-label="Note"
+        spellCheck
         placeholder="Note at this moment"
         value={comment}
         onChange={(e) => {
