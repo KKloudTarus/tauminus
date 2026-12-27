@@ -950,7 +950,7 @@ async fn a_folder_resumed_without_its_session_is_reported_for_its_host() {
         }
     }
     let (_, files) = files();
-    let mut notices = files.notice_events();
+    let mut notices = files.notice_events(|_| true);
     let session = open(&files).await;
     let remote = queued_directory(&files, session).await;
     let local = |sources: &[u64], name| {
@@ -1327,7 +1327,7 @@ async fn two_uploads_to_one_remote_file_are_not_run_together() {
 #[tokio::test]
 async fn a_refused_login_fails_every_waiting_item_of_the_host_once() {
     let (connector, files) = files();
-    let mut notices = files.notice_events();
+    let mut notices = files.notice_events(|_| true);
     let id = open(&files).await;
     let fake = sftp(&connector);
     fake.drops.store(100, Ordering::SeqCst);
@@ -2880,7 +2880,7 @@ async fn pause_resume_cancel_and_retry_never_run_more_than_the_limit() {
 #[tokio::test]
 async fn a_stop_after_download_publication_keeps_the_completed_row_and_warning() {
     let (connector, files) = files();
-    let mut notices = files.notice_events();
+    let mut notices = files.notice_events(|_| true);
     let session = open(&files).await;
     let fake = sftp(&connector);
     let root = tempfile::tempdir().unwrap();

@@ -68,10 +68,10 @@ fn check_upload(app: &App<MockRuntime>, host: &str, local: &Path, remote: &Path)
             json!({"spec":{"from":null,"path":source,"to":session,"into":into,"name":"release.txt","replace":null},"plan":plan}),
         )
     };
-    let mut notices = app.state::<Arc<Files>>().notice_events();
+    let mut notices = app.state::<Arc<Files>>().notice_events(|_| true);
     let transfer = upload(remote).unwrap().as_u64().unwrap();
     let (_, status) = tauri::async_runtime::block_on(async {
-        tokio::time::timeout(Duration::from_secs(10), notices.recv())
+        tokio::time::timeout(Duration::from_secs(10), notices.recv(Duration::ZERO))
             .await
             .expect("upload completion notice")
             .unwrap()

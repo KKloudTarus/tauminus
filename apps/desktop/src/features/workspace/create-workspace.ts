@@ -55,6 +55,7 @@ export function createWorkspace(
         resumeConversation: () => resumeLostPane(app, paneId),
         restoredLocal: app.savedWorkspaces.openingSaved && spec?.kind === "local",
         ...(session !== undefined ? { adopt: session } : {}),
+        adoptedAgent: (key, label) => app.savedWorkspaces.adoptedAgent(paneId, key, label),
         ...(chooseProjectFolder ? { chooseFolder: chooseProjectFolder } : {}),
         ...((spec?.kind === "host" && (spec.folder !== undefined || spec.restoreProjectFolder)) ||
         (spec?.kind === "local" && spec.folder !== undefined && !chooseProjectFolder)

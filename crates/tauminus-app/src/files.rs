@@ -739,8 +739,13 @@ impl Files {
     /// Completed and failed transfers, for this device's notifications. No path or output leaves the queue.
     /// One listener: a later call takes over. None is lost when many end at
     /// once, as after a refused login: they are counted for each host until read.
-    pub fn notice_events(&self) -> TransferEvents {
-        let (notices, events) = transfer_notices();
+    /// `permitted` is asked as each ends, with the queue locked: it must not
+    /// call back into it.
+    pub fn notice_events(
+        &self,
+        permitted: impl Fn(Option<&HostId>) -> bool + Send + Sync + 'static,
+    ) -> TransferEvents {
+        let (notices, events) = transfer_notices(permitted);
         self.inner.lock().notices = Some(notices);
         events
     }

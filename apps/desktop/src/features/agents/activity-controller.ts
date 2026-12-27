@@ -101,33 +101,39 @@ export class AgentActivityController {
     return undefined;
   }
 
-  /** The restored panes of the host of `key` whose agent is not known yet. O(p). */
+  /** The restored panes that may turn out to hold `key` once they attached. O(p). */
   #unidentifiedPanes(key: AgentKeyView): TerminalController[] {
     const found: TerminalController[] = [];
     this.#app.workspace.forEachTerminal((terminal) => {
       const { spec } = terminal;
-      if (
-        spec.kind === "plain-agent" &&
-        !spec.key &&
-        spec.hostId === key.hostId &&
-        (terminal.seeking || terminal.mayStillRun)
-      )
-        found.push(terminal);
+      const unidentified =
+        spec.kind === "plain-agent"
+          ? !spec.key && spec.hostId === key.hostId
+          : // An agent kept with no conversation, whose host is not saved either.
+            spec.kind === "unavailable" && spec.saved.kind === "unavailable";
+      if (unidentified && (terminal.seeking || terminal.mayStillRun)) found.push(terminal);
     });
     return found;
   }
 
-  /** Whether no pane holds `key` and one that may hold it is still attaching. O(p). */
+  /**
+   * Whether no pane holds `key` but one still may: it is attaching, or the
+   * sessions without a tab are still looked for. O(p).
+   */
   awaitsAgentPane(key: AgentKeyView): boolean {
-    return !this.agentPane(key) && this.#unidentifiedPanes(key).some((pane) => pane.seeking);
+    return (
+      !this.agentPane(key) &&
+      (this.#app.savedWorkspaces.looksForSessions ||
+        this.#unidentifiedPanes(key).some((pane) => pane.seeking))
+    );
   }
 
-  /** Whether a pane that may hold `key` did not attach, or not yet. O(p). */
+  /** Whether nobody can say that no terminal holds `key`: one did not attach, or none could be listed. O(p). */
   mayHoldAgent(key: AgentKeyView): boolean {
-    return this.#unidentifiedPanes(key).length > 0;
+    return this.#app.savedWorkspaces.unlisted || this.#unidentifiedPanes(key).length > 0;
   }
 
-  /** Follows the open panes and the state of each. */
+  /** Follows the open panes, the state of each, and the look for sessions without one. */
   subscribePanes = (listener: () => void): (() => void) => {
     let panes: (() => void)[] = [];
     const watchPanes = () => {
@@ -140,7 +146,9 @@ export class AgentActivityController {
       watchPanes();
       listener();
     });
+    const stopLook = this.#app.savedWorkspaces.subscribeLook(listener);
     return () => {
+      stopLook();
       stopWorkspace();
       for (const stop of panes) stop();
     };

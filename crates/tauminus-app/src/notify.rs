@@ -3,12 +3,14 @@
 
 //! Notification settings as resolved for the current device and host.
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use tauminus_domain::HostId;
 use tauminus_domain::settings::{Value, ValueSource};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TryRecvError;
+use tokio::time::Instant;
 
 /// Transfer outcomes shown by the device. Warning details stay in the queue.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -45,21 +47,25 @@ impl From<TransferNotice> for FinishedTransfers {
     }
 }
 
+/// Whether a notice about a host, or this computer, is allowed now.
+type Permitted = Box<dyn Fn(Option<&HostId>) -> bool + Send + Sync>;
+
 /// What the listener has not read yet: one entry for each host, oldest first.
 #[derive(Debug, Default)]
 struct Unread {
-    hosts: VecDeque<Option<HostId>>,
+    /// Each with the time its first transfer ended.
+    hosts: VecDeque<(Instant, Option<HostId>)>,
     finished: HashMap<Option<HostId>, FinishedTransfers>,
 }
 
 /// Counts finished transfers for a listener that may fall behind.
-#[derive(Debug)]
 pub struct TransferNotices {
     unread: Arc<Mutex<Unread>>,
     wake: mpsc::Sender<()>,
+    permitted: Permitted,
 }
 
-/// Reads the finished transfers, all those of a host since the last read at once.
+/// Reads the finished transfers, all those of a host since its last read at once.
 #[derive(Debug)]
 pub struct TransferEvents {
     unread: Arc<Mutex<Unread>>,
@@ -68,27 +74,40 @@ pub struct TransferEvents {
 
 /// A sender and its listener. Between them they hold one entry for each host
 /// and one wakeup, however many transfers end before the listener reads.
+/// A result that `permitted` refuses when it comes is not counted.
 #[must_use]
-pub fn transfer_notices() -> (TransferNotices, TransferEvents) {
+pub fn transfer_notices(
+    permitted: impl Fn(Option<&HostId>) -> bool + Send + Sync + 'static,
+) -> (TransferNotices, TransferEvents) {
     let unread = Arc::new(Mutex::new(Unread::default()));
     let (wake, woken) = mpsc::channel(1);
     let notices = TransferNotices {
         unread: Arc::clone(&unread),
         wake,
+        permitted: Box::new(permitted),
     };
     (notices, TransferEvents { unread, woken })
+}
+
+impl std::fmt::Debug for TransferNotices {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransferNotices").finish_non_exhaustive()
+    }
 }
 
 impl TransferNotices {
     /// O(1).
     pub fn send(&self, host: Option<HostId>, notice: TransferNotice) {
+        if !(self.permitted)(host.as_ref()) {
+            return;
+        }
         {
             let mut unread = self.unread.lock().unwrap_or_else(PoisonError::into_inner);
             let Unread { hosts, finished } = &mut *unread;
             finished
                 .entry(host)
                 .or_insert_with_key(|host| {
-                    hosts.push_back(host.clone());
+                    hosts.push_back((Instant::now(), host.clone()));
                     FinishedTransfers::default()
                 })
                 .add(notice.into());
@@ -99,27 +118,35 @@ impl TransferNotices {
 }
 
 impl TransferEvents {
+    fn lock(&self) -> MutexGuard<'_, Unread> {
+        self.unread.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn take(&self) -> Option<(Option<HostId>, FinishedTransfers)> {
-        let mut unread = self.unread.lock().unwrap_or_else(PoisonError::into_inner);
-        let host = unread.hosts.pop_front()?;
+        let mut unread = self.lock();
+        let (_, host) = unread.hosts.pop_front()?;
         let finished = unread.finished.remove(&host)?;
         Some((host, finished))
     }
 
-    /// The next host with finished transfers, or `None` once the queue is
-    /// gone and all were read. Cancel safe.
-    pub async fn recv(&mut self) -> Option<(Option<HostId>, FinishedTransfers)> {
+    /// The next host whose first unread transfer ended `wait` ago, with all
+    /// that ended there by now, or `None` once the queue is gone and all were
+    /// read. Cancel safe.
+    pub async fn recv(&mut self, wait: Duration) -> Option<(Option<HostId>, FinishedTransfers)> {
         loop {
-            if let Some(event) = self.take() {
-                return Some(event);
-            }
-            if self.woken.recv().await.is_none() {
+            let first = self.lock().hosts.front().map(|(at, _)| *at);
+            if let Some(first) = first {
+                // Only this listener takes entries, so the first stays first.
+                tokio::time::sleep_until(first + wait).await;
                 return self.take();
+            }
+            if self.woken.recv().await.is_none() && self.lock().hosts.is_empty() {
+                return None;
             }
         }
     }
 
-    /// As [`Self::recv`], without waiting.
+    /// The next host with finished transfers, without waiting.
     pub fn try_recv(&mut self) -> Result<(Option<HostId>, FinishedTransfers), TryRecvError> {
         loop {
             if let Some(event) = self.take() {
@@ -154,7 +181,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_listener_that_falls_behind_reads_one_exact_count_for_each_host() {
-        let (notices, mut events) = transfer_notices();
+        let (notices, mut events) = transfer_notices(|_| true);
         let host = |n: usize| Some(HostId::parse(&format!("h-{n}")).unwrap());
         for n in 0..4_000 {
             let notice = match n % 40 {
@@ -175,17 +202,17 @@ mod tests {
                 failed: if first { 100 } else { 0 },
                 warned: first,
             };
-            assert_eq!(events.recv().await, Some((host(n), expected)));
+            assert_eq!(events.recv(Duration::ZERO).await, Some((host(n), expected)));
         }
         assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
         // What ended before the queue went is still read.
         notices.send(None, TransferNotice::Failed);
         drop(notices);
         assert_eq!(
-            events.recv().await,
+            events.recv(Duration::ZERO).await,
             Some((None, TransferNotice::Failed.into()))
         );
-        assert_eq!(events.recv().await, None);
+        assert_eq!(events.recv(Duration::ZERO).await, None);
     }
 
     use crate::settings::{MemorySettingsStore, SettingsBook};

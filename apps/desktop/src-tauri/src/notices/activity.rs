@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Device settings for notifications from transfers and connection changes.
-use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tauminus_app::Files;
@@ -12,7 +12,7 @@ use tauminus_app::notify::{FinishedTransfers, TransferEvents};
 use tauminus_domain::HostId;
 use tauminus_domain::settings::Value;
 use tauri::{AppHandle, Manager, Runtime};
-use tokio::sync::watch;
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 /// The least time between two transfer notices, and between two connection
@@ -84,94 +84,130 @@ fn transfer_title(group: FinishedTransfers) -> String {
 }
 
 pub(crate) fn transfers<R: Runtime>(app: AppHandle<R>) {
-    let events = app.state::<Arc<Files>>().notice_events();
     let device = app.clone();
-    tauri::async_runtime::spawn(group_transfers(
-        events,
-        move |host| permitted(&device, "notify.transfer", host),
-        move |host, title| {
-            event(&app, "notify.transfer", host, title);
-        },
-    ));
+    let events = app
+        .state::<Arc<Files>>()
+        .notice_events(move |host| permitted(&device, "notify.transfer", host));
+    tauri::async_runtime::spawn(group_transfers(events, move |host, title| {
+        event(&app, "notify.transfer", host, title);
+    }));
 }
 
 /// One notice for all transfers of a host that end within [`INTERVAL`] of
-/// the first. Those that end while `permitted` refuses are never shown, also
-/// when the mute goes with its host before the notice. O(1) amortized per event.
-async fn group_transfers(
-    mut events: TransferEvents,
-    permitted: impl Fn(Option<&HostId>) -> bool,
-    show: impl Fn(Option<HostId>, String),
-) {
-    let mut groups = HashMap::<Option<HostId>, FinishedTransfers>::new();
-    // Groups stay open equally long, so the first opened is the first due.
-    let mut due = VecDeque::<(Instant, Option<HostId>)>::new();
-    loop {
-        let next = due.front().map(|(at, _)| *at);
-        tokio::select! {
-            event = events.recv() => {
-                let Some((host, finished)) = event else { break };
-                if !permitted(host.as_ref()) {
-                    continue;
-                }
-                let group = groups.entry(host.clone()).or_default();
-                if group.total == 0 {
-                    due.push_back((Instant::now() + INTERVAL, host));
-                }
-                group.add(finished);
-            }
-            () = tokio::time::sleep_until(next.unwrap_or_else(Instant::now)), if next.is_some() => {
-                if let Some((_, host)) = due.pop_front()
-                    && let Some(group) = groups.remove(&host)
-                {
-                    show(host, transfer_title(group));
-                }
-            }
-        }
+/// the first, or later but before the notice. O(1) per notice.
+async fn group_transfers(mut events: TransferEvents, show: impl Fn(Option<HostId>, String)) {
+    while let Some((host, group)) = events.recv(INTERVAL).await {
+        show(host, transfer_title(group));
     }
 }
 
-/// Reports the changes between connected and lost. After a notice the next
-/// one waits for [`INTERVAL`] and then says how the link is by that time, or
-/// nothing if that is what was reported last. A change is not shown later if
-/// `permitted` refuses when it comes. `show` returns whether the settings
-/// still allowed the notice: one they did not holds back no other. A link
-/// ends only with its saved host, and what was still waiting then concerns
-/// nobody.
-async fn report_changes(
-    mut link: watch::Receiver<LinkStatus>,
-    permitted: impl Fn() -> bool,
-    show: impl Fn(bool) -> bool,
-) {
-    let mut reported = None;
-    let mut current = None;
-    let mut next = Instant::now();
-    loop {
-        let seen = match &*link.borrow_and_update() {
-            LinkStatus::Connected | LinkStatus::Syncing | LinkStatus::StateUnavailable(_) => {
-                Some(true)
-            }
-            lost if lost.is_lost() => Some(false),
-            _ => current,
+/// Where a link is and what its reader may still tell the user.
+#[derive(Debug, Default)]
+struct LinkState {
+    /// Connected or lost; `None` before the first of them.
+    current: Option<bool>,
+    /// The last state shown, or where the link began. `None` once a change
+    /// was kept from the user, who then does not know what came of it.
+    told: Option<bool>,
+    /// The current state, if the notice about it was allowed when it came.
+    allowed: Option<bool>,
+}
+
+impl LinkState {
+    fn untold(&self) -> Option<bool> {
+        self.allowed.filter(|up| self.told != Some(*up))
+    }
+}
+
+/// Notes the changes between connected and lost for a reader that may fall behind.
+struct LinkChanges {
+    state: Arc<Mutex<LinkState>>,
+    wake: mpsc::Sender<()>,
+    permitted: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+struct LinkReader {
+    state: Arc<Mutex<LinkState>>,
+    woken: mpsc::Receiver<()>,
+}
+
+fn link_changes(permitted: impl Fn() -> bool + Send + Sync + 'static) -> (LinkChanges, LinkReader) {
+    let state = Arc::<Mutex<LinkState>>::default();
+    let (wake, woken) = mpsc::channel(1);
+    let changes = LinkChanges {
+        state: Arc::clone(&state),
+        wake,
+        permitted: Box::new(permitted),
+    };
+    (changes, LinkReader { state, woken })
+}
+
+impl LinkChanges {
+    /// Whether a notice is allowed is settled here, as the status is published.
+    fn publish(&self, status: &LinkStatus) {
+        let up = match status {
+            LinkStatus::Connected | LinkStatus::Syncing | LinkStatus::StateUnavailable(_) => true,
+            lost if lost.is_lost() => false,
+            _ => return,
         };
-        if seen != current && !permitted() {
-            reported = seen;
-        }
-        current = seen;
-        // The first state is where the link began, which is no change.
-        reported = reported.or(current);
-        tokio::select! {
-            // A change that came with the end of the wait is read first.
-            biased;
-            changed = link.changed() => {
-                if changed.is_err() {
-                    break;
-                }
+        {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let before = state.current.replace(up);
+            if before == Some(up) {
+                return;
             }
-            () = tokio::time::sleep_until(next), if reported != current => {
-                reported = current;
-                if current.is_some_and(&show) {
-                    next = Instant::now() + INTERVAL;
+            if before.is_none() {
+                // Where the link began is no change.
+                state.told = Some(up);
+            } else if (self.permitted)() {
+                state.allowed = Some(up);
+            } else {
+                state.allowed = None;
+                state.told = None;
+            }
+        }
+        // A full channel already holds a wakeup that the reader will read.
+        let _ = self.wake.try_send(());
+    }
+}
+
+impl LinkReader {
+    fn lock(&self) -> MutexGuard<'_, LinkState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Shows the changes. After a notice the next one waits for [`INTERVAL`]
+    /// and then says how the link is by that time, or nothing if the user was
+    /// told that last. `show` returns whether the settings still allowed the
+    /// notice: one they did not holds back no other. A link ends only with
+    /// its saved host, and what was still waiting then concerns nobody.
+    async fn report(mut self, show: impl Fn(bool) -> bool) {
+        let mut next = Instant::now();
+        loop {
+            let waits = self.lock().untold().is_some();
+            tokio::select! {
+                // The end of the link is read before the end of the wait.
+                biased;
+                woken = self.woken.recv() => {
+                    if woken.is_none() {
+                        break;
+                    }
+                }
+                () = tokio::time::sleep_until(next), if waits => {
+                    let untold = {
+                        let mut state = self.lock();
+                        let untold = state.untold();
+                        state.told = untold.or(state.told);
+                        untold
+                    };
+                    let Some(up) = untold else { continue };
+                    if show(up) {
+                        next = Instant::now() + INTERVAL;
+                    } else {
+                        let mut state = self.lock();
+                        state.allowed = state.allowed.filter(|now| *now != up);
+                        state.told = None;
+                    }
                 }
             }
         }
@@ -180,9 +216,7 @@ async fn report_changes(
 
 /// One passive observer for each generation of a saved host link, shared across webview subscriptions.
 #[derive(Default)]
-pub(crate) struct Links(
-    std::sync::Mutex<HashMap<HostId, (u64, tauri::async_runtime::JoinHandle<()>)>>,
-);
+pub(crate) struct Links(Mutex<HashMap<HostId, (u64, tauri::async_runtime::JoinHandle<()>)>>);
 impl Links {
     pub(crate) fn follow<R: Runtime>(
         &self,
@@ -190,13 +224,10 @@ impl Links {
         host: &HostId,
         saved: &crate::host_links::SavedLinks,
     ) {
-        let Some((link, generation)) = saved.status_with_incarnation(host) else {
+        let Some((_, generation)) = saved.status_with_incarnation(host) else {
             return;
         };
-        let mut current = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         current.retain(|_, (_, task)| !task.inner().is_finished());
         if current
             .get(host)
@@ -207,26 +238,24 @@ impl Links {
         if let Some((_, old)) = current.remove(host) {
             old.abort();
         }
-        let device = app.clone();
-        let key = host.clone();
         let (settings, about) = (app.clone(), host.clone());
-        let task = tauri::async_runtime::spawn(report_changes(
-            link,
-            move || permitted(&settings, "notify.connection", Some(&about)),
-            move |up| {
-                let title = if up {
-                    "Host reconnected"
-                } else {
-                    "Host disconnected"
-                };
-                event(
-                    &device,
-                    "notify.connection",
-                    Some(key.clone()),
-                    title.to_owned(),
-                )
-            },
-        ));
+        let (changes, reader) =
+            link_changes(move || permitted(&settings, "notify.connection", Some(&about)));
+        saved.observe(host, Box::new(move |status| changes.publish(status)));
+        let (device, key) = (app.clone(), host.clone());
+        let task = tauri::async_runtime::spawn(reader.report(move |up| {
+            let title = if up {
+                "Host reconnected"
+            } else {
+                "Host disconnected"
+            };
+            event(
+                &device,
+                "notify.connection",
+                Some(key.clone()),
+                title.to_owned(),
+            )
+        }));
         current.insert(host.clone(), (generation, task));
     }
 }
@@ -271,17 +300,16 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn many_finished_transfers_of_a_host_raise_one_notice_that_counts_the_failure() {
-        let (ends, events) = transfer_notices();
-        let (shown, notices) = channel();
-        let gone = HostId::parse("gone").unwrap();
         let muted = Arc::new(AtomicBool::new(true));
         let mute = Arc::clone(&muted);
+        let gone = HostId::parse("gone").unwrap();
         let muted_host = gone.clone();
-        tokio::spawn(group_transfers(
-            events,
-            move |host| !(mute.load(Relaxed) && host == Some(&muted_host)),
-            move |host, title| shown.send((host, title)).unwrap(),
-        ));
+        let (ends, events) =
+            transfer_notices(move |host| !(mute.load(Relaxed) && host == Some(&muted_host)));
+        let (shown, notices) = channel();
+        tokio::spawn(group_transfers(events, move |host, title| {
+            shown.send((host, title)).unwrap();
+        }));
         // The host is deleted right after, and its mute with it.
         ends.send(Some(gone), TransferNotice::Failed);
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -331,21 +359,20 @@ mod tests {
     const NONE: [bool; 0] = [];
 
     /// The states reported for a link that starts connected.
-    fn follow() -> (watch::Sender<LinkStatus>, Receiver<bool>) {
+    fn follow() -> (LinkChanges, Receiver<bool>) {
         let (link, reports, _) = follow_with_quiet_mode();
         (link, reports)
     }
 
     /// As [`follow`], with a switch that keeps notices from the user.
-    fn follow_with_quiet_mode() -> (watch::Sender<LinkStatus>, Receiver<bool>, Arc<AtomicBool>) {
-        let (link, status) = watch::channel(LinkStatus::Connected);
+    fn follow_with_quiet_mode() -> (LinkChanges, Receiver<bool>, Arc<AtomicBool>) {
         let (shown, reports) = channel();
         let quiet = Arc::<AtomicBool>::default();
         let silent = Arc::clone(&quiet);
         let permitted = move || !silent.load(Relaxed);
-        tokio::spawn(report_changes(status, permitted.clone(), move |up| {
-            permitted() && shown.send(up).is_ok()
-        }));
+        let (link, reader) = link_changes(permitted.clone());
+        link.publish(&LinkStatus::Connected);
+        tokio::spawn(reader.report(move |up| permitted() && shown.send(up).is_ok()));
         (link, reports, quiet)
     }
 
@@ -360,21 +387,21 @@ mod tests {
         let (link, reports) = follow();
         assert_eq!(after(INTERVAL, &reports).await, NONE);
         // A first drop is told at once.
-        link.send_replace(lost());
+        link.publish(&lost());
         assert_eq!(after(SOON, &reports).await, [false]);
         // It comes back and drops 20 times within two seconds.
         for _ in 0..20 {
-            link.send_replace(LinkStatus::Connected);
+            link.publish(&LinkStatus::Connected);
             assert_eq!(after(SOON / 2, &reports).await, NONE);
-            link.send_replace(lost());
+            link.publish(&lost());
             assert_eq!(after(SOON / 2, &reports).await, NONE);
         }
         // It ends as the user was told, then comes back for good.
         assert_eq!(after(INTERVAL, &reports).await, NONE);
-        link.send_replace(LinkStatus::Connected);
+        link.publish(&LinkStatus::Connected);
         assert_eq!(after(SOON, &reports).await, [true]);
         // A drop right after that waits, and is not lost.
-        link.send_replace(lost());
+        link.publish(&lost());
         assert_eq!(after(SOON, &reports).await, NONE);
         assert_eq!(after(INTERVAL, &reports).await, [false]);
     }
@@ -385,24 +412,90 @@ mod tests {
         let (link, reports, quiet) = follow_with_quiet_mode();
         assert_eq!(after(SOON, &reports).await, NONE);
         quiet.store(true, Relaxed);
-        link.send_replace(lost());
+        link.publish(&lost());
         assert_eq!(after(SOON, &reports).await, NONE);
         quiet.store(false, Relaxed);
         // The drop in quiet mode is not told late, nor does it delay the next change.
         assert_eq!(after(SOON, &reports).await, NONE);
-        link.send_replace(LinkStatus::Connected);
+        link.publish(&LinkStatus::Connected);
         assert_eq!(after(SOON, &reports).await, [true]);
-        link.send_replace(lost());
+        link.publish(&lost());
         assert_eq!(after(INTERVAL, &reports).await, [false]);
         assert_eq!(after(INTERVAL * 2, &reports).await, NONE);
         // One that comes in quiet mode during the wait is not told after it.
-        link.send_replace(LinkStatus::Connected);
+        link.publish(&LinkStatus::Connected);
         assert_eq!(after(SOON, &reports).await, [true]);
         quiet.store(true, Relaxed);
-        link.send_replace(lost());
+        link.publish(&lost());
         assert_eq!(after(SOON, &reports).await, NONE);
         quiet.store(false, Relaxed);
         assert_eq!(after(INTERVAL * 2, &reports).await, NONE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_last_allowed_drop_is_reported_after_a_silent_one_in_the_wait() {
+        const SECOND: Duration = Duration::from_secs(1);
+        let (link, reports, quiet) = follow_with_quiet_mode();
+        link.publish(&lost());
+        assert_eq!(after(INTERVAL, &reports).await, [false]);
+        link.publish(&LinkStatus::Connected);
+        assert_eq!(after(SECOND, &reports).await, [true]);
+        quiet.store(true, Relaxed);
+        link.publish(&lost());
+        assert_eq!(after(SECOND, &reports).await, NONE);
+        quiet.store(false, Relaxed);
+        link.publish(&LinkStatus::Connected);
+        assert_eq!(after(SECOND, &reports).await, NONE);
+        link.publish(&lost());
+        assert_eq!(after(INTERVAL * 2, &reports).await, [false]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_is_silent_if_it_came_so_though_the_reader_was_late() {
+        let quiet = Arc::new(AtomicBool::new(true));
+        let silent = Arc::clone(&quiet);
+        let (link, reader) = link_changes(move || !silent.load(Relaxed));
+        let silent = Arc::clone(&quiet);
+        let (ends, events) = transfer_notices(move |_| !silent.load(Relaxed));
+        link.publish(&LinkStatus::Connected);
+        link.publish(&lost());
+        ends.send(None, TransferNotice::Failed);
+        quiet.store(false, Relaxed);
+        ends.send(None, TransferNotice::Completed);
+        let (shown, reports) = channel();
+        tokio::spawn(reader.report(move |up| shown.send(up).is_ok()));
+        let (shown, notices) = channel();
+        tokio::spawn(group_transfers(events, move |_, title| {
+            shown.send(title).unwrap();
+        }));
+        assert_eq!(after(INTERVAL * 2, &reports).await, NONE);
+        assert_eq!(
+            notices.try_iter().collect::<Vec<_>>(),
+            ["Transfer completed"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_just_before_a_late_reader_is_in_the_same_notice() {
+        for _ in 0..50 {
+            let (ends, events) = transfer_notices(|_| true);
+            let (shown, notices) = channel();
+            tokio::spawn(group_transfers(events, move |_, title| {
+                shown.send(title).unwrap();
+            }));
+            for _ in 0..199 {
+                ends.send(None, TransferNotice::Completed);
+            }
+            tokio::time::sleep(Duration::from_millis(4_995)).await;
+            ends.send(None, TransferNotice::Failed);
+            // The reader runs again only after the end of the wait.
+            tokio::time::advance(Duration::from_millis(10)).await;
+            tokio::time::sleep(INTERVAL * 2).await;
+            assert_eq!(
+                notices.try_iter().collect::<Vec<_>>(),
+                ["1 of 200 transfers failed"]
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -411,13 +504,13 @@ mod tests {
         for _ in 0..50 {
             let (link, reports) = follow();
             assert_eq!(after(SOON, &reports).await, NONE);
-            link.send_replace(lost());
+            link.publish(&lost());
             assert_eq!(after(SOON, &reports).await, [false]);
-            link.send_replace(LinkStatus::Connected);
+            link.publish(&LinkStatus::Connected);
             assert_eq!(after(SOON, &reports).await, NONE);
             // Both are ready when the observer runs again.
             tokio::time::advance(INTERVAL).await;
-            link.send_replace(lost());
+            link.publish(&lost());
             assert_eq!(after(INTERVAL * 2, &reports).await, NONE);
         }
     }
@@ -426,10 +519,10 @@ mod tests {
     async fn states_on_the_way_to_a_connection_are_no_change() {
         let (link, reports) = follow();
         for status in [LinkStatus::Syncing, LinkStatus::Connecting] {
-            link.send_replace(status);
+            link.publish(&status);
             assert_eq!(after(INTERVAL, &reports).await, NONE);
         }
-        link.send_replace(LinkStatus::Connected);
+        link.publish(&LinkStatus::Connected);
         assert_eq!(after(INTERVAL, &reports).await, NONE);
     }
 

@@ -1196,7 +1196,7 @@ mod tests {
             };
             let state = root.path().join("state");
             let queue = local_transfer_queue().with_recovery_directory(state.clone());
-            let mut notices = queue.notice_events();
+            let mut notices = queue.notice_events(|_| true);
             let id = queue
                 .download_project_as(
                     Arc::new(project),

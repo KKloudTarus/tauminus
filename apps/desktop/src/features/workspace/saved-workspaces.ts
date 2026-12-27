@@ -10,10 +10,12 @@ import { messageOf } from "@/features/hosts/hosts-store.ts";
 import { cliName } from "@/features/agents/agents-list.ts";
 import { SessionCommandError } from "@/ipc/index.ts";
 import type {
+  AgentKeyView,
   LiveSessionView,
   LoadedWorkspaceView,
   PaneLaunchSpec,
   PaneTreeSpec,
+  PlainAgentSpec,
   RecentsClient,
   SessionClient,
   SessionSpec,
@@ -128,6 +130,33 @@ export class SavedWorkspaces {
 
   /** The sessions could not be listed, so those without a tab are not shown yet. */
   #unlisted = false;
+
+  /** Whether sessions may run that no tab shows, since they could not be listed. */
+  get unlisted(): boolean {
+    return this.#unlisted;
+  }
+
+  /** The looks for sessions without a tab that go on, see `#lookAgain`. */
+  readonly #looks = new Set<() => boolean>();
+  readonly #lookListeners = new Set<() => void>();
+
+  /**
+   * Whether a session without a tab may still get one before the person does
+   * something. Each terminal's state counts too, see `#lookAgain`. O(panes).
+   */
+  get looksForSessions(): boolean {
+    return [...this.#looks].some((goesOn) => goesOn());
+  }
+
+  /** Tells `listener` when {@link looksForSessions} may have changed. */
+  subscribeLook = (listener: () => void): (() => void) => {
+    this.#lookListeners.add(listener);
+    return () => this.#lookListeners.delete(listener);
+  };
+
+  #lookChanged(): void {
+    for (const listener of this.#lookListeners) listener();
+  }
 
   readonly #recents: RecentsClient | undefined;
 
@@ -803,7 +832,7 @@ export class SavedWorkspaces {
     live: Pick<LiveSessionView, "agent" | "hostId">,
     placement: Placement | undefined,
     saved?: Extract<PaneLaunchSpec, { kind: "unavailable" }>,
-  ): SessionSpec {
+  ): PlainAgentSpec {
     const { agent, hostId } = live;
     const host = this.#app.hosts.getSnapshot().view.hosts.find((one) => one.id === hostId);
     const conversation =
@@ -819,6 +848,18 @@ export class SavedWorkspaces {
       project: agent?.project ?? placement?.project ?? HOME_PROJECT,
       ...(agent ? { key: agent.key } : {}),
       ...(conversation ? { conversation } : {}),
+    };
+  }
+
+  /** What the pane `paneId` holds once its session turned out to be the agent `key`. */
+  adoptedAgent(paneId: PaneId, key: AgentKeyView, label: string): PlainAgentSpec {
+    const tab = this.#app.workspace
+      .getSnapshot()
+      .tabs.find(({ root }) => paneIds(root).includes(paneId));
+    return {
+      ...this.#liveAgent({ agent: null, hostId: key.hostId }, tab),
+      label,
+      key,
     };
   }
 
@@ -856,12 +897,29 @@ export class SavedWorkspaces {
   #lookAgain(): void {
     const asking = new Map<TerminalController, () => void>();
     let shownAll = false;
+    let running = 0;
+    // A pane that failed answers only once the person retries it.
+    const goesOn = () => running > 0 || [...asking.keys()].some((terminal) => terminal.seeking);
+    this.#looks.add(goesOn);
+    const settle = () => {
+      if (asking.size === 0 && running === 0) this.#looks.delete(goesOn);
+      this.#lookChanged();
+    };
     // The person had a tab for each of these. One they closed stays closed.
     const named = this.#terminals().map((terminal) => terminal.keptSession);
     const look = async (answered: TerminalController): Promise<void> => {
       // Each pane is a reason to look once.
       asking.get(answered)?.();
       asking.delete(answered);
+      running += 1;
+      try {
+        await show(answered);
+      } finally {
+        running -= 1;
+        settle();
+      }
+    };
+    const show = async (answered: TerminalController): Promise<void> => {
       if (asking.size === 0) stopWatching();
       // The session of a closed pane is listed until it ended.
       await answered.closed;
@@ -905,6 +963,7 @@ export class SavedWorkspaces {
     else if (asking.size === 0) {
       stopWatching();
       this.#sayUnlisted();
+      settle();
     }
   }
 

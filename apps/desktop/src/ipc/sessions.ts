@@ -140,6 +140,8 @@ export type SessionSpec =
    */
   | { kind: "unavailable"; label: string; message: string; saved: PaneLaunchSpec };
 
+export type PlainAgentSpec = Extract<SessionSpec, { kind: "plain-agent" }>;
+
 /** Asks the user during a connect. Must settle: answer `cancel` rather than hang. */
 /**
  * Answers a question an SSH connect raised. `withdrawn` aborts when the

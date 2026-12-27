@@ -561,7 +561,7 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
             <ShareStatus shell={shell} />
             <WorkStatus shell={shell} />
             <ConnectionCounts client={shell.hostLinks} hosts={sshHosts} />
-            <NeedsInputButton shell={shell} phone={phone} />
+            <NeedsInputButton shell={shell} phone={phone} onShowWorkspace={showWorkspace} />
             {clipboardSkipped && (
               <output>
                 Skipped {clipboardSkipped.count} older clipboard

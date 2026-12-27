@@ -50,7 +50,7 @@ fn transfer_row(app: &App<MockRuntime>, id: u64) -> Value {
 
 fn expect_completion(events: &mut TransferEvents) {
     let event = tauri::async_runtime::block_on(async {
-        tokio::time::timeout(WAIT, events.recv())
+        tokio::time::timeout(WAIT, events.recv(Duration::ZERO))
             .await
             .unwrap()
             .unwrap()
@@ -266,7 +266,7 @@ fn local_project_transfer_reports_progress_and_preserves_both_copies() {
     // The native user selection precedes enqueue, as it does in the SFTP pane.
     let grants = app.state::<crate::files::grants::TransferGrants>();
     let plan = grants.selected_plan(&source, &into);
-    let mut events = app.state::<Arc<Files>>().notice_events();
+    let mut events = app.state::<Arc<Files>>().notice_events(|_| true);
     copy_folder(&app, plan, &source, &into, &mut events);
 
     let folder = into.join("release");
@@ -355,10 +355,10 @@ fn transfer_upload_replies_exclude_vault_secrets() {
             json!({"spec":{"from":null,"path":source,"to":session,"into":into,"name":NOTE,"replace":null},"plan":plan}),
         )
     };
-    let mut notices = app.state::<Arc<Files>>().notice_events();
+    let mut notices = app.state::<Arc<Files>>().notice_events(|_| true);
     let id = tauri::async_runtime::block_on(async {
         let id = upload().unwrap().as_u64().unwrap();
-        let (owner, status) = tokio::time::timeout(WAIT, notices.recv())
+        let (owner, status) = tokio::time::timeout(WAIT, notices.recv(Duration::ZERO))
             .await
             .unwrap()
             .unwrap();

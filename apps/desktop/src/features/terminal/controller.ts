@@ -33,6 +33,7 @@ import {
   type SessionClient,
   SessionCommandError,
   sessionKind,
+  type PlainAgentSpec,
   type SessionSpec,
   type SettingView,
   type TerminalSession,
@@ -589,6 +590,7 @@ export class TerminalController {
   readonly #specChanged: (() => void) | undefined;
 
   readonly #leftRunning: (() => void) | undefined;
+  readonly #adoptedAgent: ((key: AgentKeyView, label: string) => PlainAgentSpec) | undefined;
 
   /** Nobody could say whether the session it was made for runs. */
   #unsure = false;
@@ -901,6 +903,8 @@ export class TerminalController {
        * does not know it is `spec` opened.
        */
       adopt?: string;
+      /** What a pane kept without knowing its agent holds, once `adopt` said which it is. */
+      adoptedAgent?: (key: AgentKeyView, label: string) => PlainAgentSpec;
       /** Opens a link the user Ctrl+clicked (Cmd+clicked on macOS). */
       openLink?: (url: string) => void;
       mac?: boolean;
@@ -971,6 +975,7 @@ export class TerminalController {
     this.#openOutput = options.openOutput;
     this.#specChanged = options.specChanged;
     this.#leftRunning = options.leftRunning;
+    this.#adoptedAgent = options.adoptedAgent;
     this.#openLink = options.openLink;
     this.#suggestions = options.suggestions;
     this.#paths = options.paths;
@@ -4534,6 +4539,8 @@ export class TerminalController {
         }
         this.#opening = false;
         this.#adopt = undefined;
+        if (this.#spec.kind === "unavailable" && opened.agentKey && this.#adoptedAgent)
+          this.#setSpec(this.#adoptedAgent(opened.agentKey, this.#spec.label));
         if (this.#spec.kind === "plain-agent" && opened.agentKey) {
           const { label, hostId, hostLabel, exited, project, folder, taskCheckout } = this.#spec;
           const conversation = opened.conversation ?? this.#spec.conversation;

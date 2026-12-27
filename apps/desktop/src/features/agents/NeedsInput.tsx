@@ -28,7 +28,16 @@ import {
 
 const noSubscribe = () => () => {};
 
-export function NeedsInputButton({ shell, phone = false }: { shell: Workbench; phone?: boolean }) {
+export function NeedsInputButton({
+  shell,
+  phone = false,
+  onShowWorkspace,
+}: {
+  shell: Workbench;
+  phone?: boolean;
+  /** Shows the work area in place of what covers it, and focuses its pane. */
+  onShowWorkspace: () => void;
+}) {
   const [button, setButton] = useState<HTMLButtonElement | null>(null);
   const target = useSyncExternalStore(shell.subscribe, () => shell.getState().notificationTarget);
   // A list that failed to load says nothing about the session, so the click waits for Retry.
@@ -36,27 +45,30 @@ export function NeedsInputButton({ shell, phone = false }: { shell: Workbench; p
     const sessions = shell.agentSessions?.getSnapshot();
     return sessions?.loaded && sessions.error === undefined;
   });
-  // After a reload a pane learns which agent it holds once it attached.
+  // After a reload a pane may not know its agent yet, or have no tab yet.
   const attaching = useSyncExternalStore(
     target ? shell.agentActivity.subscribePanes : noSubscribe,
     () => target !== undefined && shell.agentActivity.awaitsAgentPane(target),
   );
+  const row = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () =>
+    target && loaded
+      ? shell.agentSessions
+          ?.backendRows()
+          .find((item) => agentKeyId(item.key) === agentKeyId(target))
+      : undefined,
+  );
   const openNotice = useOpenRow(shell, () => {
     const tab = shell.workspace.activeTab;
-    shell.savedWorkspaces.closeStart(false);
+    onShowWorkspace();
     if (tab) shell.tabs.revealTab(tab.id);
-    shell.focusShownPane();
   });
   useEffect(() => {
     if (!target || !loaded) return;
-    const row = shell.agentSessions
-      ?.backendRows()
-      .find((item) => agentKeyId(item.key) === agentKeyId(target));
     if (row) {
       if (!attaching) openNotice(row, () => shell.agentActivity.takeNotificationTarget(target));
     } else if (shell.agentActivity.takeNotificationTarget(target))
       shell.toast("This agent session has ended");
-  }, [attaching, loaded, openNotice, shell, target]);
+  }, [attaching, loaded, openNotice, row, shell, target]);
   const open = useSyncExternalStore(shell.subscribe, () => shell.getState().needsInputOpen);
   const snapshot = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () =>
     shell.agentSessions?.getSnapshot(),

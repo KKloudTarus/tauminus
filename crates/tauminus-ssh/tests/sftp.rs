@@ -1615,7 +1615,7 @@ async fn a_disconnected_agent_upload_needs_a_new_selection_on_the_new_connection
 
     let Some(setup) = setup().await else { return };
     let (queue, login) = queue_over_sshd(&setup);
-    let mut notices = queue.notice_events();
+    let mut notices = queue.notice_events(|_| true);
     let temp = setup.remote("agent-temp");
     std::fs::create_dir(&temp).unwrap();
     let scope = ProjectScope {
@@ -2047,7 +2047,7 @@ async fn verify_report_reconnect(setup: Setup) {
         )
         .await
         .unwrap();
-    let mut notices = files.notice_events();
+    let mut notices = files.notice_events(|_| true);
     let (remote, expected) = upload_report(&setup, &files, session, size).await;
     let mut expect_completion = || {
         assert_eq!(

@@ -22,6 +22,7 @@ import { FakeAgents, fakeAgents } from "@/ipc/fake-agents.ts";
 import type { AgentKeyView } from "@/ipc/agents.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
 import {
+  type LiveSessionView,
   type SessionClient,
   SessionCommandError,
   type TerminalSession,
@@ -634,34 +635,59 @@ describe("opening an Agents row", () => {
   describe("while the pane of a reloaded page attaches", () => {
     const key: AgentKeyView = { hostId: null, runtimeId: "kept", instance: "i" };
 
-    /** Two saved tabs, the agent's behind the other, that load while the sessions cannot be listed. */
-    async function reload() {
+    const AGENT = "a".repeat(32);
+    const SHELL = "b".repeat(32);
+
+    const session = (id = AGENT): TerminalSession => ({
+      id,
+      ...(id === AGENT ? { agentKey: key } : {}),
+      write: () => Promise.resolve(),
+      writeBytes: () => Promise.resolve(),
+      resize: () => Promise.resolve(),
+      acknowledge: () => Promise.resolve(),
+      close: () => Promise.resolve(),
+    });
+
+    /**
+     * Loads while the sessions cannot be listed: the agent's tab, kept for
+     * `reason`, behind a shell's. Without a `reason` only the shell's was
+     * kept, with its session, and the sessions can be listed the next time.
+     */
+    async function reload(reason?: "plainAgent" | "notRestorable") {
       vi.spyOn(console, "warn").mockImplementation(() => {});
       fakeAgents.restore(key, "claude-code");
       const workspace = fakeWorkspace();
       const tab = { title: "", hostId: null, projectId: "home", folder: null };
       await workspace.save({
         tabs: [
-          {
-            ...tab,
-            id: "agent",
-            kind: "agent",
-            tree: {
-              kind: "pane",
-              launch: {
-                kind: "unavailable",
-                label: "work",
-                reason: "plainAgent",
-                conversation: null,
-              },
-              session: "a".repeat(32),
-            },
-          },
+          ...(reason
+            ? [
+                {
+                  ...tab,
+                  id: "agent",
+                  kind: "agent" as const,
+                  tree: {
+                    kind: "pane" as const,
+                    launch: {
+                      kind: "unavailable" as const,
+                      label: "work",
+                      reason,
+                      conversation: null,
+                    },
+                    session: AGENT,
+                  },
+                },
+              ]
+            : []),
           {
             ...tab,
             id: "shell",
             kind: "terminal",
-            tree: { kind: "pane", launch: { kind: "local", folder: null } },
+            tree: {
+              kind: "pane",
+              launch: { kind: "local", folder: null },
+              ...(reason ? {} : { session: SHELL }),
+            },
           },
         ],
         activeTab: "shell",
@@ -674,16 +700,30 @@ describe("opening an Agents row", () => {
       const attached = new Promise<TerminalSession>((resolve, reject) => {
         Object.assign(answer, { resolve, reject });
       });
+      const live: LiveSessionView = {
+        id: AGENT,
+        kind: "local",
+        hostId: null,
+        outlives: true,
+        runsAgent: true,
+        agent: { key, cli: "claude-code", project: null, conversation: null },
+        end: null,
+        seen: false,
+      };
+      const list = vi
+        .fn<() => Promise<LiveSessionView[]>>()
+        .mockResolvedValue([live])
+        .mockRejectedValueOnce(new Error("Too many lists"));
       const { app, lifecycle } = await setup({
         workspace,
         sessions: {
           open: (...args) => fakeSessions.open(...args),
-          list: () => Promise.reject(new Error("Too many lists")),
-          attach: () => attached,
+          list,
+          attach: (id) => (reason || id === SHELL ? attached : Promise.resolve(session())),
         },
       });
       const tabId = app.workspace.getSnapshot().tabs[0]!.id;
-      expect(app.workspace.activeTab?.id).not.toBe(tabId);
+      expect(app.workspace.activeTab?.id === tabId).toBe(reason === undefined);
       const toast = vi.spyOn(app, "toast");
       const shown = vi.spyOn(app.tabs, "showTab");
       await show(app);
@@ -696,28 +736,43 @@ describe("opening an Agents row", () => {
       return { app, answer, tabId, toast, shown };
     }
 
-    const session = (): TerminalSession => ({
-      id: "a".repeat(32),
-      agentKey: key,
-      write: () => Promise.resolve(),
-      writeBytes: () => Promise.resolve(),
-      resize: () => Promise.resolve(),
-      acknowledge: () => Promise.resolve(),
-      close: () => Promise.resolve(),
-    });
+    it.each(["plainAgent", "notRestorable"] as const)(
+      "keeps the click, then shows the tab kept as %s once",
+      async (reason) => {
+        const { app, answer, tabId, toast, shown } = await reload(reason);
+        answer.resolve?.(session());
+        await waitFor(() => expect(app.workspace.activeTab?.id).toBe(tabId));
+        expect(app.getState().notificationTarget).toBeUndefined();
+        await settle();
+        expect(shown.mock.calls).toEqual([[tabId]]);
+        expect(toast).not.toHaveBeenCalled();
+        expect(app.agentActivity.agentPane(key)?.tab.id).toBe(tabId);
+      },
+    );
 
-    it("keeps the click, then shows the tab once", async () => {
-      const { app, answer, tabId, toast, shown } = await reload();
-      answer.resolve?.(session());
-      await waitFor(() => expect(app.workspace.activeTab?.id).toBe(tabId));
-      expect(app.getState().notificationTarget).toBeUndefined();
+    it("keeps the click until a session without a tab got one", async () => {
+      const { app, answer, tabId: shellTab, toast, shown } = await reload();
+      answer.resolve?.(session(SHELL));
+      await waitFor(() => expect(app.getState().notificationTarget).toBeUndefined());
+      const tabId = app.agentActivity.agentPane(key)?.tab.id;
+      expect(tabId).toBeDefined();
+      expect(tabId).not.toBe(shellTab);
+      expect(app.workspace.activeTab?.id).toBe(tabId);
       await settle();
       expect(shown.mock.calls).toEqual([[tabId]]);
       expect(toast).not.toHaveBeenCalled();
     });
 
+    it("drops the click when a session without a tab ended before it got one", async () => {
+      const { app, toast, shown } = await reload();
+      fakeAgents.remove(key);
+      await waitFor(() => expect(app.getState().notificationTarget).toBeUndefined());
+      expect(toast.mock.calls).toEqual([["This agent session has ended"]]);
+      expect(shown).not.toHaveBeenCalled();
+    });
+
     it("drops the click of a session that ended meanwhile", async () => {
-      const { app, answer, toast, shown } = await reload();
+      const { app, answer, toast, shown } = await reload("plainAgent");
       fakeAgents.remove(key);
       answer.reject?.(new SessionCommandError({ code: "not_found", message: "no session" }));
       await waitFor(() => expect(app.getState().notificationTarget).toBeUndefined());
@@ -726,12 +781,49 @@ describe("opening an Agents row", () => {
     });
 
     it("does not call the terminal closed when it could not attach", async () => {
-      const { app, answer, toast, shown } = await reload();
+      const { app, answer, toast, shown } = await reload("plainAgent");
       answer.reject?.(new SessionCommandError({ code: "unavailable", message: "It may run." }));
       await waitFor(() => expect(app.getState().notificationTarget).toBeUndefined());
       expect(toast.mock.calls).toEqual([["No connected terminal shows this agent."]]);
       expect(shown).not.toHaveBeenCalled();
     });
+  });
+
+  it("shows the notified session in place of the open Sidebar after Retry", async () => {
+    const list = vi.spyOn(fakeAgents, "list").mockRejectedValueOnce(new Error("Too many lists"));
+    try {
+      const { app, key, lifecycle, pane, tabId } = await hostRow({ width: 520 });
+      leave(app);
+      lifecycle.openAgentNotice(key);
+      app.windowLayout.setNavSheet(true);
+      const retry = region().getByRole("button", { name: "Retry" });
+      await expect.element(retry).toBeVisible();
+      await retry.click();
+      await waitFor(() => expect(app.workspace.activeTab?.id).toBe(tabId));
+      await waitFor(() => expect(app.getState().navSheet).toBe(false));
+      await settle();
+      const { element } = app.workspace.terminal(pane)!.terminal;
+      await waitFor(() => expect(element?.contains(document.activeElement)).toBe(true));
+    } finally {
+      list.mockRestore();
+    }
+  });
+
+  it("shows the notified session in Terminal on a phone that shows Agents", async () => {
+    const { app, key, lifecycle, tabId } = await hostRow();
+    leave(app);
+    try {
+      await page.viewport(390, 844);
+      const nav = page.getByRole("navigation", { name: "Workspace views" });
+      await nav.getByRole("button", { name: /^Agents/ }).click();
+      lifecycle.openAgentNotice(key);
+      await expect
+        .element(nav.getByRole("button", { name: "Terminal" }))
+        .toHaveAttribute("aria-current", "page");
+      expect(app.workspace.activeTab?.id).toBe(tabId);
+    } finally {
+      await page.viewport(1200, 760);
+    }
   });
 
   it("opens the notified sessions one after the other", async () => {
