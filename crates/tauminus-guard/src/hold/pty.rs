@@ -28,6 +28,7 @@ use tauminus_domain::TerminalSize;
 use tauminus_domain::hold::{Launch, StartFailure};
 
 use super::account;
+use super::os::Act;
 use super::start::set_core_limit;
 
 /// The argument that selects [`child`].
@@ -174,6 +175,13 @@ impl Pty {
     }
 
     /// Reads what the program wrote. `WouldBlock` when there is nothing.
+    /// Whether what the program writes is still to be waited for. Always:
+    /// the end of the terminal is seen by reading it.
+    #[expect(clippy::unused_self, reason = "the same call as on Windows")]
+    pub(super) fn waits_for_output(&self) -> bool {
+        true
+    }
+
     pub(super) fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
         let mut total = 0;
         // macOS gives 1 KiB at a time.
@@ -204,7 +212,8 @@ impl Pty {
     }
 
     /// Signals the program and whatever runs in the terminal's foreground.
-    pub(super) fn signal(&self, signal: Signal) {
+    pub(super) fn signal(&self, act: Act) {
+        let signal = unix_signal(act);
         let _ = killpg(self.pid, signal);
         if let Ok(group) = tcgetpgrp(&self.master) {
             let group = Pid::from_raw(group.as_raw_nonzero().get());
@@ -215,12 +224,13 @@ impl Pty {
     }
 
     /// Signals only what runs in the foreground, as a key would.
-    pub(super) fn signal_foreground(&self, signal: Signal) {
+    pub(super) fn signal_foreground(&self, act: Act) {
+        let signal = unix_signal(act);
         match tcgetpgrp(&self.master) {
             Ok(group) => {
                 let _ = killpg(Pid::from_raw(group.as_raw_nonzero().get()), signal);
             }
-            Err(_) => self.signal(signal),
+            Err(_) => self.signal(act),
         }
     }
 
@@ -234,10 +244,20 @@ impl Pty {
     }
 }
 
+fn unix_signal(act: Act) -> Signal {
+    match act {
+        Act::HangUp => Signal::SIGHUP,
+        Act::Interrupt => Signal::SIGINT,
+        Act::Terminate => Signal::SIGTERM,
+        Act::Kill => Signal::SIGKILL,
+        Act::Continue => Signal::SIGCONT,
+    }
+}
+
 /// Collects every child that ended, among them orphans of the program.
 /// Returns how `program` ended, once.
-pub(super) fn reap(program: Option<u32>) -> Option<Ended> {
-    let program = program.and_then(|pid| i32::try_from(pid).ok());
+pub(super) fn reap(program: Option<&Pty>) -> Option<Ended> {
+    let program = program.and_then(|pty| i32::try_from(pty.pid()).ok());
     let mut ended = None;
     loop {
         let status = match waitpid(None, Some(WaitPidFlag::WNOHANG)) {

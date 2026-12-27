@@ -16,7 +16,6 @@
 //! is read apart from them, and only a difference becomes a change. A picture
 //! with no `clear`, from a holder that keeps none, leaves them as they are.
 
-use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -32,9 +31,6 @@ pub struct PaneStatus {
     records: Mutex<StatusRecords>,
     /// The holder's records in the picture being painted.
     painted: Mutex<Option<Painted>>,
-    /// A notice of a change is on its way to the observer: a pane known by
-    /// its reports alone queues one at a time (#1184).
-    pub(crate) noticed: AtomicBool,
     /// The observer's pane: a program outside the catalog makes no row, so
     /// its reports must not take the records of one that does (#1184).
     listed_only: bool,

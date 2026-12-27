@@ -190,14 +190,21 @@ impl HelperLocator for NoHelperKnown {
 
 /// The helper for this machine that the app carries, and the digest this
 /// build was made with.
-#[cfg(unix)]
 pub(crate) fn native_helper(
     resources: &std::path::Path,
 ) -> Option<(std::path::PathBuf, &'static str)> {
     const NATIVE_HELPER: Option<(&str, &str)> =
         include!(concat!(env!("OUT_DIR"), "/native-helper.rs"));
     let (name, digest) = NATIVE_HELPER?;
-    Some((resources.join(crate::guard::BUNDLE_DIR).join(name), digest))
+    let path = resources.join(crate::guard::BUNDLE_DIR).join(name);
+    // Tauri may return a verbatim drive path. Verify and later launch the
+    // same ordinary drive spelling accepted by the host-path planner.
+    #[cfg(windows)]
+    let path = {
+        let text = path.to_str()?;
+        std::path::PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text))
+    };
+    Some((path, digest))
 }
 
 /// Saved hosts use their verified install. The local PTY runs the native
@@ -257,18 +264,7 @@ impl AgentHelpers {
     async fn windows_helper(&self) -> Option<String> {
         use std::process::Stdio;
         if self.native_image.get().is_none() {
-            const PIN: Option<(&str, &str)> =
-                include!(concat!(env!("OUT_DIR"), "/native-helper.rs"));
-            let (name, digest) = PIN?;
-            let path = self
-                .resources
-                .as_ref()?
-                .join(crate::guard::BUNDLE_DIR)
-                .join(name);
-            // Tauri may return a verbatim drive path. Verify and later launch
-            // the same ordinary drive spelling accepted by the host-path planner.
-            let text = path.to_str()?;
-            let path = std::path::PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text));
+            let (path, digest) = native_helper(self.resources.as_ref()?)?;
             let image = tokio::task::spawn_blocking(move || {
                 tauminus_guard::windows_image::PinnedImage::verify(&path, digest, 32 << 20)
             })

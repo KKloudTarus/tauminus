@@ -832,10 +832,12 @@ impl AgentState {
     }
 
     /// The screen was read again after lost output and matched no rule: it
-    /// shows no prompt, which ends the screen's gap. O(1).
+    /// shows no prompt, which ends the screen's gap and a prompt it showed
+    /// before. O(1).
     #[must_use]
     pub const fn screen_redrawn(mut self) -> Self {
         self.screen_lost = false;
+        self.screen_danger = None;
         self
     }
 

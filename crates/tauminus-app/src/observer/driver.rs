@@ -20,6 +20,11 @@
 //! closing) the task drops every wait and ends; a read still running is
 //! left to finish and its result is ignored.
 //!
+//! What found no room in the evidence queue waits beside it. The task takes both
+//! together, and also before it applies a read, so a read never decides on less
+//! than what had come by then. What an ended command left goes first, then a
+//! resync, and older evidence of its pane is then passed over.
+//!
 //! Times are milliseconds since the task started, as the tracker takes
 //! them; evidence keeps the time the session path saw it.
 //!
@@ -34,7 +39,8 @@
 //! its generation and the pane, and with each report the run takes, which
 //! forgets what the screen said. One that lost output, or got no checkpoint,
 //! is replaced after [`RESTART_AFTER`]. A run shown as a badge, such as a
-//! one-shot command, has no reader.
+//! one-shot command, has no reader, nor has a stale run while the shell's prompt
+//! stands between it and the terminal.
 //!
 //! A followed pane, one with no process to read, has none of the above: its
 //! reports go to the hub, and a timer of its own ends a run after a `clear`,
@@ -101,6 +107,9 @@ pub struct Driver {
     readers: HashMap<SessionId, Reader>,
     readers_made: u64,
     heard: (mpsc::Sender<FromReader>, mpsc::Receiver<FromReader>),
+    /// The number of each tracked pane's last resync, 0 for a followed one.
+    /// Older evidence of the pane counts no more, and a pane not here has ended.
+    resynced: HashMap<SessionId, u64>,
 }
 
 impl std::fmt::Debug for Driver {
@@ -142,6 +151,7 @@ impl Driver {
             readers: HashMap::new(),
             readers_made: 0,
             heard: mpsc::channel(SIGNALS),
+            resynced: HashMap::new(),
         }
     }
 
@@ -205,8 +215,9 @@ impl Driver {
                 }
                 () = &mut ending, if end.is_some() => self.end_due(),
                 Some(signal) = self.heard.1.recv() => self.screen_signal(signal),
+                () = self.queues.updates.come() => self.catch_up(None),
                 item = self.queues.evidence.recv(), if evidence_open => match item {
-                    Some(item) => self.observed(item),
+                    Some(item) => self.catch_up(Some(item)),
                     None => evidence_open = false,
                 },
             }
@@ -233,9 +244,11 @@ impl Driver {
                 screen,
             } => {
                 self.screens.insert(session, screen);
+                self.resynced.insert(session, 0);
                 self.tracker.track(session, root, generation);
                 self.tracker.keep(session, status);
-                // A new local session starts with every mode off.
+                // A new local session starts with every mode off. The picture of
+                // a kept one says which are on, and comes as evidence.
                 let at = self.ms(at);
                 self.tracker
                     .evidence(session, Evidence::Attach { interactive: false }, at);
@@ -244,13 +257,18 @@ impl Driver {
                 session,
                 generation,
                 status,
-            } => self.tracker.follow(session, generation, status),
+            } => {
+                // It never resyncs; its items count from here on.
+                self.resynced.insert(session, 0);
+                self.tracker.follow(session, generation, status);
+            }
             Lifecycle::Link { session, up, at } => {
                 let at = self.ms(at);
                 let tracker = &mut self.tracker;
                 self.hub.batch(|batch| tracker.link(batch, session, up, at));
             }
             Lifecycle::Ended { session } => {
+                self.resynced.remove(&session);
                 let actions = self.tracker.forget(session);
                 self.perform(actions);
                 self.readers.remove(&session);
@@ -261,12 +279,58 @@ impl Driver {
         }
     }
 
+    /// Takes everything there is by now: `first`, which is off the evidence
+    /// queue already, the rest of the queue, and what waits beside it.
+    fn catch_up(&mut self, first: Option<Observed>) {
+        // Counted before the updates are taken: a resync that came before one
+        // of these items is among them then.
+        let queued = self.queues.evidence.len();
+        let mut updates = self.queues.updates.take();
+        // A pane's claim was sent before anything else of it.
+        while let Ok(item) = self.queues.lifecycle.try_recv() {
+            self.lifecycle(item);
+        }
+        // What an ended command left goes before a resync looks for the next.
+        let ended = updates
+            .iter_mut()
+            .flat_map(|pane| std::mem::take(&mut pane.cleared));
+        for cleared in ended.flatten() {
+            self.observed(cleared);
+        }
+        for resync in updates.iter_mut().filter_map(|pane| pane.resync.take()) {
+            self.observed(resync);
+        }
+        if let Some(item) = first {
+            self.observed(item);
+        }
+        for _ in 0..queued {
+            let Ok(item) = self.queues.evidence.try_recv() else {
+                break;
+            };
+            self.observed(item);
+        }
+        for report in updates.into_iter().filter_map(|pane| pane.report) {
+            self.observed(report);
+        }
+    }
+
     fn observed(&mut self, item: Observed) {
+        let (Observed::Evidence { session, .. }
+        | Observed::Resync { session, .. }
+        | Observed::Status { session, .. }
+        | Observed::Cleared { session, .. }) = item;
+        // The session may have ended.
+        let Some(resynced) = self.resynced.get_mut(&session) else {
+            return;
+        };
         match item {
+            // A resync stands for it.
+            Observed::Evidence { number, .. } if number < *resynced => {}
             Observed::Evidence {
                 session,
                 evidence,
                 at,
+                ..
             } => {
                 let at = self.ms(at);
                 if !self.tracker.follows(session) {
@@ -278,19 +342,15 @@ impl Driver {
             }
             Observed::Resync {
                 session,
+                number,
                 interactive,
-                returned,
+                prompted,
                 at,
             } => {
-                if self.tracker.follows(session) {
-                    if returned {
-                        let tracker = &mut self.tracker;
-                        self.hub.batch(|batch| tracker.end_followed(batch, session));
-                    }
-                    return;
-                }
+                *resynced = number;
                 // A bound run is checked by a read, as at attach: the same
-                // process keeps it, the prompt or another process ends it.
+                // process keeps it, and another agent ends it. Any other
+                // program makes it stale, if the shell was at its prompt since.
                 // Without one, what was lost may have left the tracker's
                 // own state wrong, so it starts over.
                 if self.tracker.bound(session).is_none() {
@@ -300,10 +360,11 @@ impl Driver {
                     };
                     self.perform(actions);
                 }
-                let at = self.ms(at);
-                if returned {
-                    self.tracker.evidence(session, Evidence::PromptReturn, at);
+                if let Some(prompted) = prompted {
+                    let prompted = self.ms(prompted);
+                    self.tracker.came_back(session, prompted);
                 }
+                let at = self.ms(at);
                 self.tracker
                     .evidence(session, Evidence::Attach { interactive }, at);
             }
@@ -439,6 +500,7 @@ impl Driver {
     /// Applies a batch's reads in one hub batch. A read that did not come
     /// back (the thread panicked, or the adapter returned too few) failed.
     fn applied(&mut self, probes: Vec<Probe>, reads: Option<Vec<ForegroundRead>>) {
+        self.catch_up(None);
         let now = self.now();
         let mut reads = reads.unwrap_or_default().into_iter();
         let actions = {
