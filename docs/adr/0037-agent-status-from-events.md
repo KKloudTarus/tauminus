@@ -556,7 +556,10 @@ reports of Claude Code need the console host Tauminus ships (#1181).
 
 A pane keeps the root record of one program and at most 16 children that wait
 for the user. A child counts only while it is `blocked`; when the last one
-leaves, the root's own state shows again. A root `clear` drops the children.
+leaves, the root's own state shows again, and with no root record yet (Codex at
+its trust question) the program is `idle`. A root `clear` drops the children.
+In a pane the app observes, and in a holder, a report of a program outside the
+catalog is dropped.
 The same root state, kind and question again is no change. Every change is
 applied in order. At most 8 wait to be read; past that the first 8 and the
 latest are kept and the loss is marked as a gap.

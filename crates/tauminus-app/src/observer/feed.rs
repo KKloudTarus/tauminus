@@ -343,7 +343,7 @@ impl Feed {
             meta.kind == SessionKind::Local
                 && self.hub.capability(&HostRef::Local) == ObserverCapability::Supported
         });
-        let status = Arc::<PaneStatus>::default();
+        let status = Arc::new(PaneStatus::observed());
         let screen = Arc::<ScreenSlot>::default();
         let track = match root {
             Some(root) => {

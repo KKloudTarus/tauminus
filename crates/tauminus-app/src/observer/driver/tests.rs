@@ -1101,6 +1101,59 @@ async fn a_holders_picture_gives_no_new_result() {
     assert!(!row.unseen(), "{row:?}");
 }
 
+/// Codex answers its trust question by withdrawing a child, with no root
+/// record yet: the row stays. Only a root `clear` takes it.
+#[tokio::test(start_paused = true)]
+async fn an_answered_trust_question_leaves_the_followed_row_idle() {
+    let lines: Vec<&str> =
+        include_str!("../../../../tauminus-agents/tests/fixtures/recordings/codex-answer.jsonl")
+            .lines()
+            .collect();
+    let printed = |line: usize| {
+        let (_, output): (f64, String) = serde_json::from_str(lines[line - 1]).unwrap();
+        output
+    };
+    let world = World::new();
+    let pane = follows(&world, 1);
+    pane.output(printed(87).as_bytes());
+    wait(4000).await;
+    assert_eq!(world.activity(1), Some(Activity::NeedsInput));
+    let id = world.row(1).unwrap().id;
+    pane.output(printed(88).as_bytes());
+    wait(10_000).await;
+    let row = world.row(1).unwrap();
+    assert_eq!((row.id, row.status.activity), (id, Activity::Idle));
+    assert_eq!((row.status.result, row.status.result_serial), (None, 0));
+
+    says(&pane, "state=clear");
+    wait(2900).await;
+    assert_eq!(world.activity(1), Some(Activity::Unknown));
+    wait(200).await;
+    assert_eq!(world.shown(1), None);
+}
+
+/// A program outside the catalog makes no row, so its report, live or in a
+/// holder's picture, leaves the records of the one that does.
+#[tokio::test(start_paused = true)]
+async fn another_programs_report_cannot_take_a_followed_rows_records() {
+    for clear in ["state=clear:app=claude-code", "state=clear"] {
+        let world = World::new();
+        let pane = follows(&world, 1);
+        says(&pane, "state=blocked:app=claude-code");
+        wait(10).await;
+        says(&pane, "state=working:app=htop");
+        paints(&pane, "state=working:app=htop");
+        wait(10_000).await;
+        assert_eq!(world.activity(1), Some(Activity::NeedsInput), "{clear}");
+        assert_eq!(pane.status().records().app(), Some("claude-code"));
+        says(&pane, clear);
+        wait(10).await;
+        assert_eq!(world.activity(1), Some(Activity::Unknown), "{clear}");
+        wait(3100).await;
+        assert_eq!(world.shown(1), None, "{clear}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_flood_of_reports_of_one_pane_leaves_room_for_the_others() {
     let world = World::with_capacity(4);

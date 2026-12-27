@@ -35,6 +35,9 @@ pub struct PaneStatus {
     /// A notice of a change is on its way to the observer: a pane known by
     /// its reports alone queues one at a time (#1184).
     pub(crate) noticed: AtomicBool,
+    /// The observer's pane: a program outside the catalog makes no row, so
+    /// its reports must not take the records of one that does (#1184).
+    listed_only: bool,
 }
 
 #[derive(Debug, Default)]
@@ -44,6 +47,8 @@ struct Painted {
     records: StatusRecords,
     /// The picture said what the holder has.
     cleared: bool,
+    /// It holds a report these records do not take.
+    refused: bool,
 }
 
 /// One session's status equals only itself.
@@ -56,6 +61,18 @@ impl PartialEq for PaneStatus {
 impl Eq for PaneStatus {}
 
 impl PaneStatus {
+    /// The status of a pane the observer owns or follows.
+    pub(crate) fn observed() -> Self {
+        Self {
+            listed_only: true,
+            ..Self::default()
+        }
+    }
+
+    fn takes(&self, report: &StatusReport) -> bool {
+        !self.listed_only || report.of_listed_program()
+    }
+
     /// Appends the signals that end in `bytes`, with their offsets. O(n).
     pub(crate) fn scan(&self, bytes: &[u8], found: &mut Vec<(usize, OscSignal)>) {
         lock(&self.scanner).scan(bytes, found);
@@ -64,7 +81,7 @@ impl PaneStatus {
     /// Takes one report into the records. Returns whether a change now waits
     /// that did not before.
     pub(crate) fn report(&self, report: StatusReport) -> bool {
-        lock(&self.records).apply(report, now())
+        self.takes(&report) && lock(&self.records).apply(report, now())
     }
 
     /// Scans a batch of a pane the observer does not own and takes its
@@ -103,6 +120,10 @@ impl PaneStatus {
                 continue;
             };
             painted.cleared |= report.state == StatusState::Clear && report.id.is_none();
+            if !self.takes(&report) {
+                painted.refused = true;
+                continue;
+            }
             if !text {
                 report.question = None;
             }
@@ -110,10 +131,12 @@ impl PaneStatus {
         }
     }
 
-    /// The picture is whole: its records replace these. Returns whether a
-    /// change now waits that did not before.
+    /// The picture is whole: its records replace these, unless it holds a
+    /// report they do not take. Returns whether a change now waits that did
+    /// not before.
     pub(crate) fn repaint_end(&self) -> bool {
-        let Some(painted) = lock(&self.painted).take().filter(|one| one.cleared) else {
+        let painted = lock(&self.painted).take();
+        let Some(painted) = painted.filter(|one| one.cleared && !one.refused) else {
             return false;
         };
         lock(&self.records).replace(painted.records, now())

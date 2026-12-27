@@ -43,6 +43,7 @@ use std::fmt::Write as _;
 use data_encoding::{BASE64, BASE64_NOPAD};
 use memchr::{memchr, memchr2};
 
+use crate::agent_product::AgentProduct;
 use crate::agent_status::{Evidence, HostTime, InputKind, Stamp};
 
 /// Longest OSC payload read, in bytes. OSC 7501 revision 0.4 bounds the whole
@@ -115,6 +116,15 @@ pub struct StatusReport {
     pub id: Option<String>,
 }
 
+impl StatusReport {
+    /// Whether it names a catalog product or no program. O(n) in the catalog.
+    #[must_use]
+    pub fn of_listed_program(&self) -> bool {
+        let app = self.app.as_deref();
+        app.is_none_or(|app| AgentProduct::from_id(app).is_some())
+    }
+}
+
 /// One change of what a pane's [`StatusRecords`] show.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StatusChange {
@@ -155,8 +165,9 @@ impl PartialEq for Child {
 /// A child counts only while it is `blocked`, and then it shows over the
 /// root's state; when the last one leaves, the root's own state shows again,
 /// a `done` or `error` already given as plain `idle`, so it is not a second
-/// result. A root `clear` also drops the children. The same root state, kind
-/// and question again is no change.
+/// result. With no root record yet the program is `idle` from then on: only a
+/// root `clear` withdraws it. A root `clear` also drops the children. The same
+/// root state, kind and question again is no change.
 ///
 /// At most [`MAX_CHANGES`] changes wait for [`Self::drain`]. When more come,
 /// the first eight in order stay, because they say how the burst began, such
@@ -260,6 +271,11 @@ impl StatusRecords {
                     (hides_question || self.shown != Some(state)) && self.change(state, None, at)
                 }
                 None if had => {
+                    // Such as a startup question answered before any root report.
+                    if self.root.is_none() {
+                        self.root = Some((StatusState::Idle, None));
+                        self.root_number = self.taken;
+                    }
                     // A child that leaves by saying `working` was answered.
                     let at = if state == StatusState::Working {
                         at

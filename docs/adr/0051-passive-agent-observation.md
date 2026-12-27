@@ -619,7 +619,9 @@ takes only the serial on show: an older or a later one changes nothing. Both
 are part of what makes a row differ from the one published, so a change of the
 mark alone reaches the view. Both stay with the run through a rebind. Seen
 marks live in memory only, so after a restart of the app a held terminal's
-painted `done` is a new result, told once.
+painted `done` is a new result, told once. A run known by its reports alone is
+the exception: one a painted report opens starts with its result seen (see Runs
+known by their reports alone).
 
 A run reads as a managed agent does: one table of spec 9.2 gives its word, and
 it counts in the attention count. It also notifies as one (spec 17): Needs
@@ -654,8 +656,8 @@ generation. That backend would declare its own capability.
 
 ### SSH
 
-An SSH pane is unsupported, with `Remote` (#1054). A shell channel carries
-bytes, a PTY size and an exit status, and nothing about which process
+Probing an SSH pane is unsupported, with `Remote` (#1054). A shell channel
+carries bytes, a PTY size and an exit status, and nothing about which process
 holds its foreground. The remote pid, the host's name, prompt text,
 titles and OSC marks all come from the remote side, and any program can
 print them. Learning the foreground process would take a reader on the
@@ -663,20 +665,19 @@ host: an extra channel, an `exec` or a helper. The observer does none of
 these.
 
 So an SSH stream mints no probe root, and no saved host registers an
-observer backend. Every SSH pane is claimed for the legacy path with
-`Remote`: it holds no row, its reports are refused, and no reconnect,
-second channel on the same connection or equal pid elsewhere moves a run
-to or from it. A disconnect ends the pane's attention without being taken
-as proof that the run exited. A managed launch over SSH keeps its managed
-claim. `tauminus-ssh/tests/observer_requests.rs` records every request an
-in-process server receives while two shells on one connection print a
-spoofed title, prompt marks and an agent's name. The server gets the
-session, PTY and shell requests, and the window changes the user made.
-There is no `exec`, no subsystem and no extra channel. Supporting SSH
-needs a host backend with a verified foreground identity tied to host,
-connection instance, channel, PTY, pane and generation. That backend
-would declare its own capability. A local `ssh.exe` pane gets no root
-either.
+observer backend: no SSH pane is probed. The view gets the legacy claim,
+and a row comes only from the pane's reports (see Runs known by their
+reports alone). No second channel on the same connection or equal pid
+elsewhere moves a run to or from it. A disconnect is not taken as proof that
+the run exited. A managed launch over SSH keeps its managed claim.
+`tauminus-ssh/tests/observer_requests.rs` records every request an in-process
+server receives while two shells on one connection print a spoofed title,
+prompt marks and an agent's name. The server gets the session, PTY and shell
+requests, and the window changes the user made. There is no `exec`, no
+subsystem and no extra channel. Probing over SSH needs a host backend with a
+verified foreground identity tied to host, connection instance, channel, PTY,
+pane and generation. That backend would declare its own capability. A local
+`ssh.exe` pane gets no root either.
 
 ## Consequences
 
