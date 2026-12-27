@@ -565,7 +565,7 @@ fn installed_helper(
     folder: &Path,
     pinned: &std::sync::Mutex<Option<tauminus_guard::windows_image::PinnedImage>>,
 ) -> Option<PathBuf> {
-    use tauminus_guard::windows_image::PinnedImage;
+    use tauminus_guard::windows_image::{PinnedFolder, PinnedImage};
     const LIMIT: u64 = tauminus_app::guard_broker::MAX_HELPER_BYTES as u64;
     let mut pinned = pinned
         .lock()
@@ -577,16 +577,25 @@ fn installed_helper(
     let build = digest.get(..16)?;
     let own = folder.join(build);
     let copy = own.join("tauminus-guard.exe");
+    std::fs::create_dir_all(&own).ok()?;
+    // What is written goes into this folder and nowhere else: no link leads
+    // to it, and none can until the copy is pinned itself.
+    let held = PinnedFolder::pin(&own).ok()?;
     let image = PinnedImage::verify(&copy, digest, LIMIT).ok().or_else(|| {
         let from = PinnedImage::verify(source, digest, LIMIT).ok()?;
-        std::fs::create_dir_all(&own).ok()?;
         // A new file, renamed once it is whole.
-        let mut to = tempfile::NamedTempFile::new_in(&own).ok()?;
+        let mut to = tempfile::Builder::new()
+            .prefix(PARTIAL.0)
+            .rand_bytes(PARTIAL_RANDOM)
+            .suffix(PARTIAL.1)
+            .tempfile_in(&own)
+            .ok()?;
         std::io::copy(&mut std::fs::File::open(from.path()).ok()?, &mut to).ok()?;
         to.as_file().sync_all().ok()?;
         to.persist(&copy).ok()?;
         PinnedImage::verify(&copy, digest, LIMIT).ok()
     })?;
+    drop(held);
     let path = image.path().to_owned();
     *pinned = Some(image);
     forget_other_builds(folder, build);
@@ -635,6 +644,22 @@ fn forget_other_builds(folder: &Path, own: &str) {
     }
 }
 
+/// How a copy that is not whole yet is named: these, around random letters.
+#[cfg(windows)]
+const PARTIAL: (&str, &str) = (".tauminus-guard-", ".partial");
+#[cfg(windows)]
+const PARTIAL_RANDOM: usize = 8;
+
+/// Whether `name` is that of a copy [`installed_helper`] did not finish.
+#[cfg(windows)]
+fn partial(name: &str) -> bool {
+    name.strip_prefix(PARTIAL.0)
+        .and_then(|rest| rest.strip_suffix(PARTIAL.1))
+        .is_some_and(|random| {
+            random.len() == PARTIAL_RANDOM && random.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+}
+
 /// Removes the copy in `build` and a partial one, then the folder if that
 /// left it empty.
 #[cfg(windows)]
@@ -645,7 +670,7 @@ fn forget_build(build: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let ours = name == "tauminus-guard.exe" || name.starts_with(".tmp");
+        let ours = name == "tauminus-guard.exe" || partial(name);
         if ours && entry.file_type().is_ok_and(|kind| kind.is_file()) {
             let _ = std::fs::remove_file(entry.path());
         }
@@ -1001,6 +1026,35 @@ mod windows_tests {
         assert!(!elsewhere.join(&digest[..16]).exists());
     }
 
+    /// A junction at the build's own folder: nothing is written where it
+    /// leads, and nothing is pinned.
+    #[test]
+    fn a_junction_at_the_builds_folder_is_refused_and_what_it_leads_to_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("tauminus-guard.exe");
+        std::fs::write(&source, b"a helper").unwrap();
+        let digest = tauminus_app::ports::sha256_hex(b"a helper");
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let fixture = elsewhere.join("tauminus-guard.exe");
+        std::fs::write(&fixture, b"keep").unwrap();
+        let folder = root.path().join("holder");
+        std::fs::create_dir(&folder).unwrap();
+        let link = folder.join(&digest[..16]);
+        let made = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&elsewhere)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let pinned = std::sync::Mutex::new(None);
+        assert_eq!(installed_helper(&source, &digest, &folder, &pinned), None);
+        assert_eq!(std::fs::read(&fixture).unwrap(), b"keep");
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 1);
+    }
+
     #[test]
     fn the_helper_runs_from_a_pinned_copy_of_its_own_build() {
         let root = tempfile::tempdir().unwrap();
@@ -1063,6 +1117,17 @@ mod windows_tests {
         std::fs::create_dir_all(&foreign).unwrap();
         std::fs::write(foreign.join("tauminus-guard.exe"), b"old").unwrap();
         std::fs::write(foreign.join("notes.txt"), b"kept").unwrap();
+        // One with notes that look like a partial copy, and one with a
+        // partial copy of its own.
+        let noted = folder.join("0123456789abcdee");
+        std::fs::create_dir_all(&noted).unwrap();
+        std::fs::write(noted.join("tauminus-guard.exe"), b"old").unwrap();
+        std::fs::write(noted.join(".tmp-notes.txt"), b"kept").unwrap();
+        std::fs::write(noted.join(".tauminus-guard-notes.partial"), b"kept").unwrap();
+        let unfinished = folder.join("0123456789abcded");
+        std::fs::create_dir_all(&unfinished).unwrap();
+        std::fs::write(unfinished.join("tauminus-guard.exe"), b"old").unwrap();
+        std::fs::write(unfinished.join(".tauminus-guard-Ab3dE6gH.partial"), b"half").unwrap();
         let pinned = std::sync::Mutex::new(None);
         assert_eq!(
             installed_helper(&source, &digest, &folder, &pinned),
@@ -1070,6 +1135,10 @@ mod windows_tests {
         );
         assert!(!older.exists() && running.exists() && folder.join("key").exists());
         assert!(foreign.join("notes.txt").exists());
+        assert!(!noted.join("tauminus-guard.exe").exists());
+        assert!(noted.join(".tmp-notes.txt").exists());
+        assert!(noted.join(".tauminus-guard-notes.partial").exists());
+        assert!(!unfinished.exists());
         drop((in_use, pinned));
         // Nothing is made from a bundle that is not the build's.
         let other = std::sync::Mutex::new(None);
