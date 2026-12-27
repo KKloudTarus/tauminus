@@ -49,7 +49,6 @@ use tauminus_app::observer::{
 use tauminus_app::ports::{ForegroundProbe, ObserverCapability, UnsupportedReason};
 use tauminus_domain::HostRef;
 use tauminus_domain::agent_status::{Activity, InputKind, TurnResult};
-use tauminus_domain::notify_gate::NoticeKey;
 use tauri::State;
 use tauri::ipc::Channel;
 
@@ -530,8 +529,7 @@ pub(crate) fn observed_agent_seen(
         .parse()
         .map_err(|_| invalid("invalid agent result serial"))?;
     if let Some(session) = observed.observations.seen(id, serial) {
-        // A Done that waits for this run is dropped.
-        notices.seen_if(&NoticeKey::Observed(session), || true);
+        notices.observed_seen(observed.observations.as_ref(), session, id, serial);
     }
     Ok(())
 }

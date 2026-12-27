@@ -11,8 +11,8 @@ use std::time::Duration;
 use tauminus_domain::agent_gate::Refusal;
 use tauminus_domain::osc_status::QUERY_ANSWER;
 use tauminus_domain::{
-    FlowControl, FlowSignal, OutputBatcher, PROMPT_TAIL, SessionId, SessionMeta, TerminalSize,
-    Wants, Watermarks, at_secret_prompt,
+    FlowControl, FlowSignal, OutputBatcher, PROMPT_TAIL, ProjectId, SessionId, SessionMeta,
+    TerminalSize, Wants, Watermarks, at_secret_prompt,
 };
 use thiserror::Error;
 use tokio::sync::mpsc::error::TryRecvError;
@@ -215,6 +215,7 @@ struct SessionEntry {
     input: mpsc::Sender<TerminalInput>,
     control: Arc<SessionControl>,
     meta: SessionMeta,
+    project: Option<ProjectId>,
     /// The pump owns the terminator; this only reads what runs in front of
     /// the shell, and never keeps a session's stream from ending.
     terminator: Weak<dyn Terminator>,
@@ -890,6 +891,7 @@ impl SessionManager {
                         input,
                         control: Arc::clone(&control),
                         meta: meta.clone(),
+                        project: None,
                         terminator: Arc::downgrade(&terminator),
                     },
                 );
@@ -1414,6 +1416,18 @@ impl SessionManager {
             .get(&id)
             .map(|entry| entry.meta.clone())
             .ok_or(SessionError::NotFound(id))
+    }
+
+    /// Remember where the terminal was opened for as long as it runs.
+    pub fn set_project(&self, id: SessionId, project: ProjectId) {
+        if let Some(entry) = lock(&self.sessions).get_mut(&id) {
+            entry.project = Some(project);
+        }
+    }
+
+    #[must_use]
+    pub fn project(&self, id: SessionId) -> Option<ProjectId> {
+        lock(&self.sessions).get(&id)?.project.clone()
     }
 
     pub fn open_count(&self) -> usize {

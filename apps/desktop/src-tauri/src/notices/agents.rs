@@ -28,10 +28,7 @@ use crate::settings::Settings;
 pub(crate) struct AgentNotices {
     /// The runtime's clock, so a test can pause it.
     started: Instant,
-    state: Mutex<Device>,
-    /// The project each local terminal was opened in: an observed run's row
-    /// names none.
-    projects: Mutex<HashMap<SessionId, ProjectId>>,
+    state: Arc<Mutex<Device>>,
 }
 
 #[derive(Default)]
@@ -45,8 +42,7 @@ impl Default for AgentNotices {
     fn default() -> Self {
         Self {
             started: Instant::now(),
-            state: Mutex::default(),
-            projects: Mutex::default(),
+            state: Arc::default(),
         }
     }
 }
@@ -54,9 +50,6 @@ impl Default for AgentNotices {
 impl AgentNotices {
     fn lock(&self) -> std::sync::MutexGuard<'_, Device> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-    fn projects(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, ProjectId>> {
-        self.projects.lock().unwrap_or_else(PoisonError::into_inner)
     }
     pub(crate) fn focus(&self, focused: bool) {
         let mut s = self.lock();
@@ -67,10 +60,26 @@ impl AgentNotices {
     pub(crate) fn cancel(&self, key: &SessionKey) {
         self.lock().gate.cancel(&NoticeKey::Managed(key.clone()));
     }
-    /// The terminal `session` was opened in `project`.
-    pub(crate) fn opened_in(&self, session: SessionId, project: ProjectId) {
-        self.projects().insert(session, project);
+
+    /// The hub accepted the mark before we took the notice lock. A new
+    /// question can also arrive without changing the last result serial.
+    pub(crate) fn observed_seen(
+        &self,
+        hub: &dyn Observations,
+        session: SessionId,
+        id: ObservationId,
+        serial: u64,
+    ) {
+        self.seen_if(&NoticeKey::Observed(session), || {
+            hub.snapshot().rows.iter().any(|row| {
+                row.id == id
+                    && row.session == session
+                    && row.status.result_serial == serial
+                    && !row.status.activity.needs_input()
+            })
+        });
     }
+
     pub(crate) fn seen_if(&self, key: &NoticeKey, still_current: impl FnOnce() -> bool) {
         let mut device = self.lock();
         // A delayed acknowledgement cannot discard a newer pending notification.
@@ -492,19 +501,31 @@ async fn deliver_observed<R: Runtime>(
             return;
         };
         let notices = app.state::<AgentNotices>();
-        let project = notices.projects().get(&row.session).cloned();
-        let kind = notices.lock().gate.take(
-            notices.started.elapsed(),
-            &NoticeKey::Observed(row.session),
-            project.as_ref(),
-            |kind| {
-                (!matches!(kind, Notice::Completed | Notice::Failed) || row.unseen())
-                    && tauminus_app::notify::permitted(book, kind.setting(), None)
-            },
-        );
+        let project = app
+            .state::<Arc<tauminus_app::SessionManager>>()
+            .project(row.session);
+        let key = NoticeKey::Observed(row.session);
+        let mut device = notices.lock();
+        let now = notices.started.elapsed();
+        let kind = device.gate.take(now, &key, project.as_ref(), |kind| {
+            (!matches!(kind, Notice::Completed | Notice::Failed) || row.unseen())
+                && tauminus_app::notify::permitted(book, kind.setting(), None)
+        });
         let Some(kind) = kind else {
             return;
         };
+        let deadline = device.gate.cooldown(&key);
+        drop(device);
+        // A run can end at a prompt with no further event when the pane closes.
+        if let Some(deadline) = deadline {
+            let state = Arc::clone(&notices.state);
+            let until = notices.started + deadline;
+            tokio::spawn(async move {
+                tokio::time::sleep_until(until).await;
+                let mut device = state.lock().unwrap_or_else(PoisonError::into_inner);
+                device.gate.expire(&key, deadline);
+            });
+        }
         let sound = enabled(book, "notify.sound", None);
         show(
             &app,
@@ -628,8 +649,13 @@ pub(crate) fn listen<R: Runtime>(app: &AppHandle<R>) -> tauri_plugin_notificatio
 }
 
 pub(crate) fn activate_session<R: Runtime>(app: &AppHandle<R>, key: AgentKeyView) {
-    activate(app, move |_| {
-        Some(crate::lifecycle::LifecycleEvent::AgentNoticeOpened { key })
+    activate(app, move |app| {
+        let session = SessionKey::try_from(key.clone()).ok()?;
+        // A kept agent still has a row while its terminal is disconnected.
+        app.state::<AgentsState>()
+            .sessions
+            .is_agent(&session)
+            .then_some(crate::lifecycle::LifecycleEvent::AgentNoticeOpened { key })
     });
 }
 
@@ -654,8 +680,8 @@ fn activate<R: Runtime>(
 ) {
     let handle = app.clone();
     if let Err(error) = app.run_on_main_thread(move || {
-        crate::lifecycle::restore_main_window(&handle);
         if let Some(event) = event(&handle) {
+            crate::lifecycle::restore_main_window(&handle);
             handle
                 .state::<crate::lifecycle::LifecycleState>()
                 .send(event);
@@ -1347,16 +1373,16 @@ pub(crate) mod tests {
         });
     }
 
-    /// Seeing a run drops what waits for it, whatever a later delivery finds.
+    /// Seeing a result drops only its own notice.
     #[test]
     fn only_the_serial_on_show_cancels_a_pending_observed_notice() {
         let (mut desk, runtime) = desk("notice-observed-seen-serial");
-        let id = runtime.block_on(async {
+        let (id, generation) = runtime.block_on(async {
             let (id, generation) = desk.find(1);
             desk.run_says(1, generation, 1, StatusState::Working);
             desk.run_says(1, generation, 2, StatusState::Done);
             desk.pump().await;
-            id
+            (id, generation)
         });
         let notices = desk.app.state::<AgentNotices>();
         let notice = NoticeKey::Observed(SessionId::new(1));
@@ -1379,6 +1405,114 @@ pub(crate) mod tests {
                 "serial {serial}"
             );
         }
+        desk.run_says(1, generation, 3, StatusState::Blocked(None));
+        let due = notices
+            .lock()
+            .gate
+            .report(Duration::from_secs(30), &notice, Notice::NeedsInput)
+            .unwrap();
+        crate::observed_agents::observed_agent_seen(
+            desk.app.state(),
+            desk.app.state(),
+            crate::observed_agents::observation_id(id),
+            "1".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            notices.lock().gate.take(due, &notice, None, |_| true),
+            Some(Notice::NeedsInput)
+        );
+    }
+
+    #[test]
+    fn a_late_seen_mark_leaves_the_next_observed_notice_pending() {
+        let (mut desk, runtime) = desk("notice-observed-late-seen");
+        runtime.block_on(async {
+            let (id, generation) = desk.find(1);
+            desk.run_says(1, generation, 1, StatusState::Working);
+            desk.run_says(1, generation, 2, StatusState::Done);
+            desk.pump().await;
+            // Pause the acknowledgement after the hub accepted it.
+            let session = desk.producer.hub.seen(id, 1).unwrap();
+            desk.run_says(1, generation, 3, StatusState::Working);
+            desk.run_says(1, generation, 4, StatusState::Done);
+            desk.pump().await;
+            let current = observed_run(desk.app.handle(), id).unwrap();
+            assert_eq!(current.status.result_serial, 2);
+            desk.app.state::<AgentNotices>().observed_seen(
+                desk.producer.hub.as_ref(),
+                session,
+                id,
+                1,
+            );
+            assert_eq!(desk.after(1_501).await, [(desk.run(id), Notice::Completed)]);
+        });
+    }
+
+    #[test]
+    fn a_seen_mark_cannot_cancel_the_same_serial_of_a_replacement() {
+        let (mut desk, runtime) = desk("notice-replacement-seen");
+        runtime.block_on(async {
+            let (first, generation) = desk.find(1);
+            desk.run_says(1, generation, 1, StatusState::Done);
+            desk.pump().await;
+            let session = desk.producer.hub.seen(first, 1).unwrap();
+            let next = desk.producer.exited(1, generation, 1).unwrap();
+            let second = desk.producer.found(1, next, "codex", 1).unwrap();
+            desk.run_says(1, next, 1, StatusState::Done);
+            desk.pump().await;
+            desk.app.state::<AgentNotices>().observed_seen(
+                desk.producer.hub.as_ref(),
+                session,
+                first,
+                1,
+            );
+            assert_eq!(
+                desk.after(1_501).await,
+                [(desk.run(second), Notice::Completed)]
+            );
+        });
+    }
+
+    #[test]
+    fn an_observed_session_stays_quiet_until_five_seconds_after_delivery() {
+        let (mut desk, runtime) = desk("notice-observed-replacement");
+        runtime.block_on(async {
+            let (first, generation) = desk.find(1);
+            let asks = StatusState::Blocked(None);
+            desk.run_says(1, generation, 1, asks);
+            assert_eq!(desk.after(1).await, [(desk.run(first), Notice::NeedsInput)]);
+            assert_eq!(desk.after(999).await, []);
+            let next = desk.producer.exited(1, generation, 1).unwrap();
+            let second = desk.producer.found(1, next, "codex", 1).unwrap();
+            assert_ne!(first, second);
+            desk.run_says(1, next, 1, asks);
+            assert_eq!(desk.after(1).await, [], "the replacement at one second");
+            desk.run_says(1, next, 2, StatusState::Working);
+            assert_eq!(desk.after(4_001).await, []);
+            desk.run_says(1, next, 3, asks);
+            assert_eq!(
+                desk.after(1).await,
+                [(desk.run(second), Notice::NeedsInput)]
+            );
+        });
+    }
+
+    #[test]
+    fn a_retired_session_expires_without_another_report() {
+        let (mut desk, runtime) = desk("notice-observed-retired");
+        runtime.block_on(async {
+            let (id, generation) = desk.find(1);
+            desk.run_says(1, generation, 1, StatusState::Blocked(None));
+            assert_eq!(desk.after(1).await, [(desk.run(id), Notice::NeedsInput)]);
+            desk.producer.exited(1, generation, 1).unwrap();
+            desk.pump().await;
+            let notices = desk.app.state::<AgentNotices>();
+            let key = NoticeKey::Observed(SessionId::new(1));
+            assert!(notices.lock().gate.cooldown(&key).is_some());
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert_eq!(notices.lock().gate.cooldown(&key), None);
+        });
     }
 
     #[test]
@@ -1393,11 +1527,33 @@ pub(crate) mod tests {
         )
         .unwrap();
         let project = ProjectId::parse("shared-project").unwrap();
-        let notices = desk.app.state::<AgentNotices>();
-        for session in [1, 2] {
-            notices.opened_in(SessionId::new(session), project.clone());
-        }
         runtime.block_on(async {
+            // The two terminals share a project even between observed runs.
+            let _terminals = [1, 2].map(|session| {
+                use tauminus_app::ports::{TerminalStream, Terminator};
+
+                struct Shell;
+                impl Terminator for Shell {
+                    fn terminate(&self) {}
+                }
+
+                let sessions = desk.app.state::<Arc<tauminus_app::SessionManager>>();
+                let id = SessionId::new(session);
+                let (input, receiver) = tokio::sync::mpsc::channel(1);
+                let (sender, events) = tokio::sync::mpsc::channel(1);
+                sessions.attach_kept(
+                    sessions.reserve_as(id).unwrap(),
+                    TerminalStream {
+                        input,
+                        events,
+                        terminator: Box::new(Shell),
+                    },
+                    tauminus_domain::SessionMeta::local(),
+                    None,
+                );
+                sessions.set_project(id, project.clone());
+                (sender, receiver)
+            });
             desk.say(&muted, 1, StatusState::Blocked(None));
             let (first, one) = desk.find(1);
             let (second, two) = desk.find(2);
@@ -1512,16 +1668,25 @@ pub(crate) mod tests {
         let generation = producer.attach(1);
         let id = producer.found(1, generation, "codex", 7).unwrap();
         let run = ObservedRunView::from(&observed_run(app.handle(), id).unwrap());
+        let state = app.state::<LifecycleState>();
+        state.set_in_tray(true);
         assert_eq!(
             click(&run),
-            [LifecycleEvent::ObservedNoticeOpened {
-                observation_id: run.observation_id.clone(),
-                generation: run.generation,
-            }]
+            [
+                LifecycleEvent::RestoredFromTray,
+                LifecycleEvent::ObservedNoticeOpened {
+                    observation_id: run.observation_id.clone(),
+                    generation: run.generation,
+                }
+            ]
         );
+        assert!(!state.in_tray());
+        state.set_in_tray(true);
         let next = producer.exited(1, generation, 7).unwrap();
         assert_eq!(click(&run), [], "the run ended");
+        assert!(state.in_tray());
         producer.found(1, next, "codex", 8).unwrap();
         assert_eq!(click(&run), [], "the pane holds another run");
+        assert!(state.in_tray());
     }
 }

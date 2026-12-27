@@ -266,6 +266,25 @@ async fn open_assigns_unique_ids() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_project_belongs_only_to_a_live_terminal() {
+    let h = Harness::new(config());
+    let (id, remote) = h.open_ok();
+    let project = ProjectId::parse("home").unwrap();
+    h.sessions.set_project(id, project.clone());
+    assert_eq!(h.sessions.project(id).as_ref(), Some(&project));
+    remote
+        .events
+        .send(TerminalEvent::Exited { code: Some(0) })
+        .await
+        .unwrap();
+    settle().await;
+    assert_eq!(h.sessions.project(id), None);
+    // The shell can exit before its open command returns.
+    h.sessions.set_project(id, project);
+    assert_eq!(h.sessions.project(id), None);
+}
+
+#[tokio::test(start_paused = true)]
 async fn echo_after_quiet_period_is_sent_without_waiting() {
     let h = Harness::new(config());
     let (_, remote) = h.open_ok();
