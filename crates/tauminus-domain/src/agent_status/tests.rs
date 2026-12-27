@@ -740,6 +740,27 @@ fn a_screen_gap_ends_only_when_the_screen_is_read_again() {
     assert!(reported.mark_stale().screen_redrawn().is_stale());
 }
 
+/// A prompt the screen showed before a loss is gone when the screen, read
+/// again, matches no rule: the live source's state shows again.
+#[test]
+fn a_redraw_after_a_loss_ends_the_prompt_the_screen_showed() {
+    let asked = run(
+        start(),
+        &[
+            osc(1, StatusState::Working),
+            screen(1, ScreenReport::NeedsInput(None)),
+        ],
+    );
+    assert_eq!(asked.activity(), Activity::NeedsInput);
+    let lost = asked.mark_gap(Source::Screen);
+    let redrawn = lost.screen_redrawn();
+    assert_eq!(redrawn.activity(), Activity::Working);
+    assert_eq!(crate::agent_gate::check_user_send(&redrawn), Ok(()));
+    let again = apply(redrawn, osc(2, StatusState::Working));
+    assert_eq!(again.activity(), Activity::Working);
+    assert_eq!(crate::agent_gate::check_user_send(&again), Ok(()));
+}
+
 #[test]
 fn a_gap_mark_survives_reports_that_do_not_hold_and_ends_when_osc_7501_holds() {
     let working = run(start(), &[hook(1, HookReport::Working)]);
