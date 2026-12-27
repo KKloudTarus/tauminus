@@ -2210,14 +2210,29 @@ mod tests {
         folder: &std::path::Path,
         stop: Option<&(String, String)>,
     ) -> std::process::Child {
-        std::process::Command::new("powershell.exe")
+        spawn_logged(launch, folder, stop, None)
+    }
+
+    /// [`spawn_stoppable`], with what the launch writes to its standard
+    /// error in `errors`, when given.
+    #[cfg(windows)]
+    fn spawn_logged(
+        launch: &LaunchPlan,
+        folder: &std::path::Path,
+        stop: Option<&(String, String)>,
+        errors: Option<&std::path::Path>,
+    ) -> std::process::Child {
+        let mut command = std::process::Command::new("powershell.exe");
+        command
             .args(["-NoLogo", "-NoProfile", "-EncodedCommand", &local_command()])
             .envs(local_env(launch, folder.to_str()).unwrap())
             .envs(stop.cloned())
             .env(NO_SCRIPTS.0, NO_SCRIPTS.1)
-            .current_dir(folder)
-            .spawn()
-            .unwrap()
+            .current_dir(folder);
+        if let Some(errors) = errors {
+            command.stderr(std::fs::File::create(errors).unwrap());
+        }
+        command.spawn().unwrap()
     }
 
     #[cfg(windows)]
@@ -2773,6 +2788,10 @@ mod tests {
     #[cfg(windows)]
     fn scratch(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("tauminus-plain-{tag}-{}", std::process::id()));
+        // A run before that had this process number may have left its
+        // files, such as a launcher's `cd.txt`, which a test would take for
+        // its own.
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("work")).unwrap();
         crate::ipc_tests::physical(&dir)
     }
@@ -3136,9 +3155,12 @@ mod tests {
 
     /// A network launch of a batch launcher that waits, once it runs in a
     /// letter that maps the share, until it is killed or a `go` file
-    /// appears next to it (then it exits with 0), for two minutes at most:
-    /// the scratch folder, the launch, the (letter, share) it runs in, and
-    /// the pipe that stops it.
+    /// appears next to it (then it exits with 0), for two minutes at most.
+    /// A test that disconnects the letter by force can leave cmd.exe in a
+    /// folder that is gone, where it cannot start the program it waits
+    /// with: it then waits in its own folder instead of ending at once.
+    /// Gives the scratch folder, the launch, the (letter, share) it runs
+    /// in, and the pipe that stops it.
     #[cfg(windows)]
     struct Waiting {
         dir: std::path::PathBuf,
@@ -3155,11 +3177,16 @@ mod tests {
         let waits = dir.join("waits.cmd");
         std::fs::write(
             &waits,
-            "@echo off\r\nrem Waits to be killed or told to end.\r\n>\"%~dp0cd.tmp\" echo(%CD%\r\nmove /y \"%~dp0cd.tmp\" \"%~dp0cd.txt\" >nul\r\nfor /l %%i in (1,1,120) do (\r\n  if exist \"%~dp0go\" exit /b 0\r\n  ping -n 2 127.0.0.1 >nul\r\n)\r\nexit /b 1\r\n",
+            "@echo off\r\nrem Waits to be killed or told to end.\r\n>>\"%~dp0steps.txt\" echo started in %CD%\r\n>\"%~dp0cd.tmp\" echo(%CD%\r\nmove /y \"%~dp0cd.tmp\" \"%~dp0cd.txt\" >nul\r\nfor /l %%i in (1,1,120) do (\r\n  if exist \"%~dp0go\" (\r\n    >>\"%~dp0steps.txt\" echo told to end\r\n    exit /b 0\r\n  )\r\n  ping -n 2 127.0.0.1 >nul 2>nul || (\r\n    >>\"%~dp0steps.txt\" echo lost its folder\r\n    cd /d \"%~dp0\"\r\n  )\r\n)\r\n>>\"%~dp0steps.txt\" echo never told\r\nexit /b 1\r\n",
         )
         .unwrap();
         let (pipe, variable) = local_stop();
-        let child = spawn_stoppable(&plan(waits.to_str().unwrap(), &[]), &share, Some(&variable));
+        let child = spawn_logged(
+            &plan(waits.to_str().unwrap(), &[]),
+            &share,
+            Some(&variable),
+            Some(&dir.join("launcher.err")),
+        );
         let mut cd = String::new();
         eventually("the launcher never ran", || {
             cd = std::fs::read_to_string(dir.join("cd.txt")).unwrap_or_default();
@@ -3182,6 +3209,18 @@ mod tests {
     fn finish(run: &mut Waiting) -> std::process::ExitStatus {
         std::fs::write(run.dir.join("go"), b"").unwrap();
         run.child.wait().unwrap()
+    }
+
+    /// What a waiting launch's batch launcher did, and what its launch
+    /// wrote as an error: for a test that failed to say why.
+    #[cfg(windows)]
+    fn what_happened(run: &Waiting) -> String {
+        let read = |name: &str| std::fs::read_to_string(run.dir.join(name)).unwrap_or_default();
+        format!(
+            "steps: {:?}, errors: {:?}",
+            read("steps.txt"),
+            read("launcher.err")
+        )
     }
 
     #[cfg(windows)]
@@ -3464,12 +3503,13 @@ mod tests {
             std::fs::File::open(&file).unwrap()
         });
         let status = finish(&mut run);
+        let happened = what_happened(&run);
         let kept = mapped().contains(&run.drive)
             && std::path::Path::new(&format!(r"{letter}{below}")).is_dir();
         drop(open);
         unmap(&letter, remembered);
         let _ = std::fs::remove_dir_all(&run.dir);
-        assert!(status.success());
+        assert!(status.success(), "{status:?}, {happened}");
         assert_eq!(mapped(), before);
         kept
     }
@@ -3557,6 +3597,7 @@ exit 0"
     /// maps and removes it again.
     #[cfg(windows)]
     #[test]
+    #[ignore = "needs an elevated prompt to make an SMB share; CI runs it on Windows"]
     fn a_share_whose_root_the_user_may_not_list_frees_its_letter_each_launch() {
         let _launches = one_launcher();
         let before = mapped();
