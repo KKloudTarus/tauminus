@@ -38,8 +38,9 @@ and this project adheres to
   at is **Done**, also without a reported result, and a failed or stopped one
   is **Failed**. The rail, the Agents heading, the status bar, its popover and
   the phone layout show one count, "1 needs attention", and typed CLIs raise
-  notifications too. The **Interrupted** notification setting is gone: **Failed**
-  covers it
+  notifications too. Clicking a notification on a narrow screen opens the
+  terminal while the run is still there. The **Failed** notification setting
+  now covers **Interrupted** too
   ([#1182](https://github.com/KKloudTarus/tauminus/issues/1182)).
 - On Windows, local terminals run in Microsoft's console host from Windows
   Terminal 1.25 (`conpty.dll` and `OpenConsole.exe`, MIT), shipped with the

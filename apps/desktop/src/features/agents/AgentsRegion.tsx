@@ -694,19 +694,8 @@ export function AgentsRegion({ store, shell }: { store: AgentsStore; shell: Work
   const chrome = useSyncExternalStore(store.subscribeChrome, store.getChrome);
   const { byHost } = chrome;
   const waiting = useAttentionCount(shell);
-  // The count shows once the list has loaded; before that it would say 0 for a while.
-  const managedCount = useSyncExternalStore(store.subscribe, () => {
-    const snapshot = store.getSnapshot();
-    return snapshot.loaded ? snapshot.rows.length : undefined;
-  });
-  const observedCount = useSyncExternalStore(
-    shell.observedRuns.subscribe,
-    () => shell.observedRuns.getSnapshot().runs.length,
-  );
-  const count =
-    managedCount === undefined && observedCount === 0
-      ? undefined
-      : (managedCount ?? 0) + observedCount;
+  // A positive count can be known before the managed list has loaded.
+  const loaded = useSyncExternalStore(store.subscribe, () => store.getSnapshot().loaded);
   // The sheet's dismiss, so a successful open puts an open sheet away.
   const { dismiss } = useFrame();
   const open = useOpenRow(shell, dismiss);
@@ -715,7 +704,7 @@ export function AgentsRegion({ store, shell }: { store: AgentsStore; shell: Work
   const heading = (
     <RegionHead
       label="Agents"
-      count={count}
+      count={loaded || waiting > 0 ? waiting : undefined}
       open={!chrome.collapsed}
       onToggle={() => store.setCollapsed(!chrome.collapsed)}
       badge={

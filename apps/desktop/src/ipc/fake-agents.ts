@@ -124,6 +124,9 @@ export class FakeAgents implements AgentsClient {
   readonly #awaitingReport = new Set<string>();
   /** Every key this device was told it showed, in order. */
   readonly seenCalls: AgentKeyView[] = [];
+  /** Immediate Failed deliveries to the fake notification sink. */
+  readonly deliveredNotices: { kind: AgentAttentionView; key: AgentKeyView }[] = [];
+  #shown: string | undefined;
   capabilityRows?: AgentCapabilitiesView[];
   policy: YoloPolicyView = {
     revision: 0,
@@ -225,6 +228,8 @@ export class FakeAgents implements AgentsClient {
     this.cancels.length = 0;
     this.#awaitingReport.clear();
     this.seenCalls.length = 0;
+    this.deliveredNotices.length = 0;
+    this.#shown = undefined;
     this.policy = new FakeAgents().policy;
     this.confirmYolo = undefined;
   }
@@ -303,6 +308,11 @@ export class FakeAgents implements AgentsClient {
     return Promise.resolve();
   }
 
+  noticePane(key: AgentKeyView | null): Promise<void> {
+    this.#shown = key ? agentKeyId(key) : undefined;
+    return Promise.resolve();
+  }
+
   /** Evidence arrived for `key`: the fields it changed. */
   report(key: AgentKeyView, patch: Partial<AgentRowView>, attention?: AgentAttentionView): void {
     const old = this.#row(key);
@@ -312,6 +322,7 @@ export class FakeAgents implements AgentsClient {
         (patch.activity !== undefined && patch.activity !== old.activity) ||
         old.stale);
     const unseen = patch.result != null && patch.result !== "cancelled";
+    const failed = ended && (patch.result === "failed" || patch.result === "interrupted");
     this.#change(
       key,
       {
@@ -324,7 +335,7 @@ export class FakeAgents implements AgentsClient {
           this.#row(key).cancelReport + Number(this.#awaitingReport.delete(agentKeyId(key))),
         ...patch,
       },
-      attention,
+      attention ?? (failed ? "failed" : undefined),
     );
   }
 
@@ -414,8 +425,17 @@ export class FakeAgents implements AgentsClient {
         if (agentKeyId(offer.key) === agentKeyId(key)) this.#offers.delete(session);
       }
     }
-    const row = { ...this.#row(key), ...patch, key: this.#row(key).key };
+    const old = this.#row(key);
+    const row = { ...old, ...patch, key: old.key };
     this.#rows.set(agentKeyId(key), row);
+    if (
+      attention === "failed" &&
+      row.resultSerial !== old.resultSerial &&
+      row.unseen &&
+      !row.stale &&
+      this.#shown !== agentKeyId(key)
+    )
+      this.deliveredNotices.push({ kind: attention, key });
     this.#emit({ kind: "row", row, ...(attention && { attention }) });
   }
 
