@@ -35,6 +35,7 @@ pub(crate) mod oversized_inputs;
 mod password_fill;
 mod path_confinement;
 mod recording_playback;
+mod recovery_warning;
 mod s3_sync;
 mod saved_host_status;
 #[cfg(target_os = "linux")]

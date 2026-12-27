@@ -68,6 +68,8 @@ pub enum SessionError {
     ScreenCheckpointUnavailable,
     #[error("another view shows this session now")]
     ViewReplaced,
+    #[error("{0}")]
+    RecoveryRecord(String),
 }
 
 /// Host-issued proof of one control grant. A relay retains this on the
@@ -1129,7 +1131,7 @@ impl SessionManager {
     /// view that was replaced counts for nothing: its bytes are not the ones
     /// the current view has in flight.
     pub fn acknowledge(&self, id: SessionId, view: u32, bytes: usize) -> Result<(), SessionError> {
-        if lock(&self.ended).confirm_shown(id, view, bytes) {
+        if lock(&self.ended).acknowledges(id) {
             return Ok(());
         }
         let control = self.control(id)?;
@@ -1220,6 +1222,7 @@ impl SessionManager {
     /// # Errors
     /// [`SessionError::NotFound`] when no such session is open.
     pub async fn close_and_wait(&self, id: SessionId) -> Result<(), SessionError> {
+        self.dismiss_recovery(id, None).await?;
         let running = lock(&self.sessions)
             .get(&id)
             .map(|entry| Arc::clone(&entry.control));

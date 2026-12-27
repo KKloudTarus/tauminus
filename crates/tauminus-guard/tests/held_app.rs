@@ -286,7 +286,9 @@ impl App {
             .runtime
             .block_on(self.sessions.attach_view(id, view.clone()))
             .unwrap();
-        self.sessions.acknowledge(id, attached.view, 0).unwrap();
+        self.runtime
+            .block_on(self.sessions.confirm_display(id, attached.view))
+            .unwrap();
         (view, attached.view)
     }
 
@@ -692,6 +694,13 @@ fn a_lost_holder_is_told_once() {
         states.iter().all(|(_, state)| *state == lost).then_some(())
     });
 
+    // An unread same-boot loss must survive the helper's ordinary 30-day
+    // retention limit, including when no program PID can be recovered.
+    let record_path = home.folder().join(format!("{}.json", unseen.hex()));
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    record["lost"] = serde_json::json!(1);
+    std::fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
     for _ in 0..2 {
         let app = App::start(&home);
         assert_eq!(app.restore(), []);

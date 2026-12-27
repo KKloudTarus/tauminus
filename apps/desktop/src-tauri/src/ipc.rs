@@ -272,7 +272,9 @@ impl From<SessionError> for CommandError {
         let code = match &error {
             SessionError::NotFound(_) => ErrorCode::NotFound,
             SessionError::ControlChanged | SessionError::ViewReplaced => ErrorCode::SessionChanged,
-            SessionError::ScreenCheckpointUnavailable => ErrorCode::Unavailable,
+            SessionError::ScreenCheckpointUnavailable | SessionError::RecoveryRecord(_) => {
+                ErrorCode::Unavailable
+            }
             SessionError::Launch(LaunchError::FolderUnavailable { .. }) => {
                 ErrorCode::FolderUnavailable
             }

@@ -107,14 +107,14 @@ impl LocalShells {
     /// among them are in `agents` again. Blocks, on a blocking thread of a tokio runtime.
     ///
     /// A session that cannot be reached is shown as such and never started
-    /// again: it may still run. `false` when nothing could be listed, so that
-    /// nobody takes that for no sessions.
+    /// again: it may still run. `false` when discovery failed or omitted
+    /// records, so that an incomplete search is not taken for absence.
     pub fn restore(
         &self,
         kept: &Arc<dyn KeptShells>,
         agents: Option<(&Arc<AgentSessions>, &dyn ScreenModel)>,
     ) -> bool {
-        let found = match kept.list() {
+        let (found, complete) = match kept.listing() {
             Ok(found) => found,
             Err(why) => {
                 tracing::warn!(%why, "the kept sessions could not be listed");
@@ -138,7 +138,7 @@ impl LocalShells {
                 });
             }
         });
-        true
+        complete
     }
 
     fn restore_one(
@@ -245,6 +245,129 @@ mod tests {
     use crate::session::SessionConfig;
 
     struct DurableLost(std::sync::atomic::AtomicBool, KeptState);
+
+    struct PartialLost(DurableLost);
+
+    struct UnreliableLost {
+        record: DurableLost,
+        refusals: std::sync::atomic::AtomicUsize,
+    }
+    impl KeptShells for UnreliableLost {
+        fn list(&self) -> Result<Vec<KeptSession>, String> {
+            self.record.list()
+        }
+        fn attach(
+            &self,
+            _: SessionId,
+        ) -> Result<(HeldNote, TerminalSize, crate::ports::TerminalStream), String> {
+            unreachable!()
+        }
+        fn forget(&self, id: SessionId) {
+            self.record.forget(id);
+        }
+        fn forget_confirmed(&self, id: SessionId) -> Result<(), String> {
+            if self
+                .refusals
+                .try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |left| left.checked_sub(1),
+                )
+                .is_ok()
+            {
+                return Err("the helper could not remove the record".into());
+            }
+            self.forget(id);
+            Ok(())
+        }
+        fn set_looks(&self, _: &crate::held::Looks) {}
+        fn release(&self) -> Result<tauminus_domain::hold::Upgrade, String> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_display_or_close_cleanup_is_not_accepted_and_can_be_retried_after_restart() {
+        for close in [false, true] {
+            let record: Arc<dyn KeptShells> = Arc::new(UnreliableLost {
+                record: DurableLost(
+                    std::sync::atomic::AtomicBool::new(true),
+                    KeptState::Orphaned { pid: Some(4711) },
+                ),
+                refusals: std::sync::atomic::AtomicUsize::new(1),
+            });
+            let id = SessionId::new(4711);
+            let app = shells();
+            assert!(app.restore(&record, None));
+            let attached = app
+                .sessions
+                .attach_view(id, RecoveryView(true, None))
+                .await
+                .unwrap();
+            let result = if close {
+                app.sessions.close_and_wait(id).await
+            } else {
+                app.sessions.confirm_display(id, attached.view).await
+            };
+            assert!(matches!(result, Err(SessionError::RecoveryRecord(_))));
+            assert!(!app.sessions.list()[0].seen);
+            assert_eq!(record.list().unwrap().len(), 1);
+            drop(app);
+            let app = shells();
+            assert!(app.restore(&record, None));
+            let attached = app
+                .sessions
+                .attach_view(id, RecoveryView(true, None))
+                .await
+                .unwrap();
+            if close {
+                app.sessions.close_and_wait(id).await.unwrap();
+                assert_eq!(app.sessions.list().len(), 0);
+            } else {
+                app.sessions
+                    .confirm_display(id, attached.view)
+                    .await
+                    .unwrap();
+                assert!(app.sessions.list()[0].seen);
+            }
+            assert_eq!(record.list().unwrap().len(), 0);
+        }
+    }
+    impl KeptShells for PartialLost {
+        fn list(&self) -> Result<Vec<KeptSession>, String> {
+            self.0.list()
+        }
+        fn listing(&self) -> Result<(Vec<KeptSession>, bool), String> {
+            Ok((self.list()?, false))
+        }
+        fn attach(
+            &self,
+            _: SessionId,
+        ) -> Result<(HeldNote, TerminalSize, crate::ports::TerminalStream), String> {
+            unreachable!()
+        }
+        fn forget(&self, id: SessionId) {
+            self.0.forget(id);
+        }
+        fn set_looks(&self, _: &crate::held::Looks) {}
+        fn release(&self) -> Result<tauminus_domain::hold::Upgrade, String> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_partial_listing_restores_known_warnings_without_claiming_discovery_is_complete() {
+        let record: Arc<dyn KeptShells> = Arc::new(PartialLost(DurableLost(
+            std::sync::atomic::AtomicBool::new(true),
+            KeptState::Orphaned { pid: Some(4711) },
+        )));
+        let app = shells();
+        for _ in 0..2 {
+            assert!(!app.restore(&record, None));
+            assert_eq!(app.sessions.list().len(), 1);
+            assert_eq!(record.list().unwrap().len(), 1);
+        }
+    }
 
     impl KeptShells for DurableLost {
         fn list(&self) -> Result<Vec<KeptSession>, String> {
@@ -363,7 +486,7 @@ mod tests {
             .unwrap();
         assert!(shown.end.unwrap().lost);
         assert_eq!(record.list().unwrap().len(), 1);
-        app.sessions.acknowledge(id, shown.view, 0).unwrap();
+        app.sessions.confirm_display(id, shown.view).await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while !record.list().unwrap().is_empty() {
                 tokio::task::yield_now().await;
@@ -393,19 +516,22 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(first.view, second.view);
-        app.sessions.acknowledge(id, first.view, 0).unwrap();
+        app.sessions.confirm_display(id, first.view).await.unwrap();
         app.sessions.acknowledge(id, second.view, 1).unwrap();
         assert!(!app.sessions.list()[0].seen);
         assert_eq!(record.list().unwrap().len(), 1);
         app.sessions.page_gone();
-        app.sessions.acknowledge(id, second.view, 0).unwrap();
+        app.sessions.confirm_display(id, second.view).await.unwrap();
         assert!(!app.sessions.list()[0].seen);
         let current = app
             .sessions
             .attach_view(id, RecoveryView(true, Some(app.sessions.page())))
             .await
             .unwrap();
-        app.sessions.acknowledge(id, current.view, 0).unwrap();
+        app.sessions
+            .confirm_display(id, current.view)
+            .await
+            .unwrap();
         assert!(app.sessions.list()[0].seen);
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while !record.list().unwrap().is_empty() {

@@ -348,6 +348,7 @@ async fn read_list(pipe: impl tokio::io::AsyncRead + Unpin) -> Result<Listing, S
 /// What a host says of its sessions.
 #[derive(Default)]
 struct Listing {
+    more: bool,
     /// Where it looked, and whether that is there. An older helper does not
     /// say.
     place: Option<(String, bool)>,
@@ -357,6 +358,9 @@ struct Listing {
 impl Listing {
     /// Whether a session that listened at `socket` would be in it.
     fn covers(&self, socket: Option<&str>) -> bool {
+        if self.more {
+            return false;
+        }
         let (Some((folder, missing)), Some(socket)) = (&self.place, socket) else {
             return true;
         };
@@ -379,6 +383,8 @@ struct Listed {
 
 #[derive(Deserialize)]
 struct Line {
+    #[serde(default)]
+    more: bool,
     folder: Option<String>,
     #[serde(default)]
     missing: bool,
@@ -408,6 +414,12 @@ pub fn kept_sessions(text: &str) -> Vec<KeptSession> {
     begun(listed(text).all)
 }
 
+/// Reads local discovery without treating a bounded partial list as absence.
+pub fn kept_session_listing(text: &str) -> (Vec<KeptSession>, bool) {
+    let list = listed(text);
+    (begun(list.all), !list.more)
+}
+
 /// Without those whose program never ran: the app that started them died.
 fn begun(all: Vec<Listed>) -> Vec<KeptSession> {
     let begun = all.into_iter().filter(|one| !one.waiting);
@@ -427,6 +439,7 @@ impl Listing {
         let Ok(line) = serde_json::from_str::<Line>(text) else {
             return;
         };
+        self.more |= line.more;
         if let Some(folder) = line.folder {
             self.place = Some((folder, line.missing));
             return;
@@ -461,6 +474,20 @@ impl Listing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_truncated_helper_list_keeps_its_entries_but_cannot_establish_absence() {
+        let row =
+            r#"{"id":"00000000000000000000000000000001","state":"orphaned","record":{"pid":4711}}"#;
+        let (sessions, complete) = kept_session_listing(row);
+        assert!(complete);
+        assert_eq!(sessions.len(), 1);
+        let text = format!("{row}\n{{\"more\":true}}");
+        let (sessions, complete) = kept_session_listing(&text);
+        assert!(!complete);
+        assert_eq!(sessions.len(), 1);
+        assert!(!listed(&text).covers(None));
+    }
 
     #[tokio::test]
     async fn long_lists_need_a_marker_and_bounded_lines() {

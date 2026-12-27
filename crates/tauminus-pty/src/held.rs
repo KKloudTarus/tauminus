@@ -22,7 +22,7 @@ use tauminus_app::held::{
     DialError, Dialled, HeldError, HeldSession, HeldTerminal, HistoryLimit, HolderDial, Looks,
     attach, profile,
 };
-use tauminus_app::held_host::kept_sessions;
+use tauminus_app::held_host::kept_session_listing;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use tauminus_app::ports::ProbeRoot;
 use tauminus_app::ports::{
@@ -90,6 +90,10 @@ impl Holders {
     }
 
     fn list(&self, limit: Duration) -> Result<Vec<KeptSession>, String> {
+        self.listing(limit).map(|(sessions, _)| sessions)
+    }
+
+    fn listing(&self, limit: Duration) -> Result<(Vec<KeptSession>, bool), String> {
         let command = self
             .command("hold-list", None)
             .ok_or("this build has no helper")?;
@@ -107,7 +111,7 @@ impl Holders {
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
         }
-        Ok(kept_sessions(&String::from_utf8_lossy(&out.stdout)))
+        Ok(kept_session_listing(&String::from_utf8_lossy(&out.stdout)))
     }
 
     fn run(&self, mode: &str, id: HeldId) -> bool {
@@ -301,6 +305,24 @@ impl PtyLauncher for HeldPtyLauncher {
 }
 
 impl KeptShells for HeldPtyLauncher {
+    fn forget_confirmed(&self, id: SessionId) -> Result<(), String> {
+        if self
+            .holders
+            .forget(HeldId::from_bytes(id.get().to_be_bytes()))
+        {
+            Ok(())
+        } else {
+            Err("The session warning could not be dismissed; its record is still kept".into())
+        }
+    }
+
+    fn listing(&self) -> Result<(Vec<KeptSession>, bool), String> {
+        if !self.holders.folder.exists() {
+            return Ok((Vec::new(), true));
+        }
+        self.holders.listing(LISTING)
+    }
+
     fn set_looks(&self, looks: &Looks) {
         let new = Some(profile(looks));
         self.profile.send_if_modified(|now| {

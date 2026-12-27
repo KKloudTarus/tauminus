@@ -119,6 +119,7 @@ struct Ended {
     order: u64,
 }
 
+#[derive(Clone)]
 struct RecoveryRecord {
     kept: Arc<dyn KeptShells>,
     runtime: tokio::runtime::Handle,
@@ -244,21 +245,29 @@ impl EndedSessions {
         Ok(attached)
     }
 
-    pub(super) fn confirm_shown(&mut self, id: SessionId, view: u32, bytes: usize) -> bool {
-        let Some(ended) = self.kept.get_mut(&id) else {
-            return false;
-        };
-        if bytes == 0
+    pub(super) fn acknowledges(&self, id: SessionId) -> bool {
+        self.kept.contains_key(&id)
+    }
+
+    fn recovery(&self, id: SessionId, view: Option<u32>) -> Option<RecoveryRecord> {
+        let record = self.kept.get(&id)?.record.as_ref()?;
+        view.is_none_or(|view| record.delivered == Some((view, self.page)))
+            .then(|| record.clone())
+    }
+
+    fn dismissed(&mut self, id: SessionId, record: &RecoveryRecord, shown: bool) {
+        if let Some(ended) = self.kept.get_mut(&id)
             && ended
                 .record
                 .as_ref()
-                .is_some_and(|record| record.delivered == Some((view, self.page)))
+                .is_some_and(|current| Arc::ptr_eq(&current.kept, &record.kept))
         {
-            ended.seen = true;
-            release_record(id, ended.record.take());
+            ended.record = None;
+            ended.seen |= shown;
+        }
+        if shown {
             self.trim();
         }
-        true
     }
 }
 
@@ -269,6 +278,34 @@ fn release_record(id: SessionId, record: Option<RecoveryRecord>) {
 }
 
 impl SessionManager {
+    /// A visible pane confirms its recovery checkpoint. A failed durable
+    /// dismissal leaves the record unread, so the caller can retry.
+    pub async fn confirm_display(&self, id: SessionId, view: u32) -> Result<(), SessionError> {
+        if !lock(&self.ended).acknowledges(id) {
+            return self.acknowledge(id, view, 0);
+        }
+        self.dismiss_recovery(id, Some(view)).await
+    }
+
+    pub(super) async fn dismiss_recovery(
+        &self,
+        id: SessionId,
+        view: Option<u32>,
+    ) -> Result<(), SessionError> {
+        let record = lock(&self.ended).recovery(id, view);
+        if let Some(record) = record {
+            let kept = Arc::clone(&record.kept);
+            record
+                .runtime
+                .spawn_blocking(move || kept.forget_confirmed(id))
+                .await
+                .map_err(|error| SessionError::RecoveryRecord(error.to_string()))?
+                .map_err(SessionError::RecoveryRecord)?;
+            lock(&self.ended).dismissed(id, &record, view.is_some());
+        }
+        Ok(())
+    }
+
     /// Retains durable recovery evidence until a view receives it or closes.
     pub(crate) fn keep_ended_record(
         &self,

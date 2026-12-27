@@ -1212,6 +1212,11 @@ pub trait KeptShells: Send + Sync + 'static {
     /// The reason, for the log, when nobody can tell which there are.
     fn list(&self) -> Result<Vec<KeptSession>, String>;
 
+    /// The discovered sessions and whether absence from the list is conclusive.
+    fn listing(&self) -> Result<(Vec<KeptSession>, bool), String> {
+        self.list().map(|sessions| (sessions, true))
+    }
+
     /// Goes on with one: its note, the size of its screen and its stream.
     ///
     /// # Errors
@@ -1223,6 +1228,12 @@ pub trait KeptShells: Send + Sync + 'static {
 
     /// Drops what is left of one that is over and known to be.
     fn forget(&self, id: tauminus_domain::SessionId);
+
+    /// Dismisses a record only after durable cleanup has been confirmed.
+    fn forget_confirmed(&self, id: tauminus_domain::SessionId) -> Result<(), String> {
+        self.forget(id);
+        Ok(())
+    }
 
     /// The colours of the terminals from now on, also of those that run.
     fn set_looks(&self, looks: &crate::held::Looks);

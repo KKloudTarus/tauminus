@@ -397,17 +397,16 @@ pub(crate) async fn session_take_control(
 /// session's first view is 1; `session_attach` numbers the later ones.
 #[tauri::command]
 #[specta::specta]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Tauri injects State by value into command handlers"
-)]
-pub(crate) fn session_acknowledge(
+pub(crate) async fn session_acknowledge(
     sessions: State<'_, Arc<SessionManager>>,
     id: SessionHandle,
     view: u32,
     bytes: u32,
 ) -> Result<(), CommandError> {
     let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+    if bytes == 0 {
+        return Ok(sessions.confirm_display(id.into(), view).await?);
+    }
     Ok(sessions.acknowledge(id.into(), view, bytes)?)
 }
 
