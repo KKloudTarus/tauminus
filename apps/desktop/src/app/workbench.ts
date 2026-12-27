@@ -505,6 +505,12 @@ export class Workbench {
     });
   }
 
+  /** The question of a pane that holds the keyboard now. Showing another tab would take it away. */
+  paneQuestion(): Element | null {
+    if (typeof document === "undefined") return null;
+    return document.activeElement?.closest("[data-pane-id] dialog") ?? null;
+  }
+
   /**
    * Focuses the active pane, or the view over it such as the editor, now:
    * for a view already in the page, as the palette's before it runs a

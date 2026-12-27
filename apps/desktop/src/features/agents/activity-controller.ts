@@ -57,19 +57,29 @@ export class AgentActivityController {
     this.#app.setState({ ...this.#state });
   }
 
-  #pendingNotices: AgentKeyView[] = [];
+  /** The workspace's count of picks, and the pane question with the keyboard, at the last notice. */
+  #atNotice: { choices: number; question: Element | null } = { choices: 0, question: null };
 
+  /** A newer notice replaces one still waiting, as a newer pick does. */
   queueNotification(key: AgentKeyView): void {
-    if (this.#state.notificationTarget) this.#pendingNotices.push(key);
-    else this.#app.setState({ ...this.#state, notificationTarget: key });
+    const { choices } = this.#app.workspace;
+    this.#atNotice = { choices, question: this.#app.paneQuestion() };
+    this.#app.setState({ ...this.#state, notificationTarget: key });
   }
 
+  /**
+   * Takes the waiting notice off. False when it is not `expected`, or when it is stale: the person
+   * picked or typed something since, or a pane has asked a question that holds the keyboard.
+   */
   takeNotificationTarget(expected: AgentKeyView): boolean {
     if (this.#state.notificationTarget !== expected) return false;
     const { notificationTarget: _target, ...rest } = this.#state;
-    const next = this.#pendingNotices.shift();
-    this.#app.setState(next ? { ...rest, notificationTarget: next } : rest);
-    return true;
+    this.#app.setState(rest);
+    const question = this.#app.paneQuestion();
+    return (
+      this.#app.workspace.choices === this.#atNotice.choices &&
+      (question === null || question === this.#atNotice.question)
+    );
   }
 
   setNeedsInputOpen(open: boolean): void {

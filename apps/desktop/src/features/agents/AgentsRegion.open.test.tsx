@@ -8,7 +8,7 @@
 
 import "@/app/styles.css";
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
@@ -610,7 +610,7 @@ describe("opening an Agents row", () => {
     await waitFor(() => expect(app.workspace.activeTab?.id).toBe(tabId));
   });
 
-  it("opens the notified sessions one after the other", async () => {
+  it("opens the newer of two notified sessions", async () => {
     const { app, host, key: first, lifecycle } = await hostRow();
     const { tabId } = openWork(app, host.id, "review");
     const { key: second } = await agentIn(app, tabId);
@@ -2145,6 +2145,86 @@ describe("opening a row whose agent has no pane", () => {
   });
 });
 
+/** Lists no agent before the returned function runs, as a first list still on its way. */
+function holdFirstList(): () => void {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  const list = fakeAgents.list.bind(fakeAgents);
+  const spy = vi.spyOn(fakeAgents, "list").mockImplementation(async (onEvent) => {
+    await held;
+    return list(onEvent);
+  });
+  onTestFinished(() => spy.mockRestore());
+  return release;
+}
+
+/** The keyboard in the agent "work", with no agent listed yet. */
+async function beforeFirstList() {
+  const listAgents = holdFirstList();
+  const made = await paneless();
+  expect(made.app.tabs.openPlainAgent(startRequest, "review", "This computer").ok).toBe(true);
+  const review = await agentIn(made.app, made.app.workspace.activeTab!.id);
+  const work = await openedWork(made.app);
+  await page.getByRole("tab", { name: /^work/u }).click();
+  await focusIn(work.pane);
+  window.tauminusSentToHost = [];
+  return { ...made, listAgents, review, work };
+}
+
+describe("a notice that arrives before the first list of agents", () => {
+  it.each(["no pane", "a pane"] as const)(
+    "is dropped once the person typed, for an agent with %s",
+    async (where) => {
+      const { app, listAgents, backend, key, review, work, lifecycle, tabs } =
+        await beforeFirstList();
+      const count = tabs().length;
+      lifecycle.openAgentNotice(where === "no pane" ? key : review.key);
+      await userEvent.keyboard("x");
+      listAgents();
+      await settle();
+      await settle();
+      await userEvent.keyboard("y");
+      await waitFor(() =>
+        expect([...backend.written, ...window.tauminusSentToHost!]).toEqual(["x", "y"]),
+      );
+      expect(backend.written).toEqual([]);
+      expect(backend.attached).toEqual([]);
+      expect(tabs()).toHaveLength(count);
+      expect(app.workspace.activeTab?.id).toBe(work.tabId);
+      expect(app.getState().notificationTarget).toBeUndefined();
+    },
+  );
+
+  it("opens one that arrived after the typing, though an older one is stale", async () => {
+    const { listAgents, backend, key, review, lifecycle } = await beforeFirstList();
+    lifecycle.openAgentNotice(review.key);
+    await userEvent.keyboard("x");
+    lifecycle.openAgentNotice(key);
+    listAgents();
+    await waitFor(() => expect(backend.attached).toEqual(["session-1"]));
+  });
+
+  it("is dropped once a pane's question took the keyboard", async () => {
+    const listAgents = holdFirstList();
+    const { app, backend, key, lifecycle } = await paneless();
+    let ask!: () => void;
+    backend.asks = new Promise<void>((resolve) => (ask = resolve));
+    expect(app.workspace.split("row", { kind: "local", project: "home" }).ok).toBe(true);
+    const shown = app.workspace.activeTab?.id;
+    lifecycle.openAgentNotice(key);
+    ask();
+    const field = page.getByLabelText("Password");
+    await expect.element(field).toHaveFocus();
+    listAgents();
+    await settle();
+    await settle();
+    await userEvent.keyboard("z");
+    await expect.element(field).toHaveValue("z");
+    expect(app.workspace.activeTab?.id).toBe(shown);
+    expect(backend.attached).toEqual([]);
+  });
+});
+
 describe("what a session is called", () => {
   it("is its tab name, else its CLI, in the region, the palette and Needs input", async () => {
     const { app, agents } = await setup();
@@ -2398,7 +2478,7 @@ describe("a tab or pane picked while an agent is looked for", () => {
   });
 
   it.each(["the active pane", "another pane"] as const)(
-    "still opens the agent when %s asks a question by itself",
+    "leaves the keyboard in a question %s asked by itself",
     async (where) => {
       const { app, backend } = await paneless();
       let ask!: () => void;
@@ -2412,8 +2492,17 @@ describe("a tab or pane picked while an agent is looked for", () => {
       await waitFor(() => expect(backend.lists).toBe(1));
       ask();
       await focusIn(asking);
+      const field = page.getByLabelText("Password");
+      await expect.element(field).toHaveFocus();
+      const shown = app.workspace.activeTab?.id;
       release();
-      await waitFor(() => expect(backend.attached).toEqual(["session-1"]));
+      await settle();
+      await settle();
+      await userEvent.keyboard("z");
+      await expect.element(field).toHaveValue("z");
+      expect(app.workspace.activeTab?.id).toBe(shown);
+      expect(backend.written).toEqual([]);
+      expect(backend.attached).toEqual([]);
     },
   );
 });

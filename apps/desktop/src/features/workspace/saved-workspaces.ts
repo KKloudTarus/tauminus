@@ -1162,7 +1162,8 @@ export class SavedWorkspaces {
    * Shows the agent `key`, which no tab has, on the session it runs. Never
    * starts a process. False when it could not, with a toast that says why, or
    * silently when a newer pick, also of a tab or pane, or any input replaced it.
-   * While `mayFocus` is false the session shows without taking the keyboard.
+   * While `mayFocus` is false the session shows without taking the keyboard,
+   * and it does not show at all over a pane's question that has it.
    */
   reopenAgent(key: AgentKeyView, mayFocus: () => boolean = () => true): Promise<boolean> {
     // A request belongs to its layout: a pick after a switch does not join it.
@@ -1202,6 +1203,8 @@ export class SavedWorkspaces {
       return false;
     }
     if (!wanted()) return false;
+    // A pane asked since the pick and has the keyboard: another tab would get the keys meant for it.
+    if (!this.#mayFocus() && this.#app.paneQuestion()) return false;
     if (this.showAgent(key, this.#mayFocus)) return true;
     const id = agentKeyId(key);
     const own = list.filter((s) => s.agent && agentKeyId(s.agent.key) === id);
