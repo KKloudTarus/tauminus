@@ -1022,15 +1022,27 @@ pub enum ReadFailure {
     Identity,
 }
 
-/// Runs once when a verified process exits, on a thread of the adapter's.
+/// Runs once when a verified process exits, or when the wait for that breaks,
+/// on a thread of the adapter's.
 /// It must not block or take a lock: it only signals the observer without
 /// waiting, and the observer then applies the exit in its own task. Anything
 /// more can deadlock against [`ExitWatch`]'s drop. The signal is never lost,
-/// since the wait fires once and nothing polls an idle prompt: the callback
-/// sets its watch's own flag and wakes the observer (an atomic and a
-/// `Notify`), and the observer collects every set flag. A bounded queue
+/// since the wait ends once and nothing polls an idle prompt: the callback
+/// says how in its watch's own cell and wakes the observer (a `OnceLock` only
+/// it writes and a `Notify`), and the observer collects every set cell. A
+/// bounded queue
 /// whose `try_send` can fail is not enough.
-pub type ExitCallback = Box<dyn FnOnce() + Send + 'static>;
+pub type ExitCallback = Box<dyn FnOnce(WaitEnd) + Send + 'static>;
+
+/// How a registered exit wait ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WaitEnd {
+    /// The process exited. A verified end of the run.
+    Exited,
+    /// The system no longer tells: the process may live on. As
+    /// [`ExitWatchError::Failed`]: the run stays, marked stale.
+    Lost,
+}
 
 /// A registered exit wait. Dropping it unregisters the wait and returns only
 /// once no callback can run any more, a callback already running included
@@ -1077,8 +1089,9 @@ pub trait ForegroundProbe: Send + Sync + 'static {
     /// is ever older than the last one applied.
     fn read(&self, roots: &[ProbeRoot]) -> Vec<ForegroundRead>;
 
-    /// Calls `exited` once when `process` exits, from any thread, unless the
-    /// returned watch is dropped first. Registering for a process that is
+    /// Calls `exited` once, from any thread, when `process` exits or when the
+    /// wait can no longer tell ([`WaitEnd`]), unless the returned watch is
+    /// dropped first. Registering for a process that is
     /// already gone returns [`ExitWatchError::Gone`] and never calls `exited`.
     ///
     /// # Errors
@@ -4747,47 +4760,7 @@ pub trait FileCodec: Send + Sync + 'static {
     ) -> Result<Vec<u8>, String>;
 }
 
-/// Why the hook journal of a host could not be read (ADR 0037).
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum EventSourceError {
-    #[error("the host is not connected")]
-    NotConnected,
-    /// `journal.lock` stayed held on the host past its wait; a later try
-    /// can succeed.
-    #[error("the journal on the host is busy")]
-    Busy,
-    /// A journal file or folder is a link, another user's, or open to
-    /// others, or the helper is missing.
-    #[error("the journal on the host was refused: {0}")]
-    Refused(String),
-    #[error("the journal stream failed: {0}")]
-    Failed(String),
-}
-
-/// The bytes of a host's hook journal as `tauminus-guard journal` prints
-/// them: a start line, then the journal from the position asked for.
-pub trait JournalStream: Send + 'static {
-    /// The next bytes, `Ok(None)` once the stream ended (the link dropped).
-    /// The reader asks only when its channel has room, so a slow consumer
-    /// holds this stream back and never a hook on the host.
-    fn next(&mut self) -> BoxFuture<'_, Result<Option<Vec<u8>>, EventSourceError>>;
-}
-
-/// The hook journal of each host (ADR 0037, D47): one stream per host over
-/// one exec channel, from the reader's stored position.
-pub trait AgentEventSource: Send + Sync + 'static {
-    /// `from` is the stored position, `None` to read from the start.
-    fn open<'a>(
-        &'a self,
-        host: &'a HostRef,
-        from: Option<tauminus_domain::agent_journal::Position>,
-    ) -> BoxFuture<'a, Result<Box<dyn JournalStream>, EventSourceError>>;
-}
-
-/// Where the guard helper (`tauminus-guard`) is on a host, when the app
-/// knows. The helper writes the hook journal and streams it, so the launch
-/// plans a status hook and a journal reader starts only where this answers.
-/// What a look for the helper of a host found.
+/// What a look for the helper (`tauminus-guard`) of a host found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Located {
     /// The verified helper's absolute path.
@@ -4811,6 +4784,7 @@ pub enum Located {
     Unknown,
 }
 
+/// Where the guard helper is on a host, when the app knows.
 pub trait HelperLocator: Send + Sync + 'static {
     /// The absolute path of the helper on `host`, `None` when none is known to
     /// be installed there.
@@ -4835,62 +4809,6 @@ pub trait HelperLocator: Send + Sync + 'static {
     /// a home that runs nothing) must not lose to a verdict from before it. A
     /// look that began before the forget does not keep its verdict.
     fn forget(&self, _host: &HostRef) {}
-}
-
-/// What the journal reader passes on, in journal order, through a channel
-/// bounded at [`tauminus_domain::agent_journal::EVIDENCE_CAPACITY`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum JournalItem {
-    /// A named tool from a validated `PreToolUse` hook. Its host report is advisory.
-    ToolCall {
-        agent: tauminus_domain::agent_launch::LaunchToken,
-        name: String,
-        observed: std::time::Instant,
-        restart: u64,
-    },
-    /// A hook event of a watched agent, and the position after its line.
-    Evidence {
-        agent: tauminus_domain::agent_launch::LaunchToken,
-        evidence: Evidence,
-        position: tauminus_domain::agent_journal::Position,
-        /// How many verified restarts of the journal the reader had passed when
-        /// it decoded this line: a row that applied it is past those restarts.
-        restart: u64,
-    },
-    /// Numbers were skipped before this agent's next line: evidence was
-    /// lost. The session is stale, with the gap named, until that next line
-    /// arrives as the following [`JournalItem::Evidence`].
-    Gap {
-        agent: tauminus_domain::agent_launch::LaunchToken,
-        last: u64,
-        next: u64,
-    },
-    /// The journal is read again from the start: per-agent numbers may
-    /// restart, and the host's sessions are stale until their next event. `restart`
-    /// is the count of verified restarts this one made, which a row compares with
-    /// the restarts its applied lines were decoded after: a row whose lines
-    /// followed this restart is already past it.
-    Restarted { restart: u64 },
-    /// Every line since the stored position is read, and with it each
-    /// session's last state (4.6-R11): what follows is new.
-    CaughtUp {
-        position: tauminus_domain::agent_journal::Position,
-    },
-}
-
-/// What the journal reader passed for one launch before the launch was watched,
-/// kept in order and given to the row when it exists
-/// ([`crate::agents::AgentSessions::replay`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Replay {
-    /// A line, and how many restarts of the journal had been passed when it was
-    /// decoded.
-    Evidence(Evidence, u64),
-    /// The verified restart of the journal that is number `.0`: the numbers of
-    /// what followed are a new baseline.
-    Restarted(u64),
-    /// Events of this launch were dropped to a cap before this point.
-    Gap,
 }
 
 /// Why the runtime could not start or reach an agent session.

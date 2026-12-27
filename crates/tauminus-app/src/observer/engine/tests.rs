@@ -46,6 +46,8 @@ struct Sim {
     watches: HashMap<SessionId, (RunGeneration, ProcessIdentity)>,
     /// How many exit registrations still to fail, as an unavailable wait.
     failing_watches: usize,
+    /// A process that has ended: a registration for it finds it gone.
+    gone: Option<u32>,
     /// Reads made, by session and time.
     reads: Vec<(SessionId, u64)>,
     now: u64,
@@ -63,6 +65,7 @@ impl Sim {
             in_flight: Vec::new(),
             watches: HashMap::new(),
             failing_watches: 0,
+            gone: None,
             reads: Vec::new(),
             now: 0,
         }
@@ -91,18 +94,16 @@ impl Sim {
                     session,
                     generation,
                     process,
-                } if self.failing_watches > 0 => {
-                    self.failing_watches -= 1;
+                } if self.failing_watches > 0 || self.gone == Some(process.pid()) => {
+                    let error = if self.gone == Some(process.pid()) {
+                        ExitWatchError::Gone
+                    } else {
+                        self.failing_watches -= 1;
+                        ExitWatchError::Unavailable(Unavailable::AccessDenied)
+                    };
                     let (tracker, now) = (&mut self.tracker, self.now);
                     let more = self.hub.batch(|b| {
-                        tracker.watch_failed(
-                            b,
-                            session,
-                            generation,
-                            process,
-                            ExitWatchError::Unavailable(Unavailable::AccessDenied),
-                            now,
-                        )
+                        tracker.watch_failed(b, session, generation, process, error, now)
                     });
                     queue.extend(more);
                 }
@@ -1071,7 +1072,8 @@ fn another_process_in_front_of_a_stale_run_keeps_its_retries() {
     sim.exit(1, CLAUDE);
     assert_eq!(sim.hub.snapshot().rows, []);
 
-    // With another process on every read, the retries still end.
+    // With another process on every read, the retries still end. Each read
+    // asks for the wait again, and its failure counts as a retry too.
     let mut sim = Sim::new(Box::new(|_, at| match at {
         ..600 => agent("claude-code", CLAUDE),
         _ => ForegroundRead::OtherProcess,
@@ -1079,7 +1081,7 @@ fn another_process_in_front_of_a_stale_run_keeps_its_retries() {
     sim.failing_watches = usize::MAX;
     sim.attach(local(1), true);
     sim.run(40_000);
-    assert_eq!(reads_between(&sim, 520, 40_000), [770, 1780, 4790]);
+    assert_eq!(reads_between(&sim, 520, 40_000), [770, 1780, 3780]);
     assert_eq!(sim.shown(1), Some(("claude-code".into(), true)));
     assert_eq!(sim.tracker.next_due(), None);
 
@@ -1097,6 +1099,58 @@ fn another_process_in_front_of_a_stale_run_keeps_its_retries() {
     sim.run(6000);
     assert_eq!(reads_between(&sim, 3000, 6000), [3150, 3410, 4420]);
     assert_eq!(sim.shown(1), Some(("claude-code".into(), false)));
+}
+
+/// The last probe of a window finds another CLI where a run was: it is read
+/// once more, and bound.
+#[test]
+fn another_cli_on_the_last_probe_still_gets_its_second_read() {
+    let last = 20_000 + PROBES_MS[PROBES_MS.len() - 1];
+    let mut sim = Sim::new(Box::new(move |_, at| match at {
+        ..20_000 => agent("claude-code", CLAUDE),
+        _ if at < last - 100 => ForegroundRead::OtherProcess,
+        _ => agent("codex", CODEX),
+    }));
+    sim.failing_watches = usize::MAX;
+    sim.attach(local(1), true);
+    sim.run(20_000);
+    sim.evidence(1, Evidence::Submit);
+    sim.run(20_100);
+    sim.evidence(1, Evidence::ModeEdge { fresh: true });
+    sim.run(last - 100);
+    assert_eq!(sim.agent(1), Some("claude-code".into()));
+    sim.failing_watches = 0;
+    sim.run(30_000);
+    assert_eq!(sim.shown(1), Some(("codex".into(), false)));
+}
+
+/// A run with no exit wait ends unseen in a shell without marks, and the next
+/// CLI starts through a program of another name. The read that finds that
+/// program ends the old run and still looks for the new one.
+#[test]
+fn a_run_found_gone_leaves_the_window_to_the_next_cli() {
+    let mut sim = Sim::new(Box::new(|_, at| match at {
+        ..20_000 => agent("claude-code", CLAUDE),
+        20_000..20_400 => ForegroundRead::OtherProcess,
+        _ => agent("codex", CODEX),
+    }));
+    sim.failing_watches = usize::MAX;
+    sim.attach(local(1), true);
+    sim.run(20_000);
+    assert_eq!(sim.shown(1), Some(("claude-code".into(), true)));
+    assert_eq!(sim.tracker.next_due(), None);
+
+    sim.failing_watches = 0;
+    sim.gone = Some(CLAUDE);
+    sim.evidence(1, Evidence::Submit);
+    sim.run(20_100);
+    sim.evidence(1, Evidence::ModeEdge { fresh: true });
+    sim.run(20_300);
+    assert_eq!(sim.agent(1), None, "the old run is gone");
+    sim.run(30_000);
+    assert_eq!(sim.shown(1), Some(("codex".into(), false)));
+    assert_eq!(sim.watches[&sid(1)].1, identity(CODEX));
+    assert_eq!(sim.tracker.next_due(), None);
 }
 
 #[test]

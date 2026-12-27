@@ -1466,9 +1466,7 @@ it.each([
     .getByRole("listitem")
     .filter({ hasText: "Claude Code" });
   await row.getByText("Claude Code", { exact: true }).click();
-  await expect
-    .element(row.getByText(/hooks on a Windows host are not measured yet/iu))
-    .toBeVisible();
+  await expect.element(row.getByText(/Tauminus installs no status hook/iu)).toBeVisible();
   expect(row.getByText(/hook events/u).query()).toBeNull();
 });
 

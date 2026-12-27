@@ -314,8 +314,6 @@ pub struct Permits {
     pub update: Permit,
     /// Status or pre-tool hooks the launch adapter passes to it.
     pub hooks: Permit,
-    /// Mandatory approval settings for supervised (orchestrated) launches.
-    pub supervised: Permit,
 }
 
 /// Recognition only: every privilege off.
@@ -324,7 +322,6 @@ const DETECT_ONLY: Permits = Permits {
     install: Permit::NotSupported,
     update: Permit::NotSupported,
     hooks: Permit::NotSupported,
-    supervised: Permit::NotSupported,
 };
 
 /// An existing key space that names agents. Each keeps the keys already saved.
@@ -342,10 +339,10 @@ pub enum Key {
     /// A built-in screen rule set's `agent`: `claude-code`, `codex`.
     RuleSet,
     /// An [`AgentCli`] id, as workspace files, launch records, the local
-    /// launch policy's grants, agent tokens and supervised requests store
-    /// it: `claude-code`, `gemini-cli`. Settings ids are not in this space:
-    /// the saved launch arguments are keyed by [`Key::ProbeGroup`]. A custom
-    /// command has no product.
+    /// launch policy's grants and agent tokens store it: `claude-code`,
+    /// `gemini-cli`. Settings ids are not in this space: the saved launch
+    /// arguments are keyed by [`Key::ProbeGroup`]. A custom command has no
+    /// product.
     LaunchAdapter,
 }
 
@@ -710,11 +707,16 @@ static CATALOG: [Profile; 18] = [
             // The Linux packages' binary (`npm pack`; x64 2.1.355, ARM 2.1.358).
             native("node_modules/@anthropic-ai/claude-code-linux-x64/claude"),
             native("node_modules/@anthropic-ai/claude-code-linux-arm64/claude"),
+            // The macOS packages' binary (`npm pack`, 2.1.358).
+            native("node_modules/@anthropic-ai/claude-code-darwin-arm64/claude"),
+            native("node_modules/@anthropic-ai/claude-code-darwin-x64/claude"),
         ]),
         installs: &[
             vendor(Fact::Known(Channel::SelfUpdate)),
             npm("@anthropic-ai/claude-code"),
             cask("claude-code"),
+            // The same cask on the latest channel (2.1.358 beside 2.1.352).
+            cask("claude-code@latest"),
             winget("Anthropic.ClaudeCode"),
         ],
         platforms: ALL_THREE,
@@ -725,7 +727,6 @@ static CATALOG: [Profile; 18] = [
             install: Permit::NotSupported,
             update: Permit::Supported,
             hooks: Permit::Supported,
-            supervised: Permit::Supported,
         },
         keys: LegacyKeys {
             probe_group: Some("claude"),
@@ -768,6 +769,9 @@ static CATALOG: [Profile; 18] = [
             native(
                 "node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex",
             ),
+            // The macOS packages' binary (`npm pack`, 0.180.0).
+            native("node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex"),
+            native("node_modules/@openai/codex-darwin-x64/vendor/x86_64-apple-darwin/bin/codex"),
         ]),
         installs: &[vendor(Fact::Unknown), npm("@openai/codex"), cask("codex")],
         platforms: ALL_THREE,
@@ -778,7 +782,6 @@ static CATALOG: [Profile; 18] = [
             install: Permit::NotSupported,
             update: Permit::Supported,
             hooks: Permit::Supported,
-            supervised: Permit::Supported,
         },
         keys: LegacyKeys {
             probe_group: Some("codex"),
@@ -882,6 +885,9 @@ static CATALOG: [Profile; 18] = [
             native("node_modules/@opencode/cli/bin/opencode.exe"),
             node("node_modules/opencode-ai/bin/opencode"),
             native("node_modules/opencode-ai/bin/opencode.exe"),
+            // The install script's own folder on macOS and Linux
+            // (https://opencode.ai/install, `INSTALL_DIR`).
+            native(".opencode/bin/opencode"),
         ]),
         installs: &[
             vendor(Fact::Known(Channel::SelfUpdate)),
@@ -898,7 +904,6 @@ static CATALOG: [Profile; 18] = [
             install: Permit::NotSupported,
             update: Permit::Supported,
             hooks: Permit::NotSupported,
-            supervised: Permit::NotSupported,
         },
         keys: LegacyKeys {
             probe_group: Some("opencode"),
@@ -928,7 +933,6 @@ static CATALOG: [Profile; 18] = [
             install: Permit::NotSupported,
             update: Permit::Supported,
             hooks: Permit::NotSupported,
-            supervised: Permit::Supported,
         },
         keys: LegacyKeys {
             probe_group: Some("gemini"),
@@ -964,6 +968,9 @@ static CATALOG: [Profile; 18] = [
             launcher("AppData/Local/cursor-agent/agent.ps1"),
             // The release its launchers run, with the node.exe beside it.
             node("AppData/Local/cursor-agent/versions/{release}/index.js"),
+            // The same where its install script puts it (macOS, 2026-12-27).
+            // Linux refuses to name the program of its process.
+            node(".local/share/cursor-agent/versions/{release}/index.js"),
         ]),
         &[vendor(Fact::Unknown), cask("cursor-cli")],
         platforms(Os::Unknown, Os::Supported, Os::Supported),
@@ -986,6 +993,9 @@ static CATALOG: [Profile; 18] = [
             // And on Linux with glibc (1.0.129).
             native("node_modules/@github/copilot-linux-x64/copilot"),
             native("node_modules/@github/copilot-linux-arm64/copilot"),
+            // And on macOS (1.0.129).
+            native("node_modules/@github/copilot-darwin-arm64/copilot"),
+            native("node_modules/@github/copilot-darwin-x64/copilot"),
         ]),
         &[
             npm("@github/copilot"),
@@ -1131,9 +1141,12 @@ static CATALOG: [Profile; 18] = [
             // package has the same layout.
             native("node_modules/@cline/cli-linux-x64/bin/cline"),
             native("node_modules/@cline/cli-linux-arm64/bin/cline"),
-            // Where the script finds the copy its install step made, it starts
-            // that one (3.0.77).
+            // On macOS and Linux ARM the script starts the copy its install step
+            // made beside it (3.0.77), or the platform package's binary where npm
+            // made none.
             native("node_modules/cline/bin/.cline"),
+            native("node_modules/@cline/cli-darwin-arm64/bin/cline"),
+            native("node_modules/@cline/cli-darwin-x64/bin/cline"),
         ]),
         &[npm("cline")],
         platforms(Os::Unknown, Os::Unknown, Os::Unknown),

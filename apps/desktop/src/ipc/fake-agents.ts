@@ -56,11 +56,8 @@ function defaultCapabilities(family?: HostFamilyView): AgentCapabilitiesView[] {
       id: "claude-code",
       name: "Claude Code",
       launch: available,
-      status: family === "windows" ? "osc7501" : "hook",
-      statusNote:
-        family === "windows"
-          ? "hooks on a Windows host are not measured yet, so OSC 7501 and screen rules report"
-          : "hooks report on a POSIX host only, once the status hook is installed there; otherwise OSC 7501 and screen rules",
+      status: "osc7501",
+      statusNote: "Tauminus installs no status hook, so OSC 7501 and screen rules report",
       structured: available,
       resume: available,
       preToolHook: claudeHook,

@@ -161,9 +161,9 @@ pub enum Source {
 }
 
 /// The highest number a launch's first hook line may carry, and the most a
-/// later one may jump above the last accepted. `tauminus-guard status` numbers
-/// each launch from 1, one up per event (two after a lost lock wait, which marks
-/// the number it skipped), so the first line a reader sees of a launch is 1 or
+/// later one may jump above the last accepted. No hook reports since the
+/// helper's journal went away (#1169). It numbered each launch from 1, one up
+/// per event (two after a lost lock wait, which marks the number it skipped), so the first line a reader sees of a launch is 1 or
 /// 2, and a gap is the few events a lock timeout or a rotation lost. A line past
 /// these bounds is not the helper's counting: the launch key sits in the
 /// environment of the agent and of every program it starts, so any of them can

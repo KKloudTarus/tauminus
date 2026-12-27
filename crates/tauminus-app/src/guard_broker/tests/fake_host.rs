@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use tauminus_domain::agent_journal::{HELPER_FILE, HELPER_FOLDER};
+use tauminus_domain::agent_helper::{HELPER_FILE, HELPER_FOLDER};
 use tauminus_domain::{HostId, HostRef, OsFamily};
 use tokio::sync::Notify;
 

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tauminus_domain::agent_journal::HELPER_VERSION;
+use tauminus_domain::agent_helper::HELPER_VERSION;
 use tauminus_domain::hold::{HeldId, Launch, Nonce, Profile, Secret, StartFailure};
 use tauminus_domain::{
     Encoding, Endpoint, HostId, HostName, HostRef, IdentityId, OsFamily, SavedHost, SessionId,

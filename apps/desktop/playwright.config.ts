@@ -24,6 +24,9 @@ export default defineConfig({
     {
       name: "chromium",
       use: {
+        // Its user agent is a Windows one on every machine, so the app's shortcuts
+        // are the Windows ones: press "Control+…". A click and the editor go by
+        // the machine, where only "ControlOrMeta" adds to a selection on a Mac.
         ...devices["Desktop Chrome"],
         ...(listBench && process.env["TAUMINUS_LIST_PARITY"] === "1"
           ? { viewport: { width: 1440, height: 900 }, colorScheme: "light" as const }
