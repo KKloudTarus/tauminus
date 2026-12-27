@@ -60,6 +60,7 @@ mod transfer;
 pub mod tree;
 mod trigger;
 pub mod trzsz;
+pub mod windows_command;
 pub mod workspace;
 mod zmodem;
 

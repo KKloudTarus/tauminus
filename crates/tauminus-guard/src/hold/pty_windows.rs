@@ -21,6 +21,7 @@ use std::sync::{Mutex, PoisonError};
 
 use tauminus_domain::TerminalSize;
 use tauminus_domain::hold::{Launch, StartFailure};
+use tauminus_domain::windows_command;
 
 use super::account;
 use super::os::{self, Act, AsSource as _, Source, Stream};
@@ -58,42 +59,40 @@ pub(super) struct Ended {
     pub(super) signal: Option<i32>,
 }
 
-/// Quotes `arg` as the C runtime and most programs split a command line.
-fn quote(arg: &str, line: &mut String) {
-    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\x0b', '"']) {
-        line.push_str(arg);
-        return;
+/// The program to start for `argv` and its command line. Windows runs a
+/// batch file through cmd.exe, which reads the line by rules of its own, so
+/// one starts through the system's cmd.exe with a line quoted for it.
+fn launch_line(argv: &[String]) -> Result<(OsString, String), StartFailure> {
+    use std::path::Path;
+    let program = Path::new(&argv[0]);
+    // As Windows reads it: `x.cmd\.` and `x.cmd .` are `x.cmd`.
+    let full = program
+        .is_absolute()
+        .then(|| std::path::absolute(program).ok())
+        .flatten();
+    let named = full.as_deref().and_then(Path::to_str).unwrap_or(&argv[0]);
+    if !windows_command::is_batch(named) {
+        return Ok((OsString::from(&argv[0]), command_line(argv)));
     }
-    line.push('"');
-    let mut backslashes = 0;
-    for c in arg.chars() {
-        if c == '\\' {
-            backslashes += 1;
-            continue;
-        }
-        let doubled = if c == '"' {
-            2 * backslashes + 1
-        } else {
-            backslashes
-        };
-        line.extend(std::iter::repeat_n('\\', doubled));
-        line.push(c);
-        backslashes = 0;
-    }
-    line.extend(std::iter::repeat_n('\\', 2 * backslashes));
-    line.push('"');
+    // cmd.exe would look for a name it is given in the folder first.
+    let script = full
+        .as_deref()
+        .filter(|full| full.is_file())
+        .and_then(Path::to_str)
+        .ok_or(StartFailure::NotFound)?;
+    let line =
+        windows_command::batch_command_line(script, &argv[1..]).map_err(|_| StartFailure::Other)?;
+    Ok((
+        winsys::system_cmd()
+            .map_err(|_| StartFailure::Other)?
+            .into_os_string(),
+        line,
+    ))
 }
 
 /// The command line of `argv`, as the app's own terminal builds it.
 pub(super) fn command_line(argv: &[String]) -> String {
-    let mut line = String::new();
-    for (index, arg) in argv.iter().enumerate() {
-        if index > 0 {
-            line.push(' ');
-        }
-        quote(arg, &mut line);
-    }
-    line
+    windows_command::command_line(argv)
 }
 
 fn failure(error: &io::Error) -> StartFailure {
@@ -104,6 +103,38 @@ fn failure(error: &io::Error) -> StartFailure {
         Some(5) => StartFailure::PermissionDenied,
         Some(267) => StartFailure::Folder,
         _ => StartFailure::Other,
+    }
+}
+
+/// Whether `program` is cmd.exe, as it is for a batch file, and `cwd` a
+/// folder on another machine. cmd.exe would silently start in the Windows
+/// folder instead, and what it does to files there would happen elsewhere.
+fn cmd_in_unc(program: &std::ffi::OsStr, cwd: &std::path::Path) -> bool {
+    on_another_machine(cwd) && windows_command::is_cmd(&program.to_string_lossy())
+}
+
+/// Whether `path` is a folder on another machine, by its name alone.
+fn on_another_machine(path: &std::path::Path) -> bool {
+    use std::path::{Component, Prefix};
+    matches!(path.components().next(), Some(Component::Prefix(prefix))
+        if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..)))
+}
+
+/// How a launch of what `found` names fails for its folder `cwd`, if it
+/// does, with `is_dir` telling which folders are there. cmd.exe is refused a
+/// folder on another machine by its name alone, so such a folder is never
+/// reached for a launch refused there. A folder that is gone is told as
+/// such, whatever else failed, except one on another machine.
+fn folder_failure(
+    found: &Result<OsString, StartFailure>,
+    cwd: &std::path::Path,
+    is_dir: impl Fn(&std::path::Path) -> bool,
+) -> Option<StartFailure> {
+    match found {
+        Ok(program) if cmd_in_unc(program, cwd) => Some(StartFailure::Folder),
+        Ok(_) => (!is_dir(cwd)).then_some(StartFailure::Folder),
+        Err(failure) if on_another_machine(cwd) || is_dir(cwd) => Some(*failure),
+        Err(_) => Some(StartFailure::Folder),
     }
 }
 
@@ -118,9 +149,16 @@ impl Pty {
     ) -> Result<Self, StartFailure> {
         let other = |_| StartFailure::Other;
         let ready = account::ready(launch, std::env::vars_os()).ok_or(StartFailure::Other)?;
-        if !std::path::Path::new(&ready.cwd).is_dir() {
-            return Err(StartFailure::Folder);
+        let cwd = std::path::Path::new(&ready.cwd);
+        let found = launch_line(&ready.argv);
+        let program = found
+            .as_ref()
+            .map(|(program, _)| program.clone())
+            .map_err(|failure| *failure);
+        if let Some(failure) = folder_failure(&program, cwd, std::path::Path::is_dir) {
+            return Err(failure);
         }
+        let (program, line) = found?;
         let (console_in, input) = winsys::pipe().map_err(other)?;
         let (output, console_out) = winsys::pipe().map_err(other)?;
         let console = PseudoConsole::new(size.cols(), size.rows(), &console_in, &console_out)
@@ -130,8 +168,7 @@ impl Pty {
         let mut env = ready.env;
         env.retain(|(name, _)| !name.eq_ignore_ascii_case(SESSION));
         env.push((SESSION.into(), launch.session.to_string().into()));
-        let line = OsString::from(command_line(&ready.argv));
-        let program = OsString::from(&ready.argv[0]);
+        let line = OsString::from(line);
         let job = Job::new().map_err(other)?;
         // Ctrl+C would do nothing in the terminal if the app ignored it.
         winsys::hear_ctrl_c().map_err(other)?;
@@ -335,6 +372,56 @@ pub(super) fn child(_args: &[OsString]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// cmd.exe is refused a folder on another machine without that folder
+    /// being looked at; another program there is checked as anywhere. A
+    /// folder that is gone is told before what else failed, but a folder on
+    /// another machine is not looked at for that.
+    #[test]
+    fn a_folder_on_another_machine_is_refused_without_reaching_it() {
+        use std::cell::Cell;
+        use std::path::Path;
+        let system = std::env::var("SystemRoot").unwrap();
+        let cmd = OsString::from(format!(r"{system}\System32\CMD.EXE"));
+        let pwsh = OsString::from(r"C:\Program Files\PowerShell\7\pwsh.exe");
+        let looked = Cell::new(0);
+        let there = |is: bool| {
+            let looked = &looked;
+            move |_: &Path| {
+                looked.set(looked.get() + 1);
+                is
+            }
+        };
+        for unc in [r"\\server\share\project", r"\\?\UNC\server\share\project"] {
+            let unc = Path::new(unc);
+            looked.set(0);
+            assert_eq!(
+                folder_failure(&Ok(cmd.clone()), unc, there(true)),
+                Some(StartFailure::Folder)
+            );
+            assert_eq!(
+                folder_failure(&Err(StartFailure::NotFound), unc, there(false)),
+                Some(StartFailure::NotFound)
+            );
+            assert_eq!(looked.get(), 0, "{unc:?}");
+            assert_eq!(folder_failure(&Ok(pwsh.clone()), unc, there(true)), None);
+            assert_eq!(looked.get(), 1);
+        }
+        let local = Path::new(r"C:\project");
+        assert_eq!(folder_failure(&Ok(cmd.clone()), local, there(true)), None);
+        assert_eq!(
+            folder_failure(&Ok(cmd), local, there(false)),
+            Some(StartFailure::Folder)
+        );
+        assert_eq!(
+            folder_failure(&Err(StartFailure::NotFound), local, there(false)),
+            Some(StartFailure::Folder)
+        );
+        assert_eq!(
+            folder_failure(&Err(StartFailure::NotFound), local, there(true)),
+            Some(StartFailure::NotFound)
+        );
+    }
 
     #[test]
     fn a_command_line_splits_back_into_its_arguments() {

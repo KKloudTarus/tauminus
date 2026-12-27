@@ -701,6 +701,153 @@ fn ctrl_c_goes_before_what_was_typed() {
     client.until("after");
 }
 
+/// What a batch file is given, and what it sees.
+const BATCH_ARGS: &[&str] = &[
+    "plain",
+    "a b",
+    r#"x" & echo pwned>pwned.txt & ""#,
+    "100%",
+    "%PATH%",
+    "a&b|c<d>e^f",
+    "bang!",
+    "",
+    "--flag=1",
+];
+const BATCH_SEEN: &str = r#"[plain "a b" "x"" & echo pwned>pwned.txt & """ "100%" "%PATH%" "a&b|c<d>e^f" "bang!" "" "--flag=1"]"#;
+
+#[test]
+fn a_batch_file_gets_its_arguments_as_they_are() {
+    let place = Place::new();
+    // cmd.exe would read `%TEMP%` in the script's own path too.
+    let script = place.root.join("show %TEMP% args.cmd");
+    std::fs::write(&script, "@echo off\r\n>\"%~dp0seen.txt\" echo [%*]\r\n").unwrap();
+    let script = script.to_str().unwrap();
+    let seen = place.root.join("seen.txt");
+    // Windows reads `x.cmd\.` as `x.cmd`, and runs it as one.
+    for program in [script.to_owned(), format!(r"{script}\.")] {
+        let mut argv = vec![program.as_str()];
+        argv.extend(BATCH_ARGS);
+        let held = place.start(&place.launch(&argv)).unwrap();
+        let (mut client, attached) = held.attach();
+        assert_eq!(attached.failure, None);
+        assert_eq!(client.exit().code, Some(0));
+        client.send(&Frame::ExitAck);
+        client.closed();
+        clean(&place, &held);
+        assert_eq!(
+            std::fs::read_to_string(&seen).unwrap().trim_end(),
+            BATCH_SEEN
+        );
+        std::fs::remove_file(&seen).unwrap();
+        assert!(
+            !place.root.join("pwned.txt").exists(),
+            "a second command ran"
+        );
+    }
+
+    // A bare name found on the `PATH` by `PATHEXT` is a batch file too, and
+    // a variable's name in an argument stays a name.
+    // The script for other shells beside it, as npm writes, is not what
+    // runs, and an empty extension in an earlier folder ends nothing.
+    let (first, bin) = (place.root.join("first"), place.root.join("bin"));
+    std::fs::create_dir(&first).unwrap();
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::write(bin.join("sample"), "#!/bin/sh\necho wrong\n").unwrap();
+    std::fs::write(
+        bin.join("sample.cmd"),
+        "@echo off\r\n>\"%~dp0seen.txt\" echo [%*]\r\n",
+    )
+    .unwrap();
+    let mut launch = place.launch(&["sample", "%TAUMINUS_SAMPLE%", BATCH_ARGS[2]]);
+    let system = std::env::var("SystemRoot").unwrap();
+    let path = format!(
+        r"{};{};{system}\System32",
+        first.to_str().unwrap(),
+        bin.to_str().unwrap()
+    );
+    launch.env.retain(|(name, _)| {
+        !name.eq_ignore_ascii_case(b"PATH") && !name.eq_ignore_ascii_case(b"PATHEXT")
+    });
+    launch.env.push((b"PATH".to_vec(), path.into_bytes()));
+    launch
+        .env
+        .push((b"PATHEXT".to_vec(), b".COM;.EXE;.CMD;".to_vec()));
+    launch
+        .env
+        .push((b"TAUMINUS_SAMPLE".to_vec(), b"blue".to_vec()));
+    let held = place.start(&launch).unwrap();
+    let (mut client, attached) = held.attach();
+    assert_eq!(attached.failure, None);
+    assert_eq!(client.exit().code, Some(0));
+    client.send(&Frame::ExitAck);
+    client.closed();
+    clean(&place, &held);
+    assert_eq!(
+        std::fs::read_to_string(bin.join("seen.txt"))
+            .unwrap()
+            .trim_end(),
+        r#"["%TAUMINUS_SAMPLE%" "x"" & echo pwned>pwned.txt & """]"#
+    );
+    assert!(!bin.join("pwned.txt").exists() && !place.root.join("pwned.txt").exists());
+
+    // cmd.exe would end the command at a line break, and would find a bare
+    // name in the launch's folder first.
+    std::fs::write(place.root.join("here.cmd"), "@echo pwned>pwned.txt\r\n").unwrap();
+    let cases = [
+        (vec![script, "one\ntwo"], StartFailure::Other),
+        (vec!["here.cmd"], StartFailure::NotFound),
+    ];
+    for (argv, failure) in cases {
+        let held = place.start(&place.launch(&argv)).unwrap();
+        let (mut client, attached) = held.attach();
+        assert_eq!(attached.failure, Some(failure));
+        client.send(&Frame::ExitAck);
+        client.closed();
+        clean(&place, &held);
+    }
+    assert!(!place.root.join("pwned.txt").exists());
+}
+
+/// A batch file named from the root of the drive, or found in a `PATH`
+/// folder named so, is on the drive of the launch's folder.
+#[test]
+fn a_batch_file_from_the_root_of_the_drive_runs() {
+    let place = Place::new();
+    let tools = place.root.join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    std::fs::write(
+        tools.join("sample.bat"),
+        "@echo off\r\n>\"%~dp0seen.txt\" echo [%*]\r\n",
+    )
+    .unwrap();
+    let full = tools.to_str().unwrap();
+    // The same folder without its drive: `\Users\...\tools`.
+    let rooted = &full[2..];
+    let system = std::env::var("SystemRoot").unwrap();
+    let named = format!(r"{rooted}\sample.bat");
+    let mut by_path = place.launch(&["sample", "plain"]);
+    by_path.env.retain(|(name, _)| {
+        !name.eq_ignore_ascii_case(b"PATH") && !name.eq_ignore_ascii_case(b"PATHEXT")
+    });
+    by_path.env.push((
+        b"PATH".to_vec(),
+        format!(r"{rooted};{system}\System32").into_bytes(),
+    ));
+    by_path.env.push((b"PATHEXT".to_vec(), b".BAT".to_vec()));
+    for launch in [place.launch(&[&named, "plain"]), by_path] {
+        let held = place.start(&launch).unwrap();
+        let (mut client, attached) = held.attach();
+        assert_eq!(attached.failure, None);
+        assert_eq!(client.exit().code, Some(0));
+        client.send(&Frame::ExitAck);
+        client.closed();
+        clean(&place, &held);
+        let seen = std::fs::read_to_string(tools.join("seen.txt")).unwrap();
+        assert_eq!(seen.trim_end(), "[plain]");
+        std::fs::remove_file(tools.join("seen.txt")).unwrap();
+    }
+}
+
 /// What one held shell costs, with its console host: run by hand with a
 /// release build, `TAUMINUS_HOLDER` naming its `tauminus-guard.exe`.
 #[test]
@@ -775,6 +922,56 @@ fn a_watcher_changes_nothing() {
     }
     assert!(!owner.sees("evil"));
     assert_eq!(place.state(&held).unwrap(), "running");
+}
+
+/// cmd.exe, which runs a batch file however its name is spelled, does not
+/// start in a folder on another machine: it would start in the Windows
+/// folder instead. From the same folder by its local name it runs. The
+/// folder is this machine's own, through its administrative share; the
+/// rule itself is tested in `pty_windows` without one.
+#[test]
+#[ignore = "needs this machine's administrative share; CI runs it on Windows"]
+fn cmd_does_not_start_in_a_folder_on_another_machine() {
+    let place = Place::new();
+    let script = place.root.join("sample.cmd");
+    std::fs::write(&script, "@echo here>\"%~dp0here.txt\"\r\n").unwrap();
+    let script = script.to_str().unwrap().to_owned();
+    let system = std::env::var("SystemRoot").unwrap();
+    let cmd = format!(r"{system}\System32\cmd.exe");
+    let root = place.root.to_str().unwrap();
+    let (drive, rest) = root.split_once(":\\").unwrap();
+    let shares = [
+        format!(r"\\localhost\{drive}$\{rest}"),
+        format!(r"\\?\UNC\localhost\{drive}$\{rest}"),
+    ];
+    for folder in &shares {
+        assert!(std::path::Path::new(folder).is_dir(), "{folder}");
+        for program in [&script, &format!(r"{script}\."), &cmd] {
+            let mut launch = place.launch(&[program.as_str(), "/d", "/c", "echo x"]);
+            launch.cwd = folder.as_bytes().to_vec();
+            let held = place.start(&launch).unwrap();
+            let (mut client, attached) = held.attach();
+            assert_eq!(
+                attached.failure,
+                Some(StartFailure::Folder),
+                "{program} in {folder}"
+            );
+            client.send(&Frame::ExitAck);
+            client.closed();
+            clean(&place, &held);
+        }
+    }
+    assert!(!place.root.join("here.txt").exists());
+    let held = place
+        .start(&place.launch(&[&format!(r"{script}\.")]))
+        .unwrap();
+    let (mut client, attached) = held.attach();
+    assert_eq!(attached.failure, None);
+    assert_eq!(client.exit().code, Some(0));
+    client.send(&Frame::ExitAck);
+    client.closed();
+    clean(&place, &held);
+    assert!(place.root.join("here.txt").exists());
 }
 
 /// A launch given twice starts its program once, also after its holder died.
