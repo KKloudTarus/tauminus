@@ -47,7 +47,7 @@ async fn commands_run_with_the_path_of_the_login_shell() {
     );
     program(&shell, &text);
 
-    read_path_of(shell, [Duration::from_secs(120); 2]);
+    let _shell = read_path_of(shell, [Duration::from_secs(120); 2]);
     // One that is cancelled does not wait for the shell.
     let (_cancel, cancelled) = tokio::sync::watch::channel(true);
     let request = ExecRequest::new(vec!["tauminus-demo-cli".into()]);

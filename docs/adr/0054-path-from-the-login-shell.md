@@ -38,8 +38,9 @@ up with. Any other `PATH` was chosen by someone and stays.
   command runs in.
 - **Who gets it:** agents started from the New tab menu, and the commands the app
   runs on This computer: the scan for agent CLIs, Git, worktree setup, an SSH
-  `ProxyCommand` or `Match exec`, settings sync. The first of these wait until the
-  reading is over. The window does not, and neither does a terminal, which starts
+  `ProxyCommand` or `Match exec`, settings sync. So do the search for a Mosh
+  client and for the `node` that a YOLO grant names. The first of these wait until
+  the reading is over. The window does not, and neither does a terminal, which starts
   the login shell itself.
 - **Who does not:** the launchers of the install path, which use absolute paths
   ([ADR 0043](0043-host-installs.md)), and any command that sets or removes
@@ -50,6 +51,7 @@ setting a variable while other threads read it is undefined behaviour on Unix.
 
 A saved scan that found no agent CLI may come from a start that did not know the
 `PATH`. So the first New tab of a window scans once more when nothing was found.
+After that it shows what the last scan saved, also when that is nothing.
 
 ## Consequences
 
@@ -62,7 +64,9 @@ A saved scan that found no agent CLI may come from a start that did not know the
   Finder. What they do in every terminal they also do here, without a terminal.
 - With slow files the first scan, Git status or agent start after opening the app
   waits for them, thirteen seconds at most.
-- Quitting the app while files hang leaves that shell running.
+- Quitting or restarting the app while the files hang takes about half a second
+  longer: the shell and what it started are ended first. An app that is killed or
+  crashes leaves them running until they end by themselves.
 - Folders added while the app runs count after its next start.
 - Other variables, such as an API key set in `.zshrc`, do not reach an agent
   started from the menu. They do in a terminal.

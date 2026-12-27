@@ -103,26 +103,37 @@ export function commandName(path: string): string {
   return (path.split(/[\\/]/u).pop() ?? path).replace(/\.(exe|cmd|bat|ps1)$/iu, "");
 }
 
-/** The scan that New tab started in this window, for every menu that opens meanwhile. */
+/** The scan that New tab started in this window, while it runs. */
 const scans = new WeakMap<PreflightClient, Promise<InventoryView>>();
+/** Where New tab needs no scan of its own: one ended well, or CLIs were saved. */
+const scanned = new WeakSet<PreflightClient>();
 
 /**
- * The agent CLIs of This computer. New tab looks for them itself when the saved
- * scan has none, once per window: that scan can be from before an install, or from
+ * The agent CLIs of This computer. New tab looks for them itself when the first
+ * saved scan it reads has none, once per window: that scan can be from before an install, or from
  * a start that did not know the user's `PATH`.
  */
 async function localAgents(preflight: PreflightClient): Promise<InventoryView> {
+  const over = scanned.has(preflight);
   const saved = await preflight.get(null);
   const known = saved.probes.some(
     (probe) => probe.status !== "notFound" && agentTools.some(([group]) => probe.group === group),
   );
-  if (known) return saved;
+  if (known) scanned.add(preflight);
+  if (known || over) return saved;
+  // Another menu's scan ended since: `saved` can be from before it.
+  if (scanned.has(preflight)) return preflight.get(null);
   let scan = scans.get(preflight);
   if (!scan) {
     scan = preflight.run(null);
     scans.set(preflight, scan);
-    // The next menu tries again.
-    scan.catch(() => scans.delete(preflight));
+    void scan
+      .then(
+        () => scanned.add(preflight),
+        // The next menu tries again.
+        () => undefined,
+      )
+      .finally(() => scans.delete(preflight));
   }
   return scan;
 }

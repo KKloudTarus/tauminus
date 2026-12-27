@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 use std::os::unix::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use nix::sys::signal::{Signal, kill, killpg};
@@ -16,6 +17,7 @@ use nix::unistd::Pid;
 use tauminus_app::search_path;
 use tokio::io::AsyncReadExt as _;
 use tokio::process::{Child, Command};
+use tokio::sync::watch;
 use tracing::{debug, warn};
 
 /// What macOS gives an app opened from Finder, the Dock or Launchpad.
@@ -31,19 +33,41 @@ const LONGEST: u64 = 256 * 1024;
 /// How long a shell that is done or was told to end may take for it.
 const ENDING: Duration = Duration::from_secs(1);
 
+/// The login shell while it is asked for its `PATH`. The app keeps this as long
+/// as it runs. Dropping it ends a shell that has not answered yet, with all it
+/// started, and returns once that is over.
+#[derive(Debug)]
+#[must_use = "dropping it ends the shell"]
+pub struct LoginShell {
+    stop: watch::Sender<bool>,
+    /// Closed when nothing is left to end.
+    over: Mutex<mpsc::Receiver<()>>,
+}
+
+impl Drop for LoginShell {
+    fn drop(&mut self) {
+        self.stop.send_replace(true);
+        let over = self.over.get_mut().unwrap_or_else(PoisonError::into_inner);
+        // Longer than ending it takes, for a shell that does not even start.
+        let _ = over.recv_timeout(2 * ENDING);
+    }
+}
+
 /// Reads the login shell's `PATH` in the background when the app was opened
 /// from Finder. Call it once, before anything runs a command.
-pub fn read_login_path() {
-    if cfg!(target_os = "macos") && from_finder(std::env::var_os("PATH").as_deref()) {
-        read_path_of(crate::shells::default_program(), LIMITS);
-    }
+pub fn read_login_path() -> Option<LoginShell> {
+    (cfg!(target_os = "macos") && from_finder(std::env::var_os("PATH").as_deref()))
+        .then(|| read_path_of(crate::shells::default_program(), LIMITS))
 }
 
 /// Reads the `PATH` of `shell` in the background, with a time limit for each
 /// of the two ways to ask it. Commands on This computer wait for the result.
-pub fn read_path_of(shell: PathBuf, limits: [Duration; 2]) {
+pub fn read_path_of(shell: PathBuf, limits: [Duration; 2]) -> LoginShell {
     let reading = search_path::begin(limits.iter().sum::<Duration>() + ENDING);
+    let (stop, mut stopping) = watch::channel(false);
+    let (running, over) = mpsc::channel::<()>();
     let read = move || {
+        let _running = running;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build();
@@ -53,7 +77,13 @@ pub fn read_path_of(shell: PathBuf, limits: [Duration; 2]) {
         };
         runtime.block_on(async {
             for (interactive, limit) in [true, false].into_iter().zip(limits) {
-                let asked = ask(command(&shell, interactive), tokio::time::sleep(limit)).await;
+                let asked = {
+                    let limit = tokio::time::timeout(limit, stopped(&mut stopping));
+                    ask(command(&shell, interactive), async { _ = limit.await }).await
+                };
+                if *stopping.borrow() {
+                    return;
+                }
                 let Some((path, mut shell)) = asked else {
                     debug!(interactive, "the login shell gave no PATH");
                     continue;
@@ -64,7 +94,10 @@ pub fn read_path_of(shell: PathBuf, limits: [Duration; 2]) {
                 reading.found(path);
                 // Ended with this thread otherwise, in the middle of its files
                 // for the end of a session.
-                let _ = tokio::time::timeout(ENDING, shell.wait()).await;
+                tokio::select! {
+                    _ = tokio::time::timeout(ENDING, shell.wait()) => (),
+                    () = stopped(&mut stopping) => (),
+                }
                 return;
             }
             warn!("no PATH from the login shell: programs only it knows are not found");
@@ -74,6 +107,15 @@ pub fn read_path_of(shell: PathBuf, limits: [Duration; 2]) {
     if let Err(error) = thread.spawn(read) {
         warn!(%error, "could not read the login shell's PATH");
     }
+    LoginShell {
+        stop,
+        over: Mutex::new(over),
+    }
+}
+
+/// Ends when the app wants the shell to.
+async fn stopped(stopping: &mut watch::Receiver<bool>) {
+    let _ = stopping.wait_for(|stop| *stop).await;
 }
 
 fn from_finder(path: Option<&OsStr>) -> bool {
@@ -169,7 +211,7 @@ async fn ask(mut shell: Command, limit: impl Future<Output = ()>) -> Option<(OsS
         let _ = killpg(group, Signal::SIGTERM);
         tokio::time::sleep(ENDING / 2).await;
         let _ = killpg(group, Signal::SIGKILL);
-        let _ = tokio::time::timeout(ENDING / 2, child.wait()).await;
+        let _ = tokio::time::timeout(ENDING, child.wait()).await;
     }
     None
 }

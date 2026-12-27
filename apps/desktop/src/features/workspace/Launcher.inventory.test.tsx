@@ -102,7 +102,17 @@ it.each(["This computer", "web"])(
   },
 );
 
-it("looks once more on This computer when the saved scan found no CLI", async () => {
+/** A promise and what ends it. */
+function pending<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+/** This computer with and without agent CLIs, and New tab over it. */
+async function newTab() {
   const preflight = new FakeInventory();
   const found = await preflight.run(null);
   const none = structuredClone(found);
@@ -112,15 +122,6 @@ it("looks once more on This computer when the saved scan found no CLI", async ()
       probe.data = [];
     }
   }
-  vi.spyOn(preflight, "get").mockResolvedValue(none);
-  let finish!: () => void;
-  const scan = new Promise<typeof found>((resolve) => {
-    finish = () => resolve(found);
-  });
-  const run = vi
-    .spyOn(preflight, "run")
-    .mockRejectedValueOnce(new Error("busy"))
-    .mockReturnValueOnce(scan);
   const shell = new Workbench({
     sessions: fakeSessions,
     hosts: fakeHosts(),
@@ -144,6 +145,26 @@ it("looks once more on This computer when the saved scan found no CLI", async ()
         }}
       />,
     );
+  type Menu = Awaited<ReturnType<typeof open>>;
+  const lists = (menu: Menu) =>
+    expect.element(menu.getByRole("menuitem", { name: /^Codex/u })).toBeVisible();
+  const listsNone = async (menu: Menu) => {
+    const settings = menu.getByRole("menuitem", { name: /^Agent CLI settings/u });
+    await expect.element(settings).toBeVisible();
+    const agents = menu.getByRole("menuitem", { name: /^(Codex|OpenCode)/u });
+    await expect.element(agents).not.toBeInTheDocument();
+  };
+  return { preflight, found, none, shell, open, lists, listsNone };
+}
+
+it("looks once more on This computer when the saved scan found no CLI", async () => {
+  const { preflight, found, none, shell, open, lists, listsNone } = await newTab();
+  const get = vi.spyOn(preflight, "get").mockResolvedValue(none);
+  const scan = pending<typeof found>();
+  const run = vi
+    .spyOn(preflight, "run")
+    .mockRejectedValueOnce(new Error("busy"))
+    .mockReturnValueOnce(scan.promise);
   try {
     const failed = await open();
     await expect.element(failed.getByText("Check failed", { exact: true })).toBeVisible();
@@ -153,12 +174,56 @@ it("looks once more on This computer when the saved scan found no CLI", async ()
     await expect.poll(() => run.mock.calls.length).toBe(2);
     await closed.unmount();
     const waiting = await open();
-    finish();
-    await expect.element(waiting.getByRole("menuitem", { name: /^Codex/u })).toBeVisible();
+    get.mockResolvedValue(found);
+    scan.resolve(found);
+    await lists(waiting);
     await waiting.unmount();
     const later = await open();
-    await expect.element(later.getByRole("menuitem", { name: /^Codex/u })).toBeVisible();
+    await lists(later);
+    await later.unmount();
+    // Removed since, and Settings scanned again: that is what counts now.
+    get.mockResolvedValue(none);
+    await listsNone(await open());
     expect(run).toHaveBeenCalledTimes(2);
+  } finally {
+    shell.dispose();
+  }
+});
+
+it("does not look again for a CLI that a newer scan in Settings no longer found", async () => {
+  const { preflight, found, none, shell, open, lists, listsNone } = await newTab();
+  const get = vi.spyOn(preflight, "get").mockResolvedValue(found);
+  const run = vi.spyOn(preflight, "run");
+  try {
+    const first = await open();
+    await lists(first);
+    await first.unmount();
+    get.mockResolvedValue(none);
+    await listsNone(await open());
+    expect(run).not.toHaveBeenCalled();
+  } finally {
+    shell.dispose();
+  }
+});
+
+it("reads the saved scan again when one ended while it was read", async () => {
+  const { preflight, found, none, shell, open, lists } = await newTab();
+  const get = vi.spyOn(preflight, "get").mockResolvedValue(none);
+  const scan = pending<typeof found>();
+  const run = vi.spyOn(preflight, "run").mockReturnValue(scan.promise);
+  try {
+    const closed = await open();
+    await expect.poll(() => run.mock.calls.length).toBe(1);
+    await closed.unmount();
+    const old = pending<typeof none>();
+    get.mockReturnValueOnce(old.promise).mockResolvedValue(found);
+    const menu = await open();
+    await expect.poll(() => get.mock.calls.length).toBe(2);
+    scan.resolve(found);
+    await scan.promise;
+    old.resolve(none);
+    await lists(menu);
+    expect(run).toHaveBeenCalledTimes(1);
   } finally {
     shell.dispose();
   }

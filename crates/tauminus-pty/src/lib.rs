@@ -36,7 +36,7 @@ mod local_host;
 #[cfg(unix)]
 mod login_path;
 #[cfg(unix)]
-pub use login_path::{read_login_path, read_path_of};
+pub use login_path::{LoginShell, read_login_path, read_path_of};
 mod process;
 pub mod share_links;
 mod shells;
