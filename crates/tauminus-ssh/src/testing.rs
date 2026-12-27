@@ -16,20 +16,20 @@ type Hook = Box<dyn FnMut() + Send>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Step {
-    /// A file replacement is recorded as published and is about to delete the
-    /// file it moved aside.
-    RemoveOriginal,
+    /// The new file is in place of another one, which is still aside and is
+    /// about to be deleted or, when the user chose to replace it, left there.
+    EndSwap,
 }
 
 static HOOKS: Mutex<Option<HashMap<(Step, String), Hook>>> = Mutex::new(None);
 
-/// Runs `hook` each time a replacement of the file at `path` is recorded as
-/// published and is about to delete the original, until the guard is dropped.
+/// Runs `hook` each time a new file is in place at `path` and the one it
+/// replaced is about to be deleted or left aside, until the guard is dropped.
 /// It runs on the async task, so it must be quick and must not block on the
 /// server the file is on.
 #[must_use = "the hook is removed when the guard is dropped"]
-pub fn before_original_removed(path: &str, hook: impl FnMut() + Send + 'static) -> HookGuard {
-    register(Step::RemoveOriginal, path, hook)
+pub fn before_swap_ends(path: &str, hook: impl FnMut() + Send + 'static) -> HookGuard {
+    register(Step::EndSwap, path, hook)
 }
 
 fn register(step: Step, path: &str, hook: impl FnMut() + Send + 'static) -> HookGuard {

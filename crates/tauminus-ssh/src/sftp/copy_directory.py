@@ -3,7 +3,6 @@
 """Prepare and publish a directory copy on the current SSH account's filesystem."""
 import ctypes
 import errno
-import fcntl
 import hashlib
 import os
 import secrets
@@ -11,7 +10,7 @@ import signal
 import stat
 import sys
 import time
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack
 
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
@@ -235,11 +234,8 @@ def discard_empty(stack, work, receipt):
 
 # The caller has moved this file aside, so its name is missing until the reply. It
 # waits as long as there is progress. Nobody reads that any more once it has gone,
-# and then the next line ends this.
-#
-# SOLE: until the reply nobody had the file open for writing, also not in a mapping,
-# whose writes need not show in the times of the file. OPEN: nobody can tell that.
-# Neither says who opens it later, which its new name allows as the old one did.
+# and then the next line ends this. A program can still write to the file afterwards,
+# also through a mapping, whose writes need not show in the times of the file.
 def digest(stack, parent, name):
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent)
     stack.callback(os.close, fd)
@@ -249,7 +245,6 @@ def digest(stack, parent, name):
     before = os.fstat(fd)
     if not stat.S_ISREG(before.st_mode):
         return "CHANGED"
-    sole = lease(fd)
     contents = hashlib.sha256()
     left = before.st_size
     said = time.monotonic()
@@ -264,33 +259,7 @@ def digest(stack, parent, name):
             said = time.monotonic()
     if version(os.stat(name, dir_fd=parent, follow_symlinks=False)) != version(before):
         return "CHANGED"
-    sole = sole and fcntl.fcntl(fd, fcntl.F_GETLEASE) == fcntl.F_RDLCK
-    return "DIGEST " + contents.hexdigest() + (" SOLE" if sole else " OPEN")
-
-# On these a mapping counts as a writer also after its file was closed. On overlayfs,
-# the root of most containers, it does not. The others were not tried.
-TELL_OF_MAPPINGS = (b"btrfs", b"ext4", b"tmpfs", b"xfs")
-
-def filesystem(fd):
-    with open("/proc/self/fdinfo/%d" % fd, "rb") as lines:
-        mount = dict(line.split()[:2] for line in lines)[b"mnt_id:"]
-    with open("/proc/self/mountinfo", "rb") as lines:
-        return {line.split()[0]: line.split(b" - ", 1)[1].split()[0] for line in lines}[mount]
-
-# Linux gives one to the owner of a file that nobody has open for writing. Whoever
-# wants to write then waits for the end of the lease, so that comes at once.
-def lease(fd):
-    def give_up(*_):
-        with suppress(OSError):
-            fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_UNLCK)
-    signal.signal(signal.SIGIO, give_up)
-    try:
-        if filesystem(fd) not in TELL_OF_MAPPINGS:
-            return False
-        fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK)
-    except (AttributeError, LookupError, OSError, ValueError):
-        return False
-    return True
+    return "DIGEST " + contents.hexdigest()
 
 def run():
     action, path, *args = (bytes.fromhex(arg) for arg in sys.argv[1:])

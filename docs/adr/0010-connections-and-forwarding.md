@@ -204,32 +204,22 @@ put the original back. If something else has taken the path meanwhile, that stay
 and the original stays beside it as `<name>.tauminus-old-<tag>`, which the error
 names.
 
-A program that had the file open can still write to it, and a write through a
-memory mapping need not show in the file's times. So the helper takes a read lease
-on the original before it reads. Linux gives one only while nobody has the file
-open for writing. On ext4, XFS, Btrfs and tmpfs a writable mapping counts as well,
-also after its file was closed, and the helper takes a lease only there. On
-overlayfs, the root of most containers, such a mapping does not count. With the
-lease held until the digest is there, the original is deleted after publication.
+On an SSH host the original is never deleted. It stays beside the new file under
+that name, and the finished transfer names it, so every Replace leaves one more
+file for the user to delete. SFTP deletes by name only: after the digest, a program
+that had the file open can still write to it, and another file can be saved under
+its name. We tried a read lease on Linux, which tells whether someone may write to
+the file, but it ends with the helper and says nothing about the time until the
+deletion.
 
-Without a lease the file is replaced too, but the original is kept under that
-name, no retry deletes it, and the finished transfer names it. That is so while a
-program has the file open for writing, for a file of another account unless the
-login is root, on other file systems, and on hosts that are not Linux. macOS has
-leases, but refused one to an ordinary program when we tried.
-
-What the lease cannot rule out is a program that starts to write once the digest is
-there: one that opens the original at its new name, one that had it open for reading
-and opens it again through `/proc`, or an NFSv3 client of a folder the host exports.
-That edit is deleted with the original, normally a few requests later.
-
-Only the transfer that moved the original aside deletes it, because later someone
-may have edited it or saved another file under its name. If the deletion fails, the
-finished transfer names the file, and nothing else does from then on. When Tauminus
-ends before the deletion, when the link is lost while the new file is put in place,
-or when the record of it cannot be saved, the next transfer to that path stops and
-names the file until it is deleted or has another name. The original goes back by
-itself only if nothing is at its place and no record says that the new file was.
+The next transfer to that path stops and names the original, until it is deleted or
+has another name, when Tauminus ended before the swap was over, when the link was
+lost while the new file was put in place, and when the record of the swap could not
+be removed at the end. The original goes back by itself only if nothing is at its
+place and no record says that the new file was. A copy that overwrites without this
+dialog still deletes the file it replaced. If that fails, it names the file. If the
+record that the new file is in place cannot be saved, it keeps that file, names it,
+and stops the next transfer in the same way.
 
 On Windows the transfer copies the original DACL to the staged replacement.
 If a local restore cannot put the original back, the error reports its path

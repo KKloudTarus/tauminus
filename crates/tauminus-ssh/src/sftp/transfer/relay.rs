@@ -203,13 +203,6 @@ struct Writer {
     note: OnceLock<String>,
 }
 
-/// What a look at the file moved aside found.
-struct Judged {
-    mode: Option<u32>,
-    /// A program may still write to it.
-    keep: bool,
-}
-
 /// Publishes the part written by the upload pipeline through the same
 /// swap and recovery path as a host-to-host copy.
 pub(super) async fn finish_upload(
@@ -463,14 +456,15 @@ impl Writer {
 
     /// The copy is in place: say so in the record, which is the one proof it
     /// is ours, and delete the file it replaced. This is the only place that
-    /// deletes it. If the record cannot be written, or the deletion fails,
+    /// deletes it, and a file the user chose to replace never gets here, see
+    /// [`Self::leave_aside`]. If the record cannot be written, or the deletion fails,
     /// the file stays, and the user is told its name: nobody watches it from
     /// here on, so no later try may take it for the file this copy replaced.
     async fn finish_swap(&self, old: &str) -> Result<(), SftpError> {
         let written = write_swap(
             &self.swap_path(),
             &Swap {
-                exclusive: self.interactive,
+                exclusive: false,
                 state: SwapState::Published,
                 proof: None,
                 host: Some(self.job.to_host.clone()),
@@ -494,7 +488,7 @@ impl Writer {
             )));
         }
         #[cfg(any(test, feature = "testing"))]
-        crate::testing::reached(crate::testing::Step::RemoveOriginal, &self.job.to);
+        crate::testing::reached(crate::testing::Step::EndSwap, &self.job.to);
         if let Err(error) = self.sftp.raw.remove(old).await
             && !is_absent(&error)
         {
@@ -509,12 +503,25 @@ impl Writer {
         Ok(())
     }
 
+    /// The copy is in place of a file the user chose to replace, which stays at
+    /// `old` for good. SFTP deletes by name only. Since that file was compared,
+    /// a program may have written to it, or saved another one under its name.
+    async fn leave_aside(&self, old: &str) {
+        #[cfg(any(test, feature = "testing"))]
+        crate::testing::reached(crate::testing::Step::EndSwap, &self.job.to);
+        let _ = self.note.set(format!(
+            "The file this replaced was kept as {old}. Delete it if you do not need it."
+        ));
+        self.clear_swap().await;
+        self.forget().await;
+    }
+
     /// What is left to do once the part file was published, or was not. `aside`
-    /// is the file it replaces, and whether that is to be kept.
+    /// is the file it replaces.
     async fn settle(
         &self,
         published: Result<(), SftpError>,
-        aside: Option<(String, bool)>,
+        aside: Option<String>,
         (part, handle): (&str, &str),
     ) -> Result<(), SftpError> {
         match (published, aside) {
@@ -522,16 +529,11 @@ impl Writer {
                 self.forget().await;
                 Ok(())
             }
-            (Ok(()), Some((old, true))) => {
-                self.clear_swap().await;
-                self.forget().await;
-                let _ = self.note.set(format!(
-                    "Another program may still write to the file this replaced, so it was \
-                     kept as {old}. Delete it if you do not need it."
-                ));
+            (Ok(()), Some(old)) if self.interactive => {
+                self.leave_aside(&old).await;
                 Ok(())
             }
-            (Ok(()), Some((old, false))) => self.finish_swap(&old).await,
+            (Ok(()), Some(old)) => self.finish_swap(&old).await,
             (Err(error @ SftpError::Exists(_)), None)
                 if self.interactive && !self.job.overwrite =>
             {
@@ -545,12 +547,12 @@ impl Writer {
                  so it was not replaced; try again"
                     .into(),
             )),
-            (Err(SftpError::Exists(_)), Some((old, _))) => Err(SftpError::Server(format!(
+            (Err(SftpError::Exists(_)), Some(old)) => Err(SftpError::Server(format!(
                 "a file appeared at {} while the copy was finishing, so it was not \
                  replaced; the file it was to replace is kept as {old}",
                 self.job.to
             ))),
-            (Err(error), Some((old, _))) => Err(self.restore(&old, error).await),
+            (Err(error), Some(old)) => Err(self.restore(&old, error).await),
             (Err(error), None) => Err(error),
         }
     }
@@ -558,58 +560,56 @@ impl Writer {
     /// The mode of the file moved aside, which the copy is judged by: its
     /// permissions, or nothing for a link (replaced, not followed). A file
     /// whose permissions are not reported is put back, and the copy fails.
-    /// Also whether that file has to be kept.
-    async fn judge_aside(&self, old: &str) -> Result<Judged, SftpError> {
+    async fn judge_aside(&self, old: &str) -> Result<Option<u32>, SftpError> {
         let looked = target_state(self.sftp.raw.lstat(old).await.map(|a| a.attrs), true);
         let approved = match (&looked, self.approval) {
             (Ok(attrs), Some(approval)) => {
                 if approval_matches(self.approval, attrs.as_ref()) {
                     self.is_version(old, approval).await
                 } else {
-                    Ok(None)
+                    Ok(false)
                 }
             }
-            _ => Ok(Some(false)),
+            _ => Ok(true),
         };
-        let keep = match approved {
-            Ok(Some(keep)) => keep,
-            Ok(None) => {
+        match approved {
+            Ok(true) => {}
+            Ok(false) => {
                 return Err(self
                     .restore(old, SftpError::Exists(self.job.to.clone()))
                     .await);
             }
             Err(error) => return Err(self.restore(old, error).await),
-        };
-        let mode = match looked {
-            Ok(Some(attrs)) if attrs.is_symlink() => None,
-            Ok(Some(attrs)) => attrs.permissions,
-            Ok(None) => None,
-            Err(error) => return Err(self.restore(old, error).await),
-        };
-        Ok(Judged { mode, keep })
+        }
+        match looked {
+            Ok(Some(attrs)) if attrs.is_symlink() => Ok(None),
+            Ok(Some(attrs)) => Ok(attrs.permissions),
+            Ok(None) => Ok(None),
+            Err(error) => Err(self.restore(old, error).await),
+        }
     }
 
     /// Looks whether the file moved aside is still the version the user
-    /// approved, and `None` if not. The host reads its contents: until the copy
-    /// is in its place nobody finds a file there, and a download would take the
-    /// longest part of that. Then whether to keep that file, as a program may
-    /// have it open and write to it later, or did where no look can tell.
+    /// approved. The host reads its contents: until the copy is in its place
+    /// nobody finds a file there, and a download would take the longest part of
+    /// that.
     async fn is_version(
         &self,
         old: &str,
         approval: tauminus_app::FileVersion,
-    ) -> Result<Option<bool>, SftpError> {
+    ) -> Result<bool, SftpError> {
         let Some(attrs) = self.sftp.snapshot_metadata(old).await? else {
-            return Ok(None);
+            return Ok(false);
         };
-        let (digest, sole) = match self.sftp.digest_on_host(old).await {
-            Ok(found) => found,
-            Err(SftpError::Changed) => return Ok(None),
+        let digest = match self.sftp.digest_on_host(old).await {
+            Ok(digest) => digest,
+            Err(SftpError::Changed) => return Ok(false),
             Err(error) => return Err(error),
         };
-        let same = tauminus_app::FileVersion::of_remote(&attrs, digest) == Some(approval)
-            && self.sftp.snapshot_metadata(old).await? == Some(attrs);
-        Ok(same.then_some(!sole))
+        Ok(
+            tauminus_app::FileVersion::of_remote(&attrs, digest) == Some(approval)
+                && self.sftp.snapshot_metadata(old).await? == Some(attrs),
+        )
     }
 
     /// Puts the file moved aside back with a rename that fails if
@@ -645,15 +645,14 @@ impl Writer {
     }
 
     /// Sets the part file's mode and time, records the proof of it when it
-    /// replaces a file moved aside as `old`, unless that is to be kept, which
-    /// `old` says too, and moves it to the target.
+    /// replaces a file moved aside as `old`, and moves it to the target.
     async fn publish(
         &self,
         part: &str,
         handle: &str,
         mode: u32,
         meta: &CopyMeta,
-        old: Option<(&str, bool)>,
+        old: Option<&str>,
         stop: Option<&watch::Receiver<()>>,
     ) -> Result<(), SftpError> {
         let stage_read = if self.interactive && !self.job.overwrite && mode & 0o400 == 0 {
@@ -662,9 +661,7 @@ impl Writer {
             None
         };
         let attrs = self.prepare(handle, mode, meta).await?;
-        // The record of one that is kept gets no proof, so whoever finds it
-        // later says that a program may still write to that file.
-        let Some((old, false)) = old else {
+        let Some(old) = old else {
             return self.place(part, handle, stop, stage_read).await;
         };
         // The part file is final: its bytes, and its type, mode, owner,
@@ -936,9 +933,8 @@ impl RemoteWrite for Writer {
                 .await?;
                 match self.move_file(&self.job.to, &name).await {
                     Ok(()) => {
-                        let judged = self.judge_aside(&name).await?;
-                        judged_by = judged.mode;
-                        aside = Some((name, judged.keep));
+                        judged_by = self.judge_aside(&name).await?;
+                        aside = Some(name);
                     }
                     // Gone meanwhile: nothing was moved.
                     Err(SftpError::Changed) => {
@@ -958,7 +954,7 @@ impl RemoteWrite for Writer {
                 &handle,
                 mode,
                 &meta,
-                aside.as_ref().map(|(old, keep)| (old.as_str(), *keep)),
+                aside.as_deref(),
                 stop.as_ref(),
             ))
             .await;
@@ -1023,7 +1019,9 @@ fn aside_with_tag(target: &str, tag: u64) -> String {
 /// `Published` only after the part file was renamed to the target, which is
 /// the one proof that this swap made the file now at the target. If the
 /// rewrite is lost the state stays `Moved`, which errs on the safe side: the
-/// original is kept and the next try reports it.
+/// original is kept and the next try reports it. A Replace of the user is over
+/// once the file is in place, so only records of earlier versions say
+/// `Published` of one.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SwapState {
     Moved,
@@ -1500,15 +1498,9 @@ fn done_but_kept(swap: &Swap) -> SftpError {
 }
 
 fn kept_aside(swap: &Swap) -> SftpError {
-    // An original that has to be kept has no proof either.
-    let writer = if swap.exclusive && swap.proof.is_none() {
-        ", and another program may still write to it"
-    } else {
-        ""
-    };
     SftpError::Server(format!(
         "a file is at {target} that this copy cannot prove it made; the file it was to \
-         replace is kept as {aside}{writer}. Check {target}: if it is the file you want, delete \
+         replace is kept as {aside}. Check {target}: if it is the file you want, delete \
          {aside}; if not, move {aside} back to {target}. Then try again",
         target = swap.target,
         aside = swap.aside
