@@ -3192,20 +3192,33 @@ mod tests {
         found[0]
     }
 
+    /// Ends `pid` by force.
     #[cfg(windows)]
-    fn kill(pid: u32, tree: bool) {
-        let pid = pid.to_string();
-        let mut args = vec!["/F", "/PID", pid.as_str()];
-        if tree {
-            args.push("/T");
+    fn kill(pid: u32) {
+        assert!(taskkill(&["/F", "/PID", &pid.to_string()]));
+    }
+
+    /// Ends `pid`, a child of `parent`, by force with what it started.
+    /// A process of the tree that is ending by itself, as the batch's ping
+    /// does every second, cannot be ended and fails the whole call though
+    /// `pid` was: then `pid` is only seen to be gone among `parent`'s
+    /// children, so no process that took its number since is touched.
+    #[cfg(windows)]
+    fn kill_tree(parent: u32, pid: u32) {
+        if !taskkill(&["/F", "/T", "/PID", &pid.to_string()]) {
+            eventually(&format!("{pid} outlived its end"), || {
+                !children(parent).iter().any(|(id, _)| *id == pid)
+            });
         }
-        assert!(
-            std::process::Command::new("taskkill.exe")
-                .args(&args)
-                .status()
-                .unwrap()
-                .success()
-        );
+    }
+
+    #[cfg(windows)]
+    fn taskkill(args: &[&str]) -> bool {
+        std::process::Command::new("taskkill.exe")
+            .args(args)
+            .status()
+            .unwrap()
+            .success()
     }
 
     /// Polls `done` for up to 60 seconds.
@@ -3379,7 +3392,7 @@ mod tests {
         // The script, then the drive-letter cmd.exe that runs the batch
         // launcher.
         let batch = child_named(run.child.id(), "cmd.exe");
-        kill(batch, true);
+        kill_tree(run.child.id(), batch);
         let status = run.child.wait().unwrap();
         let after = mapped();
         let _ = std::fs::remove_dir_all(&run.dir);
@@ -3406,9 +3419,9 @@ mod tests {
         }
         let script = run.child.id();
         let batch = child_named(script, "cmd.exe");
-        kill(script, false);
+        kill(script);
         let _ = run.child.wait();
-        kill(batch, true);
+        kill_tree(script, batch);
         eventually("the batch launcher never exited", || {
             children(script).is_empty()
         });
@@ -3486,9 +3499,9 @@ mod tests {
         assert_eq!(&first.drive.0, last);
         let script = first.child.id();
         let batch = child_named(script, "cmd.exe");
-        kill(script, false);
+        kill(script);
         let _ = first.child.wait();
-        kill(batch, true);
+        kill_tree(script, batch);
         eventually("the batch launcher never exited", || {
             children(script).is_empty()
         });
