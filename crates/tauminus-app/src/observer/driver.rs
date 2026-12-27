@@ -31,9 +31,8 @@
 //! [`Feed`]: super::feed::Feed
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use tauminus_domain::SessionId;
 use tauminus_domain::osc_status::StatusChange;

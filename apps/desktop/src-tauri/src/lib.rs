@@ -1034,6 +1034,18 @@ fn manage_cloud<R: tauri::Runtime>(app: &tauri::App<R>, config_dir: &std::path::
     app.manage(machines);
 }
 
+/// Stages updates in the local data folder and applies one that waited for
+/// the app to start.
+fn apply_postponed_update<R: tauri::Runtime>(
+    app: &tauri::App<R>,
+    local_data_dir: &std::path::Path,
+) {
+    let update_staging = local_data_dir.join("updates");
+    let updates = app.state::<update::Updates>();
+    updates.set_staging_dir(update_staging.clone());
+    let _ = update::apply_postponed_on_startup(app.handle(), &updates, &update_staging);
+}
+
 /// On Windows, local terminals run in the console host shipped with the app;
 /// `tauminus_pty` logs why when the one built into Windows stays. Other systems
 /// have nothing to pick.
@@ -1511,10 +1523,7 @@ pub fn run() -> anyhow::Result<()> {
             // Only now: a page is what reaches the app's state, so a launch
             // refused above has none.
             open_main_window(app)?;
-            let update_staging = paths.local_data_dir.join("updates");
-            let updates = app.state::<update::Updates>();
-            updates.set_staging_dir(update_staging.clone());
-            let _ = update::apply_postponed_on_startup(app.handle(), &updates, &update_staging);
+            apply_postponed_update(app, &paths.local_data_dir);
             // Before the first terminal, which `install` makes possible.
             use_console_host(app);
             install(app, paths);
