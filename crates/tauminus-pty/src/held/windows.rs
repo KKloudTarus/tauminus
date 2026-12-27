@@ -132,7 +132,8 @@ pub(super) fn bridge(stream: UnixStream, runtime: &tokio::runtime::Handle) -> io
                     _ => break,
                 }
             }
-            // Also wakes the reader, which waits for the holder.
+            // Also wakes the reader, which waits for the holder. What the
+            // holder sent before is still read.
             let _ = outgoing.shutdown(Shutdown::Both);
         })?;
     Ok(Bridged {
@@ -413,6 +414,37 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(rest, Vec::<u8>::new());
+    }
+
+    /// The app's end of writing is not its end of reading: what the holder
+    /// sends after it, as its last output and its exit, still comes.
+    #[tokio::test]
+    async fn what_the_holder_sends_after_the_apps_last_write_still_comes() {
+        let (_outer, folder) = holders_folder("");
+        let path = folder.join("s");
+        let listener = uds_windows::UnixListener::bind(&path).unwrap();
+        let dialled = {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || connect(&path))
+        };
+        let (mut holder, _) = listener.accept().unwrap();
+        let (stream, _) = dialled.await.unwrap().unwrap();
+        let mut app = bridge(stream, &tokio::runtime::Handle::current()).unwrap();
+        app.write_all(b"bye").await.unwrap();
+        app.shutdown().await.unwrap();
+        let holder = tokio::task::spawn_blocking(move || {
+            let mut got = Vec::new();
+            holder.read_to_end(&mut got).unwrap();
+            assert_eq!(got, b"bye");
+            holder.write_all(b"last words").unwrap();
+        });
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), app.read_to_end(&mut rest))
+            .await
+            .unwrap()
+            .unwrap();
+        holder.await.unwrap();
+        assert_eq!(rest, b"last words");
     }
 
     /// A holder that takes no input, as when its program reads none, does
