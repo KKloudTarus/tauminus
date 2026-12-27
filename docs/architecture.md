@@ -17,13 +17,13 @@ Cargo.toml                 virtual workspace manifest
 crates/
   tauminus-domain/         rules and types, no I/O, no runtime
   tauminus-app/            use cases and ports
-  tauminus-agents/         adapter: a screen model per agent pane (vte, no scrollback), the screen rule sets, launch plans, the capability matrix and the hook journal reader
+  tauminus-agents/         adapter: a screen model per agent pane (vte, no scrollback), the screen rule sets, launch plans and the capability matrix
   tauminus-charset/        adapter: host character sets to and from UTF-8, and other tools' file encodings
   tauminus-cli/            leaf: runs the user's own CLIs with a fixed argv, a deadline and capped output
   tauminus-cloud/          adapter: hosts from cloud accounts through the providers' CLIs
   tauminus-fido/           leaf: FIDO2 assertions from USB security keys (ctap-hid-fido2)
   tauminus-forge/          adapter: GitHub project avatars and their local cache, npm release versions
-  tauminus-guard/          executable: the host helper for agent status hooks, the journal and supervised Codex
+  tauminus-guard/          executable: the helper that keeps terminals running without the app, here and on a host
   tauminus-import/         adapter: hosts from CSV, PuTTY, MobaXterm and SecureCRT files
   tauminus-managed/        executable: manages EC2 worktree machines through tauminus-cloud
   tauminus-mosh/           adapter: the upstream mosh-client on a PTY
@@ -148,8 +148,9 @@ service builds on the cloud adapter's machine and wire types. SSH downloads use 
 
 `tauminus-desktop` composes the adapters and registers the Tauri commands. It is the only workspace crate that depends on
 Tauri or Specta.
-The host runs `tauminus-guard` as a separate executable. It serves the agent
-status hook, the journal stream and supervised Codex. It is not an adapter:
+`tauminus-guard` is a separate executable, on this computer and on a host. It
+keeps terminals running without the app
+([ADR 0053](adr/0053-session-holders.md)). It is not an adapter:
 `cargo xtask deps` lists it in `NOT_ADAPTERS`, and its `LAYER_RULES` entry
 allows `tauminus-domain` as its only workspace dependency. Its broker and check
 modes are deferred to [#814](https://github.com/KKloudTarus/tauminus/issues/814). [ADR 0045](adr/0045-guard-helper.md)
@@ -849,9 +850,9 @@ fact not confirmed by the vendor's documentation or registry is `Unknown`.
   needs more evidence, such as a registered entry point.
 - Recognition is kept apart from `AgentCli`, the launch adapters. A product
   reaches one only through its explicit `launch` mapping. Launch, install,
-  update, hooks and supervised mode are separate permits, and every product
-  records all five: a launchable product states each one, and a product
-  with no launch adapter has all five off. Permits are declarations checked
+  update and hooks are separate permits, and every product records all
+  four: a launchable product states each one, and a product with no launch
+  adapter has all four off. Permits are declarations checked
   by tests, not a runtime gate: nothing reads them at runtime. Tests hold
   the capability matrix and the launch adapter inside them, so turning one
   off fails those tests but stops nothing by itself, and #1040 must enforce

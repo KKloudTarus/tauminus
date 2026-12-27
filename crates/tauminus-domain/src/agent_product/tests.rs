@@ -492,7 +492,7 @@ fn every_privilege_is_explicit_and_launch_bound_ones_need_an_adapter() {
     for product in AgentProduct::ALL {
         let profile = product.profile();
         let permits = profile.permits;
-        // Launching, hooks and supervised mode go through a launch adapter.
+        // Launching and hooks go through a launch adapter.
         assert_eq!(
             permits.launch == Yes,
             profile.launch.is_some(),
@@ -500,7 +500,6 @@ fn every_privilege_is_explicit_and_launch_bound_ones_need_an_adapter() {
         );
         if profile.launch.is_none() {
             assert_eq!(permits.hooks, No, "{product:?}");
-            assert_eq!(permits.supervised, No, "{product:?}");
         }
         // Tauminus installs no agent CLI.
         assert_eq!(permits.install, No, "{product:?}");
@@ -520,12 +519,12 @@ fn every_privilege_is_explicit_and_launch_bound_ones_need_an_adapter() {
     }
     let flags = |p: AgentProduct| {
         let s = p.profile().permits;
-        [s.launch, s.install, s.update, s.hooks, s.supervised]
+        [s.launch, s.install, s.update, s.hooks]
     };
-    assert_eq!(flags(AgentProduct::ClaudeCode), [Yes, No, Yes, Yes, Yes]);
-    assert_eq!(flags(AgentProduct::Codex), [Yes, No, Yes, Yes, Yes]);
-    assert_eq!(flags(AgentProduct::OpenCode), [Yes, No, Yes, No, No]);
-    assert_eq!(flags(AgentProduct::GeminiCli), [Yes, No, Yes, No, Yes]);
+    assert_eq!(flags(AgentProduct::ClaudeCode), [Yes, No, Yes, Yes]);
+    assert_eq!(flags(AgentProduct::Codex), [Yes, No, Yes, Yes]);
+    assert_eq!(flags(AgentProduct::OpenCode), [Yes, No, Yes, No]);
+    assert_eq!(flags(AgentProduct::GeminiCli), [Yes, No, Yes, No]);
 }
 
 #[test]
@@ -728,6 +727,21 @@ fn windows_vendor_layouts_identify_their_product() {
         r"C:\Users\dev\AppData\Local\hermes\bin\hermes.exe",
     ] {
         assert_eq!(launcher(path).len(), 0, "{path}");
+    }
+    // The script its own node runs, in a release's folder.
+    let script = |path: &str| by_entry_point(path, EntryKind::Script).collect::<Vec<_>>();
+    let versions = "/Users/dev/.local/share/cursor-agent/versions";
+    let release = format!("{versions}/2026.12.23-045d656");
+    assert_eq!(
+        script(&format!("{release}/index.js")),
+        [AgentProduct::CursorCli]
+    );
+    for path in [
+        format!("{versions}/index.js"),
+        format!("{release}/other/index.js"),
+        format!("{release}/worker.js"),
+    ] {
+        assert_eq!(script(&path).len(), 0, "{path}");
     }
 }
 

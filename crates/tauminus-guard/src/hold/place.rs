@@ -296,7 +296,7 @@ impl Files {
         let temporary = self.path("new");
         let replace = || -> io::Result<()> {
             let _ = fs::remove_file(&temporary);
-            let mut file = sys::open_private(&temporary, false)?;
+            let mut file = sys::open_private(&temporary)?;
             file.write_all(&bytes)?;
             keep(&file)?;
             fs::rename(&temporary, self.path("json"))
@@ -329,7 +329,7 @@ impl Files {
     pub(super) fn try_lock(&self) -> io::Result<Option<Lock>> {
         let path = self.lock();
         loop {
-            let Some(lock) = sys::try_lock(sys::open_private(&path, false)?)? else {
+            let Some(lock) = sys::try_lock(sys::open_private(&path)?)? else {
                 return Ok(None);
             };
             match still_named(&lock, &path) {

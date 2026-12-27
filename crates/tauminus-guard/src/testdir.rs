@@ -17,7 +17,9 @@ impl TestDir {
     /// `/tmp/tg-<16 hex>`, mode 0700; on Windows in a folder short enough
     /// for `hold\<32 hex>.sock` below it, for this account only.
     pub(crate) fn new() -> Self {
-        let name = sys::random_hex(8).expect("random");
+        let mut name = [0_u8; 8];
+        sys::random(&mut name).expect("random");
+        let name = sys::hex(&name);
         #[cfg(windows)]
         let base =
             short_base(r"\tg-0123456789abcdef\hold\0123456789abcdef0123456789abcdef.sock".len());

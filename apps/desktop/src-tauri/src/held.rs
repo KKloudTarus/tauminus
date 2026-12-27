@@ -14,7 +14,7 @@ use tauminus_app::held::{HistoryLimit, Looks, Renewed, is_older, renew_older};
 use tauminus_app::held_host::{HostShells, NoHelper};
 use tauminus_app::ports::{KeptShells, PtyLauncher, ScreenModel};
 use tauminus_app::{LocalShells, SessionManager, SessionSummary};
-use tauminus_domain::agent_journal::HELPER_VERSION;
+use tauminus_domain::agent_helper::HELPER_VERSION;
 use tauminus_domain::hold::{Launch, Rgb, Secret, Upgrade};
 use tauminus_domain::settings::Value;
 use tauminus_domain::{HostId, SessionKind};
@@ -751,7 +751,7 @@ fn key_in_file(path: &Path) -> std::io::Result<Secret> {
 #[cfg(test)]
 mod release_tests {
     use tauminus_app::SessionSummary;
-    use tauminus_domain::agent_journal::HELPER_VERSION;
+    use tauminus_domain::agent_helper::HELPER_VERSION;
     use tauminus_domain::{HostId, SessionId, SessionMeta};
 
     use super::{kept_of, release, releases, renews};

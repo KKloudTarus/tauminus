@@ -516,9 +516,12 @@ fn identify(
         let arguments = arguments()?;
         return Ok(agent(product, arguments.get(1..).unwrap_or_default()));
     }
-    let python = name
-        .strip_prefix("python")
-        .is_some_and(|v| v.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
+    // A framework build on macOS (Homebrew, python.org) runs on as the app
+    // inside it, with the arguments it was given.
+    let python = executable.ends_with("/Resources/Python.app/Contents/MacOS/Python")
+        || name
+            .strip_prefix("python")
+            .is_some_and(|v| v.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
     if python {
         return Ok(python_run(executable, &arguments()?, resolve));
     }

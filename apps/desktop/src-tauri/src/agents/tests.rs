@@ -77,7 +77,7 @@ fn the_matrix_serialises_to_the_ipc_type_the_launcher_and_settings_read() {
         claude["launch"],
         serde_json::json!({ "state": "available" })
     );
-    assert_eq!(claude["status"], "hook");
+    assert_eq!(claude["status"], "osc7501");
     assert!(claude["statusNote"].as_str().is_some());
     assert_eq!(claude["preToolHook"]["state"], "available");
     assert!(claude.get("guardedLaunch").is_none());
@@ -523,7 +523,7 @@ pub(super) mod runtime {
         let request = StartRequest {
             host: host.clone(),
             cli,
-            mode: AgentMode::Required,
+            mode: AgentMode::Normal,
             args: vec![],
             project: project.map(|id| ProjectId::parse(id).unwrap()),
             folder: None,

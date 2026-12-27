@@ -125,18 +125,14 @@ pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
 
 /// Opens `path` for reading and writing, created when missing, never through
 /// a link. A new file takes the access of its private folder.
-pub(crate) fn open_private(path: &Path, append: bool) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options
+pub(crate) fn open_private(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
         .read(true)
+        .write(true)
         .create(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    if append {
-        options.append(true);
-    } else {
-        options.write(true);
-    }
-    let file = options.open(path)?;
+        .truncate(false)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
     no_link(&file)?;
     Ok(file)
 }
@@ -189,14 +185,6 @@ pub(crate) fn random(buffer: &mut [u8]) -> io::Result<()> {
     getrandom::fill(buffer).map_err(|error| io::Error::other(error.to_string()))
 }
 
-/// `count` random bytes as lower-case hex.
-#[cfg_attr(not(test), expect(dead_code, reason = "the Unix modes use it"))]
-pub(crate) fn random_hex(count: usize) -> io::Result<String> {
-    let mut bytes = vec![0_u8; count];
-    random(&mut bytes)?;
-    Ok(hex(&bytes))
-}
-
 /// Lower-case hex of `bytes`.
 pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
@@ -236,14 +224,8 @@ mod tests {
     fn a_lock_is_taken_once_and_knows_its_file() {
         let base = tempfile::tempdir().unwrap();
         let path = base.path().join("a.lock");
-        let lock = try_lock(open_private(&path, false).unwrap())
-            .unwrap()
-            .unwrap();
-        assert!(
-            try_lock(open_private(&path, false).unwrap())
-                .unwrap()
-                .is_none()
-        );
+        let lock = try_lock(open_private(&path).unwrap()).unwrap().unwrap();
+        assert!(try_lock(open_private(&path).unwrap()).unwrap().is_none());
         assert!(same_file(&lock, &path).unwrap());
         fs::remove_file(&path).unwrap();
         fs::write(&path, b"").unwrap();

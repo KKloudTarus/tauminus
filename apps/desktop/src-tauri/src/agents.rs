@@ -169,7 +169,8 @@ pub(crate) struct AgentsState {
     /// The screen model of agent panes: what a pane shows becomes status.
     screens: Arc<dyn ScreenModel>,
     streams: Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
-    /// Where the guard helper is on a host, for a launch that needs it.
+    /// Where the guard helper is on a host.
+    #[expect(dead_code, reason = "agent calls start the helper from it (#1187)")]
     helper: Arc<dyn HelperLocator>,
 }
 
@@ -284,8 +285,8 @@ impl AgentHelpers {
                 .ok()?;
             let expected = format!(
                 "tauminus-guard {} protocol {}\n",
-                tauminus_domain::agent_journal::HELPER_VERSION,
-                tauminus_domain::agent_journal::HELPER_PROTOCOL
+                tauminus_domain::agent_helper::HELPER_VERSION,
+                tauminus_domain::agent_helper::HELPER_PROTOCOL
             );
             if !result.status.success() || result.stdout != expected.as_bytes() {
                 return None;
@@ -561,7 +562,7 @@ pub(crate) enum LaunchModeView {
 impl From<AgentMode> for LaunchModeView {
     fn from(mode: AgentMode) -> Self {
         match mode {
-            AgentMode::Normal | AgentMode::Required => Self::Normal,
+            AgentMode::Normal => Self::Normal,
             AgentMode::Yolo => Self::Yolo,
         }
     }
@@ -770,7 +771,7 @@ impl TryFrom<AgentStartView> for StartRequest {
             host: host_ref(view.host_id.as_deref())?,
             cli: AgentCli::from_id(&view.cli)
                 .ok_or_else(|| invalid(format!("no agent CLI is called {:?}", view.cli)))?,
-            mode: AgentMode::Required,
+            mode: AgentMode::Normal,
             args: view.args,
             project: view
                 .project_id

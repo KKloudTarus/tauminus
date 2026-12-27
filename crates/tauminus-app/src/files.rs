@@ -3204,9 +3204,9 @@ async fn transfer_on_session(
                 upload_attempt,
             )
             .await
-            .map(|_| None),
+            .map(|_| upload_attempt.warning.take()),
         TransferJob::Copy(job) => match copy_job(inner, run, origin, session, job, later).await {
-            Ok(result) => result.map(|_| None),
+            Ok(result) => result.map(|(_, warning)| warning),
             Err(ended) => return Some(ended),
         },
     };
@@ -3239,7 +3239,7 @@ async fn copy_job(
     session: &dyn SftpPort,
     job: &HostCopy,
     later: &mut Option<String>,
-) -> Result<Result<u64, SftpError>, Ended> {
+) -> Result<Result<(u64, Option<String>), SftpError>, Ended> {
     // The source gets a session of its own, so a copy holds one per side
     // whatever the hosts are.
     let from = if let Some(from) = origin.clone() {

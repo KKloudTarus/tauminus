@@ -351,7 +351,7 @@ impl KeptShells for HeldPtyLauncher {
         let helper = (self.holders.helper)().ok_or("this build has no helper")?;
         let program = std::fs::read(helper).map_err(|error| error.to_string())?;
         Ok(Upgrade {
-            version: tauminus_domain::agent_journal::HELPER_VERSION.to_owned(),
+            version: tauminus_domain::agent_helper::HELPER_VERSION.to_owned(),
             sha256: sha2::Sha256::digest(program).into(),
         })
     }
