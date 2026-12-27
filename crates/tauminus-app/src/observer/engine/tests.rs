@@ -486,6 +486,243 @@ fn a_stopped_job_stays_stale_and_fg_verifies_the_same_run() {
     assert_eq!((rows[0].id, rows[0].status.stale), (id, false));
 }
 
+/// The read may have looked at the terminal before the agent was stopped, and
+/// lands after the shell has drawn its prompt.
+#[test]
+fn an_agent_stopped_during_a_read_that_finds_it_is_read_again() {
+    // A picture opens a window. An Enter in the agent asks for a check only.
+    for evidence in [Evidence::Attach { interactive: true }, Evidence::Submit] {
+        for delay in [10, 200] {
+            // The read leaves at 3150.
+            for stopped in 3140..3370 {
+                let mut sim = Sim::new(Box::new(move |_, at| match at {
+                    // Also a read in the same millisecond, just before.
+                    _ if at <= stopped => agent("claude-code", CLAUDE),
+                    ..20_000 => ForegroundRead::Unavailable(Unavailable::Suspended),
+                    _ => agent("claude-code", CLAUDE),
+                }));
+                sim.delay = Box::new(move |_| delay);
+                sim.attach(local(1), true);
+                sim.run(3000);
+                let id = sim.hub.snapshot().rows[0].id;
+                let watch = sim.watches[&sid(1)];
+                sim.evidence(1, evidence);
+                sim.run(stopped);
+                sim.evidence(1, Evidence::PromptReturn);
+                // Its reads wait for the budget at most.
+                sim.run(stopped + CHECK_SPACING_MS + PROBES_MS[0] + 2 * delay);
+                let what = format!("{evidence:?}, {delay}, {stopped}");
+                let stale = Some(("claude-code".to_owned(), true));
+                assert_eq!(sim.shown(1), stale, "{what}");
+                sim.run(20_000);
+                assert_eq!(sim.shown(1), stale, "{what}");
+                assert_eq!(sim.tracker.next_due(), None, "{what}");
+                assert_eq!(sim.watches.get(&sid(1)), Some(&watch), "{what}");
+                // fg and Enter.
+                sim.evidence(1, Evidence::Submit);
+                sim.run(23_000);
+                let rows = sim.hub.snapshot().rows;
+                assert_eq!((rows[0].id, rows[0].status.stale), (id, false), "{what}");
+                assert_eq!(sim.watches.get(&sid(1)), Some(&watch), "{what}");
+            }
+        }
+    }
+}
+
+/// The same, and a line typed ahead starts another agent at once.
+#[test]
+fn an_agent_started_during_a_read_that_finds_another_is_looked_for() {
+    for delay in [10, 200] {
+        for prompt in 3140..3370 {
+            let mut sim = Sim::new(Box::new(move |_, at| match at {
+                _ if at < prompt => agent("claude-code", CLAUDE),
+                _ if at < prompt + 2 => ForegroundRead::Unavailable(Unavailable::Suspended),
+                _ => agent("codex", CODEX),
+            }));
+            sim.delay = Box::new(move |_| delay);
+            sim.attach(local(1), true);
+            sim.run(3000);
+            sim.evidence(1, Evidence::Attach { interactive: true });
+            sim.run(prompt);
+            sim.evidence(1, Evidence::PromptReturn);
+            sim.run(prompt + 4);
+            sim.evidence(1, Evidence::ModeEdge { fresh: true });
+            sim.run(12_000);
+            let what = format!("{delay}, {prompt}");
+            assert_eq!(sim.shown(1), Some(("codex".into(), false)), "{what}");
+            assert_eq!(sim.watches[&sid(1)].1, identity(CODEX), "{what}");
+        }
+    }
+}
+
+/// With no window open the prompt opens one of its own. The read that lands
+/// later leaves it as it is.
+#[test]
+fn a_prompt_during_a_check_read_keeps_the_window_it_opened() {
+    let mut sim = Sim::new(Box::new(|_, at| match at {
+        ..8200 => agent("claude-code", CLAUDE),
+        _ => ForegroundRead::NoForeground,
+    }));
+    sim.delay = Box::new(|_| 200);
+    sim.attach(local(1), true);
+    sim.run(8000);
+    sim.evidence(1, Evidence::Submit);
+    sim.run(8200);
+    sim.evidence(1, Evidence::PromptReturn);
+    sim.run(20_000);
+    // The check read, and the first probe of the prompt's window, which finds
+    // the shell idle.
+    assert_eq!(reads_between(&sim, 8000, 20_000), [8150, 8350]);
+    assert_eq!(sim.shown(1), None);
+}
+
+/// Stopped again within the budget of the stop before: reads for the second
+/// one wait for 5000 already. A check read under way at a third stop leaves
+/// them there.
+#[test]
+fn a_prompt_during_a_check_read_keeps_the_time_booked_for_a_window() {
+    let mut sim = Sim::new(Box::new(|_, at| match at {
+        ..3000 | 3300..3800 | 4000..4155 => agent("claude-code", CLAUDE),
+        _ => ForegroundRead::Unavailable(Unavailable::Suspended),
+    }));
+    sim.attach(local(1), true);
+    for (at, evidence) in [
+        (3000, Evidence::PromptReturn),
+        (3300, Evidence::Submit),
+        (3800, Evidence::PromptReturn),
+        (4000, Evidence::Submit),
+        (4155, Evidence::PromptReturn),
+    ] {
+        sim.run(at);
+        sim.evidence(1, evidence);
+    }
+    sim.run(4170);
+    assert_eq!(sim.shown(1), Some(("claude-code".into(), false)));
+    sim.run(5020);
+    assert_eq!(sim.shown(1), Some(("claude-code".into(), true)));
+}
+
+/// The agent is stopped, and another program is in front before the first read.
+#[test]
+fn an_agent_left_at_a_prompt_is_stale_behind_another_program() {
+    for stopped in [true, false] {
+        let mut sim = Sim::new(Box::new(|_, at| match at {
+            ..3000 => agent("claude-code", CLAUDE),
+            3000..6000 => ForegroundRead::OtherProcess,
+            _ => agent("codex", CODEX),
+        }));
+        sim.attach(local(1), true);
+        sim.run(3000);
+        // Without a prompt it is the agent's own tool.
+        let evidence = if stopped {
+            Evidence::PromptReturn
+        } else {
+            Evidence::Submit
+        };
+        sim.evidence(1, evidence);
+        sim.run(6000);
+        assert_eq!(sim.shown(1), Some(("claude-code".into(), stopped)));
+        if stopped {
+            sim.evidence(1, Evidence::ModeEdge { fresh: true });
+            sim.run(9000);
+            assert_eq!(sim.shown(1), Some(("codex".into(), false)));
+        }
+        assert_eq!(sim.tracker.next_due(), None);
+    }
+}
+
+/// The agent's own tool is in front. A prompt from before the agent was found,
+/// or was found again after `fg`, says nothing about it.
+#[test]
+fn an_old_prompt_makes_no_agent_stale_behind_its_own_tool() {
+    let mut sim = Sim::new(Box::new(|_, at| match at {
+        ..3000 => ForegroundRead::NoForeground,
+        6000..8000 | 14_000.. => ForegroundRead::OtherProcess,
+        8000..10_000 => ForegroundRead::Unavailable(Unavailable::Suspended),
+        _ => agent("claude-code", CLAUDE),
+    }));
+    let shown = |stale| Some(("claude-code".to_owned(), stale));
+    sim.attach(local(1), false);
+    sim.run(1000);
+    sim.evidence(1, Evidence::PromptReturn);
+    sim.run(3000);
+    sim.evidence(1, Evidence::Submit);
+    sim.evidence(1, Evidence::ModeEdge { fresh: true });
+    sim.run(6000);
+    assert_eq!(sim.shown(1), shown(false));
+    sim.evidence(1, Evidence::Submit);
+    sim.run(8000);
+    assert_eq!(sim.shown(1), shown(false));
+    // Ctrl+Z, then fg.
+    sim.evidence(1, Evidence::PromptReturn);
+    sim.run(10_000);
+    assert_eq!(sim.shown(1), shown(true));
+    sim.evidence(1, Evidence::Submit);
+    sim.run(14_000);
+    assert_eq!(sim.shown(1), shown(false));
+    sim.evidence(1, Evidence::Submit);
+    sim.run(18_000);
+    assert_eq!(sim.shown(1), shown(false));
+}
+
+/// An Enter typed before the agent was found counts as a line typed ahead.
+/// Once the agent is stopped it counts against no later command, also when a
+/// read that found the agent was under way at the stop.
+#[test]
+fn an_enter_from_before_a_stopped_agent_was_found_counts_against_no_later_command() {
+    let mut sim = Sim::new(Box::new(|_, at| match at {
+        ..5000 => ForegroundRead::NoForeground,
+        5000..8200 => agent("claude-code", CLAUDE),
+        _ => ForegroundRead::Unavailable(Unavailable::Suspended),
+    }));
+    sim.delay = Box::new(|_| 200);
+    sim.attach(local(1), false);
+    sim.run(5000);
+    sim.evidence(1, Evidence::Submit);
+    sim.run(5100);
+    sim.evidence(1, Evidence::Submit);
+    sim.evidence(1, Evidence::ModeEdge { fresh: true });
+    sim.run(8000);
+    assert_eq!(sim.shown(1), Some(("claude-code".into(), false)));
+    sim.evidence(1, Evidence::Submit);
+    sim.run(8200);
+    sim.evidence(1, Evidence::PromptReturn);
+    sim.run(20_000);
+    assert_eq!(sim.shown(1), Some(("claude-code".into(), true)));
+    sim.evidence(1, Evidence::Submit);
+    sim.run(20_100);
+    sim.evidence(1, Evidence::PromptReturn);
+    sim.run(40_000);
+    assert_eq!(
+        reads_between(&sim, 20_000, 40_000),
+        [20_150, 20_550, 21_300, 22_000]
+    );
+}
+
+/// A program that draws prompt marks all the time, so that every read has one
+/// under way.
+#[test]
+fn prompts_during_every_read_keep_to_the_read_budget() {
+    for delay in [10, 50, 300] {
+        let mut sim = Sim::new(starts("claude-code", CLAUDE, 0));
+        sim.delay = Box::new(move |_| delay);
+        sim.attach(local(1), true);
+        sim.run(5000);
+        while sim.now < 25_000 {
+            sim.evidence(1, Evidence::PromptReturn);
+            let next = sim.now + 5;
+            sim.run(next);
+        }
+        let reads = reads_between(&sim, 5000, 25_000);
+        assert!(reads.len() <= 12, "{delay}: {reads:?}");
+        assert_eq!(sim.shown(1), Some(("claude-code".into(), false)));
+        // One more window for the last prompt, and then nothing.
+        sim.run(40_000);
+        assert_eq!(sim.tracker.next_due(), None);
+        assert!(reads_between(&sim, 25_000, 40_000).len() <= 2);
+    }
+}
+
 #[test]
 fn a_verified_prompt_return_ends_the_run() {
     let mut sim = Sim::new(Box::new(|_, at| {
@@ -1245,6 +1482,146 @@ fn a_command_started_while_a_prompt_return_read_is_in_flight_is_looked_for() {
     sim.evidence(1, Evidence::ModeEdge { fresh: true });
     sim.run(6000);
     assert_eq!(sim.agent(1).as_deref(), Some("claude-code"));
+}
+
+/// A picture comes with the modes of the program in front, while the read that
+/// left before it is under way and has found the program from before.
+#[test]
+fn a_read_from_before_an_attach_state_decides_nothing() {
+    let codex = || agent("codex", CODEX);
+    for before in [
+        agent("claude-code", CLAUDE),
+        ForegroundRead::NoForeground,
+        ForegroundRead::OtherProcess,
+    ] {
+        // The read leaves at 3150 and lands at 3160.
+        for (switch, interactive) in [(3155, true), (3161, true), (3155, false), (3161, false)] {
+            if switch > 3160 && before != agent("claude-code", CLAUDE) {
+                // It was applied, and has ended the run.
+                continue;
+            }
+            let earlier = before.clone();
+            let mut sim = Sim::new(Box::new(move |_, at| match at {
+                ..3100 => agent("claude-code", CLAUDE),
+                _ if at < switch => earlier.clone(),
+                _ => codex(),
+            }));
+            sim.attach(local(1), true);
+            sim.run(3000);
+            sim.evidence(1, Evidence::Attach { interactive: true });
+            sim.run(switch);
+            assert_eq!(sim.agent(1).as_deref(), Some("claude-code"));
+            assert_eq!(sim.reads.last(), Some(&(sid(1), 3150)));
+            sim.evidence(1, Evidence::Attach { interactive });
+            sim.run(10_000);
+            let what = format!("{before:?}, {switch}, {interactive}");
+            let name = |is: bool| is.then(|| "codex".to_owned());
+            assert_eq!(sim.agent(1), name(interactive), "{what}");
+            assert_eq!(sim.badge(1), name(!interactive), "{what}");
+            let watch = sim.watches.get(&sid(1)).map(|(_, process)| *process);
+            assert_eq!(watch, interactive.then(|| identity(CODEX)), "{what}");
+        }
+    }
+}
+
+/// The word that Claude has ended can come after the picture of what took its
+/// place, and before any read.
+#[test]
+fn an_exit_after_an_attach_state_keeps_what_that_told() {
+    for interactive in [true, false] {
+        for exit in 3000..3400 {
+            let mut sim = Sim::new(Box::new(|_, at| match at {
+                ..3000 => agent("claude-code", CLAUDE),
+                _ => agent("codex", CODEX),
+            }));
+            sim.attach(local(1), true);
+            sim.run(3000);
+            sim.evidence(1, Evidence::Attach { interactive });
+            sim.run(exit);
+            sim.exit(1, CLAUDE);
+            sim.run(12_000);
+            let name = |is: bool| is.then(|| "codex".to_owned());
+            assert_eq!(sim.agent(1), name(interactive), "{exit}");
+            assert_eq!(sim.badge(1), name(!interactive), "{exit}");
+            let watch = sim.watches.get(&sid(1)).map(|(_, process)| *process);
+            assert_eq!(watch, interactive.then(|| identity(CODEX)), "{exit}");
+        }
+    }
+
+    // The last read of the window is under way, and the others found a tool of
+    // Claude in front.
+    let mut sim = Sim::new(Box::new(|_, at| match at {
+        ..3000 => agent("claude-code", CLAUDE),
+        3000..5010 => ForegroundRead::OtherProcess,
+        _ => agent("codex", CODEX),
+    }));
+    sim.delay = Box::new(|_| 50);
+    sim.attach(local(1), true);
+    sim.run(3000);
+    sim.evidence(1, Evidence::Attach { interactive: true });
+    sim.run(5020);
+    assert_eq!(sim.reads.last(), Some(&(sid(1), 5000)));
+    sim.exit(1, CLAUDE);
+    sim.run(12_000);
+    assert_eq!(sim.agent(1).as_deref(), Some("codex"));
+    assert_eq!(sim.watches[&sid(1)].1, identity(CODEX));
+
+    // With no picture since the run was found, its end ends the reads.
+    let mut sim = Sim::new(Box::new(|_, _| agent("claude-code", CLAUDE)));
+    sim.attach(local(1), true);
+    sim.run(3000);
+    sim.evidence(1, Evidence::PromptReturn);
+    sim.run(3010);
+    sim.exit(1, CLAUDE);
+    sim.run(12_000);
+    assert_eq!(reads_between(&sim, 3000, 12_000), [0; 0]);
+    assert_eq!(sim.agent(1), None);
+}
+
+/// The new program is found wherever in a window its picture comes, also with
+/// the last read under way.
+#[test]
+fn an_attach_state_is_read_at_any_moment_of_a_window() {
+    for switch in (3000..5200).step_by(7) {
+        // A tool of Claude in front does not end the window, and neither does
+        // what starts Codex.
+        let mut sim = Sim::new(Box::new(move |_, at| match at {
+            ..3000 => agent("claude-code", CLAUDE),
+            _ if at < switch + 600 => ForegroundRead::OtherProcess,
+            _ => agent("codex", CODEX),
+        }));
+        sim.delay = Box::new(|_| 60);
+        sim.attach(local(1), true);
+        sim.run(2999);
+        sim.evidence(1, Evidence::Attach { interactive: true });
+        sim.run(switch);
+        assert_eq!(sim.agent(1).as_deref(), Some("claude-code"), "{switch}");
+        sim.evidence(1, Evidence::Attach { interactive: true });
+        sim.run(switch + 5000);
+        assert_eq!(sim.agent(1).as_deref(), Some("codex"), "{switch}");
+        assert_eq!(sim.watches[&sid(1)].1, identity(CODEX), "{switch}");
+    }
+}
+
+/// Pictures of one agent, some while a read is under way, keep its run and its
+/// exit wait, and the reads stop soon after the last.
+#[test]
+fn attach_states_of_one_agent_keep_its_run() {
+    let mut sim = Sim::new(starts("claude-code", CLAUDE, 0));
+    sim.attach(local(1), true);
+    sim.run(3000);
+    let watch = sim.watches[&sid(1)];
+    for at in (3000..5000).step_by(155) {
+        sim.run(at);
+        sim.evidence(1, Evidence::Attach { interactive: true });
+        assert_eq!(sim.shown(1), Some(("claude-code".into(), false)));
+    }
+    sim.run(20_000);
+    assert_eq!(sim.shown(1), Some(("claude-code".into(), false)));
+    assert_eq!(sim.watches[&sid(1)], watch);
+    let reads = [(3000, 5000), (5000, 20_000)];
+    let reads = reads.map(|(from, to)| reads_between(&sim, from, to).len());
+    assert_eq!(reads, [6, 1]);
 }
 
 /// Another process until `until`, then `cli` as `pid`.

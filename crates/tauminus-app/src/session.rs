@@ -2037,8 +2037,16 @@ impl Pump {
 
     /// Paints the screen model alone, and then the view from it. What a held
     /// session showed before is not new output: nothing that reacts to
-    /// output, records it or counts it may see it.
+    /// output, records it or counts it may see it. The observer takes the
+    /// terminal's modes from it.
     fn repaint(&mut self, paint: Repaint) {
+        if matches!(paint, Repaint::End { .. }) {
+            // Output that came before the picture is older than its modes.
+            self.flush();
+        }
+        if let Some(observed) = &self.control.observed {
+            observed.repaint(&paint);
+        }
         match paint {
             Repaint::Start { fresh } => {
                 self.flush();
