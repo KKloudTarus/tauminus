@@ -39,7 +39,7 @@ pub(super) fn stop_event_of(pid: u32, start: u64) -> String {
 pub(super) struct Came {
     /// A child ended.
     pub(super) child: bool,
-    /// The holder should end. Not heard on Windows.
+    /// The holder should end: its stop event was set.
     pub(super) terminate: bool,
 }
 

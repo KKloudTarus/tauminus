@@ -600,11 +600,12 @@ mod tests {
     }
 
     /// A process that waits, with the stop event a holder of its number and
-    /// start would have.
+    /// start would have. It starts nothing, so ending it leaves nothing.
     #[cfg(windows)]
     fn waiting() -> (std::process::Child, u64, crate::winsys::Event) {
-        let child = std::process::Command::new("cmd.exe")
-            .args(["/d", "/c", "ping -n 60 127.0.0.1 > nul"])
+        let child = std::process::Command::new("ping.exe")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
         let start = crate::winsys::Process::open(child.id(), false)
