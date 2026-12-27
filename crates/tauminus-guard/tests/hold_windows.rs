@@ -926,8 +926,11 @@ fn a_watcher_changes_nothing() {
 
 /// cmd.exe, which runs a batch file however its name is spelled, does not
 /// start in a folder on another machine: it would start in the Windows
-/// folder instead. From the same folder by its local name it runs.
+/// folder instead. From the same folder by its local name it runs. The
+/// folder is this machine's own, through its administrative share; the
+/// rule itself is tested in `pty_windows` without one.
 #[test]
+#[ignore = "needs this machine's administrative share; CI runs it on Windows"]
 fn cmd_does_not_start_in_a_folder_on_another_machine() {
     let place = Place::new();
     let script = place.root.join("sample.cmd");

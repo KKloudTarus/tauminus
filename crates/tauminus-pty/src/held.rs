@@ -465,9 +465,18 @@ fn argv_of(command: &CommandBuilder, shell: &LocalShell) -> Result<Program, Unhe
 /// user's, or the app's.
 #[cfg(windows)]
 pub(crate) fn start_folder(command: &CommandBuilder) -> Option<std::ffi::OsString> {
+    start_folder_in(command, &|folder| folder.is_dir())
+}
+
+/// [`start_folder`], with `is_dir` telling which folders are there.
+#[cfg(windows)]
+pub(crate) fn start_folder_in(
+    command: &CommandBuilder,
+    is_dir: &dyn Fn(&Path) -> bool,
+) -> Option<std::ffi::OsString> {
     let home = command
         .get_env("USERPROFILE")
-        .filter(|home| Path::new(home).is_dir());
+        .filter(|home| is_dir(Path::new(home)));
     let folder = command.get_cwd().map(OsStr::new).or(home);
     let folder = folder.map_or_else(std::env::current_dir, std::path::absolute);
     folder.ok().map(PathBuf::into_os_string)

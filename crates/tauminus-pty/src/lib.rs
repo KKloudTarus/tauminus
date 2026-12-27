@@ -578,23 +578,59 @@ fn let_programs_take_ctrl_c() {
 /// told as such, whatever else failed, so the pane can offer another.
 #[cfg(windows)]
 fn prepare(command: &mut CommandBuilder) -> Result<(), LaunchError> {
-    if let Some(folder) = held::start_folder(command) {
-        command.cwd(folder);
-    }
-    quote_for_batch(command)
-        .and_then(|starts| check_cmd_working_directory(command, starts.as_deref()))
-        .map_err(|error| unreadable_folder(command).unwrap_or(error))
+    prepare_in(
+        command,
+        &Folders {
+            is_dir: &|folder| folder.is_dir(),
+            read: &|folder| std::fs::read_dir(folder).map(drop),
+        },
+    )
 }
 
-/// The folder `command` starts in, when it cannot be read.
+/// How [`prepare`] looks at folders. A test answers for folders on other
+/// machines without reaching them, and counts what is asked.
 #[cfg(windows)]
-fn unreadable_folder(command: &CommandBuilder) -> Option<LaunchError> {
+struct Folders<'a> {
+    is_dir: &'a dyn Fn(&std::path::Path) -> bool,
+    read: &'a dyn Fn(&std::path::Path) -> io::Result<()>,
+}
+
+/// [`prepare`], looking at folders through `folders`.
+#[cfg(windows)]
+fn prepare_in(command: &mut CommandBuilder, folders: &Folders<'_>) -> Result<(), LaunchError> {
+    if let Some(folder) = held::start_folder_in(command, folders.is_dir) {
+        command.cwd(folder);
+    }
+    let starts = quote_for_batch(command)
+        .map_err(|error| unreadable_folder(command, folders.read).unwrap_or(error))?;
+    check_cmd_working_directory(command, starts.as_deref())
+}
+
+/// The folder `command` starts in, when it cannot be read. A folder on
+/// another machine is not reached for this.
+#[cfg(windows)]
+fn unreadable_folder(
+    command: &CommandBuilder,
+    read: &dyn Fn(&std::path::Path) -> io::Result<()>,
+) -> Option<LaunchError> {
     let path = std::path::Path::new(command.get_cwd()?);
-    let source = std::fs::read_dir(path).err()?;
+    if on_another_machine(path) {
+        return None;
+    }
+    let source = read(path).err()?;
     Some(LaunchError::FolderUnavailable {
         path: path.to_owned(),
         source,
     })
+}
+
+/// Whether `path` is a folder on another machine, as `\\server\share` or
+/// `\\?\UNC\server\share`, by its name alone.
+#[cfg(windows)]
+fn on_another_machine(path: &std::path::Path) -> bool {
+    use std::path::{Component, Prefix};
+    matches!(path.components().next(), Some(Component::Prefix(prefix))
+        if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..)))
 }
 
 /// What `command` starts, as [`quote_for_batch`] would choose it, without
@@ -650,13 +686,11 @@ fn check_cmd_working_directory(
     starts: Option<&std::path::Path>,
 ) -> Result<(), LaunchError> {
     use std::ffi::OsStr;
-    use std::path::{Component, Path, Prefix};
+    use std::path::Path;
     let Some(path) = command.get_cwd().map(Path::new) else {
         return Ok(());
     };
-    if let Some(Component::Prefix(prefix)) = path.components().next()
-        && matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
-    {
+    if on_another_machine(path) {
         // The app's own shell when nothing was named.
         let program = starts
             .map(Path::as_os_str)

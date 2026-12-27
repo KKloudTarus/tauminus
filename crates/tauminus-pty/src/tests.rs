@@ -1200,12 +1200,44 @@ mod windows {
         );
     }
 
+    /// [`prepare`] with folders on other machines made up: each is there and
+    /// none is reached. Gives what it said, and how many times it looked at
+    /// such a folder and read one.
+    fn prepare_offline(command: &mut CommandBuilder) -> (Result<(), LaunchError>, u32, u32) {
+        use std::cell::Cell;
+        let remote = |folder: &std::path::Path| folder.to_string_lossy().starts_with(r"\\");
+        let (looked, read) = (Cell::new(0), Cell::new(0));
+        let folders = Folders {
+            is_dir: &|folder| {
+                if remote(folder) {
+                    looked.set(looked.get() + 1);
+                    return true;
+                }
+                folder.is_dir()
+            },
+            read: &|folder| {
+                if remote(folder) {
+                    read.set(read.get() + 1);
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+                std::fs::read_dir(folder).map(drop)
+            },
+        };
+        let said = prepare_in(command, &folders);
+        (said, looked.get(), read.get())
+    }
+
+    /// Whether `said` is cmd.exe's refusal of a folder on another machine.
+    fn refused_as_unc(said: &Result<(), LaunchError>) -> bool {
+        matches!(said, Err(LaunchError::FolderUnavailable { source, .. })
+            if source.kind() == io::ErrorKind::Unsupported)
+    }
+
+    /// cmd.exe, also for a batch file however its name is spelled, is refused
+    /// a folder on another machine by its name alone: the folder is never
+    /// reached. From a folder on this one it starts.
     #[test]
     fn cmd_refuses_a_unc_working_directory_for_explicit_and_default_shells() {
-        let refused = |command: &mut CommandBuilder| {
-            matches!(prepare(command), Err(LaunchError::FolderUnavailable { .. }))
-        };
-        // A batch file runs in cmd.exe, also when its name ends in `\.`.
         let local = tempfile::tempdir().unwrap();
         let script = local.path().join("sample.cmd");
         std::fs::write(&script, "@echo off\r\n").unwrap();
@@ -1222,27 +1254,29 @@ mod windows {
             for program in &programs {
                 let mut explicit = CommandBuilder::new(program);
                 explicit.cwd(folder);
-                assert!(refused(&mut explicit), "{program} in {folder}");
+                let (said, looked, read) = prepare_offline(&mut explicit);
+                assert!(refused_as_unc(&said), "{program} in {folder}: {said:?}");
+                assert_eq!((looked, read), (0, 0), "{program} in {folder}");
                 let mut here = CommandBuilder::new(program);
                 here.cwd(local.path());
-                assert!(prepare(&mut here).is_ok(), "{program} here");
+                assert!(prepare_offline(&mut here).0.is_ok(), "{program} here");
             }
             let mut default = CommandBuilder::new_default_prog();
             default.cwd(folder);
             default.env("ComSpec", "cmd.exe");
-            assert!(refused(&mut default));
+            let (said, looked, read) = prepare_offline(&mut default);
+            assert!(refused_as_unc(&said), "{said:?}");
+            assert_eq!((looked, read), (0, 0));
             default.env("ComSpec", "pwsh.exe");
-            assert!(prepare(&mut default).is_ok());
+            assert!(prepare_offline(&mut default).0.is_ok());
         }
     }
 
     /// The folder a launch starts in when none is named, the user's, is
-    /// checked as one that is named: cmd.exe cannot start in a share.
+    /// checked as one that is named: cmd.exe cannot start in a share. Only
+    /// whether the profile is there is asked of it; it is never read.
     #[test]
     fn cmd_refuses_a_unc_profile_when_no_folder_is_named() {
-        let refused = |command: &mut CommandBuilder| {
-            matches!(prepare(command), Err(LaunchError::FolderUnavailable { .. }))
-        };
         let local = tempfile::tempdir().unwrap();
         let script = local.path().join("sample.cmd");
         std::fs::write(&script, "@echo off\r\n").unwrap();
@@ -1250,30 +1284,26 @@ mod windows {
         let system = std::env::var("SystemRoot").unwrap();
         let cmd = format!(r"{system}\System32\cmd.exe");
         let programs = [cmd.clone(), script.clone(), format!(r"{script}\.")];
-        // The same folder, reached through this machine's own share.
-        let text = local.path().to_str().unwrap();
-        let (drive, rest) = text.split_once(':').unwrap();
-        let profiles = [
-            format!(r"\\localhost\{drive}${rest}"),
-            format!(r"\\?\UNC\localhost\{drive}${rest}"),
-        ];
-        for profile in &profiles {
-            assert!(std::path::Path::new(profile).is_dir(), "{profile}");
+        for profile in [r"\\server\share\home", r"\\?\UNC\server\share\home"] {
             for program in &programs {
                 let mut unnamed = CommandBuilder::new(program);
                 unnamed.env("USERPROFILE", profile);
-                assert!(refused(&mut unnamed), "{program} from {profile}");
+                let (said, looked, read) = prepare_offline(&mut unnamed);
+                assert!(refused_as_unc(&said), "{program} from {profile}: {said:?}");
+                assert_eq!((looked, read), (1, 0), "{program} from {profile}");
                 let mut here = CommandBuilder::new(program);
                 here.env("USERPROFILE", profile);
                 here.cwd(local.path());
-                assert!(prepare(&mut here).is_ok(), "{program} here");
+                let (said, _, read) = prepare_offline(&mut here);
+                assert!(said.is_ok(), "{program} here: {said:?}");
+                assert_eq!(read, 0);
             }
             let mut default = CommandBuilder::new_default_prog();
             default.env("USERPROFILE", profile);
             default.env("ComSpec", "cmd.exe");
-            assert!(refused(&mut default));
+            assert!(refused_as_unc(&prepare_offline(&mut default).0));
             default.env("ComSpec", "pwsh.exe");
-            assert!(prepare(&mut default).is_ok());
+            assert!(prepare_offline(&mut default).0.is_ok());
         }
     }
 
