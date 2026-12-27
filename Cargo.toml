@@ -129,7 +129,8 @@ unimplemented = "deny"
 
 # Backtraces keep their file and line. Full debug information made one build of
 # the tests write over 24 GB, and rustc needed more than 5 GB for the desktop
-# crate. For a debugger that shows variables: CARGO_PROFILE_DEV_DEBUG=full.
+# crate. For a debugger that shows variables: CARGO_PROFILE_DEV_DEBUG=full, and for
+# a dependency also --config 'profile.dev.package."*".debug="full"'.
 [profile.dev]
 debug = "line-tables-only"
 

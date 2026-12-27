@@ -80,7 +80,7 @@ runs on its own:
 | Command | What it runs |
 |---|---|
 | `cargo xtask deps` | The dependency rules between layers (`LAYER_RULES` in `xtask/src/main.rs`) |
-| `cargo xtask rust` | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`. On Linux the tests write to a folder in `/dev/shm`, unless `TMPDIR` names another |
+| `cargo xtask rust` | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`. On Linux the tests write to a folder in `/dev/shm`, if programs may run there and `TMPDIR` names no other |
 | `cargo xtask bindings` | Regenerates `apps/desktop/src/ipc/bindings.ts`, `apps/desktop/src/ipc/observed-agent-fixtures.ts`, `apps/desktop/src/ipc/agent-products-fixture.ts` and `docs/agent-results.md` (from the agent evidence slots); commit all four |
 | `cargo xtask web` | `pnpm format:check`, `pnpm lint`, `pnpm typecheck`, `pnpm test` |
 
