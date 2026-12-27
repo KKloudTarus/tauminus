@@ -592,7 +592,8 @@ impl Writer {
     /// Looks whether the file moved aside is still the version the user
     /// approved. The host reads its contents: until the copy is in its place
     /// nobody finds a file there, and a download would take the longest part of
-    /// that.
+    /// that. The answer is about the bytes the host has read: a program that
+    /// still has the file open can write to it afterwards.
     async fn is_version(
         &self,
         old: &str,

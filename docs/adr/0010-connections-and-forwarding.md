@@ -206,7 +206,9 @@ names.
 
 On an SSH host the original is never deleted. It stays beside the new file under
 that name, and the finished transfer names it, so every Replace leaves one more
-file for the user to delete. SFTP deletes by name only: after the digest, a program
+file for the user to delete. Where that name would be longer than 255 bytes the
+file is called `.tauminus-old-<tag>` only, which a listing without hidden files
+does not show. SFTP deletes by name only: after the digest, a program
 that had the file open can still write to it, and another file can be saved under
 its name. We tried a read lease on Linux, which tells whether someone may write to
 the file, but it ends with the helper and says nothing about the time until the

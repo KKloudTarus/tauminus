@@ -4397,12 +4397,16 @@ mod host_to_host {
                 tokio::task::yield_now().await;
             }
             std::fs::set_permissions(&replace.state, mode(0o500)).unwrap();
+            std::future::pending::<()>().await;
         };
         let replaced = b
             .sftp
             .upload_interactive(&replace, progress().0, never(), approved);
-        let (replaced, ()) = tokio::time::timeout(Duration::from_secs(60), async {
-            tokio::join!(replaced, shut)
+        let replaced = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::select! {
+                replaced = replaced => replaced,
+                () = shut => unreachable!("it only ends with the Replace"),
+            }
         })
         .await
         .expect("a Replace that gives up");
