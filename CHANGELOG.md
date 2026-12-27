@@ -83,6 +83,10 @@ and this project adheres to
 
 ### Fixed
 
+- A finished agent keeps its **Done** notification when its CLI then clears its
+  status, and **Mark as read** no longer drops the notification of a question
+  that arrived meanwhile
+  ([#1182](https://github.com/KKloudTarus/tauminus/issues/1182)).
 - **Transfers** says when a file's folder has not been published yet. A
   collapsed queue stays collapsed when you switch hosts or sections in
   **Host tools** ([#1158](https://github.com/KKloudTarus/tauminus/issues/1158)).

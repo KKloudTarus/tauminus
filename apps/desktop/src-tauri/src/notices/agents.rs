@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use tauminus_app::agents::{AgentChange, AgentRow, ListEvent};
+use tauminus_app::agents::{AgentChange, AgentRow, AgentSessions, ListEvent};
 use tauminus_app::observer::{
     ChangeKind, Observation as ObservedRun, ObservationId, Observations, StreamItem,
 };
@@ -80,7 +80,23 @@ impl AgentNotices {
         });
     }
 
-    pub(crate) fn seen_if(&self, key: &NoticeKey, still_current: impl FnOnce() -> bool) {
+    /// As [`Self::observed_seen`], for an agent started from the app. A mark
+    /// with no serial is for whatever result the row has.
+    pub(crate) fn managed_seen(
+        &self,
+        sessions: &AgentSessions,
+        key: &SessionKey,
+        serial: Option<u64>,
+    ) {
+        self.seen_if(&NoticeKey::Managed(key.clone()), || {
+            sessions.row(key).is_some_and(|row| {
+                serial.is_none_or(|serial| row.state.result_serial() == serial)
+                    && !row.state.activity().needs_input()
+            })
+        });
+    }
+
+    fn seen_if(&self, key: &NoticeKey, still_current: impl FnOnce() -> bool) {
         let mut device = self.lock();
         // A delayed acknowledgement cannot discard a newer pending notification.
         if still_current() {
@@ -133,6 +149,15 @@ pub(crate) fn agent_notice_mute(
     Ok(state.gate.is_muted(&key))
 }
 
+/// A `clear` makes a finished turn Unknown, and an `idle` after it Idle, with
+/// no new result: a pending notice takes the two as one.
+const fn settled(activity: Activity) -> Activity {
+    match activity {
+        Activity::Unknown => Activity::Idle,
+        other => other,
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Observation {
     activity: Activity,
@@ -146,7 +171,7 @@ struct Observation {
 impl From<&AgentRow> for Observation {
     fn from(row: &AgentRow) -> Self {
         Self {
-            activity: row.state.activity(),
+            activity: settled(row.state.activity()),
             serial: row.state.result_serial(),
             input: row.state.input_kind(),
             question: row
@@ -277,7 +302,7 @@ impl From<&ObservedRun> for Found {
     fn from(row: &ObservedRun) -> Self {
         Self {
             session: row.session,
-            activity: row.status.activity,
+            activity: settled(row.status.activity),
             serial: row.status.result_serial,
             input: row.status.input_kind,
             stale: row.status.stale,
@@ -1446,6 +1471,100 @@ pub(crate) mod tests {
                 1,
             );
             assert_eq!(desk.after(1_501).await, [(desk.run(id), Notice::Completed)]);
+        });
+    }
+
+    #[test]
+    fn a_late_seen_mark_leaves_the_managed_question_queued_before_it() {
+        let (mut desk, runtime) = desk("notice-managed-late-seen");
+        let agent = quiet_agent(&desk);
+        runtime.block_on(async {
+            desk.say(&agent, 1, StatusState::Working);
+            desk.say(&agent, 2, StatusState::Done);
+            desk.pump().await;
+            let app = desk.app.handle().clone();
+            let sessions = Arc::clone(&app.state::<AgentsState>().sessions);
+            let serial = sessions.row(&agent.key).unwrap().state.result_serial();
+            // Pause the acknowledgement after its serial was accepted.
+            let device = crate::layout::PaneLayoutClass::Desktop.into();
+            assert!(sessions.seen_on(&agent.key, device, Some(serial)).unwrap());
+            desk.pump().await;
+            desk.say(&agent, 3, StatusState::Blocked(Some(InputKind::Permission)));
+            // Queue the question's delivery, and resume before it runs.
+            let event = desk.list.next().await.unwrap();
+            let show = desk.show();
+            desk.managed.observe(&app, event, show);
+            app.state::<AgentNotices>()
+                .managed_seen(&sessions, &agent.key, Some(serial));
+            assert_eq!(
+                desk.after(1).await,
+                [(agent_target(&agent), Notice::NeedsInput)]
+            );
+            assert_eq!(desk.after(10_000).await, []);
+        });
+    }
+
+    /// A `clear` makes a finished turn Unknown and an `idle` after it Idle,
+    /// with the serial the Done waits on. Each case: the two reports 500 ms
+    /// apart, and whether work resumes after them.
+    const CLEARED: [([StatusState; 2], bool); 4] = [
+        ([StatusState::Clear, StatusState::Idle], false),
+        ([StatusState::Done, StatusState::Clear], false),
+        ([StatusState::Clear, StatusState::Idle], true),
+        ([StatusState::Done, StatusState::Clear], true),
+    ];
+
+    #[test]
+    fn a_clear_within_the_hold_keeps_one_done_of_a_managed_agent() {
+        let (mut desk, runtime) = desk("notice-managed-clear");
+        let agents = CLEARED.map(|_| quiet_agent(&desk));
+        runtime.block_on(async {
+            for (agent, (case @ [end, then], resumes)) in agents.iter().zip(CLEARED) {
+                desk.say(agent, 1, StatusState::Working);
+                desk.pump().await;
+                desk.say(agent, 2, end);
+                assert_eq!(desk.after(500).await, []);
+                desk.say(agent, 3, then);
+                if resumes {
+                    desk.pump().await;
+                    desk.say(agent, 4, StatusState::Working);
+                }
+                assert_eq!(desk.after(999).await, []);
+                let done = (!resumes).then(|| (agent_target(agent), Notice::Completed));
+                assert_eq!(
+                    desk.after(2).await,
+                    Vec::from_iter(done),
+                    "{case:?} {resumes}"
+                );
+            }
+            assert_eq!(desk.after(10_000).await, []);
+        });
+    }
+
+    #[test]
+    fn a_clear_within_the_hold_keeps_one_done_of_an_observed_run() {
+        let (mut desk, runtime) = desk("notice-observed-clear");
+        runtime.block_on(async {
+            for (session, (case @ [end, then], resumes)) in (1..).zip(CLEARED) {
+                let (id, generation) = desk.find(session);
+                desk.run_says(session, generation, 1, StatusState::Working);
+                desk.pump().await;
+                desk.run_says(session, generation, 2, end);
+                assert_eq!(desk.after(500).await, []);
+                desk.run_says(session, generation, 3, then);
+                if resumes {
+                    desk.pump().await;
+                    desk.run_says(session, generation, 4, StatusState::Working);
+                }
+                assert_eq!(desk.after(999).await, []);
+                let done = (!resumes).then(|| (desk.run(id), Notice::Completed));
+                assert_eq!(
+                    desk.after(2).await,
+                    Vec::from_iter(done),
+                    "{case:?} {resumes}"
+                );
+            }
+            assert_eq!(desk.after(10_000).await, []);
         });
     }
 

@@ -92,7 +92,7 @@
   --tm-mark-raspberrypi: #a22846;
   --tm-mark-gitlab: #fc6d26;
   --tm-mark-bitbucket: #0052cc;
-  --tm-hover: oklch(0.25 0.02 250 / 0.041);
+  --tm-hover: oklch(0.25 0.02 250 / 0.037);
   --tm-pressed: oklch(0.25 0.02 250 / 0.1);
   --tm-off: oklch(0.86 0.008 250);
   --tm-focus-border: oklch(0.55 0.13 255);
@@ -478,7 +478,7 @@
   --tm-mark-raspberrypi: #a22846;
   --tm-mark-gitlab: #fc6d26;
   --tm-mark-bitbucket: #0052cc;
-  --tm-hover: oklch(0.25 0.02 250 / 0.041);
+  --tm-hover: oklch(0.25 0.02 250 / 0.037);
   --tm-pressed: oklch(0.25 0.02 250 / 0.1);
   --tm-off: oklch(0.86 0.008 250);
   --tm-focus-border: oklch(0.55 0.13 255);

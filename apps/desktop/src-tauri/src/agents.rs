@@ -20,7 +20,6 @@ use tauminus_app::ports::{
 use tauminus_app::preflight::Preflight;
 use tauminus_domain::agent_launch::{AgentCli, AgentMode, LaunchToken};
 use tauminus_domain::agent_status::{Activity, HostTime, InputKind, Source, TurnResult};
-use tauminus_domain::notify_gate::NoticeKey;
 use tauminus_domain::preflight::{CheckStatus, HostInventory};
 use tauminus_domain::{
     HostId, HostRef, OsFamily, ProjectId, RuntimeId, RuntimeInstance, SessionKey,
@@ -1118,14 +1117,7 @@ pub(crate) fn agent_seen(
     )? {
         return Ok(());
     }
-    notices.seen_if(&NoticeKey::Managed(key.clone()), || {
-        serial.is_none_or(|observed| {
-            agents
-                .sessions
-                .row(&key)
-                .is_some_and(|row| row.state.result_serial() == observed)
-        })
-    });
+    notices.managed_seen(&agents.sessions, &key, serial);
     Ok(())
 }
 
