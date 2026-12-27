@@ -16,7 +16,7 @@
 //! is read apart from them, and only a difference becomes a change. A picture
 //! with no `clear`, from a holder that keeps none, leaves them as they are.
 
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -35,9 +35,6 @@ pub struct PaneStatus {
     /// A notice of a change is on its way to the observer: a pane known by
     /// its reports alone queues one at a time (#1184).
     pub(crate) noticed: AtomicBool,
-    /// How often a return to the prompt cleared the records: a notice from
-    /// before the last one drains nothing of a followed pane.
-    pub(crate) returns: AtomicU64,
 }
 
 #[derive(Debug, Default)]

@@ -180,13 +180,6 @@ struct Followed {
     down: Option<u64>,
 }
 
-impl Followed {
-    /// When its `clear` ends the run: never while the link is down.
-    fn due(&self) -> Option<u64> {
-        self.ends.filter(|_| self.down.is_none())
-    }
-}
-
 /// What the session path saw. The time comes with the call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Evidence {
@@ -788,7 +781,11 @@ impl RunTracker {
 
     /// When the next followed run ends by its `clear`.
     pub fn next_end(&self) -> Option<u64> {
-        self.followed.values().filter_map(Followed::due).min()
+        self.followed
+            .values()
+            .filter(|pane| pane.down.is_none())
+            .filter_map(|pane| pane.ends)
+            .min()
     }
 
     /// Ends the followed runs whose `clear` is [`CLEAR_ENDS_MS`] old.
@@ -796,7 +793,7 @@ impl RunTracker {
         let due: Vec<_> = self
             .followed
             .iter()
-            .filter(|(_, pane)| pane.due().is_some_and(|ends| ends <= now))
+            .filter(|(_, pane)| pane.down.is_none() && pane.ends.is_some_and(|ends| ends <= now))
             .map(|(&session, _)| session)
             .collect();
         for session in due {
@@ -804,28 +801,18 @@ impl RunTracker {
         }
     }
 
-    /// The changes of a followed pane's records, for
-    /// [`follow_report`](Self::follow_report), when its notice came after
-    /// `returns` returns to the prompt. After a later return what waits is
-    /// the next command's, and its own notice is behind that return.
-    pub fn drain_followed(&mut self, session: SessionId, returns: u64) -> Vec<StatusChange> {
-        use std::sync::atomic::Ordering::{Acquire, Release};
-        let Some(pane) = self.followed.get(&session) else {
-            return Vec::new();
-        };
-        let mut records = pane.status.records();
-        if pane.status.returns.load(Acquire) != returns {
-            return Vec::new();
-        }
-        // Before the drain: what comes during it gets a notice of its own.
-        pane.status.noticed.store(false, Release);
-        records.drain()
-    }
-
     /// The pane's records have a change. For a bound run, the changes to
-    /// [`apply_report`](Self::apply_report), one batch each. Otherwise they
-    /// stay in the records, and a window opens at `now` to find the run.
+    /// [`apply_report`](Self::apply_report), one batch each; for a followed
+    /// pane, to [`follow_report`](Self::follow_report). Otherwise they stay
+    /// in the records, and a window opens at `now` to find the run.
     pub fn reported(&mut self, session: SessionId, now: u64) -> Vec<StatusChange> {
+        if let Some(pane) = self.followed.get(&session) {
+            // Before the drain: what comes during it gets a notice of its own.
+            pane.status
+                .noticed
+                .store(false, std::sync::atomic::Ordering::Release);
+            return pane.status.records().drain();
+        }
         let Some(pane) = self.panes.get_mut(&session) else {
             return Vec::new();
         };

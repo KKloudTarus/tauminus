@@ -1010,51 +1010,6 @@ async fn the_return_to_the_prompt_ends_a_followed_run() {
     assert_ne!(world.row(1).unwrap().id, first);
 }
 
-/// The task has not run yet: the notice from before the return must not take
-/// the report of the command after it.
-#[tokio::test(start_paused = true)]
-async fn a_return_queued_behind_a_notice_keeps_the_next_commands_run() {
-    let world = World::new();
-    let pane = follows(&world, 1);
-    wait(10).await;
-    pane.submitted_lines(1);
-    says(&pane, "state=working:app=claude-code");
-    pane.output(b"\x1b]133;D\x07");
-    says(&pane, "state=working:app=codex");
-    wait(10).await;
-    assert_eq!(world.shown(1).as_deref(), Some("codex"));
-}
-
-/// The queue was full at the return to the prompt: the resync and the notice
-/// behind it go with a later report. Another product replaces the run; the
-/// same product continues it, as nothing tells the two commands apart.
-#[tokio::test(start_paused = true)]
-async fn a_late_resync_replaces_the_run_only_for_another_product() {
-    for (next, replaced) in [("codex", true), ("claude-code", false)] {
-        let world = World::with_capacity(2);
-        let pane = follows(&world, 1);
-        let others = [follows(&world, 2), follows(&world, 3)];
-        pane.submitted_lines(1);
-        says(&pane, "state=working:app=claude-code");
-        wait(10).await;
-        let first = world.row(1).unwrap().id;
-        // Other panes' notices fill the queue.
-        for other in &others {
-            says(other, "state=working:app=claude-code");
-        }
-        pane.output(b"\x1b]133;D\x07");
-        says(&pane, &format!("state=working:app={next}"));
-        wait(10).await;
-        assert_eq!(world.row(1).unwrap().id, first, "nothing was sent");
-
-        says(&pane, &format!("state=blocked:app={next}"));
-        wait(10).await;
-        assert_eq!(world.shown(1).as_deref(), Some(next));
-        assert_eq!(world.activity(1), Some(Activity::NeedsInput));
-        assert_eq!(world.row(1).unwrap().id != first, replaced, "{next}");
-    }
-}
-
 #[tokio::test(start_paused = true)]
 async fn a_local_pane_with_no_root_is_followed() {
     let world = World::new();
