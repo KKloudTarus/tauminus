@@ -605,6 +605,24 @@ describe("opening an Agents row", () => {
     await waitFor(() => expect(app.workspace.activeTab?.id).toBe(tabId));
   });
 
+  it("keeps the notified session while the list cannot load, and opens it after Retry", async () => {
+    const list = vi.spyOn(fakeAgents, "list").mockRejectedValueOnce(new Error("Too many lists"));
+    try {
+      const { app, key, lifecycle, tabId } = await hostRow();
+      leave(app);
+      lifecycle.openAgentNotice(key);
+      const retry = region().getByRole("button", { name: "Retry" });
+      await expect.element(retry).toBeVisible();
+      await settle();
+      expect(app.getState().notificationTarget).toEqual(key);
+      await retry.click();
+      await waitFor(() => expect(app.workspace.activeTab?.id).toBe(tabId));
+      expect(app.getState().notificationTarget).toBeUndefined();
+    } finally {
+      list.mockRestore();
+    }
+  });
+
   it("opens the notified sessions one after the other", async () => {
     const { app, host, key: first, lifecycle } = await hostRow();
     const { tabId } = openWork(app, host.id, "review");

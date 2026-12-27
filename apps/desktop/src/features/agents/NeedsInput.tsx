@@ -31,10 +31,11 @@ const noSubscribe = () => () => {};
 export function NeedsInputButton({ shell, phone = false }: { shell: Workbench; phone?: boolean }) {
   const [button, setButton] = useState<HTMLButtonElement | null>(null);
   const target = useSyncExternalStore(shell.subscribe, () => shell.getState().notificationTarget);
-  const loaded = useSyncExternalStore(
-    shell.agentSessions?.subscribe ?? noSubscribe,
-    () => shell.agentSessions?.getSnapshot().loaded,
-  );
+  // A list that failed to load says nothing about the session, so the click waits for Retry.
+  const loaded = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () => {
+    const sessions = shell.agentSessions?.getSnapshot();
+    return sessions?.loaded && sessions.error === undefined;
+  });
   const openNotice = useOpenRow(shell, () => {
     const tab = shell.workspace.activeTab;
     shell.savedWorkspaces.closeStart(false);

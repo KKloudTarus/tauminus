@@ -2122,7 +2122,7 @@ async fn verify_report_reconnect(setup: Setup) {
     expect_completion();
     assert!(matches!(
         notices.try_recv(),
-        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
     ));
     assert_eq!(prompts.asked().len(), 0, "unexpected authentication prompt");
     assert_eq!(sha256(&destination).await, expected);
