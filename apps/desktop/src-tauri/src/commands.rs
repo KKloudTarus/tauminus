@@ -204,6 +204,7 @@ pub(crate) async fn local_shells(
             }
         }
         let shells = shells.inner().clone();
+        tauminus_app::search_path::settled().await;
         tauri::async_runtime::spawn_blocking(move || shells.shells())
             .await
             .map_err(|e| CommandError::new(ErrorCode::Internal, e.to_string()))?

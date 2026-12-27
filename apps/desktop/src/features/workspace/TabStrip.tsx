@@ -286,9 +286,6 @@ export function TabStrip({ shell, files }: TabStripProps) {
           label="New tab"
           size="sm"
           className="sticky right-0 ml-0.5 h-(--tm-header-height) w-9 pointer-coarse:w-(--tm-touch-target) shrink-0 self-center bg-surface-1 text-muted hover:bg-hover hover:text-foreground"
-          {...(active?.diff
-            ? { disabled: true, reason: "Select a terminal tab to use the launcher." }
-            : {})}
           icon={<Plus />}
           {...(newTabHint
             ? { kbd: `${displayChord(newTabHint, shell.platform)} for a local terminal` }

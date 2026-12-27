@@ -4,7 +4,7 @@
 use std::ops::{Deref, DerefMut};
 
 use tauminus_app::pane_status::PaneStatus;
-use tauminus_domain::agent_status::InputKind;
+use tauminus_domain::agent_status::{AgentState, InputKind, Source};
 use tauminus_domain::osc_status::{MAX_CHANGES, StatusState};
 
 use super::*;
@@ -437,7 +437,10 @@ fn stamps_increase_across_sources_and_panes() {
                 other => panic!("{other:?}"),
             }
         }
-        PaneSignal::Gap | PaneSignal::ReportsLost | PaneSignal::StillWorking(_) => {
+        PaneSignal::Gap
+        | PaneSignal::ReportsLost
+        | PaneSignal::Redrawn
+        | PaneSignal::StillWorking(_) => {
             panic!("gap")
         }
     };
@@ -785,4 +788,42 @@ fn an_empty_rule_set_is_unknown_and_never_idle() {
         assert_eq!(pane.evaluate(start + MS(ms), AT, Some(&empty)), None);
         assert_eq!(pane.due(start), None);
     }
+}
+
+/// Rules turned off while the screen is lost say nothing of a prompt it may
+/// show: the gap ends only once the screen is whole.
+#[test]
+fn rules_turned_off_do_not_end_a_gap() {
+    let mut pane = pane();
+    let empty = (Arc::new(RuleSet::parse_for("demo", "").unwrap()), true);
+    let start = Instant::now();
+    let mut state = AgentState::launched(AT).apply(Evidence::Osc7501(
+        Stamp { seq: 1, at: AT },
+        StatusState::Working,
+    ));
+    pane.gap(size(40, 10));
+    state = state.mark_gap(Source::Screen);
+    let Some(PaneSignal::Evidence { evidence, .. }) = pane.evaluate(start, AT, Some(&empty)) else {
+        panic!("the rules' word was not taken back");
+    };
+    state = state.apply(evidence);
+    assert!(state.is_stale());
+    assert_eq!(pane.evaluate(start, AT, Some(&empty)), None);
+    feed(&mut pane, b"\x1bc plain");
+    assert_eq!(
+        pane.evaluate(start, AT, Some(&empty)),
+        Some(PaneSignal::Redrawn)
+    );
+    assert!(!state.screen_redrawn().is_stale());
+    assert_eq!(pane.evaluate(start, AT, Some(&empty)), None);
+    // Turned off on a whole screen: both, one after the other.
+    let mut pane = pane_of(size(40, 10), "demo");
+    pane.gap(size(40, 10));
+    feed(&mut pane, b"\x1bc plain");
+    assert!(pane.evaluate(start, AT, Some(&empty)).is_some());
+    assert!(pane.due(start).is_some());
+    assert_eq!(
+        pane.evaluate(start, AT, Some(&empty)),
+        Some(PaneSignal::Redrawn)
+    );
 }

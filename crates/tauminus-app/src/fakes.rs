@@ -381,6 +381,8 @@ pub(crate) struct Store {
     pub(crate) fed: Mutex<Vec<(u64, Vec<u8>)>>,
     /// Mode and time each finished copy was given.
     pub(crate) finished: Mutex<Vec<(String, crate::ports::CopyMeta)>>,
+    /// What the user has to know of a finished copy or upload.
+    pub(crate) warning: Mutex<Option<String>>,
     /// Bytes the fake gives per read and takes per write.
     pub(crate) chunk: AtomicUsize,
 }
@@ -589,6 +591,9 @@ impl crate::ports::RemoteWrite for FakeWriter {
                 .push((self.job.to.clone(), meta));
             Ok(())
         })
+    }
+    fn warning(&self) -> Option<String> {
+        self.store.warning.lock().unwrap().clone()
     }
     fn abort(&self, keep: bool) -> BoxFuture<'_, ()> {
         if self.ended.load(Ordering::SeqCst) {
@@ -1076,6 +1081,18 @@ impl crate::ports::SftpPort for FakeSftp {
         cancel: watch::Receiver<()>,
         _approval: Option<crate::FileVersion>,
     ) -> BoxFuture<'a, Result<u64, crate::ports::SftpError>> {
+        self.upload(job, progress, cancel)
+    }
+    fn upload_attempt<'a>(
+        &'a self,
+        job: &'a crate::ports::Upload,
+        progress: watch::Sender<crate::ports::TransferProgress>,
+        cancel: watch::Receiver<()>,
+        attempt: &'a mut crate::ports::UploadAttempt,
+    ) -> BoxFuture<'a, Result<u64, crate::ports::SftpError>> {
+        attempt
+            .warning
+            .clone_from(&self.store.warning.lock().unwrap());
         self.upload(job, progress, cancel)
     }
     fn open_write_interactive<'a>(

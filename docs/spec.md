@@ -377,7 +377,9 @@ permission, unsupported platform. Each class has its own message and action.
   applies to new terminals and never changes a running session.
 - **Agent CLIs:** finds which are installed, their executables and versions,
   and whether they run for the connected account. *Installed* is told apart
-  from *signed in and ready* where the CLI allows the check.
+  from *signed in and ready* where the CLI allows the check. On a Mac an app
+  opened from Finder looks on the `PATH` of the login shell, as a terminal does
+  ([ADR 0054](adr/0054-path-from-the-login-shell.md)).
 - Finding, choosing and installing a session runtime is withdrawn
   ([ADR 0052](adr/0052-remove-tmux-and-herdr.md)).
 - Preflight and every background check never install or upgrade anything,
@@ -490,8 +492,8 @@ host and shows none that it did not open.
 - A plain local shell that runs an agent CLI typed at its prompt (`claude`,
   `codex`, …) shows that CLI's mark on its tab until the CLI exits. The app
   looks at what runs in front of the shell only after the user presses
-  Enter, and then while something runs (Windows and Linux). A PowerShell tab
-  shows the PowerShell mark.
+  Enter, and then while something runs. A PowerShell tab shows the PowerShell
+  mark.
 - Maximise then restore keeps the split ratio, the selected tab, the content
   and the focus.
 - Closing a tab or pane ends a local process and a kept terminal, on a host too,
@@ -1332,8 +1334,8 @@ Triggers cannot request YOLO or inherit local launch grants.
 - The Hosts page is one list of evenly spaced rows: Address
   (`user@host:port`, or "Local, no SSH"), Connection, Freshness,
   Identity, Shells and Projects. An SSH host that is up offers no Reconnect, and the
-  guard helper sits under the actions. The helper serves the agent status
-  hooks, the journal and supervised Codex; it runs no guard checks.
+  guard helper sits under the actions. The helper keeps terminals running
+  without the app; it runs no guard checks.
 - Keys & vaults switches Identities and Known hosts with a segmented control;
   the vault header shows its state (Unlocked, Locked, Not set up) in colour.
   Terminal tools switches Snippets, Session logs and History the same way.
@@ -1585,8 +1587,7 @@ The app can update itself. It only checks agent CLIs on a host.
   explicitly started local processes for installed, version-checked CLIs.
   Settings names each found CLI that YOLO leaves out and why: no
   approval-free mode, an unknown version or a release not verified for YOLO
-  (#1040). Codex has its own list of verified releases, separate from the
-  supervised one. Native consent names the computer, selected tools and consequences before
+  (#1040). Codex has its own list of verified releases. Native consent names the computer, selected tools and consequences before
   enabling or expanding a device-only selection. Legacy defaults grant nothing.
   A grant binds each tool's path, version, the file that very path leads to
   (not another entry of the same install) and the program that gets the flags:

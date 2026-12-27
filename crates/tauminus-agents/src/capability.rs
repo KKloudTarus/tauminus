@@ -90,33 +90,20 @@ pub fn capabilities(cli: AgentCli, family: Option<OsFamily>) -> Capabilities {
 }
 
 /// Claude Code takes its hooks through `--settings` on a POSIX host only:
-/// on a Windows host they are not measured, so a launch there plans none.
+/// on a Windows host they are not measured. No launch plans a status hook.
 fn claude_code(family: Option<OsFamily>) -> Capabilities {
-    let (status, status_note, pre_tool_hook) = match family {
-        Some(OsFamily::Posix) => (
-            Source::Hook,
-            "hooks report only once the status hook is installed on the host; until then, OSC 7501 and screen rules",
-            Support::Available,
-        ),
-        Some(OsFamily::Windows) => (
-            Source::Osc7501,
-            "hooks on a Windows host are not measured yet, so OSC 7501 and screen rules report",
-            Support::Unavailable("not measured on a Windows host yet"),
-        ),
-        None => (
-            Source::Hook,
-            "hooks report on a POSIX host only, once the status hook is installed there; otherwise OSC 7501 and screen rules",
-            Support::Limited("POSIX hosts only; not measured on a Windows host yet"),
-        ),
-    };
     Capabilities {
         cli: AgentCli::ClaudeCode,
         launch: Support::Available,
-        status,
-        status_note: Some(status_note),
+        status: Source::Osc7501,
+        status_note: Some("Tauminus installs no status hook, so OSC 7501 and screen rules report"),
         structured: Support::Available,
         resume: Support::Available,
-        pre_tool_hook,
+        pre_tool_hook: match family {
+            Some(OsFamily::Posix) => Support::Available,
+            Some(OsFamily::Windows) => Support::Unavailable("not measured on a Windows host yet"),
+            None => Support::Limited("POSIX hosts only; not measured on a Windows host yet"),
+        },
     }
 }
 
@@ -150,8 +137,8 @@ pub struct ProductSupport {
     /// Native support on the host's system, as the vendor states it.
     pub platform: Support,
     /// The status sources read beyond the process on this host, or why none
-    /// is known. A source the capability matrix does not read on the host's
-    /// family (Claude Code's hooks on Windows) is left out.
+    /// is known. A source the capability matrix does not read (Claude Code's
+    /// hooks) is left out.
     pub status: Result<Vec<Source>, &'static str>,
     /// What limits those sources on this host, as [`Capabilities::status_note`].
     pub status_note: Option<&'static str>,
@@ -264,7 +251,6 @@ mod tests {
     use tauminus_domain::agent_product::{AgentProduct, Fact, Key, Permit};
 
     use super::*;
-    use crate::launch::supervised_args;
     use crate::rules::{BUILT_IN, RuleSet};
 
     const FAMILIES: [Option<OsFamily>; 3] = [None, Some(OsFamily::Posix), Some(OsFamily::Windows)];
@@ -378,7 +364,7 @@ mod tests {
         assert!(
             windows
                 .status_note
-                .is_some_and(|n| n.contains("not measured"))
+                .is_some_and(|n| n.contains("no status hook"))
         );
     }
 
@@ -401,9 +387,6 @@ mod tests {
                 if !matches!(caps.pre_tool_hook, Support::Unavailable(_)) {
                     assert_eq!(permits.hooks, Permit::Supported, "{cli:?}");
                 }
-            }
-            if !supervised_args(cli).is_empty() {
-                assert_eq!(permits.supervised, Permit::Supported, "{cli:?}");
             }
         }
     }

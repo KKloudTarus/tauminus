@@ -21,7 +21,7 @@ use super::{
 use crate::ports::{
     CliId, ConnectionInstance, ExitCallback, ExitWatch, ExitWatchError, ForegroundProbe,
     ForegroundRead, ObserverCapability, PaneBinding, ProbeRoot, ProcessIdentity, RunGeneration,
-    StablePane, Unavailable,
+    StablePane, Unavailable, WaitEnd,
 };
 
 /// A probe whose reads the test sets. Counts batches, so a test can check
@@ -46,8 +46,8 @@ pub struct FakeProbe {
 #[derive(Default)]
 struct Waits {
     map: Mutex<HashMap<u64, Wait>>,
-    /// Processes [`FakeProbe::exit`] ended. Locked only under `map`, so an
-    /// exit and a registration never interleave.
+    /// Processes [`FakeProbe::exit`] ended. A registration looks here under
+    /// `map`, and an exit writes here before it takes `map`, so none is missed.
     exited: Mutex<HashSet<ProcessIdentity>>,
     /// Signalled when a running callback returns.
     done: Condvar,
@@ -92,17 +92,26 @@ impl FakeProbe {
     /// and runs every wait registered for it, outside the lock, as an
     /// adapter's wait thread does.
     pub fn exit(&self, process: ProcessIdentity) {
+        self.waits
+            .exited
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(process);
+        self.end_waits(process, WaitEnd::Exited);
+    }
+
+    /// Breaks every wait registered for `process`, which lives on.
+    pub fn lose_waits(&self, process: ProcessIdentity) {
+        self.end_waits(process, WaitEnd::Lost);
+    }
+
+    fn end_waits(&self, process: ProcessIdentity, end: WaitEnd) {
         let fired: Vec<(u64, ExitCallback)> = {
             let mut map = self
                 .waits
                 .map
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            self.waits
-                .exited
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(process);
             let keys: Vec<u64> = map
                 .iter()
                 .filter(|(_, wait)| matches!(wait, Wait::Armed(p, _) if *p == process))
@@ -116,7 +125,7 @@ impl FakeProbe {
                 .collect()
         };
         for (key, callback) in fired {
-            callback();
+            callback(end);
             self.waits
                 .map
                 .lock()

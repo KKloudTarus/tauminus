@@ -26,9 +26,10 @@ function block(selector: string): Map<string, string> {
 
 type Rgba = [number, number, number, number];
 
+/** In the 8 bits a screen paints: a ratio of fractions can pass where the pixels miss. */
 function toSrgb(linear: number): number {
   const v = Math.min(1, Math.max(0, linear));
-  return (v <= 0.003_130_8 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055) * 255;
+  return Math.round((v <= 0.003_130_8 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055) * 255);
 }
 
 /** oklch to sRGB, 0 to 255, using Bjorn Ottosson's matrices. */
@@ -58,9 +59,12 @@ function parse(color: string): Rgba {
   throw new Error(`unsupported color ${color}`);
 }
 
-/** A translucent color painted over an opaque one. */
+/** A translucent color painted over an opaque one, with Chromium's 8-bit rounding. */
 function over([r, g, b, a]: Rgba, [br, bg, bb]: Rgba): Rgba {
-  return [r * a + br * (1 - a), g * a + bg * (1 - a), b * a + bb * (1 - a), 1];
+  const alpha = Math.round(a * 255);
+  const paint = (top: number, under: number) =>
+    Math.round((top * alpha) / 255) + Math.floor((under * (255 - alpha)) / 255);
+  return [paint(r, br), paint(g, bg), paint(b, bb), 1];
 }
 
 function channel(v: number): number {
@@ -101,7 +105,7 @@ test("each theme's two copies match", () => {
 });
 
 // Keep the specified Done and Idle colours. The light hover tint is just
-// faint enough for Idle to read at 4.5:1 on the rail (0.042 falls short).
+// faint enough for Idle to read at 4.5:1 on the rail (0.038 paints #e8ebee, 4.496).
 test.each([":root", ".light"])("%s uses the light Done and Idle colors", (selector) => {
   const vars = block(selector);
   for (const [name, expected] of [

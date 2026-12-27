@@ -39,8 +39,7 @@
 //! [`Feed`]: super::feed::Feed
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use tauminus_domain::agent_status::Evidence as AgentEvidence;
@@ -54,8 +53,8 @@ use super::ObservationHub;
 use super::engine::{Action, Evidence, Probe, RunTracker};
 use super::feed::{FeedQueues, Lifecycle, Observed, ScreenSlot};
 use crate::ports::{
-    ExitWatch, ForegroundProbe, ForegroundRead, PaneSignal, ProcessIdentity, ReadFailure,
-    RunGeneration, ScreenModel,
+    ExitWatch, ExitWatchError, ForegroundProbe, ForegroundRead, PaneSignal, ProcessIdentity,
+    ReadFailure, RunGeneration, ScreenModel, WaitEnd,
 };
 
 /// How long after a reader broke off a new one starts, so that a flood of
@@ -107,11 +106,11 @@ impl std::fmt::Debug for Driver {
     }
 }
 
-/// A registered exit wait and the flag its callback sets.
+/// A registered exit wait and what its callback said.
 struct Watch {
     generation: RunGeneration,
     process: ProcessIdentity,
-    fired: Arc<AtomicBool>,
+    ended: Arc<OnceLock<WaitEnd>>,
     /// Dropping it unregisters the wait.
     _wait: Box<dyn ExitWatch>,
 }
@@ -408,15 +407,15 @@ impl Driver {
         self.perform(actions);
     }
 
-    /// Takes every wait whose process exited and applies the exits.
+    /// Takes every wait that ended and applies the exits. A lost wait goes
+    /// the way of one that could not be registered.
     fn collect_exits(&mut self) {
-        let fired: Vec<SessionId> = self
+        let ended: Vec<(SessionId, WaitEnd)> = self
             .watches
             .iter()
-            .filter(|(_, watch)| watch.fired.load(Ordering::Acquire))
-            .map(|(session, _)| *session)
+            .filter_map(|(session, watch)| Some((*session, *watch.ended.get()?)))
             .collect();
-        for session in fired {
+        for (session, end) in ended {
             let Some(watch) = self.watches.remove(&session) else {
                 continue;
             };
@@ -425,13 +424,18 @@ impl Driver {
                 process,
                 ..
             } = watch;
-            // The wait fired: dropping it returns at once.
+            // The wait is over: dropping it returns at once.
             drop(watch);
             let now = self.now();
             let actions = {
                 let tracker = &mut self.tracker;
-                self.hub
-                    .batch(|batch| tracker.exited(batch, session, generation, process, now))
+                self.hub.batch(|batch| match end {
+                    WaitEnd::Exited => tracker.exited(batch, session, generation, process, now),
+                    WaitEnd::Lost => {
+                        let error = ExitWatchError::Failed(ReadFailure::Identity);
+                        tracker.watch_failed(batch, session, generation, process, error, now)
+                    }
+                })
             };
             self.perform(actions);
         }
@@ -452,12 +456,12 @@ impl Driver {
                     process,
                 } => {
                     self.watches.remove(&session);
-                    let fired = Arc::new(AtomicBool::new(false));
+                    let ended = Arc::new(OnceLock::new());
                     let callback = {
-                        let fired = Arc::clone(&fired);
+                        let ended = Arc::clone(&ended);
                         let exits = Arc::clone(&self.exits);
-                        Box::new(move || {
-                            fired.store(true, Ordering::Release);
+                        Box::new(move |end| {
+                            let _ = ended.set(end);
                             exits.notify_one();
                         })
                     };
@@ -468,7 +472,7 @@ impl Driver {
                                 Watch {
                                     generation,
                                     process,
-                                    fired,
+                                    ended,
                                     _wait: wait,
                                 },
                             );

@@ -93,6 +93,8 @@ pub struct PaneScreen {
     typed_by_hand: bool,
     /// Since when no rule has matched, on a CLI typed by hand.
     silent: Option<Instant>,
+    /// Output was lost and the screen has not been read in sync since.
+    lost: bool,
 }
 
 impl PaneScreen {
@@ -107,6 +109,7 @@ impl PaneScreen {
             dirty: true,
             last_evaluated: None,
             reported: None,
+            lost: false,
             withdrawn: None,
             idle: None,
             typed_by_hand: false,
@@ -261,6 +264,7 @@ impl PaneScreen {
         self.screen = Screen::after_loss(size);
         self.osc = OscScanner::new();
         self.forget();
+        self.lost = true;
         self.dirty = true;
     }
 
@@ -306,7 +310,10 @@ impl PaneScreen {
     /// A screen no rule matches forgets the last outcome, and one a rule only
     /// holds keeps it. A screen that is not whole, or no rules at all, stop
     /// both waits. Rules turned off also report [`ScreenReport::Withdrawn`],
-    /// once. O(rows * cols) to read the rows plus [`RuleSet::evaluate`].
+    /// once. After a [`Self::gap`] the first read in sync that no rule matches
+    /// returns [`PaneSignal::Redrawn`]; a rule that only holds does not, since
+    /// it does not say what is on the screen. O(rows * cols) to read the rows
+    /// plus [`RuleSet::evaluate`].
     pub fn evaluate(
         &mut self,
         now: Instant,
@@ -318,7 +325,7 @@ impl PaneScreen {
         let off = rules.is_some_and(|(set, _)| set.rules().is_empty());
         let Some((set, overridden)) = rules.filter(|_| !off) else {
             self.forget();
-            return self.withdraw(at, off);
+            return self.withdraw(at, off).or_else(|| self.redrawn());
         };
         self.withdrawn = Some(false);
         if !self.screen.in_sync() {
@@ -367,10 +374,19 @@ impl PaneScreen {
             return None;
         }
         self.withdrawn = Some(true);
+        // It does not end a gap: the next evaluation does.
+        self.dirty = self.lost;
         Some(PaneSignal::Evidence {
             evidence: Evidence::Screen(self.stamp(at), ScreenReport::Withdrawn),
             rule: None,
         })
+    }
+
+    /// The end of a gap, once the screen is whole.
+    fn redrawn(&mut self) -> Option<PaneSignal> {
+        let ends = self.lost && self.screen.in_sync();
+        self.lost &= !ends;
+        ends.then_some(PaneSignal::Redrawn)
     }
 
     /// Nothing matches. Output keeps a silence going: only a match ends it.
@@ -383,7 +399,7 @@ impl PaneScreen {
     ) -> Option<PaneSignal> {
         if !self.typed_by_hand {
             self.reported = None;
-            return None;
+            return self.redrawn();
         }
         let since = *self.silent.get_or_insert(now);
         if self.reported.as_ref().is_some_and(|last| last.silence) {
@@ -409,6 +425,7 @@ impl PaneScreen {
             rule: rule.to_owned(),
             overridden,
         };
+        self.lost = false;
         self.reported = Some(Outcome {
             rule: rule.clone(),
             report,

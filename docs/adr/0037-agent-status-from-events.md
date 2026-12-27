@@ -1,6 +1,6 @@
 # ADR 0037: Agent status from evidence
 
-- Status: accepted, amended 2026-12-04 (`M5-04`: the status hook is a mode of the guard helper, and the journal reader's stream), amended 2026-11-30 (two layers, OSC 7501, screen rules), amended 2026-12-01 (herdr-core carries the OSC 7501 kind; a runtime that keeps its sessions keeps its instance), amended 2026-12-02 (spike `M5-01` results: one journal per host with generations, agent keys, Codex hook trust, OSC 7501 per agent and through tmux, Cancelling as a view state), amended 2026-12-11 (guarded hosts are deferred to #814); amended 2026-12-22 by [ADR 0052](0052-remove-tmux-and-herdr.md) (tmux and Herdr sessions are no longer a source of status or identity); amended 2026-12-24 by [ADR 0053](0053-session-holders.md) (a session kept by a holder is known by the id of that holder), amended 2026-12-26 by [#1181](https://github.com/KKloudTarus/tauminus/issues/1181) (the app answers the OSC 7501 query, OSC 7501 moves the activity over a hook, a turn starts at Working), amended 2026-12-26 by [#1182](https://github.com/KKloudTarus/tauminus/issues/1182) (every result but Cancelled is unseen), amended 2026-12-26 by [#1183](https://github.com/KKloudTarus/tauminus/issues/1183) (screen rules in herdr's format; Idle from the screen waits 0.3 s; 3 s of silence means Idle for a CLI typed by hand)
+- Status: accepted, amended 2026-12-04 (`M5-04`: the status hook is a mode of the guard helper, and the journal reader's stream), amended 2026-11-30 (two layers, OSC 7501, screen rules), amended 2026-12-01 (herdr-core carries the OSC 7501 kind; a runtime that keeps its sessions keeps its instance), amended 2026-12-02 (spike `M5-01` results: one journal per host with generations, agent keys, Codex hook trust, OSC 7501 per agent and through tmux, Cancelling as a view state), amended 2026-12-11 (guarded hosts are deferred to #814); amended 2026-12-22 by [ADR 0052](0052-remove-tmux-and-herdr.md) (tmux and Herdr sessions are no longer a source of status or identity); amended 2026-12-24 by [ADR 0053](0053-session-holders.md) (a session kept by a holder is known by the id of that holder), amended 2026-12-26 by [#1181](https://github.com/KKloudTarus/tauminus/issues/1181) (the app answers the OSC 7501 query, OSC 7501 moves the activity over a hook, a turn starts at Working), amended 2026-12-26 by [#1182](https://github.com/KKloudTarus/tauminus/issues/1182) (every result but Cancelled is unseen), amended 2026-12-26 by [#1183](https://github.com/KKloudTarus/tauminus/issues/1183) (screen rules in herdr's format; Idle from the screen waits 0.3 s; 3 s of silence means Idle for a CLI typed by hand); amended 2026-12-27 (the status hook and the journal are withdrawn; see the last amendment)
 - Date: 2026-11-30
 
 ## Context
@@ -646,3 +646,14 @@ screen keeps the send gate closed (rule 8 of the status machine).
 
 A CLI without a positive Idle rule, such as Gemini or Copilot, shows Idle only
 after the 3 s.
+
+## Amendment: the status hook and the journal are withdrawn
+
+Amended 2026-12-27 for issue #1169. No launch has planned the hook since
+[ADR 0052](0052-remove-tmux-and-herdr.md), and nothing read the journal. The
+hook, the journal on the host, its stream and the desktop's reader are gone.
+
+Status comes from OSC 7501, the screen rules and the process. The two layers
+keep their rank for hook evidence, so a later hook can report through another
+channel. Tauminus still lists and removes entries an earlier version added to a
+CLI's user config.

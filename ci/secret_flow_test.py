@@ -1,8 +1,10 @@
 # SPDX-FileCopyrightText: 2026 Tauminus contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import re
 import unittest
 import xml.etree.ElementTree as ET
+from pathlib import Path
 
 from secret_flow import (
     DIAGNOSTICS, DIAGNOSTICS_FILE, EPIC, EPIC_FILE, NATIVE, missing_browser, missing_native,
@@ -22,6 +24,18 @@ class ReceiverResultsTest(unittest.TestCase):
         skipped = f"test {NATIVE[0]} ... ignored, needs a private display"
         self.assertEqual(missing_native([skipped, *self.native]), [])
         self.assertEqual(missing_browser(self.suite), [])
+
+    def test_every_named_native_case_exists(self):
+        # Finds a deleted or renamed test. One that moved keeps its name here, and
+        # only the run on Linux tells that its path changed.
+        root = Path(__file__).resolve().parent.parent
+        tests = "\n".join(
+            source.read_text(encoding="utf-8")
+            for folder in ("crates", "apps/desktop/src-tauri/src")
+            for source in (root / folder).rglob("*.rs")
+        )
+        names = set(re.findall(r"\bfn (\w+)", tests))
+        self.assertEqual([case for case in NATIVE if case.split("::")[-1] not in names], [])
 
     def test_epic_requires_its_own_passing_playwright_case(self):
         self.assertEqual(missing_browser(self.suite, EPIC, EPIC_FILE), [EPIC])
