@@ -1555,7 +1555,8 @@ The app can update itself. It only checks agent CLIs on a host.
 - Removing a worktree asks first and states whether its branch and changes
   are kept. A worker's unchanged checkout is the exception: the app removes it
   and its branch without a question when the worker ends, and keeps both on
-  any doubt.
+  any doubt, such as a branch that another worktree has checked out or a file
+  that shows up while the app checks the checkout once more before removing it.
 - Worktrees isolate files, not shared resources: two worktrees can still
   compete for a port, a database or a service, and the app says so when it
   sees a conflict.

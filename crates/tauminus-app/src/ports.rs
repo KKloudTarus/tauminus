@@ -4097,6 +4097,12 @@ pub trait BoundHostExec: Send + Sync + 'static {
         Box::pin(async { Ok(false) })
     }
 
+    /// Whether a junction or folder link lies in or below `folder`: Git for Windows deletes
+    /// through one. Only a Windows host has them, so any other reports none.
+    fn has_folder_links<'a>(&'a self, _folder: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
+        Box::pin(async { Ok(false) })
+    }
+
     fn run_cancellable(
         &self,
         request: ExecRequest,

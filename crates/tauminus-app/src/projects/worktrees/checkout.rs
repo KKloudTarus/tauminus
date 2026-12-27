@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use super::{TaskWorktree, TaskWorktreeError};
+use super::{TaskWorktree, TaskWorktreeError, object_id};
 use crate::ports::{BoundHostExec, ExecError, ExecOutput, ExecRequest, PathPin};
 use std::time::Duration;
 use tauminus_domain::HostPath;
@@ -57,6 +57,35 @@ async fn branch_exists(
     ))
 }
 
+/// The commit `start` names, as the full id the task ref is made at.
+async fn start_commit(
+    bound: &dyn BoundHostExec,
+    root: &HostPath,
+    start: &str,
+    origin: &[PathPin],
+) -> Result<String, TaskWorktreeError> {
+    let spec = format!("{start}^{{commit}}");
+    let mut request = crate::project_git::request(
+        root,
+        &["rev-parse", "--verify", &spec],
+        256,
+        Duration::from_secs(10),
+    )
+    .with_stderr(256);
+    request.pins.extend_from_slice(origin);
+    let output = bound
+        .run(request)
+        .await
+        .map_err(TaskWorktreeError::Execution)?;
+    object_id(&output.stdout)
+        .filter(|_| output.code == Some(0) && output.post_pin_error.is_none())
+        .map(str::to_owned)
+        .ok_or(TaskWorktreeError::Create)
+}
+
+/// Makes the task ref, then its checkout. `worktree add -b` writes through a symbolic
+/// reference that appeared after the check of the name, so the ref is made by `update-ref
+/// --no-deref` expecting no ref, which Git refuses for a symbolic reference too.
 pub(super) async fn register(
     bound: &dyn BoundHostExec,
     root: &HostPath,
@@ -64,16 +93,6 @@ pub(super) async fn register(
     start: &str,
     origin: &[PathPin],
 ) -> Result<(), TaskWorktreeError> {
-    let args = [
-        "worktree",
-        "add",
-        "-b",
-        tree.branch.as_str(),
-        "--",
-        tree.path.as_str(),
-        start,
-    ];
-    let mut request = crate::project_git::request(root, &args, 16_384, Duration::from_secs(120));
     let reference = format!("refs/heads/{}", tree.branch);
     let check = crate::project_git::request(
         root,
@@ -88,47 +107,100 @@ pub(super) async fn register(
         Duration::from_secs(10),
     )
     .with_stderr(256);
-    // Setup review pins on the source checkout hold through the registration.
-    request.pins.extend_from_slice(origin);
-    request.dispatch_pins.push(PathPin::Absent {
-        path: tree.path.to_string(),
-    });
-    if branch_exists(bound, check.clone(), &reference)
+    if branch_exists(bound, check, &reference)
         .await
         .map_err(TaskWorktreeError::Execution)?
     {
         return Err(TaskWorktreeError::BranchExists);
     }
-    if mutate(bound, tree, request).await?.code == Some(0) {
-        return Ok(());
+    // A failed checkout's ref is taken back here: what refused the checkout may be a pin of
+    // `origin`, or `root` leading to another repository by then.
+    let common = super::git_directory(bound, root, "--git-common-dir", origin)
+        .await?
+        .ok_or(TaskWorktreeError::Create)?;
+    let store = super::directory_pin(bound, &common).await?;
+    let commit = start_commit(bound, root, start, origin).await?;
+    let mut create = crate::project_git::request(
+        root,
+        &["update-ref", "--no-deref", &reference, &commit, ""],
+        1024,
+        Duration::from_secs(15),
+    );
+    create.pins.extend_from_slice(origin);
+    if mutate(bound, tree, create).await?.code != Some(0) {
+        return Err(TaskWorktreeError::Create);
     }
-    // Git can write the branch before failing to create the sibling directory.
-    let source = match branch_exists(bound, check, &reference).await {
-        Ok(false) => return Err(TaskWorktreeError::Create),
-        Ok(true) => ExecError::Unresolved("The task ref appeared during registration.".into()),
-        Err(source) => source,
+    let args = [
+        "worktree",
+        "add",
+        "--",
+        tree.path.as_str(),
+        tree.branch.as_str(),
+    ];
+    let mut add = crate::project_git::request(root, &args, 16_384, Duration::from_secs(120));
+    // Setup review pins on the source checkout hold through the registration.
+    add.pins.extend_from_slice(origin);
+    add.dispatch_pins.push(PathPin::Absent {
+        path: tree.path.to_string(),
+    });
+    let failure = match mutate(bound, tree, add).await {
+        Ok(output) if output.code == Some(0) => return Ok(()),
+        Ok(_) => TaskWorktreeError::Create,
+        Err(error @ TaskWorktreeError::Interrupted { .. }) => return Err(error),
+        Err(error) => error,
     };
-    Err(interrupted(tree, source))
+    // Git did not make the checkout: take back the ref made above, if it is still that one.
+    let mut delete = crate::project_git::request(
+        &common,
+        &["update-ref", "--no-deref", "-d", &reference, &commit],
+        1024,
+        Duration::from_secs(15),
+    );
+    delete.pins.push(store);
+    if mutate(bound, tree, delete).await?.code == Some(0) {
+        return Err(failure);
+    }
+    Err(interrupted(
+        tree,
+        ExecError::Unresolved("The task ref could not be taken back.".into()),
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::BoxFuture;
+    use crate::ports::{BoxFuture, DirIdentity};
     use std::collections::VecDeque;
     use std::sync::Mutex;
     use tauminus_domain::OsFamily;
 
-    struct RegistrationReplies(Mutex<VecDeque<(&'static str, ExecOutput)>>);
+    const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    struct RegistrationReplies {
+        replies: Mutex<VecDeque<(&'static str, ExecOutput)>>,
+        calls: Mutex<Vec<Vec<String>>>,
+    }
 
     impl BoundHostExec for RegistrationReplies {
+        fn dir_identity<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Option<DirIdentity>, ExecError>> {
+            Box::pin(async {
+                Ok(Some(DirIdentity {
+                    device: 1,
+                    inode: 1,
+                }))
+            })
+        }
+
         fn run_cancellable(
             &self,
             request: ExecRequest,
             _: Option<tokio::sync::watch::Receiver<bool>>,
         ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
             let (expected, output) = self
-                .0
+                .replies
                 .lock()
                 .unwrap()
                 .pop_front()
@@ -138,6 +210,7 @@ mod tests {
                 "{:?}",
                 request.argv
             );
+            self.calls.lock().unwrap().push(request.argv.clone());
             Box::pin(async move { Ok(output) })
         }
     }
@@ -153,19 +226,88 @@ mod tests {
         }
     }
 
-    async fn register_with(replies: Vec<(&'static str, ExecOutput)>) -> TaskWorktreeError {
-        let bound = RegistrationReplies(Mutex::new(replies.into()));
+    fn common() -> (&'static str, ExecOutput) {
+        (
+            "--git-common-dir",
+            ExecOutput {
+                stdout: b"/project/.git\n".to_vec(),
+                ..output(Some(0))
+            },
+        )
+    }
+
+    fn commit() -> (&'static str, ExecOutput) {
+        (
+            "rev-parse",
+            ExecOutput {
+                stdout: format!("{COMMIT}\n").into_bytes(),
+                ..output(Some(0))
+            },
+        )
+    }
+
+    async fn register_with(
+        replies: Vec<(&'static str, ExecOutput)>,
+    ) -> (Result<(), TaskWorktreeError>, Vec<Vec<String>>) {
+        let bound = RegistrationReplies {
+            replies: Mutex::new(replies.into()),
+            calls: Mutex::default(),
+        };
         let root = HostPath::parse(OsFamily::Posix, "/project").unwrap();
         let tree = TaskWorktree {
             branch: "task/review".into(),
             path: HostPath::parse(OsFamily::Posix, "/project-task-review").unwrap(),
             identity: None,
         };
-        let error = register(&bound, &root, &tree, "HEAD", &[])
-            .await
-            .unwrap_err();
-        assert!(bound.0.into_inner().unwrap().is_empty());
-        error
+        let result = register(&bound, &root, &tree, "HEAD", &[]).await;
+        assert!(bound.replies.into_inner().unwrap().is_empty());
+        (result, bound.calls.into_inner().unwrap())
+    }
+
+    async fn failed(replies: Vec<(&'static str, ExecOutput)>) -> TaskWorktreeError {
+        register_with(replies).await.0.unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn the_task_ref_is_made_without_following_a_symbolic_ref() {
+        let (result, calls) = register_with(vec![
+            ("branch", output(Some(0))),
+            common(),
+            commit(),
+            ("update-ref", output(Some(0))),
+            ("add", output(Some(0))),
+        ])
+        .await;
+        result.unwrap();
+        // Git writes `worktree add -b` through a symbolic ref that appeared after the check.
+        let made = [
+            "update-ref",
+            "--no-deref",
+            "refs/heads/task/review",
+            COMMIT,
+            "",
+        ];
+        assert!(
+            calls[3]
+                .windows(made.len())
+                .any(|words| words.iter().map(String::as_str).eq(made)),
+            "{:?}",
+            calls[3]
+        );
+        assert!(!calls[4].iter().any(|arg| arg == "-b"), "{:?}", calls[4]);
+        assert_eq!(calls[4].last().map(String::as_str), Some("task/review"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_ref_stops_before_any_checkout() {
+        let error = failed(vec![
+            ("branch", output(Some(0))),
+            common(),
+            commit(),
+            ("update-ref", output(Some(128))),
+        ])
+        .await;
+        assert!(matches!(error, TaskWorktreeError::Create), "{error}");
     }
 
     #[tokio::test]
@@ -177,8 +319,11 @@ mod tests {
                 Some(ExecError::ScopeChanged("checkout moved".into())),
             ),
         ] {
-            let error = register_with(vec![
+            let error = failed(vec![
                 ("branch", output(Some(0))),
+                common(),
+                commit(),
+                ("update-ref", output(Some(0))),
                 (
                     "add",
                     ExecOutput {
@@ -196,44 +341,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_registration_checks_whether_the_task_ref_appeared() {
-        let present = || ExecOutput {
+    async fn an_existing_task_ref_is_refused_and_a_failed_checkout_takes_back_its_own() {
+        let present = ExecOutput {
             stdout: b"refs/heads/task/review\n".to_vec(),
             ..output(Some(0))
         };
-        let collision = register_with(vec![("branch", present())]).await;
+        let collision = failed(vec![("branch", present)]).await;
         assert!(matches!(collision, TaskWorktreeError::BranchExists));
+        // What the removal of the ref made for the failed checkout answers: only an
+        // exit status of 0 shows it is gone.
         for (after, unconfirmed) in [
             (output(Some(0)), false),
-            (present(), true),
             (output(Some(1)), true),
             (output(None), true),
             (
                 ExecOutput {
-                    truncated: true,
-                    ..present()
-                },
-                true,
-            ),
-            (
-                ExecOutput {
-                    stderr: b"warning".to_vec(),
-                    ..output(Some(0))
-                },
-                true,
-            ),
-            (
-                ExecOutput {
-                    stdout: b"refs/heads/task/other\n".to_vec(),
+                    post_pin_error: Some(ExecError::ScopeChanged("ref moved".into())),
                     ..output(Some(0))
                 },
                 true,
             ),
         ] {
-            let error = register_with(vec![
+            let error = failed(vec![
                 ("branch", output(Some(0))),
+                common(),
+                commit(),
+                ("update-ref", output(Some(0))),
                 ("add", output(Some(128))),
-                ("branch", after),
+                ("update-ref", after),
             ])
             .await;
             assert_eq!(

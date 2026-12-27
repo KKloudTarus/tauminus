@@ -1722,12 +1722,13 @@ async fn the_folder_dialog_starts_only_at_a_folder_the_guarded_check_reads() {
     assert_eq!(r.folders.probes.load(Ordering::Relaxed), asked);
 }
 
-/// Git for task worktrees of `/srv/api`, on this computer and over SSH. It keeps the
-/// arguments of each `worktree add`.
+/// Git for task worktrees of `/srv/api`, on this computer and over SSH, whose checkouts hold
+/// no work: `task/clean` can be removed again. It keeps the arguments of each call. No folder
+/// it names is on this computer.
 #[derive(Clone, Default)]
 struct WorktreeGit {
     generation: Option<u64>,
-    added: Arc<StdMutex<Vec<Vec<String>>>>,
+    calls: Arc<StdMutex<Vec<Vec<String>>>>,
 }
 
 const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1752,7 +1753,7 @@ impl HostExec for WorktreeGit {
     ) -> BoxFuture<'a, Result<Arc<dyn crate::ports::BoundHostExec>, ExecError>> {
         let bound = Self {
             generation: (*host != HostRef::Local).then_some(1),
-            added: Arc::clone(&self.added),
+            calls: Arc::clone(&self.calls),
         };
         Box::pin(async move { Ok(Arc::new(bound) as _) })
     }
@@ -1772,15 +1773,31 @@ impl crate::ports::BoundHostExec for WorktreeGit {
 
     fn inspect_file<'a>(
         &'a self,
-        _: &'a str,
+        path: &'a str,
     ) -> BoxFuture<'a, Result<Option<crate::ports::PinnedFile>, ExecError>> {
-        Box::pin(async {
-            Ok(Some(crate::ports::PinnedFile {
+        // No repository configures or names attributes of its own.
+        let policy = ["/config", "/config.worktree", "/info/attributes"];
+        let found = !policy.iter().any(|end| path.ends_with(end));
+        let branch = if path.ends_with("/worktrees/clean/HEAD") {
+            "task/clean"
+        } else {
+            "main"
+        };
+        Box::pin(async move {
+            Ok(found.then(|| crate::ports::PinnedFile {
                 id: SAME,
                 generation: None,
-                bytes: b"ref: refs/heads/main\n".to_vec(),
+                bytes: format!("ref: refs/heads/{branch}\n").into_bytes(),
             }))
         })
+    }
+
+    fn run_worktree_move(
+        &self,
+        request: ExecRequest,
+        _: String,
+    ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+        self.run_cancellable(request, None)
     }
 
     fn git_config_pin<'a>(
@@ -1806,14 +1823,50 @@ impl crate::ports::BoundHostExec for WorktreeGit {
         _: Option<watch::Receiver<bool>>,
     ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
         let has = |word: &str| request.argv.iter().any(|arg| arg == word);
-        let answer = if has("add") {
-            self.added.lock().unwrap().push(request.argv.clone());
+        self.calls.lock().unwrap().push(request.argv.clone());
+        let folder = request.argv.iter().skip_while(|arg| *arg != "-C").nth(1);
+        let folder = folder.map_or("", String::as_str);
+        let last = request.argv.last().map_or("", String::as_str);
+        let answer = if last.ends_with("/config.worktree") || last == "config.worktree" {
+            let admin = "/srv/api/.git/worktrees/clean";
+            ok(
+                0,
+                &format!(
+                    "{folder}\n{admin}\nsha1\ntrue\n/srv/api/.git/info/attributes\n\
+                     /srv/api/.git/config\n{admin}/config.worktree\n"
+                ),
+            )
+        } else if has("--symbolic-full-name") {
+            ok(
+                0,
+                &format!(
+                    "{folder}\n/srv/api/.git\n/srv/api/.git/worktrees/clean\n\
+                     refs/heads/task/clean\n"
+                ),
+            )
+        } else if has("--is-inside-work-tree") {
+            ok(0, "true\n")
+        } else if has("worktree") && has("list") {
+            ok(
+                0,
+                "worktree /srv/api-task-clean\0branch refs/heads/task/clean\0\0",
+            )
+        } else if [
+            "--show-origin",
+            "status",
+            "ls-files",
+            "diff-tree",
+            "add",
+            "branch",
+        ]
+        .into_iter()
+        .chain(["update-ref", "move", "remove"])
+        .any(has)
+        {
             ok(0, "")
-        } else if has("branch") {
-            ok(0, "")
-        } else if has("config") || has("symbolic-ref") {
+        } else if has("config") || has("symbolic-ref") || has("var") {
             ok(1, "")
-        } else if has("HEAD^{commit}") {
+        } else if last.ends_with("^{commit}") {
             ok(0, &format!("{COMMIT}\n"))
         } else if has("--absolute-git-dir") {
             ok(0, "/srv/api\n/srv/api/.git\n/srv/api/.git\n")
@@ -1864,9 +1917,38 @@ async fn only_an_agents_worktree_starts_anywhere_but_head() {
         .unwrap();
 
     assert_eq!(made.project, local.id);
-    let added = git.added.lock().unwrap();
-    let starts: Vec<_> = added.iter().map(|argv| argv.last().unwrap()).collect();
+    // The task ref is made at what the call before it resolved.
+    let calls = git.calls.lock().unwrap();
+    let starts: Vec<_> = calls
+        .windows(2)
+        .filter(|pair| pair[1].iter().any(|arg| arg == "update-ref"))
+        .map(|pair| pair[0].last().unwrap().strip_suffix("^{commit}").unwrap())
+        .collect();
     assert_eq!(starts, ["HEAD", "HEAD", COMMIT]);
+}
+
+#[tokio::test]
+async fn a_clean_checkout_is_removed_through_a_host_without_local_files() {
+    let r = rig().await;
+    add(&r, &HostRef::Local, "/srv/api").await.unwrap();
+    let projects = Projects::open(
+        Arc::clone(&r.store) as Arc<dyn ProjectStore>,
+        Arc::clone(&r.folders) as Arc<dyn HostFolders>,
+        Arc::new(WorktreeGit::default()),
+        Arc::clone(&r.hosts),
+        None,
+    )
+    .await
+    .unwrap();
+    let folder = HostPath::parse(OsFamily::Posix, "/srv/api").unwrap();
+    let made = projects
+        .create_agent_worktree(&folder, Some("clean"), "1a2b3c4d")
+        .await
+        .unwrap();
+
+    let end = projects.finish_agent_worktree(&made).await;
+
+    assert!(matches!(end, AgentWorktreeEnd::Removed), "{end:?}");
 }
 
 #[tokio::test]

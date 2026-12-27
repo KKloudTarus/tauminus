@@ -187,6 +187,16 @@ impl BoundHostExec for LocalBoundExec {
         })
     }
 
+    #[cfg(windows)]
+    fn has_folder_links<'a>(&'a self, folder: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
+        Box::pin(async move {
+            let folder = PathBuf::from(folder);
+            tokio::task::spawn_blocking(move || folder_links(&folder))
+                .await
+                .map_err(|error| ExecError::ScopeChanged(error.to_string()))?
+        })
+    }
+
     fn run_cancellable(
         &self,
         request: ExecRequest,
@@ -242,6 +252,32 @@ impl BoundHostExec for LocalBoundExec {
     ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
         local_run(&self.slots, request, None, Some(git_dir))
     }
+}
+
+/// Whether a junction or folder link lies in or below `folder`. A link is not followed.
+#[cfg(windows)]
+fn folder_links(folder: &Path) -> Result<bool, ExecError> {
+    use std::os::windows::fs::MetadataExt as _;
+    const DIRECTORY: u32 = 0x10;
+    let unread = |error: std::io::Error| {
+        ExecError::ScopeChanged(format!("could not scan the checkout: {error}"))
+    };
+    let mut folders = vec![folder.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).map_err(unread)? {
+            let entry = entry.map_err(unread)?;
+            // The entry's own metadata: a link is not followed.
+            let metadata = entry.metadata().map_err(unread)?;
+            if metadata.file_attributes() & DIRECTORY == 0 {
+                continue;
+            }
+            if metadata.file_type().is_symlink() {
+                return Ok(true);
+            }
+            folders.push(entry.path());
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(windows)]
