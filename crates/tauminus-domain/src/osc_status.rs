@@ -166,7 +166,7 @@ impl PartialEq for Child {
 #[derive(Debug, Default, Clone)]
 pub struct StatusRecords {
     app: Option<String>,
-    /// The program known to run in the pane: another's reports are dropped.
+    /// The program known to run in the pane: another's reports wait aside.
     expected: Option<String>,
     root: Option<Root>,
     /// The root's `done` or `error` was already given.

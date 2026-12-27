@@ -502,7 +502,13 @@ read that finds nothing in front drops the reports that came before it was
 issued and keeps the later ones: a new CLI keeps what it said while the read
 was out, and a report a command printed, in a shell without marks, does not
 become the state of a CLI started afterwards.
-Once a run is bound, another product's reports are dropped; `status_report`
+While a run is bound, another product's reports do not reach its records.
+They wait aside, and so does a holder's picture, which may be of a program
+that took the run's place: one program's records at the most. A read issued
+after them that finds the run still in front drops them, as the end of the
+command does. Once the run's process is gone they become the pane's records
+and wait for a process of that product to be confirmed, so a successor that
+asked once shows Needs input without asking again. `status_report`
 also refuses a change under a generation the pane has left, for another
 process or naming another product or none (`Unbound`), except the release
 (`state=clear` with no `app`), which Codex 0.180.0 sends when it exits: a
