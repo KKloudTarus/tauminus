@@ -249,8 +249,8 @@ pub struct Observation {
     pub status: RunStatus,
     /// The result serial this device last showed.
     pub seen_serial: u64,
-    /// Counts the requests the run reported, so two of one kind read apart.
-    /// No view carries it.
+    /// Counts the requests of the run, reported or read from its screen, so
+    /// two of one kind read apart. No view carries it.
     pub request: u64,
     pub revision: u64,
 }
@@ -818,23 +818,14 @@ impl Batch<'_> {
             AgentState::forget_screen,
         );
         let next = last.apply(Evidence::Osc7501(stamp, report.state));
-        let taken = next.confirmation_revision() != last.confirmation_revision();
-        let new_question = report
-            .question
-            .as_ref()
-            .filter(|&question| taken && run.question.as_ref() != Some(question));
-        let asked = taken
-            && next.activity().needs_input()
-            && (new_question.is_some()
-                || !run.status.activity.needs_input()
-                || run.status.input_kind != next.input_kind());
-        if new_question.is_some() {
-            run.question.clone_from(&report.question);
-        }
-        if asked {
-            run.request += 1;
-        }
-        Ok(settle(run, next, None, asked, &mut self.touched))
+        Ok(settle(
+            run,
+            last,
+            next,
+            report.question.as_ref(),
+            None,
+            &mut self.touched,
+        ))
     }
 
     /// Applies what the screen rules read of the pane's run (ADR 0051):
@@ -859,11 +850,11 @@ impl Batch<'_> {
         if run.process != process {
             return Err(Rejected::IdentityChanged);
         }
-        let next = run
+        let last = run
             .state
-            .unwrap_or_else(|| AgentState::discovered(stamp.at))
-            .apply(Evidence::Screen(stamp, report));
-        Ok(settle(run, next, rule, false, &mut self.touched))
+            .unwrap_or_else(|| AgentState::discovered(stamp.at));
+        let next = last.apply(Evidence::Screen(stamp, report));
+        Ok(settle(run, last, next, None, rule, &mut self.touched))
     }
 
     /// This device showed the result numbered `serial` of run `id`. Only the
@@ -1120,16 +1111,33 @@ fn current<'a>(
     }
 }
 
-/// Takes what the run's status machine says after new evidence. Returns
-/// whether the row changed, as it does when the run `asked` again.
+/// Takes what the run's status machine says after new evidence moved it from
+/// `last` to `next`. Evidence that was taken is a new request when the run now
+/// needs input and did not before, asks for another kind or asks `question`,
+/// one not asked last. Returns whether the row changed or the run asked.
 fn settle(
     run: &mut Run,
+    last: AgentState,
     next: AgentState,
+    question: Option<&AgentQuestion>,
     rule: Option<RuleRef>,
-    asked: bool,
     touched: &mut BTreeSet<ObservationId>,
 ) -> bool {
     run.state = Some(next);
+    let taken = next.confirmation_revision() != last.confirmation_revision();
+    let new_question =
+        question.filter(|&question| taken && run.question.as_ref() != Some(question));
+    let asked = taken
+        && next.activity().needs_input()
+        && (new_question.is_some()
+            || !run.status.activity.needs_input()
+            || run.status.input_kind != next.input_kind());
+    if let Some(question) = new_question {
+        run.question = Some(question.clone());
+    }
+    if asked {
+        run.request += 1;
+    }
     let status = RunStatus {
         activity: next.activity(),
         input_kind: next.input_kind(),

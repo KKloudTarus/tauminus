@@ -733,7 +733,9 @@ pub(crate) mod tests {
     use tauminus_app::observer::fake::{FakeProducer, identity, status};
     use tauminus_app::ports::{PaneSignal, RunGeneration};
     use tauminus_domain::agent_launch::AgentCli;
-    use tauminus_domain::agent_status::{Evidence, ExitCause, HostTime, ProcessReport, Stamp};
+    use tauminus_domain::agent_status::{
+        Evidence, ExitCause, HostTime, ProcessReport, ScreenReport, Stamp,
+    };
     use tauminus_domain::osc_status::{StatusReport, StatusState};
     use tauminus_domain::settings::Scope;
 
@@ -1532,6 +1534,36 @@ pub(crate) mod tests {
                 };
                 desk.producer
                     .status_report(1, generation, 1, &report, seq)
+                    .unwrap();
+                let told = told.then(|| (desk.run(id), Notice::NeedsInput));
+                assert_eq!(desk.after(6_000).await, Vec::from_iter(told), "{seq}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_question_the_screen_rules_read_is_told_each_time_it_is_asked() {
+        let (mut desk, runtime) = desk("notice-observed-screen-question");
+        runtime.block_on(async {
+            let (id, generation) = desk.find(1);
+            let asks = ScreenReport::NeedsInput(Some(InputKind::Permission));
+            for (seq, report, told) in [
+                (1, ScreenReport::Working, false),
+                (2, asks, true),
+                (3, asks, false),
+                (4, ScreenReport::Working, false),
+                (5, asks, true),
+            ] {
+                let stamp = Stamp {
+                    seq,
+                    at: HostTime(seq),
+                };
+                let session = SessionId::new(1);
+                desk.producer
+                    .hub
+                    .batch(|b| {
+                        b.screen_report(session, generation, identity(1), report, stamp, None)
+                    })
                     .unwrap();
                 let told = told.then(|| (desk.run(id), Notice::NeedsInput));
                 assert_eq!(desk.after(6_000).await, Vec::from_iter(told), "{seq}");
