@@ -398,6 +398,8 @@ picture was taken. When another agent is found in the place of the listed one,
 the modes in that picture count as the new one's, with the same two exceptions.
 A read that is under way when a picture comes is dropped, as it may have found
 the agent from before. The listed run and its exit wait stay until the next read.
+If the word that the listed agent ended comes before that read, the picture still
+counts for the agent that is read next.
 
 Panes share one bounded queue for their evidence, and the terminal never waits
 for it. A picture, and whatever finds no room, waits beside the queue and wakes

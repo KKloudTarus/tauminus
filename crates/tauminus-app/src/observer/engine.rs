@@ -260,6 +260,8 @@ struct Pane {
     seen: Option<u64>,
     /// When the latest submit or command start came.
     last_command: Option<Moment>,
+    /// When the latest attach state came.
+    attached: Option<u64>,
     /// Lines entered with no fresh run whose command has not returned yet.
     /// A prompt return takes one off. A window that closes clears them only
     /// when the latest prompt return came after the latest submit or
@@ -308,6 +310,7 @@ impl Pane {
             restart: None,
             seen: None,
             last_command: None,
+            attached: None,
             waiting: 0,
             returned: None,
             spaced: None,
@@ -519,6 +522,24 @@ impl Pane {
         self.restart = None;
     }
 
+    /// A new generation because another program is in front: the window goes on.
+    /// A fresh mode edge or an attach state since it opened is the new run's
+    /// interactive evidence.
+    fn replace(&mut self, generation: RunGeneration) {
+        let (window, restart) = (self.window, self.restart);
+        let due = std::mem::take(&mut self.due);
+        self.advance(generation);
+        (self.window, self.restart, self.due) = (window, restart, due);
+        self.interactive = window.and_then(|w| self.last_edge.filter(|edge| edge.at >= w.opened));
+    }
+
+    /// Whether an attach state came and no read has found the run since: that
+    /// would have ended the window.
+    fn attach_unread(&self) -> bool {
+        let opened = self.window.map(|window| window.opened);
+        opened.is_some_and(|opened| self.attached.is_some_and(|at| at >= opened))
+    }
+
     fn fresh_run(&self) -> bool {
         self.bound.is_some_and(|(_, stale)| !stale)
     }
@@ -702,6 +723,7 @@ impl RunTracker {
                 // have been replaced unseen, so it counts for the next one too.
                 pane.interactive = interactive.then_some(seen);
                 pane.last_edge = pane.interactive;
+                pane.attached = Some(now);
                 // Nor does the read in flight count: it may have found the
                 // program from before.
                 pane.in_flight = None;
@@ -963,15 +985,9 @@ impl RunTracker {
                 return Ok(actions);
             }
             // Another identity ends the run; look for the new one with the
-            // window's remaining probes. A fresh mode edge or an attach state
-            // since it opened is the new run's interactive evidence.
-            let (window, restart) = (pane.window, pane.restart);
-            let due = std::mem::take(&mut pane.due);
+            // window's remaining probes.
             let next = batch.advance(session, pane.generation)?;
-            pane.advance(next);
-            (pane.window, pane.restart, pane.due) = (window, restart, due);
-            pane.interactive =
-                window.and_then(|w| pane.last_edge.filter(|edge| edge.at >= w.opened));
+            pane.replace(next);
             actions.push(Action::DropWatch { session });
         }
         // The second read must have sampled at least MIN_APART_MS after
@@ -1080,7 +1096,17 @@ impl RunTracker {
         }
         match batch.exited(session, generation, process) {
             Ok(next) => {
-                pane.advance(next);
+                // The attach state may show what came after the run.
+                if pane.attach_unread() {
+                    let last = pane.window.map(|window| window.last);
+                    pane.replace(next);
+                    // The read in flight is void. It may have been the last.
+                    if let Some(last) = last.filter(|_| pane.due.is_empty()) {
+                        pane.at(last);
+                    }
+                } else {
+                    pane.advance(next);
+                }
                 vec![Action::DropWatch { session }]
             }
             Err(Rejected::IdentityChanged) => Vec::new(),

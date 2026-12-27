@@ -1233,6 +1233,60 @@ fn a_read_from_before_an_attach_state_decides_nothing() {
     }
 }
 
+/// The word that Claude has ended can come after the picture of what took its
+/// place, and before any read.
+#[test]
+fn an_exit_after_an_attach_state_keeps_what_that_told() {
+    for interactive in [true, false] {
+        for exit in 3000..3400 {
+            let mut sim = Sim::new(Box::new(|_, at| match at {
+                ..3000 => agent("claude-code", CLAUDE),
+                _ => agent("codex", CODEX),
+            }));
+            sim.attach(local(1), true);
+            sim.run(3000);
+            sim.evidence(1, Evidence::Attach { interactive });
+            sim.run(exit);
+            sim.exit(1, CLAUDE);
+            sim.run(12_000);
+            let name = |is: bool| is.then(|| "codex".to_owned());
+            assert_eq!(sim.agent(1), name(interactive), "{exit}");
+            assert_eq!(sim.badge(1), name(!interactive), "{exit}");
+            let watch = sim.watches.get(&sid(1)).map(|(_, process)| *process);
+            assert_eq!(watch, interactive.then(|| identity(CODEX)), "{exit}");
+        }
+    }
+
+    // The last read of the window is under way, and the others found a tool of
+    // Claude in front.
+    let mut sim = Sim::new(Box::new(|_, at| match at {
+        ..3000 => agent("claude-code", CLAUDE),
+        3000..5010 => ForegroundRead::OtherProcess,
+        _ => agent("codex", CODEX),
+    }));
+    sim.delay = Box::new(|_| 50);
+    sim.attach(local(1), true);
+    sim.run(3000);
+    sim.evidence(1, Evidence::Attach { interactive: true });
+    sim.run(5020);
+    assert_eq!(sim.reads.last(), Some(&(sid(1), 5000)));
+    sim.exit(1, CLAUDE);
+    sim.run(12_000);
+    assert_eq!(sim.agent(1).as_deref(), Some("codex"));
+    assert_eq!(sim.watches[&sid(1)].1, identity(CODEX));
+
+    // With no picture since the run was found, its end ends the reads.
+    let mut sim = Sim::new(Box::new(|_, _| agent("claude-code", CLAUDE)));
+    sim.attach(local(1), true);
+    sim.run(3000);
+    sim.evidence(1, Evidence::PromptReturn);
+    sim.run(3010);
+    sim.exit(1, CLAUDE);
+    sim.run(12_000);
+    assert_eq!(reads_between(&sim, 3000, 12_000), [0; 0]);
+    assert_eq!(sim.agent(1), None);
+}
+
 /// The new program is found wherever in a window its picture comes, also with
 /// the last read under way.
 #[test]
