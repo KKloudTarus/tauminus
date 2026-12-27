@@ -2183,7 +2183,6 @@ impl Pump {
         }
     }
 
-    /// The screen changed by other than the output so far.
     /// An agent's tap was set: it hears the changes the records hold. Here,
     /// between batches, they are all of batches the tap did not hear; taken
     /// while a batch is tapped, its own changes would come before its bytes.
@@ -2199,6 +2198,7 @@ impl Pump {
         }
     }
 
+    /// The screen changed by other than the output so far.
     fn redrawn(&self) {
         let mut recent = lock(&self.control.recent);
         recent.redrawn = Some(self.control.received.load(Ordering::Relaxed));
