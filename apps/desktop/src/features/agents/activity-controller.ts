@@ -60,8 +60,16 @@ export class AgentActivityController {
   #pendingNotices: AgentKeyView[] = [];
 
   queueNotification(key: AgentKeyView): void {
-    if (this.#state.notificationTarget) this.#pendingNotices.push(key);
+    const { notificationTarget } = this.#state;
+    if (notificationTarget && !this.awaitsAgentPane(notificationTarget))
+      this.#pendingNotices.push(key);
+    // One that still waits for its pane does not hold back a later click.
     else this.#app.setState({ ...this.#state, notificationTarget: key });
+  }
+
+  /** Drops `target`, which waits for its pane, if there was a later click. */
+  yieldNotificationTarget(target: AgentKeyView): void {
+    if (this.#pendingNotices.length > 0) this.takeNotificationTarget(target);
   }
 
   takeNotificationTarget(expected: AgentKeyView): boolean {

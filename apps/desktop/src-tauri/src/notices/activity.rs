@@ -111,6 +111,8 @@ struct LinkState {
     told: Option<bool>,
     /// The current state, if the notice about it was allowed when it came.
     allowed: Option<bool>,
+    /// Counts the changes, so a late answer is not taken for a newer one.
+    changes: u64,
 }
 
 impl LinkState {
@@ -156,6 +158,7 @@ impl LinkChanges {
             if before == Some(up) {
                 return;
             }
+            state.changes += 1;
             if before.is_none() {
                 // Where the link began is no change.
                 state.told = Some(up);
@@ -194,18 +197,20 @@ impl LinkReader {
                     }
                 }
                 () = tokio::time::sleep_until(next), if waits => {
-                    let untold = {
+                    let (untold, change) = {
                         let mut state = self.lock();
                         let untold = state.untold();
                         state.told = untold.or(state.told);
-                        untold
+                        (untold, state.changes)
                     };
                     let Some(up) = untold else { continue };
                     if show(up) {
                         next = Instant::now() + INTERVAL;
                     } else {
                         let mut state = self.lock();
-                        state.allowed = state.allowed.filter(|now| *now != up);
+                        if state.changes == change {
+                            state.allowed = None;
+                        }
                         state.told = None;
                     }
                 }
@@ -473,6 +478,26 @@ mod tests {
             notices.try_iter().collect::<Vec<_>>(),
             ["Transfer completed"]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_notice_does_not_take_an_allowed_change_with_it() {
+        let (link, reader) = link_changes(|| true);
+        link.publish(&LinkStatus::Connected);
+        link.publish(&lost());
+        let link = Mutex::new(Some(link));
+        let (shown, reports) = channel();
+        tokio::spawn(reader.report(move |up| {
+            // The first drop is refused, and the host is back and drops again by then.
+            if let Some(link) = link.lock().unwrap().take() {
+                link.publish(&LinkStatus::Connected);
+                link.publish(&lost());
+                std::mem::forget(link);
+                return false;
+            }
+            shown.send(up).is_ok()
+        }));
+        assert_eq!(after(INTERVAL * 2, &reports).await, [false]);
     }
 
     #[tokio::test(start_paused = true)]

@@ -65,7 +65,8 @@ export function NeedsInputButton({
   useEffect(() => {
     if (!target || !loaded) return;
     if (row) {
-      if (!attaching) openNotice(row, () => shell.agentActivity.takeNotificationTarget(target));
+      if (attaching) shell.agentActivity.yieldNotificationTarget(target);
+      else openNotice(row, () => shell.agentActivity.takeNotificationTarget(target));
     } else if (shell.agentActivity.takeNotificationTarget(target))
       shell.toast("This agent session has ended");
   }, [attaching, loaded, openNotice, row, shell, target]);

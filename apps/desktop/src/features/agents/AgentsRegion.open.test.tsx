@@ -733,7 +733,7 @@ describe("opening an Agents row", () => {
       expect(app.getState().notificationTarget).toEqual(key);
       expect(toast).not.toHaveBeenCalled();
       expect(shown).not.toHaveBeenCalled();
-      return { app, answer, tabId, toast, shown };
+      return { app, answer, lifecycle, tabId, toast, shown };
     }
 
     it.each(["plainAgent", "notRestorable"] as const)(
@@ -769,6 +769,29 @@ describe("opening an Agents row", () => {
       await waitFor(() => expect(app.getState().notificationTarget).toBeUndefined());
       expect(toast.mock.calls).toEqual([["This agent session has ended"]]);
       expect(shown).not.toHaveBeenCalled();
+    });
+
+    it("opens a later click at once and drops the one that waits", async () => {
+      const { app, answer, lifecycle, toast, shown } = await reload("plainAgent");
+      expect(
+        app.tabs.openPlainAgent({ ...startRequest, hostId: null }, "ready", "This computer").ok,
+      ).toBe(true);
+      const readyTab = app.workspace.activeTab!.id;
+      const { key: ready } = await agentIn(app, readyTab);
+      leave(app);
+      shown.mockClear();
+      lifecycle.openAgentNotice(ready);
+      await waitFor(() => expect(app.workspace.activeTab?.id).toBe(readyTab));
+      expect(app.getState().notificationTarget).toBeUndefined();
+      // The one that waits is between two others here.
+      for (const clicked of [ready, key, ready]) lifecycle.openAgentNotice(clicked);
+      await waitFor(() => expect(app.getState().notificationTarget).toBeUndefined());
+      answer.resolve?.(session());
+      await waitFor(() => expect(app.agentActivity.agentPane(key)).toBeDefined());
+      await settle();
+      expect(app.workspace.activeTab?.id).toBe(readyTab);
+      expect(new Set(shown.mock.calls.flat())).toEqual(new Set([readyTab]));
+      expect(toast).not.toHaveBeenCalled();
     });
 
     it("drops the click of a session that ended meanwhile", async () => {
