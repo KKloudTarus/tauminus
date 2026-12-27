@@ -823,6 +823,39 @@ fn a_session_starts_once() {
 
 /// Only the controller types and sizes; another device takes control when
 /// it asks, and the same device again replaces its own old connection.
+/// Every device numbers its own keys: another starts at zero, and the first,
+/// back again, goes on from the number it reached, so what it types next
+/// comes once and nothing it typed before comes again.
+#[test]
+fn every_device_numbers_its_own_keys() {
+    let place = Place::new();
+    let held = place
+        .start(&place.powershell("'ready'; while ($true) { $a = Read-Host; \"<$a>\" }"))
+        .unwrap();
+    let (mut first, _) = held.attach();
+    first.until("ready");
+    for text in ["one\r", "two\r", "three\r"] {
+        first.type_in(text);
+    }
+    first.until("<three>");
+    let mut second = held.proven(Role::Control);
+    second.send(&Frame::Attach(asks(2)));
+    assert_eq!(second.attached().input, 0);
+    second.type_in("four\r");
+    second.until("<four>");
+    // The first comes back and goes on where it was, whatever the other did.
+    drop(first);
+    let (mut first, attached) = held.attach();
+    assert_eq!(attached.input, 3);
+    first.type_in("five\r");
+    first.type_in("six\r");
+    first.until("<six>");
+    let seen = String::from_utf8_lossy(&first.seen).into_owned();
+    assert_eq!(seen.matches("<five>").count(), 1, "{seen:?}");
+    first.send(&Frame::Kill);
+    held.gone();
+}
+
 #[test]
 fn control_moves_to_whoever_takes_it() {
     let place = Place::new();

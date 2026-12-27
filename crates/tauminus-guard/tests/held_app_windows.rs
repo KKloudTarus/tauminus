@@ -16,12 +16,15 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use tauminus_app::agents::AgentSessions;
 use tauminus_app::ports::{
-    HeldNote, KeptShells, KeptState, LaunchError, OutputSink, PtyLauncher, SinkClosed,
+    HeldAgent, HeldNote, KeptShells, KeptState, LaunchError, OutputSink, PtyLauncher, SinkClosed,
 };
 use tauminus_app::{FIRST_VIEW, LocalShells, ScreenSnapshot, SessionConfig, SessionManager};
+use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
+use tauminus_domain::agent_status::HostTime;
 use tauminus_domain::hold::{Launch, Secret};
-use tauminus_domain::{LocalShell, SessionId, TerminalSize};
+use tauminus_domain::{HostRef, LocalShell, SessionId, TerminalSize};
 use tauminus_pty::held::HeldPtyLauncher;
 use tauminus_pty::{IntegratedPtyLauncher, ShellIntegration};
 
@@ -373,6 +376,77 @@ fn the_next_app_goes_on_with_a_shell() {
     view.wait("both=onetwo");
     assert_eq!(view.exit(), Exit(Some(3)));
     eventually("nothing left", || second.kept().is_empty().then_some(()));
+}
+
+/// What the app notes for an agent's terminal: the agent it runs.
+fn agent_note() -> HeldNote {
+    HeldNote {
+        agent: Some(HeldAgent::new(
+            &LaunchToken::from_bytes([7; 16]),
+            AgentCli::Codex,
+            None,
+            None,
+            None,
+        )),
+        full_access: false,
+    }
+}
+
+/// The next app puts an agent's terminal back in the agent list under its
+/// own id, and a shell's not: an agent restored as a shell would be missing
+/// there. The agent still answers, and leaves the list when it ends.
+#[test]
+fn an_agent_is_in_the_list_again_and_a_shell_is_not() {
+    let home = Home::new();
+    let first = App::start(&home);
+    let (shell, view) = first.open("echo up & set /p a=");
+    view.wait("up");
+    let agent = SessionId::new(77);
+    let note = agent_note();
+    let launcher = Arc::clone(&first.launcher);
+    let script = cmd("echo ready & set /p a= & call echo heard %a% & set /p b= & exit 6");
+    let size = TerminalSize::default();
+    let mut stream = first
+        .blocking(move || launcher.launch_kept(agent, &script, size, &note))
+        .unwrap();
+    // Its program runs from here on.
+    let come = first.runtime.block_on(stream.events.recv());
+    assert!(come.is_some());
+    drop((stream, view, first));
+
+    let next = App::start(&home);
+    let agents = Arc::new(AgentSessions::new(Arc::clone(&next.sessions), || {
+        HostTime(7)
+    }));
+    let screens = tauminus_agents::AgentScreens::new(
+        tauminus_agents::RuleBook::built_in(),
+        next.runtime.handle().clone(),
+    );
+    let (shells, launcher) = (next.shells.clone(), Arc::clone(&next.launcher));
+    let list = Arc::clone(&agents);
+    next.blocking(move || shells.restore(&*launcher, Some((&list, &screens))));
+    let rows = agents.rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].attached, Some(agent));
+    assert_eq!(
+        (&rows[0].key.host, rows[0].cli),
+        (&HostRef::Local, Some(AgentCli::Codex))
+    );
+    let marked = |id| {
+        let all = next.sessions.list();
+        all.iter().find(|one| one.id == id).unwrap().meta.agent
+    };
+    assert!(marked(agent) && !marked(shell));
+    let view = next.show(agent);
+    view.wait("ready");
+    next.write(agent, "go\r");
+    view.wait("heard go");
+    next.write(agent, "\r");
+    assert_eq!(view.exit(), Exit(Some(6)));
+    eventually("leaving the list", || {
+        let there = agents.rows().iter().any(|row| row.attached.is_some());
+        (!there).then_some(())
+    });
 }
 
 #[test]
