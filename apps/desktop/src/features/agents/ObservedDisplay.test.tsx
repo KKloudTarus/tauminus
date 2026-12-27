@@ -19,6 +19,7 @@ import { fakeVault } from "@/ipc/fake-vault.ts";
 import type { ObservedAgentView } from "@/ipc/observed-agents.ts";
 import { paneIds } from "@/features/workspace/layout.ts";
 import { HOME_TERMINAL } from "@/features/workspace/workspace.ts";
+import { ObservedAgentRow } from "./ObservedAgentRow.tsx";
 import { RUN_GONE } from "./run-activation.ts";
 
 let source: FakeObservedAgents;
@@ -560,4 +561,24 @@ it("marks the status of both sources in Needs input as the list does", async () 
   const popover = page.getByRole("dialog", { name: "Needs input" });
   await expect.element(popover).toBeVisible();
   expect(marks(popover.element())).toEqual(expected);
+});
+
+it("shows the kind of a found run's request on a touch row", async () => {
+  const shell = await boot();
+  shell.workspace.newTab(HOME_TERMINAL);
+  const [found] = await sessions(shell, 1);
+  source.put(observed({ sessionId: found!, activity: "needsInput", inputKind: "permission" }));
+  await expect.element(observedRows()).toBeVisible();
+  await render(
+    <ul>
+      <ObservedAgentRow
+        run={shell.observedRuns.getSnapshot().runs[0]!}
+        rowId="touch"
+        shell={shell}
+        phone
+      />
+    </ul>,
+  );
+  const row = document.getElementById("touch")!;
+  await expect.element(page.elementLocator(row).getByText("permission")).toBeVisible();
 });

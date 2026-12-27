@@ -13,7 +13,7 @@ import { AgentIcon } from "@/design/BrandMark.tsx";
 import { cx } from "@/design/cx.ts";
 import { AgentMark, Offline } from "@/design/icons.tsx";
 import { paneIds } from "@/features/workspace/layout.ts";
-import { cliName, statusLabel } from "./agents-list.ts";
+import { cliName, displayStatus, inputKindText, statusLabel } from "./agents-list.ts";
 import { AgentStatusIcon } from "./AgentStatusIcon.tsx";
 import { type ObservedRun, type RunTarget, observedDetail, refOf } from "./live-runs.ts";
 import { activateRun } from "./run-activation.ts";
@@ -62,6 +62,7 @@ export const ObservedAgentRow = memo(function ObservedAgentRow({
   const { row } = run;
   const cli = cliName(row.cliId);
   const detail = observedDetail(row);
+  const kind = displayStatus(row).word === "Needs input" ? inputKindText(row.inputKind) : null;
   const nameParts = [session, `${cli}, found in terminal`, statusLabel(row)];
   if (row.unseen) nameParts.push("Not opened yet");
   if (row.stale) nameParts.push("Last known");
@@ -101,6 +102,7 @@ export const ObservedAgentRow = memo(function ObservedAgentRow({
         <span className={cx("truncate text-muted", !phone && "text-[11px]")}>
           {cli}, found in terminal
         </span>
+        {phone && kind !== null && <span className="text-status-attention">{kind}</span>}
       </span>
       {phone && row.stale && (
         <span className="shrink-0 text-[length:var(--tm-fs-sm)] text-muted">last known</span>
