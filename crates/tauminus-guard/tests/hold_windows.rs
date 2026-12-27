@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use tauminus_domain::TerminalSize;
 use tauminus_domain::hold::{
     Attach, Attached, Control, Decoder, Exit, Frame, Greeting, HeldId, Hello, Launch, Launched,
-    Profile, Role, Secret, Side, Signal, StartFailure, VERSIONS,
+    Profile, Resume, Role, Secret, SessionState, Side, Signal, StartFailure, VERSIONS,
 };
 use uds_windows::UnixStream;
 
@@ -876,7 +876,8 @@ fn many_connections_do_not_shut_the_app_out_for_long() {
         .collect();
     assert!(!idle.is_empty());
     client.send(&Frame::InfoRequest);
-    while !matches!(client.next(), Some(Frame::Info(_))) {}
+    // A holder that closes the connection fails it here, not by a wait.
+    while !matches!(client.next().expect("the info"), Frame::Info(_)) {}
     drop(idle);
     let (_again, attached) = eventually("room again", || {
         std::panic::catch_unwind(|| held.attach()).ok()
@@ -1120,4 +1121,118 @@ fn control_moves_to_whoever_takes_it() {
     again.send(&Frame::Attach(asks(1)));
     assert!(again.attached().control);
     first.closed();
+}
+
+/// A connection lost right after a key costs nothing: the key still arrives,
+/// the app resumes where it was, and a key it repeats is not typed twice.
+#[test]
+fn a_lost_connection_costs_nothing() {
+    let place = Place::new();
+    let held = place
+        .start(&place.cmd(
+            "echo first & set /p a= & call echo second %a% & set /p b= & call echo third %b% & set /p c=",
+        ))
+        .unwrap();
+    let (mut client, _) = held.attach();
+    client.until("first");
+    let (offset, pid) = (client.offset, held.pid);
+    client.type_in("one\r");
+    // Taken before the connection goes (see `the_end_waits_for_the_app`).
+    client.wait_for(&Frame::InputAck { seq: 1 });
+    drop(client);
+    // The key it sent just before reaches the program.
+    eventually("more output", || {
+        let mut probe = held.proven(Role::Watch);
+        probe.send(&Frame::InfoRequest);
+        // A holder that closes fails here, not in an endless loop.
+        loop {
+            if let Frame::Info(info) = probe.next().expect("the info") {
+                assert_eq!(info.state, SessionState::Running);
+                return (info.details.unwrap().offset > offset + 10).then_some(());
+            }
+        }
+    });
+    let mut client = held.proven(Role::Control);
+    client.send(&Frame::Attach(Attach {
+        resume: Some(offset),
+        ..asks(1)
+    }));
+    let attached = client.attached();
+    assert_eq!((attached.resume, attached.input), (Resume::Exact, 1));
+    client.until("second one");
+    assert!(!client.sees("first"), "sent twice");
+    // An input it repeats is not typed again.
+    client.send(&Frame::Input {
+        seq: 1,
+        bytes: b"one\r".to_vec(),
+    });
+    client.type_in("two\r");
+    client.until("third two");
+    assert!(!client.sees("third one"), "typed twice");
+    assert_eq!(held.pid, pid);
+
+    // One that never saw it gets the screen.
+    let mut other = held.proven(Role::Watch);
+    other.send(&Frame::Attach(Attach {
+        control: false,
+        ..asks(2)
+    }));
+    assert_eq!(other.attached().resume, Resume::Fresh);
+    other.until("third two");
+    assert!(other.sees("first"));
+}
+
+/// An end nobody was there to hear waits for the app, and is told again
+/// until the app says it knows.
+#[test]
+fn the_end_waits_for_the_app() {
+    let place = Place::new();
+    let held = place
+        .start(&place.cmd("set /p a= & echo bye & exit 4"))
+        .unwrap();
+    let (mut client, _) = held.attach();
+    client.type_in("\r");
+    // Taken before the app goes: on Windows, a socket closed with output
+    // still unread is reset, and the reset loses input the holder had not
+    // read yet. The app sends such input again when it comes back.
+    client.wait_for(&Frame::InputAck { seq: 1 });
+    drop(client);
+    eventually("the end", || {
+        (place.state(&held)? == "exited").then_some(())
+    });
+    let (mut client, attached) = held.attach();
+    assert_eq!(attached.failure, None);
+    client.until("bye");
+    assert_eq!(client.exit().code, Some(4));
+    // Leaving again is not the same as knowing.
+    drop(client);
+    let (mut client, _) = held.attach();
+    assert_eq!(client.exit().code, Some(4));
+    client.send(&Frame::ExitAck);
+    client.closed();
+    clean(&place, &held);
+}
+
+/// An app that reads late gets all of a large output, past the window the
+/// holder sends without acknowledgement, and the end after its last byte.
+#[test]
+fn the_end_of_the_output_waits_for_a_slow_app() {
+    let place = Place::new();
+    for _ in 0..5 {
+        let held = place
+            .start(&place.powershell(
+                "[Console]::Out.Write('x' * 500000); [Console]::Out.WriteLine(); 'the last line'",
+            ))
+            .unwrap();
+        let (mut client, _) = held.attach();
+        // Longer than a holder waits for a terminal nobody writes to.
+        std::thread::sleep(Duration::from_millis(400));
+        client.until("the last line");
+        let exit = client.exit();
+        assert_eq!((exit.code, exit.offset), (Some(0), client.offset));
+        assert!(client.offset > 256 * 1024, "only {} bytes", client.offset);
+        client.send(&Frame::ExitAck);
+        client.closed();
+        clean(&place, &held);
+    }
 }
