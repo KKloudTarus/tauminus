@@ -136,6 +136,10 @@ and this project adheres to
   word is being typed in a name, a path or a command. Those fields are no longer
   spell checked; messages, descriptions and notes still are
   ([#1216](https://github.com/KKloudTarus/tauminus/issues/1216)).
+- Codex, GitHub Copilot CLI and Cline installed with npm on Linux ARM are listed
+  under **Agents** when they are started in a terminal, Cline once it is past its
+  question whether to trust the folder
+  ([#1218](https://github.com/KKloudTarus/tauminus/issues/1218)).
 - **Replace** can be chosen when a file sent to an SSH host with Python 3 meets
   a file of the same name. The check for it always failed, so it stayed disabled.
   The old file stays beside the new one, and the finished transfer names it
