@@ -621,6 +621,15 @@ impl World {
         settle().await;
     }
 
+    /// A headless run prints output and exits with no error.
+    async fn prints(&self, id: &str, output: &str) {
+        let session = self.session(id);
+        lock(&self.terminals.live).remove(&session);
+        self.calls
+            .session_ended(session, Some(0), Some(output.into()));
+        settle().await;
+    }
+
     async fn status(&self, caller: SessionId, id: &str) -> (CallState, Option<String>) {
         let rows = self.calls.ls(caller).await.unwrap();
         let row = rows.into_iter().find(|row| row.id == id).unwrap();
@@ -2363,4 +2372,76 @@ async fn no_content_reaches_the_store_or_a_debug_form() {
     for text in printed {
         assert!(!text.contains("SECRET"), "{text}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_earlier_runs_late_delivery_leaves_the_next_run_alone() {
+    for outcome in [Err("no channel".to_owned()), Ok(Delivery::Hold)] {
+        let world = world();
+        let shell = world.shell();
+        world
+            .adapters
+            .task_not_in_args
+            .store(true, Ordering::SeqCst);
+        world.adapters.deliver_gate.close();
+        lock(&world.adapters.replies).push_back(outcome.clone());
+        let id = world.headless(shell, "first").await;
+        world.works(&id).await;
+        world.adapters.deliver_gate.holds(1).await;
+        world.exits(&id, 0).await;
+        world
+            .adapters
+            .task_not_in_args
+            .store(false, Ordering::SeqCst);
+        let sent = world.calls.send(shell, &id, "second").await;
+        assert_eq!(sent, Ok(Sent::Delivered));
+        settle().await;
+        world.adapters.deliver_gate.release(1);
+        settle().await;
+        assert!(lock(&world.terminals.closed).is_empty(), "{outcome:?}");
+        assert_eq!(world.state(shell, &id).await, CallState::Working);
+        world.prints(&id, "SECOND").await;
+        let read = world.calls.read(shell, &id).await;
+        assert_eq!(read, Ok(Read::Answer("SECOND".into())), "{outcome:?}");
+        assert_eq!(world.launches().len(), 2, "{outcome:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_callback_of_an_earlier_run_is_not_the_next_runs_answer() {
+    let world = world();
+    let shell = world.shell();
+    let id = world.headless(shell, "first").await;
+    world.works(&id).await;
+    let first = Arc::clone(&lock(&world.adapters.events)[0]);
+    world.exits(&id, 0).await;
+    let sent = world.calls.send(shell, &id, "second").await;
+    assert_eq!(sent, Ok(Sent::Delivered));
+    settle().await;
+    first(AgentEvent::Stopped(Reason::Finished, Some("FIRST".into())));
+    world.prints(&id, "SECOND").await;
+    let read = world.calls.read(shell, &id).await;
+    assert_eq!(read, Ok(Read::Answer("SECOND".into())));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_conversation_named_after_the_exit_is_ignored() {
+    let world = world();
+    let shell = world.shell();
+    let id = world.headless(shell, "first").await;
+    world.works(&id).await;
+    let conversation = format!("conv-{id}");
+    let session = world.session(&id);
+    let events = Arc::clone(&lock(&world.adapters.events)[0]);
+    world.exits(&id, 0).await;
+    world
+        .hook(session, "SessionStart", json!({"session_id": "other"}))
+        .await;
+    events(AgentEvent::Started("another".into()));
+    settle().await;
+    assert_eq!(world.links().await[0].2, Some(conversation.clone()));
+    let sent = world.calls.send(shell, &id, "second").await;
+    assert_eq!(sent, Ok(Sent::Delivered));
+    settle().await;
+    assert_eq!(world.launches()[1].resume, Some(conversation));
 }

@@ -682,7 +682,7 @@ impl AgentCalls {
             .map_err(CallError::Failed)?;
         let token = slot.token();
         let session = slot.session();
-        let adapter = self.adapter(cli, &token)?;
+        let adapter = self.adapter(cli, session)?;
         let intro = intro::intro(&clis);
         let (id, run) = {
             let mut book = self.lock();
@@ -902,11 +902,9 @@ impl AgentCalls {
     pub async fn hook(&self, session: SessionId, cli: &str, hook: &Hook) -> HookReply {
         let (adapter, intro, held) = {
             let book = self.lock();
-            let Some(entry) = book
-                .agents
-                .get(&session)
-                .filter(|entry| entry.node.cli.command() == Some(cli) && !entry.ended())
-            else {
+            let Some(entry) = book.agents.get(&session).filter(|entry| {
+                entry.node.cli.command() == Some(cli) && !entry.ended() && !entry.exited
+            }) else {
                 return HookReply::default();
             };
             // A headless worker takes its held messages in its next run.
@@ -953,7 +951,7 @@ impl AgentCalls {
     pub async fn register(&self, agent: NewAgent) -> Result<Registered, CallError> {
         let clis = self.worker_clis(&agent.host).await?;
         let intro = intro::intro(&clis);
-        let adapter = self.adapter(agent.cli, &agent.token)?;
+        let adapter = self.adapter(agent.cli, agent.session)?;
         let node = AgentNode::new(
             agent.session,
             None,
@@ -1079,19 +1077,13 @@ impl AgentCalls {
     fn adapter(
         &self,
         cli: AgentCli,
-        token: &LaunchToken,
+        session: SessionId,
     ) -> Result<Arc<dyn AgentAdapter>, CallError> {
         let shared = Arc::downgrade(&self.shared);
-        let token = token.clone();
-        // By token: a headless worker changes its session with every run.
+        // By session: what an earlier run says late finds no node.
         let events: AgentEvents = Arc::new(move |event| {
-            let Some(shared) = shared.upgrade() else {
-                return;
-            };
-            let calls = AgentCalls { shared };
-            let session = calls.lock().find(&token).map(|entry| entry.node.session);
-            if let Some(session) = session {
-                calls.report(session, event);
+            if let Some(shared) = shared.upgrade() {
+                AgentCalls { shared }.report(session, event);
             }
         });
         self.shared
@@ -1133,7 +1125,11 @@ impl AgentCalls {
 
     /// Takes what a CLI reported.
     fn observe(&self, book: &mut Book, session: SessionId, event: AgentEvent) -> Option<Arc<Debt>> {
-        let entry = book.agents.get_mut(&session)?;
+        // Nothing a process says counts once it has exited.
+        let entry = book
+            .agents
+            .get_mut(&session)
+            .filter(|entry| !entry.exited)?;
         if matches!(event, AgentEvent::Started(_)) {
             entry.started = true;
         }
@@ -1152,7 +1148,6 @@ impl AgentCalls {
                 }
                 // A headless run cannot ask.
                 AgentEvent::Asking => return None,
-                AgentEvent::Working if entry.exited => return None,
                 _ => {}
             }
         }
@@ -1400,7 +1395,7 @@ impl AgentCalls {
     /// `resuming`. `held` texts were already accepted, so a run that does not
     /// start is their turn's error.
     async fn resume(&self, token: &LaunchToken, text: String, held: bool) -> Result<(), CallError> {
-        let conversation = {
+        let (conversation, cli) = {
             let mut book = self.lock();
             let entry = book.find_mut(token).ok_or(CallError::NotRunning)?;
             if entry.ended() {
@@ -1414,9 +1409,14 @@ impl AgentCalls {
                 drop(debt);
                 return Err(CallError::CannotReceive(NO_CONVERSATION.into()));
             };
-            conversation
+            (conversation, entry.node.cli)
         };
-        let reserved = self.shared.launcher.reserve(Some(token));
+        // Each run has its own session, and an adapter bound to it.
+        let reserved = self.shared.launcher.reserve(Some(token)).and_then(|slot| {
+            let adapter = self.adapter(cli, slot.session());
+            let adapter = adapter.map_err(|error| error.to_string())?;
+            Ok((slot, adapter))
+        });
         let (slot, run, before) = {
             let mut book = self.lock();
             let entry = book.find_mut(token).ok_or(CallError::NotRunning)?;
@@ -1424,8 +1424,8 @@ impl AgentCalls {
                 entry.resuming = false;
                 return Err(CallError::NotRunning);
             }
-            let slot = match reserved {
-                Ok(slot) => slot,
+            let (slot, adapter) = match reserved {
+                Ok(reserved) => reserved,
                 Err(cause) => {
                     let debt = self.abort_resume(&mut book, token, held, cause.clone(), None);
                     drop(book);
@@ -1434,6 +1434,7 @@ impl AgentCalls {
                 }
             };
             let before = entry.node.clone();
+            entry.adapter = Arc::clone(&adapter);
             let run = Run {
                 cli: before.cli,
                 host: before.host.clone(),
@@ -1443,7 +1444,7 @@ impl AgentCalls {
                 task: text,
                 resume: Some(conversation),
                 headless: true,
-                adapter: Arc::clone(&entry.adapter),
+                adapter,
             };
             // The new run has not exited.
             entry.exited = false;
@@ -1618,7 +1619,6 @@ impl AgentCalls {
         let Some(task) = entry.task.take() else {
             return;
         };
-        let token = entry.node.token.clone();
         let adapter = Arc::clone(&entry.adapter);
         let order = Arc::clone(&entry.order);
         let calls = self.clone();
@@ -1627,11 +1627,13 @@ impl AgentCalls {
             match adapter.deliver(&task).await {
                 Ok(Delivery::Delivered) => {}
                 Ok(Delivery::Hold) => {
-                    if let Some(entry) = calls.lock().find_mut(&token) {
+                    let mut book = calls.lock();
+                    let run = book.agents.get_mut(&session);
+                    if let Some(entry) = run.filter(|entry| !entry.exited) {
                         entry.node.held.push(task);
                     }
                 }
-                Err(cause) => calls.fail_launch(&token, cause),
+                Err(cause) => calls.fail_launch(session, cause),
             }
         });
     }
@@ -1651,15 +1653,15 @@ impl AgentCalls {
 
     /// Closes the terminal of a worker whose task did not arrive. The end is
     /// reported once it is confirmed.
-    fn fail_launch(&self, token: &LaunchToken, cause: String) {
-        let session = {
+    fn fail_launch(&self, session: SessionId, cause: String) {
+        {
             let mut book = self.lock();
-            let Some(entry) = book.find_mut(token).filter(|entry| !entry.ended()) else {
+            let run = book.agents.get_mut(&session);
+            let Some(entry) = run.filter(|entry| !entry.exited && !entry.ended()) else {
                 return;
             };
             entry.closing = Some(Reason::Error(cause.clone()));
-            entry.node.session
-        };
+        }
         if !self.shared.terminals.close(session) {
             let ended = AgentEvent::Ended(Reason::Error(cause));
             let debt = self.apply(&mut self.lock(), session, ended);
