@@ -45,7 +45,10 @@ fn an_unlink_failure_after_linking_retains_the_original_recovery_record() {
     let opened = SqliteStateStore::start_empty(&dir.0, NOW + 1).unwrap();
     assert!(opened.notice.is_some());
     assert_eq!(fs::read(preserved(&dir, "")).unwrap(), garbage());
-    assert_eq!(opened.notice.unwrap().files, [preserved(&dir, "")]);
+    assert_eq!(
+        opened.notice.unwrap().files,
+        [format!("state.db.broken-{STAMP}")]
+    );
 }
 
 #[test]
