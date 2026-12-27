@@ -37,6 +37,16 @@ pub fn is_batch(program: &str) -> bool {
         .is_some_and(|end| end.eq_ignore_ascii_case(".bat") || end.eq_ignore_ascii_case(".cmd"))
 }
 
+/// Whether `program` names cmd.exe, by its name as Windows reads it: `cmd`,
+/// `cmd.exe` and `cmd.exe\.` in any case, in any folder.
+#[must_use]
+pub fn is_cmd(program: &str) -> bool {
+    let path = program.trim_end_matches(['.', ' ', '\\', '/']);
+    let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    let name = name.trim_end_matches(['.', ' ']);
+    name.eq_ignore_ascii_case("cmd") || name.eq_ignore_ascii_case("cmd.exe")
+}
+
 /// The command line of `argv`, which a program splits back into the same
 /// arguments as the C runtime does.
 #[must_use]
@@ -160,6 +170,23 @@ fn batch_word(line: &mut String, word: &str, always_quote: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cmd_is_known_by_its_name_however_it_is_spelled() {
+        for cmd in [
+            "cmd",
+            "CMD.EXE",
+            r"C:\Windows\System32\cmd.exe",
+            r"C:\Windows\System32\cmd.exe\.",
+            "cmd.exe. ",
+            "C:/Windows/System32/Cmd.Exe",
+        ] {
+            assert!(is_cmd(cmd), "{cmd}");
+        }
+        for other in ["cmdx.exe", r"C:\cmd\pwsh.exe", "pwsh", "", "acmd.exe"] {
+            assert!(!is_cmd(other), "{other}");
+        }
+    }
 
     #[test]
     fn a_command_line_splits_back_into_its_arguments() {

@@ -163,9 +163,7 @@ fn spawn(
     size: TerminalSize,
 ) -> Result<TerminalStream, LaunchError> {
     #[cfg(windows)]
-    check_cmd_working_directory(&command)?;
-    #[cfg(windows)]
-    quote_for_batch(&mut command)?;
+    prepare(&mut command)?;
     #[cfg(windows)]
     let_programs_take_ctrl_c();
     #[cfg(unix)]
@@ -574,10 +572,42 @@ fn let_programs_take_ctrl_c() {
     }
 }
 
+/// Resolves what `command` starts once, and checks its folder for that.
+#[cfg(windows)]
+fn prepare(command: &mut CommandBuilder) -> Result<(), LaunchError> {
+    let starts = quote_for_batch(command)?;
+    check_cmd_working_directory(command, starts.as_deref())
+}
+
+/// What `command` starts, as [`quote_for_batch`] would choose it, without
+/// changing it: cmd.exe for a batch file. Nothing for the app's own shell.
+#[cfg(windows)]
+pub(crate) fn starts_as(command: &CommandBuilder) -> Option<std::path::PathBuf> {
+    use std::path::Path;
+    if command.is_default_prog() {
+        return None;
+    }
+    let program = command.resolved_program();
+    let named = Path::new(&program)
+        .is_absolute()
+        .then(|| std::path::absolute(&program).ok())
+        .flatten()
+        .unwrap_or_else(|| program.into());
+    if tauminus_domain::windows_command::is_batch(&named.to_string_lossy()) {
+        return Some(system_cmd().unwrap_or_else(|_| "cmd.exe".into()));
+    }
+    Some(named)
+}
+
 /// Even when `CreateProcessW` accepts a UNC cwd, cmd.exe silently changes to
 /// the Windows directory. Other shells, including PowerShell, can retain it.
+/// `starts` is the program that starts, as [`quote_for_batch`] chose it:
+/// cmd.exe for a batch file, however its name is spelled.
 #[cfg(windows)]
-fn check_cmd_working_directory(command: &CommandBuilder) -> Result<(), LaunchError> {
+fn check_cmd_working_directory(
+    command: &CommandBuilder,
+    starts: Option<&std::path::Path>,
+) -> Result<(), LaunchError> {
     use std::ffi::OsStr;
     use std::path::{Component, Path, Prefix};
     let Some(path) = command.get_cwd().map(Path::new) else {
@@ -586,21 +616,12 @@ fn check_cmd_working_directory(command: &CommandBuilder) -> Result<(), LaunchErr
     if let Some(Component::Prefix(prefix)) = path.components().next()
         && matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
     {
-        let program = command
-            .get_argv()
-            .first()
-            .map(AsRef::as_ref)
+        // The app's own shell when nothing was named.
+        let program = starts
+            .map(Path::as_os_str)
             .or_else(|| command.get_env("ComSpec"))
             .unwrap_or(OsStr::new("cmd.exe"));
-        // A batch file runs in cmd.exe too.
-        let batch = tauminus_domain::windows_command::is_batch(
-            &command.resolved_program().to_string_lossy(),
-        );
-        if batch
-            || Path::new(program).file_name().is_some_and(|name| {
-                name.eq_ignore_ascii_case("cmd.exe") || name.eq_ignore_ascii_case("cmd")
-            })
-        {
+        if tauminus_domain::windows_command::is_cmd(&Path::new(program).to_string_lossy()) {
             return Err(LaunchError::FolderUnavailable {
                 path: path.to_owned(),
                 source: io::Error::new(
@@ -618,12 +639,17 @@ fn check_cmd_working_directory(command: &CommandBuilder) -> Result<(), LaunchErr
 /// reads the command line by rules of its own: `&` there would start a
 /// second command and `%NAME%` would be replaced. A batch file starts through
 /// the system's cmd.exe with a line that hands it each argument as it is.
+///
+/// Gives what starts, as Windows reads its name; nothing for the app's own
+/// shell.
 #[cfg(windows)]
-fn quote_for_batch(command: &mut CommandBuilder) -> Result<(), LaunchError> {
+fn quote_for_batch(
+    command: &mut CommandBuilder,
+) -> Result<Option<std::path::PathBuf>, LaunchError> {
     use std::path::Path;
     use tauminus_domain::windows_command;
     if command.is_default_prog() {
-        return Ok(());
+        return Ok(None);
     }
     let program = command.resolved_program();
     // As Windows reads it: `x.cmd\.` and `x.cmd .` are `x.cmd`.
@@ -635,8 +661,9 @@ fn quote_for_batch(command: &mut CommandBuilder) -> Result<(), LaunchError> {
         .as_ref()
         .map_or(program.as_os_str(), |full| full.as_os_str());
     if !windows_command::is_batch(&named.to_string_lossy()) {
+        let starts = std::path::PathBuf::from(named);
         command.launch_as(program, None);
-        return Ok(());
+        return Ok(Some(starts));
     }
     let refused = |source: io::Error| LaunchError::Spawn {
         program: named.to_string_lossy().into_owned(),
@@ -660,8 +687,8 @@ fn quote_for_batch(command: &mut CommandBuilder) -> Result<(), LaunchError> {
     let line = windows_command::batch_command_line(script, &args)
         .map_err(|why| refused(io::Error::new(io::ErrorKind::InvalidInput, why)))?;
     let cmd = system_cmd().map_err(refused)?;
-    command.launch_as(cmd.into_os_string(), Some(line.into()));
-    Ok(())
+    command.launch_as(cmd.clone().into_os_string(), Some(line.into()));
+    Ok(Some(cmd))
 }
 
 /// The system's own cmd.exe. Not `ComSpec`, which names whatever the

@@ -1170,24 +1170,37 @@ mod windows {
 
     #[test]
     fn cmd_refuses_a_unc_working_directory_for_explicit_and_default_shells() {
+        let refused = |command: &mut CommandBuilder| {
+            matches!(prepare(command), Err(LaunchError::FolderUnavailable { .. }))
+        };
+        // A batch file runs in cmd.exe, also when its name ends in `\.`.
+        let local = tempfile::tempdir().unwrap();
+        let script = local.path().join("sample.cmd");
+        std::fs::write(&script, "@echo off\r\n").unwrap();
+        let script = script.to_str().unwrap().to_owned();
+        let system = std::env::var("SystemRoot").unwrap();
+        let cmd = format!(r"{system}\System32\CMD.EXE");
+        let programs = [
+            cmd.clone(),
+            format!(r"{cmd}\."),
+            script.clone(),
+            format!(r"{script}\."),
+        ];
         for folder in [r"\\server\share\project", r"\\?\UNC\server\share\project"] {
-            let mut explicit = CommandBuilder::new(r"C:\Windows\System32\CMD.EXE");
-            explicit.cwd(folder);
-            assert!(matches!(
-                check_cmd_working_directory(&explicit),
-                Err(LaunchError::FolderUnavailable { .. })
-            ));
+            for program in &programs {
+                let mut explicit = CommandBuilder::new(program);
+                explicit.cwd(folder);
+                assert!(refused(&mut explicit), "{program} in {folder}");
+                let mut here = CommandBuilder::new(program);
+                here.cwd(local.path());
+                assert!(prepare(&mut here).is_ok(), "{program} here");
+            }
             let mut default = CommandBuilder::new_default_prog();
             default.cwd(folder);
             default.env("ComSpec", "cmd.exe");
-            assert!(matches!(
-                check_cmd_working_directory(&default),
-                Err(LaunchError::FolderUnavailable { .. })
-            ));
+            assert!(refused(&mut default));
             default.env("ComSpec", "pwsh.exe");
-            assert!(check_cmd_working_directory(&default).is_ok());
-            explicit.cwd(r"C:\local");
-            assert!(check_cmd_working_directory(&explicit).is_ok());
+            assert!(prepare(&mut default).is_ok());
         }
     }
 

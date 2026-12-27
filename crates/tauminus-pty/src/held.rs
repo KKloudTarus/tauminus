@@ -437,7 +437,8 @@ fn folder_there(shell: &LocalShell) -> Result<(), LaunchError> {
 #[cfg(windows)]
 fn argv_of(command: &CommandBuilder, shell: &LocalShell) -> Result<Program, Unheld> {
     folder_there(shell).map_err(Unheld::Failed)?;
-    crate::check_cmd_working_directory(command).map_err(Unheld::Failed)?;
+    let starts = crate::starts_as(command);
+    crate::check_cmd_working_directory(command, starts.as_deref()).map_err(Unheld::Failed)?;
     let not_text = || Unheld::Plain("its command is not text".into());
     let text = |word: &OsStr| text_bytes(word).ok_or_else(not_text);
     Ok(Program {

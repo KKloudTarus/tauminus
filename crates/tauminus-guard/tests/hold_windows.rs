@@ -871,3 +871,50 @@ fn a_watcher_changes_nothing() {
     assert!(!owner.sees("evil"));
     assert_eq!(place.state(&held).unwrap(), "running");
 }
+
+/// cmd.exe, which runs a batch file however its name is spelled, does not
+/// start in a folder on another machine: it would start in the Windows
+/// folder instead. From the same folder by its local name it runs.
+#[test]
+fn cmd_does_not_start_in_a_folder_on_another_machine() {
+    let place = Place::new();
+    let script = place.root.join("sample.cmd");
+    std::fs::write(&script, "@echo here>\"%~dp0here.txt\"\r\n").unwrap();
+    let script = script.to_str().unwrap().to_owned();
+    let system = std::env::var("SystemRoot").unwrap();
+    let cmd = format!(r"{system}\System32\cmd.exe");
+    let root = place.root.to_str().unwrap();
+    let (drive, rest) = root.split_once(":\\").unwrap();
+    let shares = [
+        format!(r"\\localhost\{drive}$\{rest}"),
+        format!(r"\\?\UNC\localhost\{drive}$\{rest}"),
+    ];
+    for folder in &shares {
+        assert!(std::path::Path::new(folder).is_dir(), "{folder}");
+        for program in [&script, &format!(r"{script}\."), &cmd] {
+            let mut launch = place.launch(&[program.as_str(), "/d", "/c", "echo x"]);
+            launch.cwd = folder.as_bytes().to_vec();
+            let held = place.start(&launch).unwrap();
+            let (mut client, attached) = held.attach();
+            assert_eq!(
+                attached.failure,
+                Some(StartFailure::Folder),
+                "{program} in {folder}"
+            );
+            client.send(&Frame::ExitAck);
+            client.closed();
+            clean(&place, &held);
+        }
+    }
+    assert!(!place.root.join("here.txt").exists());
+    let held = place
+        .start(&place.launch(&[&format!(r"{script}\.")]))
+        .unwrap();
+    let (mut client, attached) = held.attach();
+    assert_eq!(attached.failure, None);
+    assert_eq!(client.exit().code, Some(0));
+    client.send(&Frame::ExitAck);
+    client.closed();
+    clean(&place, &held);
+    assert!(place.root.join("here.txt").exists());
+}

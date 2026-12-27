@@ -106,6 +106,18 @@ fn failure(error: &io::Error) -> StartFailure {
     }
 }
 
+/// Whether `program` is cmd.exe, as it is for a batch file, and `cwd` a
+/// folder on another machine. cmd.exe would silently start in the Windows
+/// folder instead, and what it does to files there would happen elsewhere.
+fn cmd_in_unc(program: &std::ffi::OsStr, cwd: &std::path::Path) -> bool {
+    use std::path::{Component, Prefix};
+    let unc = cwd.components().next().is_some_and(|first| {
+        matches!(first, Component::Prefix(prefix)
+            if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..)))
+    });
+    unc && windows_command::is_cmd(&program.to_string_lossy())
+}
+
 impl Pty {
     /// Starts the program once `known` has written its number down. If this
     /// process ends before that, the program never runs.
@@ -130,6 +142,9 @@ impl Pty {
         env.retain(|(name, _)| !name.eq_ignore_ascii_case(SESSION));
         env.push((SESSION.into(), launch.session.to_string().into()));
         let (program, line) = launch_line(&ready.argv)?;
+        if cmd_in_unc(&program, std::path::Path::new(&ready.cwd)) {
+            return Err(StartFailure::Folder);
+        }
         let line = OsString::from(line);
         let job = Job::new().map_err(other)?;
         // Ctrl+C would do nothing in the terminal if the app ignored it.
