@@ -10,6 +10,9 @@ import path from "node:path";
 import os from "node:os";
 import { createRequire } from "node:module";
 import { createHash } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+
+import { launchStateNoticeProfile } from "./state-notice-native-profile.mjs";
 
 const [exePath, desktopPath, outPath] = process.argv.slice(2);
 assert.equal(process.platform, "win32", "This job requires the Windows native app");
@@ -20,6 +23,41 @@ assert.ok(
 const exe = path.resolve(exePath);
 const desktop = path.resolve(desktopPath);
 const out = path.resolve(outPath);
+const normalArgument = process.argv
+  .slice(5)
+  .find((arg) => arg.startsWith("--normal-webview-folder="));
+const normalFolder = normalArgument?.slice("--normal-webview-folder=".length);
+for (const option of process.argv.slice(5)) {
+  assert.ok(
+    option === "--disposable-account" || option.startsWith("--normal-webview-folder="),
+    "Unknown native job option",
+  );
+}
+assert.ok(
+  normalFolder && process.argv.includes("--disposable-account"),
+  "The native job requires both --disposable-account and --normal-webview-folder in a disposable Windows account or VM",
+);
+if (normalFolder) {
+  assert.ok(
+    path.isAbsolute(normalFolder),
+    "Use the actual absolute --user-data-dir of the account's normal WebView2 browser",
+  );
+  assert.ok(
+    fs.existsSync(path.join(normalFolder, "Default", "Local Storage", "leveldb")),
+    "Start and close the normal app in the disposable account first; pass its existing WebView2 user-data directory",
+  );
+  const relativeNormal = path.relative(out, normalFolder);
+  assert.ok(
+    path.isAbsolute(relativeNormal) ||
+      relativeNormal === ".." ||
+      relativeNormal.startsWith(`..${path.sep}`),
+    "The normal profile fixture must be outside the job output",
+  );
+}
+const normalMarker = "tauminus-normal-profile-sentinel-1168";
+const normalLegacy = JSON.stringify([
+  { id: normalMarker, name: normalMarker, tabs: [{ kind: "pane", spec: { kind: "local" } }] },
+]);
 assert.equal(fs.existsSync(out), false, "Use a new output directory for each run");
 const hash = (file) => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
 const binarySha256 = hash(exe);
@@ -49,6 +87,41 @@ const revisionAsset = fs
 assert.ok(revisionAsset, "the frontend was built for this source revision");
 let frontendVerified = false;
 const { chromium } = createRequire(path.join(desktop, "package.json"))("playwright");
+async function normalProfileFixture(seed) {
+  // Only opt in from a disposable account/VM. A blank page at the app's origin
+  // reads storage without running Tauminus's legacy importer on verification.
+  const context = await chromium.launchPersistentContext(normalFolder, {
+    channel: "msedge",
+    headless: true,
+  });
+  try {
+    await context.route("http://tauri.localhost/**", (route) =>
+      route.fulfill({
+        contentType: "text/html",
+        body: "<!doctype html><title>State notice storage fixture</title>",
+      }),
+    );
+    const page = context.pages()[0] ?? (await context.newPage());
+    await page.goto("http://tauri.localhost/");
+    const current = await page.evaluate(() => localStorage.getItem("tauminus.workspaces"));
+    if (seed) {
+      assert.equal(
+        current === null,
+        true,
+        "Use a fresh disposable account with no existing legacy workspaces; no key was overwritten",
+      );
+      await page.evaluate((raw) => localStorage.setItem("tauminus.workspaces", raw), normalLegacy);
+    } else {
+      assert.equal(
+        current === normalLegacy,
+        true,
+        "The account's synthetic normal-profile legacy key must stay unchanged",
+      );
+    }
+  } finally {
+    await context.close();
+  }
+}
 const damaged = Buffer.from("this is not a database, however long it is made to be");
 const results = [];
 const profiles = [];
@@ -64,20 +137,12 @@ function createProfile(name, record = false) {
   fs.mkdirSync(config, { recursive: true });
   fs.writeFileSync(path.join(config, "state.db"), damaged);
   if (record) fs.writeFileSync(path.join(config, "state.db.quarantine"), "not a record");
-  const created = { root, config };
+  const created = { root, config, webview: path.join(root, "webview") };
   profiles.push(created);
   return created;
 }
 async function start(profile) {
-  const child = spawn(exe, [], {
-    windowsHide: true,
-    stdio: "ignore",
-    env: {
-      ...process.env,
-      TAUMINUS_BENCH_PROFILE: profile.root,
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: "--remote-debugging-port=9377",
-    },
-  });
+  const child = launchStateNoticeProfile(exe, profile.root);
   const exited = new Promise((resolve) => child.once("exit", resolve));
   let browser;
   try {
@@ -96,6 +161,19 @@ async function start(profile) {
       if (!page) await pause(250);
     }
     assert.ok(page);
+    const session = await browser.newBrowserCDPSession();
+    const command = await session.send("Browser.getBrowserCommandLine");
+    await session.detach();
+    const dataArgument = command.arguments.find((arg) => arg.startsWith("--user-data-dir="));
+    assert.ok(dataArgument, "WebView2 reports its actual user-data directory");
+    const actualData = dataArgument.slice("--user-data-dir=".length).replace(/^"|"$/g, "");
+    const relative = path.relative(profile.webview, actualData);
+    assert.ok(
+      relative === "" ||
+        (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`)),
+      "The actual WebView2 browser must be inside this disposable profile before any harness UI action",
+    );
+    profile.actualWebview = actualData;
     await page.waitForFunction(() => document.body.innerText.trim().length > 0, null, {
       timeout: 60000,
     });
@@ -233,6 +311,7 @@ async function closeNative(app) {
 let app;
 let unlock;
 try {
+  if (normalFolder) await normalProfileFixture(true);
   const a = createProfile("notice-current");
   app = await start(a);
   const version = app.version;
@@ -456,6 +535,89 @@ try {
     );
   }
 
+  const restored = createProfile("healthy-phase-two-current");
+  const restoredDb = path.join(restored.config, "state.db");
+  const restoredJournal = path.join(restored.config, "state.db.quarantine");
+  const creatingRecord = JSON.stringify({ phase: 2, time: "20261201T000000Z", paths: [] });
+  fs.writeFileSync(restoredDb, newer);
+  fs.writeFileSync(restoredJournal, creatingRecord);
+  app = await start(restored);
+  await app.page
+    .getByRole("dialog")
+    .getByText(/schema 999/)
+    .waitFor();
+  fs.writeFileSync(restoredDb, healthy);
+  await app.page.getByRole("button", { name: "Start empty", exact: true }).click();
+  await app.page
+    .getByRole("alert")
+    .getByText(/quit and reopen/)
+    .waitFor();
+  assert.ok(fs.readFileSync(restoredDb).equals(healthy));
+  assert.equal(fs.readFileSync(restoredJournal, "utf8"), creatingRecord);
+  assert.equal(
+    fs.readdirSync(restored.config).filter((name) => name.includes(".broken-")).length,
+    0,
+  );
+  await closeNative(app);
+  app = undefined;
+  app = await start(restored);
+  const resumed = await app.page.evaluate(() =>
+    window["__TAURI_INTERNALS__"].invoke("state_notice"),
+  );
+  assert.notEqual(resumed?.kind, "unavailable");
+  assert.equal(
+    fs.readdirSync(restored.config).filter((name) => name.includes(".broken-")).length,
+    0,
+  );
+  await closeNative(app);
+  app = undefined;
+  note(
+    "a healthy phase-two replacement rejects an old reset choice unchanged; ordinary restart resumes it without archiving",
+  );
+
+  const collision = createProfile("missing-source-foreign-wal-current");
+  const collisionDb = path.join(collision.config, "state.db");
+  fs.writeFileSync(collisionDb, Buffer.alloc(0));
+  const originalDb = new DatabaseSync(collisionDb);
+  originalDb.exec(
+    "CREATE TABLE quarantine_theme (theme TEXT); INSERT INTO quarantine_theme VALUES ('dark'); PRAGMA user_version=999;",
+  );
+  originalDb.close();
+  const foreignDbPath = path.join(collision.root, "foreign.db");
+  fs.copyFileSync(collisionDb, foreignDbPath);
+  const foreignDb = new DatabaseSync(foreignDbPath);
+  foreignDb.exec(
+    "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; UPDATE quarantine_theme SET theme='foreign';",
+  );
+  const foreignWalBytes = fs.readFileSync(`${foreignDbPath}-wal`);
+  foreignDb.close();
+  const foreignName = "state.db.broken-20261201T000000Z-wal";
+  const foreignWalPath = path.join(collision.config, foreignName);
+  fs.writeFileSync(foreignWalPath, foreignWalBytes);
+  fs.writeFileSync(path.join(collision.config, "state.db.quarantine"), pendingRecord);
+  app = await start(collision);
+  await app.page.getByRole("button", { name: "Start empty", exact: true }).click();
+  await focused(app.page.getByRole("button", { name: "Quit Tauminus", exact: true }));
+  await closeNative(app);
+  app = undefined;
+  app = await start(collision);
+  const kept = app.page.getByRole("list", { name: "Files kept" });
+  await kept.waitFor();
+  assert.equal(await kept.getByText(foreignName, { exact: true }).count(), 0);
+  const archiveName = fs
+    .readdirSync(collision.config)
+    .find((name) => /^state\.db\.broken-\d{8}T\d{6}Z$/.test(name));
+  assert.ok(archiveName && archiveName !== "state.db.broken-20261201T000000Z");
+  const archive = new DatabaseSync(path.join(collision.config, archiveName), { readOnly: true });
+  assert.equal(archive.prepare("SELECT theme FROM quarantine_theme").get().theme, "dark");
+  archive.close();
+  assert.ok(fs.readFileSync(foreignWalPath).equals(foreignWalBytes));
+  await closeNative(app);
+  app = undefined;
+  note(
+    "an unrelated WAL with no active source is excluded from the notice; the archive reads dark and the foreign WAL stays byte-identical",
+  );
+
   const b = createProfile("start-empty-current", true);
   app = await start(b);
   const startEmpty = app.page.getByRole("button", { name: "Start empty", exact: true });
@@ -473,6 +635,27 @@ try {
   await app.page.getByRole("dialog").getByRole("list", { name: "Files kept" }).waitFor();
   preserved(b);
   note("the next native start finishes recovery and lists files kept");
+  await closeNative(app);
+  app = undefined;
+  for (const fixture of profiles) {
+    for (const entry of fs.readdirSync(fixture.config, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      const bytes = fs.readFileSync(path.join(fixture.config, entry.name));
+      assert.equal(
+        bytes.includes(Buffer.from(normalMarker)) ||
+          bytes.includes(Buffer.from(normalMarker, "utf16le")),
+        false,
+        "The synthetic normal-profile workspace must never enter job backend files",
+      );
+    }
+  }
+  if (normalFolder) {
+    note("the synthetic normal-profile workspace is absent from every job backend file");
+    await normalProfileFixture(false);
+    note(
+      "the disposable account's normal-profile legacy workspace stays unchanged after the native job",
+    );
+  }
   const commit = execFileSync("git", ["rev-parse", "HEAD"], {
     cwd: desktop,
     encoding: "utf8",
@@ -490,6 +673,8 @@ try {
     webview: version,
     results,
     profiles,
+    normalProfileSentinelVerified: Boolean(normalFolder),
+    normalProfileFolder: normalFolder ?? null,
   };
   fs.writeFileSync(path.join(out, "results.json"), JSON.stringify(evidence, null, 2));
   log(JSON.stringify(evidence, null, 2));
