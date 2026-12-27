@@ -2971,6 +2971,8 @@ pub struct UploadAttempt {
     pub retire_previous: Arc<std::sync::atomic::AtomicBool>,
     pub interactive: bool,
     pub approval: Option<crate::FileVersion>,
+    /// What the user has to know of a finished upload.
+    pub warning: Option<String>,
 }
 
 /// Low bits of an owner token that hold the queue item id; the bits above
@@ -3172,6 +3174,10 @@ pub trait RemoteWrite: Send + Sync + 'static {
     /// Closes the file. `keep` leaves the partial copy and its record for a
     /// resume; otherwise both go.
     fn abort(&self, keep: bool) -> BoxFuture<'_, ()>;
+    /// What the user has to know of a finished copy.
+    fn warning(&self) -> Option<String> {
+        None
+    }
 }
 
 /// A newly created directory held by its handle while its children transfer.
