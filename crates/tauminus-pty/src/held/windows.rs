@@ -9,9 +9,11 @@
     reason = "the process at the other end of a socket and its account have only Win32 handle APIs"
 )]
 
+use std::fs::OpenOptions;
 use std::io::{self, Read as _, Write as _};
 use std::net::Shutdown;
-use std::os::windows::io::{AsRawSocket as _, FromRawHandle as _, OwnedHandle};
+use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::os::windows::io::{AsRawHandle as _, AsRawSocket as _, FromRawHandle as _, OwnedHandle};
 use std::path::Path;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -20,10 +22,17 @@ use tokio::io::{
     AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf,
 };
 use uds_windows::UnixStream;
-use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::{HANDLE, LocalFree};
 use windows_sys::Win32::Networking::WinSock::{SIO_AF_UNIX_GETPEERPID, SOCKET_ERROR, WSAIoctl};
+use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
-    EqualSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
+    GetSecurityDescriptorControl, GetTokenInformation, OWNER_SECURITY_INFORMATION,
+    SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER, TokenUser,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, READ_CONTROL,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -34,8 +43,11 @@ use windows_sys::Win32::System::Threading::{
 const BUFFER: usize = 64 * 1024;
 
 /// Connects to the holder at `path`, and gives the stream and its process.
-/// Refuses a process of another account.
+/// Refuses a socket in a folder that someone else may enter, and a process
+/// of another account.
 pub(super) fn connect(path: &Path) -> io::Result<(UnixStream, u32)> {
+    let folder = path.parent().ok_or(io::ErrorKind::NotFound)?;
+    check_folder(folder)?;
     let stream = UnixStream::connect(path)?;
     let process = peer_pid(&stream)?;
     if !same_account(process)? {
@@ -129,6 +141,75 @@ pub(super) fn bridge(stream: UnixStream, runtime: &tokio::runtime::Handle) -> io
     })
 }
 
+/// The rule the holder keeps for its folder: `folder` itself, not what a
+/// link leads to, is owned by this account and has one entry, which others
+/// cannot add to by inheritance, giving this account all access. A folder
+/// that is not there is `NotFound`; any other is `PermissionDenied`.
+fn check_folder(folder: &Path) -> io::Result<()> {
+    let file = OpenOptions::new()
+        .access_mode(READ_CONTROL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(folder)?;
+    let meta = file.metadata()?;
+    let denied = || {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the holders' folder is not private",
+        )
+    };
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(denied());
+    }
+    // SAFETY: a query of the documented constant handle.
+    let own = token_user(unsafe { GetCurrentProcess() })?;
+    let mut owner = std::ptr::null_mut();
+    let mut dacl = std::ptr::null_mut();
+    let mut descriptor = std::ptr::null_mut();
+    // SAFETY: the handle is open for this call; the pointers it sets point
+    // into `descriptor`, which is freed below and read only before that.
+    let read = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &raw mut owner,
+            std::ptr::null_mut(),
+            &raw mut dacl,
+            std::ptr::null_mut(),
+            &raw mut descriptor,
+        )
+    };
+    if read != 0 {
+        return Err(io::Error::from_raw_os_error(read.cast_signed()));
+    }
+    // SAFETY: `own` holds a TOKEN_USER at its start; owner, dacl and the
+    // entry are checked for null and type before they are read, and all
+    // point into `descriptor`, which lives until LocalFree.
+    let private = unsafe {
+        let sid = (*own.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        let (mut control, mut revision) = (0, 0);
+        let mut ace = std::ptr::null_mut();
+        let private = !owner.is_null()
+            && EqualSid(owner, sid) != 0
+            && !dacl.is_null()
+            && (*dacl).AceCount == 1
+            && GetSecurityDescriptorControl(descriptor, &raw mut control, &raw mut revision) != 0
+            && control & SE_DACL_PROTECTED != 0
+            && GetAce(dacl, 0, &raw mut ace) != 0
+            // Allowed, inherited by files and folders in it.
+            && (*ace.cast::<ACE_HEADER>()).AceType == 0
+            && (*ace.cast::<ACE_HEADER>()).AceFlags == 3
+            && (*ace.cast::<ACCESS_ALLOWED_ACE>()).Mask == FILE_ALL_ACCESS
+            && EqualSid(
+                std::ptr::addr_of_mut!((*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart).cast(),
+                sid,
+            ) != 0;
+        LocalFree(descriptor);
+        private
+    };
+    if private { Ok(()) } else { Err(denied()) }
+}
+
 /// The process at the other end of `stream`.
 fn peer_pid(stream: &UnixStream) -> io::Result<u32> {
     let mut pid = 0_u32;
@@ -220,10 +301,86 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+
+    /// A folder for holders in a temporary one, made as the holder makes
+    /// its own, with `more` entries after this account's.
+    fn holders_folder(more: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        use std::os::windows::ffi::OsStrExt as _;
+        let outer = tempfile::tempdir().unwrap();
+        let folder = outer.path().join("hold");
+        // SAFETY: a query of the documented constant handle.
+        let own = token_user(unsafe { GetCurrentProcess() }).unwrap();
+        // SAFETY: `own` holds a TOKEN_USER; the strings and the descriptor
+        // Windows allocates are read before they are freed.
+        unsafe {
+            let mut text = std::ptr::null_mut();
+            let sid = (*own.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+            assert_ne!(ConvertSidToStringSidW(sid, &raw mut text), 0);
+            let mut len = 0;
+            while *text.add(len) != 0 {
+                len += 1;
+            }
+            let sid = String::from_utf16(std::slice::from_raw_parts(text, len)).unwrap();
+            LocalFree(text.cast());
+            let sddl: Vec<u16> = format!("O:{sid}D:P(A;OICI;FA;;;{sid}){more}")
+                .encode_utf16()
+                .chain([0])
+                .collect();
+            let mut descriptor = std::ptr::null_mut();
+            assert_ne!(
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    1,
+                    &raw mut descriptor,
+                    std::ptr::null_mut(),
+                ),
+                0
+            );
+            let attributes = SECURITY_ATTRIBUTES {
+                nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap(),
+                lpSecurityDescriptor: descriptor,
+                bInheritHandle: 0,
+            };
+            let wide: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
+            let made = CreateDirectoryW(wide.as_ptr(), &raw const attributes);
+            LocalFree(descriptor);
+            assert_ne!(made, 0, "{}", io::Error::last_os_error());
+        }
+        (outer, folder)
+    }
+
+    #[test]
+    fn only_a_folder_this_account_alone_may_enter_is_dialled() {
+        let (_outer, private) = holders_folder("");
+        check_folder(&private).unwrap();
+        // Everyone may read it: the same account's socket there is refused.
+        let (_outer, widened) = holders_folder("(A;OICI;FR;;;WD)");
+        let path = widened.join("s");
+        let _listener = uds_windows::UnixListener::bind(&path).unwrap();
+        let refused = connect(&path).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        // Nor one that takes entries from the folder above it.
+        let ordinary = tempfile::tempdir().unwrap();
+        let path = ordinary.path().join("s");
+        let _listener = uds_windows::UnixListener::bind(&path).unwrap();
+        assert_eq!(
+            connect(&path).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        // A folder that is gone is told apart: its holder is gone too.
+        let gone = ordinary.path().join("none").join("s");
+        assert_eq!(connect(&gone).unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
     #[tokio::test]
     async fn bytes_cross_the_bridge_both_ways_and_an_end_is_seen() {
-        let folder = tempfile::tempdir().unwrap();
-        let path = folder.path().join("s");
+        let (_outer, folder) = holders_folder("");
+        let path = folder.join("s");
         let listener = uds_windows::UnixListener::bind(&path).unwrap();
         let dialled = {
             let path = path.clone();
@@ -262,8 +419,8 @@ mod tests {
     /// not keep the bridge once the app leaves.
     #[tokio::test]
     async fn an_app_that_leaves_ends_the_bridge_while_the_holder_takes_nothing() {
-        let folder = tempfile::tempdir().unwrap();
-        let path = folder.path().join("s");
+        let (_outer, folder) = holders_folder("");
+        let path = folder.join("s");
         let listener = uds_windows::UnixListener::bind(&path).unwrap();
         let dialled = {
             let path = path.clone();

@@ -19,11 +19,13 @@ use std::time::{Duration, Instant};
 use tauminus_app::ports::{
     HeldNote, KeptShells, KeptState, LaunchError, OutputSink, PtyLauncher, SinkClosed,
 };
-use tauminus_app::{LocalShells, ScreenSnapshot, SessionConfig, SessionManager};
+use tauminus_app::{FIRST_VIEW, LocalShells, ScreenSnapshot, SessionConfig, SessionManager};
 use tauminus_domain::hold::{Launch, Secret};
 use tauminus_domain::{LocalShell, SessionId, TerminalSize};
 use tauminus_pty::held::HeldPtyLauncher;
 use tauminus_pty::{IntegratedPtyLauncher, ShellIntegration};
+
+mod windows_fixture;
 
 const GUARD: &str = env!("CARGO_BIN_EXE_tauminus-guard");
 const SOON: Duration = Duration::from_secs(30);
@@ -55,7 +57,8 @@ impl Home {
     fn new() -> Self {
         // Short: a socket path has at most 100 bytes.
         let name = RandomState::new().hash_one(Instant::now()) % (1 << 32);
-        let root = std::env::temp_dir().join(format!("ta-{name:08x}"));
+        let extra = r"\ta-01234567\.tauminus\hold\0123456789abcdef0123456789abcdef.sock".len();
+        let root = windows_fixture::short_base(extra).join(format!("ta-{name:08x}"));
         std::fs::create_dir(&root).unwrap();
         Self(root)
     }
@@ -107,8 +110,17 @@ struct Exit(Option<u32>);
 #[derive(Default)]
 struct Seen {
     text: String,
+    /// All bytes that came, also those a new screen replaced.
+    came: usize,
     exit: Option<Exit>,
     lost: bool,
+}
+
+impl Seen {
+    fn push(&mut self, text: &str) {
+        self.text.push_str(text);
+        self.came += text.len();
+    }
 }
 
 #[derive(Clone, Default)]
@@ -129,7 +141,7 @@ impl View {
 impl OutputSink for View {
     fn send_output(&self, _at: u64, batch: Vec<u8>) -> Result<(), SinkClosed> {
         let text = String::from_utf8_lossy(&batch).into_owned();
-        self.0.lock().unwrap().text.push_str(&text);
+        self.0.lock().unwrap().push(&text);
         Ok(())
     }
 
@@ -147,9 +159,9 @@ impl OutputSink for View {
             if above.fresh {
                 seen.text.clear();
             }
-            seen.text.push_str(&above.rows);
+            seen.push(&above.rows);
         }
-        seen.text.push_str(&snapshot.contents);
+        seen.push(&snapshot.contents);
         true
     }
 
@@ -167,12 +179,21 @@ struct App {
 const KEY: [u8; 32] = [7; 32];
 
 fn launcher(home: &Path, helper: Option<&'static str>, key: [u8; 32]) -> HeldPtyLauncher {
+    launcher_with(home, helper, key, Launch::HISTORY)
+}
+
+fn launcher_with(
+    home: &Path,
+    helper: Option<&'static str>,
+    key: [u8; 32],
+    history: u32,
+) -> HeldPtyLauncher {
     HeldPtyLauncher::new(
         IntegratedPtyLauncher::new(ShellIntegration::new(home.join("integration"))),
         home,
         Arc::new(move || helper.map(PathBuf::from)),
         Arc::new(move || Ok(Secret::from_bytes(key))),
-        Arc::new(move |_| Launch::HISTORY),
+        Arc::new(move |_| history),
     )
     .unwrap()
 }
@@ -205,7 +226,14 @@ impl App {
     }
 
     fn try_open(&self, shell: LocalShell) -> Result<(SessionId, View), LaunchError> {
-        let size = TerminalSize::default();
+        self.try_open_at(shell, TerminalSize::default())
+    }
+
+    fn try_open_at(
+        &self,
+        shell: LocalShell,
+        size: TerminalSize,
+    ) -> Result<(SessionId, View), LaunchError> {
         let slot = self.sessions.reserve().unwrap().with_size(size);
         let id = slot.id();
         let launcher = Arc::clone(&self.launcher);
@@ -237,11 +265,40 @@ impl App {
     }
 
     fn show(&self, id: SessionId) -> View {
+        self.show_numbered(id).0
+    }
+
+    /// Also gives the number that the view acknowledges with.
+    fn show_numbered(&self, id: SessionId) -> (View, u32) {
         let view = View::default();
-        self.runtime
+        let attached = self
+            .runtime
             .block_on(self.sessions.attach_view(id, view.clone()))
             .unwrap();
-        view
+        (view, attached.view)
+    }
+
+    /// Waits for `words` in a view that says what it showed and answers what
+    /// `ConPTY` asks, as the page does: the program waits for a view that
+    /// does neither.
+    fn read_until(&self, id: SessionId, view: &View, number: u32, words: &str) -> String {
+        let (mut shown, mut answered) = (0, 0);
+        eventually(words, || {
+            let (text, came) = {
+                let seen = view.0.lock().unwrap();
+                (seen.text.clone(), seen.came)
+            };
+            if came > shown {
+                self.sessions.acknowledge(id, number, came - shown).unwrap();
+                shown = came;
+            }
+            let asks = text.matches("\x1b[6n").count();
+            for _ in answered..asks {
+                self.write(id, "\x1b[1;1R");
+            }
+            answered = asks;
+            text.contains(words).then_some(text)
+        })
     }
 
     fn write(&self, id: SessionId, words: &str) {
@@ -276,6 +333,22 @@ fn cmd(script: &str) -> LocalShell {
     LocalShell {
         program: Some("cmd.exe".into()),
         args: vec!["/d".into(), "/s".into(), "/c".into(), script.into()],
+        ..LocalShell::default()
+    }
+}
+
+/// A `PowerShell` script, given encoded so that no quoting of the command
+/// line changes it.
+fn powershell(script: &str) -> LocalShell {
+    let encoded = windows_fixture::encoded_command(script);
+    LocalShell {
+        program: Some("powershell.exe".into()),
+        args: vec![
+            "-NoLogo".into(),
+            "-NoProfile".into(),
+            "-EncodedCommand".into(),
+            encoded,
+        ],
         ..LocalShell::default()
     }
 }
@@ -525,4 +598,92 @@ fn an_app_that_is_killed() {
     loop {
         std::thread::sleep(Duration::from_secs(60));
     }
+}
+
+/// The numbered lines of `view` go up to `last` without a gap or a double.
+/// `whole`: from the first one. It may get more than its holder keeps, as the
+/// holder can still be reading what the program wrote.
+fn shows_the_last(last: usize, whole: bool, app: &App, id: SessionId) {
+    let (view, number) = app.show_numbered(id);
+    // The screen comes first, the lines above it after.
+    eventually("the scrollback", || {
+        let text = view.0.lock().unwrap().text.clone();
+        (text.matches("-abcdefghij").count() > 100).then_some(())
+    });
+    let text = app.read_until(id, &view, number, "all out");
+    // What paints the screen is left out; a line may end in it.
+    let mut parts = text.split("\x1b[");
+    let mut plain = parts.next().unwrap().to_owned();
+    for part in parts {
+        let end = part.find(|c: char| ('@'..='~').contains(&c)).unwrap();
+        plain.push_str(&part[end + 1..]);
+    }
+    let text = plain;
+    let numbers: Vec<usize> = text
+        .match_indices("-abcdefghij")
+        .filter_map(|(at, _)| text.get(at - 5..at)?.parse().ok())
+        .collect();
+    let first = numbers[0];
+    assert!(
+        numbers.iter().copied().eq(first..=last),
+        "{} lines from {first}",
+        numbers.len()
+    );
+    assert_eq!(first == 1, whole);
+    assert!(numbers.len() > 9_000, "{} lines", numbers.len());
+    assert_eq!(text.contains("earlier lines were not kept"), !whole);
+}
+
+/// 40,000 lines and 3 MiB: more than the default keeps, in lines and in bytes.
+#[test]
+fn the_next_app_shows_as_much_history_as_was_set() {
+    const LINES: usize = 40_000;
+    let script = format!(
+        "$row = 'abcdefghij' * 7; 1..{LINES} | ForEach-Object {{ 'n{{0:d5}}-{{1}}' -f $_, $row }}; \
+         'all out'; Start-Sleep 1000"
+    );
+    for (history, whole) in [(Launch::HISTORY, false), (Launch::MAX_HISTORY, true)] {
+        let home = Home::new();
+        let app = App::with(launcher_with(&home.0, Some(GUARD), KEY, history));
+        let size = TerminalSize::new(100, 30).unwrap();
+        let (id, view) = app.try_open_at(powershell(&script), size).unwrap();
+        app.read_until(id, &view, FIRST_VIEW, "all out");
+        drop((app, view));
+        let app = App::start(&home);
+        app.restore();
+        // The screen comes first, then all of it.
+        shows_the_last(LINES, whole, &app, id);
+        // A page that loads again has nothing, and gets all of it once more.
+        shows_the_last(LINES, whole, &app, id);
+        app.sessions.close(id).unwrap();
+        eventually("nothing left", || app.kept().is_empty().then_some(()));
+    }
+}
+
+#[test]
+fn a_full_screen_program_comes_back_whole() {
+    let home = Home::new();
+    let app = App::start(&home);
+    // Not the size a session has before its window says one.
+    let size = TerminalSize::new(90, 38).unwrap();
+    let script = "$e = [char]27; $size = $Host.UI.RawUI.WindowSize; \
+        [Console]::Write(\"$e[?1049h$e[H$e[2JTOP-ROW$e[37;1Hrow-37$e[38;1HLAST-ROW$e[5;5H\"); \
+        while ($true) { Start-Sleep -Milliseconds 50; \
+        if (-not $Host.UI.RawUI.WindowSize.Equals($size)) { [Console]::Write('RESIZED') } }";
+    let (id, view) = app.try_open_at(powershell(script), size).unwrap();
+    app.read_until(id, &view, FIRST_VIEW, "LAST-ROW");
+    drop(app);
+    let app = App::start(&home);
+    app.restore();
+    let (view, number) = app.show_numbered(id);
+    app.read_until(id, &view, number, "TOP-ROW");
+    std::thread::sleep(Duration::from_millis(300));
+    let text = view.0.lock().unwrap().text.clone();
+    assert!(
+        text.contains("row-37") && text.contains("LAST-ROW"),
+        "{text:?}"
+    );
+    assert!(!text.contains("RESIZED"), "{text:?}");
+    app.sessions.close(id).unwrap();
+    eventually("nothing left", || app.kept().is_empty().then_some(()));
 }

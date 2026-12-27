@@ -554,7 +554,9 @@ impl Job {
     }
 }
 
-/// A process started suspended, so nothing of it runs before [`Started::resume`].
+/// A process that was started: suspended, so nothing of it runs before
+/// [`Started::resume`], if [`start_in_console`] started it; running if
+/// [`start_with_handles`] did.
 #[derive(Debug)]
 pub(crate) struct Started {
     pub(crate) process: OwnedHandle,
@@ -663,6 +665,7 @@ fn create(
     attributes: &mut Attributes,
     inherit: bool,
     std_handles: Option<[HANDLE; 3]>,
+    suspended: bool,
 ) -> io::Result<Started> {
     let application = start.application.map(wide);
     let mut command_line = wide(start.command_line);
@@ -681,10 +684,12 @@ fn create(
         info.StartupInfo.hStdError = error;
         info.lpAttributeList = attributes.list();
         let mut process: threads::PROCESS_INFORMATION = std::mem::zeroed();
-        let flags = start.flags
+        let mut flags = start.flags
             | threads::EXTENDED_STARTUPINFO_PRESENT
-            | threads::CREATE_UNICODE_ENVIRONMENT
-            | threads::CREATE_SUSPENDED;
+            | threads::CREATE_UNICODE_ENVIRONMENT;
+        if suspended {
+            flags |= threads::CREATE_SUSPENDED;
+        }
         if threads::CreateProcessW(
             application.as_ref().map_or(ptr::null(), Vec::as_ptr),
             command_line.as_mut_ptr(),
@@ -727,11 +732,11 @@ pub(crate) fn start_in_console(
         jobs.as_ptr(),
         size_of_val(&jobs),
     )?;
-    create(start, &mut attributes, false, None)
+    create(start, &mut attributes, false, None, true)
 }
 
-/// Starts a program, suspended, that inherits exactly the three standard
-/// handles given and nothing else this process has open.
+/// Starts a program, running at once, that inherits exactly the three
+/// standard handles given and nothing else this process has open.
 pub(crate) fn start_with_handles(
     start: &Start<'_>,
     input: &OwnedHandle,
@@ -766,7 +771,7 @@ pub(crate) fn start_with_handles(
             return Err(io::Error::last_os_error());
         }
     }
-    let started = create(start, &mut attributes, true, Some(std_handles));
+    let started = create(start, &mut attributes, true, Some(std_handles), false);
     for handle in [input, output, error] {
         let _ = not_inherited(handle);
     }
@@ -865,4 +870,61 @@ pub(crate) fn keep_system_root() {
     // SAFETY: the caller runs this before it starts any thread, so nothing
     // reads the environment meanwhile.
     unsafe { std::env::set_var("SystemRoot", folder) };
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::fs::File;
+    use std::os::windows::io::{AsRawHandle as _, OwnedHandle};
+
+    use super::{Start, start_with_handles};
+
+    /// The holder is started this way: if its launcher ends right after, it
+    /// must not stay suspended with what it inherited.
+    #[test]
+    fn a_program_given_its_handles_runs_without_being_resumed() {
+        let cmd = std::env::var_os("ComSpec").unwrap();
+        let null = || -> OwnedHandle {
+            File::options()
+                .read(true)
+                .write(true)
+                .open("NUL")
+                .unwrap()
+                .into()
+        };
+        let (input, output, error) = (null(), null(), null());
+        let line = OsStr::new("cmd.exe /d /c exit 7");
+        let started = start_with_handles(
+            &Start {
+                application: Some(&cmd),
+                command_line: line,
+                env: None,
+                cwd: None,
+                flags: windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
+            },
+            &input,
+            &output,
+            &error,
+        )
+        .unwrap();
+        // SAFETY: the process handle is live for these calls.
+        unsafe {
+            let waited = windows_sys::Win32::System::Threading::WaitForSingleObject(
+                started.process.as_raw_handle(),
+                10_000,
+            );
+            assert_eq!(
+                waited,
+                windows_sys::Win32::Foundation::WAIT_OBJECT_0,
+                "it never ran"
+            );
+            let mut code = 0;
+            windows_sys::Win32::System::Threading::GetExitCodeProcess(
+                started.process.as_raw_handle(),
+                &raw mut code,
+            );
+            assert_eq!(code, 7);
+        }
+    }
 }

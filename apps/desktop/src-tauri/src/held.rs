@@ -200,8 +200,12 @@ impl Kept {
 pub(crate) struct KeptReleaseView {
     version: String,
     terminals: u32,
-    /// They can go on with the one this app has.
+    /// They run an earlier release than this app has.
     older: bool,
+    /// They can go on with the one this app has while their programs run.
+    /// A holder on Windows cannot, so one there keeps its release until its
+    /// terminal ends.
+    updatable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, specta::Type)]
@@ -227,7 +231,13 @@ fn place(host: Option<String>) -> Result<Option<HostId>, CommandError> {
         .transpose()
 }
 
-fn releases(all: &[SessionSummary], host: Option<&HostId>) -> Vec<KeptReleaseView> {
+/// Whether the holders of a place can replace themselves: those of a host
+/// can, and those of this computer unless it is Windows, which has no `exec`.
+fn renews(host: Option<&HostId>) -> bool {
+    host.is_some() || cfg!(unix)
+}
+
+fn releases(all: &[SessionSummary], host: Option<&HostId>, renews: bool) -> Vec<KeptReleaseView> {
     let mut kept: Vec<KeptReleaseView> = Vec::new();
     for one in all.iter().filter(|one| one.meta.saved_host() == host) {
         let Some(version) = &one.keeper else {
@@ -236,14 +246,16 @@ fn releases(all: &[SessionSummary], host: Option<&HostId>) -> Vec<KeptReleaseVie
         if let Some(known) = kept.iter_mut().find(|known| known.version == *version) {
             known.terminals += 1;
         } else {
+            let older = is_older(version, HELPER_VERSION);
             kept.push(KeptReleaseView {
                 version: version.clone(),
                 terminals: 1,
-                older: is_older(version, HELPER_VERSION),
+                older,
+                updatable: older && renews,
             });
         }
     }
-    // What can be updated first.
+    // The older first.
     kept.sort_by(|a, b| (b.older, &a.version).cmp(&(a.older, &b.version)));
     kept
 }
@@ -260,7 +272,7 @@ pub(crate) fn kept_releases(
     let host = place(host)?;
     Ok(KeptReleasesView {
         current: HELPER_VERSION.to_owned(),
-        kept: releases(&sessions.list(), host.as_ref()),
+        kept: releases(&sessions.list(), host.as_ref(), renews(host.as_ref())),
     })
 }
 
@@ -682,7 +694,7 @@ mod tests {
     use tauminus_domain::{SessionId, SessionMeta, TerminalSize};
     use tauminus_pty::{IntegratedPtyLauncher, ShellIntegration};
 
-    use super::{Kept, TerminalLooks, key_in_file, release, releases};
+    use super::{Kept, TerminalLooks, key_in_file, release, releases, renews};
 
     #[test]
     fn kept_terminals_are_counted_by_release_and_the_old_ones_come_first() {
@@ -701,18 +713,32 @@ mod tests {
             one(4, Some("0.0.1")),
             one(5, Some("99.0.0")),
         ];
-        let got: Vec<_> = releases(&all, None)
-            .into_iter()
-            .map(|one| (one.version, one.terminals, one.older))
-            .collect();
-        let want = [
-            ("0.0.1", 2, true),
-            (HELPER_VERSION, 1, false),
-            ("99.0.0", 1, false),
-        ];
-        assert_eq!(got, want.map(|(v, n, older)| (v.to_owned(), n, older)));
+        let got = |renews| -> Vec<_> {
+            releases(&all, None, renews)
+                .into_iter()
+                .map(|one| (one.version, one.terminals, one.older, one.updatable))
+                .collect()
+        };
+        let want = |renews| {
+            [
+                ("0.0.1", 2, true, renews),
+                (HELPER_VERSION, 1, false, false),
+                ("99.0.0", 1, false, false),
+            ]
+            .map(|(v, n, older, updatable)| (v.to_owned(), n, older, updatable))
+        };
+        assert_eq!(got(true), want(true));
+        // Older, yet kept as it is until its terminal ends.
+        assert_eq!(got(false), want(false));
         let host = tauminus_domain::HostId::parse("0123456789abcdef0123456789abcdef").unwrap();
-        assert_eq!(releases(&all, Some(&host)), []);
+        assert_eq!(releases(&all, Some(&host), true), []);
+    }
+
+    #[test]
+    fn only_the_holders_of_this_computer_on_windows_keep_their_release() {
+        let host = tauminus_domain::HostId::parse("0123456789abcdef0123456789abcdef").unwrap();
+        assert!(renews(Some(&host)));
+        assert_eq!(renews(None), cfg!(unix));
     }
 
     #[test]
