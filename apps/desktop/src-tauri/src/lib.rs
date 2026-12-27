@@ -987,6 +987,21 @@ fn manage_agents<R: tauri::Runtime>(
     let consent = app
         .try_state::<Arc<dyn agents::AgentConsent>>()
         .map_or(consent, |injected| Arc::clone(&injected));
+    // A test may have managed a passive hub first; managing again keeps it,
+    // and the producer then stays off rather than feed a hub nobody reads.
+    // Both happen in setup, before any session attaches: also before those of
+    // the last run are looked for, since a pane is observed from its attach on.
+    let hub = Arc::new(tauminus_app::observer::ObservationHub::new(
+        observed_agents::OBSERVER_MODE,
+    ));
+    if app.manage(observed_agents::ObservedAgents::new(hub.clone())) {
+        let probe = tauminus_pty::local_probe();
+        #[cfg(test)]
+        let probe = app
+            .try_state::<Arc<dyn tauminus_app::ports::ForegroundProbe>>()
+            .map_or(probe, |injected| Arc::clone(&injected));
+        observed_agents::start_observer(sessions, &hub, probe);
+    }
     app.state::<Arc<held::Kept>>().look(
         app.state::<LocalShells>().inner().clone(),
         Arc::clone(&agent_sessions),
@@ -997,15 +1012,6 @@ fn manage_agents<R: tauri::Runtime>(
             .with_consent(consent)
             .with_state_store(state_store),
     );
-    // A test may have managed a passive hub first; managing again keeps it,
-    // and the producer then stays off rather than feed a hub nobody reads.
-    // Both happen in setup, before any session attaches.
-    let hub = Arc::new(tauminus_app::observer::ObservationHub::new(
-        observed_agents::OBSERVER_MODE,
-    ));
-    if app.manage(observed_agents::ObservedAgents::new(hub.clone())) {
-        observed_agents::start_observer(sessions, &hub);
-    }
 }
 
 fn manage_clipboard_gate<R: tauri::Runtime>(app: &tauri::App<R>, sessions: Arc<SessionManager>) {
