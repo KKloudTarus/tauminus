@@ -226,6 +226,31 @@ const scrollback = (shell: Partial<ShellStateView> = SHELL, rows = "older\r\n"):
 });
 
 describe("a terminal that shows a session already running", () => {
+  it("keeps the active grid when only a clipping ancestor resizes", async () => {
+    const sessions = new LiveSession("ready");
+    const controller = new TerminalController(sessions, {
+      renderer: "dom",
+      spec: { kind: "local", project: "home" },
+    });
+    controllers.push(controller);
+    await render(
+      <div data-grid-ancestor style={{ width: 620, height: 320, overflow: "hidden" }}>
+        <TerminalView controller={controller} className="h-[300px] w-[600px]" />
+      </div>,
+    );
+    await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    await frames();
+    await frames();
+    controller.terminal.resize(40, 12);
+    document.querySelector<HTMLElement>("[data-grid-ancestor]")!.style.height = "400px";
+    await frames();
+    await frames();
+    expect({ cols: controller.terminal.cols, rows: controller.terminal.rows }).toEqual({
+      cols: 40,
+      rows: 12,
+    });
+  });
+
   it("keeps an unread recovery record when its workspace layout is disposed", async () => {
     const sessions = lostSession();
     const controller = adopt(sessions, { renderer: "dom" });

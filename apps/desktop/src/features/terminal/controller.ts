@@ -4189,8 +4189,9 @@ export class TerminalController {
       this.#fitGrid();
       this.#resizeSession();
     });
-    this.#observer = new ResizeObserver(() => {
-      this.#scheduleFit();
+    this.#observer = new ResizeObserver((entries) => {
+      // Ancestors affect clipping; only the host owns the terminal's grid.
+      if (entries.some((entry) => entry.target === host)) this.#scheduleFit();
       this.#confirmShown();
     });
     this.#observer.observe(host);
