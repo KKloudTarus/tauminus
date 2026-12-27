@@ -21,6 +21,10 @@ const LONG: Duration = Duration::from_secs(60);
 /// What the shell may take: far longer, so that nothing but quitting ends it.
 const LIMITS: [Duration; 2] = [Duration::from_secs(3600); 2];
 
+/// How each script begins: it names what is beside it without a path, which
+/// would need quotes.
+const IN_ITS_FOLDER: &str = "#!/bin/sh\ncd \"${0%/*}\" || exit\n";
+
 async fn until(what: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
@@ -62,9 +66,8 @@ async fn hanging_after_the_answer() {
         let shell = dir.path().join("shell");
         // `eval` runs the question with the `PATH` the files have set.
         let text = format!(
-            "#!/bin/sh\nfor last; do :; done\n(PATH={path}; eval \"$last\")\n\
-             /bin/sleep 600 &\necho $$ $! >> '{}'\nwait\n",
-            pids.display()
+            "{IN_ITS_FOLDER}for last; do :; done\n(PATH={path}; eval \"$last\")\n\
+             /bin/sleep 600 &\necho $$ $! >> pids\nwait\n"
         );
         std::fs::write(&shell, text).unwrap();
         std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -98,9 +101,8 @@ async fn quitting_while_the_files_hang() {
         let (started, pids) = (dir.path().join("started"), dir.path().join("pids"));
         let shell = dir.path().join("shell");
         let text = format!(
-            "#!/bin/sh\necho start >> '{}'\n{first}\nsleep 600 &\necho $$ $! > '{}'\nwait\n",
-            started.display(),
-            pids.display()
+            "{IN_ITS_FOLDER}echo start >> started\n{first}\nsleep 600 &\n\
+             echo $$ $! > pids\nwait\n"
         );
         std::fs::write(&shell, text).unwrap();
         std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();

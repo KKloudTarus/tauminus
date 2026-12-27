@@ -2453,10 +2453,7 @@ plugin=org.kde.plasma.digitalclock
 
         let dir = tempfile::tempdir().unwrap();
         let (shell, pids) = (dir.path().join("shell"), dir.path().join("pids"));
-        let text = format!(
-            "#!/bin/sh\nsleep 600 &\necho $$ $! > '{}'\nwait\n",
-            pids.display()
-        );
+        let text = "#!/bin/sh\ncd \"${0%/*}\" || exit\nsleep 600 &\necho $$ $! > pids\nwait\n";
         std::fs::write(&shell, text).unwrap();
         std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
 

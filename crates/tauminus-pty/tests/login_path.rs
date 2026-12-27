@@ -40,12 +40,14 @@ async fn commands_run_with_the_path_of_the_login_shell() {
     // that open a terminal multiplexer. The second try goes without them.
     let shell = dir.path().join("shell");
     let go = dir.path().join("go");
-    let text = format!(
-        "[ \"$2\" = -i ] && exec true\nwhile [ ! -e '{}' ]; do sleep 0.05; done\nexport PATH=\"{}:$PATH\"\nfor last; do :; done\neval \"$last\"",
-        go.display(),
-        bin.display()
+    // The script names what is beside it without a path, which would need quotes.
+    program(
+        &shell,
+        "cd \"${0%/*}\" || exit\n[ \"$2\" = -i ] && exec true\n\
+         while [ ! -e go ]; do sleep 0.05; done\n\
+         export PATH=\"$PWD/only in the shell's files:$PATH\"\n\
+         for last; do :; done\neval \"$last\"",
     );
-    program(&shell, &text);
 
     let _shell = read_path_of(shell, [Duration::from_secs(120); 2]);
     // One that is cancelled does not wait for the shell.

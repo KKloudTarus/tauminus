@@ -74,8 +74,11 @@ Later it shows what the last scan saved, also when that is nothing.
 - Folders added while the app runs count after its next start.
 - Other variables, such as an API key set in `.zshrc`, do not reach an agent
   started from the menu. They do in a terminal.
-- Linux desktops usually start apps with the `PATH` of the user's session, so
-  nothing changes there or on Windows.
+- Only macOS asks the login shell. Linux desktops usually start apps with the
+  `PATH` of the user's session, and Windows has no such shell.
+- On every system, New tab scans This computer once more per window when the
+  saved scan found no agent CLI. A scan from before the update did not know this
+  `PATH`, and one from before an install does not know the program.
 
 ## Alternatives
 

@@ -310,10 +310,13 @@ mod tests {
         }
     }
 
-    /// A shell whose files are `files`.
+    /// A shell whose files are `files`. They run in `dir`, so they can name
+    /// what is in it without its path, which would need quotes in a script.
     fn shell(dir: &Path, files: &str) -> PathBuf {
         let at = dir.join("shell");
-        let text = format!("#!/bin/sh\nfor last; do :; done\n{files}\neval \"$last\"\n");
+        let text = format!(
+            "#!/bin/sh\ncd \"${{0%/*}}\" || exit\nfor last; do :; done\n{files}\neval \"$last\"\n"
+        );
         std::fs::write(&at, text).unwrap();
         std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
         at
@@ -339,27 +342,25 @@ mod tests {
 
     #[tokio::test]
     async fn files_that_hang_are_ended_and_leave_nothing_running() {
-        let dir = tempfile::tempdir().unwrap();
+        let mut dir = tempfile::Builder::new();
+        let dir = dir.prefix("a user's \"$1\" ").tempdir().unwrap();
         let pids = dir.path().join("pids");
         // One child does not mind the first signal. The other cleans up, and the
         // shell, which survives the signal as an interactive one does, must not
         // go on to the next line then.
         let (cleaned, next) = (dir.path().join("cleaned"), dir.path().join("next"));
-        let files = format!(
-            "trap : TERM\n(trap '' TERM; exec sleep 600) & one=$!\n\
-             sh -c 'trap \": > {}; exit\" TERM; echo $1 $2 $$ > {}; while :; do sleep 0.05; done' \
-             sh $one $$\n: > '{}'",
-            cleaned.display(),
-            pids.display(),
-            next.display()
-        );
-        let shell = shell(dir.path(), &files);
+        let files = "trap : TERM\n(trap '' TERM; exec sleep 600) & one=$!\n\
+             sh -c 'trap \": > cleaned; exit\" TERM; echo $1 $2 $$ > pids; while :; do sleep 0.05; done' \
+             sh $one $$\n: > next";
+        let shell = shell(dir.path(), files);
         let read = || std::fs::read_to_string(&pids).unwrap_or_default();
         let hangs = async {
             while !read().ends_with('\n') {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
+        // When the numbers never come, the shell is ended all the same.
+        let hangs = async { drop(tokio::time::timeout(LONG, hangs).await) };
         assert!(ask(command(&shell, true), hangs).await.is_none());
         assert!(cleaned.exists());
         assert!(!next.exists());
