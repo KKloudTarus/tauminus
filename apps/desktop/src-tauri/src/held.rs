@@ -388,6 +388,10 @@ pub(crate) fn local_shells<R: tauri::Runtime>(
     ));
     let key = own_key(local_data_dir);
     let (launcher, kept) = launchers(app, plain, local_data_dir, home, Arc::clone(&key));
+    #[cfg(test)]
+    let kept = tauri::Manager::try_state::<Arc<dyn KeptShells>>(app)
+        .map(|injected| Arc::clone(&injected))
+        .or(kept);
     let shells = LocalShells::new(launcher, Arc::clone(sessions))
         .with_finder(Arc::new(NativeShellFinder))
         .with_calls(crate::call_setup::set_up(app, local_data_dir, home));
