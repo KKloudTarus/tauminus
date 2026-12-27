@@ -7,9 +7,10 @@ use std::time::Duration;
 use tauminus_app::pane_status::PaneStatus;
 use tauminus_app::ports::ScreenCheckpoint;
 use tauminus_domain::HostId;
-use tauminus_domain::agent_status::Evidence;
+use tauminus_domain::agent_status::{Activity, AgentState, Evidence, HostTime, ScreenReport};
 
 use super::*;
+use crate::pane::SILENCE_AFTER;
 
 const SET: &str = r#"
 id = "demo"
@@ -51,7 +52,7 @@ async fn refusal_after_a_live_resize_clears_permission_on_claude_code_2_1_346() 
 /// No declines the linked repository's permissions and returns to the composer.
 async fn assert_resized_worktree_refusal(stream: &[u8], version: &str) {
     use crate::screen::Screen;
-    use tauminus_domain::agent_status::{Activity, AgentState, HostTime, InputKind};
+    use tauminus_domain::agent_status::InputKind;
 
     // The 14-column welcome banner prints its version across three rows.
     let mut banner = Screen::new(TerminalSize::new(14, 3).unwrap());
@@ -201,6 +202,10 @@ fn drain(receiver: &mut mpsc::Receiver<PaneSignal>) -> Vec<String> {
                 ..
             } => "weak".to_owned(),
             PaneSignal::Question { .. } => "question".to_owned(),
+            PaneSignal::Evidence {
+                evidence: Evidence::Screen(_, ScreenReport::Withdrawn),
+                rule: None,
+            } => "withdrawn".to_owned(),
             other @ PaneSignal::Evidence { .. } => panic!("{other:?}"),
         });
     }
@@ -812,4 +817,60 @@ async fn a_reader_counts_silence_on_a_timer_and_an_agents_pane_does_not() {
     tap.repainted();
     settle().await;
     assert_eq!(drain(&mut managed), NOTHING);
+}
+
+/// Applies what arrived so far to `state`.
+fn apply_all(receiver: &mut mpsc::Receiver<PaneSignal>, mut state: AgentState) -> AgentState {
+    while let Ok(signal) = receiver.try_recv() {
+        if let PaneSignal::Evidence { evidence, .. } = signal {
+            state = state.apply(evidence);
+        }
+    }
+    state
+}
+
+#[tokio::test(start_paused = true)]
+async fn turning_the_rules_off_shows_unknown_until_they_are_restored() {
+    let screens = screens();
+    // A reader of a CLI typed by hand, idle by silence and then by a rule.
+    for contents in ["nothing", "> "] {
+        let (tap, mut receiver) = reader(&screens, contents.into());
+        tokio::time::sleep(SILENCE_AFTER * 2).await;
+        let mut state = apply_all(&mut receiver, AgentState::discovered(HostTime(0)));
+        assert_eq!(state.activity(), Activity::Idle, "{contents}");
+
+        screens.set_override(HostRef::Local, "demo", "").unwrap();
+        tap.output(b"\r\x1b[Kesc to interrupt");
+        tokio::time::sleep(SILENCE_AFTER * 4).await;
+        state = apply_all(&mut receiver, state);
+        assert_eq!(state.activity(), Activity::Unknown, "{contents}");
+
+        assert!(screens.clear_override(&HostRef::Local, "demo"));
+        settle().await;
+        state = apply_all(&mut receiver, state);
+        assert_eq!(state.activity(), Activity::Working, "{contents}");
+        tap.end();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pane_started_with_its_rules_off_shows_unknown_until_they_are_restored() {
+    let screens = screens();
+    screens.set_override(HostRef::Local, "demo", "").unwrap();
+    let (tap, mut managed) = watch(&screens, &HostRef::Local, "demo");
+    let (typed, mut heard) = reader(&screens, b"> esc to interrupt".to_vec());
+    tap.output(b"> esc to interrupt");
+    tokio::time::sleep(SILENCE_AFTER * 2).await;
+    let mut app = apply_all(&mut managed, AgentState::launched(HostTime(0)));
+    let mut hand = apply_all(&mut heard, AgentState::discovered(HostTime(0)));
+    assert_eq!(app.activity(), Activity::Unknown);
+    assert_eq!(hand.activity(), Activity::Unknown);
+
+    assert!(screens.clear_override(&HostRef::Local, "demo"));
+    settle().await;
+    app = apply_all(&mut managed, app);
+    hand = apply_all(&mut heard, hand);
+    assert_eq!(app.activity(), Activity::Working);
+    assert_eq!(hand.activity(), Activity::Working);
+    typed.end();
 }

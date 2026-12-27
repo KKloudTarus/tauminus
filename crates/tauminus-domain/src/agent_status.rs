@@ -43,7 +43,10 @@
 //!    changes nothing.
 //! 3. Screen rules set the activity. A turn they see end, or a move to Idle
 //!    while a turn runs, without a result, is Unconfirmed. A prompt the
-//!    screen shows also wins over a live hook or OSC 7501 (rule 8).
+//!    screen shows also wins over a live hook or OSC 7501 (rule 8). Rules
+//!    turned off withdraw the screen ([`ScreenReport::Withdrawn`]) as a
+//!    `clear` does OSC 7501, and end a launch's Starting when nothing else
+//!    has reported.
 //! 4. Weak evidence never joins the live set and only suggests Needs input
 //!    with no kind, while no hook, OSC 7501 or screen source is live.
 //!    [`AgentState::source`] then says [`Source::Weak`], and the
@@ -283,6 +286,8 @@ pub enum ScreenReport {
     Working,
     NeedsInput(Option<InputKind>),
     TurnEnded,
+    /// The pane's screen rules were turned off.
+    Withdrawn,
 }
 
 /// What is known of the agent process alone.
@@ -401,6 +406,7 @@ impl Evidence {
                 ScreenReport::Working => Step::Working,
                 ScreenReport::NeedsInput(kind) => Step::NeedsInput(kind),
                 ScreenReport::TurnEnded => Step::End(TurnResult::Unconfirmed),
+                ScreenReport::Withdrawn => Step::Release,
             },
             Self::Weak(_) => Step::Suggest,
             Self::Process(..) => return None,
@@ -418,8 +424,8 @@ enum Step {
     Suggest,
     End(TurnResult),
     Cancel,
-    /// OSC 7501 `clear`: the source withdraws its status. A turn in progress
-    /// ends Unconfirmed, as at a session end.
+    /// OSC 7501 `clear`, or screen rules turned off: the source withdraws its
+    /// status. A turn in progress ends Unconfirmed, as at a session end.
     Release,
     SessionEnd,
 }
@@ -927,6 +933,10 @@ impl AgentState {
         self.ask(source, step, stamp.at);
         let holder = self.holder();
         let holds = match (source, step) {
+            // Nothing else will say when the launched agent is ready.
+            (Source::Screen, Step::Release) if holder.is_none() => {
+                self.view.activity == Activity::Starting
+            }
             // A withdrawn record says nothing about a status the source did
             // not hold.
             (_, Step::Release) => holder == Some(source),

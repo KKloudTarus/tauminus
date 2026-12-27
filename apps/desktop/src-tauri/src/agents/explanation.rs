@@ -75,7 +75,9 @@ fn describe(report: Evidence) -> String {
         | Evidence::Osc7501(_, StatusState::Error) => "Turn failed",
         Evidence::Hook(_, HookReport::Cancelled) => "Turn cancelled by the user",
         Evidence::Hook(_, HookReport::SessionEnded) => "Session ended",
-        Evidence::Osc7501(_, StatusState::Clear) => "Status withdrawn",
+        Evidence::Osc7501(_, StatusState::Clear) | Evidence::Screen(_, ScreenReport::Withdrawn) => {
+            "Status withdrawn"
+        }
         Evidence::Screen(_, ScreenReport::TurnEnded) => "Turn ended",
         Evidence::Weak(_) => "Terminal bell or notification",
         Evidence::Process(_, ProcessReport::Running) => "Process is running",

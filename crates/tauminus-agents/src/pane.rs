@@ -83,6 +83,9 @@ pub struct PaneScreen {
     dirty: bool,
     last_evaluated: Option<Instant>,
     reported: Option<Outcome>,
+    /// `Some(false)` once rules have run here, `Some(true)` once their word
+    /// was taken back.
+    withdrawn: Option<bool>,
     /// The Idle rule that matches, and since when, while it waits out
     /// [`IDLE_AFTER`].
     idle: Option<(Box<str>, Instant)>,
@@ -104,6 +107,7 @@ impl PaneScreen {
             dirty: true,
             last_evaluated: None,
             reported: None,
+            withdrawn: None,
             idle: None,
             typed_by_hand: false,
             silent: None,
@@ -301,8 +305,8 @@ impl PaneScreen {
     ///
     /// A screen no rule matches forgets the last outcome, and one a rule only
     /// holds keeps it. A screen that is not whole, or no rules at all, stop
-    /// both waits. O(rows * cols) to read the rows plus
-    /// [`RuleSet::evaluate`].
+    /// both waits. Rules turned off also report [`ScreenReport::Withdrawn`],
+    /// once. O(rows * cols) to read the rows plus [`RuleSet::evaluate`].
     pub fn evaluate(
         &mut self,
         now: Instant,
@@ -311,11 +315,16 @@ impl PaneScreen {
     ) -> Option<PaneSignal> {
         self.dirty = false;
         self.last_evaluated = Some(now);
-        let rules = rules.filter(|(set, _)| !set.rules().is_empty());
-        let Some((set, overridden)) = rules.filter(|_| self.screen.in_sync()) else {
+        let off = rules.is_some_and(|(set, _)| set.rules().is_empty());
+        let Some((set, overridden)) = rules.filter(|_| !off) else {
+            self.forget();
+            return self.withdraw(at, off);
+        };
+        self.withdrawn = Some(false);
+        if !self.screen.in_sync() {
             self.forget();
             return None;
-        };
+        }
         self.screen.content(&mut self.content);
         let input = Input {
             screen: &self.content,
@@ -348,6 +357,20 @@ impl PaneScreen {
             }
         }
         Some(self.tell(at, report, set, rule.name(), *overridden, false))
+    }
+
+    /// Takes back what the rules said, which may be an earlier reader's: also
+    /// with nothing reported here when they are `off`. An agent that never
+    /// had rules has nothing to take back.
+    fn withdraw(&mut self, at: HostTime, off: bool) -> Option<PaneSignal> {
+        if self.withdrawn == Some(true) || (!off && self.withdrawn.is_none()) {
+            return None;
+        }
+        self.withdrawn = Some(true);
+        Some(PaneSignal::Evidence {
+            evidence: Evidence::Screen(self.stamp(at), ScreenReport::Withdrawn),
+            rule: None,
+        })
     }
 
     /// Nothing matches. Output keeps a silence going: only a match ends it.

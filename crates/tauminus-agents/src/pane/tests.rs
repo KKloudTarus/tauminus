@@ -220,6 +220,17 @@ fn an_agent_with_no_rules_reports_nothing() {
 }
 
 #[test]
+fn rules_that_are_gone_are_withdrawn_once() {
+    let mut pane = pane();
+    feed(&mut pane, b"> ");
+    assert!(evaluate(&mut pane, &rules()).is_some());
+    // An override for an agent with no rules of its own was cleared.
+    assert!(pane.evaluate(Instant::now(), AT, None).is_some());
+    assert_eq!(pane.evaluate(Instant::now(), AT, None), None);
+    assert!(evaluate(&mut pane, &rules()).is_some());
+}
+
+#[test]
 fn a_rule_reads_a_character_split_across_chunks() {
     let rules = (
         Arc::new(RuleSet::parse(&SET.replace("'^>'", "'^❯'")).unwrap()),
@@ -763,6 +774,13 @@ fn an_empty_rule_set_is_unknown_and_never_idle() {
     let empty = (Arc::new(RuleSet::parse_for("demo", "").unwrap()), true);
     let start = Instant::now();
     feed(&mut pane, b"> ");
+    assert!(matches!(
+        pane.evaluate(start, AT, Some(&empty)),
+        Some(PaneSignal::Evidence {
+            evidence: Evidence::Screen(_, ScreenReport::Withdrawn),
+            rule: None,
+        })
+    ));
     for ms in [0, 300, 3000, 60_000] {
         assert_eq!(pane.evaluate(start + MS(ms), AT, Some(&empty)), None);
         assert_eq!(pane.due(start), None);
