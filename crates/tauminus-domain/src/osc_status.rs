@@ -187,9 +187,12 @@ pub struct StatusRecords {
     again: Option<HostTime>,
     /// A report was taken at some time.
     seen: bool,
-    changes: Vec<(StatusReport, HostTime, u64)>,
+    /// Where in its batch the report being taken ends.
+    offset: usize,
+    /// Offset, change, time and report number.
+    changes: Vec<(usize, StatusReport, HostTime, u64)>,
     /// The latest change past [`MAX_CHANGES`].
-    latest: Option<(StatusReport, HostTime, u64)>,
+    latest: Option<(usize, StatusReport, HostTime, u64)>,
     /// What may be the next program's while one is expected: a picture's
     /// records, or another program's reports. Nothing shows or counts it.
     aside: Option<Box<Aside>>,
@@ -216,6 +219,15 @@ impl StatusRecords {
             Some(child) => Some(StatusState::Blocked(child.kind)),
             None => self.root.as_ref().map(|&(state, _)| state),
         }
+    }
+
+    /// As [`Self::apply`], for a report that ends `offset` bytes into its
+    /// batch, which [`Self::drain_at`] gives back with its change.
+    pub fn apply_at(&mut self, report: StatusReport, at: HostTime, offset: usize) -> bool {
+        self.offset = offset;
+        let waits = self.apply(report, at);
+        self.offset = 0;
+        waits
     }
 
     /// Takes one report. Returns whether a change now waits that did not
@@ -293,7 +305,7 @@ impl StatusRecords {
         if self.root == root {
             if state == StatusState::Working && self.waiting.is_empty() {
                 let pending = self.latest.as_mut().or_else(|| self.changes.last_mut());
-                if let Some((_, time, number)) = pending {
+                if let Some((_, _, time, number)) = pending {
                     (*time, *number) = (at, self.taken);
                     self.last_at = Some(at);
                 } else {
@@ -376,13 +388,14 @@ impl StatusRecords {
         };
         let last = self.latest.as_ref().or_else(|| self.changes.last());
         // Only a `clear` of no record can repeat the change that waits.
-        if last.is_some_and(|(last, ..)| *last == report) {
+        if last.is_some_and(|(_, last, ..)| *last == report) {
             return false;
         }
+        let change = (self.offset, report, at, self.taken);
         if self.changes.len() < MAX_CHANGES {
-            self.changes.push((report, at, self.taken));
+            self.changes.push(change);
         } else {
-            self.latest = Some((report, at, self.taken));
+            self.latest = Some(change);
         }
         true
     }
@@ -408,13 +421,22 @@ impl StatusRecords {
 
     /// The changes that wait, oldest first.
     pub fn drain(&mut self) -> Vec<StatusChange> {
-        let report = |(report, at, _)| StatusChange::Report { report, at };
+        self.drain_at()
+            .into_iter()
+            .map(|(_, change)| change)
+            .collect()
+    }
+
+    /// As [`Self::drain`], each change with the offset given to
+    /// [`Self::apply_at`] for the report that made it, else zero.
+    pub fn drain_at(&mut self) -> Vec<(usize, StatusChange)> {
+        let report = |(offset, report, at, _)| (offset, StatusChange::Report { report, at });
         let mut out: Vec<_> = self.changes.drain(..).map(report).collect();
         if let Some(latest) = self.latest.take() {
-            out.extend([StatusChange::Gap, report(latest)]);
+            out.extend([(latest.0, StatusChange::Gap), report(latest)]);
         }
         if let Some(at) = self.again.take() {
-            out.push(StatusChange::StillWorking { at });
+            out.push((0, StatusChange::StillWorking { at }));
         }
         out
     }
@@ -533,7 +555,7 @@ impl StatusRecords {
         self.latest = self.latest.take().filter(|&(.., number)| number > mark);
         // What waits can end at a child that just went.
         let last = self.latest.as_ref().or_else(|| self.changes.last());
-        let ends_at = last.map(|(report, ..)| (report.state, report.question.clone()));
+        let ends_at = last.map(|(_, report, ..)| (report.state, report.question.clone()));
         let (state, question) = self.view();
         if ends_at != state.map(|state| (state, question))
             && let Some(at) = self.last_at

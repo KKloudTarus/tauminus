@@ -986,3 +986,20 @@ async fn a_repeated_working_is_passed_on_as_still_working() {
     settle().await;
     assert_eq!(drain(&mut receiver), ["still working"]);
 }
+
+/// The tap hands each change on with where its report stands, so text after a
+/// `clear`'s neighbour is read before the `clear`, not after it.
+#[tokio::test(start_paused = true)]
+async fn screen_text_in_a_batch_stays_where_it_was_printed() {
+    let screens = screens();
+    let (tap, mut receiver) = watch(&screens, &HostRef::Local, "demo");
+    settle().await;
+    tap.output(
+        b"\x1b]7501;app=demo:state=idle\x07\r\nesc to interrupt\x1b]7501;app=demo:state=clear\x07\x1b]7501;app=demo:state=idle\x07",
+    );
+    settle().await;
+    assert_eq!(
+        drain(&mut receiver),
+        ["osc:Idle", "busy:Working", "osc:Clear", "osc:Idle"]
+    );
+}
