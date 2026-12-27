@@ -4,14 +4,15 @@
 //! The shipped console host: what is refused, and what real terminals do with
 //! it. Where a fresh process is needed, this test binary runs itself.
 
-use std::fmt::Debug;
-use std::io::Write as _;
+use std::fmt::{Debug, Write as _};
+use std::io::{Read as _, Write as _};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 use portable_pty::{PtySize, native_pty_system};
 use tauminus_app::ports::{PtyLauncher, TerminalEvent, TerminalInput, TerminalStream};
+use tauminus_domain::console_host::pins;
 use tauminus_domain::{LocalShell, TerminalSize};
 use tracing::field::{Field, Visit};
 use windows_sys::Win32::System::Console::{
@@ -549,31 +550,6 @@ fn a_helper_program() {
             println!("CHECKED;");
         }
         other => panic!("unknown helper {other}"),
-    }
-}
-
-/// The loader starts the host beside the library, so the file checked and the
-/// file started are the same only when both resolve to one folder.
-#[test]
-fn the_pinned_files_resolve_to_their_names_in_one_folder() {
-    let resolve = |found: [&str; 2]| {
-        let mut folder = None;
-        found
-            .iter()
-            .zip(["v/conpty.dll", "v/OpenConsole.exe"])
-            .all(|(real, name)| beside(&mut folder, Path::new(name), Path::new(real)))
-    };
-    assert!(resolve([
-        r"\\?\C:\a\conpty.dll",
-        r"\\?\C:\a\openconsole.exe"
-    ]));
-    for split in [
-        [r"\\?\C:\b\conpty.dll", r"\\?\C:\a\OpenConsole.exe"],
-        [r"\\?\C:\a\conpty.dll", r"\\?\C:\b\OpenConsole.exe"],
-        [r"\\?\C:\a\other.dll", r"\\?\C:\a\OpenConsole.exe"],
-        [r"\\?\C:\a\conpty.dll", r"\\?\C:\a\host.exe"],
-    ] {
-        assert!(!resolve(split), "{split:?}");
     }
 }
 

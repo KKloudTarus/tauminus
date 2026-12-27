@@ -42,8 +42,9 @@ and this project adheres to
 
 - On Windows, local terminals run in Microsoft's console host from Windows
   Terminal 1.25 (`conpty.dll` and `OpenConsole.exe`, MIT), shipped with the
-  app, instead of the one built into Windows. Tauminus no longer loads a
-  `conpty.dll` found in the current folder or on `PATH`
+  app, instead of the one built into Windows, also for terminals that go on
+  without the app, so that an agent shows its status there too. Tauminus no
+  longer loads a `conpty.dll` found in the current folder or on `PATH`
   ([#1181](https://github.com/KKloudTarus/tauminus/issues/1181)).
 - **New tab** hides missing agent CLIs. Choose **Agent CLI settings…** to see
   the full list or rescan the selected computer or host.

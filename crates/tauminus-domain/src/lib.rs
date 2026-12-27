@@ -17,6 +17,8 @@ pub mod agent_status;
 pub mod agent_token;
 pub mod clipboard;
 pub mod command_output;
+#[cfg(windows)]
+pub mod console_host;
 pub mod diff_notes;
 mod flow;
 pub mod forge;
