@@ -2786,14 +2786,83 @@ mod tests {
     /// A folder with a `work` folder in it, spelled as `PowerShell` and node
     /// report the folder a launch runs in.
     #[cfg(windows)]
-    fn scratch(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("tauminus-plain-{tag}-{}", std::process::id()));
-        // A run before that had this process number may have left its
-        // files, such as a launcher's `cd.txt`, which a test would take for
-        // its own.
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("work")).unwrap();
-        crate::ipc_tests::physical(&dir)
+    fn scratch(tag: &str) -> Scratch {
+        // A new folder each time: one an earlier run left, such as one with
+        // a launcher's `cd.txt`, is neither taken for this one nor removed.
+        let held = tempfile::Builder::new()
+            .prefix(&format!("tauminus-plain-{tag}-"))
+            .tempdir()
+            .unwrap();
+        std::fs::create_dir(held.path().join("work")).unwrap();
+        Scratch {
+            path: crate::ipc_tests::physical(held.path()),
+            _held: held,
+        }
+    }
+
+    /// A test's own folder, removed when it is dropped.
+    #[cfg(windows)]
+    struct Scratch {
+        path: std::path::PathBuf,
+        _held: tempfile::TempDir,
+    }
+
+    #[cfg(windows)]
+    impl std::ops::Deref for Scratch {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+
+    #[cfg(windows)]
+    impl AsRef<std::path::Path> for Scratch {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+
+    /// What earlier runs left where this one would have gone stays: a file
+    /// of theirs, and a `cd.txt` held open without delete sharing. Each
+    /// launch gets its own folder with nothing in it but `work`.
+    #[cfg(windows)]
+    #[test]
+    fn a_test_folder_is_new_and_leaves_an_earlier_one_alone() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let earlier = |tag: &str| {
+            let dir =
+                std::env::temp_dir().join(format!("tauminus-plain-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        let (theirs, stale) = (earlier("earlier-file"), earlier("earlier-cd"));
+        std::fs::write(theirs.join("sentinel"), b"theirs").unwrap();
+        std::fs::write(stale.join("cd.txt"), "Z:\\\r\n").unwrap();
+        // Read sharing only: nobody may delete it while it is open.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(stale.join("cd.txt"))
+            .unwrap();
+        let (one, two) = (scratch("earlier-file"), scratch("earlier-cd"));
+        assert_ne!(*one, *theirs);
+        assert_ne!(*two, *stale);
+        for dir in [&one, &two] {
+            let names: Vec<_> = std::fs::read_dir(&**dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(names, ["work"]);
+        }
+        assert_eq!(std::fs::read(theirs.join("sentinel")).unwrap(), b"theirs");
+        assert!(stale.join("cd.txt").exists());
+        let gone = one.to_path_buf();
+        drop(one);
+        assert!(!gone.exists());
+        drop(held);
+        std::fs::remove_dir_all(&theirs).unwrap();
+        std::fs::remove_dir_all(&stale).unwrap();
     }
 
     #[cfg(windows)]
@@ -3163,7 +3232,7 @@ mod tests {
     /// in, and the pipe that stops it.
     #[cfg(windows)]
     struct Waiting {
-        dir: std::path::PathBuf,
+        dir: Scratch,
         child: std::process::Child,
         drive: (String, String),
         share: String,
