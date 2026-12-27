@@ -528,3 +528,36 @@ it("keeps the count in the open palette in step with observed runs", async () =>
   source.put(observed({ sessionId: found!, activity: "needsInput", revision: 3 }));
   await expect.poll(() => option.element().textContent).toBe("Needs input2 need attention");
 });
+
+/** The size and fill of each request's status mark in `within`. */
+const marks = (within: Element) =>
+  ["Needs input: permission", "Failed", "Needs input: question"].map((name) => {
+    const svg = within.querySelector(`[role="img"][aria-label="${name}"] svg`);
+    // Layout size: the popover may still be scaling in.
+    const box = svg && getComputedStyle(svg);
+    return box && [parseFloat(box.width), parseFloat(box.height), svg.getAttribute("fill")];
+  });
+
+it("marks the status of both sources in Needs input as the list does", async () => {
+  const shell = await boot();
+  plain(shell);
+  plain(shell);
+  shell.workspace.newTab(HOME_TERMINAL);
+  const [, , found] = await sessions(shell, 3);
+  const [asks, failed] = fakeAgents.rows().map((row) => row.key);
+  fakeAgents.report(asks!, { activity: "needsInput", inputKind: "permission" });
+  fakeAgents.report(failed!, { activity: "idle", result: "failed" });
+  source.put(observed({ sessionId: found!, activity: "needsInput", inputKind: "question" }));
+
+  const expected = [
+    [8, 8, "currentColor"],
+    [12, 12, "currentColor"],
+    [8, 8, "currentColor"],
+  ];
+  await expect.element(agents().getByRole("heading", { name: "Needs input (3)" })).toBeVisible();
+  expect(marks(agents().element())).toEqual(expected);
+  await page.getByRole("button", { name: "3 need attention" }).click();
+  const popover = page.getByRole("dialog", { name: "Needs input" });
+  await expect.element(popover).toBeVisible();
+  expect(marks(popover.element())).toEqual(expected);
+});
