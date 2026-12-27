@@ -746,6 +746,40 @@ fn a_batch_file_gets_its_arguments_as_they_are() {
         );
     }
 
+    // A bare name found on the `PATH` by `PATHEXT` is a batch file too, and
+    // a variable's name in an argument stays a name.
+    let bin = place.root.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::write(
+        bin.join("sample.cmd"),
+        "@echo off\r\n>\"%~dp0seen.txt\" echo [%*]\r\n",
+    )
+    .unwrap();
+    let mut launch = place.launch(&["sample", "%TAUMINUS_SAMPLE%", BATCH_ARGS[2]]);
+    let system = std::env::var("SystemRoot").unwrap();
+    let path = format!(r"{};{system}\System32", bin.to_str().unwrap());
+    launch
+        .env
+        .retain(|(name, _)| !name.eq_ignore_ascii_case(b"PATH"));
+    launch.env.push((b"PATH".to_vec(), path.into_bytes()));
+    launch
+        .env
+        .push((b"TAUMINUS_SAMPLE".to_vec(), b"blue".to_vec()));
+    let held = place.start(&launch).unwrap();
+    let (mut client, attached) = held.attach();
+    assert_eq!(attached.failure, None);
+    assert_eq!(client.exit().code, Some(0));
+    client.send(&Frame::ExitAck);
+    client.closed();
+    clean(&place, &held);
+    assert_eq!(
+        std::fs::read_to_string(bin.join("seen.txt"))
+            .unwrap()
+            .trim_end(),
+        r#"["%TAUMINUS_SAMPLE%" "x"" & echo pwned>pwned.txt & """]"#
+    );
+    assert!(!bin.join("pwned.txt").exists() && !place.root.join("pwned.txt").exists());
+
     // cmd.exe would end the command at a line break, and would find a bare
     // name in the launch's folder first.
     std::fs::write(place.root.join("here.cmd"), "@echo pwned>pwned.txt\r\n").unwrap();

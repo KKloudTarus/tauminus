@@ -1280,6 +1280,37 @@ mod windows {
             );
         }
 
+        // A bare name found on the `PATH` by `PATHEXT` is a batch file too,
+        // and a variable's name in an argument stays a name.
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(
+            bin.join("sample.cmd"),
+            "@echo off\r\n>\"%~dp0seen.txt\" echo [%*]\r\n",
+        )
+        .unwrap();
+        let mut spec = shell("sample", &["%TAUMINUS_SAMPLE%", ARGS[2]]);
+        spec.cwd = Some(dir.path().to_owned());
+        let system = std::env::var("SystemRoot").unwrap();
+        spec.env = vec![
+            (
+                "PATH".into(),
+                format!(r"{};{system}\System32", bin.to_str().unwrap()),
+            ),
+            ("TAUMINUS_SAMPLE".into(), "blue".into()),
+        ];
+        let mut handle = NativePtyLauncher
+            .launch(&spec, TerminalSize::default())
+            .unwrap();
+        let (_, code) = collect_answering_cursor_queries(&mut handle).await;
+        assert_eq!(code, Some(0));
+        let seen = std::fs::read_to_string(bin.join("seen.txt")).unwrap();
+        assert_eq!(
+            seen.trim_end(),
+            r#"["%TAUMINUS_SAMPLE%" "x"" & echo pwned>pwned.txt & """]"#
+        );
+        assert!(!bin.join("pwned.txt").exists() && !dir.path().join("pwned.txt").exists());
+
         // cmd.exe would end the command at a line break.
         let spec = shell(script, &["one\ntwo"]);
         assert!(matches!(
