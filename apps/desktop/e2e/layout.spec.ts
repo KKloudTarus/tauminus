@@ -94,7 +94,8 @@ for (const theme of ["dark", "light"] as const) {
               [241, 244, 246, 255],
               [255, 255, 255, 255],
               [255, 255, 255, 255],
-              [18, 36, 36, 14],
+              // The hover tint, over the Inspector's surface.
+              [26, 26, 51, 10],
             ],
       );
     });
