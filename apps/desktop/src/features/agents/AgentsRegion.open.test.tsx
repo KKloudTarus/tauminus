@@ -1448,6 +1448,7 @@ const UNLISTED =
   "The terminals that go on without the app could not be listed. This one may still run.";
 const codex = { ...startRequest, cli: "codex" };
 const LOST = "The connection to this agent was lost and it may still run.";
+const ENDED = "This agent session has ended";
 const ANSWER_FIRST = "Answer the question first, then open the agent again.";
 
 /** The session of the agent `key` as the backend lists it. */
@@ -2205,6 +2206,33 @@ describe("a notice that arrives before the first list of agents", () => {
     lifecycle.openAgentNotice(key);
     listAgents();
     await waitFor(() => expect(backend.attached).toEqual(["session-1"]));
+  });
+
+  it.each([
+    ["opens its agent once Retry lists it", true, ["session-1"], []],
+    ["says the agent has ended once Retry lists none", false, [], [ENDED]],
+  ] as const)("waits while that list fails, and %s", async (_what, runs, attached, said) => {
+    let fail!: () => void;
+    const spy = vi.spyOn(fakeAgents, "list").mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          fail = () => reject(new Error("Agent list unavailable"));
+        }),
+    );
+    onTestFinished(() => spy.mockRestore());
+    const { app, backend, key, lifecycle, toasts } = await paneless();
+    const target = runs ? key : { ...key, instance: "gone" };
+    lifecycle.openAgentNotice(target);
+    fail();
+    await waitFor(() => expect(app.agentSessions!.getSnapshot().error).toBeDefined());
+    await settle();
+    expect(toasts).toEqual([]);
+    expect(app.getState().notificationTarget).toEqual(target);
+    app.agentSessions!.retry();
+    await waitFor(() => expect(app.getState().notificationTarget).toBeUndefined());
+    await settle();
+    await waitFor(() => expect(backend.attached).toEqual(attached));
+    expect(toasts).toEqual(said);
   });
 
   it.each([

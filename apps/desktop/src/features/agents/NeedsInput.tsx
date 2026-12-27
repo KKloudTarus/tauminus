@@ -35,6 +35,10 @@ export function NeedsInputButton({ shell, phone = false }: { shell: Workbench; p
     shell.agentSessions?.subscribe ?? noSubscribe,
     () => shell.agentSessions?.getSnapshot().loaded,
   );
+  const failed = useSyncExternalStore(
+    shell.agentSessions?.subscribe ?? noSubscribe,
+    () => shell.agentSessions?.getSnapshot().error !== undefined,
+  );
   const openNotice = useOpenRow(shell, () => {
     const tab = shell.workspace.activeTab;
     shell.savedWorkspaces.closeStart(false);
@@ -47,11 +51,12 @@ export function NeedsInputButton({ shell, phone = false }: { shell: Workbench; p
       ?.backendRows()
       .find((item) => agentKeyId(item.key) === agentKeyId(target));
     if (row) openNotice(row, () => shell.agentActivity.takeNotificationTarget(target));
-    else if (shell.agentActivity.takeNotificationTarget(target, true)) {
+    // A list that failed says nothing about the agent: the notice waits for Retry.
+    else if (!failed && shell.agentActivity.takeNotificationTarget(target, true)) {
       shell.savedWorkspaces.supersede();
       shell.toast("This agent session has ended");
     }
-  }, [loaded, openNotice, shell, target]);
+  }, [failed, loaded, openNotice, shell, target]);
   const open = useSyncExternalStore(shell.subscribe, () => shell.getState().needsInputOpen);
   const snapshot = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () =>
     shell.agentSessions?.getSnapshot(),
