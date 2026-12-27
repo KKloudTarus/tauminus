@@ -72,6 +72,8 @@ impl MoshSessions {
         if !target.jumps.is_empty() || target.route != Route::Direct {
             return Err(MoshOpenError::Routed);
         }
+        // The client can be in a folder that only the user's shell knows.
+        crate::search_path::settled().await;
         // No client, no point signing in and starting a server.
         self.client.ready().map_err(MoshOpenError::Client)?;
         let outcome = self

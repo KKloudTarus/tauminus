@@ -139,6 +139,17 @@ fn start_of(
     ))
 }
 
+/// Starts the agent with the `PATH` a terminal has (ADR 0054): the agent, the
+/// `node` of its script and what it runs are found there. One the launch
+/// names itself stays.
+fn set_path(shell: &mut LocalShell, path: &std::ffi::OsStr) {
+    if let Some(path) = path.to_str()
+        && !shell.env.iter().any(|(name, _)| name == "PATH")
+    {
+        shell.env.push(("PATH".into(), path.to_owned()));
+    }
+}
+
 /// The refusal of a YOLO launch whose grant no longer holds.
 fn unverified_elevation() -> CommandError {
     CommandError::new(
@@ -372,7 +383,12 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
     // launchers. The wrapper inherits the cwd opened under the registration handles.
     // A task's wrapper checks its checkout, so it stays in between.
     let direct = yolo.is_some() && pin.is_none();
-    let launch = start_of(plan, &host, family, request.folder.as_deref(), direct)?;
+    let mut launch = start_of(plan, &host, family, request.folder.as_deref(), direct)?;
+    if let Start::Local(shell, _) = &mut launch
+        && let Some(path) = tauminus_app::search_path::settled().await
+    {
+        set_path(shell, &path);
+    }
     let session_slot = sessions.reserve()?;
     let conversation = conversation.reference();
     let note = HeldNote {
@@ -557,6 +573,15 @@ mod tests {
             );
         }
         assert_eq!(conversation.reference().unwrap().as_str(), id);
+    }
+
+    #[test]
+    fn an_agent_gets_the_path_of_a_terminal_unless_it_names_its_own() {
+        let mut shell = LocalShell::default();
+        set_path(&mut shell, "/opt/homebrew/bin:/bin".as_ref());
+        set_path(&mut shell, "/later".as_ref());
+        let path = ("PATH".to_owned(), "/opt/homebrew/bin:/bin".to_owned());
+        assert_eq!(shell.env, [path]);
     }
 
     #[cfg(unix)]

@@ -1224,6 +1224,104 @@ pub(super) mod runtime {
         assert!(spawn_holds(&store));
     }
 
+    /// A grant of a script names a `node` that can be in a folder only the
+    /// user's login shell knows (ADR 0054). Settings opened while that shell is
+    /// still asked show the grant as they do later. In a process of its own:
+    /// that `PATH` is one for all tests.
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the synchronous libtest parent waits for the child exit"
+    )]
+    fn a_grant_shows_while_the_login_shell_is_still_asked_for_its_path() {
+        use tauminus_app::{preflight::InventoryStore, search_path};
+        const CHILD: &str = "TAUMINUS_TEST_GRANT_DURING_LOGIN";
+        const LONG: std::time::Duration = std::time::Duration::from_secs(600);
+        if std::env::var_os(CHILD).is_none() {
+            let thread = std::thread::current();
+            let name = thread.name().expect("named libtest thread");
+            // The child's folders are named after its number, which may have
+            // been another process's: they go into a new one.
+            let dir = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture", "--color", "never"])
+                .env(CHILD, "1")
+                .env("TMPDIR", dir.path())
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let consent = Arc::new(RecordingConsent::default());
+        consent.allow.store(true, Ordering::SeqCst);
+        let injected = Arc::clone(&consent) as Arc<dyn AgentConsent>;
+        let (app, _scratch, _) =
+            app_with("agent-yolo-login-path", |builder| builder.manage(injected));
+        let store = app
+            .state::<crate::settings::StateDb>()
+            .store
+            .clone()
+            .unwrap();
+        let inventory = tauminus_store::preflight::StateInventory::new(Arc::clone(&store));
+        let files = Files::new("agent-yolo-login-path");
+        let gemini = files.file("gemini", "#!/usr/bin/env node\n");
+        files.file("node", NATIVE);
+        let facts = HostInventory {
+            probes: vec![found_probe_at("gemini", Some("0.30.0"), &gemini)],
+            agents: Some(agents_leading(&gemini, &gemini)),
+            ..HostInventory::default()
+        };
+        tauri::async_runtime::block_on(inventory.put(&HostRef::Local, &facts, 1)).unwrap();
+        let folder = files.0.clone().into_os_string();
+
+        // Granted while the app knew the folder of `node`.
+        search_path::begin(LONG).found(folder.clone());
+        let grant = json!({"revision":0,"enabled":true,"selected":["gemini-cli"]});
+        let granted = call(&app, "agent_set_host_mode", grant).unwrap();
+        assert_eq!(granted["selected"], json!(["gemini-cli"]));
+
+        // The next start of the app, with slow shell files.
+        let reading = search_path::begin(LONG);
+        let path = folder.clone();
+        let shell = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            reading.found(path);
+        });
+        let read = || call(&app, "agent_host_mode", json!({})).unwrap();
+        let during = read();
+        shell.join().unwrap();
+        assert_eq!(during, granted);
+        assert_eq!(during, read());
+
+        // Turning it off then is saved before the shell answers.
+        let reading = search_path::begin(LONG);
+        let shell = std::thread::spawn(move || {
+            let off = || {
+                let saved =
+                    tauri::async_runtime::block_on(store.setting("agents.yolo.local.v1".into()));
+                saved.unwrap().unwrap().contains("\"enabled\":false")
+            };
+            let start = std::time::Instant::now();
+            while !off() && start.elapsed().as_secs() < 60 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let in_time = off();
+            reading.found(folder);
+            in_time
+        });
+        let revoke = json!({"revision":1,"enabled":false,"selected":[]});
+        let revoked = call(&app, "agent_set_host_mode", revoke).unwrap();
+        assert!(shell.join().unwrap(), "saved while the shell is asked");
+        assert_eq!(revoked["enabled"], false);
+    }
+
     /// #1136: a grant binds the file each path leads to as it was when it
     /// was granted. A target replaced at the same path, or a shim rewritten
     /// in place, loses the grant at review, at the launch check and at the

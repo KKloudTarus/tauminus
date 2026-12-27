@@ -10,6 +10,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 // nix has no libproc or KERN_PROCARGS2 wrapper; its re-exported libc does.
+use nix::errno::Errno;
 use nix::libc;
 use tauminus_app::ports::Foreground;
 
@@ -59,18 +60,25 @@ fn on_terminal(pid: i32, shell: Option<i32>, tty: u32) -> Foreground {
     let Some(before) = member(pid) else {
         return Foreground::Running;
     };
-    let session = session(pid);
-    if !before.leads(pid, tty) || session.is_none() || session != shell.and_then(self::session) {
+    let session = session(pid).ok();
+    let of_shell = shell.and_then(|shell| self::session(shell).ok());
+    if !before.leads(pid, tty) || session.is_none() || session != of_shell {
         return Foreground::Running;
     }
-    let Some(exe) = executable(pid) else {
-        return Foreground::Running;
-    };
-    let found =
-        super::classify_executable(Path::new(&exe), || arguments(pid).map(std::io::Cursor::new));
-    // The pid may have been reused, or the process may have run another
-    // program, while its path and arguments were read.
-    if member(pid) == Some(before) {
+    while_same(before, || {
+        let Ok(exe) = executable(pid) else {
+            return Foreground::Running;
+        };
+        super::classify_executable(Path::new(&exe), || arguments(pid).map(std::io::Cursor::new))
+    })
+}
+
+/// What `look` finds of the process `before` was read from. The pid may be
+/// reused, or the process may run another program, while its path and
+/// arguments are read: the answer then is of neither.
+fn while_same(before: Member, look: impl FnOnce() -> Foreground) -> Foreground {
+    let found = look();
+    if i32::try_from(before.pid).ok().and_then(member) == Some(before) {
         found
     } else {
         Foreground::Running
@@ -122,31 +130,197 @@ fn member(pid: i32) -> Option<Member> {
     unsafe_code,
     reason = "getsid takes a plain pid and returns a plain pid"
 )]
-fn session(pid: i32) -> Option<i32> {
+pub(super) fn session(pid: i32) -> Result<i32, Errno> {
+    Errno::clear();
     // SAFETY: no pointers; an unknown or inaccessible pid returns -1.
     let sid = unsafe { libc::getsid(pid) };
-    (sid > 0).then_some(sid)
+    if sid > 0 { Ok(sid) } else { Err(Errno::last()) }
 }
 
 #[expect(
     unsafe_code,
     reason = "libproc has no safe wrapper in nix; the call writes into an owned buffer of the given size"
 )]
-fn executable(pid: i32) -> Option<String> {
-    let mut path = vec![0u8; usize::try_from(libc::PROC_PIDPATHINFO_MAXSIZE).ok()?];
-    let size = u32::try_from(path.len()).ok()?;
+pub(super) fn executable(pid: i32) -> Result<String, Errno> {
+    let size = u32::try_from(libc::PROC_PIDPATHINFO_MAXSIZE).map_err(|_| Errno::EINVAL)?;
+    let mut path = vec![0u8; size as usize];
+    Errno::clear();
     // SAFETY: `path` is writable for `size` bytes.
     let len = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), size) };
-    path.truncate(usize::try_from(len).ok().filter(|&len| len > 0)?);
-    String::from_utf8(path).ok()
+    match usize::try_from(len) {
+        Ok(len) if len > 0 => path.truncate(len),
+        _ => return Err(Errno::last()),
+    }
+    String::from_utf8(path).map_err(|_| Errno::EILSEQ)
+}
+
+/// Whether libproc lets this process look at `pid`: not at another user's.
+#[expect(
+    unsafe_code,
+    reason = "libproc has no safe wrapper in nix; the call fills one owned, correctly sized struct"
+)]
+pub(super) fn readable(pid: i32) -> Result<(), Errno> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = i32::try_from(size_of::<libc::proc_bsdinfo>()).map_err(|_| Errno::EINVAL)?;
+    Errno::clear();
+    // SAFETY: `info` is writable for `size` bytes, the size of the struct
+    // PROC_PIDTBSDINFO fills; it is not read.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if written == size {
+        Ok(())
+    } else {
+        Err(Errno::last())
+    }
+}
+
+/// The folder a process runs in, for a script path relative to it.
+#[expect(
+    unsafe_code,
+    reason = "libproc has no safe wrapper in nix; the call fills one owned, correctly sized struct"
+)]
+pub(super) fn working_directory(pid: i32) -> Option<String> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+    let size = i32::try_from(size_of::<libc::proc_vnodepathinfo>()).ok()?;
+    // SAFETY: `info` is writable for `size` bytes, the size of the struct
+    // PROC_PIDVNODEPATHINFO fills.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if written != size {
+        return None;
+    }
+    // SAFETY: proc_pidinfo wrote the whole struct, which was zeroed before.
+    let info = unsafe { info.assume_init() };
+    let path: Vec<u8> = info
+        .pvi_cdir
+        .vip_path
+        .iter()
+        .flatten()
+        .map(|&c| c.cast_unsigned())
+        .take_while(|&b| b != 0)
+        .collect();
+    String::from_utf8(path).ok().filter(|p| !p.is_empty())
+}
+
+/// A process's group, its terminal's foreground group and device, and its
+/// start, as libproc has them: for a test of the kernel record's layout.
+#[cfg(test)]
+pub(super) fn facts(pid: i32) -> Option<(u32, u32, u32, (u64, u64))> {
+    member(pid).map(|m| (m.group, m.foreground, m.tty, m.started))
+}
+
+/// How many threads a process has, for tests that count what a wait leaves.
+#[cfg(test)]
+#[expect(
+    unsafe_code,
+    reason = "libproc has no safe wrapper in nix; the call fills one owned, correctly sized struct"
+)]
+pub(super) fn threads(pid: i32) -> Option<usize> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
+    let size = i32::try_from(size_of::<libc::proc_taskinfo>()).ok()?;
+    // SAFETY: `info` is writable for `size` bytes, the size of the struct
+    // PROC_PIDTASKINFO fills.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTASKINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if written != size {
+        return None;
+    }
+    // SAFETY: proc_pidinfo wrote the whole struct, which was zeroed before.
+    usize::try_from(unsafe { info.assume_init() }.pti_threadnum).ok()
+}
+
+/// The kernel's `kinfo_proc` records for `KERN_PROC` and `which`: all
+/// processes, or one, with no record for a pid that names none. Unlike
+/// libproc it answers for other users' processes too.
+#[expect(
+    unsafe_code,
+    reason = "sysctl has no safe wrapper in nix; each call writes into an owned buffer of the given size"
+)]
+pub(super) fn process_records(which: &[libc::c_int]) -> Option<Vec<u8>> {
+    let mut mib = vec![libc::CTL_KERN, libc::KERN_PROC];
+    mib.extend_from_slice(which);
+    let names = u32::try_from(mib.len()).ok()?;
+    // Processes may start between the size and the read: try again then.
+    for _ in 0..4 {
+        let mut size = 0;
+        // SAFETY: asks only for the size; no buffer and no new value.
+        let sized = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                names,
+                std::ptr::null_mut(),
+                &raw mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if sized != 0 {
+            return None;
+        }
+        // The kernel already adds room for a few more processes.
+        let mut buffer = vec![0u8; size];
+        // SAFETY: `buffer` is writable for `size` bytes; no new value is set.
+        let read = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                names,
+                buffer.as_mut_ptr().cast(),
+                &raw mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if read == 0 {
+            buffer.truncate(size);
+            return Some(buffer);
+        }
+        if Errno::last() != Errno::ENOMEM {
+            return None;
+        }
+    }
+    None
 }
 
 /// The process's arguments, NUL-terminated from `argv[0]`, as Linux's `cmdline` has them.
+pub(super) fn arguments(pid: i32) -> Option<Vec<u8>> {
+    argv(&procargs(pid)?).map(<[u8]>::to_vec)
+}
+
+/// The path the process's program was started by, as `exec` was given it:
+/// the kernel keeps it when the file goes. `None` for another user's process.
+pub(super) fn started_by(pid: i32) -> Option<Vec<u8>> {
+    let procargs = procargs(pid)?;
+    let path = procargs.get(4..)?.split(|&b| b == 0).next()?;
+    (!path.is_empty()).then(|| path.to_vec())
+}
+
+/// The kernel's `KERN_PROCARGS2` answer, whose shape [`argv`] says.
 #[expect(
     unsafe_code,
     reason = "sysctl has no safe wrapper in nix; each call writes into an owned value of the given size"
 )]
-fn arguments(pid: i32) -> Option<Vec<u8>> {
+fn procargs(pid: i32) -> Option<Vec<u8>> {
     let mut most: libc::c_int = 0;
     let mut size = size_of::<libc::c_int>();
     let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
@@ -182,7 +356,7 @@ fn arguments(pid: i32) -> Option<Vec<u8>> {
         return None;
     }
     buffer.truncate(size);
-    argv(&buffer).map(<[u8]>::to_vec)
+    Some(buffer)
 }
 
 /// `KERN_PROCARGS2` holds `argc`, the executable path, NUL padding up to the
@@ -214,6 +388,13 @@ fn argv(procargs: &[u8]) -> Option<&[u8]> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read as _, Write as _};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+    use tauminus_app::ports::ForegroundAgent;
+
     use super::*;
 
     fn procargs(argc: i32, tail: &[u8]) -> Vec<u8> {
@@ -251,7 +432,7 @@ mod tests {
             assert_eq!(argv(&buffer), Some(tail.as_slice()), "{path}");
             assert_eq!(
                 script_of(&buffer),
-                Foreground::Agent(tauminus_app::ports::ForegroundAgent::Codex)
+                Foreground::Agent(ForegroundAgent::Codex)
             );
         }
     }
@@ -337,6 +518,78 @@ mod tests {
         assert_eq!(in_front(None, Some(10), None), Foreground::Idle);
         assert_eq!(in_front(Some(10), Some(10), None), Foreground::Idle);
         assert_eq!(in_front(Some(0), Some(10), None), Foreground::Idle);
+    }
+
+    const CLAUDE: Foreground = Foreground::Agent(ForegroundAgent::ClaudeCode);
+
+    /// Waits until `pid` runs the program whose path ends in `program`.
+    fn runs(pid: i32, program: &str) {
+        let start = Instant::now();
+        while !executable(pid).is_ok_and(|path| path.ends_with(program)) {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "{pid} never ran {program}"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn an_agent_counts_only_in_the_session_of_the_shell() {
+        let home = tempfile::tempdir().unwrap();
+        let claude = home.path().join(".local/share/claude/versions/9.9.9");
+        std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
+        crate::foreground::native_tests::copy_program("/bin/sleep", &claude);
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let mut command = CommandBuilder::new(&claude);
+        command.arg("30");
+        let mut shown = pair.slave.spawn_command(command).unwrap();
+        let pid = shown.process_id().unwrap().cast_signed();
+        runs(pid, "/9.9.9");
+        let tty = member(pid).unwrap().tty;
+
+        assert_eq!(on_terminal(pid, Some(pid), tty), CLAUDE);
+        // This test is a process of another session.
+        let me = std::process::id().cast_signed();
+        assert_ne!(session(me), session(pid));
+        assert_eq!(on_terminal(pid, Some(me), tty), Foreground::Running);
+        assert_eq!(on_terminal(pid, None, tty), Foreground::Running);
+
+        shown.kill().unwrap();
+        // It ends only once nobody holds its terminal.
+        drop(pair);
+        shown.wait().unwrap();
+    }
+
+    #[test]
+    fn a_process_that_changes_while_it_is_read_is_running() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "echo; read -r x; exec /bin/sleep 30"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id().cast_signed();
+        let started = child.stdout.as_mut().unwrap();
+        started.read_exact(&mut [0]).unwrap();
+
+        let shell = member(pid).unwrap();
+        assert_eq!(while_same(shell, || CLAUDE), CLAUDE);
+        // The same pid and start time, but another program by the end.
+        let read = while_same(shell, || {
+            child.stdin.take().unwrap().write_all(b"\n").unwrap();
+            runs(pid, "/bin/sleep");
+            CLAUDE
+        });
+        assert_eq!(read, Foreground::Running);
+        // The process ends while it is read.
+        let sleep = member(pid).unwrap();
+        let read = while_same(sleep, || {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            CLAUDE
+        });
+        assert_eq!(read, Foreground::Running);
     }
 
     #[test]

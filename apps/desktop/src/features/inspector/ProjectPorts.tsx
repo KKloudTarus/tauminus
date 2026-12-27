@@ -9,7 +9,7 @@ import { ruleKey } from "@/features/forwards/forwards-store.ts";
 import { missingRemoteScope } from "@/features/forwards/rules.ts";
 import { endpoint } from "@/features/forwards/tunnels.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
-import { PromptDialog } from "@/features/ssh/PromptDialog.tsx";
+import type { PromptHandler } from "@/ipc/sessions.ts";
 import { visibleText } from "@/features/terminal/visible-text.ts";
 import type { ProjectTree } from "./inspector-store.ts";
 import type { ForwardSpec } from "@/ipc/index.ts";
@@ -52,10 +52,12 @@ export function ProjectPorts({
   shell,
   tree,
   scan,
+  beginSignIn,
 }: {
   shell: Workbench;
   tree: ProjectTree;
   scan: ReturnType<typeof usePortScan>;
+  beginSignIn: () => PromptHandler;
 }) {
   const { project, client } = tree;
   const store = shell.forwards;
@@ -71,19 +73,19 @@ export function ProjectPorts({
   const [message, setMessage] = useState("");
   const [pending, setPending] = useState(false);
   useEffect(() => store?.watch(), [store]);
-  const changes = async (action: () => Promise<void>) => {
+  const changes = async (action: (ask: PromptHandler) => Promise<void>) => {
     if (pending) return;
     setPending(true);
     setMessage("");
     try {
-      await action();
+      await action(beginSignIn());
     } catch (error) {
       setMessage(messageOf(error));
     } finally {
       setPending(false);
     }
   };
-  const forward = async (item: ListeningService) => {
+  const forward = async (item: ListeningService, ask: PromptHandler) => {
     if (!host || !store) return;
     const toHost = destination(item.address);
     const id = crypto.randomUUID();
@@ -98,7 +100,7 @@ export function ProjectPorts({
       toPort: item.port,
     };
     await shell.hosts.editForward(host.id, { kind: "add", rule });
-    await store.start(host.id, id);
+    await store.start(host.id, id, ask);
   };
   const canForward = !!host && host.protocol !== "telnet" && !!store;
   const where = host
@@ -173,7 +175,7 @@ export function ProjectPorts({
                 <Button
                   size="sm"
                   disabled={pending || !canForward}
-                  onClick={() => void changes(() => store!.toggle(host!.id, id))}
+                  onClick={() => void changes((ask) => store!.toggle(host!.id, id, ask))}
                 >
                   {running || starting ? "Stop" : "Start"}
                 </Button>
@@ -236,7 +238,7 @@ export function ProjectPorts({
                     <Button
                       size="sm"
                       disabled={pending || linked || needsScope}
-                      onClick={() => void changes(() => forward(item))}
+                      onClick={() => void changes((ask) => forward(item, ask))}
                     >
                       {linked ? "Added" : "Forward"}
                     </Button>
@@ -247,9 +249,6 @@ export function ProjectPorts({
           </ul>
         ))}
       {message && <p role="alert">{visibleText(message)}</p>}
-      {pending && state?.prompt && (
-        <PromptDialog prompt={state.prompt.prompt} onAnswer={state.prompt.answer} />
-      )}
     </section>
   );
 }

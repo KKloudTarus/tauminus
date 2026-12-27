@@ -53,7 +53,8 @@ async fn routed(
         Route::ProxyCommand(template) => {
             let command = expand_proxy_command(template, endpoint)
                 .map_err(|e| ConnectError::Proxy(e.to_string()))?;
-            Ok(Box::new(ProxyCommandIo::spawn(&command)?))
+            let path = tauminus_app::search_path::settled().await;
+            Ok(Box::new(ProxyCommandIo::spawn(&command, path.as_deref())?))
         }
         Route::Socks5 { host, port } => {
             let mut stream = tcp(host, *port, timeout).await?;
@@ -179,7 +180,8 @@ pub(crate) struct ProxyCommandIo {
 }
 
 impl ProxyCommandIo {
-    fn spawn(command: &str) -> Result<Self, ConnectError> {
+    /// `path` is the `PATH` the command gets, or `None` for the app's own.
+    fn spawn(command: &str, path: Option<&std::ffi::OsStr>) -> Result<Self, ConnectError> {
         let mut process = if cfg!(windows) {
             let mut c = Command::new("cmd");
             c.args(["/C", command]);
@@ -189,6 +191,9 @@ impl ProxyCommandIo {
             c.args(["-c", command]);
             c
         };
+        if let Some(path) = path {
+            process.env("PATH", path);
+        }
         let mut child = process
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

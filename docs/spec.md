@@ -370,7 +370,9 @@ permission, unsupported platform. Each class has its own message and action.
   applies to new terminals and never changes a running session.
 - **Agent CLIs:** finds which are installed, their executables and versions,
   and whether they run for the connected account. *Installed* is told apart
-  from *signed in and ready* where the CLI allows the check.
+  from *signed in and ready* where the CLI allows the check. On a Mac an app
+  opened from Finder looks on the `PATH` of the login shell, as a terminal does
+  ([ADR 0054](adr/0054-path-from-the-login-shell.md)).
 - Finding, choosing and installing a session runtime is withdrawn
   ([ADR 0052](adr/0052-remove-tmux-and-herdr.md)).
 - Preflight and every background check never install or upgrade anything,
@@ -483,8 +485,8 @@ host and shows none that it did not open.
 - A plain local shell that runs an agent CLI typed at its prompt (`claude`,
   `codex`, …) shows that CLI's mark on its tab until the CLI exits. The app
   looks at what runs in front of the shell only after the user presses
-  Enter, and then while something runs (Windows and Linux). A PowerShell tab
-  shows the PowerShell mark.
+  Enter, and then while something runs. A PowerShell tab shows the PowerShell
+  mark.
 - Maximise then restore keeps the split ratio, the selected tab, the content
   and the focus.
 - Closing a tab or pane ends a local process and a kept terminal, on a host too,

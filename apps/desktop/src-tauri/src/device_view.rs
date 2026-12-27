@@ -86,7 +86,8 @@ async fn tool(platform: LocalDeviceViewPlatform) -> Option<PathBuf> {
     if let Some(root) = default {
         dirs.push(root.join("platform-tools"));
     }
-    if let Some(path) = std::env::var_os("PATH") {
+    tauminus_app::search_path::settled().await;
+    if let Some(path) = tauminus_app::search_path::current() {
         dirs.extend(std::env::split_paths(&path));
     }
     // Like NativeShellFinder, skip relative PATH entries (including the empty entry).
