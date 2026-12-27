@@ -181,10 +181,11 @@ mod tests {
     #[test]
     fn the_client_is_found_in_the_first_dir_that_has_it() {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("tauminus-mosh-find-{}", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
         let (a, b) = (root.join("a"), root.join("b"));
-        std::fs::create_dir_all(&a).unwrap();
-        std::fs::create_dir_all(&b).unwrap();
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
         std::fs::write(a.join("mosh-client"), "not a program").unwrap();
         std::fs::write(b.join("mosh-client"), "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(
@@ -195,6 +196,5 @@ mod tests {
         let found = find("mosh-client", [a, b.clone()].into_iter());
         assert_eq!(found, Some(b.join("mosh-client")));
         assert_eq!(find("mosh-client", [root.join("none")].into_iter()), None);
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -79,8 +79,8 @@ impl Prompter for Unused {
 
 #[tokio::test]
 async fn the_first_session_finds_a_client_only_the_users_shell_knows() {
-    let bin = std::env::temp_dir().join(format!("tauminus-mosh-login-{}", std::process::id()));
-    std::fs::create_dir_all(&bin).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().to_owned();
     let client = bin.join("mosh-client");
     std::fs::write(&client, "#!/bin/sh\n").unwrap();
     std::fs::set_permissions(&client, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -120,5 +120,4 @@ async fn the_first_session_finds_a_client_only_the_users_shell_knows() {
         "{opened:?}"
     );
     assert!(connector.0.load(Ordering::SeqCst));
-    std::fs::remove_dir_all(bin).unwrap();
 }

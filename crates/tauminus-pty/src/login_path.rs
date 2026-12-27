@@ -34,8 +34,8 @@ const LONGEST: u64 = 256 * 1024;
 const ENDING: Duration = Duration::from_secs(1);
 
 /// The login shell while it is asked for its `PATH`. The app keeps this as long
-/// as it runs. Dropping it ends a shell that has not answered yet, with all it
-/// started, and returns once that is over.
+/// as it runs. Dropping it ends a shell that still runs, with all it started,
+/// and returns once that is over.
 #[derive(Debug)]
 #[must_use = "dropping it ends the shell"]
 pub struct LoginShell {
@@ -81,24 +81,23 @@ pub fn read_path_of(shell: PathBuf, limits: [Duration; 2]) -> LoginShell {
                     let limit = tokio::time::timeout(limit, stopped(&mut stopping));
                     ask(command(&shell, interactive), async { _ = limit.await }).await
                 };
-                if *stopping.borrow() {
-                    return;
-                }
+                // One that answered as the app quits still has to be ended.
                 let Some((path, mut shell)) = asked else {
+                    if *stopping.borrow() {
+                        return;
+                    }
                     debug!(interactive, "the login shell gave no PATH");
                     continue;
                 };
                 let Some(path) = usable(&path, std::env::var_os("PATH").as_deref()) else {
+                    leave(&mut shell, &mut stopping).await;
+                    if *stopping.borrow() {
+                        return;
+                    }
                     continue;
                 };
                 reading.found(path);
-                // Ended with this thread otherwise, in the middle of its files
-                // for the end of a session.
-                tokio::select! {
-                    _ = tokio::time::timeout(ENDING, shell.wait()) => (),
-                    () = stopped(&mut stopping) => (),
-                }
-                return;
+                return leave(&mut shell, &mut stopping).await;
             }
             warn!("no PATH from the login shell: programs only it knows are not found");
         });
@@ -166,8 +165,8 @@ fn command(shell: &Path, interactive: bool) -> Command {
 }
 
 /// The `PATH` that `shell` has once it has read its files, and the shell,
-/// which may still be about to end. `None` when it does not say so before
-/// `limit`; its process group is ended then.
+/// which may still run its files for the end of a session. `None` when it does
+/// not say so before `limit`; its process group is ended then.
 ///
 /// The files may print anything, also text of others such as a message of the
 /// day, and in between two commands. So one program prints the answer in one
@@ -202,18 +201,36 @@ async fn ask(mut shell: Command, limit: impl Future<Output = ()>) -> Option<(OsS
     if let Some(path) = path {
         return Some((path, child));
     }
-    if let Some(group) = child.id().and_then(|pid| i32::try_from(pid).ok()) {
-        let group = Pid::from_raw(group);
-        // What the files run may clean up, as Git does with its locks. The shell
-        // stands still for it, or it would go on with the next line. It also
-        // keeps its number, which is the group's, until the last signal.
-        let _ = kill(group, Signal::SIGSTOP);
-        let _ = killpg(group, Signal::SIGTERM);
-        tokio::time::sleep(ENDING / 2).await;
-        let _ = killpg(group, Signal::SIGKILL);
-        let _ = tokio::time::timeout(ENDING, child.wait()).await;
-    }
+    end(&mut child).await;
     None
+}
+
+/// Gives a shell that said its `PATH` a moment for its files for the end of a
+/// session, and then ends it.
+async fn leave(shell: &mut Child, stopping: &mut watch::Receiver<bool>) {
+    let over = tokio::select! {
+        over = tokio::time::timeout(ENDING, shell.wait()) => over.is_ok(),
+        () = stopped(stopping) => false,
+    };
+    if !over {
+        end(shell).await;
+    }
+}
+
+/// Ends a shell that still runs, with all it started.
+async fn end(shell: &mut Child) {
+    let Some(group) = shell.id().and_then(|pid| i32::try_from(pid).ok()) else {
+        return;
+    };
+    let group = Pid::from_raw(group);
+    // What the files run may clean up, as Git does with its locks. The shell
+    // stands still for it, or it would go on with the next line. It also
+    // keeps its number, which is the group's, until the last signal.
+    let _ = kill(group, Signal::SIGSTOP);
+    let _ = killpg(group, Signal::SIGTERM);
+    tokio::time::sleep(ENDING / 2).await;
+    let _ = killpg(group, Signal::SIGKILL);
+    let _ = tokio::time::timeout(ENDING, shell.wait()).await;
 }
 
 /// The line between the two lines `mark`, or `None` before the second is

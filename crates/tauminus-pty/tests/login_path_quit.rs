@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! An app that quits while the user's shell hangs leaves nothing of it running
-//! (ADR 0054). In a process of its own: the `PATH` is read once for the whole
-//! process.
+//! A shell that hangs before or after it said its `PATH` leaves nothing running,
+//! also when the app quits meanwhile (ADR 0054). In a process of its own: the
+//! `PATH` is read once for the whole process.
 
 #![cfg(unix)]
 
@@ -34,8 +34,63 @@ fn lines(at: &Path) -> Vec<String> {
     text.lines().map(str::to_owned).collect()
 }
 
+fn runs(pid: &str) -> bool {
+    kill(Pid::from_raw(pid.parse().unwrap()), None).is_ok()
+}
+
+/// One test: the second part gives this process its `PATH`.
 #[tokio::test]
-async fn quitting_while_the_files_hang_ends_the_shell_and_what_it_started() {
+async fn a_shell_that_hangs_ends_with_what_it_started() {
+    quitting_while_the_files_hang().await;
+    hanging_after_the_answer().await;
+}
+
+/// The files for the end of a session start a child and wait for it.
+async fn hanging_after_the_answer() {
+    // An answer nobody can use, which is asked for again, comes first: a good
+    // one stays for the rest of the process.
+    let good = "/from/files:/bin:/usr/bin";
+    for (path, quits) in [
+        ("relative", false),
+        ("relative", true),
+        (good, false),
+        (good, true),
+    ] {
+        let starts = if path == good { 1 } else { 2 };
+        let dir = tempfile::tempdir().unwrap();
+        let pids = dir.path().join("pids");
+        let shell = dir.path().join("shell");
+        // `eval` runs the question with the `PATH` the files have set.
+        let text = format!(
+            "#!/bin/sh\nfor last; do :; done\n(PATH={path}; eval \"$last\")\n\
+             /bin/sleep 600 &\necho $$ $! >> '{}'\nwait\n",
+            pids.display()
+        );
+        std::fs::write(&shell, text).unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let asked = read_path_of(shell, LIMITS);
+        until("the shell answers and hangs", || !lines(&pids).is_empty()).await;
+        let what = format!("PATH {path}, quits: {quits}");
+        if quits {
+            drop(asked);
+            // On a slow machine this is the second one already.
+            let last = lines(&pids).pop().unwrap();
+            let shell = last.split_once(' ').unwrap().0;
+            assert!(!runs(shell), "{what}: quitting waits for the shell's end");
+        } else {
+            until("the last shell started", || lines(&pids).len() == starts).await;
+        }
+        for line in lines(&pids) {
+            for pid in line.split_whitespace() {
+                until(&format!("{what}: {pid} ends"), || !runs(pid)).await;
+            }
+        }
+        assert!(quits || lines(&pids).len() == starts, "{what}");
+    }
+}
+
+async fn quitting_while_the_files_hang() {
     // The first try hangs, then the one without the files of an interactive
     // shell, after the first gave no answer.
     for (first, starts) in [("", 1), ("[ \"$2\" = -i ] && exit", 2)] {
@@ -57,7 +112,6 @@ async fn quitting_while_the_files_hang_ends_the_shell_and_what_it_started() {
         .await;
         drop(asked);
 
-        let runs = |pid: &str| kill(Pid::from_raw(pid.parse().unwrap()), None).is_ok();
         let left = lines(&pids).remove(0);
         let (shell, child) = left.split_once(' ').unwrap();
         // The app ends right after this, so it must be over by now.

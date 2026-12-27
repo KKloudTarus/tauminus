@@ -11,6 +11,7 @@ import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { FakeInventory } from "@/ipc/fake-preflight.ts";
 import { fakeSettings } from "@/ipc/fake-settings.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
+import type { LocalShellView } from "@/ipc/sessions.ts";
 import { agentRows, commandName, Launcher } from "./Launcher.tsx";
 
 it("lists found CLIs without missing agents or setup actions", async () => {
@@ -112,7 +113,7 @@ function pending<T>() {
 }
 
 /** This computer with and without agent CLIs, and New tab over it. */
-async function newTab() {
+async function newTab(sessions = fakeSessions) {
   const preflight = new FakeInventory();
   const found = await preflight.run(null);
   const none = structuredClone(found);
@@ -123,7 +124,7 @@ async function newTab() {
     }
   }
   const shell = new Workbench({
-    sessions: fakeSessions,
+    sessions,
     hosts: fakeHosts(),
     vault: fakeVault(),
     settings: fakeSettings(),
@@ -190,6 +191,63 @@ it("looks once more on This computer when the saved scan found no CLI", async ()
   }
 });
 
+it("looks once more when the saved scan could not check a CLI and found none", async () => {
+  const { preflight, found, none, shell, open, lists, listsNone } = await newTab();
+  const failed = structuredClone(none);
+  const gemini = failed.probes.find((probe) => probe.group === "gemini")!;
+  gemini.status = "failed";
+  gemini.data = [];
+  const get = vi.spyOn(preflight, "get").mockResolvedValue(failed);
+  const run = vi.spyOn(preflight, "run").mockResolvedValue(found);
+  try {
+    const first = await open();
+    await lists(first);
+    await first.unmount();
+    // Settings scanned again: that is what counts now, also with nothing found.
+    get.mockResolvedValue(failed);
+    await listsNone(await open());
+    expect(run).toHaveBeenCalledTimes(1);
+  } finally {
+    shell.dispose();
+  }
+});
+
+it("lists the shells that the scan found beside its CLIs, in the menu that waited", async () => {
+  const [zsh, nu] = ["zsh", "nu"].map((name) => ({ path: `/bin/${name}`, name, default: false }));
+  const [before, after] = [pending<LocalShellView[]>(), pending<LocalShellView[]>()];
+  const localShells = vi
+    .fn<() => Promise<LocalShellView[]>>()
+    .mockReturnValueOnce(before.promise)
+    .mockReturnValueOnce(after.promise);
+  const { preflight, found, none, shell, open, lists } = await newTab({
+    ...fakeSessions,
+    localShells,
+  });
+  vi.spyOn(preflight, "get").mockResolvedValue(none);
+  const scan = pending<typeof found>();
+  vi.spyOn(preflight, "run").mockReturnValue(scan.promise);
+  try {
+    const menu = await open();
+    await expect.poll(() => localShells.mock.calls.length).toBe(1);
+    scan.resolve(found);
+    await expect.poll(() => localShells.mock.calls.length).toBe(2);
+    // An agent shown now would move down when the shells come.
+    await new Promise((drawn) => setTimeout(drawn, 100));
+    expect(menu.getByRole("menuitem", { name: /^Codex/u }).query()).toBeNull();
+    after.resolve([zsh!, nu!]);
+    await lists(menu);
+    const added = menu.getByRole("menuitem", { name: "nu", exact: true });
+    await expect.element(added).toBeVisible();
+    // The answer from before the scan comes late.
+    before.resolve([zsh!]);
+    await new Promise((drawn) => setTimeout(drawn, 100));
+    expect(added.query()).not.toBeNull();
+    expect(localShells).toHaveBeenCalledTimes(2);
+  } finally {
+    shell.dispose();
+  }
+});
+
 it("does not look again for a CLI that a newer scan in Settings no longer found", async () => {
   const { preflight, found, none, shell, open, lists, listsNone } = await newTab();
   const get = vi.spyOn(preflight, "get").mockResolvedValue(found);
@@ -207,7 +265,11 @@ it("does not look again for a CLI that a newer scan in Settings no longer found"
 });
 
 it("reads the saved scan again when one ended while it was read", async () => {
-  const { preflight, found, none, shell, open, lists } = await newTab();
+  const localShells = vi.fn<() => Promise<LocalShellView[]>>().mockResolvedValue([]);
+  const { preflight, found, none, shell, open, lists } = await newTab({
+    ...fakeSessions,
+    localShells,
+  });
   const get = vi.spyOn(preflight, "get").mockResolvedValue(none);
   const scan = pending<typeof found>();
   const run = vi.spyOn(preflight, "run").mockReturnValue(scan.promise);
@@ -224,6 +286,8 @@ it("reads the saved scan again when one ended while it was read", async () => {
     old.resolve(none);
     await lists(menu);
     expect(run).toHaveBeenCalledTimes(1);
+    // Once for each menu, and again after the scan.
+    expect(localShells).toHaveBeenCalledTimes(3);
   } finally {
     shell.dispose();
   }

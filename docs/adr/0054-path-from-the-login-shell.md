@@ -29,7 +29,8 @@ up with. Any other `PATH` was chosen by someone and stays.
   without `-i`, for 4 seconds, since the files of an interactive shell may wait
   for a terminal or start another program in the shell's place. After that the
   app goes on with the `PATH` it has. A shell that does not answer is ended with
-  its process group.
+  its process group. So is one that still runs a second after its answer, for
+  example in a file for the end of a session.
 - **The answer** is printed by one program, between two marks with 128 random
   bits, so the files may print anything, also text of others such as a message of
   the day. Only `PATH` is read, no other variable.
@@ -50,8 +51,9 @@ The value is kept in memory only. The app's own environment does not change:
 setting a variable while other threads read it is undefined behaviour on Unix.
 
 A saved scan that found no agent CLI may come from a start that did not know the
-`PATH`. So the first New tab of a window scans once more when nothing was found.
-After that it shows what the last scan saved, also when that is nothing.
+`PATH`. So the first New tab of a window scans once more when nothing was found,
+also when a check of a CLI failed. It lists the shells again after that scan.
+Later it shows what the last scan saved, also when that is nothing.
 
 ## Consequences
 
