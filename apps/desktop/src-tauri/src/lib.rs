@@ -1551,6 +1551,7 @@ pub fn run() -> anyhow::Result<()> {
                 let previews = Arc::clone(&webview.state::<Arc<tauminus_app::Previews>>());
                 // First, so an open that is still resolving registers nothing.
                 previews.page_reloaded();
+                webview.state::<lifecycle::LifecycleState>().page_reloaded();
                 webview
                     .state::<files::grants::TransferGrants>()
                     .page_reloaded();

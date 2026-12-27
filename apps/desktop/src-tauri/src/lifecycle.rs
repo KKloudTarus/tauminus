@@ -1165,6 +1165,12 @@ impl LifecycleState {
         }
     }
 
+    /// The main page starts loading again, and its channel goes with it. Until
+    /// the new page registers one, a Quit or a clicked notice waits for it.
+    pub(crate) fn page_reloaded(&self) {
+        *self.events.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
     fn pending_agent(&self) -> std::sync::MutexGuard<'_, Option<AgentKeyView>> {
         self.pending_agent
             .lock()
@@ -3126,6 +3132,52 @@ plugin=org.kde.plasma.digitalclock
         state.set_channel(next);
         assert_eq!(*seen.lock().unwrap(), [opened("three")]);
         assert!(seen_next.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_notice_clicked_while_the_page_reloads_reaches_the_new_page_once() {
+        let key = AgentKeyView {
+            host_id: None,
+            instance: "plain:0123456789abcdef0123456789abcdef".into(),
+            runtime_id: "one".into(),
+        };
+        let state = LifecycleState::default();
+        let (old, seen_old) = capture_channel();
+        state.set_channel(old);
+
+        state.page_reloaded();
+        state.open_agent(key.clone());
+        let (new, seen_new) = capture_channel();
+        state.set_channel(new);
+        let (third, seen_third) = capture_channel();
+        state.set_channel(third);
+
+        assert!(seen_old.lock().unwrap().is_empty());
+        assert_eq!(
+            *seen_new.lock().unwrap(),
+            [LifecycleEvent::AgentNoticeOpened { key }]
+        );
+        assert!(seen_third.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_quit_asked_while_the_page_reloads_asks_the_new_page_once() {
+        let state = LifecycleState::default();
+        let (old, seen_old) = capture_channel();
+        state.set_channel(old);
+
+        state.page_reloaded();
+        assert!(!state.request_quit());
+        assert!(!state.is_quitting());
+        assert!(state.has_pending_quit());
+        let (new, seen_new) = capture_channel();
+        state.set_channel(new);
+        let (third, seen_third) = capture_channel();
+        state.set_channel(third);
+
+        assert!(seen_old.lock().unwrap().is_empty());
+        assert_eq!(*seen_new.lock().unwrap(), [LifecycleEvent::QuitRequested]);
+        assert!(seen_third.lock().unwrap().is_empty());
     }
 
     /// Cmd+Q and the app menu's Quit ask first, from the tray too, and
