@@ -380,7 +380,17 @@ pub enum TaskWorktreeError {
     },
 }
 
-use tauminus_domain::agent_orchestration::request::valid_task_name as task_name;
+/// Task names are single Git branch and directory components.
+fn task_name(name: &str) -> bool {
+    name.len() <= 64
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
 
 fn location(root: &HostPath, name: &str) -> Option<HostPath> {
     let repo = root.file_name()?;
@@ -2088,6 +2098,22 @@ mod tests {
     use super::*;
 
     use tauminus_domain::OsFamily;
+
+    /// The name becomes a branch and a folder beside the project.
+    #[test]
+    fn a_task_name_is_one_plain_word() {
+        let longest = "a".repeat(64);
+        for name in ["fix-login", "7_days", "A", &longest] {
+            assert!(task_name(name), "{name:?}");
+        }
+        let too_long = "a".repeat(65);
+        for name in [
+            "", "-force", "_x", "../task", "a/b", "a\\b", "a.b", "a b", "a\n", "a\0", "ß",
+            &too_long,
+        ] {
+            assert!(!task_name(name), "{name:?}");
+        }
+    }
 
     #[cfg(unix)]
     #[test]

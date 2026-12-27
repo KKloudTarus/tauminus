@@ -3,7 +3,7 @@
 
 //! The install of the guard helper on a host (ADR 0045, ADR 0043; spec 25.7).
 //!
-//! The helper runs the agent status hook, the journal and supervised Codex.
+//! The helper keeps terminals running without the app (ADR 0053).
 //! [`HelperInstaller`] reports what the host has (`status`) and, only on the
 //! user's yes, uploads the helper over SFTP (`install`).
 //!
@@ -118,7 +118,7 @@ impl Unavailable {
         match self {
             Self::NoLink => "The host is not connected.".to_owned(),
             Self::WindowsHost => {
-                "The Windows helper supports supervised Codex on this computer only."
+                "Terminals on a Windows host cannot be kept running yet."
                     .to_owned()
             }
             Self::UnsupportedTarget => {

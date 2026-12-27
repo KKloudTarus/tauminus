@@ -181,6 +181,8 @@ pub(super) async fn binding(
     found: &FoundAgent,
 ) -> Option<Binding> {
     let target = target(inventory, found)?;
+    // A script can need a `node` that only the user's shell finds.
+    tauminus_app::search_path::settled().await;
     let (entry, file) = (found.executable.clone(), target.clone());
     let program =
         tauri::async_runtime::spawn_blocking(move || program::resolve(cli, &entry, &file))
@@ -436,28 +438,29 @@ pub(crate) async fn agent_set_host_mode(
     }
     policy.enabled = enabled;
     policy.revision = policy.revision.checked_add(1).ok_or_else(stale)?;
-    // Revocation must work even while the inventory is unavailable.
-    let result = match view(&preflight, &policy).await {
-        Ok(value) => value,
-        Err(_) if !enabled => YoloPolicyView {
-            revision: policy.revision,
-            enabled,
-            selected: policy.selected.iter().map(|item| item.0.clone()).collect(),
-            available: Vec::new(),
-            excluded: Vec::new(),
-        },
-        Err(error) => return Err(error),
+    let text = serde_json::to_string(&policy).map_err(|error| failed(&error))?;
+    let save = async {
+        let saved = store.swap_setting(KEY.into(), before, text).await;
+        if saved.map_err(|error| failed(&error))? {
+            Ok(())
+        } else {
+            Err(stale())
+        }
     };
-    if !store
-        .swap_setting(
-            KEY.into(),
-            before,
-            serde_json::to_string(&policy).map_err(|error| failed(&error))?,
-        )
-        .await
-        .map_err(|error| failed(&error))?
-    {
-        return Err(stale());
+    if enabled {
+        let result = view(&preflight, &policy).await?;
+        save.await?;
+        return Ok(result);
     }
-    Ok(result)
+    // Revocation must work even while the inventory is unavailable, and does
+    // not wait for what the view waits for.
+    save.await?;
+    let bare = || YoloPolicyView {
+        revision: policy.revision,
+        enabled,
+        selected: policy.selected.iter().map(|item| item.0.clone()).collect(),
+        available: Vec::new(),
+        excluded: Vec::new(),
+    };
+    Ok(view(&preflight, &policy).await.unwrap_or_else(|_| bare()))
 }

@@ -20,6 +20,11 @@
 //! closing) the task drops every wait and ends; a read still running is
 //! left to finish and its result is ignored.
 //!
+//! What found no room in the evidence queue waits beside it. The task takes both
+//! together, and also before it applies a read, so a read never decides on less
+//! than what had come by then. A resync goes first, and older evidence of its
+//! pane is then passed over.
+//!
 //! Times are milliseconds since the task started, as the tracker takes
 //! them; evidence keeps the time the session path saw it.
 //!
@@ -33,8 +38,7 @@
 //! [`Feed`]: super::feed::Feed
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tauminus_domain::SessionId;
@@ -47,7 +51,8 @@ use super::ObservationHub;
 use super::engine::{Action, Evidence, Probe, RunTracker};
 use super::feed::{FeedQueues, Lifecycle, Observed};
 use crate::ports::{
-    ExitWatch, ForegroundProbe, ForegroundRead, ProcessIdentity, ReadFailure, RunGeneration,
+    ExitWatch, ExitWatchError, ForegroundProbe, ForegroundRead, ProcessIdentity, ReadFailure,
+    RunGeneration, WaitEnd,
 };
 
 /// The producer's task for one backend. [`run`](Self::run) it on the
@@ -65,6 +70,16 @@ pub struct Driver {
     exits: Arc<Notify>,
     /// The last status report's number.
     reports: u64,
+    /// How far each tracked pane's items were taken.
+    taken: HashMap<SessionId, Taken>,
+}
+
+/// The numbers of a pane's last resync and last status report. Older items of
+/// that kind count no more.
+#[derive(Debug, Default)]
+struct Taken {
+    resync: u64,
+    report: u64,
 }
 
 /// The run a status report seen at `at` belongs to: the pane's bound run,
@@ -88,11 +103,11 @@ impl std::fmt::Debug for Driver {
     }
 }
 
-/// A registered exit wait and the flag its callback sets.
+/// A registered exit wait and what its callback said.
 struct Watch {
     generation: RunGeneration,
     process: ProcessIdentity,
-    fired: Arc<AtomicBool>,
+    ended: Arc<OnceLock<WaitEnd>>,
     /// Dropping it unregisters the wait.
     _wait: Box<dyn ExitWatch>,
 }
@@ -120,6 +135,7 @@ impl Driver {
             watches: HashMap::new(),
             exits: Arc::new(Notify::new()),
             reports: 0,
+            taken: HashMap::new(),
         }
     }
 
@@ -163,8 +179,9 @@ impl Driver {
                 () = &mut timer, if due.is_some() => {
                     reading = self.issue();
                 }
+                () = self.queues.updates.come() => self.catch_up(None),
                 item = self.queues.evidence.recv(), if evidence_open => match item {
-                    Some(item) => self.observed(item),
+                    Some(item) => self.catch_up(Some(item)),
                     None => evidence_open = false,
                 },
             }
@@ -193,13 +210,16 @@ impl Driver {
                 generation,
                 at,
             } => {
+                self.taken.insert(session, Taken::default());
                 self.tracker.track(session, root, generation);
-                // A new local session starts with every mode off.
+                // A new local session starts with every mode off. The picture of
+                // a kept one says which are on, and comes as evidence.
                 let at = self.ms(at);
                 self.tracker
                     .evidence(session, Evidence::Attach { interactive: false }, at);
             }
             Lifecycle::Ended { session } => {
+                self.taken.remove(&session);
                 let actions = self.tracker.forget(session);
                 self.perform(actions);
                 // The wait is gone first; the claim, whatever it was, goes.
@@ -208,23 +228,67 @@ impl Driver {
         }
     }
 
+    /// Takes everything there is by now: `first`, which is off the evidence
+    /// queue already, the rest of the queue, and what waits beside it.
+    fn catch_up(&mut self, first: Option<Observed>) {
+        // Counted before the updates are taken: a resync that came before one
+        // of these items is among them then.
+        let queued = self.queues.evidence.len();
+        let mut updates = self.queues.updates.take();
+        // A pane's claim was sent before anything else of it.
+        while let Ok(item) = self.queues.lifecycle.try_recv() {
+            self.lifecycle(item);
+        }
+        for resync in updates.iter_mut().filter_map(|pane| pane.resync.take()) {
+            self.observed(resync);
+        }
+        if let Some(item) = first {
+            self.observed(item);
+        }
+        for _ in 0..queued {
+            let Ok(item) = self.queues.evidence.try_recv() else {
+                break;
+            };
+            self.observed(item);
+        }
+        for report in updates.into_iter().filter_map(|pane| pane.report) {
+            self.observed(report);
+        }
+    }
+
     fn observed(&mut self, item: Observed) {
+        let (Observed::Evidence { session, .. }
+        | Observed::Resync { session, .. }
+        | Observed::Status { session, .. }) = item;
+        // The session may have ended.
+        let Some(taken) = self.taken.get_mut(&session) else {
+            return;
+        };
         match item {
+            // A resync stands for it.
+            Observed::Evidence { number, .. } if number < taken.resync => {}
+            // A newer one, which had waited, went before it.
+            Observed::Status { number, .. } if number < taken.report => {}
             Observed::Evidence {
                 session,
                 evidence,
                 at,
+                ..
             } => {
                 let at = self.ms(at);
                 self.tracker.evidence(session, evidence, at);
             }
             Observed::Resync {
                 session,
+                number,
                 interactive,
+                prompted,
                 at,
             } => {
+                taken.resync = number;
                 // A bound run is checked by a read, as at attach: the same
-                // process keeps it, the prompt or another process ends it.
+                // process keeps it, and another agent ends it. Any other
+                // program makes it stale, if the shell was at its prompt since.
                 // Without one, what was lost may have left the tracker's
                 // own state wrong, so it starts over.
                 if self.tracker.bound(session).is_none() {
@@ -234,15 +298,21 @@ impl Driver {
                     };
                     self.perform(actions);
                 }
+                if let Some(prompted) = prompted {
+                    let prompted = self.ms(prompted);
+                    self.tracker.came_back(session, prompted);
+                }
                 let at = self.ms(at);
                 self.tracker
                     .evidence(session, Evidence::Attach { interactive }, at);
             }
             Observed::Status {
                 session,
+                number,
                 report,
                 at,
             } => {
+                taken.report = number;
                 let at = self.ms(at);
                 let Some((generation, process)) = report_target(self.tracker.bound(session), at)
                 else {
@@ -276,6 +346,7 @@ impl Driver {
     /// Applies a batch's reads in one hub batch. A read that did not come
     /// back (the thread panicked, or the adapter returned too few) failed.
     fn applied(&mut self, probes: Vec<Probe>, reads: Option<Vec<ForegroundRead>>) {
+        self.catch_up(None);
         let now = self.now();
         let mut reads = reads.unwrap_or_default().into_iter();
         let actions = {
@@ -294,15 +365,15 @@ impl Driver {
         self.perform(actions);
     }
 
-    /// Takes every wait whose process exited and applies the exits.
+    /// Takes every wait that ended and applies the exits. A lost wait goes
+    /// the way of one that could not be registered.
     fn collect_exits(&mut self) {
-        let fired: Vec<SessionId> = self
+        let ended: Vec<(SessionId, WaitEnd)> = self
             .watches
             .iter()
-            .filter(|(_, watch)| watch.fired.load(Ordering::Acquire))
-            .map(|(session, _)| *session)
+            .filter_map(|(session, watch)| Some((*session, *watch.ended.get()?)))
             .collect();
-        for session in fired {
+        for (session, end) in ended {
             let Some(watch) = self.watches.remove(&session) else {
                 continue;
             };
@@ -311,12 +382,18 @@ impl Driver {
                 process,
                 ..
             } = watch;
-            // The wait fired: dropping it returns at once.
+            // The wait is over: dropping it returns at once.
             drop(watch);
+            let now = self.now();
             let actions = {
                 let tracker = &mut self.tracker;
-                self.hub
-                    .batch(|batch| tracker.exited(batch, session, generation, process))
+                self.hub.batch(|batch| match end {
+                    WaitEnd::Exited => tracker.exited(batch, session, generation, process),
+                    WaitEnd::Lost => {
+                        let error = ExitWatchError::Failed(ReadFailure::Identity);
+                        tracker.watch_failed(batch, session, generation, process, error, now)
+                    }
+                })
             };
             self.perform(actions);
         }
@@ -337,12 +414,12 @@ impl Driver {
                     process,
                 } => {
                     self.watches.remove(&session);
-                    let fired = Arc::new(AtomicBool::new(false));
+                    let ended = Arc::new(OnceLock::new());
                     let callback = {
-                        let fired = Arc::clone(&fired);
+                        let ended = Arc::clone(&ended);
                         let exits = Arc::clone(&self.exits);
-                        Box::new(move || {
-                            fired.store(true, Ordering::Release);
+                        Box::new(move |end| {
+                            let _ = ended.set(end);
                             exits.notify_one();
                         })
                     };
@@ -353,7 +430,7 @@ impl Driver {
                                 Watch {
                                     generation,
                                     process,
-                                    fired,
+                                    ended,
                                     _wait: wait,
                                 },
                             );

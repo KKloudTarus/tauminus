@@ -906,6 +906,7 @@ impl Projects {
         // call keeps what it got: a branch that does not come leaves the
         // confirmed root, and a root that does not come leaves nothing to
         // show (the branch of an unknown repository is no use).
+        crate::search_path::ready(host).await;
         let deadline = tokio::time::Instant::now() + GIT_TIMEOUT;
         let (root, branch) = tokio::join!(
             tokio::time::timeout_at(

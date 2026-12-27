@@ -35,9 +35,9 @@ export class TerminalFindPage {
     return this.bar.getByRole("button", { name, exact: true });
   }
 
-  /** Opens the bar with its shortcut: Cmd+F on macOS, Ctrl+Shift+F elsewhere. */
+  /** Opens the bar with its shortcut. */
   async open(): Promise<void> {
-    await this.page.keyboard.press(process.platform === "darwin" ? "Meta+F" : "Control+Shift+F");
+    await this.page.keyboard.press("Control+Shift+F");
   }
 }
 

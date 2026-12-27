@@ -68,19 +68,20 @@ export function KeptTerminalsSection({
   };
 
   if (!view || view.kept.length === 0) return null;
+  const updatable = view.kept.some((one) => one.updatable);
   return (
     <section className="tm-set-upd-section" aria-label="Running terminals">
       <div className="tm-set-subhead">
         <h3 className="tm-set-gh">Running terminals</h3>
-        {view.kept.some((one) => one.older) && (
+        {updatable && (
           <Button size="sm" busy={busy} disabled={busy} onClick={() => void update()}>
             {busy ? "Updating…" : "Update terminals"}
           </Button>
         )}
       </div>
       <p className="tm-set-note">
-        They keep running while Tauminus is closed or updated. Updating them does not stop their
-        programs.
+        They keep running while Tauminus is closed or updated.
+        {updatable && " Updating them does not stop their programs."}
       </p>
       <div className="tm-deps">
         {view.kept.map((one) => (
@@ -89,18 +90,28 @@ export function KeptTerminalsSection({
               <strong>{count(one.terminals)}</strong>
               <output
                 className="tm-dep-state"
-                data-state={one.older ? "updateAvailable" : "upToDate"}
+                data-state={
+                  one.updatable ? "updateAvailable" : one.older ? "keptUntilClosed" : "upToDate"
+                }
               >
-                {one.older ? (
+                {one.updatable ? (
                   <UpdateAvailable aria-hidden="true" />
                 ) : (
                   <CheckCircle aria-hidden="true" />
                 )}
-                {one.older ? "Update available" : "Up to date"}
+                {one.updatable
+                  ? "Update available"
+                  : one.older
+                    ? "Kept until closed"
+                    : "Up to date"}
               </output>
               <span className="tm-dep-meta">
                 Helper {one.version}
-                {one.older ? `, available ${view.current}` : ""}
+                {one.updatable
+                  ? `, available ${view.current}`
+                  : one.older
+                    ? `, new terminals use ${view.current}`
+                    : ""}
               </span>
             </div>
           </div>

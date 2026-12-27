@@ -135,7 +135,7 @@ it("explains the local Windows helper and refuses installation on a saved host",
     offer: null,
     remove: null,
   });
-  expect(WINDOWS_REASON).toContain("on this computer only");
+  expect(WINDOWS_REASON).toContain("Windows host");
   const result = await guard.installHelper({
     hostId: "pc",
     digest: "0".repeat(64),

@@ -1,18 +1,18 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The production locator and journal source of the saved hosts, over the fake
+//! The production locator of the saved hosts, over the fake
 //! connection of `helper_host`: a host with a helper in its place, with none,
 //! and with one that is not this app's.
 
 use std::sync::Arc;
 
 use tauminus_domain::HostRef;
-use tauminus_domain::agent_journal::{HELPER_PROTOCOL, HELPER_VERSION, Position};
+use tauminus_domain::agent_helper::{HELPER_PROTOCOL, HELPER_VERSION};
 
 use super::*;
 use crate::helper_host::{HelperHosts, helper_hosts};
-use crate::ports::{AgentEventSource, EntryKind, HelperLocator, TerminalEvent};
+use crate::ports::{EntryKind, HelperLocator};
 
 fn reference(hosts: &HelperHosts) -> HostRef {
     HostRef::Saved(hosts.id.clone())
@@ -251,29 +251,17 @@ async fn a_folder_on_the_way_that_others_could_change_leaves_no_helper() {
 }
 
 /// A file replaced by one of the same size and mode, only with another
-/// modification time, is not the file that was verified: it is not run, and the
-/// verdict is forgotten. A file with no modification time is verified by its
+/// modification time, is not the file that was verified: once the verdict is
+/// looked at again, the new file is verified as a whole. A file with no modification time is verified by its
 /// `version` run each time, since no kept verdict could tell it apart.
-#[tokio::test]
-async fn a_replaced_file_with_the_same_size_and_mode_is_not_run() {
+#[tokio::test(start_paused = true)]
+async fn a_replaced_file_with_the_same_size_and_mode_is_verified_again() {
     let hosts = helper_hosts("web").await;
     hosts.host.install_helper();
     let host = reference(&hosts);
     assert!(HelperLocator::path(&*hosts.hosts, &host).await.is_some());
     hosts.host.change_file(|m| m.mtime = m.mtime.map(|t| t + 1));
-    let _feed = hosts.host.next_journal();
-    let replaced = AgentEventSource::open(&*hosts.hosts, &host, None).await;
-    assert!(
-        matches!(replaced, Err(EventSourceError::Refused(_))),
-        "{:?}",
-        replaced.err()
-    );
-    assert!(
-        hosts.host.record(|s| s.journals.is_empty()),
-        "it was not run"
-    );
-    // Looked at again, it is a helper of this version: the new file is verified
-    // as a whole, with its own modification time.
+    tokio::time::advance(RECHECK_AFTER + Duration::from_secs(1)).await;
     assert_eq!(
         HelperLocator::path(&*hosts.hosts, &host).await,
         Some(hosts.host.helper_path())
@@ -479,9 +467,6 @@ async fn a_home_that_is_not_a_plain_path_has_no_helper() {
             Located::Inconclusive,
             "{home}"
         );
-        let none = AgentEventSource::open(&*hosts.hosts, &reference(&hosts), None).await;
-        assert!(matches!(none, Err(EventSourceError::Refused(_))), "{home}");
-        assert!(hosts.host.record(|s| s.journals.is_empty()), "{home}");
     }
 }
 
@@ -544,145 +529,6 @@ async fn a_host_with_no_helper_is_probed_at_growing_intervals_up_to_ten_minutes(
     assert_eq!(
         HelperLocator::path(&*hosts.hosts, &host).await,
         Some(hosts.host.helper_path())
-    );
-}
-
-/// The journal is streamed from the verified helper with the stored position,
-/// one stream per host, and it stops the helper when it is dropped.
-#[tokio::test]
-async fn the_journal_is_streamed_from_the_verified_helper_with_the_stored_position() {
-    let hosts = helper_hosts("web").await;
-    hosts.host.install_helper();
-    let host = reference(&hosts);
-    let path = hosts.host.helper_path();
-    let feed = hosts.host.next_journal();
-    let mut stream = AgentEventSource::open(&*hosts.hosts, &host, None)
-        .await
-        .unwrap();
-    feed.send(TerminalEvent::Output(
-        b"{\"start\":\"continue\"}\n".to_vec(),
-    ))
-    .await
-    .unwrap();
-    assert_eq!(
-        stream.next().await.unwrap().as_deref(),
-        Some(&b"{\"start\":\"continue\"}\n"[..])
-    );
-    // One stream per host: another open is refused while this one lives.
-    let again = AgentEventSource::open(&*hosts.hosts, &host, None).await;
-    assert!(
-        matches!(again, Err(EventSourceError::Busy)),
-        "{:?}",
-        again.err()
-    );
-    // It ends with the link or the helper, and a reader asks again.
-    feed.send(TerminalEvent::Lost).await.unwrap();
-    assert!(stream.next().await.unwrap().is_none());
-    drop(stream);
-    assert_eq!(
-        hosts.host.record(|s| s.terminated),
-        1,
-        "the helper was asked to stop"
-    );
-
-    // From the position the reader stored.
-    let feed = hosts.host.next_journal();
-    let mut stream = AgentEventSource::open(
-        &*hosts.hosts,
-        &host,
-        Some(Position {
-            generation: 3,
-            offset: 99,
-        }),
-    )
-    .await
-    .unwrap();
-    feed.send(TerminalEvent::Exited { code: Some(2) })
-        .await
-        .unwrap();
-    assert!(matches!(
-        stream.next().await,
-        Err(EventSourceError::Failed(_))
-    ));
-    let commands = hosts.host.record(|s| s.journals.clone());
-    assert_eq!(commands.len(), 2);
-    assert!(commands[0].contains(&path) && commands[0].contains("journal"));
-    assert!(!commands[0].contains("--generation"), "{}", commands[0]);
-    assert!(
-        commands[1].contains("'--generation' '3' '--offset' '99'"),
-        "{}",
-        commands[1]
-    );
-    // Only the verified path was ever run.
-    for command in hosts
-        .host
-        .record(|s| s.execs.clone())
-        .into_iter()
-        .chain(commands)
-    {
-        if command.contains("'version'") || command.contains("'journal'") {
-            assert!(command.contains(&path), "{command}");
-        }
-    }
-}
-
-/// No stream without a verified helper: the answer says why, nothing is opened,
-/// and a file that changed since it was verified is not run.
-#[tokio::test]
-async fn no_journal_is_opened_without_a_verified_helper_or_after_it_changed() {
-    let hosts = helper_hosts("web").await;
-    let host = reference(&hosts);
-    let none = AgentEventSource::open(&*hosts.hosts, &host, None).await;
-    assert!(
-        matches!(none, Err(EventSourceError::Refused(_))),
-        "{:?}",
-        none.err()
-    );
-    assert!(hosts.host.record(|s| s.journals.is_empty()));
-
-    let hosts = helper_hosts("web").await;
-    hosts.host.install_helper();
-    let host = reference(&hosts);
-    assert!(HelperLocator::path(&*hosts.hosts, &host).await.is_some());
-    // The file is made group-writable after it was verified.
-    hosts.host.change_file(|m| m.mode = Some(0o775));
-    let _feed = hosts.host.next_journal();
-    let changed = AgentEventSource::open(&*hosts.hosts, &host, None).await;
-    assert!(
-        matches!(changed, Err(EventSourceError::Refused(_))),
-        "{:?}",
-        changed.err()
-    );
-    assert!(
-        hosts.host.record(|s| s.journals.is_empty()),
-        "it was not run"
-    );
-    // The verdict was forgotten: the next ask looks again and finds it unfit.
-    assert_eq!(HelperLocator::path(&*hosts.hosts, &host).await, None);
-}
-
-/// The stream ends when the host is disabled, and an open for a host that is
-/// not connected is refused as such.
-#[tokio::test]
-async fn the_journal_stream_ends_when_the_host_is_disabled() {
-    let hosts = helper_hosts("web").await;
-    hosts.host.install_helper();
-    let host = reference(&hosts);
-    let _feed = hosts.host.next_journal();
-    let mut stream = AgentEventSource::open(&*hosts.hosts, &host, None)
-        .await
-        .unwrap();
-    hosts.hosts.connections.set_disabled(&hosts.id, true);
-    assert!(matches!(
-        stream.next().await,
-        Err(EventSourceError::Failed(_))
-    ));
-    drop(stream);
-    let refused = AgentEventSource::open(&*hosts.hosts, &host, None).await;
-    assert!(
-        matches!(refused, Err(EventSourceError::NotConnected)),
-        "{:?}",
-        refused.err()
     );
 }
 

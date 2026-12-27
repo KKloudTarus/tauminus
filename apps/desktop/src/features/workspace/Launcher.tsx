@@ -20,7 +20,7 @@ import { Spinner } from "@/design/Button.tsx";
 import { AgentIcon, ShellIcon } from "@/design/BrandMark.tsx";
 import { uniqueKeys } from "@/design/cx.ts";
 import { Menu, type MenuEntry, type MenuItem } from "@/design/Menu.tsx";
-import type { InventoryView, LocalShellView } from "@/ipc/index.ts";
+import type { InventoryView, LocalShellView, PreflightClient } from "@/ipc/index.ts";
 
 /** Why an unchecked agent cannot launch. */
 export const NO_AGENTS = "Agent inventory has not been checked";
@@ -103,9 +103,44 @@ export function commandName(path: string): string {
   return (path.split(/[\\/]/u).pop() ?? path).replace(/\.(exe|cmd|bat|ps1)$/iu, "");
 }
 
-/** Whether an inventory has looked for any agent CLI yet. */
-function checkedAgents(inventory: InventoryView): boolean {
-  return agentTools.some(([group]) => inventory.probes.some((probe) => probe.group === group));
+/** The scan that New tab started in this window, while it runs. */
+const scans = new WeakMap<PreflightClient, Promise<InventoryView>>();
+/** Where New tab needs no scan of its own: one ended well, or CLIs were saved. */
+const scanned = new WeakSet<PreflightClient>();
+
+/** The agent CLIs of a place, and whether a scan for them has ended since they were asked for. */
+type Agents = { value: InventoryView; scanned: boolean };
+
+/**
+ * The agent CLIs of This computer. New tab looks for them itself when the first
+ * saved scan it reads found none, once per window: that scan can be from before an install, or from
+ * a start that did not know the user's `PATH`, or its checks ran out of time.
+ */
+async function localAgents(preflight: PreflightClient): Promise<Agents> {
+  const over = scanned.has(preflight);
+  const during = scans.has(preflight);
+  const saved = await preflight.get(null);
+  const known = saved.probes.some(
+    (probe) => probe.status === "found" && agentTools.some(([group]) => probe.group === group),
+  );
+  if (known) scanned.add(preflight);
+  // Found while a scan ran: it has saved them.
+  if (known || over) return { value: saved, scanned: during };
+  // Another menu's scan ended since: `saved` can be from before it.
+  if (scanned.has(preflight)) return { value: await preflight.get(null), scanned: true };
+  let scan = scans.get(preflight);
+  if (!scan) {
+    scan = preflight.run(null);
+    scans.set(preflight, scan);
+    void scan
+      .then(
+        () => scanned.add(preflight),
+        // The next menu tries again.
+        () => undefined,
+      )
+      .finally(() => scans.delete(preflight));
+  }
+  return { value: await scan, scanned: true };
 }
 
 export function agentRows(
@@ -195,37 +230,47 @@ export function Launcher({
     host: string | null;
     value: InventoryView | null;
   }>();
+  const [shells, setShells] = useState<LocalShellView[]>([]);
   useEffect(() => {
     let active = true;
     const preflight = shell.preflight;
-    void preflight
-      ?.get(hostId)
-      // This computer is checked on the first New tab, so its agents list at
-      // once; a saved host is checked only when the user asks (it signs in).
-      .then((value) => (hostId === null && !checkedAgents(value) ? preflight.run(null) : value))
-      .then(
-        (value) => {
-          if (active) setInventory({ host: hostId, value });
-        },
-        () => {
-          if (active) setInventory({ host: hostId, value: null });
-        },
-      );
+    // This computer is checked on the first New tab, so its agents list at
+    // once; a saved host is checked only when the user asks (it signs in).
+    const loaded: Promise<Agents> | undefined =
+      hostId === null
+        ? preflight && localAgents(preflight)
+        : preflight?.get(hostId).then((value) => ({ value, scanned: false }));
+    let refreshed = false;
+    if (hostId === null) {
+      void shell.hostActions.localShells().then((found) => {
+        // This answer can be from before the scan.
+        if (active && !refreshed) setShells(found);
+      });
+    }
+    const load = async () => {
+      if (!loaded) return;
+      const { value, scanned: ended } = await loaded;
+      if (!active) return;
+      // The scan also found the shells that a start without the user's `PATH`
+      // missed. Both are shown at once, so no agent moves under the pointer.
+      const found = ended ? await shell.hostActions.localShells() : [];
+      if (!active) return;
+      if (found.length > 0) {
+        refreshed = true;
+        setShells(found);
+      }
+      setInventory({ host: hostId, value });
+    };
+    void load().then(
+      () => undefined,
+      () => {
+        if (active) setInventory({ host: hostId, value: null });
+      },
+    );
     return () => {
       active = false;
     };
   }, [shell, hostId]);
-  const [shells, setShells] = useState<LocalShellView[]>([]);
-  useEffect(() => {
-    if (hostId !== null) return undefined;
-    let current = true;
-    void shell.hostActions.localShells().then((found) => {
-      if (current) setShells(found);
-    });
-    return () => {
-      current = false;
-    };
-  }, [hostId, shell]);
 
   const currentInventory = inventory?.host === hostId ? inventory.value : undefined;
   const pendingAgent: MenuItem =

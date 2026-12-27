@@ -1,10 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use tauminus_domain::hold::{Profile, WINDOW};
+use tauminus_domain::hold::Profile;
+#[cfg(unix)]
+use tauminus_domain::hold::WINDOW;
 
 use super::super::place::{self, boot};
-use super::super::testing::{User, size};
+#[cfg(unix)]
+use super::super::testing::User;
+use super::super::testing::size;
 use super::*;
 use crate::testdir::TestDir;
 
@@ -64,8 +68,8 @@ fn holder(dir: &TestDir) -> Holder {
     }
 }
 
-fn client(since: Instant, stage: Stage) -> (Client, UnixStream) {
-    let (stream, other) = UnixStream::pair().unwrap();
+fn client(since: Instant, stage: Stage) -> (Client, Stream) {
+    let (stream, other) = os::pair().unwrap();
     stream.set_nonblocking(true).unwrap();
     let client = Client {
         stream,
@@ -153,6 +157,7 @@ fn a_device_queues_only_so_much_and_takes_nothing_from_another() {
 
 /// What a holder writes down for the next release, with something in all of
 /// its parts. `full_screen`: a program shows its own screen over the shell's.
+#[cfg(unix)]
 fn written_down(full_screen: bool) -> Vec<u8> {
     let mut output = Output::new(size(20, 8), Profile::default(), 1024 * 1024);
     let mut push = |text: &str| {
@@ -207,6 +212,7 @@ fn written_down(full_screen: bool) -> Vec<u8> {
 }
 
 /// Checks that this release can go on from `whole`.
+#[cfg(unix)]
 fn goes_on(whole: &[u8], full_screen: bool) {
     try_load(whole).unwrap();
     let mut parts = Parts::decode(whole).unwrap();
@@ -274,6 +280,7 @@ fn goes_on(whole: &[u8], full_screen: bool) {
 /// one. The file was written by 0.0.7 and is never written again: when this
 /// fails, users lose their screens in an update. A release that writes
 /// something new gets a file of its own beside it.
+#[cfg(unix)]
 #[test]
 fn what_0_0_7_wrote_down_can_be_read() {
     let shell = include_bytes!("../../../tests/fixtures/session-0.0.7.state");
@@ -282,6 +289,7 @@ fn what_0_0_7_wrote_down_can_be_read() {
     goes_on(full, true);
 }
 
+#[cfg(unix)]
 #[test]
 fn what_this_release_writes_down_can_be_read() {
     let full = written_down(true);

@@ -23,12 +23,16 @@
 //!
 //! What it finds goes out as [`Observed`] items on one bounded queue
 //! ([`EVIDENCE_QUEUE`]), with `try_send`: the pump and the writers never
-//! wait for the observer. A full queue loses the item and every later one
-//! until a [`Observed::Resync`] fits, which tells the observer to drop the
-//! pane's evidence and start again from the modes the output set, so no
-//! window opens on half the evidence. Claims and session ends go on a
-//! queue of their own that is never full: one item at each end of a
-//! session, so it holds at most two per session alive.
+//! wait for the observer. What finds no room there goes beside the queue, in
+//! [`Updates`], and wakes the observer, so nothing depends on the pane having
+//! more to say. Lost evidence becomes a [`Observed::Resync`], which tells the
+//! observer to drop the pane's evidence, also what is still queued, and to
+//! start again from the modes the output set, so no window opens on half the
+//! evidence. It also says when the shell last came back to its prompt: a run
+//! that no read has found since may have been stopped there. A pane has one
+//! resync and one status report there at most, the latest. Claims and session
+//! ends go on a queue of their own that is never full: one item at each end of
+//! a session, so it holds at most two per session alive.
 //!
 //! Each line a write ends outside a bracketed paste is one submit, a CRLF
 //! once, up to [`MAX_SUBMITS`] for one write. A prompt return is sent once per return:
@@ -57,11 +61,27 @@
 //! switches a mode on again while it is on, as a TUI redrawing does, gives
 //! none. The set is cleared at each command start and prompt return, so a
 //! shell without marks that a CLI left a mode on in gives the next CLI no
-//! edge for that mode. A resync reports this set, never the shell's own
-//! modes.
+//! edge for that mode. A resync for lost evidence reports this set, never the
+//! shell's own modes.
 //!
-//! A lost item is made up for by the next item the session has: a pane
-//! whose only evidence was lost waits for its next line, mark or switch.
+//! A line outdates the modes that were on before it, since it may start a
+//! program behind the line editor's: the resync for a lost line counts none of
+//! them. Not where the shell's `C` says that a command runs: the line is that
+//! command's input, and part of the resync. (A shell started by hand inside the
+//! marked one is such a command too.)
+//!
+//! A session its holder kept (ADR 0053) is painted when the app comes back,
+//! or after it missed output. The picture is no new output, but it has the
+//! alternate screen and bracketed paste where they are on, and they replace
+//! what the feed knew ([`PaneFeed::repaint`]). That is a resync too, and never
+//! needs room in the queue. A picture seldom has marks to say whether the shell
+//! is at its prompt. Without any, a mode in it counts as the running command's:
+//! a line editor's own binds nothing, because the tracker's reads find the
+//! shell in front, and a line typed after the picture outdates it. One typed
+//! before the picture is whole may start a program behind the modes it shows,
+//! so then they count for nothing. That holds for every line since the last
+//! picture: one sent while the connection to the holder was gone reaches the
+//! shell only after the picture was taken.
 //!
 //! The scanning runs on the session's pump, as the outputs tap's does: it
 //! reads each byte once, and copying the output to another task would cost
@@ -74,12 +94,12 @@ use tauminus_domain::interactive_modes::{ModeScanner, Modes, Switch};
 use tauminus_domain::osc_status::{OscScanner, OscSignal, StatusReport};
 use tauminus_domain::shell_marks::{Mark, MarkScanner, ScanEvent};
 use tauminus_domain::{HostRef, SessionId, SessionKind, SessionMeta};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 
 use super::engine::Evidence;
 use super::{DetectorClaim, ObservationHub, PaneAttach};
-use crate::ports::{ConnectionInstance, PaneBinding, ProbeRoot, RunGeneration};
+use crate::ports::{ConnectionInstance, PaneBinding, ProbeRoot, Repaint, RunGeneration};
 
 /// Evidence items queued for the observer, across every session.
 pub const EVIDENCE_QUEUE: usize = 1024;
@@ -88,7 +108,8 @@ pub const EVIDENCE_QUEUE: usize = 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lifecycle {
     /// The observer owns the pane from `generation`. Its session started
-    /// `at`, with every interactive mode off.
+    /// `at`, with every interactive mode off, or its holder kept it and a
+    /// picture of its modes follows.
     Track {
         session: SessionId,
         root: ProbeRoot,
@@ -100,28 +121,91 @@ pub enum Lifecycle {
     Ended { session: SessionId },
 }
 
-/// What a session's output or input showed, for the observer's task.
+/// What a session's output or input showed, for the observer's task. `number`
+/// is the place among the session's items: what comes beside the queue may be
+/// newer than some that are still in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Observed {
     Evidence {
         session: SessionId,
+        number: u64,
         evidence: Evidence,
         at: Instant,
     },
-    /// Evidence for the session was lost to a full queue: drop what the
-    /// pane gathered and start again. `interactive` is whether the running
-    /// command switched a mode on: the shell's own modes never count.
+    /// Evidence for the session was lost to a full queue, or its terminal was
+    /// painted anew: drop what the pane gathered, with all older evidence, and
+    /// start again. `interactive` is whether the running command switched a
+    /// mode on. After a picture with no marks that may be the shell's own.
+    /// `prompted` is when the output last showed the shell back at its prompt,
+    /// which the evidence it stands for may not have said yet.
     Resync {
         session: SessionId,
+        number: u64,
         interactive: bool,
+        prompted: Option<Instant>,
         at: Instant,
     },
     /// An OSC 7501 report of the root record, with no question text.
     Status {
         session: SessionId,
+        number: u64,
         report: StatusReport,
         at: Instant,
     },
+}
+
+/// What waits for the observer beside the queue, which may be full: the panes
+/// that have an [`Update`].
+#[derive(Debug, Default)]
+pub struct Updates {
+    waiting: Mutex<Vec<Arc<Mutex<Update>>>>,
+    come: Notify,
+}
+
+/// The latest resync and the latest status report of one pane.
+#[derive(Debug, Default)]
+pub struct Update {
+    /// It stands for all older evidence, also what is still queued.
+    pub resync: Option<Observed>,
+    /// It is newer than every report in the queue.
+    pub report: Option<Observed>,
+}
+
+impl Updates {
+    /// Returns once something waits.
+    pub async fn come(&self) {
+        self.come.notified().await;
+    }
+
+    /// Everything that waits.
+    pub fn take(&self) -> Vec<Update> {
+        let waiting = std::mem::take(&mut *locked(&self.waiting));
+        waiting
+            .into_iter()
+            .map(|pane| std::mem::take(&mut *locked(&pane)))
+            .collect()
+    }
+
+    /// `item` takes the place of the pane's last one of its kind. A pane that
+    /// waits already is not announced again, so a flood in many panes does not
+    /// make them wait for each other.
+    fn put(&self, pane: &Arc<Mutex<Update>>, item: Observed) {
+        let mut update = locked(pane);
+        let waits = update.resync.is_some() || update.report.is_some();
+        match item {
+            Observed::Status { .. } => update.report = Some(item),
+            Observed::Evidence { .. } | Observed::Resync { .. } => update.resync = Some(item),
+        }
+        drop(update);
+        if !waits {
+            locked(&self.waiting).push(Arc::clone(pane));
+            self.come.notify_one();
+        }
+    }
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The observer task's ends of the queues.
@@ -129,6 +213,7 @@ pub enum Observed {
 pub struct FeedQueues {
     pub lifecycle: mpsc::UnboundedReceiver<Lifecycle>,
     pub evidence: mpsc::Receiver<Observed>,
+    pub updates: Arc<Updates>,
 }
 
 /// Claims local panes as they attach and makes their feeds.
@@ -137,6 +222,7 @@ pub struct Feed {
     hub: Arc<ObservationHub>,
     lifecycle: mpsc::UnboundedSender<Lifecycle>,
     evidence: mpsc::Sender<Observed>,
+    updates: Arc<Updates>,
 }
 
 impl Feed {
@@ -147,15 +233,18 @@ impl Feed {
     pub fn with_capacity(hub: Arc<ObservationHub>, capacity: usize) -> (Self, FeedQueues) {
         let (lifecycle, lifecycle_rx) = mpsc::unbounded_channel();
         let (evidence, evidence_rx) = mpsc::channel(capacity);
+        let updates = Arc::new(Updates::default());
         (
             Self {
                 hub,
                 lifecycle,
                 evidence,
+                updates: Arc::clone(&updates),
             },
             FeedQueues {
                 lifecycle: lifecycle_rx,
                 evidence: evidence_rx,
+                updates,
             },
         )
     }
@@ -195,7 +284,10 @@ impl Feed {
         Some(Arc::new(PaneFeed {
             session,
             evidence: self.evidence.clone(),
+            updates: Arc::clone(&self.updates),
+            update: Arc::default(),
             state: Mutex::new(PaneState::default()),
+            picture: Mutex::new(None),
             paste: Mutex::new(Paste::default()),
         }))
     }
@@ -298,14 +390,14 @@ impl Pending {
 fn mark_evidence(state: &mut PaneState, mark: Mark, batch: &mut Vec<Pending>) {
     match mark {
         Mark::Output => {
-            state.at_prompt = false;
+            state.front = Front::Command;
             state.fresh = Modes::default();
             batch.push(Pending::Evidence(Evidence::CommandStart));
         }
         Mark::Done { .. } | Mark::Prompt { secondary: false } => {
             // `D` and the `A` after it are one return.
-            if !state.at_prompt {
-                state.at_prompt = true;
+            if state.front != Front::Prompt {
+                state.front = Front::Prompt;
                 state.fresh = Modes::default();
                 batch.push(Pending::Evidence(Evidence::PromptReturn));
             }
@@ -320,7 +412,7 @@ fn switch_evidence(state: &mut PaneState, switch: Switch, batch: &mut Vec<Pendin
     let turned_on = state.modes.apply(switch);
     if !switch.on {
         state.fresh.apply(switch);
-    } else if !state.at_prompt {
+    } else if state.front != Front::Prompt {
         // The first time the running command switches it on.
         if state.fresh.apply(switch) {
             batch.push(Pending::Evidence(Evidence::ModeEdge { fresh: true }));
@@ -335,9 +427,37 @@ fn switch_evidence(state: &mut PaneState, switch: Switch, batch: &mut Vec<Pendin
 pub struct PaneFeed {
     session: SessionId,
     evidence: mpsc::Sender<Observed>,
+    updates: Arc<Updates>,
+    /// What this pane has in `updates`.
+    update: Arc<Mutex<Update>>,
     state: Mutex<PaneState>,
+    /// What the picture being painted has shown so far. It takes the place
+    /// of `state` once it is whole.
+    picture: Mutex<Option<PaneState>>,
     /// Kept apart from `state`: input never waits for an output scan.
     paste: Mutex<Paste>,
+}
+
+/// What the output and the input say is in front of the terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Front {
+    /// The shell: no submit or command start since its last prompt return, or
+    /// since the session started. A mode switched on now is the shell's own.
+    Prompt,
+    /// A line was submitted, or a picture says nothing of the prompt. Without
+    /// marks this holds at the later prompts too.
+    Unsaid,
+    /// A command: the shell said that one started, and not yet that it ended.
+    Command,
+}
+
+impl Front {
+    /// A running command reads a line; at the prompt it may start one.
+    fn submitted(&mut self) {
+        if *self == Self::Prompt {
+            *self = Self::Unsaid;
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -350,15 +470,15 @@ struct PaneState {
     /// The modes switched on since the running command started; none at
     /// the prompt.
     fresh: Modes,
-    /// No submit or command start since the last prompt return, or since
-    /// the session started: a mode switched on now is the shell's own.
-    at_prompt: bool,
-    /// An item was lost; a resync goes before the next.
-    lost: bool,
-    /// The latest status report that found no room. It is not evidence
-    /// the tracker counts, so losing it owes no resync: it is sent again
-    /// once there is room, unless a newer one replaced it.
-    held: Option<Observed>,
+    front: Front,
+    /// When the output last brought the shell back to its prompt. A picture
+    /// does not say when, so it changes nothing here.
+    prompted: Option<Instant>,
+    /// A line was submitted since the last picture, or since the session
+    /// attached.
+    typed: bool,
+    /// How many items the session has had.
+    items: u64,
     found_marks: Vec<ScanEvent>,
     found_switches: Vec<(usize, Switch)>,
     found_reports: Vec<(usize, OscSignal)>,
@@ -372,9 +492,10 @@ impl Default for PaneState {
             reports: OscScanner::new(),
             modes: Modes::default(),
             fresh: Modes::default(),
-            at_prompt: true,
-            held: None,
-            lost: false,
+            front: Front::Prompt,
+            prompted: None,
+            typed: false,
+            items: 0,
             found_marks: Vec::new(),
             found_switches: Vec::new(),
             found_reports: Vec::new(),
@@ -387,6 +508,66 @@ impl Default for PaneState {
 const KEPT_CAPACITY: usize = 256;
 
 impl PaneState {
+    /// The next item's place among the session's.
+    fn number(&mut self) -> u64 {
+        self.items += 1;
+        self.items
+    }
+
+    /// Moves the state past `bytes` and says what they show, in output
+    /// order.
+    fn read(&mut self, bytes: &[u8]) -> Vec<Pending> {
+        self.found_marks.clear();
+        self.found_switches.clear();
+        let _ = self.marks.scan(bytes, &mut self.found_marks);
+        self.switches.scan(bytes, &mut self.found_switches);
+        self.reports.scan(bytes, &mut self.found_reports);
+        if self.found_marks.is_empty()
+            && self.found_switches.is_empty()
+            && self.found_reports.is_empty()
+        {
+            return Vec::new();
+        }
+        // In output order: no two of them end at the same byte.
+        let mut found: Vec<(usize, Found)> = Vec::new();
+        found.extend(self.found_marks.iter().filter_map(|event| match *event {
+            ScanEvent::Mark { mark, end, .. } => Some((end, Found::Mark(mark))),
+            // The mode scanner is the one that reads modes: it also knows
+            // the 47 and 1047 forms, C1 CSI, CAN/SUB and RIS.
+            ScanEvent::AltScreen { .. } => None,
+        }));
+        found.extend(
+            self.found_switches
+                .iter()
+                .map(|&(end, switch)| (end, Found::Switch(switch))),
+        );
+        found.extend(
+            self.found_reports
+                .drain(..)
+                .filter_map(|(end, signal)| match signal {
+                    OscSignal::Status(report) if report.id.is_none() => {
+                        Some((end, Found::Report(report)))
+                    }
+                    _ => None,
+                }),
+        );
+        found.sort_by_key(|&(end, _)| end);
+        let mut batch = Vec::new();
+        for (_, item) in found {
+            match item {
+                Found::Mark(mark) => mark_evidence(self, mark, &mut batch),
+                Found::Switch(switch) => switch_evidence(self, switch, &mut batch),
+                Found::Report(mut report) => {
+                    // No text is kept.
+                    report.question = None;
+                    batch.push(Pending::Report(report));
+                }
+            }
+        }
+        self.shrink();
+        batch
+    }
+
     fn shrink(&mut self) {
         self.found_marks.clear();
         self.found_switches.clear();
@@ -402,57 +583,14 @@ impl PaneFeed {
     pub fn output(&self, bytes: &[u8]) {
         let mut state = self.lock();
         let state = &mut *state;
-        // A report held for room goes first: it is older than this chunk.
-        self.flush(state);
-        state.found_marks.clear();
-        state.found_switches.clear();
-        let _ = state.marks.scan(bytes, &mut state.found_marks);
-        state.switches.scan(bytes, &mut state.found_switches);
-        state.reports.scan(bytes, &mut state.found_reports);
-        if state.found_marks.is_empty()
-            && state.found_switches.is_empty()
-            && state.found_reports.is_empty()
-        {
+        let batch = state.read(bytes);
+        if batch.is_empty() {
             return;
         }
         let at = Instant::now();
-        // In output order: no two of them end at the same byte.
-        let mut found: Vec<(usize, Found)> = Vec::new();
-        found.extend(state.found_marks.iter().filter_map(|event| match *event {
-            ScanEvent::Mark { mark, end, .. } => Some((end, Found::Mark(mark))),
-            // The mode scanner is the one that reads modes: it also knows
-            // the 47 and 1047 forms, C1 CSI, CAN/SUB and RIS.
-            ScanEvent::AltScreen { .. } => None,
-        }));
-        found.extend(
-            state
-                .found_switches
-                .iter()
-                .map(|&(end, switch)| (end, Found::Switch(switch))),
-        );
-        found.extend(
-            state
-                .found_reports
-                .drain(..)
-                .filter_map(|(end, signal)| match signal {
-                    OscSignal::Status(report) if report.id.is_none() => {
-                        Some((end, Found::Report(report)))
-                    }
-                    _ => None,
-                }),
-        );
-        found.sort_by_key(|&(end, _)| end);
-        let mut batch = Vec::new();
-        for (_, item) in found {
-            match item {
-                Found::Mark(mark) => mark_evidence(state, mark, &mut batch),
-                Found::Switch(switch) => switch_evidence(state, switch, &mut batch),
-                Found::Report(mut report) => {
-                    // No text is kept.
-                    report.question = None;
-                    batch.push(Pending::Report(report));
-                }
-            }
+        let prompt = Pending::Evidence(Evidence::PromptReturn);
+        if batch.iter().any(|item| item.same_kind(&prompt)) {
+            state.prompted = Some(at);
         }
         // Of each kind only the last counts: a flood of marks or reports
         // in one batch is one item each, so no pane fills the shared queue.
@@ -462,20 +600,61 @@ impl PaneFeed {
                 kept.push(item);
             }
         }
+        let mut lost = false;
         for item in kept.into_iter().rev() {
             match item {
-                Pending::Evidence(evidence) => self.send(state, evidence, at),
-                Pending::Report(report) => {
-                    let item = Observed::Status {
-                        session: self.session,
-                        report,
-                        at,
-                    };
-                    self.queue(state, item, at);
+                // The state is past the whole batch: a resync stands for the
+                // rest of it too.
+                Pending::Evidence(_) if lost => {}
+                Pending::Evidence(evidence) => {
+                    lost = !self.send(state, evidence, at);
+                    if lost {
+                        self.resync(state, at);
+                    }
                 }
+                Pending::Report(report) => self.report(state, report, at),
             }
         }
-        state.shrink();
+    }
+
+    /// The session is painted from what its holder has. Nothing in the
+    /// picture is evidence of its own, but the modes it ends with are on in
+    /// the terminal now, so the observer starts again from them. A picture of
+    /// what the session had already changes nothing. Output from before the
+    /// picture must have come to [`Self::output`] by its end.
+    pub fn repaint(&self, paint: &Repaint) {
+        let mut picture = self.picture.lock().unwrap_or_else(PoisonError::into_inner);
+        match paint {
+            Repaint::Start { .. } => {
+                *picture = Some(PaneState {
+                    front: Front::Unsaid,
+                    ..PaneState::default()
+                });
+            }
+            // Text above the screen.
+            Repaint::Rows(_) => {}
+            Repaint::Bytes(bytes) => {
+                if let Some(picture) = picture.as_mut() {
+                    picture.read(bytes);
+                }
+            }
+            Repaint::End { same } => {
+                let Some(mut picture) = picture.take().filter(|_| !same) else {
+                    return;
+                };
+                let mut state = self.lock();
+                if state.typed {
+                    picture.front.submitted();
+                    picture.fresh = Modes::default();
+                }
+                *state = PaneState {
+                    items: state.items,
+                    prompted: state.prompted,
+                    ..picture
+                };
+                self.resync(&mut state, Instant::now());
+            }
+        }
     }
 
     /// How many lines input the session is about to write submits: each CR
@@ -491,77 +670,77 @@ impl PaneFeed {
 
     /// The session accepted a write that submits `lines` lines: one
     /// [`Evidence::Submit`] each, at most [`MAX_SUBMITS`], so a long paste
-    /// without brackets cannot fill the queue.
+    /// without brackets cannot fill the queue. None while a resync waits and a
+    /// marked command reads them: they are part of it.
     pub fn submitted_lines(&self, lines: usize) {
         let mut state = self.lock();
-        state.at_prompt = false;
+        let state = &mut *state;
+        state.front.submitted();
+        state.typed = true;
         let at = Instant::now();
+        let input = state.front == Front::Command;
+        if input && state.fresh.any() && locked(&self.update).resync.is_some() {
+            self.resync(state, at);
+            return;
+        }
         for _ in 0..lines.min(MAX_SUBMITS) {
-            self.send(&mut state, Evidence::Submit, at);
+            if !self.send(state, Evidence::Submit, at) {
+                if !input {
+                    // It may have started a program, whose modes these are not.
+                    state.fresh = Modes::default();
+                }
+                self.resync(state, at);
+                return;
+            }
         }
     }
 
-    fn send(&self, state: &mut PaneState, evidence: Evidence, at: Instant) {
-        // The resync stands for the evidence it replaced, this item
-        // included: the running command's modes are what it reports.
-        let edge = matches!(evidence, Evidence::ModeEdge { .. });
-        let item = Observed::Evidence {
+    /// Whether the evidence was queued. When not, a resync has to stand for it.
+    fn send(&self, state: &mut PaneState, evidence: Evidence, at: Instant) -> bool {
+        self.offer(Observed::Evidence {
             session: self.session,
+            number: state.number(),
             evidence,
             at,
+        })
+        .is_none()
+    }
+
+    /// The observer starts again from the running command's modes, whether the
+    /// queue has room or not.
+    fn resync(&self, state: &mut PaneState, at: Instant) {
+        let resync = Observed::Resync {
+            session: self.session,
+            number: state.number(),
+            interactive: state.fresh.any(),
+            prompted: state.prompted,
+            at,
         };
-        if self.resynced(state, at) && edge {
-            return;
-        }
-        if !state.lost && !self.offer(item) {
-            state.lost = true;
+        if !self.evidence.is_closed() {
+            self.updates.put(&self.update, resync);
         }
     }
 
-    /// A status report: the latest one waits for room, the others are
-    /// replaced by it.
-    fn queue(&self, state: &mut PaneState, item: Observed, at: Instant) {
-        self.resynced(state, at);
-        state.held = Some(item);
-        self.flush(state);
-    }
-
-    /// Sends the held report, after any resync owed, when there is room.
-    fn flush(&self, state: &mut PaneState) {
-        if state.lost {
-            return;
+    /// A status report. It is not evidence the tracker counts, so one that
+    /// finds no room needs no resync: it waits, and the next one takes its
+    /// place, room or not, so none overtakes it in the queue.
+    fn report(&self, state: &mut PaneState, report: StatusReport, at: Instant) {
+        let item = Observed::Status {
+            session: self.session,
+            number: state.number(),
+            report,
+            at,
+        };
+        let waits = locked(&self.update).report.is_some();
+        let left = if waits { Some(item) } else { self.offer(item) };
+        if let Some(item) = left {
+            self.updates.put(&self.update, item);
         }
-        if let Some(held) = state.held.take() {
-            state.held = self.try_offer(held);
-        }
     }
 
-    /// Sends the resync a lost item owes, when there is room. Whether it
-    /// was sent now; `state.lost` stays set when it could not be.
-    fn resynced(&self, state: &mut PaneState, at: Instant) -> bool {
-        if state.lost {
-            let resync = Observed::Resync {
-                session: self.session,
-                interactive: state.fresh.any(),
-                at,
-            };
-            if !self.offer(resync) {
-                return false;
-            }
-            state.lost = false;
-            return true;
-        }
-        false
-    }
-
-    /// Whether the item was queued, or needs no queue: an observer that is
-    /// gone reads nothing.
-    fn offer(&self, item: Observed) -> bool {
-        self.try_offer(item).is_none()
-    }
-
-    /// Queues the item, or gives it back when there is no room.
-    fn try_offer(&self, item: Observed) -> Option<Observed> {
+    /// Queues the item, or gives it back when there is no room. An observer
+    /// that is gone reads nothing and needs none.
+    fn offer(&self, item: Observed) -> Option<Observed> {
         match self.evidence.try_send(item) {
             Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => None,
             Err(mpsc::error::TrySendError::Full(item)) => Some(item),

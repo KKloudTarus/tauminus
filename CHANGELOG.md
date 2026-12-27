@@ -21,6 +21,13 @@ and this project adheres to
   - **History after a restart** sets how much scrollback a new terminal keeps.
   - On Windows a terminal still ends with the app
     ([#1143](https://github.com/KKloudTarus/tauminus/issues/1143)).
+- An agent CLI typed into a local terminal on macOS now gets a row in the agent
+  list, as on Windows and Linux, and it goes when the CLI ends. One that first
+  asks for a sign-in or a setup has no row until it is past that, at most the
+  mark on its tab. Pi, Oh My Pi from npm and Hermes from Homebrew lose the mark
+  their tab had by name
+  ([#1052](https://github.com/KKloudTarus/tauminus/issues/1052),
+  [#1175](https://github.com/KKloudTarus/tauminus/issues/1175)).
 
 ### Changed
 
@@ -48,7 +55,9 @@ and this project adheres to
     sessions. An SSH terminal or remote agent on a host without the guard helper
     now ends with its connection.
   - Agents can no longer create worktrees or start workers. Task worktrees you
-    create stay.
+    create stay. The guard helper no longer has the modes for this, nor for
+    supervised Codex and the status hook
+    ([#1169](https://github.com/KKloudTarus/tauminus/issues/1169)).
   - Sessions already on your hosts keep running. Open a terminal on the host and
     run `tmux attach` to reach a tmux session.
   - A saved tab that showed such a session stays and opens a new terminal on
@@ -59,6 +68,10 @@ and this project adheres to
 
 ### Fixed
 
+- On macOS Tauminus opened from Finder, the Dock or Launchpad finds the agent
+  CLIs, shells and tools that a terminal finds
+  ([ADR 0054](docs/adr/0054-path-from-the-login-shell.md),
+  [#1205](https://github.com/KKloudTarus/tauminus/issues/1205)).
 - **Transfers** says when a file's folder has not been published yet. A
   collapsed queue stays collapsed when you switch hosts or sections in
   **Host tools** ([#1158](https://github.com/KKloudTarus/tauminus/issues/1158)).
@@ -117,6 +130,14 @@ and this project adheres to
   word is being typed in a name, a path or a command. Those fields are no longer
   spell checked; messages, descriptions and notes still are
   ([#1216](https://github.com/KKloudTarus/tauminus/issues/1216)).
+- Codex, GitHub Copilot CLI and Cline installed with npm on Linux ARM are listed
+  under **Agents** when they are started in a terminal, Cline once it is past its
+  question whether to trust the folder
+  ([#1218](https://github.com/KKloudTarus/tauminus/issues/1218)).
+- **Replace** can be chosen when a file sent to an SSH host with Python 3 meets
+  a file of the same name. The check for it always failed, so it stayed disabled.
+  The old file stays beside the new one, and the finished transfer names it
+  ([#1215](https://github.com/KKloudTarus/tauminus/issues/1215)).
 
 ## [0.1.0] - 2026-12-13
 

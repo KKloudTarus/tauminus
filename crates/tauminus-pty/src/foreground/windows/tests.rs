@@ -39,7 +39,8 @@ fn identity(system: &Win32, child: &Child) -> ProcessIdentity {
 fn signal() -> (ExitCallback, mpsc::Receiver<()>) {
     let (sender, receiver) = mpsc::channel();
     (
-        Box::new(move || {
+        Box::new(move |end| {
+            assert_eq!(end, WaitEnd::Exited);
             let _ = sender.send(());
         }),
         receiver,
@@ -164,7 +165,8 @@ fn dropping_a_wait_waits_for_its_running_callback() {
     let watch = system
         .watch(
             identity(&system, &child),
-            Box::new(move || {
+            Box::new(move |end| {
+                assert_eq!(end, WaitEnd::Exited);
                 entered.send(()).unwrap();
                 // Bounded, so a failing test cannot hang on the drop.
                 let _ = held.recv_timeout(WAIT);

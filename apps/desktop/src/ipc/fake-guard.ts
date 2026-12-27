@@ -35,7 +35,7 @@ const exec = (action: string, when: string | null = null) =>
 export const OS_LOOKUP = `sh -c 'printf "%s\\n" "__TAUMINUS_OS_BEGIN__"; PATH=/usr/bin:/bin uname -s; rc=$?; printf "%s\\n" "__TAUMINUS_OS_END__"; exit "$rc"'`;
 
 /** What a Windows host says, as the backend says it. */
-export const WINDOWS_REASON = "The Windows helper supports supervised Codex on this computer only.";
+export const WINDOWS_REASON = "Terminals on a Windows host cannot be kept running yet.";
 /** What a host whose home folder runs nothing says, as the backend says it. */
 export const NOEXEC_REASON =
   "The guard helper cannot run on this host: its home folder does not allow running programs (noexec). A sudo-free install has nowhere else to go.";

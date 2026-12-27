@@ -19,6 +19,7 @@ use tauminus_app::ports::{
     MAX_GIT_INDEX_SNAPSHOT_BYTES, MAX_PINNED_FILE_BYTES, MAX_SCAN, OutputLimit, PathPin,
     PinnedFile, SubFolder, exec_cancelled, sha256_hex,
 };
+use tauminus_app::search_path;
 use tauminus_domain::{HostPath, HostRef, OsFamily};
 #[cfg(windows)]
 use tokio::fs::File as ChildStderr;
@@ -577,12 +578,27 @@ fn verify_pins(pins: &[PathPin]) -> Result<(), ExecError> {
 
 fn forward_path(request: &mut ExecRequest) {
     if request.forward_path {
-        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = search_path::current().unwrap_or_default();
         for word in request.argv.iter_mut().skip(1) {
             if word == tauminus_app::ports::FORWARD_PATH_WORD {
                 *word = tauminus_app::ports::forwarded_path_word(&path);
             }
         }
+    }
+}
+
+/// Gives the command the `PATH` a terminal has, when the app's own is not it
+/// (ADR 0054). The install path's launchers never take one from the account,
+/// and a request that names or removes `PATH` has its way.
+fn set_search_path(request: &mut ExecRequest, path: Option<&std::ffi::OsStr>) {
+    if request.trusted_launch
+        || request.env.iter().any(|(name, _)| name == "PATH")
+        || request.env_remove.iter().any(|rule| removes(rule, "PATH"))
+    {
+        return;
+    }
+    if let Some(path) = path.and_then(std::ffi::OsStr::to_str) {
+        request.env.push(("PATH".into(), path.to_owned()));
     }
 }
 
@@ -603,8 +619,16 @@ fn local_run_at(
     move_git_dir: Option<String>,
 ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
     Box::pin(async move {
-        let deadline = tokio::time::Instant::now() + request.timeout;
+        let mut request = request;
         let mut cancelled = Box::pin(exec_cancelled(cancel));
+        // Before the command's own time begins.
+        let path = tokio::select! {
+            biased;
+            () = &mut cancelled => return Err(ExecError::Cancelled),
+            path = search_path::settled() => path,
+        };
+        set_search_path(&mut request, path.as_deref());
+        let deadline = tokio::time::Instant::now() + request.timeout;
         let slot = tokio::select! {
             biased;
             () = &mut cancelled => return Err(ExecError::Cancelled),
