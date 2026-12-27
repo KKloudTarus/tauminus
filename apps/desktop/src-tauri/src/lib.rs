@@ -867,7 +867,7 @@ fn manage_guard<R: tauri::Runtime>(app: &tauri::App<R>, saved: &Arc<tauminus_app
         let helpers = tauminus_app::guard_broker::HelperInstaller::new(
             tauminus_app::guard_broker::InstallerDeps {
                 new_nonce: rand::random,
-                version: tauminus_domain::agent_journal::HELPER_VERSION.to_owned(),
+                version: tauminus_domain::agent_helper::HELPER_VERSION.to_owned(),
                 links: Arc::clone(saved) as Arc<dyn tauminus_app::guard_broker::InstallLinks>,
                 source: Arc::new(guard::BundledHelpers::new(
                     app.path()
@@ -1033,6 +1033,18 @@ fn manage_cloud<R: tauri::Runtime>(app: &tauri::App<R>, config_dir: &std::path::
     let machines = cloud::machines::Machines::new(config_dir, tauminus_cloud::Clis::new());
     machines.start_expiry();
     app.manage(machines);
+}
+
+/// Stages updates in the local data folder and applies one that waited for
+/// the app to start.
+fn apply_postponed_update<R: tauri::Runtime>(
+    app: &tauri::App<R>,
+    local_data_dir: &std::path::Path,
+) {
+    let update_staging = local_data_dir.join("updates");
+    let updates = app.state::<update::Updates>();
+    updates.set_staging_dir(update_staging.clone());
+    let _ = update::apply_postponed_on_startup(app.handle(), &updates, &update_staging);
 }
 
 /// On Windows, local terminals run in the console host shipped with the app;
@@ -1456,6 +1468,33 @@ fn init_process() {
     }
 }
 
+#[cfg(unix)]
+struct LoginShell {
+    _asked: tauminus_pty::LoginShell,
+}
+
+#[cfg(unix)]
+impl tauri::Resource for LoginShell {}
+
+/// Keeps the shell for the app's life. It sits in the app's resource table,
+/// which Tauri clears before it exits or restarts, so a shell that still runs
+/// ends then.
+#[cfg(unix)]
+fn hold_login_shell<R: tauri::Runtime>(app: &tauri::AppHandle<R>, asked: tauminus_pty::LoginShell) {
+    app.resources_table().add(LoginShell { _asked: asked });
+}
+
+/// Finds out where a terminal finds programs (ADR 0054). Not before the setup: a
+/// second launch has handed over and ended by then.
+fn read_login_path<R: tauri::Runtime>(app: &tauri::App<R>) {
+    #[cfg(unix)]
+    if let Some(asked) = tauminus_pty::read_login_path() {
+        hold_login_shell(app.handle(), asked);
+    }
+    #[cfg(not(unix))]
+    let _ = app;
+}
+
 pub fn run() -> anyhow::Result<()> {
     init_process();
 
@@ -1473,6 +1512,7 @@ pub fn run() -> anyhow::Result<()> {
         .manage(update::Updates::default())
         .invoke_handler(bounded_invoke_handler(invoke_handler()))
         .setup(|app| {
+            read_login_path(app);
             ipc_bounds::attach(app.handle());
             let paths = resolve_paths(app)?;
             // Before anything in the data folder is opened: another desktop
@@ -1484,10 +1524,7 @@ pub fn run() -> anyhow::Result<()> {
             // Only now: a page is what reaches the app's state, so a launch
             // refused above has none.
             open_main_window(app)?;
-            let update_staging = paths.local_data_dir.join("updates");
-            let updates = app.state::<update::Updates>();
-            updates.set_staging_dir(update_staging.clone());
-            let _ = update::apply_postponed_on_startup(app.handle(), &updates, &update_staging);
+            apply_postponed_update(app, &paths.local_data_dir);
             // Before the first terminal, which `install` makes possible.
             use_console_host(app);
             install(app, paths);

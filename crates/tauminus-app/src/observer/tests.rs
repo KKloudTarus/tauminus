@@ -1076,7 +1076,7 @@ fn an_exit_wait_fires_once_and_never_after_it_is_dropped() {
     let fired = Arc::new(AtomicUsize::new(0));
     let count = |fired: &Arc<AtomicUsize>| {
         let fired = Arc::clone(fired);
-        Box::new(move || {
+        Box::new(move |_| {
             fired.fetch_add(1, Ordering::Relaxed);
         })
     };
@@ -1113,7 +1113,7 @@ fn an_exit_between_the_read_and_the_registration_gives_gone() {
     p.found(1, g, "codex", 11).unwrap();
     probe.exit(identity(11));
     assert!(matches!(
-        probe.watch_exit(identity(11), Box::new(|| {})),
+        probe.watch_exit(identity(11), Box::new(|_| {})),
         Err(ExitWatchError::Gone)
     ));
     assert_eq!(probe.waits(), 0);
@@ -1122,7 +1122,7 @@ fn an_exit_between_the_read_and_the_registration_gives_gone() {
     assert_eq!(p.hub.snapshot().rows, []);
     // Another process of the same pane still gets a wait.
     probe.set(root, candidate(12));
-    assert!(probe.watch_exit(identity(12), Box::new(|| {})).is_ok());
+    assert!(probe.watch_exit(identity(12), Box::new(|_| {})).is_ok());
 }
 
 #[test]
@@ -1145,7 +1145,7 @@ fn a_stopped_agent_still_gets_an_exit_wait_until_it_exits() {
         let fired = Arc::clone(&fired);
         probe.watch_exit(
             run,
-            Box::new(move || {
+            Box::new(move |_| {
                 fired.fetch_add(1, Ordering::Relaxed);
             }),
         )
@@ -1154,12 +1154,12 @@ fn a_stopped_agent_still_gets_an_exit_wait_until_it_exits() {
     assert_eq!(probe.waits(), 1);
     // Another process in front does not end it either.
     probe.set(root, ForegroundRead::OtherProcess);
-    assert!(probe.watch_exit(run, Box::new(|| {})).is_ok());
+    assert!(probe.watch_exit(run, Box::new(|_| {})).is_ok());
     // A real exit, stopped or not, fires the wait and ends it.
     probe.exit(run);
     assert_eq!(fired.load(Ordering::Relaxed), 1);
     assert!(matches!(
-        probe.watch_exit(run, Box::new(|| {})),
+        probe.watch_exit(run, Box::new(|_| {})),
         Err(ExitWatchError::Gone)
     ));
     drop(watch);
@@ -1181,7 +1181,7 @@ fn dropping_a_watch_waits_for_its_running_callback() {
     let watch = probe
         .watch_exit(
             run,
-            Box::new(move || {
+            Box::new(move |_| {
                 started_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
             }),

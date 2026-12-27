@@ -36,7 +36,7 @@ fn request(on: &HostRef) -> StartRequest {
     StartRequest {
         host: on.clone(),
         cli: AgentCli::ClaudeCode,
-        mode: AgentMode::Required,
+        mode: AgentMode::Normal,
         args: Vec::new(),
         project: Some(project()),
         folder: Some("/srv/web".into()),
@@ -2515,6 +2515,10 @@ async fn current_question_text_and_time_follow_the_accepted_request() {
     world.agents.pane(stream, &PaneSignal::Gap).unwrap();
     assert_eq!(row(&world.agents, &key).question, None);
     ask(4, "Second?");
+    // Lost output may hide another prompt: no question is offered until the
+    // screen is read again.
+    assert_eq!(row(&world.agents, &key).question, None);
+    world.agents.pane(stream, &PaneSignal::Redrawn).unwrap();
     assert_eq!(
         row(&world.agents, &key).question,
         Some((HostTime(104), prompt("Second?")))

@@ -167,6 +167,7 @@ test("closing captured lines restores the previous inspector and its draft", asy
   const inspector = page.getByRole("region", { name: "Project Inspector" });
   await inspector.getByRole("tab", { name: "Changes" }).click();
   const message = inspector.getByRole("textbox", { name: /Commit message/ });
+  await expect(message).toHaveAttribute("spellcheck", "true");
   await message.fill("Keep this commit draft");
   await palettePage(page).runFromHeader("Captured lines");
   const close = page

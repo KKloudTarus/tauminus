@@ -73,7 +73,8 @@ A run is never joined by label, title, working folder or process id alone.
 `ProcessIdentity` pairs a process id with its start time, has no serializer,
 and prints as `ProcessIdentity(..)`. `ProbeRoot` is an adapter's registry
 key, not a process id: the Windows adapter resolves it to a verified shell
-and its descendants, a Linux adapter to the PTY's foreground process group.
+and its descendants, the Linux and macOS adapters to the PTY's foreground
+process group.
 A stream mints no root when its shell's processes are not this machine's
 to read: a non-PTY transport, or a local PTY running `wsl.exe` or an SSH
 client. An agent is never inferred from those, and their panes stay on the
@@ -275,9 +276,8 @@ what waits, up to the stream's capacity, as one `changes` event; a lagged
 stream or a change that cannot be converted sends `gap`. A window holds at
 most eight subscriptions, and a page reload ends them all. The production
 build composes the hub with `ObserverMode::Passive` (#1046): local panes on
-Windows and Linux are claimed by the observer, and a host whose probe is
-unsupported, as macOS is until #1052, claims its panes `legacy` with
-`platform`. With `Legacy` every claim reads `legacy` with `disabled`.
+Windows, Linux and macOS (#1052) are claimed by the observer, and a host
+whose probe is unsupported claims its panes `legacy` with `platform`. With `Legacy` every claim reads `legacy` with `disabled`.
 
 ### Desktop store and pane ownership
 
@@ -440,7 +440,7 @@ Every observed slot covers the same eleven checks, or says why one cannot
 apply: interactive entry, wrapper and child, missing version, same-name
 program, generic interpreter, help or version, long one-shot, background
 job, helper, copied output, and verified exit. Each process adapter runs
-every slot's fixtures through its own walk. A new adapter (Linux, macOS)
+every slot's fixtures through its own walk. A new adapter
 runs the same cases against its own fake process tree, and a new product
 brings its cases with its slot.
 
@@ -508,10 +508,63 @@ slot can say, each still read from the product's own `--help`:
   program, and a later probe of the burst reads it again.
 
 Windows paths ignore case, so the Windows adapter matches entry points with
-ASCII case folded; Linux keeps case. A product's own children of the same
+ASCII case folded; Linux and macOS keep case, and macOS reports a path as
+the file is named on disk. A product's own children of the same
 product, as Gemini CLI restarting Node with more memory or Oh My Pi's
 supervised worker, are part of its run: Windows stops at the first agent it
-meets, and Linux counts only the outermost agent of a product.
+meets, and Linux and macOS count only the outermost agent of a product.
+
+### macOS
+
+macOS runs the Linux rules (`foreground/group.rs`) over its own calls
+(`foreground/libproc.rs`, #1052):
+
+- **Processes** come from `sysctl(KERN_PROC)`. libproc refuses another
+  user's process, so a `sudo` or `top` beside an agent would be left out and
+  the agent taken as alone in front. The record's size and offsets are
+  constants, the same on Apple silicon and Intel, and a test compares them
+  with libproc's answer.
+- **Identity** is the pid with its start time in microseconds. `exec` keeps
+  both, as on Linux.
+- **The executable** comes from `proc_pidpath`, which has no answer once
+  the file is gone, as after `npm update` or `brew upgrade` under a running
+  agent. The adapter keeps the path it read before, also
+  while npm renames the folder to delete it, until the process runs another
+  program: the kernel still has the path that one was started by. A file
+  gone before the first read is a failed read, never an exit.
+- **A parent may read as younger than its child**: start times are the
+  clock's, which can be set back. So macOS does not take that for a reused
+  id, as Linux does; its list comes from one call, too short for an id to
+  come round again.
+- **An exit wait** is `EVFILT_PROC` with `NOTE_EXIT` on a kqueue, checked
+  against the start time after it is registered. It fires at the exit,
+  before the parent reaps. A user event on the same kqueue ends it: a pipe
+  could be inherited by a program started at that moment, and the drop would
+  then wait for that program. A wait that breaks later is no exit: the run
+  turns stale, and the next read asks for a new wait, whatever is in front.
+  Linux does the same.
+- **A session that cannot be read** is no exit either. Only a missing record, a
+  zombie or another start time is, on Linux too.
+
+A program in a Homebrew keg or cask is its product when the catalog names
+that formula or cask, the prefix is one Homebrew uses and the file is the
+product's command (`agent_inventory::homebrew_program`): the inventory's
+rule, read for a running program on macOS and Linux alike.
+
+Installed another way than with Homebrew, the same products are found on macOS as
+on Linux (#1175). Oh My Pi, Goose and Kiro CLI are told by a file they keep open
+there too, among the 256 lowest descriptors, Aider by the script its Python runs
+and Hermes by the code its own Python starts with. Homebrew's and python.org's
+Python runs on as the `Python.app` inside its framework, which counts as Python.
+The npm packages of Copilot CLI and Cline start a macOS binary of their own,
+which the catalog names. Cursor CLI is found on macOS alone: it runs its
+release's `index.js` on the Node beside it, and Linux does not tell the program
+of its process.
+
+Not found on macOS: Pi, which retitles itself, and Oh My Pi's npm package, which
+runs under Bun, both as on Linux; and three from Homebrew, which run a script in
+their keg or cask with an interpreter: the `cursor-cli` cask and the `aider` and
+`hermes-agent` formulas. None of the three was measured.
 
 A one-shot command counts behind options too (#1154): the options a slot
 lists as taking a value are skipped with it, and one not listed is read with

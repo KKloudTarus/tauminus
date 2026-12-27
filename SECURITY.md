@@ -42,8 +42,8 @@ In scope:
 - **Updates.** Anything that makes Tauminus install a bundle the project did
   not sign, or a version other than the one announced
   ([ADR 0033](docs/adr/0033-updates.md)).
-- **Agents on hosts.** Supervised mode, the full-access confirmation on This
-  computer, and the `tauminus-guard` helper that Tauminus installs on a host
+- **Agents on hosts.** The full-access confirmation on This computer, and the
+  `tauminus-guard` helper that Tauminus installs on a host
   ([ADR 0038](docs/adr/0038-agents-on-guarded-hosts.md),
   [ADR 0045](docs/adr/0045-guard-helper.md)).
 - **Sync.** The end-to-end encryption of synced data and what a sync target can

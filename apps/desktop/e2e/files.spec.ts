@@ -162,7 +162,7 @@ test("sorts with folders first and supports extended keyboard selection", async 
   await rows.first().click();
   await rows.nth(1).click({ modifiers: ["Shift"] });
   await expect(dest.locator("tr[aria-selected=true]")).toHaveCount(2);
-  await rows.nth(1).click({ modifiers: ["Control"] });
+  await rows.nth(1).click({ modifiers: ["ControlOrMeta"] });
   await expect(dest.locator("tr[aria-selected=true]")).toHaveCount(1);
   await rows.nth(1).press("Space");
   await expect(dest.locator("tr[aria-selected=true]")).toHaveCount(2);
@@ -176,8 +176,8 @@ test("copies a folder and files in one group", async ({ page }) => {
   await row(page, "Destination", "deploy").dblclick();
   await expect(to.getByLabel("Destination path")).toHaveValue("/home/ops/deploy");
   await row(page, "Source", "notes.txt").click();
-  await row(page, "Source", "app.log").click({ modifiers: ["Control"] });
-  await row(page, "Source", "photos").click({ modifiers: ["Control"] });
+  await row(page, "Source", "app.log").click({ modifiers: ["ControlOrMeta"] });
+  await row(page, "Source", "photos").click({ modifiers: ["ControlOrMeta"] });
   await page.getByRole("button", { name: "Copy selected to Destination" }).click();
   const queue = page.getByRole("button", { name: /^Transfers / });
   await expect(queue).toHaveAttribute("aria-expanded", "false");
@@ -200,7 +200,7 @@ test("asks only about conflicting files and keeps both under an unused name", as
   await row(page, "Source", "notes.txt").click();
   await send.click();
   await expect(row(page, "Destination", "notes.txt")).toBeVisible();
-  await row(page, "Source", "photos").click({ modifiers: ["Control"] });
+  await row(page, "Source", "photos").click({ modifiers: ["ControlOrMeta"] });
   await send.click();
   await expect(dialog).toContainText("/home/ops");
   await expect(dialog.getByRole("listitem")).toHaveCount(1);

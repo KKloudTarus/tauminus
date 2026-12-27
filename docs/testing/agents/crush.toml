@@ -29,3 +29,12 @@ source = "npm @charmland/crush"
 inventory = { outcome = "pass", detail = "confirmed by its npm entry point; version 1.2.1 from the package metadata, source npm; the host check's own script, run on Linux without the desktop app (the_installed_agent_clis, 2026-12-25)" }
 presence = { outcome = "blocked", detail = "the passive observer has not been measured on this install yet (#1130)" }
 activity = { outcome = "blocked", detail = "OSC 7501 reports idle natively under app=crush with no prompt sent; working, needs-input, done and error need a prompt, so not every state has passed (#1130)" }
+
+[[run]]
+os = "macOS 27.2.1, Apple silicon"
+date = "2026-12-27"
+version = "v1.2.1"
+source = "npm @charmland/crush"
+inventory = { outcome = "pass", detail = "confirmed by its npm entry point; version 1.2.1 from the package metadata, source npm; the host check's own script, run on macOS without the desktop app (the_installed_agent_clis, 2026-12-27)" }
+presence = { outcome = "pass", detail = "in a local zsh pane the passive observer showed a row in 20 of 20 starts, with shell integration on and off, 10 typed and 10 behind a 2.5 s sleep; typed starts p50 603 to 619 ms; p95 1509 ms typed and 760 ms delayed with integration, 863 ms and 644 ms without; the row went within 23 ms of the exit; --help, --version and echo gave none; the observer lab (#1046), 2026-12-27, 5 starts each with builds and tests running on the machine, no prompt sent. It is told by its npm package" }
+activity = { outcome = "blocked", detail = "no prompt sent, so no status report that counts; every start showed Unknown" }

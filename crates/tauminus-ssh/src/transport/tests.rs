@@ -335,6 +335,19 @@ async fn proxy_command_receives_expanded_tokens() {
     assert_eq!(out, "db.internal:2222:u");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn proxy_command_runs_with_the_path_it_is_given() {
+    let own = std::env::var("PATH").unwrap();
+    for (path, expected) in [(Some("/from/files:/bin"), "/from/files:/bin"), (None, &own)] {
+        let path = path.map(std::ffi::OsStr::new);
+        let mut io = ProxyCommandIo::spawn("printf %s \"$PATH\"", path).unwrap();
+        let mut said = String::new();
+        io.read_to_string(&mut said).await.unwrap();
+        assert_eq!(said, expected);
+    }
+}
+
 #[tokio::test]
 async fn proxy_command_with_an_unknown_token_is_rejected_before_spawning() {
     let error = open(

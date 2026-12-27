@@ -160,6 +160,10 @@ impl Git {
         ] {
             command.env_remove(var);
         }
+        // Where a terminal finds the user's credential helper (ADR 0054).
+        if let Some(path) = tauminus_app::search_path::known() {
+            command.env("PATH", path);
+        }
         for setting in [
             // Transports by name: none that runs a command.
             "protocol.allow=never",

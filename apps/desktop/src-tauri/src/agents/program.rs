@@ -232,7 +232,7 @@ fn shebang(head: &[u8]) -> Option<(String, Vec<String>)> {
 /// The `node` that `name` in a script's first line starts: on Windows, as an
 /// npm shim finds it, beside the tool's path and then on `PATH`.
 fn find_node(name: &str, entry: &Path) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
+    let path = tauminus_app::search_path::current()?;
     find_node_on(name, entry, &path)
 }
 
