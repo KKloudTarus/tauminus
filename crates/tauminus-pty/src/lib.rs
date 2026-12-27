@@ -26,7 +26,6 @@ mod bundled_helper;
 mod console_host;
 mod file_stamp;
 mod foreground;
-#[cfg(unix)]
 pub mod held;
 #[cfg(unix)]
 pub use portable_pty::unix::child_file_limit;
@@ -166,7 +165,8 @@ fn leave_files_free() -> io::Result<()> {
 
 /// Starts `command`, which runs `shell`, on a new PTY.
 fn spawn(
-    command: CommandBuilder,
+    #[cfg_attr(not(windows), expect(unused_mut, reason = "only Windows rewrites it"))]
+    mut command: CommandBuilder,
     shell: &LocalShell,
     size: TerminalSize,
 ) -> Result<TerminalStream, LaunchError> {
@@ -174,7 +174,7 @@ fn spawn(
     #[cfg(all(test, windows))]
     console_host::tests::pick_for_tests();
     #[cfg(windows)]
-    check_cmd_working_directory(&command)?;
+    prepare(&mut command)?;
     #[cfg(windows)]
     let_programs_take_ctrl_c();
     #[cfg(unix)]
@@ -584,27 +584,129 @@ fn let_programs_take_ctrl_c() {
     }
 }
 
+/// Resolves once where `command` starts and what it starts, and checks the
+/// one for the other. The folder is fixed as the holder finds it: the one
+/// named, else the user's, else the app's. A folder that cannot be read is
+/// told as such, whatever else failed, so the pane can offer another.
+#[cfg(windows)]
+fn prepare(command: &mut CommandBuilder) -> Result<(), LaunchError> {
+    prepare_in(
+        command,
+        &Folders {
+            is_dir: &|folder| folder.is_dir(),
+            read: &|folder| std::fs::read_dir(folder).map(drop),
+        },
+    )
+}
+
+/// How [`prepare`] looks at folders. A test answers for folders on other
+/// machines without reaching them, and counts what is asked.
+#[cfg(windows)]
+struct Folders<'a> {
+    is_dir: &'a dyn Fn(&std::path::Path) -> bool,
+    read: &'a dyn Fn(&std::path::Path) -> io::Result<()>,
+}
+
+/// [`prepare`], looking at folders through `folders`.
+#[cfg(windows)]
+fn prepare_in(command: &mut CommandBuilder, folders: &Folders<'_>) -> Result<(), LaunchError> {
+    if let Some(folder) = held::start_folder_in(command, folders.is_dir) {
+        command.cwd(folder);
+    }
+    let starts = quote_for_batch(command)
+        .map_err(|error| unreadable_folder(command, folders.read).unwrap_or(error))?;
+    check_cmd_working_directory(command, starts.as_deref())
+}
+
+/// The folder `command` starts in, when it cannot be read. A folder on
+/// another machine is not reached for this.
+#[cfg(windows)]
+fn unreadable_folder(
+    command: &CommandBuilder,
+    read: &dyn Fn(&std::path::Path) -> io::Result<()>,
+) -> Option<LaunchError> {
+    let path = std::path::Path::new(command.get_cwd()?);
+    if on_another_machine(path) {
+        return None;
+    }
+    let source = read(path).err()?;
+    Some(LaunchError::FolderUnavailable {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+/// Whether `path` is a folder on another machine, as `\\server\share` or
+/// `\\?\UNC\server\share`, by its name alone.
+#[cfg(windows)]
+fn on_another_machine(path: &std::path::Path) -> bool {
+    use std::path::{Component, Prefix};
+    matches!(path.components().next(), Some(Component::Prefix(prefix))
+        if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..)))
+}
+
+/// What `command` starts, as [`quote_for_batch`] would choose it, without
+/// changing it: cmd.exe for a batch file. Nothing for the app's own shell.
+#[cfg(windows)]
+pub(crate) fn starts_as(command: &CommandBuilder) -> Option<std::path::PathBuf> {
+    use std::path::Path;
+    if command.is_default_prog() {
+        return None;
+    }
+    let program = resolved(command).unwrap_or_else(|| command.get_argv()[0].clone());
+    let named = Path::new(&program)
+        .is_absolute()
+        .then(|| std::path::absolute(&program).ok())
+        .flatten()
+        .unwrap_or_else(|| program.into());
+    if tauminus_domain::windows_command::is_batch(&named.to_string_lossy()) {
+        return Some(system_cmd().unwrap_or_else(|_| "cmd.exe".into()));
+    }
+    Some(named)
+}
+
+/// The program `command` names, found as the holder finds it, so a held
+/// terminal starts what this one would: see
+/// [`tauminus_domain::windows_command::find_program`]. Nothing when it is
+/// not found, or when its name, `PATH` or folder is not text and so cannot
+/// be looked for that way.
+#[cfg(windows)]
+pub(crate) fn resolved(command: &CommandBuilder) -> Option<std::ffi::OsString> {
+    use std::ffi::OsStr;
+    let name = command.get_argv()[0].to_str()?;
+    let cwd = held::start_folder(command)?.into_string().ok()?;
+    let env = |key: &str| command.get_env(key).and_then(OsStr::to_str);
+    tauminus_domain::windows_command::find_program(
+        name,
+        env("PATH"),
+        env("PATHEXT"),
+        &cwd,
+        |file| std::path::Path::new(file).is_file(),
+    )
+    .map(Into::into)
+}
+
 /// Even when `CreateProcessW` accepts a UNC cwd, cmd.exe silently changes to
 /// the Windows directory. Other shells, including PowerShell, can retain it.
+/// `starts` is the program that starts, as [`quote_for_batch`] chose it:
+/// cmd.exe for a batch file, however its name is spelled.
 #[cfg(windows)]
-fn check_cmd_working_directory(command: &CommandBuilder) -> Result<(), LaunchError> {
+fn check_cmd_working_directory(
+    command: &CommandBuilder,
+    starts: Option<&std::path::Path>,
+) -> Result<(), LaunchError> {
     use std::ffi::OsStr;
-    use std::path::{Component, Path, Prefix};
+    use std::path::Path;
     let Some(path) = command.get_cwd().map(Path::new) else {
         return Ok(());
     };
-    if let Some(Component::Prefix(prefix)) = path.components().next()
-        && matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
-    {
-        let program = command
-            .get_argv()
-            .first()
-            .map(AsRef::as_ref)
+    if on_another_machine(path) {
+        // The app's own shell when nothing was named.
+        let program = starts
+            .map(Path::as_os_str)
             .or_else(|| command.get_env("ComSpec"))
             .unwrap_or(OsStr::new("cmd.exe"));
-        if Path::new(program).file_name().is_some_and(|name| {
-            name.eq_ignore_ascii_case("cmd.exe") || name.eq_ignore_ascii_case("cmd")
-        }) {
+        if tauminus_domain::windows_command::is_cmd(&Path::new(program).to_string_lossy()) {
             return Err(LaunchError::FolderUnavailable {
                 path: path.to_owned(),
                 source: io::Error::new(
@@ -615,6 +717,92 @@ fn check_cmd_working_directory(command: &CommandBuilder) -> Result<(), LaunchErr
         }
     }
     Ok(())
+}
+
+/// Starts the program `command` names as resolved once, so what is checked
+/// here is what starts. Windows runs a batch file through cmd.exe, which
+/// reads the command line by rules of its own: `&` there would start a
+/// second command and `%NAME%` would be replaced. A batch file starts through
+/// the system's cmd.exe with a line that hands it each argument as it is.
+///
+/// Gives what starts, as Windows reads its name; nothing for the app's own
+/// shell.
+#[cfg(windows)]
+fn quote_for_batch(
+    command: &mut CommandBuilder,
+) -> Result<Option<std::path::PathBuf>, LaunchError> {
+    use std::path::Path;
+    use tauminus_domain::windows_command;
+    if command.is_default_prog() {
+        return Ok(None);
+    }
+    let found = resolved(command);
+    let program = found
+        .clone()
+        .unwrap_or_else(|| command.get_argv()[0].clone());
+    // As Windows reads it: `x.cmd\.` and `x.cmd .` are `x.cmd`.
+    let full = Path::new(&program)
+        .is_absolute()
+        .then(|| std::path::absolute(&program).ok())
+        .flatten();
+    let named = full
+        .as_ref()
+        .map_or(program.as_os_str(), |full| full.as_os_str());
+    if !windows_command::is_batch(&named.to_string_lossy()) {
+        let starts = std::path::PathBuf::from(named);
+        // Not found that way, as with a `PATH` that is not text: the
+        // system's own search, which takes any name, looks for it.
+        if found.is_some() {
+            command.launch_as(program, None);
+        }
+        return Ok(Some(starts));
+    }
+    let refused = |source: io::Error| LaunchError::Spawn {
+        program: named.to_string_lossy().into_owned(),
+        source,
+    };
+    let invalid = |why: &str| refused(io::Error::new(io::ErrorKind::InvalidInput, why));
+    // cmd.exe would look for a name it is given in the folder first.
+    let script = full
+        .as_deref()
+        .filter(|full| full.is_file())
+        .ok_or_else(|| refused(io::ErrorKind::NotFound.into()))?
+        .to_str()
+        .ok_or_else(|| invalid("a batch file's path is not Unicode"))?;
+    let args = command.get_argv()[1..]
+        .iter()
+        .map(|arg| {
+            arg.to_str()
+                .ok_or_else(|| invalid("an argument for a batch file is not Unicode"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let line = windows_command::batch_command_line(script, &args)
+        .map_err(|why| refused(io::Error::new(io::ErrorKind::InvalidInput, why)))?;
+    let cmd = system_cmd().map_err(refused)?;
+    command.launch_as(cmd.clone().into_os_string(), Some(line.into()));
+    Ok(Some(cmd))
+}
+
+/// The system's own cmd.exe. Not `ComSpec`, which names whatever the
+/// environment says.
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "GetSystemDirectoryW has no safe binding in the dependency tree"
+)]
+fn system_cmd() -> io::Result<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt as _;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut folder = [0_u16; 261];
+    let length = u32::try_from(folder.len()).unwrap_or(u32::MAX);
+    // SAFETY: the buffer is live and `length` units long.
+    let written = unsafe { GetSystemDirectoryW(folder.as_mut_ptr(), length) };
+    let folder = usize::try_from(written)
+        .ok()
+        .and_then(|n| folder.get(..n))
+        .filter(|folder| !folder.is_empty())
+        .ok_or_else(io::Error::last_os_error)?;
+    Ok(std::path::PathBuf::from(std::ffi::OsString::from_wide(folder)).join("cmd.exe"))
 }
 
 fn remove_launcher_environment(command: &mut CommandBuilder) {

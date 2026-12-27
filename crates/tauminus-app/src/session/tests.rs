@@ -4167,7 +4167,7 @@ impl Terminator for Rooted {
 #[tokio::test(start_paused = true)]
 async fn an_observed_pane_feeds_the_observer() {
     use crate::observer::engine::Evidence;
-    use crate::observer::feed::{Feed, Lifecycle, Observed};
+    use crate::observer::feed::{Feed, Lifecycle, Observed, Update};
     use crate::observer::{ObservationHub, ObserverMode};
 
     let h = Harness::new(config());
@@ -4230,6 +4230,32 @@ async fn an_observed_pane_feeds_the_observer() {
         ]
     );
     while input_rx.try_recv().is_ok() {}
+
+    // A picture from the session's holder has the modes that are on. They
+    // count for nothing once: the line above may have come after it.
+    for counts in [false, true] {
+        for paint in [
+            Repaint::Start { fresh: true },
+            Repaint::Bytes(b"\x1b[?1049h".to_vec()),
+            Repaint::End { same: false },
+        ] {
+            events_tx.send(TerminalEvent::Repaint(paint)).await.unwrap();
+        }
+        settle().await;
+        let updates = queues.updates.take();
+        assert!(
+            matches!(
+                updates[..],
+                [Update {
+                    resync: Some(Observed::Resync { session, interactive, .. }),
+                    report: None,
+                    cleared: [None, None],
+                }] if session == id && interactive == counts
+            ),
+            "{updates:?}"
+        );
+        assert!(queues.evidence.try_recv().is_err());
+    }
 
     drop(events_tx);
     settle().await;

@@ -145,6 +145,12 @@ jobs:
         if: runner.os != 'Linux'
         run: cargo test --workspace --locked
 
+      # Reaches a folder through this machine's administrative share, which
+      # the hosted Windows runner has.
+      - name: Test what needs an administrative share on Windows
+        if: runner.os == 'Windows'
+        run: cargo test --locked -p tauminus-guard --test hold_windows cmd_does_not_start_in_a_folder_on_another_machine -- --ignored --exact
+
       - name: Test Rust and verify the Linux secret-flow receivers
         id: receivers
         if: runner.os == 'Linux'

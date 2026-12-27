@@ -5681,7 +5681,9 @@ dependencies = [
  "tauminus-pty",
  "tauminus-ssh",
  "tauminus-store",
+ "tempfile",
  "tokio",
+ "uds_windows",
  "windows-sys 0.101.0",
 ]
 
@@ -5745,6 +5747,7 @@ name = "tauminus-pty"
 version = "0.1.0"
 dependencies = [
  "filedescriptor",
+ "getrandom 0.4.4",
  "memmap2",
  "nix 0.28.0",
  "portable-pty",
@@ -5757,6 +5760,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "uds_windows",
  "windows-sys 0.101.0",
  "xattr",
  "zeroize",
