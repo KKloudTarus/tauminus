@@ -252,24 +252,20 @@ async fn an_upload_whose_checksum_differs_is_removed_and_reported() {
 }
 
 #[tokio::test]
-async fn upgrading_the_protocol_one_helper_keeps_old_hooks_and_installs_the_required_release() {
+async fn upgrading_the_protocol_one_helper_keeps_it_and_installs_the_required_release() {
     check_side_by_side_upgrade("0.0.0", "tauminus-guard").await;
 }
 
 #[tokio::test]
-async fn the_supervised_codex_helper_is_upgraded_without_replacing_its_binary() {
+async fn an_update_keeps_each_earlier_helper() {
     check_side_by_side_upgrade("0.0.2", "tauminus-guard").await;
-}
-
-#[tokio::test]
-async fn updating_for_supervised_codex_0_175_keeps_the_previous_helper() {
     check_side_by_side_upgrade("0.0.3", "tauminus-guard").await;
     check_side_by_side_upgrade("0.0.4", "tauminus").await;
     check_side_by_side_upgrade("0.0.5", "tauminus").await;
 }
 
 async fn check_side_by_side_upgrade(previous: &str, previous_binary: &str) {
-    use tauminus_domain::agent_journal::{HELPER_FILE, HELPER_FOLDER, HELPER_VERSION};
+    use tauminus_domain::agent_helper::{HELPER_FILE, HELPER_FOLDER, HELPER_VERSION};
     let rig = super::fake_host::rig_for_version(HELPER_VERSION);
     trusted_dirs(&rig);
     let old_dir = dir(&format!("{HELPER_FOLDER}/{previous}"));
@@ -480,7 +476,7 @@ async fn a_publish_that_fails_leaves_no_partial_and_the_old_file() {
 }
 
 #[tokio::test]
-async fn a_saved_windows_host_explains_the_local_helper_and_refuses_installation() {
+async fn a_saved_windows_host_says_why_it_has_no_helper_and_refuses_installation() {
     let rig = rig();
     *rig.hosts.family.lock().unwrap() = OsFamily::Windows;
     let HelperStatus::Unavailable { why, offer, .. } = rig.installer.status(&host()).await else {
@@ -489,7 +485,7 @@ async fn a_saved_windows_host_explains_the_local_helper_and_refuses_installation
     assert_eq!(why, Unavailable::WindowsHost);
     assert!(offer.is_none(), "no install is offered on Windows");
     let message = why.message();
-    assert!(message.contains("on this computer only"), "{message}");
+    assert!(message.contains("Windows host"), "{message}");
     assert_eq!(why.action(), None);
     // An install writes nothing.
     let asked = InstallRequest {

@@ -3,11 +3,13 @@
 """Prepare and publish a directory copy on the current SSH account's filesystem."""
 import ctypes
 import errno
+import hashlib
 import os
 import secrets
 import signal
 import stat
 import sys
+import time
 from contextlib import ExitStack
 
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -230,6 +232,35 @@ def discard_empty(stack, work, receipt):
     os.rmdir(wrapper, dir_fd=fd)
     return "OK"
 
+# The caller has moved this file aside, so its name is missing until the reply. It
+# waits as long as there is progress. Nobody reads that any more once it has gone,
+# and then the next line ends this. A program can still write to the file afterwards,
+# also through a mapping, whose writes need not show in the times of the file.
+def digest(stack, parent, name):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent)
+    stack.callback(os.close, fd)
+    # Who writes can set the modification time back, but not the time of the change.
+    def version(info):
+        return (identity(info), info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    before = os.fstat(fd)
+    if not stat.S_ISREG(before.st_mode):
+        return "CHANGED"
+    contents = hashlib.sha256()
+    left = before.st_size
+    said = time.monotonic()
+    while left:
+        chunk = os.read(fd, min(left, 1 << 20))
+        if not chunk:
+            return "CHANGED"
+        contents.update(chunk)
+        left -= len(chunk)
+        if time.monotonic() - said >= 5:
+            print("reading", flush=True)
+            said = time.monotonic()
+    if version(os.stat(name, dir_fd=parent, follow_symlinks=False)) != version(before):
+        return "CHANGED"
+    return "DIGEST " + contents.hexdigest()
+
 def run():
     action, path, *args = (bytes.fromhex(arg) for arg in sys.argv[1:])
     native = publisher()
@@ -275,6 +306,8 @@ def run():
                     return "CHANGED"
                 raise OSError(code, "unable to move file exclusively")
             return "OK"
+        if action == b"digest-file":
+            return digest(stack, target, name)
         if action == b"prepare":
             return prepare(parent, name, target)
         work, receipt, mode, modified = args

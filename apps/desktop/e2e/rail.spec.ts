@@ -253,7 +253,7 @@ test("reorder is off inside the rail flyout", async ({ page }) => {
   await f.ready();
 
   // Collapse to rail and open dev-box flyout.
-  await page.keyboard.press(process.platform === "darwin" ? "Meta+Shift+H" : "Control+Shift+H");
+  await page.keyboard.press("Control+Shift+H");
   await expect(f.rail).toBeVisible();
   await f.railHost("dev-box").click();
   const fly = f.flyout("dev-box");

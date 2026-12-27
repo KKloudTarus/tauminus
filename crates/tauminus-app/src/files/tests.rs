@@ -1727,6 +1727,26 @@ mod host_to_host {
     }
 
     #[tokio::test]
+    async fn a_finished_upload_or_copy_shows_what_the_user_has_to_know() {
+        let (connector, files, from, to) = two_hosts(300_000).await;
+        for warning in [None, Some("the original was kept")] {
+            let expected = warning.map(str::to_owned);
+            (*side(&connector, 1).sftp.store.warning.lock().unwrap()).clone_from(&expected);
+            let copy = files
+                .copy(from, "/srv/a.bin", to, "/out", true, "/tmp/state".into())
+                .unwrap();
+            let upload = files
+                .upload(to, Path::new("/tmp/f"), "/srv", true, "/tmp/state".into())
+                .unwrap();
+            for id in [copy, upload] {
+                let row = until(&files, id, |row| row.status.is_finished()).await;
+                assert_eq!(row.status, TransferStatus::Completed);
+                assert_eq!(row.note, expected);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_copy_between_two_hosts_lands_with_its_mode_and_time() {
         let (connector, files, from, to) = two_hosts(300_000).await;
         files
