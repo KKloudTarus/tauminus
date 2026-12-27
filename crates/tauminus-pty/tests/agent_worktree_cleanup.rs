@@ -23,7 +23,6 @@ use tauminus_domain::{
     HostPath, HostRef, Inventory, OsFamily, Project, ProjectId, ProjectList, ProjectOrigin,
 };
 use tauminus_pty::LocalHost;
-use tokio::process::Command;
 use tokio::sync::watch;
 
 #[derive(Default)]
