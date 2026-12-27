@@ -27,6 +27,8 @@ use tauminus_pty::{IntegratedPtyLauncher, ShellIntegration};
 
 mod windows_fixture;
 
+use windows_fixture::alive;
+
 const GUARD: &str = env!("CARGO_BIN_EXE_tauminus-guard");
 const SOON: Duration = Duration::from_secs(30);
 
@@ -39,15 +41,6 @@ fn eventually<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
         assert!(Instant::now() < until, "{what} did not happen");
         std::thread::sleep(Duration::from_millis(20));
     }
-}
-
-fn alive(pid: u32) -> bool {
-    let out = Command::new("tasklist")
-        .args(["/NH", "/FO", "CSV", "/FI"])
-        .arg(format!("PID eq {pid}"))
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
 }
 
 /// A home folder. What a failed test left running ends with it.
@@ -408,10 +401,13 @@ fn closing_a_tab_ends_its_program() {
     let app = App::start(&home);
     let (id, view) = app.open(&format!("echo up & {AWHILE}"));
     view.wait("up");
-    let program = home.program(id);
+    let program = windows_fixture::Opened::open(home.program(id), None).expect("the program runs");
     app.sessions.close(id).unwrap();
     eventually("nothing left", || app.kept().is_empty().then_some(()));
-    eventually("the end of the program", || (!alive(program)).then_some(()));
+    assert!(
+        program.ends_within(SOON),
+        "the program outlived its session"
+    );
 }
 
 #[test]

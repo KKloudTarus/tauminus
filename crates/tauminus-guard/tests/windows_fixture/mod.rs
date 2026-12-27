@@ -65,13 +65,24 @@ impl Opened {
         (read != 0 && opened.runs() && start.is_none_or(|start| start == started)).then_some(opened)
     }
 
+    /// Whether it still runs, asked now.
+    pub(crate) fn runs(&self) -> bool {
+        self.wait(std::time::Duration::ZERO) == windows_sys::Win32::Foundation::WAIT_TIMEOUT
+    }
+
+    /// Whether it ends within `time`. Windows ends a process some time
+    /// after it is told to.
+    pub(crate) fn ends_within(&self, time: std::time::Duration) -> bool {
+        self.wait(time) == windows_sys::Win32::Foundation::WAIT_OBJECT_0
+    }
+
     #[expect(unsafe_code, reason = "the process calls have no safe binding")]
-    fn runs(&self) -> bool {
+    fn wait(&self, time: std::time::Duration) -> u32 {
         use std::os::windows::io::AsRawHandle as _;
-        use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
         use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        let millis = u32::try_from(time.as_millis()).unwrap_or(u32::MAX - 1);
         // SAFETY: the handle is open for as long as `self`.
-        unsafe { WaitForSingleObject(self.handle.as_raw_handle(), 0) == WAIT_TIMEOUT }
+        unsafe { WaitForSingleObject(self.handle.as_raw_handle(), millis) }
     }
 
     /// Ends it if it still runs. One that ended is left alone.
@@ -84,6 +95,12 @@ impl Opened {
             unsafe { TerminateProcess(self.handle.as_raw_handle(), 1) };
         }
     }
+}
+
+/// Whether the process `pid` runs, asked of Windows at once: `tasklist`
+/// takes long enough under load to miss a moment a test checks.
+pub(crate) fn alive(pid: u32) -> bool {
+    Opened::open(pid, None).is_some()
 }
 
 /// A record of a holder that had this number from another start: the
