@@ -590,6 +590,7 @@ export class TerminalController {
   readonly #specChanged: (() => void) | undefined;
 
   readonly #leftRunning: (() => void) | undefined;
+  readonly #closeFailed: ((retry: () => Promise<void>) => void) | undefined;
 
   /** Nobody could say whether the session it was made for runs. */
   #unsure = false;
@@ -840,6 +841,7 @@ export class TerminalController {
   /** Questions from the connect, oldest first; the view shows the first. */
   #prompts: { prompt: PromptKind; resolve: (answer: AnswerSpec) => void }[] = [];
   #disposed = false;
+  #preserveRecovery = false;
   /**
    * Parsed bytes not yet acknowledged to the backend: waiting for `open` to
    * resolve, for the ack in flight to finish, or for a retry after a failure.
@@ -933,6 +935,7 @@ export class TerminalController {
       specChanged?: () => void;
       /** Called after its tab closed when its session could not be ended: nobody could say whether it runs. */
       leftRunning?: () => void;
+      closeFailed?: (retry: () => Promise<void>) => void;
       /** Files hosts send with `sz`, or take with `rz`. */
       zmodem?: ZmodemHub;
       /** The Terminal settings for this pane's host; the shipped values without it. */
@@ -972,6 +975,7 @@ export class TerminalController {
     this.#openOutput = options.openOutput;
     this.#specChanged = options.specChanged;
     this.#leftRunning = options.leftRunning;
+    this.#closeFailed = options.closeFailed;
     this.#openLink = options.openLink;
     this.#suggestions = options.suggestions;
     this.#paths = options.paths;
@@ -4297,6 +4301,7 @@ export class TerminalController {
     return (
       this.#started &&
       (this.mayStillRun ||
+        (this.#status.kind === "exited" && this.#status.lost === true) ||
         ["starting", "running", "cached", "away"].includes(this.getStatus().kind))
     );
   }
@@ -4378,9 +4383,18 @@ export class TerminalController {
       options?.preserveRecovery === true &&
       ((this.#status.kind === "exited" && this.#status.lost === true) ||
         (!this.#session && !this.#ended && this.#adopt !== undefined));
-    const closing = (this.#session ?? (preserveRecovery ? undefined : this.#ended))
-      ?.close()
-      .catch(ignoreEndedSession);
+    this.#preserveRecovery = preserveRecovery;
+    const closingSession = this.#session ?? (preserveRecovery ? undefined : this.#ended);
+    const retryClose = async (): Promise<void> => {
+      try {
+        await closingSession?.close();
+      } catch (error) {
+        if (isEndedSession(error)) return;
+        if (this.#closeFailed) this.#closeFailed(retryClose);
+        else ignoreEndedSession(error);
+      }
+    };
+    const closing = closingSession ? retryClose() : undefined;
     this.#ended = undefined;
     // A session it was made for and has yet to show ends with its tab as well.
     // One that only may still run does not: nobody was asked, and the next
@@ -4632,7 +4646,8 @@ export class TerminalController {
         if (!current()) {
           // Stopped or gone while connecting.
           // The pane that took this one's place waits for this close too.
-          return opened.close().catch(ignoreEndedSession);
+          if (!this.#preserveRecovery) return opened.close().catch(ignoreEndedSession);
+          return undefined;
         }
         this.#opening = false;
         this.#adopt = undefined;

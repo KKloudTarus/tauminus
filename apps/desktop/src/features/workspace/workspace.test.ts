@@ -14,7 +14,7 @@ import {
 } from "./workspace.ts";
 
 class FakeTerminal implements PaneTerminal {
-  status: { kind: string; code?: number | null } = { kind: "running" };
+  status: { kind: string; code?: number | null; lost?: boolean } = { kind: "running" };
   disposed = 0;
   preservedRecovery = false;
   focused = 0;
@@ -38,8 +38,8 @@ class FakeTerminal implements PaneTerminal {
     this.disposed += 1;
   }
 
-  exit(code: number | null) {
-    this.status = { kind: "exited", code };
+  exit(code: number | null, lost = false) {
+    this.status = { kind: "exited", code, ...(lost ? { lost: true } : {}) };
     for (const listener of this.#listeners) listener();
   }
 }
@@ -572,6 +572,21 @@ it("distinguishes leaving a layout from explicitly closing its tabs", () => {
   workspace.closeTab(workspace.activeTab!.id);
   expect(closed.disposed).toBe(1);
   expect(closed.preservedRecovery).toBe(false);
+});
+
+it("keeps a lost warning reachable when its retained pane reports its loss again", () => {
+  const { workspace, terminals } = setup();
+  workspace.newTab(HOME_TERMINAL);
+  const id = workspace.activeTab!.focused;
+  const terminal = terminals.get(id)!;
+  terminal.status = { kind: "exited", code: null, lost: true };
+  workspace.leaveLayout(() => true);
+  terminal.exit(null, true);
+  expect(workspace.getRetainedTerminals()).toHaveLength(1);
+  expect(terminal.disposed).toBe(0);
+  workspace.returnRetained(id);
+  expect(workspace.terminal(id)).toBe(terminal);
+  // A repeated lost status must retain the pane; ordinary exits still release it.
 });
 
 it("returns and reuses retained panes without opening a new terminal", () => {

@@ -43,6 +43,7 @@ class Backend {
   started = 0;
   /** What reading the list fails with. */
   listError: unknown;
+  closeFailures = 0;
   /** What showing a session fails with. */
   attachError: unknown;
   /** Their holders cannot be reached now. */
@@ -95,6 +96,13 @@ class Backend {
         resize: async () => {},
         acknowledge: async () => {},
         close: async () => {
+          if (this.closeFailures > 0) {
+            this.closeFailures -= 1;
+            throw new SessionCommandError({
+              code: "unavailable",
+              message: "record cleanup failed",
+            });
+          }
           if (here) this.sessions.delete(one.view.id);
         },
       };
@@ -203,6 +211,33 @@ function lines(terminal: ReturnType<typeof terminals>[number]): string[] {
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 describe("a page that loads while sessions run", () => {
+  it("offers Try again through the workspace toast when closing a recovery record fails", async () => {
+    const backend = new Backend();
+    const held = backend.run({ end: { exitCode: null, lost: true } });
+    held.screen = "This session was lost. Its program still runs (process 4711).";
+    const app = await load(backend, fakeWorkspace());
+    const [controller] = terminals(app);
+    await vi.waitFor(() => expect(controller!.status.kind).toBe("exited"));
+    await settle();
+    const notices: {
+      message: string;
+      label: string | undefined;
+      retry: (() => void) | undefined;
+    }[] = [];
+    const stop = app.onToast((message, options) =>
+      notices.push({ message, label: options?.action?.label, retry: options?.action?.run }),
+    );
+    backend.closeFailures = 1;
+    app.workspace.closeTab(app.workspace.getSnapshot().tabs[0]!.id);
+    await controller!.closed;
+    expect(backend.sessions.has(held.view.id)).toBe(true);
+    expect(notices.at(-1)?.message).toContain("could not be closed");
+    expect(notices.at(-1)?.label).toBe("Try again");
+    notices.at(-1)!.retry!();
+    await vi.waitFor(() => expect(backend.sessions.has(held.view.id)).toBe(false));
+    stop();
+  });
+
   it("keeps each split's session through a hundred reloads under output", async () => {
     const backend = new Backend();
     const store = fakeWorkspace();

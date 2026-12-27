@@ -194,6 +194,16 @@ export function createWorkspace(
         mac: app.platform === "mac",
         ...(app.zmodem ? { zmodem: app.zmodem } : {}),
         specChanged: () => app.savedWorkspaces.paneSpecChanged?.(),
+        closeFailed: (retry) =>
+          app.toast("The terminal session could not be closed. Try again.", {
+            kind: "error",
+            action: {
+              label: "Try again",
+              run: () => {
+                void retry();
+              },
+            },
+          }),
         leftRunning: () =>
           app.hosts.notify(
             "The terminal in the closed tab could not be reached, so its process may still run. It gets a tab again when the window reloads",

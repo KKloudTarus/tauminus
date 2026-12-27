@@ -39,7 +39,7 @@ export interface PaneTerminal {
   readonly keepAfterExit?: boolean;
   /** It failed to show a session that may go on, so it is not over. */
   readonly mayStillRun?: boolean;
-  getStatus(): { kind: string; code?: unknown };
+  getStatus(): { kind: string; code?: unknown; lost?: boolean };
   subscribe(listener: () => void): () => void;
   focus(): void;
   dispose(options?: { preserveRecovery?: boolean }): void;
@@ -839,7 +839,10 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
       const terminal = entry.terminal;
       const unsubscribe = terminal.subscribe(() => {
         const kind = terminal.getStatus().kind;
-        if (kind === "exited" || (kind === "failed" && !terminal.mayStillRun)) {
+        if (
+          (kind === "exited" && !terminal.getStatus().lost) ||
+          (kind === "failed" && !terminal.mayStillRun)
+        ) {
           this.#releaseBackground(id);
           this.#update(this.#snapshot);
         }

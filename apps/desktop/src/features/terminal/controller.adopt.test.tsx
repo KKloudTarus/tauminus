@@ -226,6 +226,39 @@ const scrollback = (shell: Partial<ShellStateView> = SHELL, rows = "older\r\n"):
 });
 
 describe("a terminal that shows a session already running", () => {
+  it("keeps an unread lost warning eligible for the retained panes list", async () => {
+    const sessions = lostSession();
+    const controller = adopt(sessions, { renderer: "dom" });
+    controller.setUnseen(true);
+    await render(<TerminalView controller={controller} className="h-[300px] w-[600px]" />);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("exited"));
+    expect(controller.keepsProcessOnSwitch).toBe(true);
+    expect(sessions.session.shown).not.toHaveBeenCalled();
+  });
+
+  it("offers another close attempt when recovery cleanup fails after disposal", async () => {
+    const sessions = lostSession();
+    sessions.session.close.mockRejectedValueOnce(
+      new SessionCommandError({ code: "unavailable", message: "cleanup failed" }),
+    );
+    let retry: (() => Promise<void>) | undefined;
+    const closeFailed = vi.fn<(again: () => Promise<void>) => void>((again) => {
+      retry = again;
+    });
+    const controller = adopt(sessions, { renderer: "dom", closeFailed });
+    controller.setUnseen(true);
+    await render(<TerminalView controller={controller} className="h-[300px] w-[600px]" />);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("exited"));
+    controller.dispose();
+    await controller.closed;
+    expect(closeFailed).toHaveBeenCalledTimes(1);
+    expect(sessions.session.close).toHaveBeenCalledTimes(1);
+    expect(retry).toBeDefined();
+    await retry!();
+    expect(sessions.session.close).toHaveBeenCalledTimes(2);
+    expect(closeFailed).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps the active grid when only a clipping ancestor resizes", async () => {
     const sessions = new LiveSession("ready");
     const controller = new TerminalController(sessions, {
@@ -501,6 +534,30 @@ describe("a terminal that shows a session already running", () => {
     document.dispatchEvent(new Event("visibilitychange"));
     await frames();
     expect(sessions.session.shown).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves an unread recovery record when attach replies after leaving the layout", async () => {
+    const sessions = lostSession();
+    let reply!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      reply = resolve;
+    });
+    const attach = sessions.attach.bind(sessions);
+    sessions.attach = async (id, events) => {
+      const opened = await attach(id, events);
+      await pending;
+      return opened;
+    };
+    const controller = adopt(sessions, { renderer: "dom" });
+    controller.setUnseen(true);
+    await render(<TerminalView controller={controller} className="h-[300px] w-[600px]" />);
+    await vi.waitFor(() => expect(screen(controller).join("\n")).toContain("4711"));
+    controller.dispose({ preserveRecovery: true });
+    reply();
+    await controller.closed;
+    expect(sessions.session.close).not.toHaveBeenCalled();
+    expect(sessions.session.shown).not.toHaveBeenCalled();
+    expect(sessions.ended).toEqual([]);
   });
 
   it("waits for the attach reply before confirming an already painted loss", async () => {
