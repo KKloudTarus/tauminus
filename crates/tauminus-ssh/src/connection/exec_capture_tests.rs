@@ -459,20 +459,31 @@ async fn only_output_that_is_kept_counts_against_its_limit() {
     let connection = connected_fixture(Arc::new(Fixture::default())).await;
     let minute = Duration::from_secs(60);
     let silence = Patience::Silence(minute, "reading\n");
+    let reply = Ok(b"hello\nOK\n".to_vec());
     let long = Err("remote command output exceeded limit".to_owned());
-    for (command, patience, expected) in [
-        ("works reading\n", silence, Ok(b"hello\nOK\n".to_vec())),
+    for (command, patience, limit, expected) in [
+        ("works reading\n", silence, 32 * 1024, reply.clone()),
+        // No room for one such line beside the reply, whole or in two packets.
+        ("works reading\n", silence, 9, reply),
+        ("works reading\n", silence, 8, long.clone()),
         // Any other line is kept, and so is this one when nothing is said of it.
-        ("works reading.\n", silence, long.clone()),
-        ("works reading\n", Patience::Total(minute), long.clone()),
+        ("works reading.\n", silence, 32 * 1024, long.clone()),
+        (
+            "works reading\n",
+            Patience::Total(minute),
+            32 * 1024,
+            long.clone(),
+        ),
         // One line without an end.
-        ("works reading ", silence, long),
+        ("works reading ", silence, 32 * 1024, long.clone()),
+        // The beginning of such a line, and then the output ends.
+        ("status-first", Patience::Silence(minute, "abcd\n"), 2, long),
     ] {
-        let run = connection.exec_capture_if(|| Some(command), patience, 32 * 1024);
+        let run = connection.exec_capture_if(|| Some(command), patience, limit);
         assert_eq!(
             run.await.map(|run| run.unwrap().stdout),
             expected,
-            "{command}"
+            "{command}, {limit}"
         );
     }
 }

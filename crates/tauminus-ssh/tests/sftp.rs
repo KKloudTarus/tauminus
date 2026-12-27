@@ -1099,20 +1099,22 @@ async fn replace_names_an_original_that_cannot_be_deleted() {
     assert!(warning.contains("could not be deleted"), "{warning}");
     assert!(warning.contains(name), "{warning}");
 
-    let replace_again = async || {
-        let approval = approval().await.unwrap();
-        let (report, _) = progress();
-        setup
+    // It does not stand in the way of the next one.
+    for replaced in 2..=3 {
+        let mut attempt = tauminus_app::ports::UploadAttempt {
+            interactive: true,
+            approval: approval().await.unwrap(),
+            ..Default::default()
+        };
+        let replace = setup
             .sftp
-            .upload_interactive(&job, report, never(), approval)
-            .await
-    };
-    let Err(SftpError::Server(reason)) = replace_again().await else {
-        panic!("the original is still there");
-    };
-    assert!(reason.contains(name), "{reason}");
-    std::fs::remove_file(&old).unwrap();
-    replace_again().await.unwrap();
+            .upload_attempt(&job, progress().0, never(), &mut attempt);
+        replace.await.unwrap();
+        let warning = attempt.warning.unwrap();
+        assert!(!warning.contains(name), "{warning}");
+        let kept = left_in(&setup.scratch.0, "tauminus-old");
+        assert_eq!(kept.len(), replaced, "{kept:?}");
+    }
 }
 
 /// The processes that compute a digest of a file in `folder` for Replace.
@@ -4172,6 +4174,41 @@ mod host_to_host {
         assert_eq!(swap_files(&a), Vec::<std::path::PathBuf>::new());
     }
 
+    /// A disk of the host may not be mounted yet after a restart.
+    #[tokio::test]
+    async fn a_missing_folder_does_not_settle_a_cut_swap() {
+        let (Some(a), Some(b)) = (setup().await, setup().await) else {
+            return;
+        };
+        write_pattern(&a.scratch.path("source"), MIB).await;
+        let Some((aside, record)) = cut_to_aside(&a, &b).await else {
+            panic!("no delay cut the swap between its two renames");
+        };
+        let copy_job = job(&a, &b, "source", "target");
+        let away = b.scratch.0.with_extension("away");
+        std::fs::rename(&b.scratch.0, &away).unwrap();
+        let retry = copy(&*a.sftp, &*b.sftp, &copy_job, progress().0, never())
+            .await
+            .map(drop);
+        let discard = b.sftp.discard(&TransferJob::Copy(copy_job.clone())).await;
+        std::fs::rename(&away, &b.scratch.0).unwrap();
+        let name = aside.file_name().unwrap().to_str().unwrap();
+        for result in [retry, discard] {
+            assert!(
+                matches!(&result, Err(SftpError::Server(why)) if why.contains(name)),
+                "{result:?}"
+            );
+        }
+        assert!(record.exists());
+        assert_eq!(std::fs::read(&aside).unwrap(), b"original");
+        // With the folder back, the original goes back, and then the copy.
+        copy(&*a.sftp, &*b.sftp, &copy_job, progress().0, never())
+            .await
+            .unwrap();
+        assert!(!aside.exists());
+        assert!(!record.exists());
+    }
+
     #[tokio::test]
     async fn a_foreign_file_and_a_removed_part_never_get_the_original_deleted() {
         let (Some(a), Some(b)) = (setup().await, setup().await) else {
@@ -4208,46 +4245,173 @@ mod host_to_host {
         assert!(record.exists(), "the record stays");
     }
 
+    /// Replaces `target` on `b` and loses the link right before the original
+    /// is deleted. Returns the file kept aside, and the record at that moment
+    /// with its path: what an app that ends there leaves behind.
+    async fn cut_before_the_removal(
+        a: &Setup,
+        b: &Setup,
+    ) -> (std::path::PathBuf, (std::path::PathBuf, Vec<u8>)) {
+        std::fs::write(b.scratch.path("target"), b"original").unwrap();
+        let taken = Arc::new(std::sync::Mutex::new(None));
+        let _hook = {
+            let (taken, state, sshd) = (Arc::clone(&taken), a.scratch.path("state"), b.sshd.pid());
+            tauminus_ssh::testing::before_original_removed(&b.remote("target"), move || {
+                let record = left_in(&state, ".swap").remove(0);
+                let bytes = std::fs::read(&record).unwrap();
+                *taken.lock().unwrap() = Some((record, bytes));
+                kill_sessions_of(sshd);
+            })
+        };
+        let copy_job = job(a, b, "source", "target");
+        copy(&*a.sftp, &*b.sftp, &copy_job, progress().0, never())
+            .await
+            .expect("the copy is in place");
+        let aside = aside_files(&b.scratch.0);
+        assert_eq!(aside.len(), 1, "the original was not deleted");
+        assert_eq!(std::fs::read(&aside[0]).unwrap(), b"original");
+        assert_eq!(swap_files(a), Vec::<std::path::PathBuf>::new());
+        let record = taken.lock().unwrap().take();
+        (aside[0].clone(), record.expect("it got that far"))
+    }
+
+    /// What happened to the file a replacement left beside its target.
+    #[derive(Clone, Copy, Debug)]
+    enum Since {
+        Nothing,
+        /// Saved in place.
+        Edited,
+        /// Moved away, and another file saved under its name.
+        Substituted,
+    }
+
+    impl Since {
+        const ALL: [Self; 3] = [Self::Nothing, Self::Edited, Self::Substituted];
+
+        /// Does it to `aside`, and returns the bytes it holds from then on.
+        /// Size and time stay, so nothing but the bytes tells of it.
+        fn happens_to(self, aside: &Path) -> &'static [u8] {
+            let time = std::fs::metadata(aside).unwrap().modified().unwrap();
+            let bytes: &[u8; 8] = match self {
+                Self::Nothing => b"original",
+                Self::Edited => b"edited!!",
+                Self::Substituted => b"replaced",
+            };
+            if matches!(self, Self::Substituted) {
+                std::fs::rename(aside, aside.with_file_name("moved-away")).unwrap();
+            }
+            std::fs::write(aside, bytes).unwrap();
+            set_time(aside, time);
+            bytes
+        }
+    }
+
+    /// Two retries, a Replace of the user and a discard name the file at
+    /// `aside` and leave it, the target and the record alone. Once the user
+    /// gave that file another name, the copy runs, and the file keeps its
+    /// bytes.
+    async fn no_retry_deletes(
+        a: &Setup,
+        (b, sftp): (&Setup, &dyn SftpPort),
+        (aside, record): (&Path, &Path),
+        bytes: &[u8],
+        what: &str,
+    ) {
+        let copy_job = job(a, b, "source", "target");
+        let mut replace = upload(a, "source", "unused");
+        replace.remote.clone_from(&copy_job.to);
+        replace.host.clone_from(&copy_job.to_host);
+        replace.destination_login = Some(copy_job.to_login.clone());
+        let name = aside.file_name().unwrap().to_str().unwrap();
+        let there = || std::fs::read(b.scratch.path("target")).ok();
+        let target = there();
+        for step in ["first retry", "second retry", "replace", "discard"] {
+            let result = match step {
+                "discard" => sftp.discard(&TransferJob::Copy(copy_job.clone())).await,
+                "replace" => {
+                    let approval = tauminus_app::FileVersion::remote(sftp, &replace.remote);
+                    let approval = approval.await.unwrap();
+                    sftp.upload_interactive(&replace, progress().0, never(), approval)
+                        .await
+                        .map(drop)
+                }
+                _ => copy(&*a.sftp, sftp, &copy_job, progress().0, never())
+                    .await
+                    .map(drop),
+            };
+            let Err(SftpError::Server(why)) = result else {
+                panic!("{what}, {step}: {result:?}");
+            };
+            let said = if target.is_some() {
+                "nothing has to be sent again"
+            } else {
+                "where nothing is now"
+            };
+            assert!(why.contains(said), "{what}, {step}: {why}");
+            assert!(why.contains(name), "{what}, {step}: {why}");
+            assert_eq!(std::fs::read(aside).unwrap(), bytes, "{what}, {step}");
+            assert!(record.exists(), "{what}, {step}");
+            assert_eq!(there(), target, "{what}, {step}");
+        }
+        let mine = aside.with_file_name("mine");
+        std::fs::rename(aside, &mine).unwrap();
+        copy(&*a.sftp, sftp, &copy_job, progress().0, never())
+            .await
+            .unwrap_or_else(|error| panic!("{what}: {error:?}"));
+        assert_eq!(std::fs::read(&mine).unwrap(), bytes, "{what}");
+        assert!(!record.exists(), "{what}");
+        assert_eq!(aside_files(&b.scratch.0), Vec::<std::path::PathBuf>::new());
+    }
+
     #[tokio::test]
-    async fn a_published_swap_whose_aside_deletion_was_cut_is_finished_once() {
+    async fn no_retry_deletes_the_original_of_a_copy_recorded_as_published() {
+        use std::os::unix::fs::PermissionsExt;
+        for (since, gone) in Since::ALL
+            .into_iter()
+            .flat_map(|since| [(since, false), (since, true)])
+        {
+            let (Some(a), Some(b)) = (setup().await, setup().await) else {
+                return;
+            };
+            write_pattern(&a.scratch.path("source"), MIB).await;
+            let (aside, (record, bytes)) = cut_before_the_removal(&a, &b).await;
+            // As if the app had ended there.
+            std::fs::write(&record, bytes).unwrap();
+            std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let found = tauminus_ssh::read_remote_swap_info(&record, &[])
+                .unwrap()
+                .unwrap();
+            assert!(found.published);
+            assert_eq!(Path::new(&found.original), aside);
+            let bytes = since.happens_to(&aside);
+            let (_connection, sftp) = b.again().await;
+            if gone {
+                std::fs::remove_file(b.scratch.path("target")).unwrap();
+            }
+            let what = format!("published, {since:?}, gone since: {gone}");
+            no_retry_deletes(&a, (&b, &*sftp), (&aside, &record), bytes, &what).await;
+        }
+    }
+
+    /// The app is still there when the link is lost: it says where the
+    /// original is, and has no more to do with it.
+    #[tokio::test]
+    async fn an_original_left_by_a_lost_link_is_never_deleted_later() {
         let (Some(a), Some(b)) = (setup().await, setup().await) else {
             return;
         };
         write_pattern(&a.scratch.path("source"), MIB).await;
-        let Some((aside, record)) = cut_to_aside(&a, &b).await else {
-            panic!("no delay cut the swap between its two renames");
-        };
-        // The state a cut after the publish leaves: the copy at the target,
-        // the record saying so, the old file still aside.
-        std::fs::copy(a.scratch.path("source"), b.scratch.path("target")).unwrap();
-        let text = std::fs::read_to_string(&record)
-            .unwrap()
-            .replacen("moved", "published", 1);
-        std::fs::write(&record, text).unwrap();
-        let recovery = tauminus_ssh::read_remote_swap_info(&record, &[])
-            .unwrap()
-            .unwrap();
-        assert!(recovery.published);
-        assert_eq!(std::fs::read(&recovery.original).unwrap(), b"original");
-        assert_eq!(
-            sha256(Path::new(&recovery.destination)).await,
-            sha256(&a.scratch.path("source")).await
-        );
-        copy(
-            &*a.sftp,
-            &*b.sftp,
-            &job(&a, &b, "source", "target"),
-            progress().0,
-            never(),
-        )
-        .await
-        .unwrap();
-        assert!(!aside.exists(), "the old file went");
-        assert_eq!(swap_files(&a), Vec::<std::path::PathBuf>::new());
-        assert_eq!(
-            sha256(&b.scratch.path("target")).await,
-            sha256(&a.scratch.path("source")).await
-        );
+        let (aside, _) = cut_before_the_removal(&a, &b).await;
+        let bytes = Since::Edited.happens_to(&aside);
+        let (_connection, sftp) = b.again().await;
+        for _ in 0..2 {
+            let copy_job = job(&a, &b, "source", "target");
+            copy(&*a.sftp, &*sftp, &copy_job, progress().0, never())
+                .await
+                .unwrap();
+            assert_eq!(aside_files(&b.scratch.0), std::slice::from_ref(&aside));
+            assert_eq!(std::fs::read(&aside).unwrap(), bytes);
+        }
     }
 
     /// Whether a swap record in the state folder holds a proof: the part
@@ -4311,43 +4475,28 @@ mod host_to_host {
     }
 
     #[tokio::test]
-    async fn a_published_copy_whose_record_cannot_be_saved_says_so_and_settles_later() {
-        use std::os::unix::fs::PermissionsExt;
-        let (Some(a), Some(b)) = (setup().await, setup().await) else {
-            return;
-        };
-        write_pattern(&a.scratch.path("source"), MIB).await;
-        std::fs::set_permissions(
-            a.scratch.path("source"),
-            std::fs::Permissions::from_mode(0o644),
-        )
-        .unwrap();
-        let Some((why, aside, record)) = published_unrecorded(&a, &b).await else {
-            panic!("the folder never turned read-only in time");
-        };
-        assert!(why.contains("no new transfer is needed"), "{why}");
-        assert!(why.contains(".tauminus-old-"), "names the original: {why}");
-        assert!(why.contains(".swap"), "names the record: {why}");
-        assert!(why.contains("copy or cancel this transfer again"), "{why}");
-        // The data is in place, and the original is kept.
-        assert_eq!(
-            sha256(&b.scratch.path("target")).await,
-            sha256(&a.scratch.path("source")).await
-        );
-        assert_eq!(std::fs::read(&aside).unwrap(), b"original");
-        // With the folder writable again, a discard settles it: the file at
-        // the target is the one the swap published, bytes and attributes.
-        b.sftp
-            .discard(&TransferJob::Copy(job(&a, &b, "source", "target")))
-            .await
-            .unwrap();
-        assert!(!aside.exists(), "the old file went");
-        assert!(!record.exists(), "the record was cleared");
-        assert_eq!(
-            sha256(&b.scratch.path("target")).await,
-            sha256(&a.scratch.path("source")).await,
-            "no new transfer was needed"
-        );
+    async fn no_retry_deletes_the_original_of_a_copy_whose_record_could_not_be_saved() {
+        for since in Since::ALL {
+            let (Some(a), Some(b)) = (setup().await, setup().await) else {
+                return;
+            };
+            write_pattern(&a.scratch.path("source"), MIB).await;
+            let Some((why, aside, record)) = published_unrecorded(&a, &b).await else {
+                panic!("the folder never turned read-only in time");
+            };
+            assert!(why.contains("no new transfer is needed"), "{why}");
+            assert!(why.contains(".tauminus-old-"), "names the original: {why}");
+            assert!(why.contains(".swap"), "names the record: {why}");
+            // The data is in place, and the original is kept.
+            assert_eq!(
+                sha256(&b.scratch.path("target")).await,
+                sha256(&a.scratch.path("source")).await
+            );
+            assert_eq!(std::fs::read(&aside).unwrap(), b"original");
+            let bytes = since.happens_to(&aside);
+            let what = format!("moved, {since:?}");
+            no_retry_deletes(&a, (&b, &*b.sftp), (&aside, &record), bytes, &what).await;
+        }
     }
 
     /// Sets the time of `path`.

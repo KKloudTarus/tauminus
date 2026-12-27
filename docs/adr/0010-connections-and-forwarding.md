@@ -221,9 +221,15 @@ leases, but refused one to an ordinary program when we tried.
 What the lease cannot rule out is a program that starts to write once the digest is
 there: one that opens the original at its new name, one that had it open for reading
 and opens it again through `/proc`, or an NFSv3 client of a folder the host exports.
-That edit is deleted with the original, normally a few requests later. If the
-deletion fails, the finished transfer names the file, and the next transfer to that
-path deletes it without another look.
+That edit is deleted with the original, normally a few requests later.
+
+Only the transfer that moved the original aside deletes it, because later someone
+may have edited it or saved another file under its name. If the deletion fails, the
+finished transfer names the file, and nothing else does from then on. When Tauminus
+ends before the deletion, when the link is lost while the new file is put in place,
+or when the record of it cannot be saved, the next transfer to that path stops and
+names the file until it is deleted or has another name. The original goes back by
+itself only if nothing is at its place and no record says that the new file was.
 
 On Windows the transfer copies the original DACL to the staged replacement.
 If a local restore cannot put the original back, the error reports its path

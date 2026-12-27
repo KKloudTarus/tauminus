@@ -43,6 +43,7 @@ const SFTP_CLOSE_GRACE: Duration = Duration::from_secs(2);
 const SFTP_RETRY_INITIAL: Duration = Duration::from_millis(25);
 const SFTP_RETRY_MAX: Duration = Duration::from_millis(250);
 const EXEC_TIMEOUT: &str = "remote command timed out";
+const EXEC_TOO_LONG: &str = "remote command output exceeded limit";
 
 struct CloseOnDrop {
     channel: Option<Channel<Msg>>,
@@ -163,15 +164,18 @@ async fn read_exec(
                     works = Some(said.as_bytes());
                 }
                 for part in data.split_inclusive(|&byte| byte == b'\n') {
-                    if part.len() > max_bytes - capture.stdout.len() {
-                        return Err("remote command output exceeded limit".into());
-                    }
                     capture.stdout.extend_from_slice(part);
                     if part.ends_with(b"\n") {
                         if works == Some(&capture.stdout[line..]) {
                             capture.stdout.truncate(line);
                         }
                         line = capture.stdout.len();
+                    }
+                    // What may still become such a line does not count yet.
+                    let open = works.is_some_and(|said| said.starts_with(&capture.stdout[line..]));
+                    let counted = if open { line } else { capture.stdout.len() };
+                    if counted > max_bytes {
+                        return Err(EXEC_TOO_LONG.into());
                     }
                 }
             }
@@ -186,6 +190,9 @@ async fn read_exec(
         if eof && (capture.exit_status.is_some() || capture.signaled) {
             break;
         }
+    }
+    if capture.stdout.len() > max_bytes {
+        return Err(EXEC_TOO_LONG.into());
     }
     Ok(capture)
 }
