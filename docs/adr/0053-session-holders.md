@@ -375,6 +375,9 @@ Windows 10 was not measured.
   first one on a host that was never connected before.
 - On Windows a session ends with its holder, and an update of the helper waits
   until the sessions of the release before have ended.
+- A desktop from before Windows holders (#1143) does not look for them. After
+  a downgrade, a session a holder keeps on Windows goes on but is not listed,
+  and only a release that knows holders shows it again or ends it.
 - On a Linux desktop, signing out ends the sessions of that computer when
   lingering is off and logind is set to end a user's processes, or when they run
   under the user's service manager, which stops then. Restarting any computer
