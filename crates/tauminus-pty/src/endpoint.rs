@@ -50,7 +50,8 @@ struct Limits {
 const LIMITS: Limits = Limits {
     request: Duration::from_secs(5),
     reply: Duration::from_secs(10),
-    connections: 64,
+    // High, because every agent that waits holds one for up to 50 s, and terminals have no limit.
+    connections: 512,
 };
 
 /// A socket or pipe that listens and has yet to be served.
