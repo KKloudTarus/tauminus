@@ -38,7 +38,7 @@ Each of `task` and `text` is one argument. A single `-` stands for all of stdin 
 
 This example starts in a plain shell. OpenCode is a worker of terminal `4f1c09a2` and opens Codex. For a plain shell, `parent` and the sender line use the first 8 hex digits of `SessionId::hex()`. On collision, use all 32 as for agent IDs. The shell has no agent row of its own in `ls`. A CLI typed by hand still appears in the UI under ADR 0051.
 
-Each agent in `AgentCalls` gets a line, including the caller if listed and any `ended` agents whose results are still held. With no opener, `parent` is `null` and stdout omits `parent=`. With no rows, stdout is empty. For a turn in progress, `elapsed` is the time since it began, for example `46s` or `4m`. Omit the time if the start is unknown. Neither `ls` nor `wait` includes screen content.
+Each agent in `AgentCalls` on the caller's own host gets a line (#1189), including the caller if listed and any `ended` agents whose results are still held. With no opener, `parent` is `null` and stdout omits `parent=`. With no rows, stdout is empty. For a turn in progress, `elapsed` is the time since it began, for example `46s` or `4m`. Omit the time if the start is unknown. Neither `ls` nor `wait` includes screen content.
 
 ## start
 
@@ -91,7 +91,7 @@ still running
 
 On a 50-second timeout for a specific ID, add `id`, `state` and, if known, `elapsed` to the `still running` reply. For example, stdout shows `still running` followed by a line reading `working 4m`. The question and choices are in `read`.
 
-A stop result for one agent uses the message format in [model.md](https://github.com/KKloudTarus/tauminus/blob/assets/agent-calls-epic/design/model.md). For `asking` or `idle` without a reason yet, omit `reason` and `answer`. Line two gives the state and adds the time if the agent is asking and the turn start is known. When the agent ends, include the latest answer if still available. Print any `detail`, `path` or `branch` as in that format. The reply's `answer` is the displayed portion, including the line explaining how to read the rest if cut.
+A stop result for one agent uses the message format in [model.md](https://github.com/KKloudTarus/tauminus/blob/assets/agent-calls-epic/design/model.md). For `asking` or `idle` without a reason yet, omit `reason` and `answer`. Line two gives the state and adds the time if the agent is asking and the turn start is known. When the agent ends, include the latest answer if still available. After a reconnect, if the worker's turn may have ended unseen, line two is `unknown` (#1189). Print any `detail`, `path` or `branch` as in that format. The reply's `answer` is the displayed portion, including the line explaining how to read the rest if cut.
 
 ## read
 

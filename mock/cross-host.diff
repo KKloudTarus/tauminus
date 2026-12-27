@@ -1,0 +1,192 @@
+diff --git a/apps/desktop/src/features/agents/AgentsRegion.tsx b/apps/desktop/src/features/agents/AgentsRegion.tsx
+index cca2bb3..2233917 100644
+--- a/apps/desktop/src/features/agents/AgentsRegion.tsx
++++ b/apps/desktop/src/features/agents/AgentsRegion.tsx
+@@ -275,8 +275,19 @@ const AgentRow = memo(function AgentRow({
+   const host = labels.host(row.key.hostId);
+   const project = labels.project(row);
+   const place = project === undefined ? host : `${project} on ${host}`;
+-  const where = project && labels.sharedProject(project) ? place : (project ?? host);
+-  const subtitle = headless ? `Headless \u00b7 ${where}` : (call as any)?.branch ? `${where} \u00b7 ${(call as any).branch}` : where;
++  // A worker names its host only when that is not the opener's; by host, the group already says it.
++  const openerHost = (row as any).openerHost as string | null | undefined;
++  const byHost = (row as any).byHost === true;
++  const where =
++    byHost || (openerHost !== undefined && openerHost === row.key.hostId)
++      ? (project ?? host)
++      : openerHost !== undefined
++        ? `${host}${project ? ` \u00b7 ${project}` : ""}`
++      : project && labels.sharedProject(project)
++        ? place
++        : (project ?? host);
++  const apart = byHost && openerHost !== undefined && openerHost !== row.key.hostId && call?.openedByName;
++  const subtitle = apart ? `Opened by ${call?.openedByName}` : headless ? `Headless \u00b7 ${where}` : (call as any)?.branch ? `${where} \u00b7 ${(call as any).branch}` : where;
+   const cli = cliName(row.cli);
+   const detail = `${cli} \u00b7 ${host}`;
+   const kind = !row.cancelling && waitingForInput(row) ? inputKindText(row.inputKind) : null;
+diff --git a/apps/desktop/src/features/agents/WorkerDialog.tsx b/apps/desktop/src/features/agents/WorkerDialog.tsx
+index c16ad24..1afdfac 100644
+--- a/apps/desktop/src/features/agents/WorkerDialog.tsx
++++ b/apps/desktop/src/features/agents/WorkerDialog.tsx
+@@ -24,7 +24,8 @@ export function WorkerDialog({ shell }: { shell: Workbench }) {
+   }, [controller]);
+   if (!tab || !controller || !row) return null;
+   const project = projects.projects.find((item) => item.id === row.projectId)?.name;
+-  const place = [cliName(row.cli), project, row.call.branch, row.call.headless && "Read-only output"];
++  const hostName = shell.hosts.getSnapshot().view.hosts.find((item) => item.id === row.key.hostId)?.label;
++  const place = [cliName(row.cli), hostName ? `${project} on ${hostName}` : project, row.call.branch, row.call.headless && "Read-only output"];
+   return (
+     <TerminalDialog
+       icon={<AgentIcon agent={cliName(row.cli)} size={15} fallback={<AgentMark className="size-4" />} />}
+diff --git a/apps/desktop/src/features/agents/agents-list.ts b/apps/desktop/src/features/agents/agents-list.ts
+index 65429d7..fc91fe1 100644
+--- a/apps/desktop/src/features/agents/agents-list.ts
++++ b/apps/desktop/src/features/agents/agents-list.ts
+@@ -166,16 +166,16 @@ function compareRows(a: AgentRowView, b: AgentRowView): number {
+   return keyA < keyB ? -1 : keyA > keyB ? 1 : 0;
+ }
+ 
+-/** `row` and every worker under it, in the order they opened, with their depth. */
+-export function familyOf(row: ListedAgent, all: readonly ListedAgent[], depth = 0): ListedAgent[] {
++/** `row` and every worker under it, in the order they opened, with their depth and their opener's host. */
++export function familyOf(row: ListedAgent, all: readonly ListedAgent[], depth = 0, under: (item: ListedAgent) => boolean = () => true): ListedAgent[] {
+   const id = (row as any).call?.id;
+   return [
+     { ...row, depth } as ListedAgent,
+     ...(id
+       ? all
+-          .filter((item) => (item as any).call?.openedBy === id)
++          .filter((item) => (item as any).call?.openedBy === id && under(item))
+           .toSorted((a, b) => (a.startOrder < b.startOrder ? -1 : 1))
+-          .flatMap((item) => familyOf(item, all, depth + 1))
++          .flatMap((item) => familyOf({ ...item, openerHost: row.key.hostId } as ListedAgent, all, depth + 1, under))
+       : []),
+   ];
+ }
+@@ -210,17 +210,23 @@ export function groupRows(rows: readonly ListedAgent[]): AgentGroupRows[] {
+ /** Host identity survives a rename. Unseen changes reorder rows only inside their host. */
+ export function groupByHost(rows: readonly ListedAgent[], label: (host: string | null) => string) {
+   const hosts = new Map<string | null, ListedAgent[]>();
+-  for (const row of rows) {
++  const sorted = rows.toSorted(compareRows);
++  const opener = (row: ListedAgent) => sorted.find((item) => (item as any).call?.id === (row as any).call?.openedBy && (row as any).call?.openedBy);
++  for (const row of sorted) {
+     const id = row.key.hostId;
+-    const members = hosts.get(id);
+-    if (members) members.push(row);
+-    else hosts.set(id, [row]);
++    const by = opener(row);
++    // A worker stays under an opener on the same host; elsewhere it leads its own host's list.
++    if (by && by.key.hostId === id) continue;
++    const family = familyOf(row, sorted, 0, (item) => item.key.hostId === id).map(
++      (item, i) => ({ ...item, byHost: true, ...(i === 0 && by && { openerHost: by.key.hostId }) }) as ListedAgent,
++    );
++    hosts.set(id, [...(hosts.get(id) ?? []), ...family]);
+   }
+   return Array.from(hosts, ([host, members]) => ({
+     id: host === null ? "local" : "host-" + encodeURIComponent(host),
+     heading: label(host),
+     colourToken: "--tm-muted",
+-    rows: members.toSorted(compareRows),
++    rows: members,
+   }));
+ }
+ 
+diff --git a/apps/desktop/src/features/settings-dialog/AgentCalls.tsx b/apps/desktop/src/features/settings-dialog/AgentCalls.tsx
+index 0d2dc48..5cd1bdd 100644
+--- a/apps/desktop/src/features/settings-dialog/AgentCalls.tsx
++++ b/apps/desktop/src/features/settings-dialog/AgentCalls.tsx
+@@ -19,6 +19,7 @@ export function AgentCalls({ label, local, rows }: { label: string; local: boole
+   const [on, setOn] = useState<Record<string, string | true>>(seed().on ?? {});
+   const [checking, setChecking] = useState<any>(undefined);
+   const ready = installed || !local;
++  const [access, setAccess] = useState<Record<string, boolean>>((seed().access ?? {})[label] ?? {});
+   return (
+     <>
+       {local && (
+@@ -96,6 +97,28 @@ export function AgentCalls({ label, local, rows }: { label: string; local: boole
+           })}
+         </div>
+       </section>
++      {ready && !local && (
++        <section aria-label="Calls with this computer" className="tm-set-block">
++          <h3 className="tm-set-gh">
++            Calls with this computer <span className="tm-set-desc">· {label}</span>
++          </h3>
++          <div className="tm-set-rows">
++            <p className="tm-set-desc py-2">Text from {label} can make an agent here act, so allow only a host you trust.</p>
++            {[
++              { from: "This computer", name: `Agents on this computer can use ${label}`, text: `Open, read, message and stop agents on ${label}. Workers there can reply.` },
++              { from: label, name: `Agents on ${label} can use this computer`, text: "Open, read, message and stop agents here. They follow Launch permissions of this computer." },
++            ].map(({ from, name, text }) => (
++              <div key={from} className="tm-set-row">
++                <div className="tm-set-text">
++                  <span className="tm-set-label block">{name}</span>
++                  <span className="tm-set-desc block">{text}</span>
++                </div>
++                <Switch aria-label={name} checked={access[from] === true} onChange={() => setAccess({ ...access, [from]: !access[from] })} />
++              </div>
++            ))}
++          </div>
++        </section>
++      )}
+       {checking && <CheckDialog cli={checking} label={label} onClose={() => setChecking(undefined)} onChecked={() => setOn((old) => ({ ...old, [checking.product?.id ?? checking.key]: (checking.copies?.[0]?.version ?? checking.probe?.data?.[0]?.version ?? "").replace(/^[A-Za-z-]+\s+/u, "") || true }))} />}
+     </>
+   );
+diff --git a/apps/desktop/src/ipc/fake-preflight.ts b/apps/desktop/src/ipc/fake-preflight.ts
+index 0c90203..5609053 100644
+--- a/apps/desktop/src/ipc/fake-preflight.ts
++++ b/apps/desktop/src/ipc/fake-preflight.ts
+@@ -61,9 +61,9 @@ function foundProbes(host: string | null, now: number): ProbeView[] {
+     probe("os", "found", now, [{ ...fact("Linux", "x86_64", "6.12"), distroId: "ubuntu" }]),
+     probe("shells", "found", now, shells),
+     probe("access", "found", now, [fact("dev", "1000", null)]),
+-    probe("claude", "found", now, [fact("claude", "C:\\Users\\demo\\.local\\bin\\claude.exe", "2.1.355", "signedIn")]),
+-    probe("codex", "found", now, [fact("codex", "C:\\Users\\demo\\AppData\\Roaming\\npm\\codex.cmd", "codex 0.179.0", "signedIn")]),
+-    probe("opencode", "found", now, [fact("opencode", "C:\\Users\\demo\\AppData\\Roaming\\npm\\opencode.cmd", "2.6.3")]),
++    probe("claude", "found", now, [fact("claude", host ? "/home/dev/.local/bin/claude" : "C:\\Users\\demo\\.local\\bin\\claude.exe", "2.1.355", "signedIn")]),
++    probe("codex", "found", now, [fact("codex", host ? "/usr/bin/codex" : "C:\\Users\\demo\\AppData\\Roaming\\npm\\codex.cmd", "codex 0.179.0", "signedIn")]),
++    probe("opencode", "found", now, [fact("opencode", host ? "/usr/bin/opencode" : "C:\\Users\\demo\\AppData\\Roaming\\npm\\opencode.cmd", "2.6.3")]),
+     probe("gemini", "notFound", now, [], "not installed"),
+   ];
+ }
+diff --git a/apps/desktop/src/main.tsx b/apps/desktop/src/main.tsx
+index a114253..9d97773 100644
+--- a/apps/desktop/src/main.tsx
++++ b/apps/desktop/src/main.tsx
+@@ -225,7 +225,13 @@ async function playScene() {
+   const seed = (globalThis as any).tauminusSeed;
+   const { fakeInventory } = await import("@/ipc/fake-preflight.ts");
+   const { fakeObservedAgents } = await import("@/ipc/fake-observed-agents.ts");
++  const { fakeHostLinks, setFakeLink } = await import("@/ipc/fake-host-links.ts");
+   await fakeInventory.run(null);
++  for (const host of seed.hosts) {
++    await fakeInventory.run(host.id);
++    if (!seed.down?.includes(host.id)) await fakeHostLinks.reconnect(host.id);
++    else setFakeLink(host.id, { kind: "reconnecting", attempt: 2, retryAtMs: Date.now() + 9000, reason: "The SSH link stopped answering", class: "timeout" });
++  }
+   shell.agentSessions?.setShare(66);
+   const tabs = () => shell.workspace.getSnapshot().tabs;
+   const started = async (tab: (typeof shell.workspace)["activeTab"]) => {
+@@ -239,17 +245,17 @@ async function playScene() {
+   const release = tabs()[0]!;
+   shell.workspace.renameTab(release.id, "release");
+   const session = await started(release);
+-  const project = shell.projects.getSnapshot().projects.find((item) => item.name === "shop")!;
+   const opened = [];
+-  for (const { cli } of seed.launches) {
+-    shell.tabs.openPlainAgent({ hostId: null, projectId: project.id, folder: "C:\\work\\shop", cli, executable: null, args: [] } as any, cli, "This computer");
++  for (const { cli, host = null } of seed.launches) {
++    const project = shell.projects.getSnapshot().projects.find((item) => item.name === "shop" && item.host === host)!;
++    shell.tabs.openPlainAgent({ hostId: host, projectId: project.id, folder: project.path, cli, executable: null, args: [] } as any, cli, host ? seed.hosts.find((item: any) => item.id === host).label : "This computer");
+     const tab = shell.workspace.activeTab!;
+     opened.push(tab);
+     await started(tab);
+     await new Promise((resolve) => setTimeout(resolve, 80));
+   }
+   shell.tabs.showTab(opened[0]!.id);
+-  fakeObservedAgents.put({ observationId: "r1", sessionId: session, cliId: "claude-code", activity: "idle", generation: 1, result: "completed", source: "osc7501", inputKind: null, stale: false, revision: 1 } as any);
++  if (!seed.quiet) fakeObservedAgents.put({ observationId: "r1", sessionId: session, cliId: "claude-code", activity: "idle", generation: 1, result: "completed", source: "osc7501", inputKind: null, stale: false, revision: 1 } as any);
+   const { guardHidden } = await import("@/features/agents/worker-view.ts");
+   guardHidden(shell);
+   document.documentElement.dataset.scene = "ready";

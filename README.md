@@ -16,3 +16,5 @@ This branch only holds files that the issues link to. It is never merged.
 | `design/cli/` | One file per CLI with its exact commands, hooks and channels. |
 
 Line numbers in `design/` refer to commit `c0054f7f`.
+
+Files named `cross-host` belong to the sub-issue about calls between this computer and a host. Open `mock/cross-host.html` locally.
