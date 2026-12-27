@@ -768,6 +768,68 @@ async fn reports_the_full_queue_holds_back_keep_the_bound_of_one_batch() {
     }
 }
 
+/// A `working` said again is no change: held back by a full queue, eight of
+/// them before a turn's end cost no report, in one chunk or in eight.
+#[tokio::test(start_paused = true)]
+async fn repeated_working_reports_do_not_count_against_the_bound() {
+    use tauminus_domain::agent_status::{AgentState, HostTime, Source, TurnResult};
+
+    let report = |state: &str| format!("\x1b]7501;app=demo:state={state}\x07");
+    for (ends, result) in [
+        (["done", "idle"], Some(TurnResult::Completed)),
+        (["idle", "working"], None),
+    ] {
+        let reports: Vec<String> = std::iter::repeat_n("working", 8)
+            .chain(ends)
+            .map(report)
+            .collect();
+        let mut seen = Vec::new();
+        for together in [true, false] {
+            let screens = screens();
+            let (signals, mut receiver) = mpsc::channel(256);
+            let tap = session(&screens, &HostRef::Local, "demo", size(), signals);
+            settle().await;
+            fill(&tap);
+            if together {
+                tap.output(reports.concat().as_bytes());
+            } else {
+                for one in &reports {
+                    tap.output(one.as_bytes());
+                }
+            }
+            settle().await;
+            let mut state = AgentState::launched(HostTime(0));
+            let mut names = Vec::new();
+            while let Ok(signal) = receiver.try_recv() {
+                names.push(
+                    format!("{signal:?}")
+                        .split(['(', ' ', '{'])
+                        .next()
+                        .unwrap()
+                        .to_owned(),
+                );
+                state = match signal {
+                    PaneSignal::Evidence { evidence, .. }
+                    | PaneSignal::Question { evidence, .. }
+                    | PaneSignal::StillWorking(evidence) => state.apply(evidence),
+                    PaneSignal::Gap => state.mark_gap(Source::Screen),
+                    PaneSignal::ReportsLost => state.mark_gap(Source::Osc7501),
+                    PaneSignal::Redrawn => state.screen_redrawn(),
+                };
+            }
+            assert!(
+                !names.iter().any(|name| name == "ReportsLost"),
+                "{ends:?} {together}: {names:?}"
+            );
+            if result.is_some() {
+                assert_eq!(state.result(), result, "{ends:?} together {together}");
+            }
+            seen.push((state.activity(), state.result()));
+        }
+        assert_eq!(seen[0], seen[1], "{ends:?}: one chunk and eight differ");
+    }
+}
+
 /// Claude Code's permission prompt, lost to a full queue, is not answered by
 /// the `working` it reports next: sending stays refused, as when the prompt
 /// was seen.

@@ -206,51 +206,54 @@ struct Inlet {
 }
 
 /// Keeps `changes` for later, behind what `owed` holds. As the records do
-/// for one batch, `owed` keeps the first [`MAX_CHANGES`] changes in order;
-/// past them only the latest report, and a `working` said again after it,
-/// stay, behind a gap. So the batches the tap could not queue lose what one
+/// for one batch, `owed` keeps the first [`MAX_CHANGES`] reports in order;
+/// past them only the latest report stays, behind a gap. A `working` said
+/// again is no change: it never counts, and of several in a row only the
+/// latest time stays. So the batches the tap could not queue lose what one
 /// batch would. O(n) in the changes.
 fn owe(owed: &mut Vec<StatusChange>, changes: Vec<StatusChange>) {
-    let counted = |change: &StatusChange| !matches!(change, StatusChange::Gap);
-    // Past the bound once a gap follows the first `MAX_CHANGES`: `owed`
-    // then ends with that gap and what came latest.
+    // Past the bound once a gap follows the first `MAX_CHANGES` reports:
+    // `owed` then ends with that gap and what came latest.
     let (mut kept, mut past) = (0, false);
     for change in owed.iter() {
-        if counted(change) {
-            kept += 1;
-        } else if kept >= MAX_CHANGES {
-            past = true;
+        match change {
+            StatusChange::Report { .. } => kept += 1,
+            StatusChange::Gap if kept >= MAX_CHANGES => past = true,
+            StatusChange::Gap | StatusChange::StillWorking { .. } => {}
         }
     }
     for change in changes {
-        if past || kept >= MAX_CHANGES {
-            if !past {
-                owed.push(StatusChange::Gap);
+        match change {
+            StatusChange::StillWorking { .. } => {
+                if matches!(owed.last(), Some(StatusChange::StillWorking { .. })) {
+                    owed.pop();
+                }
+                owed.push(change);
+            }
+            StatusChange::Gap if past => {}
+            StatusChange::Gap => {
+                past = kept >= MAX_CHANGES;
+                owed.push(change);
+            }
+            StatusChange::Report { .. } if past => {
+                // The latest report replaces what followed the gap.
+                while owed
+                    .last()
+                    .is_some_and(|last| !matches!(last, StatusChange::Gap))
+                {
+                    owed.pop();
+                }
+                owed.push(change);
+            }
+            StatusChange::Report { .. } if kept >= MAX_CHANGES => {
+                owed.extend([StatusChange::Gap, change]);
                 past = true;
             }
-            match change {
-                StatusChange::Gap => {}
-                StatusChange::Report { .. } => {
-                    // The latest report replaces what followed the gap.
-                    while owed
-                        .last()
-                        .is_some_and(|last| !matches!(last, StatusChange::Gap))
-                    {
-                        owed.pop();
-                    }
-                    owed.push(change);
-                }
-                StatusChange::StillWorking { .. } => {
-                    if matches!(owed.last(), Some(StatusChange::StillWorking { .. })) {
-                        owed.pop();
-                    }
-                    owed.push(change);
-                }
+            StatusChange::Report { .. } => {
+                kept += 1;
+                owed.push(change);
             }
-            continue;
         }
-        kept += usize::from(counted(&change));
-        owed.push(change);
     }
 }
 
