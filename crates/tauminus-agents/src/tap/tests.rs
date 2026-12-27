@@ -884,6 +884,64 @@ async fn a_working_report_does_not_open_sending_over_a_prompt_the_tap_lost() {
     }
 }
 
+/// A restored picture of Claude Code's permission prompt is read before the
+/// `working` the records took from it, so sending stays refused; a picture
+/// that shows nothing new is left out.
+#[tokio::test(start_paused = true)]
+async fn a_restored_prompt_is_read_before_the_reports_it_came_with() {
+    use tauminus_app::ports::Repaint;
+    use tauminus_domain::agent_gate::{Refusal, check_user_send};
+    use tauminus_domain::agent_status::{Activity, AgentState, Evidence, HostTime, Source};
+
+    let stream = include_bytes!("../../tests/fixtures/claude-code/resized-worktree-2.1.345.bin");
+    let working = b"\x1b]7501;app=claude-code:state=working\x07";
+    for same in [false, true] {
+        let screens = AgentScreens::new(RuleBook::built_in(), Handle::current());
+        let (signals, mut receiver) = mpsc::channel(256);
+        let size = TerminalSize::new(100, 36).unwrap();
+        let status = Arc::<PaneStatus>::default();
+        let tap = screens.watch(
+            &HostRef::Local,
+            "claude-code",
+            size,
+            signals,
+            Arc::clone(&status),
+        );
+        settle().await;
+        tap.repaint(&Repaint::Start { fresh: true });
+        tap.repaint(&Repaint::Bytes(stream[..2035].to_vec()));
+        // As the session does: the records take the picture's report, then
+        // the picture ends and the tap hears of the report.
+        status.output(working);
+        tap.repaint(&Repaint::End { same });
+        tap.reported();
+        settle().await;
+        let mut state = AgentState::launched(HostTime(0));
+        let mut sources = Vec::new();
+        while let Ok(signal) = receiver.try_recv() {
+            state = match signal {
+                PaneSignal::Evidence { evidence, .. }
+                | PaneSignal::Question { evidence, .. }
+                | PaneSignal::StillWorking(evidence) => {
+                    sources.push(matches!(evidence, Evidence::Screen(..)));
+                    state.apply(evidence)
+                }
+                PaneSignal::Gap => state.mark_gap(Source::Screen),
+                PaneSignal::ReportsLost => state.mark_gap(Source::Osc7501),
+                PaneSignal::Redrawn => state.screen_redrawn(),
+            };
+        }
+        if same {
+            // The tap had all the picture shows: only the report.
+            assert_eq!(sources, [false]);
+            continue;
+        }
+        assert_eq!(sources, [true, false], "the screen first");
+        assert_eq!(state.activity(), Activity::NeedsInput);
+        assert_eq!(check_user_send(&state), Err(Refusal::NeedsInput));
+    }
+}
+
 /// After lost output, the first read of a whole redraw that shows no prompt
 /// ends the screen's gap; one that shows a rule's match is its evidence.
 #[tokio::test(start_paused = true)]
@@ -927,4 +985,21 @@ async fn a_repeated_working_is_passed_on_as_still_working() {
     tap.output(b"\x1b]7501;app=demo:state=working\x07");
     settle().await;
     assert_eq!(drain(&mut receiver), ["still working"]);
+}
+
+/// The tap hands each change on with where its report stands, so text after a
+/// `clear`'s neighbour is read before the `clear`, not after it.
+#[tokio::test(start_paused = true)]
+async fn screen_text_in_a_batch_stays_where_it_was_printed() {
+    let screens = screens();
+    let (tap, mut receiver) = watch(&screens, &HostRef::Local, "demo");
+    settle().await;
+    tap.output(
+        b"\x1b]7501;app=demo:state=idle\x07\r\nesc to interrupt\x1b]7501;app=demo:state=clear\x07\x1b]7501;app=demo:state=idle\x07",
+    );
+    settle().await;
+    assert_eq!(
+        drain(&mut receiver),
+        ["osc:Idle", "busy:Working", "osc:Clear", "osc:Idle"]
+    );
 }

@@ -547,7 +547,8 @@ Nothing from the program goes into it. It answers once for a batch of output
 that asks, never while old output is replayed or repainted. A terminal kept by
 a holder is answered by the holder. SSH is #1184; Telnet, Serial and Mosh are
 never answered. On Windows the built-in console host drops an answer, so
-reports of Claude Code need the console host Tauminus ships (#1181).
+reports of Claude Code need the console host Tauminus ships (#1181), in the
+app's own terminals and in those of a holder.
 
 ### Records
 
@@ -570,6 +571,11 @@ and applies only a difference, so no result comes twice, a `clear` sent while
 the app was away stays, and nothing in a repaint is answered. A screen the
 holder can no longer paint carries no records, and a picture without the root
 `clear`, as an older holder paints, leaves the app's records as they are.
+
+On Windows a holder makes its terminal with the console host Tauminus ships,
+which lies beside it (ADR 0053). A holder of an earlier build, or one without
+the pinned files, uses the built-in one: an agent that asks before it reports,
+as Claude Code does, shows no OSC 7501 status there.
 
 ### Rules
 

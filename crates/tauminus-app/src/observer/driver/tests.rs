@@ -1404,3 +1404,168 @@ async fn a_resync_keeps_the_reports_of_an_unbound_pane() {
     wait(30_000).await;
     assert_eq!(world.activity(1), Some(Activity::NeedsInput));
 }
+
+/// What a session does with a holder's picture: the feed reads its modes, and
+/// the records take its reports.
+fn holder_paints(pane: &PaneFeed, picture: &[u8]) {
+    pane.repaint(&Repaint::Start { fresh: false });
+    pane.status().repaint_start();
+    pane.repaint(&Repaint::Bytes(picture.to_vec()));
+    pane.status().repaint(picture, false);
+    pane.repaint(&Repaint::End { same: false });
+    if pane.status().repaint_end() {
+        pane.reported();
+    }
+}
+
+/// A holder's picture of a program that asks.
+fn asking(modes: &str, app: &str) -> Vec<u8> {
+    format!("{modes}\x1b]7501;state=clear\x07\x1b]7501;state=blocked:app={app}\x07").into_bytes()
+}
+
+const MODES: &str = "\x1b[?1049h\x1b[?2004h";
+
+/// A working Claude was replaced while output was lost. The holder's picture
+/// has what the successor asked, and it says nothing more.
+async fn successor_asks(next: &str, pid: u32, modes: &str) {
+    // The old process's end may be heard before a read finds the new one.
+    for heard in [false, true] {
+        let world = World::new();
+        let pane = world.attach(1);
+        wait(3000).await;
+        starts(&world, &pane, 1, "claude-code", CLAUDE);
+        wait(3000).await;
+        pane.output(b"\x1b]7501;state=working:app=claude-code\x07");
+        wait(10).await;
+        // A first picture, so the Enter that started Claude is behind the
+        // next one and its modes count.
+        holder_paints(&pane, MODES.as_bytes());
+        wait(3000).await;
+        assert_eq!(world.activity(1), Some(Activity::Working));
+        world.probe.set(root(1), agent(next, pid));
+        holder_paints(&pane, &asking(modes, next));
+        if heard {
+            world.probe.exit(identity(CLAUDE));
+        }
+        wait(10_000).await;
+        assert_eq!(
+            (world.shown(1).as_deref(), world.activity(1)),
+            (Some(next), Some(Activity::NeedsInput)),
+            "old exit heard: {heard}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claude_in_the_place_of_a_claude_needs_input() {
+    successor_asks("claude-code", CLAUDE + 1, MODES).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_codex_in_the_place_of_a_claude_needs_input() {
+    successor_asks("codex", CODEX, MODES).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_codex_with_no_modes_in_the_place_of_a_claude_needs_input() {
+    successor_asks("codex", CODEX, "").await;
+}
+
+/// A read that finds the listed run still in front drops what the picture
+/// said of another product, so a later run of it starts clean.
+#[tokio::test(start_paused = true)]
+async fn another_products_picture_is_not_a_later_runs() {
+    let world = World::new();
+    let pane = world.attach(1);
+    wait(3000).await;
+    starts(&world, &pane, 1, "claude-code", CLAUDE);
+    wait(3000).await;
+    pane.output(b"\x1b]7501;state=working:app=claude-code\x07");
+    wait(10).await;
+    holder_paints(&pane, &asking(MODES, "codex"));
+    wait(3000).await;
+    assert_eq!(world.shown(1).as_deref(), Some("claude-code"));
+    assert_eq!(world.activity(1), Some(Activity::Working));
+    // Codex takes over with no idle read between.
+    world.probe.exit(identity(CLAUDE));
+    pane.output(b"\x1b[?1049l\x1b[?2004l");
+    starts(&world, &pane, 1, "codex", CODEX);
+    wait(3000).await;
+    assert_eq!(world.shown(1).as_deref(), Some("codex"));
+    assert_eq!(world.activity(1), Some(Activity::Unknown));
+}
+
+/// A row published, with its result, or a removal.
+#[derive(Debug, PartialEq)]
+enum Published {
+    Row(Option<TurnResult>),
+    Removed,
+}
+
+fn endings(changes: &mut crate::observer::ObservationStream) -> Vec<Published> {
+    let mut seen = Vec::new();
+    while let Some(crate::observer::StreamItem::Change(change)) = changes.try_next() {
+        match change.kind {
+            crate::observer::ChangeKind::Upsert(row) => {
+                seen.push(Published::Row(row.status.result));
+            }
+            crate::observer::ChangeKind::Removed(_) => seen.push(Published::Removed),
+            crate::observer::ChangeKind::Badge { .. } => {}
+        }
+    }
+    seen
+}
+
+const DONE: &[u8] = b"\x1b]7501;state=done:app=codex\x07";
+
+/// A working Codex writes `last` and exits `delay` ms later. Gives what was
+/// published from there on.
+async fn codex_exits(last: &[u8], mark: bool, delay: u64) -> Vec<Published> {
+    let world = World::new();
+    let pane = world.attach(1);
+    wait(3000).await;
+    starts(&world, &pane, 1, "codex", CODEX);
+    wait(3000).await;
+    pane.output(b"\x1b]7501;state=working:app=codex\x07");
+    wait(10).await;
+    assert_eq!(world.activity(1), Some(Activity::Working));
+    let mut changes = world.hub.subscribe();
+    let done: &[u8] = if mark { b"\x1b]133;D;0\x07" } else { b"" };
+    pane.output(&[last, done].concat());
+    if delay > 0 {
+        wait(delay).await;
+    }
+    world.probe.set(root(1), ForegroundRead::NoForeground);
+    world.probe.exit(identity(CODEX));
+    wait(3000).await;
+    endings(&mut changes)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_done_just_before_the_exit_is_published_before_the_removal() {
+    for mark in [false, true] {
+        for delay in [0, 2000] {
+            assert_eq!(
+                codex_exits(DONE, mark, delay).await,
+                [
+                    Published::Row(Some(TurnResult::Completed)),
+                    Published::Removed
+                ],
+                "mark: {mark}, delay: {delay}"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_exit_with_no_done_gives_no_result() {
+    for mark in [false, true] {
+        for delay in [0, 2000] {
+            assert_eq!(
+                codex_exits(b"bye", mark, delay).await,
+                [Published::Removed],
+                "mark: {mark}, delay: {delay}"
+            );
+        }
+    }
+}

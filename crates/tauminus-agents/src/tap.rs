@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tauminus_app::pane_status::PaneStatus;
-use tauminus_app::ports::{OutputTap, PaneSignal, ScreenModel};
+use tauminus_app::ports::{OutputTap, PaneSignal, Repaint, ScreenModel};
 use tauminus_domain::agent_status::HostTime;
 use tauminus_domain::osc_status::{MAX_CHANGES, StatusChange};
 use tauminus_domain::{HostRef, TerminalSize};
@@ -142,6 +142,7 @@ impl AgentScreens {
                 lost: false,
                 size,
                 owed: Vec::new(),
+                picture: None,
             }),
             wake: Notify::new(),
         });
@@ -166,6 +167,8 @@ impl AgentScreens {
 enum Message {
     Output(Vec<u8>),
     Resize(TerminalSize),
+    /// The whole screen, as a restore paints it.
+    Picture(Vec<u8>),
 }
 
 /// One message in the queue.
@@ -174,8 +177,9 @@ struct Queued {
     /// Output was dropped just before this message: the pane starts over
     /// blank at this size first.
     gap: Option<TerminalSize>,
-    /// The status changes up to the end of this message.
-    changes: Vec<StatusChange>,
+    /// The status changes up to the end of this message, each with its
+    /// offset in the message's output.
+    changes: Vec<(usize, StatusChange)>,
     message: Message,
 }
 
@@ -202,7 +206,10 @@ struct Inlet {
     /// The latest size, for the gap.
     size: TerminalSize,
     /// Status changes no queued message carries yet.
-    owed: Vec<StatusChange>,
+    owed: Vec<(usize, StatusChange)>,
+    /// The picture being painted, from its start; `None` past
+    /// [`QUEUE_BYTES`], which counts as lost output.
+    picture: Option<Vec<u8>>,
 }
 
 /// Keeps `changes` for later, behind what `owed` holds. As the records do
@@ -213,21 +220,21 @@ struct Inlet {
 /// such as a second `clear`, which the records drop only within one batch.
 /// So the batches the tap could not queue lose what one batch would. O(n) in
 /// the changes.
-fn owe(owed: &mut Vec<StatusChange>, changes: Vec<StatusChange>) {
+fn owe(owed: &mut Vec<(usize, StatusChange)>, changes: Vec<(usize, StatusChange)>) {
     // Past the bound once a gap follows the first `MAX_CHANGES` reports:
     // `owed` then ends with that gap and what came latest.
     let (mut kept, mut past) = (0, false);
-    for change in owed.iter() {
+    for (_, change) in owed.iter() {
         match change {
             StatusChange::Report { .. } => kept += 1,
             StatusChange::Gap if kept >= MAX_CHANGES => past = true,
             StatusChange::Gap | StatusChange::StillWorking { .. } => {}
         }
     }
-    for change in changes {
+    for (offset, change) in changes {
         let repeats = matches!(
             (&change, owed.last()),
-            (StatusChange::Report { report, .. }, Some(StatusChange::Report { report: last, .. }))
+            (StatusChange::Report { report, .. }, Some((_, StatusChange::Report { report: last, .. })))
                 if report == last
         );
         if repeats {
@@ -235,36 +242,41 @@ fn owe(owed: &mut Vec<StatusChange>, changes: Vec<StatusChange>) {
         }
         match change {
             StatusChange::StillWorking { .. } => {
-                if matches!(owed.last(), Some(StatusChange::StillWorking { .. })) {
+                if matches!(owed.last(), Some((_, StatusChange::StillWorking { .. }))) {
                     owed.pop();
                 }
-                owed.push(change);
+                owed.push((offset, change));
             }
             StatusChange::Gap if past => {}
             StatusChange::Gap => {
                 past = kept >= MAX_CHANGES;
-                owed.push(change);
+                owed.push((offset, change));
             }
             StatusChange::Report { .. } if past => {
                 // The latest report replaces what followed the gap.
                 while owed
                     .last()
-                    .is_some_and(|last| !matches!(last, StatusChange::Gap))
+                    .is_some_and(|(_, last)| !matches!(last, StatusChange::Gap))
                 {
                     owed.pop();
                 }
-                owed.push(change);
+                owed.push((offset, change));
             }
             StatusChange::Report { .. } if kept >= MAX_CHANGES => {
-                owed.extend([StatusChange::Gap, change]);
+                owed.extend([(offset, StatusChange::Gap), (offset, change)]);
                 past = true;
             }
             StatusChange::Report { .. } => {
                 kept += 1;
-                owed.push(change);
+                owed.push((offset, change));
             }
         }
     }
+}
+
+/// Changes that belong to no batch still to be read: they come before its text.
+fn unplaced(changes: Vec<StatusChange>) -> Vec<(usize, StatusChange)> {
+    changes.into_iter().map(|change| (0, change)).collect()
 }
 
 /// The tap on one agent pane's session. The worker shares [`Shared`] and
@@ -307,7 +319,7 @@ impl PaneTap {
         };
         let Some(slot) = slot else {
             inlet.lost = true;
-            owe(&mut inlet.owed, self.status.records().drain());
+            owe(&mut inlet.owed, unplaced(self.status.records().drain()));
             shared.wake.notify_one();
             return;
         };
@@ -315,8 +327,8 @@ impl PaneTap {
         let gap = std::mem::take(&mut inlet.lost).then_some(inlet.size);
         let message = make();
         // A resize comes between batches, and carries none.
-        let changes = if matches!(message, Message::Output(_)) {
-            owe(&mut inlet.owed, self.status.records().drain());
+        let changes = if matches!(message, Message::Output(_) | Message::Picture(_)) {
+            owe(&mut inlet.owed, self.status.records().drain_at());
             std::mem::take(&mut inlet.owed)
         } else {
             Vec::new()
@@ -342,12 +354,46 @@ impl OutputTap for PaneTap {
         self.offer(0, || Message::Resize(size));
     }
 
+    /// A picture the screen model takes whole at its end, with the reports
+    /// the records took from it. One that shows nothing new is left out.
+    fn repaint(&self, paint: &Repaint) {
+        let picture = {
+            let mut inlet = lock(&self.shared.inlet);
+            match paint {
+                Repaint::Start { .. } => {
+                    inlet.picture = Some(Vec::new());
+                    return;
+                }
+                Repaint::Rows(_) => return,
+                Repaint::Bytes(bytes) => {
+                    let whole = inlet
+                        .picture
+                        .as_ref()
+                        .is_some_and(|picture| picture.len() + bytes.len() <= QUEUE_BYTES);
+                    match inlet.picture.as_mut() {
+                        Some(picture) if whole => picture.extend_from_slice(bytes),
+                        Some(_) => {
+                            inlet.picture = None;
+                            inlet.lost = true;
+                        }
+                        None => {}
+                    }
+                    return;
+                }
+                Repaint::End { same } => inlet.picture.take().filter(|_| !same),
+            }
+        };
+        if let Some(picture) = picture {
+            self.offer(picture.len(), || Message::Picture(picture));
+        }
+    }
+
     /// The changes wait for the queue to empty, behind what was printed
     /// before them.
     fn reported(&self) {
         owe(
             &mut lock(&self.shared.inlet).owed,
-            self.status.records().drain(),
+            unplaced(self.status.records().drain()),
         );
         self.shared.wake.notify_one();
     }
@@ -452,7 +498,12 @@ impl Worker {
     }
 
     /// A batch and its status changes, with the rules of this moment.
-    fn take(&mut self, bytes: &[u8], changes: Vec<StatusChange>, out: &mut Vec<PaneSignal>) {
+    fn take(
+        &mut self,
+        bytes: &[u8],
+        changes: Vec<(usize, StatusChange)>,
+        out: &mut Vec<PaneSignal>,
+    ) {
         let rules = read(&self.book).rules_for(&self.host, &self.agent);
         let times = (Instant::now(), now());
         self.pane.take(bytes, changes, times, rules.as_ref(), out);
@@ -473,6 +524,14 @@ impl Worker {
                 self.take(&bytes, queued.changes, out);
             }
             Message::Resize(size) => self.pane.resize(size),
+            Message::Picture(bytes) => {
+                self.shared.queued.fetch_sub(bytes.len(), Ordering::Relaxed);
+                let rules = read(&self.book).rules_for(&self.host, &self.agent);
+                let times = (Instant::now(), now());
+                let changes = queued.changes.into_iter().map(|(_, change)| change);
+                self.pane
+                    .picture(&bytes, changes.collect(), times, rules.as_ref(), out);
+            }
         }
     }
 }

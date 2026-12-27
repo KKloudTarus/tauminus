@@ -70,11 +70,11 @@ impl PaneStatus {
         let mut found = Vec::new();
         self.scan(bytes, &mut found);
         let mut asked = false;
-        for (_, signal) in found {
+        for (end, signal) in found {
             match signal {
                 OscSignal::StatusQuery => asked = true,
                 OscSignal::Status(report) => {
-                    self.report(report);
+                    lock(&self.records).apply_at(report, now(), end);
                 }
                 OscSignal::Notification(_) | OscSignal::Bell => {}
             }

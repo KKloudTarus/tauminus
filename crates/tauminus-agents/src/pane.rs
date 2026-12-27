@@ -102,14 +102,90 @@ impl PaneScreen {
     }
 
     /// Reads a batch of output and the status changes that came with it, as
-    /// [`Self::feed`] and [`Self::report`], in the stream's order: with
-    /// changes to give, the screen is looked at as it stood at the batch's
-    /// last report, so a prompt printed before a report is seen before the
-    /// report counts. Anything else the screen began to show after the first
-    /// report goes among the changes (see [`place`]). The bell's report
-    /// follows the changes, where a live source ignores it, unless it was
-    /// printed before a `clear`.
+    /// [`Self::feed`] and [`Self::report`], in the stream's order. Each change
+    /// comes with the offset in `bytes` where its report ends, and the screen
+    /// is read there, so what it showed goes before that change however the
+    /// output was cut into batches. With changes it is read once more at the
+    /// batch's last report. A batch holds at most
+    /// [`tauminus_domain::osc_status::MAX_CHANGES`] + 1 reports to give, so
+    /// that is the most reads, plus one. The first of these reads goes before
+    /// every change when it is a prompt. The bell's report follows the
+    /// changes, where a live source ignores it, unless it was printed before a
+    /// `clear`.
     pub fn take(
+        &mut self,
+        bytes: &[u8],
+        changes: Vec<(usize, StatusChange)>,
+        (now, at): (Instant, HostTime),
+        rules: Option<&(Arc<RuleSet>, bool)>,
+        out: &mut Vec<PaneSignal>,
+    ) {
+        let mut found = Vec::new();
+        self.osc.scan(bytes, &mut found);
+        let (mut reported, mut weak, mut cleared) = (0, false, false);
+        for (end, signal) in found {
+            match signal {
+                OscSignal::Notification(_) | OscSignal::Bell => (weak, cleared) = (true, false),
+                OscSignal::Status(report) => {
+                    reported = end;
+                    cleared |= weak && report.state == StatusState::Clear;
+                }
+                OscSignal::StatusQuery => {}
+            }
+        }
+        let mut weak = weak.then(|| PaneSignal::Evidence {
+            evidence: Evidence::Weak(self.stamp(at)),
+            rule: None,
+        });
+        let start = out.len();
+        if cleared {
+            out.extend(weak.take());
+        }
+        let last_read = (!changes.is_empty()).then_some(reported);
+        let reads = changes
+            .into_iter()
+            .map(|(end, change)| {
+                let read = matches!(change, StatusChange::Report { .. }).then_some(end);
+                (read, Some(change))
+            })
+            .chain(last_read.map(|end| (Some(end), None)));
+        let (mut drawn, mut first) = (0, true);
+        for (read, change) in reads {
+            if let Some(end) = read {
+                let end = end.clamp(drawn, bytes.len());
+                self.draw(&bytes[drawn..end]);
+                drawn = end;
+                if let Some(screen) = self.evaluate(now, at, rules) {
+                    let prompt = matches!(
+                        screen,
+                        PaneSignal::Evidence {
+                            evidence: Evidence::Screen(_, ScreenReport::NeedsInput(_)),
+                            ..
+                        }
+                    );
+                    // Only the first: a later one would pass an older read of
+                    // the screen, which then drops it.
+                    if std::mem::take(&mut first) && prompt {
+                        out.insert(start, screen);
+                    } else {
+                        out.push(screen);
+                    }
+                }
+            }
+            if let Some(change) = change {
+                self.report(vec![change], out);
+            }
+        }
+        out.extend(weak);
+        self.draw(&bytes[drawn..]);
+    }
+
+    /// A picture of the whole screen, as a restore paints it, and the status
+    /// changes that came with it. The picture is the screen at its end, so
+    /// it is read before any change counts: a prompt it shows is seen
+    /// before a report says the agent works. O(n) for n bytes plus the grid
+    /// work they ask for.
+    pub fn picture(
         &mut self,
         bytes: &[u8],
         changes: Vec<StatusChange>,
@@ -117,65 +193,12 @@ impl PaneScreen {
         rules: Option<&(Arc<RuleSet>, bool)>,
         out: &mut Vec<PaneSignal>,
     ) {
-        let mut found = Vec::new();
-        self.osc.scan(bytes, &mut found);
-        let (mut first, mut reported, mut weak, mut cleared) = (None, 0, false, false);
-        for (end, signal) in found {
-            match signal {
-                OscSignal::Notification(_) | OscSignal::Bell => (weak, cleared) = (true, false),
-                OscSignal::Status(report) => {
-                    first.get_or_insert(end);
-                    reported = end;
-                    cleared |= weak && report.state == StatusState::Clear;
-                }
-                OscSignal::StatusQuery => {}
-            }
-        }
-        let first = first.unwrap_or(0);
-        self.draw(&bytes[..first]);
-        let shown = (first < reported && !changes.is_empty())
-            .then(|| self.shows(rules))
-            .flatten();
-        self.draw(&bytes[first..reported]);
-        let mut screen = (!changes.is_empty())
-            .then(|| self.evaluate(now, at, rules))
-            .flatten();
-        // A prompt goes first wherever it was printed, and so does what the
-        // screen showed before the first report.
-        let between = first < reported
-            && matches!(
-                screen,
-                Some(PaneSignal::Evidence { evidence: Evidence::Screen(_, report), .. })
-                    if !matches!(report, ScreenReport::NeedsInput(_)) && shown != Some(report)
-            );
-        if !between {
-            out.extend(screen.take());
-        }
-        let mut weak = weak.then(|| PaneSignal::Evidence {
-            evidence: Evidence::Weak(self.stamp(at)),
-            rule: None,
-        });
-        if cleared {
-            out.extend(weak.take());
-        }
-        let start = out.len();
+        self.screen = Screen::new(self.screen.size());
+        self.osc = OscScanner::new();
+        self.reported = None;
+        self.draw(bytes);
+        out.extend(self.evaluate(now, at, rules));
         self.report(changes, out);
-        if let Some(screen) = screen {
-            place(screen, start, out);
-        }
-        out.extend(weak);
-        self.draw(&bytes[reported..]);
-    }
-
-    /// What the rules say of the screen now, with nothing kept or reported.
-    /// O(rows * cols) plus [`RuleSet::evaluate`].
-    fn shows(&mut self, rules: Option<&(Arc<RuleSet>, bool)>) -> Option<ScreenReport> {
-        let (set, _) = rules.filter(|_| self.screen.in_sync())?;
-        self.screen.tail(MAX_ROWS, &mut self.tail);
-        match set.evaluate(self.screen.title(), &self.tail) {
-            Verdict::Matched(rule) => Some(rule.report()),
-            Verdict::NoMatch | Verdict::Ambiguous => None,
-        }
     }
 
     fn draw(&mut self, bytes: &[u8]) {
@@ -318,22 +341,6 @@ impl PaneScreen {
             rule: Some(matched),
         })
     }
-}
-
-/// Puts `screen`, printed after a batch's first report and before its last,
-/// among the changes `out` holds from `start`: before the last one, so a
-/// `clear` printed after the text still releases it. A change that is alone
-/// and no `clear` comes from a report printed before the text.
-fn place(screen: PaneSignal, start: usize, out: &mut Vec<PaneSignal>) {
-    let clear = matches!(
-        out[start..].last(),
-        Some(PaneSignal::Evidence {
-            evidence: Evidence::Osc7501(_, StatusState::Clear),
-            ..
-        })
-    );
-    let before_last = out.len() - start > 1 || clear;
-    out.insert(out.len() - usize::from(before_last), screen);
 }
 
 #[cfg(test)]
