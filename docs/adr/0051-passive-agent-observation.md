@@ -410,7 +410,9 @@ for it. A picture, and whatever finds no room, waits beside the queue and wakes
 the observer: for each pane the latest resync and the latest status report. So
 nothing depends on the pane having more to say. The observer takes all that has
 come before a read decides on a run. A resync stands for all older evidence of
-its pane, also for what is still queued. A line that found no room voids the
+its pane, also for what is still queued. It says when the shell last came back
+to its prompt, so an agent that was stopped there turns stale behind the next
+program, however full the queue was. A line that found no room voids the
 modes from before it, unless the shell said that a command reads it. An agent
 that Enter was sent to just then may have only its badge until it next turns a
 mode on.

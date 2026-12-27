@@ -282,11 +282,13 @@ impl Driver {
                 session,
                 number,
                 interactive,
+                prompted,
                 at,
             } => {
                 taken.resync = number;
                 // A bound run is checked by a read, as at attach: the same
-                // process keeps it, the prompt or another process ends it.
+                // process keeps it, and another agent ends it. Any other
+                // program makes it stale, if the shell was at its prompt since.
                 // Without one, what was lost may have left the tracker's
                 // own state wrong, so it starts over.
                 if self.tracker.bound(session).is_none() {
@@ -295,6 +297,10 @@ impl Driver {
                         self.hub.batch(|batch| tracker.reset(batch, session))
                     };
                     self.perform(actions);
+                }
+                if let Some(prompted) = prompted {
+                    let prompted = self.ms(prompted);
+                    self.tracker.came_back(session, prompted);
                 }
                 let at = self.ms(at);
                 self.tracker

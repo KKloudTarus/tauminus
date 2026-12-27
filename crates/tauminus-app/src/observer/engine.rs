@@ -276,6 +276,9 @@ struct Pane {
     waiting: usize,
     /// When the latest prompt return came.
     returned: Option<u64>,
+    /// The latest prompt a resync told of. It counts no lines: those typed
+    /// after it may be lost as well.
+    prompted: Option<u64>,
     /// When the latest spaced window's reads began, or are to begin.
     spaced: Option<u64>,
     /// The current period of edge reads: its start and reads made in it.
@@ -321,6 +324,7 @@ impl Pane {
             attached: None,
             waiting: 0,
             returned: None,
+            prompted: None,
             spaced: None,
             edges: None,
             dropped: false,
@@ -632,7 +636,8 @@ impl Pane {
     /// found the fresh run and one issued at `issued`.
     fn left_run(&self, issued: u64) -> bool {
         let since = self.verified..=issued;
-        self.fresh_run() && self.returned.is_some_and(|at| since.contains(&at))
+        let mut prompts = [self.returned, self.prompted].into_iter().flatten();
+        self.fresh_run() && prompts.any(|at| since.contains(&at))
     }
 
     /// Once nothing more is due, a command remembered during the window
@@ -884,6 +889,15 @@ impl RunTracker {
             }
             Evidence::ModeEdge { fresh: true } => pane.last_edge = Some(seen),
             Evidence::ModeEdge { fresh: false } => {}
+        }
+    }
+
+    /// The shell came back to its prompt at `at`. A resync says so before its
+    /// own [`Evidence::Attach`], as the [`Evidence::PromptReturn`] may be among
+    /// what it stands for. One known already changes nothing.
+    pub fn came_back(&mut self, session: SessionId, at: u64) {
+        if let Some(pane) = self.panes.get_mut(&session) {
+            pane.prompted = pane.prompted.max(Some(at));
         }
     }
 

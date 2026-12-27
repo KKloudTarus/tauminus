@@ -28,10 +28,11 @@
 //! more to say. Lost evidence becomes a [`Observed::Resync`], which tells the
 //! observer to drop the pane's evidence, also what is still queued, and to
 //! start again from the modes the output set, so no window opens on half the
-//! evidence. A pane has one resync and one status report there at most, the
-//! latest. Claims and session ends go on a queue of their own that is never
-//! full: one item at each end of a session, so it holds at most two per
-//! session alive.
+//! evidence. It also says when the shell last came back to its prompt: a run
+//! that no read has found since may have been stopped there. A pane has one
+//! resync and one status report there at most, the latest. Claims and session
+//! ends go on a queue of their own that is never full: one item at each end of
+//! a session, so it holds at most two per session alive.
 //!
 //! Each line a write ends outside a bracketed paste is one submit, a CRLF
 //! once, up to [`MAX_SUBMITS`] for one write. A prompt return is sent once per return:
@@ -135,10 +136,13 @@ pub enum Observed {
     /// painted anew: drop what the pane gathered, with all older evidence, and
     /// start again. `interactive` is whether the running command switched a
     /// mode on. After a picture with no marks that may be the shell's own.
+    /// `prompted` is when the output last showed the shell back at its prompt,
+    /// which the evidence it stands for may not have said yet.
     Resync {
         session: SessionId,
         number: u64,
         interactive: bool,
+        prompted: Option<Instant>,
         at: Instant,
     },
     /// An OSC 7501 report of the root record, with no question text.
@@ -467,6 +471,9 @@ struct PaneState {
     /// the prompt.
     fresh: Modes,
     front: Front,
+    /// When the output last brought the shell back to its prompt. A picture
+    /// does not say when, so it changes nothing here.
+    prompted: Option<Instant>,
     /// A line was submitted since the last picture, or since the session
     /// attached.
     typed: bool,
@@ -486,6 +493,7 @@ impl Default for PaneState {
             modes: Modes::default(),
             fresh: Modes::default(),
             front: Front::Prompt,
+            prompted: None,
             typed: false,
             items: 0,
             found_marks: Vec::new(),
@@ -580,6 +588,10 @@ impl PaneFeed {
             return;
         }
         let at = Instant::now();
+        let prompt = Pending::Evidence(Evidence::PromptReturn);
+        if batch.iter().any(|item| item.same_kind(&prompt)) {
+            state.prompted = Some(at);
+        }
         // Of each kind only the last counts: a flood of marks or reports
         // in one batch is one item each, so no pane fills the shared queue.
         let mut kept: Vec<Pending> = Vec::new();
@@ -637,6 +649,7 @@ impl PaneFeed {
                 }
                 *state = PaneState {
                     items: state.items,
+                    prompted: state.prompted,
                     ..picture
                 };
                 self.resync(&mut state, Instant::now());
@@ -700,6 +713,7 @@ impl PaneFeed {
             session: self.session,
             number: state.number(),
             interactive: state.fresh.any(),
+            prompted: state.prompted,
             at,
         };
         if !self.evidence.is_closed() {

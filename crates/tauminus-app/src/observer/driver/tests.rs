@@ -461,7 +461,7 @@ struct Steps {
     probe: Arc<FakeProbe>,
     driver: Driver,
     pane: Arc<PaneFeed>,
-    _feed: Feed,
+    feed: Feed,
 }
 
 impl Steps {
@@ -484,7 +484,7 @@ impl Steps {
             probe,
             driver,
             pane,
-            _feed: feed,
+            feed,
         }
     }
 
@@ -551,6 +551,64 @@ async fn a_read_from_before_a_picture_does_not_keep_the_agent_from_before() {
     }
     assert_eq!(shown(&steps), ["claude-code"]);
     assert_eq!(steps.probe.waits(), 1);
+}
+
+/// The agent is stopped, and another program started after it, while a read that
+/// still found the agent is under way. The prompt between them makes the row
+/// stale, wherever the evidence waits and whatever stands for it. With no prompt
+/// but the one from before the agent, that program is the agent's own; while all
+/// of that has room, no read looks at it.
+#[tokio::test(start_paused = true)]
+async fn a_prompt_counts_whatever_finds_no_room_after_it() {
+    let queue = crate::observer::feed::EVIDENCE_QUEUE;
+    for queued in [0].into_iter().chain(queue - 4..=queue) {
+        for (prompt, picture) in [(true, false), (true, true), (false, false), (false, true)] {
+            let mut steps = Steps::new(queue);
+            steps.pane.output(b"\x1b]133;C\x07\x1b]133;A\x07");
+            steps.picture();
+            steps.read(|_, _| {}).await;
+            // Enter in the agent asks for a read.
+            steps.pane.submitted_lines(1);
+            steps.driver.catch_up(None);
+            wait(150).await;
+            let probes = steps.driver.tracker.due(steps.driver.now());
+            assert_eq!(probes.len(), 1);
+            wait(5).await;
+            let noisy = steps
+                .feed
+                .attach(SessionId::new(9), &SessionMeta::local(), Some(root(9)))
+                .unwrap();
+            for _ in 0..queued {
+                noisy.submitted_lines(1);
+            }
+            if prompt {
+                steps.pane.output(b"\x1b]133;A\x07");
+            }
+            steps.pane.submitted_lines(1);
+            steps.pane.output(b"\x1b]133;C\x07");
+            if picture {
+                steps.picture();
+            }
+            wait(5).await;
+            let found = vec![agent("codex", CODEX)];
+            steps.driver.applied(probes, Some(found));
+            for _ in 0..600 {
+                wait(100).await;
+                let probes = steps.driver.tracker.due(steps.driver.now());
+                let found = vec![ForegroundRead::OtherProcess; probes.len()];
+                steps.driver.applied(probes, Some(found));
+            }
+            let rows = steps.hub.snapshot().rows.into_iter();
+            let rows: Vec<_> = rows
+                .map(|row| (row.status.cli.as_str().to_owned(), row.status.stale))
+                .collect();
+            assert_eq!(
+                (rows, steps.probe.waits()),
+                (vec![("codex".to_owned(), prompt)], 1),
+                "{queued} queued before, prompt: {prompt}, picture: {picture}"
+            );
+        }
+    }
 }
 
 /// Enter comes after the picture of a prompt, while a read is under way: the

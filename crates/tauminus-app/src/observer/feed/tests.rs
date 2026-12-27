@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use tauminus_domain::{HostRef, SessionId, SessionKind, SessionMeta};
+use tokio::time::Instant;
 
 use super::{Feed, FeedQueues, Lifecycle, MAX_SUBMITS, Observed, PaneFeed, Paste, Update};
 use crate::observer::engine::Evidence;
@@ -581,6 +582,43 @@ fn a_report_with_no_room_waits_without_a_resync() {
         ),
         "{waiting:?}"
     );
+}
+
+/// A resync says when the shell last came back to its prompt, also the one that
+/// takes the place of another, and also when the prompt itself found no room. A
+/// picture has no time for the prompt it shows.
+#[tokio::test(start_paused = true)]
+async fn a_resync_says_when_the_shell_last_came_back_to_its_prompt() {
+    let (_hub, feed, mut queues) = passive(1);
+    let pane = pane(&feed, &mut queues, 1);
+    let prompted = || match queues.updates.take()[..] {
+        [
+            Update {
+                resync: Some(Observed::Resync { prompted, .. }),
+                ..
+            },
+        ] => prompted,
+        ref other => panic!("one resync: {other:?}"),
+    };
+    let later = || tokio::time::advance(std::time::Duration::from_millis(10));
+    // The second line finds the queue full, and so does all that follows.
+    pane.submitted_lines(2);
+    assert_eq!(prompted(), None);
+    later().await;
+    let first = Instant::now();
+    pane.output(b"\x1b]133;A\x07");
+    later().await;
+    pane.submitted_lines(1);
+    pane.output(b"\x1b]133;C\x07");
+    assert_eq!(prompted(), Some(first));
+    later().await;
+    paint(&pane, false, &[b"\x1b]133;A\x07$ \x1b[?2004h"]);
+    assert_eq!(prompted(), Some(first));
+    later().await;
+    let second = Instant::now();
+    pane.submitted_lines(1);
+    pane.output(b"\x1b]133;D;0\x07\x1b]133;A\x07\x1b]133;C\x07");
+    assert_eq!(prompted(), Some(second));
 }
 
 /// Marks, switches and reports in one chunk come out in the same order
