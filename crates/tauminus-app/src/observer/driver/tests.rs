@@ -833,6 +833,38 @@ async fn a_run_that_reports_itself_is_not_read() {
     assert_eq!(readers.made(), 2);
 }
 
+/// The two reports reach the task in one turn or in two: the prompt still on
+/// the screen shows again, though the old reader already told of it.
+#[tokio::test(start_paused = true)]
+async fn a_prompt_shows_again_after_the_program_withdraws_its_report() {
+    const WORKING: &str = "\x1b]7501;state=working:app=claude-code\x07";
+    const CLEAR: &str = "\x1b]7501;state=clear\x07";
+    let prompt = ScreenReport::NeedsInput(None);
+    for chunks in [
+        vec![[WORKING, CLEAR].concat()],
+        vec![WORKING.into(), CLEAR.into()],
+        vec![CLEAR.into()],
+    ] {
+        let (world, readers, pane) = read_world().await;
+        readers.says(0, 1, prompt).await;
+        for chunk in &chunks {
+            pane.output(chunk.as_bytes());
+            wait(10).await;
+        }
+        pump(&pane);
+        assert_eq!((readers.made(), readers.ended(0)), (2, 1), "{chunks:?}");
+        readers.says(1, 2, prompt).await;
+        wait(60_000).await;
+        let shown = row(&world);
+        assert_eq!(
+            (shown.activity, shown.source),
+            (Activity::NeedsInput, Some(Source::Screen)),
+            "{chunks:?}"
+        );
+        assert_eq!(shown.rule.unwrap().rule, "rule-2");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_reader_that_lost_output_is_replaced_after_a_wait() {
     let (_world, readers, pane) = read_world().await;

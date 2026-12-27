@@ -31,7 +31,8 @@
 //! The screen of a bound run is read while its program does not report
 //! itself with OSC 7501: the task asks the session for a reader
 //! ([`ScreenSlot`]) and applies what it says. The reader goes with the run,
-//! its generation and the pane. One that lost output, or got no checkpoint,
+//! its generation and the pane, and with each report the run takes, which
+//! forgets what the screen said. One that lost output, or got no checkpoint,
 //! is replaced after [`RESTART_AFTER`]. A run shown as a badge, such as a
 //! one-shot command, has no reader.
 //!
@@ -303,6 +304,10 @@ impl Driver {
             return;
         };
         for (&session, screen) in &self.screens {
+            // Also when the report is withdrawn again by now.
+            if self.tracker.take_reread(session) {
+                self.readers.remove(&session);
+            }
             let want = self.tracker.screen_to_read(session);
             let has = self.readers.get(&session).map(|reader| reader.generation);
             if want.map(|(generation, _)| generation) == has {

@@ -257,6 +257,8 @@ struct Pane {
     bound: Option<(ProcessIdentity, bool)>,
     /// The bound run's CLI.
     cli: Option<CliId>,
+    /// The run took a status report since its reader was last looked at.
+    reread: bool,
     /// The command the bound run is in: the records' when the latest read
     /// that found it was issued. It takes the changes of no other.
     command: u64,
@@ -323,6 +325,7 @@ impl Pane {
             pending: None,
             bound: None,
             cli: None,
+            reread: false,
             command: 0,
             found: 0,
             failures: 0,
@@ -704,7 +707,7 @@ impl RunTracker {
         session: SessionId,
         change: StatusChange,
     ) {
-        let Some(pane) = self.panes.get(&session) else {
+        let Some(pane) = self.panes.get_mut(&session) else {
             return;
         };
         let Some((process, _)) = pane.bound else {
@@ -720,7 +723,7 @@ impl RunTracker {
                 };
                 batch
                     .status_report(session, generation, process, &report, stamp)
-                    .map(|_| ())
+                    .map(|_| pane.reread = true)
             }
             StatusChange::Gap => batch.status_gap(session, generation, process),
             // An observed run has no hook whose question it would answer.
@@ -957,6 +960,15 @@ impl RunTracker {
         let cli = pane.cli.as_ref()?;
         (pane.bound.is_some() && !pane.dropped && !pane.reported(cli, pane.command))
             .then_some((pane.generation, cli))
+    }
+
+    /// Whether the pane's run took a status report since the last call. It
+    /// forgot what its screen had said then, so a reader that told of it must
+    /// not keep it as told.
+    pub fn take_reread(&mut self, session: SessionId) -> bool {
+        self.panes
+            .get_mut(&session)
+            .is_some_and(|pane| std::mem::take(&mut pane.reread))
     }
 
     /// When the next read falls due, for the caller's timer.
