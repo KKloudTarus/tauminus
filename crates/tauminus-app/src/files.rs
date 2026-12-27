@@ -1047,14 +1047,13 @@ impl Files {
         Ok(())
     }
 
-    /// Native name for the endpoint requesting access to transfer paths.
-    pub fn transfer_endpoint(&self, id: u64) -> Result<String, FilesError> {
+    /// The saved host and the address of a session, for the question that
+    /// asks for access to transfer paths.
+    pub fn transfer_endpoint(&self, id: u64) -> Result<(HostId, String), FilesError> {
         let (host, login, _) = self.session_parts(id)?;
         let endpoint = &login.target.destination;
-        Ok(format!(
-            "{} ({}@{}:{})",
-            host, endpoint.user, endpoint.host, endpoint.port
-        ))
+        let address = format!("{}@{}:{}", endpoint.user, endpoint.host, endpoint.port);
+        Ok((host, address))
     }
 
     /// Whether the planner can still enqueue children under this queue row.

@@ -82,6 +82,7 @@ export function SnippetEditor({
           <input
             className={FIELD}
             value={description}
+            spellCheck
             placeholder="Optional"
             onChange={(e) => setDescription(e.target.value)}
             maxLength={1024}

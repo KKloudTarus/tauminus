@@ -534,6 +534,7 @@ export function GitDiffTab({
             {(control) => (
               <Textarea
                 {...control}
+                spellCheck
                 ref={noteInput}
                 rows={3}
                 value={draftBody}
