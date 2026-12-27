@@ -26,6 +26,8 @@ const OLD: u64 = 30 * 24 * 60 * 60 * 1000;
 const MOST: usize = 512;
 /// How long forgetting a session waits for a list that has its lock.
 const MOMENT: Duration = Duration::from_secs(1);
+/// How long a process that ends may still be there after it let go of its lock.
+const GOING: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -108,14 +110,8 @@ fn entry(files: &Files, id: HeldId, boot: &str, until: Instant) -> Option<Entry>
     let there = files.lock().exists();
     // A start that was refused takes the lock file of a dead holder with it.
     // Without a time in the record, that session would never get old.
-    let undated = |known: &Known| matches!(known, Known::Record(record) if record.undated());
-    let without = (!there).then(|| files.known()).filter(undated);
-    let without = without.filter(|_| !files.listens()).and_then(Known::record);
-    // One that is stopped may take no more connections. Its files stay.
-    if let Some(record) = without.as_ref().filter(|record| holds(record, boot)) {
-        return Some(made(State::Unreachable, Some(record.clone())));
-    }
-    if there || without.is_some() {
+    let undated = |known: Known| known.record().is_some_and(|record| record.undated());
+    if there || (undated(files.known()) && !files.listens()) {
         let mut state = State::Unreachable;
         let looked = within(until.saturating_duration_since(Instant::now()), || {
             lock = files.try_lock()?;
@@ -133,9 +129,21 @@ fn entry(files: &Files, id: HeldId, boot: &str, until: Instant) -> Option<Entry>
     }
     // Its lock file may have been removed while it runs.
     if files.listens() {
+        if let Some(lock) = lock {
+            files.remove_lock(lock);
+        }
         return Some(made(answer(files, id, until), files.known().record()));
     }
     let mut known = files.known();
+    // One that is stopped may take no more connections. Its files stay.
+    if let Known::Record(record) = &known
+        && stays(record, boot)
+    {
+        if let Some(lock) = lock {
+            files.remove_lock(lock);
+        }
+        return Some(made(State::Unreachable, known.record()));
+    }
     let now = place::now_ms();
     if let Some(lock) = lock {
         let mut noted = true;
@@ -185,9 +193,19 @@ fn answer(files: &Files, id: HeldId, until: Instant) -> State {
 
 /// Whether the process that wrote the record still runs.
 fn holds(record: &Record, boot: &str) -> bool {
-    place::same_boot(&record.boot, boot)
+    place::same_boot(&record.boot, boot) && runs(record)
+}
+
+/// Whether a process has the number and the start of the one that wrote the
+/// record. After a restart of the machine it may be another one.
+fn runs(record: &Record) -> bool {
+    i32::try_from(record.holder).is_ok_and(|pid| alive(Pid::from_raw(pid)))
         && sys::is_same(record.holder, record.holder_start)
-        && i32::try_from(record.holder).is_ok_and(|pid| alive(Pid::from_raw(pid)))
+}
+
+/// The same for one that seems to have let go of its lock: it may be ending.
+fn stays(record: &Record, boot: &str) -> bool {
+    !within(GOING, || Ok(!holds(record, boot))).unwrap_or(false)
 }
 
 /// Whether the program of a dead holder ignored the end of its terminal.
@@ -242,7 +260,11 @@ fn lock_of_dead(files: &Files, time: Duration) -> io::Result<Option<Lock>> {
 fn forget(files: &Files) -> io::Result<()> {
     let busy = || io::Error::new(io::ErrorKind::ResourceBusy, "this session still runs");
     let lock = lock_of_dead(files, MOMENT)?.ok_or_else(busy)?;
-    if files.listens() {
+    let record = files.known().record();
+    // Which boot this is takes another program on macOS, so that comes last.
+    let lives = |record: &Record| runs(record) && stays(record, &place::boot());
+    if files.listens() || record.as_ref().is_some_and(lives) {
+        files.remove_lock(lock);
         return Err(busy());
     }
     files.remove(lock, false);
@@ -364,13 +386,14 @@ pub(crate) fn stop(folder: &Path, id: HeldId) -> io::Result<()> {
         same.then(|| i32::try_from(record.holder).ok())?
     };
     let holder = listener.or_else(recorded).filter(|&pid| pid > 1);
-    // While it has the lock, the number is its own. Without the file that
-    // cannot be asked, and the socket gave the number just now.
+    // While it has the lock, the number is its own. Its lock file may have been
+    // removed, and made again by someone else: then the number says it, which
+    // the socket gave just now or which has the start that was noted.
     let runs = || -> io::Result<bool> {
-        if files.lock().exists() {
-            return Ok(files.try_lock()?.is_none());
+        if files.lock().exists() && files.try_lock()?.is_none() {
+            return Ok(true);
         }
-        Ok(listener.is_some_and(|pid| alive(Pid::from_raw(pid))))
+        Ok(holder.is_some_and(|pid| alive(Pid::from_raw(pid))))
     };
     if !runs()? {
         let left = record
@@ -477,6 +500,8 @@ fn pump(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::net::UnixListener;
+
     use super::*;
     use crate::testdir::TestDir;
 
@@ -596,22 +621,126 @@ mod tests {
         assert_eq!(listed.fault, fault);
     }
 
-    /// A stopped holder whose queue is full refuses connections on macOS.
+    /// The files of a session whose holder, this process, runs without its lock
+    /// file and answers nobody. It listens on what is returned.
+    fn stopped(folder: &Path, id: HeldId) -> (Files, UnixListener) {
+        let files = dead(folder, id);
+        std::fs::remove_file(files.lock()).unwrap();
+        let listener = UnixListener::bind(files.socket()).unwrap();
+        let mut record = files.known().record().unwrap();
+        record.holder_start = sys::noted_start(std::process::id());
+        files.note_record(&record).unwrap();
+        (files, listener)
+    }
+
+    /// Connects until the queue has room for `free` more. A full one refuses
+    /// on macOS.
+    fn fill(files: &Files, listener: &UnixListener, free: usize) {
+        while place::dial(&files.socket()).is_ok() {}
+        for _ in 0..free {
+            listener.accept().unwrap();
+        }
+    }
+
+    fn assert_unreachable(files: &Files, what: &str) {
+        let record = files.known().record().unwrap();
+        let (listed, _) = entries(files.folder()).unwrap();
+        assert_eq!(listed[0].state, State::Unreachable, "{what}");
+        assert!(files.socket().exists(), "{what}");
+        assert_eq!(files.known().record().unwrap(), record, "{what}");
+        assert!(
+            !files.lock().exists(),
+            "{what}: a stop would find no holder"
+        );
+    }
+
     #[test]
     fn a_list_leaves_the_files_of_a_holder_that_runs_without_its_lock_file() {
         let dir = TestDir::new();
         let folder = dir.path().join("hold");
         sys::create_private_dir(&folder).unwrap();
-        let files = dead(&folder, HeldId::from_bytes([1; 16]));
-        std::fs::remove_file(files.lock()).unwrap();
-        // Nobody listens there any more.
-        drop(std::os::unix::net::UnixListener::bind(files.socket()).unwrap());
+        let (files, listener) = stopped(&folder, HeldId::from_bytes([1; 16]));
+        fill(&files, &listener, 1);
+        assert_unreachable(&files, "its first connection takes the last place");
+        assert_unreachable(&files, "the queue is full");
+        // Someone made the lock file again.
+        drop(files.try_lock().unwrap());
+        assert_unreachable(&files, "the lock is free");
+        // Linux does not refuse where a queue is full.
+        drop(listener);
+        drop(files.try_lock().unwrap());
+        assert_unreachable(&files, "the lock is free, connections are refused");
         let mut record = files.known().record().unwrap();
-        record.holder_start = sys::noted_start(std::process::id());
+        record.exit = Some(place::Ending {
+            code: Some(0),
+            signal: None,
+            at: place::now_ms(),
+        });
         files.note_record(&record).unwrap();
-        assert_eq!(entries(&folder).unwrap().0[0].state, State::Unreachable);
-        assert!(files.socket().exists());
-        assert_eq!(files.known().record().unwrap(), record);
+        drop(files.try_lock().unwrap());
+        assert_unreachable(&files, "its program has ended, the lock is free");
+        assert_unreachable(&files, "its program has ended");
+        record.exit = None;
+        files.note_record(&record).unwrap();
+        assert_unreachable(&files, "no lock file, connections are refused");
+    }
+
+    #[test]
+    fn a_session_whose_holder_runs_is_not_forgotten() {
+        let dir = TestDir::new();
+        let folder = dir.path().join("hold");
+        sys::create_private_dir(&folder).unwrap();
+        let (files, listener) = stopped(&folder, HeldId::from_bytes([1; 16]));
+        let refused = |what: &str| {
+            let error = forget(&files).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::ResourceBusy, "{what}");
+            assert!(files.socket().exists(), "{what}");
+            assert!(files.known().record().is_some(), "{what}");
+            assert!(
+                !files.lock().exists(),
+                "{what}: a stop would find no holder"
+            );
+        };
+        fill(&files, &listener, 1);
+        refused("it takes the last connection");
+        drop(listener);
+        refused("connections are refused");
+        drop(files.try_lock().unwrap());
+        refused("the lock is free");
+    }
+
+    /// On macOS a stopped holder whose queue is full refuses connections, so
+    /// only its record says who it is. Nothing listens here: a program that
+    /// another test starts could have a copy of the socket for a moment, and
+    /// the stop would end this process.
+    #[test]
+    fn a_holder_that_refuses_connections_is_stopped() {
+        for lock in [false, true] {
+            let dir = TestDir::new();
+            let folder = dir.path().join("hold");
+            sys::create_private_dir(&folder).unwrap();
+            let id = HeldId::from_bytes([1; 16]);
+            let files = dead(&folder, id);
+            let mut holder = std::process::Command::new("/bin/sleep")
+                .arg("100")
+                .spawn()
+                .unwrap();
+            let mut record = files.known().record().unwrap();
+            record.holder = holder.id();
+            record.holder_start = sys::noted_start(holder.id());
+            files.note_record(&record).unwrap();
+            if !lock {
+                std::fs::remove_file(files.lock()).unwrap();
+            }
+            std::thread::scope(|scope| {
+                scope.spawn(|| holder.wait().unwrap());
+                stop(&folder, id).unwrap();
+            });
+            assert_eq!(
+                stop(&folder, id).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+        }
     }
 
     /// A start that is refused takes the lock file of the dead holder with it.

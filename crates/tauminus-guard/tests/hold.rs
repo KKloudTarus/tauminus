@@ -969,6 +969,24 @@ fn whatever_is_left_of_a_session_can_be_stopped() {
         (!alive(held.pid) && !alive(attached.pid)).then_some(())
     });
 
+    // Someone made the file again, and has the lock no more.
+    for listed in [false, true] {
+        let held = place.start(&place.sh(stubborn)).unwrap();
+        let (mut client, attached) = held.attach();
+        client.until("up");
+        let lock = place.folder().join(format!("{}.lock", held.session));
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::File::create(&lock).unwrap();
+        if listed {
+            assert_eq!(place.state(&held).as_deref(), Some("running"));
+            assert!(!lock.exists());
+        }
+        assert!(place.stop(&held));
+        eventually("both to end", || {
+            (!alive(held.pid) && !alive(attached.pid)).then_some(())
+        });
+    }
+
     // The holder died, and its program does not mind.
     let held = place.start(&place.sh(stubborn)).unwrap();
     let (mut client, attached) = held.attach();

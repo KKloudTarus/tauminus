@@ -340,6 +340,12 @@ impl Files {
         if !keep_record {
             let _ = fs::remove_file(self.path("json"));
         }
+        self.remove_lock(lock);
+    }
+
+    /// Removes only the lock file, as when the holder runs without it: a lock
+    /// that is free would say that none does.
+    pub(super) fn remove_lock(&self, lock: Lock) {
         let _ = fs::remove_file(self.lock());
         drop(lock);
     }
@@ -428,7 +434,7 @@ pub(super) fn claim(folder: &Path, id: HeldId) -> Result<Place, Refusal> {
     };
     if files.known() != Known::Nothing || files.listens() {
         // It ran, or still does. The lock file is only this attempt's.
-        let _ = fs::remove_file(files.lock());
+        files.remove_lock(lock);
         return Err(Refusal::Used);
     }
     // Not longer than the final name, which was checked.
