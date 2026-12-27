@@ -6,16 +6,17 @@
 
 use std::cell::RefCell;
 use std::io::{self, Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+#[cfg(unix)]
 use nix::sys::signal::Signal;
+#[cfg(unix)]
 use nix::unistd::Pid;
 use serde::Serialize;
 use tauminus_domain::hold::{Decoder, Frame, HeldId, Hello, Nonce, SessionState, VERSIONS};
 
+use super::os::{self, AsSource as _, Entry as Wait};
 use super::place::{self, Files, Known, Record};
 use crate::sys::{self, Lock};
 
@@ -30,6 +31,9 @@ const MOST: usize = 512;
 const MOMENT: Duration = Duration::from_secs(1);
 /// How long a process that ends may still be there after it let go of its lock.
 const GOING: Duration = Duration::from_millis(100);
+/// Whether a program can outlive its holder. On Windows its job ends it, so
+/// there what nobody can tell of it does not matter once the holder is gone.
+const OUTLIVES: bool = cfg!(unix);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -166,14 +170,14 @@ fn entry(files: &Files, id: HeldId, boot: &str, until: Instant) -> Option<Entry>
     let mut record = match known {
         // Its program never ran.
         Known::Nothing => return None,
-        Known::Broken if files.is_old() => {
+        Known::Broken if !OUTLIVES || files.is_old() => {
             let age = files.written().and_then(|at| at.elapsed().ok());
             let old = age.is_some_and(|age| age > Duration::from_millis(OLD));
             if old && forget(files, false).is_ok() {
                 return None;
             }
             return Some(Entry {
-                restarted: true,
+                restarted: files.is_old(),
                 ..made(State::Lost, None)
             });
         }
@@ -215,7 +219,7 @@ fn holds(record: &Record, boot: &str) -> bool {
 /// A process, and when the system says it started: a number is used again.
 #[derive(Debug, Clone, Copy)]
 struct Process {
-    pid: Pid,
+    pid: i32,
     /// `None` when nobody could tell.
     started: Option<u64>,
 }
@@ -224,8 +228,8 @@ impl Process {
     /// The one that has the number now, unless it is known to be another than
     /// the one whose start was noted. Nobody can tell when that failed either.
     fn noted(number: u32, start: Option<u64>) -> Option<Self> {
-        let pid = Pid::from_raw(i32::try_from(number).ok()?);
-        if pid.as_raw() <= 1 || !exists(pid) {
+        let pid = i32::try_from(number).ok()?;
+        if pid <= 1 || !exists(pid) {
             return None;
         }
         let starts = sys::started(number).zip(start);
@@ -239,7 +243,7 @@ impl Process {
     fn listener(files: &Files) -> Option<Self> {
         let mut stream = place::dial(&files.socket()).ok()?;
         let pid = peer(&stream)?;
-        let started = sys::started(pid.as_raw().unsigned_abs());
+        let started = sys::started(pid.unsigned_abs());
         // It says nothing before it is asked. If it hung up, it may have ended
         // before its start was looked for.
         let waits = stream.read(&mut [0]);
@@ -251,16 +255,15 @@ impl Process {
     /// Whether it wrote the record.
     fn wrote(&self, record: &Record, boot: &str) -> bool {
         let starts = self.started.zip(record.holder_start);
-        u32::try_from(self.pid.as_raw()) == Ok(record.holder)
+        u32::try_from(self.pid) == Ok(record.holder)
             && place::same_boot(&record.boot, boot)
             && starts.is_none_or(|(started, noted)| sys::is_noted(started, noted))
     }
 }
 
 /// Who listens at the other end.
-fn peer(stream: &UnixStream) -> Option<Pid> {
-    let pid = sys::peer_pid(stream).ok()?;
-    (pid > 1).then(|| Pid::from_raw(pid))
+fn peer(stream: &os::Stream) -> Option<i32> {
+    sys::peer_pid(stream).ok().filter(|&pid| pid > 1)
 }
 
 /// Whether a process has the number of the one that wrote the record, unless it
@@ -287,28 +290,72 @@ fn left_program(record: &Record, boot: &str) -> Option<Process> {
     let number = record.program()?;
     let there = place::same_boot(&record.boot, boot);
     let program = there.then(|| Process::noted(number, record.pid_start))??;
-    leads(program.pid).then_some(program)
+    let told = OUTLIVES || program.started.is_some();
+    (told && leads(program.pid)).then_some(program)
+}
+
+/// Whether it is the process `pid` that listens for the session.
+fn listens_as(files: &Files, pid: i32) -> bool {
+    place::dial(&files.socket()).is_ok_and(|stream| peer(&stream) == Some(pid))
 }
 
 /// Whether it runs and leads a session.
-fn leads(pid: Pid) -> bool {
-    nix::unistd::getsid(Some(pid)) == Ok(pid) && exists(pid)
+#[cfg(unix)]
+fn leads(pid: i32) -> bool {
+    let id = Pid::from_raw(pid);
+    nix::unistd::getsid(Some(id)) == Ok(id) && exists(pid)
+}
+
+/// Whether it runs. A program of a holder has no session of its own on
+/// Windows; its start time tells it apart.
+#[cfg(windows)]
+fn leads(pid: i32) -> bool {
+    exists(pid)
 }
 
 /// Whether it runs, and as this user.
-fn alive(pid: Pid) -> bool {
+#[cfg(unix)]
+fn alive(pid: i32) -> bool {
+    let pid = Pid::from_raw(pid);
     nix::sys::signal::kill(pid, None).is_ok() && !zombie(pid)
+}
+
+#[cfg(windows)]
+fn alive(pid: i32) -> bool {
+    u32::try_from(pid)
+        .ok()
+        .and_then(|pid| crate::winsys::Process::open(pid, false).ok())
+        .is_some_and(|process| process.running())
 }
 
 /// Whether it runs, also as another user: `sudo` may have taken the place of
 /// the shell.
-fn exists(pid: Pid) -> bool {
+#[cfg(unix)]
+fn exists(pid: i32) -> bool {
+    let pid = Pid::from_raw(pid);
     let there = nix::sys::signal::kill(pid, None);
     matches!(there, Ok(()) | Err(nix::Error::EPERM)) && !zombie(pid)
 }
 
+/// Whether it runs, also if this account may not look at it.
+#[cfg(windows)]
+fn exists(pid: i32) -> bool {
+    let Ok(pid) = u32::try_from(pid) else {
+        return false;
+    };
+    match crate::winsys::Process::open(pid, false) {
+        Ok(process) => process.running(),
+        Err(error) => error.raw_os_error() != Some(NO_PROCESS),
+    }
+}
+
+/// What Windows says of a number that no process has.
+#[cfg(windows)]
+const NO_PROCESS: i32 = 87;
+
 /// Whether it ended and nobody has collected it, as in a container whose
 /// first process is not an init.
+#[cfg(unix)]
 fn zombie(pid: Pid) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat"))
         // The name before the state may hold any character.
@@ -361,7 +408,7 @@ fn forget(files: &Files, told: bool) -> io::Result<()> {
         Some(known) => {
             let goes_on = match &known {
                 Known::Nothing => false,
-                Known::Broken => !files.is_old(),
+                Known::Broken => OUTLIVES && !files.is_old(),
                 Known::Record(record) => {
                     record.program().is_some() && left_program(record, &place::boot()).is_some()
                 }
@@ -425,12 +472,8 @@ fn ask(files: &Files, id: HeldId, until: Instant) -> Option<SessionState> {
         if left.is_zero() {
             return None;
         }
-        let mut fds = [PollFd::new(
-            std::os::fd::AsFd::as_fd(&stream),
-            PollFlags::POLLIN,
-        )];
-        let timeout = PollTimeout::try_from(left.as_millis() + 1).unwrap_or(PollTimeout::MAX);
-        let _ = poll(&mut fds, timeout);
+        let mut one = [Wait::new(stream.source(), true, false)];
+        let _ = os::wait(&mut one, Some(left + Duration::from_millis(1)));
         match stream.read(&mut buffer) {
             Ok(0) => return None,
             Ok(n) => frames.push(&buffer[..n]),
@@ -501,7 +544,7 @@ fn end_holder(files: &Files, boot: &str) -> io::Result<(bool, Option<Record>)> {
     let held = || -> io::Result<bool> { Ok(files.lock().exists() && files.try_lock()?.is_none()) };
     // Its lock file may have been removed, and made again by someone else. A
     // list that looks has the lock for a moment.
-    let there = holder.is_some_and(|holder| alive(holder.pid));
+    let there = holder.is_some_and(|holder| exists(holder.pid));
     if !there && within(MOMENT, || Ok(!held()?))? {
         // It may have written since the first look.
         return Ok((false, last_word(files, record, |_| true)?));
@@ -517,12 +560,12 @@ fn end_holder(files: &Files, boot: &str) -> io::Result<(bool, Option<Record>)> {
     };
     let ended = end(
         holder,
-        || sys::started(holder.pid.as_raw().unsigned_abs()),
+        || sys::started(holder.pid.unsigned_abs()),
         || {
             look();
             held()
         },
-        || place::dial(&files.socket()).is_ok_and(|stream| peer(&stream) == Some(holder.pid)),
+        || listens_as(files, holder.pid),
         Duration::from_secs(5),
     )?;
     if !ended {
@@ -544,13 +587,13 @@ fn last_word(
     its: impl Fn(&Record) -> bool,
 ) -> io::Result<Option<Record>> {
     let known = files.known();
-    let broken = known == Known::Broken && !files.is_old();
+    let broken = OUTLIVES && known == Known::Broken && !files.is_old();
     if let Some(record) = known.record().filter(its) {
         return Ok(Some(record));
     }
     match last {
         // It noted its program right before that runs, and nobody saw that.
-        Some(last) if last.pid.is_none() && last.exit.is_none() => {
+        Some(last) if OUTLIVES && last.pid.is_none() && last.exit.is_none() => {
             let reason = "its record is gone, and nobody can tell what it ran";
             Err(io::Error::new(io::ErrorKind::InvalidData, reason))
         }
@@ -565,6 +608,7 @@ fn last_word(
 /// process that has the number now. Where nobody can tell, `listens` says
 /// whether that process answers for the session. `held` says whether someone
 /// has the lock, who need not be the holder.
+#[cfg(unix)]
 fn end(
     holder: Process,
     started: impl Fn() -> Option<u64>,
@@ -585,9 +629,10 @@ fn end(
             Some(true) => {}
             Some(false) => return Ok(true),
             None if listens() => {}
-            None => return Ok(!alive(pid)),
+            // It may be the holder, just closing.
+            None => return within(time, gone),
         }
-        match nix::sys::signal::kill(pid, signal) {
+        match nix::sys::signal::kill(Pid::from_raw(pid), signal) {
             Ok(()) | Err(nix::Error::ESRCH) => {}
             Err(error) => return Err(error.into()),
         }
@@ -596,6 +641,129 @@ fn end(
         }
     }
     Ok(false)
+}
+
+/// The same with one handle: while it is open, no other process gets the
+/// number, so the start is compared once.
+#[cfg(windows)]
+fn end(
+    holder: Process,
+    _started: impl Fn() -> Option<u64>,
+    held: impl Fn() -> io::Result<bool>,
+    listens: impl Fn() -> bool,
+    time: Duration,
+) -> io::Result<bool> {
+    let target = Holder::open(holder.pid.unsigned_abs(), holder.started)?;
+    // Only for the look at the record: the lock file may be going.
+    let look = || drop(held());
+    let Some(target) = confirmed(target, holder.started, listens) else {
+        // With a start to compare, that one is gone. Without, it may be the
+        // holder, just closing.
+        return within(time, || {
+            look();
+            Ok(holder.started.is_some() || !alive(holder.pid))
+        });
+    };
+    let gone = || {
+        look();
+        Ok(!target.process.running())
+    };
+    for firmly in [false, true] {
+        target.end(firmly)?;
+        if within(time, gone)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The holder a stop ends, by one handle kept through every step: while it
+/// is open, Windows gives its number to no other process. Its event is
+/// named by it, and only it is ended.
+#[cfg(windows)]
+struct Holder {
+    pid: u32,
+    start: u64,
+    process: crate::winsys::Process,
+}
+
+#[cfg(windows)]
+impl Holder {
+    /// The process `pid` if it runs and, when `start` is known, started then.
+    /// `None` when it is not there, or another process has its number.
+    fn open(pid: u32, start: Option<u64>) -> io::Result<Option<Self>> {
+        let process = match crate::winsys::Process::open(pid, true) {
+            Ok(process) => process,
+            // It is gone.
+            Err(error) if error.raw_os_error() == Some(NO_PROCESS) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let started = process.started()?;
+        if !process.running() || start.is_some_and(|start| start != started) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            pid,
+            start: started,
+            process,
+        }))
+    }
+
+    /// Asks it to end, and on the second step makes it. One that cannot be
+    /// asked is made to at once.
+    fn end(&self, firmly: bool) -> io::Result<()> {
+        if !self.process.running() {
+            return Ok(());
+        }
+        if !firmly {
+            let name = super::signals::stop_event_of(self.pid, self.start);
+            if let Ok(stop) = crate::winsys::Event::open(&name) {
+                return stop.set();
+            }
+        }
+        match self.process.terminate(1) {
+            // It ended meanwhile.
+            Err(_) if !self.process.running() => Ok(()),
+            done => done,
+        }
+    }
+}
+
+/// `target` if it is the holder, with no start to check it by: then it may
+/// have ended before it was opened and its number gone to another process.
+/// With its handle open the number is its own, so it must still be the one
+/// that `listens` for the session.
+#[cfg(windows)]
+fn confirmed(
+    target: Option<Holder>,
+    started: Option<u64>,
+    listens: impl FnOnce() -> bool,
+) -> Option<Holder> {
+    target.filter(|_| started.is_some() || listens())
+}
+
+/// Ends the program a holder left, and what it started. Not where nobody can
+/// tell its `start`: it may be another process.
+#[cfg(unix)]
+fn end_program(pid: i32, start: Option<u64>) {
+    if start.is_some() {
+        let _ = nix::sys::signal::killpg(Pid::from_raw(pid), Signal::SIGKILL);
+    }
+}
+
+/// Checks it on the handle that ends it, so the number cannot pass to
+/// another process between the two.
+#[cfg(windows)]
+fn end_program(pid: i32, start: Option<u64>) {
+    let Some(process) = u32::try_from(pid)
+        .ok()
+        .and_then(|pid| crate::winsys::Process::open(pid, true).ok())
+    else {
+        return;
+    };
+    if process.running() && start.is_some() && process.started().ok() == start {
+        let _ = process.terminate(1);
+    }
 }
 
 /// Ends what the program of a dead holder left running: `left` says which
@@ -612,10 +780,7 @@ fn end_left(left: impl Fn() -> Option<Process>) -> io::Result<()> {
     let Some(program) = left() else {
         return Ok(());
     };
-    // Not where nobody can tell.
-    if program.started.is_some() {
-        let _ = nix::sys::signal::killpg(pid, Signal::SIGKILL);
-    }
+    end_program(pid, program.started);
     if within(Duration::from_secs(1), over)? || left().is_none() {
         return Ok(());
     }
@@ -674,6 +839,178 @@ fn pump(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::testdir::TestDir;
+
+    fn written_by(holder: u32, holder_start: Option<u64>) -> Record {
+        Record {
+            holder,
+            holder_start,
+            ..Record::of_this_process()
+        }
+    }
+
+    #[test]
+    fn what_a_stopped_holder_left_is_told_from_its_successors() {
+        let boot = place::boot();
+        let stopped = Process {
+            pid: 7,
+            started: Some(1000),
+        };
+        let its = |holder, start| stopped.wrote(&written_by(holder, start), &boot);
+        assert!(its(7, Some(1000)));
+        // Another holder took the session's name.
+        assert!(!its(8, Some(1000)));
+        // The number alone may be another process's by now.
+        assert!(!its(7, Some(900)));
+        // Nobody noted when it started, so it may be the one.
+        assert!(its(7, None));
+    }
+
+    #[test]
+    fn a_listener_is_known_by_its_number() {
+        let dir = TestDir::new();
+        let folder = dir.path().join("hold");
+        sys::create_private_dir(&folder).unwrap();
+        let files = Files::new(&folder, HeldId::from_bytes([1; 16]));
+        let me = i32::try_from(std::process::id()).unwrap();
+        assert!(!listens_as(&files, me), "nobody listens");
+        let _listener = os::Listener::bind(files.socket()).unwrap();
+        assert!(listens_as(&files, me));
+        assert!(!listens_as(&files, me + 1), "another one listens");
+    }
+
+    /// Nobody can tell what ran. On Windows it ended with its holder.
+    #[test]
+    fn a_broken_record_tells_of_a_program_only_where_one_can_be_left() {
+        let dir = TestDir::new();
+        let folder = dir.path().join("hold");
+        sys::create_private_dir(&folder).unwrap();
+        let id = HeldId::from_bytes([1; 16]);
+        std::fs::write(folder.join(format!("{id}.json")), "{").unwrap();
+        let (listed, _) = entries(&folder).unwrap();
+        let state = if cfg!(windows) {
+            State::Lost
+        } else {
+            State::Orphaned
+        };
+        assert_eq!((listed[0].state, listed[0].restarted), (state, false));
+        assert_eq!(stop(&folder, id).ok(), cfg!(windows).then_some(false));
+        assert_eq!(drop_record(&folder, id, false).is_ok(), cfg!(windows));
+    }
+
+    /// The program ended with its holder, and a process that this account may
+    /// not look at got its number.
+    #[cfg(windows)]
+    #[test]
+    fn a_number_of_the_system_is_no_program_of_a_session() {
+        let record = Record {
+            pid: Some(4),
+            pid_start: Some(1),
+            ..Record::of_this_process()
+        };
+        assert!(left_program(&record, &place::boot()).is_none());
+    }
+
+    /// A process that waits, with the stop event a holder of its number and
+    /// start would have. It starts nothing, so ending it leaves nothing.
+    #[cfg(windows)]
+    fn waiting() -> (std::process::Child, u64, crate::winsys::Event) {
+        let child = std::process::Command::new("ping.exe")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = crate::winsys::Process::open(child.id(), false)
+            .unwrap()
+            .started()
+            .unwrap();
+        let name = super::super::signals::stop_event_of(child.id(), start);
+        (child, start, crate::winsys::Event::create(&name).unwrap())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_stop_reaches_only_the_holder_that_was_found() {
+        // The record says it started at another time: another process has
+        // its number now, and is neither asked nor ended.
+        let (mut other, start, asked) = waiting();
+        assert!(Holder::open(other.id(), Some(start - 1)).unwrap().is_none());
+        assert!(!asked.is_set());
+        assert!(other.try_wait().unwrap().is_none());
+
+        // Found, then gone before each step: nothing else is reached.
+        let (mut found, _, _) = waiting();
+        let holder = Holder::open(found.id(), None).unwrap().unwrap();
+        found.kill().unwrap();
+        found.wait().unwrap();
+        for firmly in [false, true] {
+            holder.end(firmly).unwrap();
+        }
+        assert!(!asked.is_set());
+        assert!(other.try_wait().unwrap().is_none());
+
+        // The one found is asked first, then ended.
+        let holder = Holder::open(other.id(), Some(start)).unwrap().unwrap();
+        holder.end(false).unwrap();
+        assert!(asked.is_set());
+        assert!(other.try_wait().unwrap().is_none());
+        drop(asked);
+        holder.end(true).unwrap();
+        let ended = other.wait().unwrap();
+        assert_eq!(ended.code(), Some(1));
+    }
+
+    /// A holder known only by the number the socket gave is stopped only if
+    /// the socket still gives it once its handle is open. One with a noted
+    /// start needs no more.
+    #[cfg(windows)]
+    #[test]
+    fn a_holder_without_a_record_is_confirmed_by_its_socket() {
+        let (mut other, start, asked) = waiting();
+        let pid = other.id();
+        let open = || Holder::open(pid, None).unwrap();
+        // It ended and its number went to `other`, which does not listen.
+        assert!(confirmed(open(), None, || false).is_none());
+        assert!(!asked.is_set());
+        assert!(other.try_wait().unwrap().is_none());
+        // Its record says when it started: the socket is not asked.
+        let target = confirmed(Holder::open(pid, Some(start)).unwrap(), Some(start), || {
+            unreachable!("asked")
+        });
+        assert!(target.is_some());
+        // It still listens: it is stopped.
+        let target = confirmed(open(), None, || true).unwrap();
+        target.end(false).unwrap();
+        assert!(asked.is_set());
+        drop(asked);
+        target.end(true).unwrap();
+        assert_eq!(other.wait().unwrap().code(), Some(1));
+    }
+
+    /// A program a dead holder left is ended only while it is the one that
+    /// started then: a process that got its number since is left alone, and
+    /// so is one whose start nobody noted.
+    #[cfg(windows)]
+    #[test]
+    fn what_a_dead_holder_left_is_told_from_a_successor() {
+        let (mut other, start, _) = waiting();
+        let pid = i32::try_from(other.id()).unwrap();
+        // Ending takes a moment: it is watched for a while.
+        let watched = crate::winsys::Process::open(other.id(), false).unwrap();
+        let ends = || within(Duration::from_millis(500), || Ok(!watched.running())).unwrap();
+        for noted in [Some(start - 1), Some(start + 1), None] {
+            end_program(pid, noted);
+            assert!(!ends(), "{noted:?}");
+        }
+        end_program(pid, Some(start));
+        assert!(ends());
+        assert_eq!(other.wait().unwrap().code(), Some(1));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
     use std::cell::Cell;
     use std::os::unix::net::UnixListener;
     use std::process::{Child, Command, Stdio};
@@ -968,7 +1305,7 @@ mod tests {
             // It only notes the first signal from here on.
             let mut said = child.stdout.take().unwrap();
             said.read_exact(&mut [0]).unwrap();
-            let pid = Pid::from_raw(i32::try_from(child.id()).unwrap());
+            let pid = i32::try_from(child.id()).unwrap();
             let holder = Process {
                 pid,
                 started: Some(100),
@@ -1017,6 +1354,19 @@ mod tests {
         });
     }
 
+    /// It closed its socket before its start could be read, and nothing else
+    /// tells who it is. It gets no signal, and time to go.
+    #[test]
+    fn a_holder_that_is_just_closing_is_waited_for() {
+        let child = Command::new("/bin/sleep").arg("0.3").spawn().unwrap();
+        let holder = Process {
+            pid: i32::try_from(child.id()).unwrap(),
+            started: None,
+        };
+        let ended = beside(child, || end(holder, || None, || Ok(false), || false, LONG));
+        assert!(ended.unwrap());
+    }
+
     fn pause(ms: u64) {
         #[expect(clippy::disallowed_methods, reason = "no async runtime in the helper")]
         std::thread::sleep(Duration::from_millis(ms));
@@ -1052,14 +1402,12 @@ mod tests {
             assert_eq!(noted(record.clone()), io::ErrorKind::TimedOut);
             drop(lock);
             assert_eq!(noted(record.clone()), io::ErrorKind::TimedOut);
-            let pid = i32::try_from(record.holder).unwrap();
-            assert!(alive(Pid::from_raw(pid)));
+            assert!(alive(i32::try_from(record.holder).unwrap()));
         });
         // The first process is most often another user's.
-        let first = Pid::from_raw(1);
-        assert!(exists(first));
+        assert!(exists(1));
         #[cfg(target_os = "macos")]
-        assert_eq!(alive(first), nix::unistd::geteuid().is_root());
+        assert_eq!(alive(1), nix::unistd::geteuid().is_root());
 
         // So with a program. The list does not say which process it may be.
         (record.pid, record.pid_start) = (Some(program.id()), Some(1));
@@ -1075,7 +1423,7 @@ mod tests {
 
     /// A script that leads a session, as the program of a holder does, and
     /// ignores the end of its terminal and a polite stop.
-    struct Leader(Pid);
+    struct Leader(i32);
 
     impl Leader {
         fn new() -> Self {
@@ -1097,21 +1445,22 @@ mod tests {
             let env = [c"PATH=/bin:/usr/bin"];
             let actions = PosixSpawnFileActions::init().unwrap();
             let pid = posix_spawn(args[0], &actions, &attributes, &args, &env).unwrap();
-            let leader = Self(pid);
-            assert!(within(LONG, || Ok(leads(pid))).unwrap());
+            let leader = Self(pid.as_raw());
+            assert!(within(LONG, || Ok(leads(leader.0))).unwrap());
             leader
         }
 
         fn id(&self) -> u32 {
-            self.0.as_raw().unsigned_abs()
+            self.0.unsigned_abs()
         }
     }
 
     impl Drop for Leader {
         fn drop(&mut self) {
             // Nobody else collects it, so the number is still its own.
-            let _ = nix::sys::signal::killpg(self.0, Signal::SIGKILL);
-            let _ = nix::sys::wait::waitpid(self.0, None);
+            let pid = Pid::from_raw(self.0);
+            let _ = nix::sys::signal::killpg(pid, Signal::SIGKILL);
+            let _ = nix::sys::wait::waitpid(pid, None);
         }
     }
 

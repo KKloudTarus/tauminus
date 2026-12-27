@@ -9,27 +9,38 @@
 //! `hold` stays for the answer because an SSH server closes the input of a
 //! command as soon as that ends, whatever is still on its way.
 
+#[cfg(unix)]
 use std::ffi::CString;
+#[cfg(unix)]
 use std::fs::File;
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd as _};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Mutex, PoisonError};
 
+#[cfg(unix)]
 use nix::poll::{PollFd, PollFlags, poll};
+#[cfg(unix)]
 use nix::sys::resource::{Resource, getrlimit, setrlimit};
+#[cfg(unix)]
 use nix::sys::signal::{SigSet, Signal};
+#[cfg(unix)]
 use nix::unistd::Pid;
 use tauminus_domain::hold::{Launch, Launched};
 
 use super::list::note_fault;
 use super::place::{self, Files, Record};
+#[cfg(unix)]
 use super::pty::own_program;
 use super::server::{self, Waits};
 use super::signals::Signals;
+#[cfg(unix)]
 use super::stay::{self, Stay};
+#[cfg(unix)]
 use super::upgrade;
 use crate::sys;
 
@@ -38,6 +49,7 @@ pub(super) const RUN: &str = "hold-run";
 
 /// How long the user's service manager may take for a scope, in
 /// milliseconds. The app gives up on the whole start after 10 s.
+#[cfg(unix)]
 const MANAGER: u16 = 3000;
 
 /// What `hold-run` writes before it reads the launch. Without this the launch
@@ -46,6 +58,23 @@ const HERE: u8 = 1;
 
 /// Starts the holder with this process's standard input, and passes on what it
 /// says about itself.
+#[cfg(windows)]
+pub(crate) fn launch() -> ExitCode {
+    match windows::start() {
+        Ok(answer) => {
+            say(&answer);
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            answer(&Launched::Refused(format!("the holder: {error}")));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Starts the holder with this process's standard input, and passes on what it
+/// says about itself.
+#[cfg(unix)]
 pub(crate) fn launch() -> ExitCode {
     close_inherited();
     let stay = stay::look();
@@ -73,6 +102,7 @@ pub(crate) fn launch() -> ExitCode {
 }
 
 /// Starts the holder and gives its answer, as [`hear`] does.
+#[cfg(unix)]
 fn start(scope: bool, patience: Option<u16>) -> io::Result<Vec<u8>> {
     // A link to the program that follows it would be `systemd-run`'s own.
     let program = if scope {
@@ -88,6 +118,7 @@ fn start(scope: bool, patience: Option<u16>) -> io::Result<Vec<u8>> {
 /// holder is [`HERE`] after `patience` milliseconds. An error means that none
 /// came, so the launch is unread. Once one did, every failure is an answer,
 /// or a second holder would find half a launch or none.
+#[cfg(unix)]
 fn hear(pid: Pid, mut said: impl Read + AsFd, patience: Option<u16>) -> io::Result<Vec<u8>> {
     let late = patience.is_some_and(|patience| {
         let mut one = [PollFd::new(said.as_fd(), PollFlags::POLLIN)];
@@ -120,6 +151,7 @@ fn hear(pid: Pid, mut said: impl Read + AsFd, patience: Option<u16>) -> io::Resu
 /// the terminal, and the holder would not hear that its program ended. Gives
 /// what it writes to its standard output. With `scope`, the user's service
 /// manager looks after it, and not the sign-in.
+#[cfg(unix)]
 fn start_clean(program: &Path, scope: bool) -> io::Result<(Pid, io::PipeReader)> {
     use nix::spawn::{PosixSpawnAttr, PosixSpawnFileActions, PosixSpawnFlags, posix_spawnp};
     let text = |bytes: &[u8]| CString::new(bytes).map_err(io::Error::other);
@@ -166,6 +198,7 @@ fn start_clean(program: &Path, scope: bool) -> io::Result<(Pid, io::PipeReader)>
 
 /// Closes what the caller left open. The holder would keep it for as long as
 /// the session lives, such as the lock of an app that wants to start again.
+#[cfg(unix)]
 fn close_inherited() {
     let Ok(open) = std::fs::read_dir("/dev/fd") else {
         return;
@@ -197,7 +230,7 @@ pub(crate) fn run() -> ExitCode {
         Ok((launch, place, signals, record, core)) => {
             answer(&Launched::Ready {
                 pid: std::process::id(),
-                socket: place.files.socket().as_os_str().as_bytes().to_vec(),
+                socket: place.files.socket().as_os_str().as_encoded_bytes().to_vec(),
             });
             // The app waits for the end of these, and a closed terminal
             // would fail every write.
@@ -229,7 +262,15 @@ fn hold(files: &Files, held: impl FnOnce()) -> ExitCode {
 }
 
 /// Goes on as the holder of a session after the release before this one
+/// became it. Windows has no such step.
+#[cfg(windows)]
+pub(crate) fn resume() -> ExitCode {
+    ExitCode::FAILURE
+}
+
+/// Goes on as the holder of a session after the release before this one
 /// became it.
+#[cfg(unix)]
 pub(crate) fn resume() -> ExitCode {
     protect();
     // Without these there is nothing to go on with. The terminal closes with
@@ -269,19 +310,39 @@ type Prepared = (Launch, place::Place, Signals, Record, u64);
 
 fn prepare() -> Result<Prepared, String> {
     let failed = |what: &'static str| move |error: io::Error| format!("{what}: {error}");
+    #[cfg(unix)]
     nix::unistd::setsid().map_err(|error| format!("a new session: {error}"))?;
     let core = core_limit();
     protect();
     let launch = read_launch().ok_or("the launch could not be read")?;
     // A mounted folder must not stay busy because of this process.
-    std::env::set_current_dir("/").map_err(failed("the root folder"))?;
+    std::env::set_current_dir(root()).map_err(failed("the root folder"))?;
+    #[cfg(unix)]
     let signals = Signals::new().map_err(failed("signals"))?;
     let folder = if launch.folder.is_empty() {
         own_folder().ok_or("HOME is not set")?
     } else {
-        PathBuf::from(std::ffi::OsStr::from_bytes(&launch.folder))
+        folder_of(&launch.folder).ok_or("the folder is not a path")?
     };
     let place = place::claim(&folder, launch.session).map_err(|refusal| refusal.to_string())?;
+    // Only now is there a private folder for the sockets it waits on.
+    #[cfg(windows)]
+    super::os::pairs_in(&folder);
+    #[cfg(windows)]
+    let signals = match Signals::new() {
+        Ok(signals) => signals,
+        Err(error) => {
+            // The session is not there: nothing of it stays.
+            let place::Place {
+                files,
+                lock,
+                listener,
+            } = place;
+            drop(listener);
+            files.remove(lock, false);
+            return Err(failed("signals")(error));
+        }
+    };
     let record = Record {
         holder: std::process::id(),
         pid: None,
@@ -301,8 +362,32 @@ fn prepare() -> Result<Prepared, String> {
 
 /// The folder a holder uses unless it is told another.
 pub(super) fn own_folder() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").filter(|home| Path::new(home).is_absolute())?;
+    let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let home = std::env::var_os(name).filter(|home| Path::new(home).is_absolute())?;
     Some(place::default_folder(Path::new(&home)))
+}
+
+/// The folder a launch names. On Windows a launch is text.
+#[cfg(windows)]
+fn folder_of(bytes: &[u8]) -> Option<PathBuf> {
+    String::from_utf8(bytes.to_vec()).ok().map(PathBuf::from)
+}
+
+#[cfg(unix)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the same call as on Windows, which can fail"
+)]
+fn folder_of(bytes: &[u8]) -> Option<PathBuf> {
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+}
+
+/// A folder that no unmount or removal waits for.
+fn root() -> PathBuf {
+    #[cfg(unix)]
+    return PathBuf::from("/");
+    #[cfg(windows)]
+    return std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\"), PathBuf::from);
 }
 
 fn read_launch() -> Option<Launch> {
@@ -322,7 +407,24 @@ fn read_launch() -> Option<Launch> {
     launch
 }
 
+/// Keeps what the terminal showed out of crash dumps where it can. Windows
+/// writes none of a process that fails unless it is set up to.
+#[cfg(windows)]
+pub(super) fn protect() {}
+
+/// No limit for core files on Windows.
+#[cfg(windows)]
+fn core_limit() -> u64 {
+    0
+}
+
+#[cfg(windows)]
+pub(super) fn leave_streams() -> io::Result<()> {
+    crate::winsys::leave_std_handles()
+}
+
 /// Keeps what the terminal showed out of core files and other processes.
+#[cfg(unix)]
 pub(super) fn protect() {
     // Best effort: a system that refuses this still runs the session.
     if let Ok((_, hard)) = getrlimit(Resource::RLIMIT_CORE) {
@@ -338,16 +440,19 @@ pub(super) fn protect() {
 }
 
 /// The caller's limit for core files, for the program.
+#[cfg(unix)]
 fn core_limit() -> u64 {
     getrlimit(Resource::RLIMIT_CORE).map_or(0, |(soft, _)| soft)
 }
 
+#[cfg(unix)]
 pub(super) fn set_core_limit(soft: u64) {
     if let Ok((_, hard)) = getrlimit(Resource::RLIMIT_CORE) {
         let _ = setrlimit(Resource::RLIMIT_CORE, soft.min(hard), hard);
     }
 }
 
+#[cfg(unix)]
 pub(super) fn leave_streams() -> io::Result<()> {
     let null = File::options().read(true).write(true).open("/dev/null")?;
     nix::unistd::dup2_stdin(&null)?;
@@ -356,7 +461,84 @@ pub(super) fn leave_streams() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+/// Starting `hold-run` on Windows.
+#[cfg(windows)]
+mod windows {
+    use std::ffi::OsString;
+    use std::fs::File;
+    use std::io::{self, Read as _};
+    use std::os::windows::io::{AsHandle as _, OwnedHandle};
+
+    use tauminus_domain::hold::Launched;
+    use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, DETACHED_PROCESS};
+
+    use super::{HERE, RUN};
+    use crate::winsys::{self, Start};
+
+    /// Starts `hold-run` apart from the app: without a console, out of the
+    /// app's job where that is allowed, and with nothing of this process but
+    /// its standard input, which brings the launch. Gives its answer.
+    pub(super) fn start() -> io::Result<Vec<u8>> {
+        let program = std::env::current_exe()?;
+        let line = OsString::from(super::super::pty::command_line(&[
+            program.to_string_lossy().into_owned(),
+            RUN.into(),
+        ]));
+        let input = io::stdin().as_handle().try_clone_to_owned()?;
+        let (said, says) = winsys::pipe()?;
+        let null: OwnedHandle = File::options().write(true).open("NUL")?.into();
+        let start = |flags| {
+            winsys::start_with_handles(
+                &Start {
+                    application: Some(program.as_os_str()),
+                    command_line: &line,
+                    env: None,
+                    cwd: None,
+                    flags,
+                },
+                &input,
+                &says,
+                &null,
+            )
+        };
+        let apart = DETACHED_PROCESS;
+        // A job that does not let its processes leave refuses this. The
+        // holder then lives as long as that job, which may end with the app.
+        let started = start(apart | CREATE_BREAKAWAY_FROM_JOB).or_else(|error| {
+            if error.raw_os_error() == Some(5) {
+                start(apart)
+            } else {
+                Err(error)
+            }
+        })?;
+        // It runs from its start, so nothing is left suspended if this
+        // ends now.
+        drop((started, input, says, null));
+        hear(File::from(said))
+    }
+
+    /// The holder's answer, once it was [`HERE`]. An error means that none
+    /// came, so the launch is unread.
+    fn hear(mut said: File) -> io::Result<Vec<u8>> {
+        let silent = "it ended without a word";
+        let mut here = [0];
+        said.read_exact(&mut here)
+            .map_err(|_| io::Error::other(silent))?;
+        if here != [HERE] {
+            return Err(io::Error::other(silent));
+        }
+        let mut answer = Vec::new();
+        let most = 4 + Launched::MAX as u64;
+        // Ends once the holder leaves its streams, or is gone.
+        let _ = said.take(most).read_to_end(&mut answer);
+        if answer.is_empty() {
+            return Ok(Launched::Refused(format!("the holder: {silent}")).encode());
+        }
+        Ok(answer)
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use std::process::{Command, Stdio};
 

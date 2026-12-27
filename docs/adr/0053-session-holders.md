@@ -199,6 +199,90 @@ beside the app if there is no such unit, no `systemd-run`, or no holder in a sco
 within 3 s. An app that belongs to the sign-in itself keeps its holders there, since a
 scope of the service manager would end when the user signs out.
 
+### On Windows
+
+The holder is the same program with the same files, in
+`%USERPROFILE%\.tauminus\hold`, with no folder for the machine. What differs:
+
+- The terminal is a pseudoconsole of the system's console host, as the app's
+  own terminals are. The holder makes it without asking the terminal where the
+  cursor is, since its screen starts empty, so a program starts with nobody
+  there.
+- The holder starts without a console and, where the app's job allows it,
+  outside that job, and runs from its start: if the launcher ends at once, no
+  holder is left suspended. It inherits only the standard input that brings
+  the launch.
+  A job that forbids leaving keeps the holder in it for as long as the job
+  lives. `cargo run`, and with it `pnpm dev`, runs the app in a job that ends
+  every process in it when cargo exits, so the sessions of a development build
+  end with it and are lost the next time. Started directly, as from the Start
+  menu, a build keeps them.
+- The program starts suspended, already in a job of its own session that ends
+  every process in it when the holder ends. The holder writes its number down,
+  then lets it run. Whatever ends the holder ends the session: nothing runs
+  that nobody can show, and a session on Windows is never orphaned. So once
+  the holder is gone, a record that cannot be read, or names no program, is no sign
+  there of one that still runs.
+- When the program ends, the holder closes the pseudoconsole, which passes on
+  what is still in it and then says it has no more. Output is read until then,
+  for at most 1 s, since the console passes it on in its own time.
+- The holder waits on sockets only, with `WSAPoll`. One thread reads the
+  pseudoconsole and one writes to it, each through a pair of sockets in the
+  holder's folder, and another waits for the program to end.
+- The socket is an `AF_UNIX` one. The folder's access list allows its owner
+  alone and passes nothing on. The app checks that again each time before it
+  connects, so a folder whose access was widened later is refused. Each side
+  asks the system which process is at the other end and checks that it runs
+  as the same user.
+- `hold-stop` asks by setting an event named after the holder's process and
+  its start, which only the same user can open, as `SIGTERM` asks on Unix. Any
+  account may make a name in session 0 first; with the start in it, nobody can
+  make one ahead for a number. A holder still there 5 s later is ended.
+  `hold-stop` opens the holder once, checks its start, and keeps that handle for
+  both steps: the event is named by it, and only it is ended, so a process that got
+  the number meanwhile is never reached. The start to compare is read while the
+  holder's socket is open. When nobody listens it comes from the record. Where it
+  cannot be read, the socket must still give the holder's number once the handle is
+  open, or that process is left alone.
+- Ctrl+C is the byte the key types. Windows cannot signal only what runs in
+  front, so Interrupt and Terminate are both Ctrl+C, which the holder writes
+  before typed input that is still waiting. A hang-up closes the
+  pseudoconsole, which tells its programs to close, and a kill ends the job.
+- Windows has no `exec`, so a running holder cannot become another release. It
+  keeps its release until its session ends. Updates & dependencies says so
+  ("Kept until closed") and offers no update for them, while older holders of
+  a host still get one.
+  The holders run from a copy of the helper in the app's local data folder, one
+  folder for each build, which the app keeps open while it runs. An update can
+  then replace the app's own files while the holders of the release before go on.
+  A junction above that folder is followed. The folder and the build's own
+  folder in it must be no link, and every folder from the drive down stays
+  where it is until the copy is pinned, so nothing is written elsewhere. Of
+  the other builds' folders only the helper and a partial copy, named
+  `.tauminus-guard-<random>.partial`, are removed, and a folder with anything
+  else in it stays.
+- A launch is text. A program, argument, folder or environment that is not valid
+  Unicode gets an ordinary terminal. The app sends the program as its own
+  terminal finds it, as a whole path, since a name such as `C:tool.exe` or a
+  `PATH` folder such as `C:bin` is relative to the app's folder on that drive.
+  A name sent as it is, as for the default shell, the holder finds on the
+  `PATH` it is given, with `PATHEXT`. It quotes the command line as the C runtime
+  splits it, as the app's own terminal does. A batch file (`.bat`, `.cmd`)
+  runs through the system's cmd.exe with a line quoted for cmd, as the Rust
+  standard library does, so `&` or `%NAME%` in an argument is only text; an
+  argument with a line break is refused. The folder of each drive that
+  Windows keeps in the environment (`=C:`) is not passed on.
+- A process with no environment cannot open sockets without `SystemRoot`. The
+  app starts the helper with none, so the holder sets it from the system first.
+- A socket closed while output to it is still unread is reset, and the reset
+  drops what the holder had not read from it yet. The app sends input the
+  holder did not acknowledge again when it connects again, so a broken
+  connection loses nothing, but keys typed just before the app itself ends
+  can be lost, which on Unix still arrive.
+
+This was tested on Windows 11 build 26300. Windows 10 and an update through the
+signed installer were not tried.
+
 ### On SSH hosts
 
 The holder runs on the host, so a session goes on without a network and with the
@@ -285,14 +369,32 @@ macOS counts for the process.
 | Start of a session | 6.4 to 7.1 ms |
 | Update of a holder, 1 MiB and 8 MiB | 37 ms, 75 ms |
 
+On Windows 11 (build 26300), with the `guard-helper` build: a `cmd.exe` shell
+that wrote 2,000 lines and waits for input, 3 s after the app left, median of 5
+runs (`what_a_held_shell_costs` in `tauminus-guard/tests/hold_windows.rs`). The
+private bytes are what the process alone uses; the working set also counts
+the system libraries it shares with every other process.
+
+| Process | Private bytes | Working set |
+|---|---|---|
+| Holder | 2.28 MiB | 9.94 MiB |
+| Its console host (`conhost.exe`) | 1.39 MiB | 8.72 MiB |
+| Together | 3.67 MiB | 18.66 MiB |
+
+Windows 10 was not measured.
+
 ## Consequences
 
 - A local terminal, a terminal on a saved host and an agent in either go on when
   the app quits, crashes or updates. Quitting asks what to do with them.
-- These still end with the app: terminals on Windows and on Windows hosts
-  ([#1143](https://github.com/KKloudTarus/tauminus/issues/1143)), on a
-  host with agent forwarding or another charset, on a host without the helper,
-  and the first one on a host that was never connected before.
+- These still end with the app: terminals on Windows hosts, on a host with
+  agent forwarding or another charset, on a host without the helper, and the
+  first one on a host that was never connected before.
+- On Windows a session ends with its holder, and an update of the helper waits
+  until the sessions of the release before have ended.
+- A desktop from before Windows holders (#1143) does not look for them. After
+  a downgrade, a session a holder keeps on Windows goes on but is not listed,
+  and only a release that knows holders shows it again or ends it.
 - On a Linux desktop, signing out ends the sessions of that computer when
   lingering is off and logind is set to end a user's processes, or when they run
   under the user's service manager, which stops then. Restarting any computer

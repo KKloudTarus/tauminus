@@ -1543,10 +1543,10 @@ fn no_shell_opens_beside_a_program_that_may_still_run() {
     let folder = home.folder();
     let script = format!(
         r#"#!/bin/sh
-[ "$1" = hold ] || exec {GUARD} "$@"
-{GUARD} hold > "{home}/answer" || exit
+[ "$1" = hold ] || exec "{GUARD}" "$@"
+"{GUARD}" hold > "{home}/answer" || exit
 lock=$(ls "{folder}" | grep 'lock$')
-{GUARD} hold-stop --folder "{folder}" "${{lock%.lock}}" || exit
+"{GUARD}" hold-stop --folder "{folder}" "${{lock%.lock}}" || exit
 [ ! -e "{left}" ] || cp "{left}" "{folder}/${{lock%.lock}}.json"
 cat "{home}/answer"
 "#,
