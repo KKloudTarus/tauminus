@@ -62,48 +62,10 @@ fn alive(pid: u32) -> bool {
     String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
 }
 
-/// A holder a test started, by a handle opened while it waits for its
-/// first client. While the handle is open Windows gives its number to no
-/// other process, so ending it can never end another program.
-struct Started {
-    pid: u32,
-    handle: std::os::windows::io::OwnedHandle,
-}
-
-impl Started {
-    #[expect(unsafe_code, reason = "OpenProcess has no safe binding")]
-    fn open(pid: u32) -> Self {
-        use std::os::windows::io::FromRawHandle as _;
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-        };
-        // SAFETY: OpenProcess returns a new handle or null.
-        let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid) };
-        assert!(!raw.is_null(), "{}", std::io::Error::last_os_error());
-        // SAFETY: a new handle that nothing else owns.
-        let handle = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(raw) };
-        Self { pid, handle }
-    }
-
-    /// Ends it if it still runs. One that ended is left alone.
-    #[expect(unsafe_code, reason = "the process calls have no safe binding")]
-    fn end(&self) {
-        use std::os::windows::io::AsRawHandle as _;
-        use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
-        use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
-        let handle = self.handle.as_raw_handle();
-        // SAFETY: the handle is open for as long as `self`.
-        if unsafe { WaitForSingleObject(handle, 0) } == WAIT_TIMEOUT {
-            // SAFETY: as above.
-            unsafe { TerminateProcess(handle, 1) };
-        }
-    }
-}
-
 /// A folder of holders. What a failed test left running ends with it.
 struct Place {
     root: PathBuf,
-    started: std::cell::RefCell<Vec<Started>>,
+    started: std::cell::RefCell<Vec<(u32, windows_fixture::Opened)>>,
     /// The helper that holds: this build's, or the one `TAUMINUS_HOLDER`
     /// names, as a measurement of a release build does.
     program: PathBuf,
@@ -200,7 +162,8 @@ impl Place {
         assert!(status.success(), "{answer:?}");
         match answer {
             Launched::Ready { pid, socket } => {
-                self.started.borrow_mut().push(Started::open(pid));
+                let opened = windows_fixture::Opened::open(pid, None).unwrap();
+                self.started.borrow_mut().push((pid, opened));
                 Ok(Held {
                     pid,
                     socket: PathBuf::from(String::from_utf8(socket).unwrap()),
@@ -250,8 +213,9 @@ impl Place {
         let started = self.started.borrow();
         started
             .iter()
-            .find(|one| one.pid == held.pid)
+            .find(|(pid, _)| *pid == held.pid)
             .unwrap()
+            .1
             .end();
     }
 
@@ -267,7 +231,7 @@ impl Place {
 
 impl Drop for Place {
     fn drop(&mut self) {
-        for started in self.started.borrow().iter() {
+        for (_, started) in self.started.borrow().iter() {
             started.end();
         }
         let until = Instant::now() + Duration::from_secs(5);
@@ -468,6 +432,10 @@ impl Client {
 
     fn closed(&mut self) {
         while self.next().is_some() {}
+    }
+
+    fn wait_for(&mut self, wanted: &Frame) {
+        while self.next().expect("still connected") != *wanted {}
     }
 }
 
@@ -823,4 +791,71 @@ fn a_watcher_changes_nothing() {
     }
     assert!(!owner.sees("evil"));
     assert_eq!(place.state(&held).unwrap(), "running");
+}
+
+/// A launch given twice starts its program once, also after its holder died.
+#[test]
+fn a_session_starts_once() {
+    let place = Place::new();
+    let launch = place.cmd("echo run>>runs & set /p a= & exit 1");
+    let held = place.start(&launch).unwrap();
+    assert!(place.start(&launch).is_err_and(|r| r.contains("before")));
+    let (mut client, _) = held.attach();
+    eventually("the program", || {
+        place.root.join("runs").exists().then_some(())
+    });
+    assert!(place.start(&launch).is_err());
+    // Its holder dies, and nobody knows how the program ended.
+    place.end(&held);
+    client.closed();
+    eventually("the loss", || (place.state(&held)? == "lost").then_some(()));
+    assert!(place.start(&launch).is_err());
+    let runs = std::fs::read_to_string(place.root.join("runs")).unwrap();
+    assert_eq!(runs.trim_end(), "run");
+    // The app takes note, and the name is free.
+    let forget = Command::new(GUARD)
+        .args(["hold-forget", &held.session.to_string(), "--folder"])
+        .arg(place.folder())
+        .status()
+        .unwrap();
+    assert!(forget.success());
+    assert_eq!(place.files(), Vec::<String>::new());
+}
+
+/// Only the controller types and sizes; another device takes control when
+/// it asks, and the same device again replaces its own old connection.
+#[test]
+fn control_moves_to_whoever_takes_it() {
+    let place = Place::new();
+    let held = place
+        .start(&place.powershell(
+            "$a = Read-Host; \"<$a>\"; $a = Read-Host; \"<$a>\"; \
+             $s = $Host.UI.RawUI.WindowSize; 'size {0}x{1}' -f $s.Width, $s.Height; Read-Host",
+        ))
+        .unwrap();
+    let (mut first, _) = held.attach();
+    let mut second = held.proven(Role::Control);
+    second.send(&Frame::Attach(Attach {
+        size: Some(size(100, 30)),
+        ..asks(2)
+    }));
+    assert!(second.attached().control);
+    first.wait_for(&Frame::Control(Control::NotYours));
+    first.type_in("lost\r");
+    second.type_in("two\r");
+    second.until("<two>");
+    first.until("<two>");
+    first.send(&Frame::Control(Control::Take));
+    first.wait_for(&Frame::Control(Control::Yours));
+    second.wait_for(&Frame::Control(Control::NotYours));
+    first.send(&Frame::Resize(size(70, 20)));
+    first.type_in("one\r");
+    first.until("<one>");
+    first.until("size 70x20");
+    assert!(!first.sees("lost"));
+    // The same app again takes the place of its own old connection.
+    let mut again = held.proven(Role::Control);
+    again.send(&Frame::Attach(asks(1)));
+    assert!(again.attached().control);
+    first.closed();
 }

@@ -26,6 +26,85 @@ pub(crate) fn short_base(extra: usize) -> PathBuf {
         .expect("no folder is short enough for a socket's path")
 }
 
+/// A process a test ends, by a handle opened once: while it is open Windows
+/// gives its number to no other process, so ending it can never end another
+/// program.
+pub(crate) struct Opened {
+    handle: std::os::windows::io::OwnedHandle,
+}
+
+impl Opened {
+    /// The process `pid` if it runs and, when `start` is known, started then,
+    /// as the holder notes it in its record.
+    #[expect(unsafe_code, reason = "the process calls have no safe binding")]
+    pub(crate) fn open(pid: u32, start: Option<u64>) -> Option<Self> {
+        use std::os::windows::io::FromRawHandle as _;
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{
+            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            PROCESS_TERMINATE,
+        };
+        let rights = PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
+        // SAFETY: OpenProcess returns a new handle or null.
+        let raw = unsafe { OpenProcess(rights, 0, pid) };
+        if raw.is_null() {
+            return None;
+        }
+        // SAFETY: a new handle that nothing else owns.
+        let handle = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(raw) };
+        let opened = Self { handle };
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut times = [zero; 4];
+        let [created, exited, kernel, user] = &mut times;
+        // SAFETY: the handle is live and the four outputs are writable.
+        let read = unsafe { GetProcessTimes(raw, created, exited, kernel, user) };
+        let started = u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime);
+        (read != 0 && opened.runs() && start.is_none_or(|start| start == started)).then_some(opened)
+    }
+
+    #[expect(unsafe_code, reason = "the process calls have no safe binding")]
+    fn runs(&self) -> bool {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        // SAFETY: the handle is open for as long as `self`.
+        unsafe { WaitForSingleObject(self.handle.as_raw_handle(), 0) == WAIT_TIMEOUT }
+    }
+
+    /// Ends it if it still runs. One that ended is left alone.
+    #[expect(unsafe_code, reason = "the process calls have no safe binding")]
+    pub(crate) fn end(&self) {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::System::Threading::TerminateProcess;
+        if self.runs() {
+            // SAFETY: the handle is open for as long as `self`.
+            unsafe { TerminateProcess(self.handle.as_raw_handle(), 1) };
+        }
+    }
+}
+
+/// A record of a holder that had this number from another start: the
+/// process that has it now is neither opened nor ended.
+#[test]
+fn a_process_with_the_number_and_another_start_is_not_opened() {
+    let mut other = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "ping -n 60 127.0.0.1 > nul"])
+        .spawn()
+        .unwrap();
+    let opened = Opened::open(other.id(), None).unwrap();
+    for start in [1, u64::MAX] {
+        assert!(Opened::open(other.id(), Some(start)).is_none());
+    }
+    assert!(other.try_wait().unwrap().is_none(), "it was ended");
+    opened.end();
+    assert_eq!(other.wait().unwrap().code(), Some(1));
+    // One that ended is left alone.
+    opened.end();
+}
+
 /// `script` as `PowerShell`'s `-EncodedCommand` takes it: `UTF-16LE` in
 /// base64.
 pub(crate) fn encoded_command(script: &str) -> String {
