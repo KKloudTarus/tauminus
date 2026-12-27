@@ -271,6 +271,20 @@ impl Holder {
     }
 }
 
+/// `target` if it is the holder, with no start to check it by: then its
+/// number came from the socket, and it may have ended before it was opened
+/// and its number gone to another process. With its handle open the number
+/// is its own, so the socket, asked again, must still give it.
+#[cfg(windows)]
+fn confirmed(
+    target: Option<Holder>,
+    noted: Option<u64>,
+    listening: impl FnOnce() -> Option<u32>,
+) -> Option<Holder> {
+    let target = target?;
+    (noted.is_some() || listening() == Some(target.pid)).then_some(target)
+}
+
 /// Ends the program a holder left, and what it started, if it is still the
 /// one that started at `start`.
 #[cfg(unix)]
@@ -442,7 +456,11 @@ pub(crate) fn stop(folder: &Path, id: HeldId) -> io::Result<()> {
             .as_ref()
             .filter(|record| record.holder == number)
             .and_then(|record| record.holder_start);
-        let target = Holder::open(number, noted)?;
+        let listening = || {
+            let stream = place::dial(&files.socket()).ok()?;
+            sys::peer_pid(&stream).ok().map(i32::cast_unsigned)
+        };
+        let target = confirmed(Holder::open(number, noted)?, noted, listening);
         let stopped = (number, target.as_ref().map(|target| target.start).or(noted));
         let end = move |firmly| target.as_ref().map_or(Ok(()), |target| target.end(firmly));
         (stopped, end)
@@ -627,5 +645,56 @@ mod tests {
         holder.end(true).unwrap();
         let ended = other.wait().unwrap();
         assert_eq!(ended.code(), Some(1));
+    }
+
+    /// A holder known only by the number the socket gave is stopped only if
+    /// the socket still gives it once its handle is open. One with a noted
+    /// start needs no more.
+    #[cfg(windows)]
+    #[test]
+    fn a_holder_without_a_record_is_confirmed_by_its_socket() {
+        let (mut other, start, asked) = waiting();
+        let pid = other.id();
+        let open = || Holder::open(pid, None).unwrap();
+        // It ended and its number went to `other`: someone else listens now,
+        // or nobody does.
+        for listening in [Some(pid + 4), None] {
+            let target = confirmed(open(), None, || listening);
+            assert!(target.is_none(), "{listening:?}");
+        }
+        assert!(!asked.is_set());
+        assert!(other.try_wait().unwrap().is_none());
+        // Its record says when it started: the socket is not asked.
+        let target = confirmed(Holder::open(pid, Some(start)).unwrap(), Some(start), || {
+            unreachable!("asked")
+        });
+        assert!(target.is_some());
+        // It still listens: it is stopped.
+        let target = confirmed(open(), None, || Some(pid)).unwrap();
+        target.end(false).unwrap();
+        assert!(asked.is_set());
+        drop(asked);
+        target.end(true).unwrap();
+        assert_eq!(other.wait().unwrap().code(), Some(1));
+    }
+
+    /// A program a dead holder left is ended only while it is the one that
+    /// started then: a process that got its number since is left alone, and
+    /// so is one whose start nobody noted.
+    #[cfg(windows)]
+    #[test]
+    fn what_a_dead_holder_left_is_told_from_a_successor() {
+        let (mut other, start, _) = waiting();
+        let pid = i32::try_from(other.id()).unwrap();
+        // Ending takes a moment: it is watched for a while.
+        let watched = crate::winsys::Process::open(other.id(), false).unwrap();
+        let ends = || within(Duration::from_millis(500), || Ok(!watched.running())).unwrap();
+        for noted in [Some(start - 1), Some(start + 1), None] {
+            end_program(pid, noted);
+            assert!(!ends(), "{noted:?}");
+        }
+        end_program(pid, Some(start));
+        assert!(ends());
+        assert_eq!(other.wait().unwrap().code(), Some(1));
     }
 }
