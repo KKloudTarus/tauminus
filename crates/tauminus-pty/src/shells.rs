@@ -36,7 +36,7 @@ impl ShellFinder for NativeShellFinder {
 
     fn visit_shells(&self, found: &mut dyn FnMut(FoundShell)) {
         visit_shells_in(
-            std::env::var_os("PATH").as_deref(),
+            tauminus_app::search_path::current().as_deref(),
             &default_program(),
             is_program,
             found,
