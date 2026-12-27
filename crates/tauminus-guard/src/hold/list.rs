@@ -380,11 +380,17 @@ pub(crate) fn stop(folder: &Path, id: HeldId) -> io::Result<()> {
         let left = record
             .as_ref()
             .is_some_and(|record| record.exit.is_none() && orphaned(record, &place::boot()));
-        return if left { end_left(&files) } else { Err(none()) };
+        return match record.filter(|_| left) {
+            Some(record) => end_left(&files, (record.holder, record.holder_start)),
+            None => Err(none()),
+        };
     }
     let holder = holder
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "its record is unreadable"))?;
     let late = || io::Error::new(io::ErrorKind::TimedOut, "it did not end");
+    let number = holder.cast_unsigned();
+    // Noted while it runs, so that its successor is not taken for it.
+    let stopped = (number, sys::noted_start(number));
     let ended = [false, true]
         .into_iter()
         .try_fold(false, |ended, firmly| -> io::Result<bool> {
@@ -397,15 +403,20 @@ pub(crate) fn stop(folder: &Path, id: HeldId) -> io::Result<()> {
     if !ended {
         return Err(late());
     }
-    end_left(&files)
+    end_left(&files, stopped)
 }
 
-/// Ends what the program of a dead holder left running.
-fn end_left(files: &Files) -> io::Result<()> {
-    // Written since, when its program started meanwhile.
+/// Ends what the program of the dead holder `stopped`, its number and noted
+/// start, left running. The record is read again, as its program may have
+/// started meanwhile; one that another holder wrote since, which may have
+/// taken the session's name by now, is left alone.
+fn end_left(files: &Files, stopped: (u32, Option<u64>)) -> io::Result<()> {
     let Some(record) = files.known().record() else {
         return Ok(());
     };
+    if !same_holder(&record, stopped) {
+        return Ok(());
+    }
     let boot = place::boot();
     let left = || {
         let runs = record.exit.is_none();
@@ -424,6 +435,13 @@ fn end_left(files: &Files) -> io::Result<()> {
     within(Duration::from_secs(1), over)?
         .then_some(())
         .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "its program did not end"))
+}
+
+/// Whether `record` is that of the holder `stopped`. On Unix a holder keeps
+/// its number when it becomes another release, and its noted start may
+/// change with it; on Windows it can do neither.
+fn same_holder(record: &Record, (holder, start): (u32, Option<u64>)) -> bool {
+    record.holder == holder && (cfg!(unix) || (start.is_some() && record.holder_start == start))
 }
 
 /// Whether `done` became true in `time`.
@@ -472,5 +490,38 @@ fn pump(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn written_by(holder: u32, holder_start: Option<u64>) -> Record {
+        Record {
+            holder,
+            pid: Some(9),
+            holder_start,
+            pid_start: Some(1),
+            started: 1,
+            boot: place::boot(),
+            version: "1".into(),
+            full_access: false,
+            exit: None,
+            stopped: false,
+            fault: None,
+            lost: None,
+        }
+    }
+
+    #[test]
+    fn what_a_stopped_holder_left_is_told_from_its_successors() {
+        let stopped = (7, Some(100));
+        assert!(same_holder(&written_by(7, Some(100)), stopped));
+        // Another holder took the session's name.
+        assert!(!same_holder(&written_by(8, Some(100)), stopped));
+        // On Windows the number alone may be another process's by now.
+        assert_eq!(same_holder(&written_by(7, Some(101)), stopped), cfg!(unix));
+        assert_eq!(same_holder(&written_by(7, None), (7, None)), cfg!(unix));
     }
 }
