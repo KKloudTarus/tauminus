@@ -450,7 +450,7 @@ it("marks a found run's result seen once its pane is on show, and not before", a
   const done = { activity: "idle", result: "completed", resultSerial: "1", unseen: true } as const;
   source.put(observed({ sessionId: behind!, ...done }));
   const row = agents().getByRole("button", { name: /found in terminal/ });
-  await expect.element(row).toHaveAccessibleName(/\. Done$/);
+  await expect.element(row).toHaveAccessibleName(/\. Done\. Not opened yet$/);
   await expect.element(agents().getByRole("heading", { name: "Done (1)" })).toBeVisible();
   expect(seen).not.toHaveBeenCalled();
 
@@ -484,4 +484,46 @@ it("focuses the pane of a found run's notice, and nothing once the run is replac
 
   lifecycle.openObservedNotice("o9", 2);
   expect(shell.workspace.activeTab?.id).not.toBe(front);
+});
+
+it("leads its group with an unseen found run and marks it not opened yet, until seen", async () => {
+  const shell = await boot();
+  expect(
+    shell.tabs.openPlainAgent(
+      { cli: "codex", hostId: null, projectId: null, folder: null, executable: null, args: [] },
+      "Codex",
+      "This computer",
+    ).ok,
+  ).toBe(true);
+  shell.workspace.newTab(HOME_TERMINAL);
+  shell.workspace.newTab(HOME_TERMINAL);
+  const [, behind] = await sessions(shell, 3);
+  fakeAgents.report(fakeAgents.rows()[0]!.key, {
+    activity: "needsInput",
+    inputKind: "permission",
+  });
+  const failed = { activity: "idle", result: "failed", resultSerial: "1", unseen: true } as const;
+  source.put(observed({ sessionId: behind!, ...failed }));
+
+  const found = () =>
+    [...agents().element().querySelectorAll("button[data-flyout-row]")].map((row) =>
+      row.hasAttribute("data-observed-row"),
+    );
+  const row = observedRows();
+  const weight = () => getComputedStyle(row.element().querySelector(".truncate")!).fontWeight;
+  await expect.element(agents().getByRole("heading", { name: "Needs input (2)" })).toBeVisible();
+  await expect.element(row).toHaveAccessibleName(/\. Failed\. Not opened yet$/);
+  expect(weight()).toBe("600");
+  expect(found()).toEqual([true, false]);
+  await agents().getByRole("button", { name: "Group agents by host" }).click();
+  await vi.waitFor(() => expect(found()).toEqual([true, false]));
+  await agents().getByRole("button", { name: "Group agents by status" }).click();
+
+  // Seen rows keep the managed one first.
+  source.put(
+    observed({ sessionId: behind!, ...failed, activity: "needsInput", unseen: false, revision: 2 }),
+  );
+  await expect.element(row).not.toHaveAccessibleName(/Not opened yet/);
+  expect(weight()).toBe("500");
+  expect(found()).toEqual([false, true]);
 });

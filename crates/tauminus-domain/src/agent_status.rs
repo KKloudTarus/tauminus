@@ -43,7 +43,10 @@
 //!    changes nothing.
 //! 3. Screen rules set the activity. A turn they see end, or a move to Idle
 //!    while a turn runs, without a result, is Unconfirmed. A prompt the
-//!    screen shows also wins over a live hook or OSC 7501 (rule 8).
+//!    screen shows also wins over a live hook or OSC 7501 (rule 8). Rules
+//!    turned off withdraw the screen ([`ScreenReport::Withdrawn`]) as a
+//!    `clear` does OSC 7501, and end a launch's Starting when nothing else
+//!    has reported.
 //! 4. Weak evidence never joins the live set and only suggests Needs input
 //!    with no kind, while no hook, OSC 7501 or screen source is live.
 //!    [`AgentState::source`] then says [`Source::Weak`], and the
@@ -62,7 +65,10 @@
 //!    written before the exit can arrive after it.
 //! 7. A stale mark ends when the source it names reports again, or when a
 //!    hook, OSC 7501 or screen report holds the status. Weak and process
-//!    reports never end it.
+//!    reports never end it. Lost screen output is the exception: the prompt
+//!    it may have shown is unknown until the screen is read again, so only a
+//!    screen report or a checked redraw ([`AgentState::screen_redrawn`]) ends
+//!    that mark.
 //!
 //! 8. A permission prompt the screen shows cannot be hidden from the terminal
 //!    stream. OSC 7501 reaches the app through the pane's own output, so any
@@ -190,9 +196,9 @@ pub enum Source {
 }
 
 /// The highest number a launch's first hook line may carry, and the most a
-/// later one may jump above the last accepted. `tauminus-guard status` numbers
-/// each launch from 1, one up per event (two after a lost lock wait, which marks
-/// the number it skipped), so the first line a reader sees of a launch is 1 or
+/// later one may jump above the last accepted. No hook reports since the
+/// helper's journal went away (#1169). It numbered each launch from 1, one up
+/// per event (two after a lost lock wait, which marks the number it skipped), so the first line a reader sees of a launch is 1 or
 /// 2, and a gap is the few events a lock timeout or a rotation lost. A line past
 /// these bounds is not the helper's counting: the launch key sits in the
 /// environment of the agent and of every program it starts, so any of them can
@@ -283,6 +289,8 @@ pub enum ScreenReport {
     Working,
     NeedsInput(Option<InputKind>),
     TurnEnded,
+    /// The pane's screen rules were turned off.
+    Withdrawn,
 }
 
 /// What is known of the agent process alone.
@@ -401,6 +409,7 @@ impl Evidence {
                 ScreenReport::Working => Step::Working,
                 ScreenReport::NeedsInput(kind) => Step::NeedsInput(kind),
                 ScreenReport::TurnEnded => Step::End(TurnResult::Unconfirmed),
+                ScreenReport::Withdrawn => Step::Release,
             },
             Self::Weak(_) => Step::Suggest,
             Self::Process(..) => return None,
@@ -418,8 +427,8 @@ enum Step {
     Suggest,
     End(TurnResult),
     Cancel,
-    /// OSC 7501 `clear`: the source withdraws its status. A turn in progress
-    /// ends Unconfirmed, as at a session end.
+    /// OSC 7501 `clear`, or screen rules turned off: the source withdraws its
+    /// status. A turn in progress ends Unconfirmed, as at a session end.
     Release,
     SessionEnd,
 }
@@ -536,6 +545,9 @@ pub struct AgentState {
     confirmed_at: HostTime,
     confirmation_revision: u32,
     stale: Option<Stale>,
+    /// Screen output was lost and the screen has not been read since. Kept
+    /// apart from `stale`, which other sources end (module rule 7).
+    screen_lost: bool,
     /// Bit set over [`Source::index`] of the hook, OSC 7501 and screen
     /// sources that hold precedence in this run.
     live: u8,
@@ -587,6 +599,7 @@ impl AgentState {
             confirmed_at: at,
             confirmation_revision: 0,
             stale: None,
+            screen_lost: false,
             live: 0,
             last_seq: [None; Source::ALL.len()],
             hook_resync: false,
@@ -705,7 +718,7 @@ impl AgentState {
     /// Whether evidence may have been missed: a lost connection or a journal
     /// gap. Cleared as module rule 7 says.
     pub const fn is_stale(&self) -> bool {
-        self.stale.is_some()
+        self.stale.is_some() || self.screen_lost
     }
 
     /// The source a journal gap was found in, for Explain status; `None` when
@@ -713,6 +726,7 @@ impl AgentState {
     pub const fn stale_source(&self) -> Option<Source> {
         match self.stale {
             Some(Stale::Gap(source)) => Some(source),
+            _ if self.screen_lost => Some(Source::Screen),
             Some(Stale::Connection) | None => None,
         }
     }
@@ -790,7 +804,7 @@ impl AgentState {
     /// neither Cancelled nor Interrupted (spec 2.2-R3). O(1).
     #[must_use]
     pub const fn mark_stale(mut self) -> Self {
-        if self.stale.is_none() {
+        if !self.is_stale() {
             self.prompt_revision = self.prompt_revision.wrapping_add(1);
         }
         self.stale = Some(Stale::Connection);
@@ -800,12 +814,28 @@ impl AgentState {
     /// Marks the state stale for a gap in the numbers of `source`, for
     /// example a skipped hook journal line, and changes nothing else. The
     /// next report from `source` ends the mark. O(1).
+    ///
+    /// A gap in the screen source is lost output: the next screen report or
+    /// [`Self::screen_redrawn`] ends it, and no other source does, since a
+    /// report from one cannot say that a prompt the lost output drew is gone.
     #[must_use]
     pub const fn mark_gap(mut self, source: Source) -> Self {
-        if self.stale.is_none() {
+        if !self.is_stale() {
             self.prompt_revision = self.prompt_revision.wrapping_add(1);
         }
-        self.stale = Some(Stale::Gap(source));
+        if matches!(source, Source::Screen) {
+            self.screen_lost = true;
+        } else {
+            self.stale = Some(Stale::Gap(source));
+        }
+        self
+    }
+
+    /// The screen was read again after lost output and matched no rule: it
+    /// shows no prompt, which ends the screen's gap. O(1).
+    #[must_use]
+    pub const fn screen_redrawn(mut self) -> Self {
+        self.screen_lost = false;
         self
     }
 
@@ -894,6 +924,12 @@ impl AgentState {
         if gap_ends {
             self.stale = None;
         }
+        // Rules turned off say nothing of what is on the screen.
+        if source == Source::Screen
+            && !matches!(evidence, Evidence::Screen(_, ScreenReport::Withdrawn))
+        {
+            self.screen_lost = false;
+        }
         self
     }
 
@@ -927,6 +963,10 @@ impl AgentState {
         self.ask(source, step, stamp.at);
         let holder = self.holder();
         let holds = match (source, step) {
+            // Nothing else will say when the launched agent is ready.
+            (Source::Screen, Step::Release) if holder.is_none() => {
+                self.view.activity == Activity::Starting
+            }
             // A withdrawn record says nothing about a status the source did
             // not hold.
             (_, Step::Release) => holder == Some(source),

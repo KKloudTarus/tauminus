@@ -63,6 +63,7 @@ export const ObservedAgentRow = memo(function ObservedAgentRow({
   const cli = cliName(row.cliId);
   const detail = observedDetail(row);
   const nameParts = [session, `${cli}, found in terminal`, statusLabel(row)];
+  if (row.unseen) nameParts.push("Not opened yet");
   if (row.stale) nameParts.push("Last known");
   const button = (
     <button
@@ -88,7 +89,13 @@ export const ObservedAgentRow = memo(function ObservedAgentRow({
         <AgentIcon agent={cli} fallback={<AgentMark className="size-4" aria-hidden />} />
       </span>
       <span className={cx("flex min-w-0 flex-1 flex-col", !phone && "gap-px")}>
-        <span className={cx("truncate font-medium", !phone && "text-[13px] text-foreground")}>
+        <span
+          className={cx(
+            "truncate",
+            row.unseen && !phone ? "font-semibold" : "font-medium",
+            !phone && "text-[13px] text-foreground",
+          )}
+        >
           {session}
         </span>
         <span className={cx("truncate text-muted", !phone && "text-[11px]")}>

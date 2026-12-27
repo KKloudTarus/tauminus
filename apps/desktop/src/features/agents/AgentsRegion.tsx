@@ -504,6 +504,10 @@ function withObserved(
   return merged;
 }
 
+function isUnseen(member: ListedAgent | ObservedRun): boolean {
+  return "pane" in member ? member.row.unseen : member.unseen;
+}
+
 interface AgentsListProps {
   byHost?: boolean;
   phone?: boolean;
@@ -540,7 +544,7 @@ export function AgentsList({
     previousGrouping.current = byHost;
   }, [byHost, phone]);
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot);
-  // Runs found in ordinary terminals, each once, after the managed rows of its group.
+  // Runs found in ordinary terminals, each once.
   const { runs: observed } = useSyncExternalStore(
     shell.observedRuns.subscribe,
     shell.observedRuns.getSnapshot,
@@ -620,17 +624,35 @@ export function AgentsList({
       </h3>
     );
     const ids: string[] = [];
-    const rows = group.rows.map((row) => {
-      const key = agentKeyId(row.key);
+    // Unseen first across both sources (spec 9.2); the sort keeps each one's order.
+    const members = [...group.rows, ...group.observed].toSorted(
+      (a, b) => Number(isUnseen(b)) - Number(isUnseen(a)),
+    );
+    const rows = members.map((member) => {
+      if ("pane" in member) {
+        const rowId = listId + "-o-" + encodeURIComponent(member.row.observationId);
+        ids.push(rowId);
+        return (
+          <ObservedAgentRow
+            key={"o:" + member.row.observationId}
+            rowId={rowId}
+            run={member}
+            shell={shell}
+            phone={phone}
+            {...(openRun ? { openRun } : {})}
+          />
+        );
+      }
+      const key = agentKeyId(member.key);
       const rowId = listId + "-" + encodeURIComponent(key);
       ids.push(rowId);
       return (
         <AgentRow
           key={key}
           rowId={rowId}
-          row={row}
+          row={member}
           labels={labels}
-          when={relativeTime(row.confirmedMs, at)}
+          when={relativeTime(member.confirmedMs, at)}
           shell={shell}
           store={store}
           open={open}
@@ -639,20 +661,6 @@ export function AgentsList({
         />
       );
     });
-    for (const run of group.observed) {
-      const rowId = listId + "-o-" + encodeURIComponent(run.row.observationId);
-      ids.push(rowId);
-      rows.push(
-        <ObservedAgentRow
-          key={"o:" + run.row.observationId}
-          rowId={rowId}
-          run={run}
-          shell={shell}
-          phone={phone}
-          {...(openRun ? { openRun } : {})}
-        />,
-      );
-    }
     if (phone)
       return [
         <section key={group.id} aria-labelledby={`agents-group-${group.id}`}>

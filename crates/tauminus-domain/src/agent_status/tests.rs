@@ -726,6 +726,40 @@ fn an_osc_clear_in_a_turn_ends_it_unconfirmed() {
     assert!(idle.is_unseen(0));
 }
 
+/// Lost screen output may have drawn a prompt: no OSC 7501 or hook report
+/// says it is gone, only the screen read again.
+#[test]
+fn a_screen_gap_ends_only_when_the_screen_is_read_again() {
+    let lost = start().mark_gap(Source::Screen);
+    assert!(lost.is_stale());
+    assert_eq!(lost.stale_source(), Some(Source::Screen));
+    let reported = run(
+        lost,
+        &[
+            osc(1, StatusState::Working),
+            hook(1, HookReport::Working),
+            osc(2, StatusState::Idle),
+        ],
+    );
+    assert!(reported.is_stale());
+    assert_eq!(reported.stale_source(), Some(Source::Screen));
+    assert_eq!(
+        crate::agent_gate::check_user_send(&reported),
+        Err(crate::agent_gate::Refusal::Stale)
+    );
+    // A gap in another source neither replaces nor ends it.
+    let both = apply(
+        reported.mark_gap(Source::Osc7501),
+        osc(3, StatusState::Working),
+    );
+    assert_eq!(both.stale_source(), Some(Source::Screen));
+    // A redraw that shows no prompt ends it, as a screen report does.
+    assert!(!reported.screen_redrawn().is_stale());
+    assert!(!apply(reported, screen(1, ScreenReport::Working)).is_stale());
+    // A lost connection is its own mark.
+    assert!(reported.mark_stale().screen_redrawn().is_stale());
+}
+
 #[test]
 fn a_gap_mark_survives_reports_that_do_not_hold_and_ends_when_osc_7501_holds() {
     let working = run(start(), &[hook(1, HookReport::Working)]);
@@ -937,6 +971,25 @@ fn an_osc_report_with_no_prompt_on_screen_still_sets_the_status() {
 }
 
 #[test]
+fn a_withdrawn_screen_leaves_what_another_source_says() {
+    let prompt = screen(1, ScreenReport::NeedsInput(None));
+    let off = screen(2, ScreenReport::Withdrawn);
+    // A live OSC 7501 report stays, also under the screen's prompt.
+    let both = apply(run(start(), &[osc(1, StatusState::Working), prompt]), off);
+    assert_eq!(both.activity(), Activity::Working);
+    assert_eq!(both.source(), Some(Source::Osc7501));
+    assert_eq!(both.screen_prompt_evidence(), None);
+    // Alone, the screen takes its status and its turn with it.
+    let alone = run(start(), &[screen(1, ScreenReport::Working), off]);
+    assert_eq!(alone.activity(), Activity::Unknown);
+    assert_eq!(alone.result(), Some(TurnResult::Unconfirmed));
+    // A launch nothing else reported on is not starting for ever.
+    let launched = apply(AgentState::launched(HostTime(0)), off);
+    assert_eq!(launched.activity(), Activity::Unknown);
+    assert_eq!(launched.result(), None);
+}
+
+#[test]
 fn the_screen_prompt_also_wins_over_a_live_hook() {
     let prompt = ScreenReport::NeedsInput(Some(InputKind::Permission));
     // A hook no longer holds the activity, so the screen has to guard it.
@@ -1095,6 +1148,7 @@ fn random_evidence(rng: &mut Rng, seqs: &mut [u64; 5], at: HostTime) -> Evidence
                 ScreenReport::Working,
                 ScreenReport::NeedsInput(kind),
                 ScreenReport::TurnEnded,
+                ScreenReport::Withdrawn,
             ]),
         ),
         Source::Weak => Evidence::Weak(stamp),

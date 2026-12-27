@@ -270,32 +270,27 @@ const LAYER_RULES: &[(&str, &[&str])] = &[
             "zeroize",
         ],
     ),
-    // The helper that runs on a host for agent status, the journal,
-    // supervised Codex, agent runs (ADR 0045) and held sessions (ADR 0053): a
-    // binary of its own that depends on no adapter, the app crate or an async
-    // runtime. avt: the screen of a held session. nix: peer credentials,
-    // flock, umask, signals and the terminal through safe wrappers. rustix
-    // provides Linux pidfds, socket messages and terminal control with owned
-    // descriptors. serde and
-    // serde_json: the journal and the Codex app-server messages. sha2: the
-    // run ticket digest. On Windows only: windows-sys for the job object,
-    // the socket folder's ACL and the pinned Codex image, uds_windows for the
-    // AF_UNIX socket supervised Codex talks over, and getrandom for that
-    // socket's unguessable name. embed-resource, a Windows build
-    // dependency, compiles the helper's version information (ADR 0033).
+    // The helper that keeps terminals running without the app, here and on a
+    // host (ADR 0045, ADR 0053): a binary of its own that depends on no adapter,
+    // the app crate or an async runtime. avt: the screen of a held session. nix:
+    // peer credentials, flock, umask, signals and the terminal through safe
+    // wrappers. rustix: socket messages and terminal control with owned
+    // descriptors. serde and serde_json: what a holder hands
+    // to its next build and what it lists. sha2: the digest of that build. On
+    // Windows only: windows-sys for the pinned image. embed-resource, a
+    // Windows build dependency, compiles the helper's version information
+    // (ADR 0033).
     (
         "tauminus-guard",
         &[
             "avt",
             "embed-resource",
-            "getrandom",
             "nix",
             "rustix",
             "serde",
             "serde_json",
             "sha2",
             "tauminus-domain",
-            "uds_windows",
             "windows-sys",
         ],
     ),

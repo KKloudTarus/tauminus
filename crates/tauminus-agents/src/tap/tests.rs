@@ -7,9 +7,10 @@ use std::time::Duration;
 use tauminus_app::pane_status::PaneStatus;
 use tauminus_app::ports::ScreenCheckpoint;
 use tauminus_domain::HostId;
-use tauminus_domain::agent_status::Evidence;
+use tauminus_domain::agent_status::{Activity, AgentState, Evidence, HostTime, ScreenReport};
 
 use super::*;
+use crate::pane::SILENCE_AFTER;
 
 const SET: &str = r#"
 id = "demo"
@@ -51,7 +52,7 @@ async fn refusal_after_a_live_resize_clears_permission_on_claude_code_2_1_346() 
 /// No declines the linked repository's permissions and returns to the composer.
 async fn assert_resized_worktree_refusal(stream: &[u8], version: &str) {
     use crate::screen::Screen;
-    use tauminus_domain::agent_status::{Activity, AgentState, HostTime, InputKind};
+    use tauminus_domain::agent_status::InputKind;
 
     // The 14-column welcome banner prints its version across three rows.
     let mut banner = Screen::new(TerminalSize::new(14, 3).unwrap());
@@ -87,7 +88,7 @@ async fn assert_resized_worktree_refusal(stream: &[u8], version: &str) {
                     state = state.apply(evidence);
                 }
                 PaneSignal::StillWorking(evidence) => state = state.apply(evidence),
-                PaneSignal::Gap | PaneSignal::ReportsLost => {
+                PaneSignal::Gap | PaneSignal::ReportsLost | PaneSignal::Redrawn => {
                     panic!("lost the recorded redraw at {cols} x {rows}")
                 }
             }
@@ -187,6 +188,7 @@ fn drain(receiver: &mut mpsc::Receiver<PaneSignal>) -> Vec<String> {
         seen.push(match signal {
             PaneSignal::Gap => "gap".to_owned(),
             PaneSignal::ReportsLost => "lost".to_owned(),
+            PaneSignal::Redrawn => "redrawn".to_owned(),
             PaneSignal::StillWorking(_) => "still working".to_owned(),
             PaneSignal::Evidence {
                 evidence: Evidence::Screen(_, report),
@@ -201,6 +203,10 @@ fn drain(receiver: &mut mpsc::Receiver<PaneSignal>) -> Vec<String> {
                 ..
             } => "weak".to_owned(),
             PaneSignal::Question { .. } => "question".to_owned(),
+            PaneSignal::Evidence {
+                evidence: Evidence::Screen(_, ScreenReport::Withdrawn),
+                rule: None,
+            } => "withdrawn".to_owned(),
             other @ PaneSignal::Evidence { .. } => panic!("{other:?}"),
         });
     }
@@ -333,7 +339,8 @@ async fn a_resize_while_output_is_lost_reaches_the_gap() {
     tap.output(&[b'a'; 80]);
     tap.output(b"> ");
     settle().await;
-    assert_eq!(drain(&mut receiver), NOTHING);
+    // The redraw is read at the new size and shows no prompt.
+    assert_eq!(drain(&mut receiver), ["redrawn"]);
     tap.output(b"\r\n> ");
     settle().await;
     assert_eq!(drain(&mut receiver), ["ready:Idle"]);
@@ -735,6 +742,185 @@ async fn reports_of_dropped_output_still_come() {
     assert_eq!(drain(&mut receiver), ["gap", "osc:Working"]);
 }
 
+/// Fills every slot of the queue, so the tap drops what comes next.
+fn fill(tap: &Arc<dyn OutputTap>) {
+    for _ in 0..QUEUE_MESSAGES {
+        tap.output(b" ");
+    }
+}
+
+/// Reports of output the full queue dropped, one batch each, lose what one
+/// batch would: past eight changes only a gap and the latest come.
+#[tokio::test(start_paused = true)]
+async fn reports_the_full_queue_holds_back_keep_the_bound_of_one_batch() {
+    let states = ["working", "idle"];
+    for (count, lost) in [(8, false), (9, true), (40, true)] {
+        let screens = screens();
+        let (tap, mut receiver) = watch(&screens, &HostRef::Local, "demo");
+        settle().await;
+        fill(&tap);
+        for n in 0..count {
+            let report = format!("\x1b]7501;app=demo:state={}\x07", states[n % 2]);
+            tap.output(report.as_bytes());
+        }
+        settle().await;
+        let mut expected = vec!["gap".to_owned()];
+        let shown = |n: usize| format!("osc:{}", ["Working", "Idle"][n % 2]);
+        expected.extend((0..count.min(MAX_CHANGES)).map(shown));
+        if lost {
+            expected.extend(["lost".to_owned(), shown(count - 1)]);
+        }
+        assert_eq!(drain(&mut receiver), expected, "{count} reports");
+    }
+}
+
+/// A `working` said again, or a `clear` after a `clear`, is no change: held
+/// back by a full queue, eight of them before a turn's end cost no report, in
+/// one chunk or in one chunk each.
+#[tokio::test(start_paused = true)]
+async fn repeated_reports_do_not_count_against_the_bound() {
+    use tauminus_domain::agent_status::{AgentState, HostTime, Source, TurnResult};
+
+    let report = |state: &str| format!("\x1b]7501;app=demo:state={state}\x07");
+    let eight = |state| std::iter::repeat_n(state, 8);
+    for (ends, result) in [
+        (
+            eight("working").chain(["done", "idle"]).collect::<Vec<_>>(),
+            Some(TurnResult::Completed),
+        ),
+        (eight("working").chain(["idle", "working"]).collect(), None),
+        (
+            std::iter::once("working")
+                .chain(eight("clear"))
+                .chain(["done", "idle"])
+                .collect(),
+            Some(TurnResult::Completed),
+        ),
+    ] {
+        let reports: Vec<String> = ends.iter().copied().map(report).collect();
+        let mut seen = Vec::new();
+        for together in [true, false] {
+            let screens = screens();
+            let (signals, mut receiver) = mpsc::channel(256);
+            let tap = session(&screens, &HostRef::Local, "demo", size(), signals);
+            settle().await;
+            fill(&tap);
+            if together {
+                tap.output(reports.concat().as_bytes());
+            } else {
+                for one in &reports {
+                    tap.output(one.as_bytes());
+                }
+            }
+            settle().await;
+            let mut state = AgentState::launched(HostTime(0));
+            let mut names = Vec::new();
+            while let Ok(signal) = receiver.try_recv() {
+                names.push(
+                    format!("{signal:?}")
+                        .split(['(', ' ', '{'])
+                        .next()
+                        .unwrap()
+                        .to_owned(),
+                );
+                state = match signal {
+                    PaneSignal::Evidence { evidence, .. }
+                    | PaneSignal::Question { evidence, .. }
+                    | PaneSignal::StillWorking(evidence) => state.apply(evidence),
+                    PaneSignal::Gap => state.mark_gap(Source::Screen),
+                    PaneSignal::ReportsLost => state.mark_gap(Source::Osc7501),
+                    PaneSignal::Redrawn => state.screen_redrawn(),
+                };
+            }
+            assert!(
+                !names.iter().any(|name| name == "ReportsLost"),
+                "{ends:?} {together}: {names:?}"
+            );
+            if result.is_some() {
+                assert_eq!(state.result(), result, "{ends:?} together {together}");
+            }
+            seen.push((state.activity(), state.result()));
+        }
+        assert_eq!(seen[0], seen[1], "{ends:?}: one chunk and eight differ");
+    }
+}
+
+/// Claude Code's permission prompt, lost to a full queue, is not answered by
+/// the `working` it reports next: sending stays refused, as when the prompt
+/// was seen.
+#[tokio::test(start_paused = true)]
+async fn a_working_report_does_not_open_sending_over_a_prompt_the_tap_lost() {
+    use tauminus_domain::agent_gate::{Refusal, check_user_send};
+    use tauminus_domain::agent_status::{Activity, AgentState, HostTime, Source};
+
+    let stream = include_bytes!("../../tests/fixtures/claude-code/resized-worktree-2.1.345.bin");
+    let working = b"\x1b]7501;app=claude-code:state=working\x07";
+    for full in [false, true] {
+        let screens = AgentScreens::new(RuleBook::built_in(), Handle::current());
+        let (signals, mut receiver) = mpsc::channel(256);
+        let size = TerminalSize::new(100, 36).unwrap();
+        let tap = session(&screens, &HostRef::Local, "claude-code", size, signals);
+        settle().await;
+        if full {
+            fill(&tap);
+        }
+        tap.output(&stream[..2035]);
+        settle().await;
+        tap.output(working);
+        settle().await;
+        let mut state = AgentState::launched(HostTime(0));
+        while let Ok(signal) = receiver.try_recv() {
+            state = match signal {
+                PaneSignal::Evidence { evidence, .. }
+                | PaneSignal::Question { evidence, .. }
+                | PaneSignal::StillWorking(evidence) => state.apply(evidence),
+                PaneSignal::Gap => state.mark_gap(Source::Screen),
+                PaneSignal::ReportsLost => state.mark_gap(Source::Osc7501),
+                PaneSignal::Redrawn => state.screen_redrawn(),
+            };
+        }
+        let refusal = if full {
+            assert_eq!(state.activity(), Activity::Working);
+            Refusal::Stale
+        } else {
+            assert_eq!(state.activity(), Activity::NeedsInput);
+            Refusal::NeedsInput
+        };
+        assert_eq!(check_user_send(&state), Err(refusal), "full {full}");
+    }
+}
+
+/// After lost output, the first read of a whole redraw that shows no prompt
+/// ends the screen's gap; one that shows a rule's match is its evidence.
+#[tokio::test(start_paused = true)]
+async fn a_redraw_after_a_loss_is_reported_once() {
+    let screens = screens();
+    let (tap, mut receiver) = watch(&screens, &HostRef::Local, "demo");
+    settle().await;
+    fill(&tap);
+    tap.output(b"Allow?");
+    settle().await;
+    assert_eq!(drain(&mut receiver), ["gap"]);
+    // Not in sync yet: nothing.
+    tap.output(b"text");
+    settle().await;
+    assert_eq!(drain(&mut receiver), NOTHING);
+    tap.output(b"\x1bc plain");
+    settle().await;
+    assert_eq!(drain(&mut receiver), ["redrawn"]);
+    tap.output(b" more");
+    settle().await;
+    assert_eq!(drain(&mut receiver), NOTHING);
+    // A redraw that shows a prompt reports it, as before.
+    fill(&tap);
+    tap.output(b"lost");
+    settle().await;
+    assert_eq!(drain(&mut receiver), ["gap"]);
+    tap.output(b"\x1bcAllow?");
+    settle().await;
+    assert_eq!(drain(&mut receiver), ["ask:NeedsInput(Some(Permission))"]);
+}
+
 /// The same `working` again reaches the consumer as said again, not as a
 /// change.
 #[tokio::test(start_paused = true)]
@@ -812,4 +998,60 @@ async fn a_reader_counts_silence_on_a_timer_and_an_agents_pane_does_not() {
     tap.repainted();
     settle().await;
     assert_eq!(drain(&mut managed), NOTHING);
+}
+
+/// Applies what arrived so far to `state`.
+fn apply_all(receiver: &mut mpsc::Receiver<PaneSignal>, mut state: AgentState) -> AgentState {
+    while let Ok(signal) = receiver.try_recv() {
+        if let PaneSignal::Evidence { evidence, .. } = signal {
+            state = state.apply(evidence);
+        }
+    }
+    state
+}
+
+#[tokio::test(start_paused = true)]
+async fn turning_the_rules_off_shows_unknown_until_they_are_restored() {
+    let screens = screens();
+    // A reader of a CLI typed by hand, idle by silence and then by a rule.
+    for contents in ["nothing", "> "] {
+        let (tap, mut receiver) = reader(&screens, contents.into());
+        tokio::time::sleep(SILENCE_AFTER * 2).await;
+        let mut state = apply_all(&mut receiver, AgentState::discovered(HostTime(0)));
+        assert_eq!(state.activity(), Activity::Idle, "{contents}");
+
+        screens.set_override(HostRef::Local, "demo", "").unwrap();
+        tap.output(b"\r\x1b[Kesc to interrupt");
+        tokio::time::sleep(SILENCE_AFTER * 4).await;
+        state = apply_all(&mut receiver, state);
+        assert_eq!(state.activity(), Activity::Unknown, "{contents}");
+
+        assert!(screens.clear_override(&HostRef::Local, "demo"));
+        settle().await;
+        state = apply_all(&mut receiver, state);
+        assert_eq!(state.activity(), Activity::Working, "{contents}");
+        tap.end();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pane_started_with_its_rules_off_shows_unknown_until_they_are_restored() {
+    let screens = screens();
+    screens.set_override(HostRef::Local, "demo", "").unwrap();
+    let (tap, mut managed) = watch(&screens, &HostRef::Local, "demo");
+    let (typed, mut heard) = reader(&screens, b"> esc to interrupt".to_vec());
+    tap.output(b"> esc to interrupt");
+    tokio::time::sleep(SILENCE_AFTER * 2).await;
+    let mut app = apply_all(&mut managed, AgentState::launched(HostTime(0)));
+    let mut hand = apply_all(&mut heard, AgentState::discovered(HostTime(0)));
+    assert_eq!(app.activity(), Activity::Unknown);
+    assert_eq!(hand.activity(), Activity::Unknown);
+
+    assert!(screens.clear_override(&HostRef::Local, "demo"));
+    settle().await;
+    app = apply_all(&mut managed, app);
+    hand = apply_all(&mut heard, hand);
+    assert_eq!(app.activity(), Activity::Working);
+    assert_eq!(hand.activity(), Activity::Working);
+    typed.end();
 }

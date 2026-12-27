@@ -20,7 +20,6 @@ use tauminus_app::ports::{
 use tauminus_app::preflight::Preflight;
 use tauminus_domain::agent_launch::{AgentCli, AgentMode, LaunchToken};
 use tauminus_domain::agent_status::{Activity, HostTime, InputKind, Source, TurnResult};
-use tauminus_domain::notify_gate::NoticeKey;
 use tauminus_domain::preflight::{CheckStatus, HostInventory};
 use tauminus_domain::{
     HostId, HostRef, OsFamily, ProjectId, RuntimeId, RuntimeInstance, SessionKey,
@@ -170,7 +169,8 @@ pub(crate) struct AgentsState {
     /// The screen model of agent panes: what a pane shows becomes status.
     screens: Arc<dyn ScreenModel>,
     streams: Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
-    /// Where the guard helper is on a host, for a launch that needs it.
+    /// Where the guard helper is on a host.
+    #[expect(dead_code, reason = "agent calls start the helper from it (#1187)")]
     helper: Arc<dyn HelperLocator>,
 }
 
@@ -289,8 +289,8 @@ impl AgentHelpers {
                 .ok()?;
             let expected = format!(
                 "tauminus-guard {} protocol {}\n",
-                tauminus_domain::agent_journal::HELPER_VERSION,
-                tauminus_domain::agent_journal::HELPER_PROTOCOL
+                tauminus_domain::agent_helper::HELPER_VERSION,
+                tauminus_domain::agent_helper::HELPER_PROTOCOL
             );
             if !result.status.success() || result.stdout != expected.as_bytes() {
                 return None;
@@ -566,7 +566,7 @@ pub(crate) enum LaunchModeView {
 impl From<AgentMode> for LaunchModeView {
     fn from(mode: AgentMode) -> Self {
         match mode {
-            AgentMode::Normal | AgentMode::Required => Self::Normal,
+            AgentMode::Normal => Self::Normal,
             AgentMode::Yolo => Self::Yolo,
         }
     }
@@ -773,7 +773,7 @@ impl TryFrom<AgentStartView> for StartRequest {
             host: host_ref(view.host_id.as_deref())?,
             cli: AgentCli::from_id(&view.cli)
                 .ok_or_else(|| invalid(format!("no agent CLI is called {:?}", view.cli)))?,
-            mode: AgentMode::Required,
+            mode: AgentMode::Normal,
             args: view.args,
             project: view
                 .project_id
@@ -1118,14 +1118,7 @@ pub(crate) fn agent_seen(
     )? {
         return Ok(());
     }
-    notices.seen_if(&NoticeKey::Managed(key.clone()), || {
-        serial.is_none_or(|observed| {
-            agents
-                .sessions
-                .row(&key)
-                .is_some_and(|row| row.state.result_serial() == observed)
-        })
-    });
+    notices.managed_seen(&agents.sessions, &key, serial);
     Ok(())
 }
 

@@ -17,13 +17,13 @@ Cargo.toml                 virtual workspace manifest
 crates/
   tauminus-domain/         rules and types, no I/O, no runtime
   tauminus-app/            use cases and ports
-  tauminus-agents/         adapter: a screen model per agent pane (vte, no scrollback), the screen rule sets, launch plans, the capability matrix and the hook journal reader
+  tauminus-agents/         adapter: a screen model per agent pane (vte, no scrollback), the screen rule sets, launch plans and the capability matrix
   tauminus-charset/        adapter: host character sets to and from UTF-8, and other tools' file encodings
   tauminus-cli/            leaf: runs the user's own CLIs with a fixed argv, a deadline and capped output
   tauminus-cloud/          adapter: hosts from cloud accounts through the providers' CLIs
   tauminus-fido/           leaf: FIDO2 assertions from USB security keys (ctap-hid-fido2)
   tauminus-forge/          adapter: GitHub project avatars and their local cache, npm release versions
-  tauminus-guard/          executable: the host helper for agent status hooks, the journal and supervised Codex
+  tauminus-guard/          executable: the helper that keeps terminals running without the app, here and on a host
   tauminus-import/         adapter: hosts from CSV, PuTTY, MobaXterm and SecureCRT files
   tauminus-managed/        executable: manages EC2 worktree machines through tauminus-cloud
   tauminus-mosh/           adapter: the upstream mosh-client on a PTY
@@ -148,8 +148,9 @@ service builds on the cloud adapter's machine and wire types. SSH downloads use 
 
 `tauminus-desktop` composes the adapters and registers the Tauri commands. It is the only workspace crate that depends on
 Tauri or Specta.
-The host runs `tauminus-guard` as a separate executable. It serves the agent
-status hook, the journal stream and supervised Codex. It is not an adapter:
+`tauminus-guard` is a separate executable, on this computer and on a host. It
+keeps terminals running without the app
+([ADR 0053](adr/0053-session-holders.md)). It is not an adapter:
 `cargo xtask deps` lists it in `NOT_ADAPTERS`, and its `LAYER_RULES` entry
 allows `tauminus-domain` as its only workspace dependency. Its broker and check
 modes are deferred to [#814](https://github.com/KKloudTarus/tauminus/issues/814). [ADR 0045](adr/0045-guard-helper.md)
@@ -807,10 +808,15 @@ Pump ─tap─► PaneTap (never waits) ─bounded queue (256 KiB, 64 messages)�
 
 - The grid is a `char` per cell with the main and alternate screens and no
   scrollback: about 80 KiB at 50 x 200 with both screens allocated.
-- OSC 7501 reports go out at once. Of the reports in one chunk, the last
-  turn end (`done` or `error`) and the last report after it go out, in
-  output order, so a turn end followed by `idle` keeps both. OSC 9, OSC 777
-  and BEL in one chunk go out as one weak report.
+- OSC 7501 changes go out in output order, every one of them (ADR 0037):
+  at most eight wait to be read, and past that the first eight, a gap and
+  the latest state are kept. Changes the full queue held back across several
+  batches keep the same bound. OSC 9, OSC 777 and BEL in one chunk go out as
+  one weak report.
+- Dropped output marks the screen source stale. Only the screen read again
+  ends that mark, by a rule's match or by a whole redraw that matches none,
+  so a later OSC 7501 or hook report cannot open sending over a prompt the
+  lost output drew.
 - A named root OSC 7501 `blocked` report with `kind=question` and display
   text may include the optional Tauminus extension `tauminuskeys`. Its
   comma-separated entries pair one ASCII letter or digit with a base64 UTF-8
@@ -863,9 +869,9 @@ fact not confirmed by the vendor's documentation or registry is `Unknown`.
   needs more evidence, such as a registered entry point.
 - Recognition is kept apart from `AgentCli`, the launch adapters. A product
   reaches one only through its explicit `launch` mapping. Launch, install,
-  update, hooks and supervised mode are separate permits, and every product
-  records all five: a launchable product states each one, and a product
-  with no launch adapter has all five off. Permits are declarations checked
+  update and hooks are separate permits, and every product records all
+  four: a launchable product states each one, and a product with no launch
+  adapter has all four off. Permits are declarations checked
   by tests, not a runtime gate: nothing reads them at runtime. Tests hold
   the capability matrix and the launch adapter inside them, so turning one
   off fails those tests but stops nothing by itself, and #1040 must enforce
@@ -952,7 +958,7 @@ root, what a read means for the pane's run, and when to stop. Only local
 panes ever have `ForegroundWatch`: one the observer or the managed path
 claims drops it, and a local pane the observer does not claim keeps it (a
 stream with no probe root, such as a WSL shell, and every pane on a host
-whose probe is unsupported, macOS until #1052). Remote panes have neither.
+whose probe is unsupported). Remote panes have neither.
 
 ### Concurrency
 

@@ -118,20 +118,28 @@ impl Host {
     }
 
     fn helper(&self, args: &[&str]) -> String {
-        #[expect(clippy::disallowed_methods, reason = "a test on its own thread")]
-        let out = std::process::Command::new(&self.helper)
-            .args(args)
-            .output()
-            .unwrap();
-        String::from_utf8(out.stdout).unwrap()
+        ask(&self.helper, args)
     }
 
-    /// The lines of the list, without the one that names the folder.
     fn sessions(&self) -> String {
-        let list = self.helper(&["hold-list"]);
-        let lines = list.split_inclusive('\n');
-        lines.filter(|line| line.contains("\"id\"")).collect()
+        listed(&self.helper)
     }
+}
+
+fn ask(helper: &std::path::Path, args: &[&str]) -> String {
+    #[expect(clippy::disallowed_methods, reason = "a test on its own thread")]
+    let out = std::process::Command::new(helper)
+        .args(args)
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// The lines of the list, without the one that names the folder.
+fn listed(helper: &std::path::Path) -> String {
+    let list = ask(helper, &["hold-list"]);
+    let lines = list.split_inclusive('\n');
+    lines.filter(|line| line.contains("\"id\"")).collect()
 }
 
 impl Drop for Host {
@@ -1264,6 +1272,10 @@ fn a_session_is_not_lost_because_another_machine_does_not_know_it() {
             let id = HeldId::from_bytes(1_u128.to_be_bytes()).to_string();
             assert!(records.iter().any(|record| record.id == id));
             assert!(host.sessions().contains("running"));
+            if made {
+                // The end of the test clears only the home folder of `host`.
+                eventually("ending its own", || listed(&guard).is_empty()).await;
+            }
         }
         // On its own machine it is there again.
         let run = host.run();

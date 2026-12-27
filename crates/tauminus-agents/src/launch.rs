@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Launch plans (spec 9.1-R1, 9.1-R2, 27-R7, ADR 0037): the argv and the
-//! environment for one agent CLI. Normal applies the CLI policy. The table below describes mandatory safeguards.
+//! environment for one agent CLI. Normal applies the CLI's own policy.
 //!
 //! A plan is an argv, never a shell line: the runtime that starts it quotes
 //! each word for the host's OS, so no user text is read by a shell. The
@@ -11,18 +11,11 @@
 //!
 //! # What Tauminus passes
 //!
-//! At every start, before the user's arguments (27-R7):
+//! Before the user's arguments: `--session-id <uuid>` for a new Claude Code
+//! conversation, and the CLI's own flag for YOLO ([`yolo_args`]). Normal passes
+//! no approval setting.
 //!
-//! | Agent | Approval flags |
-//! |---|---|
-//! | Claude Code | `--permission-mode default`, and `--session-id <uuid>` for a new conversation |
-//! | Codex | Version-specific human approval and sandbox settings (ADR 0045) |
-//! | Gemini CLI | `--approval-mode default` |
-//! | `OpenCode` | none on the command line |
-//! | Custom | none |
-//!
-//! A user argument that would set one of these again, or turn approvals
-//! off, refuses the launch instead of guessing which value the CLI keeps.
+//! A user argument that would set an approval mode, or turn approvals off, refuses the launch instead of guessing which value the CLI keeps.
 //! Flags that approve tools ahead of time (`--allowedTools`) count as turning
 //! approvals off. The check is conservative: a word that looks like one of
 //! these flags is refused even where it is the value of another flag.
@@ -40,7 +33,7 @@
 
 use std::sync::Arc;
 
-use tauminus_app::ports::{AgentInventory, FoundAgent, HelperLocator, InventoryError, Located};
+use tauminus_app::ports::{AgentInventory, FoundAgent, InventoryError};
 use tauminus_domain::agent_launch::{AgentCli, AgentMode, LaunchToken, custom_executable};
 use tauminus_domain::agent_status::Source;
 use tauminus_domain::{HostRef, OsFamily};
@@ -49,9 +42,6 @@ use thiserror::Error;
 use crate::capability::capabilities;
 
 pub use tauminus_domain::agent_launch::{MAX_ARG_BYTES, MAX_ARGS};
-
-mod supervised_codex;
-pub use supervised_codex::plan_supervised_codex;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum LaunchError {
@@ -69,28 +59,6 @@ pub enum LaunchError {
     Nul,
     #[error("{flag} is set by Tauminus for {cli} and cannot be passed")]
     Reserved { cli: AgentCli, flag: String },
-    #[error(
-        "No verified mandatory approval policy for Codex {0}. Choose another agent or run the host check again after updating Codex."
-    )]
-    UnsupportedCodexApproval(String),
-    #[error(
-        "This Codex launch accepts interactive arguments such as --model and resume. To pass an option or subcommand as prompt text, put it after --."
-    )]
-    UnsupportedCodexArguments,
-    #[error("This host cannot enforce the required Codex safeguards.")]
-    NotPosixSupervisedCodex,
-    #[error(
-        "Supervised Codex requires a verified tauminus-guard. Check the helper in Host tools for a saved host, or choose another host or agent."
-    )]
-    SupervisedCodexHelper,
-    #[error(
-        "This copy of Tauminus has no verified native helper for the required Codex safeguards. Install a Tauminus release with the helper, or choose another host or agent."
-    )]
-    LocalSupervisedCodexHelper,
-    #[error(
-        "Supervised Codex requires an absolute executable path from the host check. Correct the path and run the host check again."
-    )]
-    BadCodexExecutable,
     #[error("YOLO is available only for agents on this computer.")]
     NoRevocableMode,
     #[error(
@@ -154,23 +122,6 @@ pub struct LaunchPlan {
     pub env: Vec<(&'static str, String)>,
     /// The strongest status source this launch has.
     pub status: Source,
-}
-
-/// Approval arguments this adapter supplies at launch when mandatory safeguards apply. An
-/// empty slice means that Tauminus passes no approval setting to this CLI.
-#[must_use]
-pub fn supervised_args(cli: AgentCli) -> &'static [&'static str] {
-    match cli {
-        AgentCli::ClaudeCode => &["--permission-mode", "default"],
-        AgentCli::Codex => &[
-            "--ask-for-approval",
-            "untrusted",
-            "--sandbox",
-            "workspace-write",
-        ],
-        AgentCli::GeminiCli => &["--approval-mode", "default"],
-        AgentCli::OpenCode | AgentCli::Custom => &[],
-    }
 }
 
 /// Approval arguments this adapter supplies at launch in YOLO mode
@@ -247,8 +198,7 @@ pub fn check_mode(host: &HostRef, cli: AgentCli, mode: AgentMode) -> Result<(), 
 }
 
 /// Builds a plan when the executable alone determines the launch arguments.
-/// Supervised Codex needs the version from inventory. Use [`Launcher::plan`]
-/// so the adapter can select and verify its approval policy.
+/// YOLO needs the version from inventory: use [`Launcher::plan`].
 ///
 /// # Errors
 /// [`LaunchError`] for arguments over the limits, with a NUL, or setting a
@@ -258,16 +208,12 @@ pub fn plan(executable: &str, request: &LaunchRequest) -> Result<LaunchPlan, Lau
     if request.mode == AgentMode::Yolo {
         return Err(LaunchError::UnverifiedElevation);
     }
-    if request.cli == AgentCli::Codex && request.mode == AgentMode::Required {
-        return Err(LaunchError::UnsupportedCodexApproval("unknown".into()));
-    }
     direct_plan(executable, request)
 }
 
 fn direct_plan(executable: &str, request: &LaunchRequest) -> Result<LaunchPlan, LaunchError> {
     let mode_args = match request.mode {
         AgentMode::Normal => &[][..],
-        AgentMode::Required => supervised_args(request.cli),
         AgentMode::Yolo => yolo_args(request.cli),
     };
     build_plan(executable, request, mode_args)
@@ -291,14 +237,12 @@ fn build_plan(
         return Err(LaunchError::BadExecutable);
     }
     let mut argv = vec![executable.to_owned()];
-    let mut status = capabilities(request.cli, Some(request.family)).status;
+    let status = capabilities(request.cli, Some(request.family)).status;
     argv.extend(mode_args.iter().copied().map(str::to_owned));
-    if request.cli == AgentCli::ClaudeCode {
-        if let Some(id) = &request.conversation {
-            argv.extend(["--session-id".into(), id.clone()]);
-        }
-        // No launch plans a status hook, so the CLI's own reports are the source.
-        status = Source::Osc7501;
+    if request.cli == AgentCli::ClaudeCode
+        && let Some(id) = &request.conversation
+    {
+        argv.extend(["--session-id".into(), id.clone()]);
     }
     argv.extend(request.args.iter().cloned());
     let mut env = vec![("TAUMINUS_AGENT", request.agent.to_string())];
@@ -511,7 +455,6 @@ pub enum Recheck {
 #[derive(Clone)]
 pub struct Launcher {
     inventory: Arc<dyn AgentInventory>,
-    helper: Option<Arc<dyn HelperLocator>>,
 }
 
 impl std::fmt::Debug for Launcher {
@@ -523,25 +466,13 @@ impl std::fmt::Debug for Launcher {
 impl Launcher {
     #[must_use]
     pub fn new(inventory: Arc<dyn AgentInventory>) -> Self {
-        Self {
-            inventory,
-            helper: None,
-        }
-    }
-
-    /// Use this host locator for releases that require the supervised Codex helper.
-    #[must_use]
-    pub fn with_helper(mut self, helper: Arc<dyn HelperLocator>) -> Self {
-        self.helper = Some(helper);
-        self
+        Self { inventory }
     }
 
     async fn plan_installed(
         &self,
-        host: &HostRef,
         found: &FoundAgent,
         request: &LaunchRequest,
-        refresh_helper: bool,
     ) -> Result<LaunchPlan, LaunchError> {
         if request.mode == AgentMode::Yolo
             && (!supports_yolo(request.cli, found)
@@ -549,44 +480,10 @@ impl Launcher {
         {
             return Err(LaunchError::UnverifiedElevation);
         }
-        if request.cli != AgentCli::Codex || request.mode != AgentMode::Required {
-            return direct_plan(&found.executable, request);
-        }
-        let version = found.version.as_deref().unwrap_or("unknown");
-        let parsed = semver::Version::parse(version)
-            .map_err(|_| LaunchError::UnsupportedCodexApproval("unknown".into()))?;
-        if parsed.major == 0
-            && parsed.minor < 149
-            && parsed.pre.is_empty()
-            && parsed.build.is_empty()
-        {
-            if !custom_executable(&found.executable, request.family) {
-                return Err(LaunchError::BadCodexExecutable);
-            }
-            return direct_plan(&found.executable, request);
-        }
-        let local = *host == HostRef::Local;
-        supervised_codex::check_supervised(found, request, local)?;
-        let locator = self
-            .helper
-            .as_ref()
-            .ok_or(LaunchError::SupervisedCodexHelper)?;
-        if refresh_helper {
-            // The previous launch reported an executable missing. Re-read the
-            // helper on the host, even if the locator still has a cached path.
-            locator.forget(host);
-        }
-        let Located::Verified(helper) = locator.locate(host).await else {
-            return Err(match host {
-                HostRef::Local => LaunchError::LocalSupervisedCodexHelper,
-                HostRef::Saved(_) => LaunchError::SupervisedCodexHelper,
-            });
-        };
-        supervised_codex::supervised_with_helper(found, request, &helper, local)
+        direct_plan(&found.executable, request)
     }
 
-    /// Plans from stored inventory and resolves the verified helper on the
-    /// host when its Codex release requires one.
+    /// Plans from stored inventory.
     ///
     /// # Errors
     /// [`LaunchError::NotInstalled`] when the agent is absent from the
@@ -607,14 +504,14 @@ impl Launcher {
             return plan(executable, request);
         }
         match self.inventory.find(host, request.cli).await? {
-            Some(found) => self.plan_installed(host, &found, request, false).await,
+            Some(found) => self.plan_installed(&found, request).await,
             None => Err(not_installed(request.cli, host_name)),
         }
     }
 
     /// After a launch of `request` failed with not found: checks that one
     /// agent on the host again, once, then plans the request again with what
-    /// it found. `tried` is the missing executable, either the CLI or the helper.
+    /// it found. `tried` is the missing executable.
     pub async fn recheck(
         &self,
         host: &HostRef,
@@ -631,7 +528,7 @@ impl Launcher {
                 if let Err(error) = check_mode(host, cli, request.mode) {
                     return Recheck::Refused { agent, error };
                 }
-                match self.plan_installed(host, &agent, request, true).await {
+                match self.plan_installed(&agent, request).await {
                     Ok(plan) => Recheck::Ready {
                         moved: agent.executable != tried
                             && plan.argv.first().is_none_or(|path| path != tried),

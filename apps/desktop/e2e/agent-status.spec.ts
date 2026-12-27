@@ -227,10 +227,10 @@ test("a phone notice opens only the current run and marks its result seen", asyn
     unseen: true,
   });
   const row = list.getByRole("button", { name: /found in terminal/u });
-  await expect(row).toHaveAccessibleName(/Done$/u);
+  await expect(row).toHaveAccessibleName(/Done\. Not opened yet$/u);
   await page.evaluate(() => window.tauminusFakeLifecycle!.openObservedNotice("o1", 1));
   await expect(agentsTab).toHaveAttribute("aria-current", "page");
-  await expect(row).toHaveAccessibleName(/Done$/u);
+  await expect(row).toHaveAccessibleName(/Done\. Not opened yet$/u);
   await page.evaluate(() => window.tauminusFakeLifecycle!.openObservedNotice("o2", 2));
   await expect(views.getByRole("button", { name: /^Terminal/u })).toHaveAttribute(
     "aria-current",

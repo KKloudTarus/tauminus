@@ -134,6 +134,37 @@ REMOVED = {
     "apps/desktop/src/features/complete/specs/tmux.json",
     "apps/desktop/src/ipc/fake-migration-notice.ts",
     "apps/desktop/src/ipc/migration-notice.ts",
+    # Supervised Codex, the worker receiver and the hook journal (#1169).
+    "crates/tauminus-agents/src/journal",
+    "crates/tauminus-agents/src/journal.rs",
+    "crates/tauminus-agents/src/launch/supervised_codex.rs",
+    "crates/tauminus-agents/src/launch/tests/codex.rs",
+    "crates/tauminus-agents/tests/codex-read-only-requirements.toml",
+    "crates/tauminus-agents/tests/codex_managed_policy.py",
+    "crates/tauminus-agents/tests/codex_policy.py",
+    "crates/tauminus-agents/tests/supervised_codex.py",
+    "crates/tauminus-agents/tests/supervised_codex_cli.rs",
+    "crates/tauminus-agents/tests/supervised_codex_consent.py",
+    "crates/tauminus-agents/tests/supervised_codex_requirements.toml",
+    "crates/tauminus-domain/src/agent_journal",
+    "crates/tauminus-domain/src/agent_journal.rs",
+    "crates/tauminus-domain/src/agent_orchestration",
+    "crates/tauminus-domain/src/agent_orchestration.rs",
+    "crates/tauminus-guard/src/codex",
+    "crates/tauminus-guard/src/codex.rs",
+    "crates/tauminus-guard/src/journal",
+    "crates/tauminus-guard/src/journal.rs",
+    "crates/tauminus-guard/src/run_receiver.rs",
+    "crates/tauminus-guard/src/status",
+    "crates/tauminus-guard/src/status.rs",
+    "crates/tauminus-guard/src/tail",
+    "crates/tauminus-guard/src/tail.rs",
+    "crates/tauminus-guard/tests/demo_m5",
+    "crates/tauminus-guard/tests/demo_m5.rs",
+    "crates/tauminus-guard/tests/fixtures/m5-agent.sh",
+    "crates/tauminus-guard/tests/run_requests.rs",
+    "fuzz/corpus/hook_journal",
+    "fuzz/fuzz_targets/hook_journal.rs",
 }
 
 # Historical settings and database migrations still read old documents.
@@ -143,16 +174,13 @@ IDENTIFIERS = re.compile(
     r"sftp_edit|edit_done|edits_status|tmux_open|tmux_pane_attach|"
     r"tmux_new_window|tmux_detach)\b"
 )
-# The app names neither program (#1159). trzsz has tmux in its wire format, and the
-# guard helper and supervised Codex tests still run in it.
+# The app names neither program (#1159). trzsz has tmux in its wire format.
 NAMES = re.compile(r"tmux|herdr", re.IGNORECASE)
 NAMES_ALLOWED = (
-    "crates/tauminus-agents/tests/supervised_codex",
     # Screen rules from herdr, whose licence asks that they say so.
     "crates/tauminus-agents/rules/",
     "crates/tauminus-agents/src/manifest",
     "crates/tauminus-domain/src/trzsz",
-    "crates/tauminus-guard/",
     "crates/tauminus-ssh/tests/trzsz_sshd.rs",
 )
 # The commands and types of the tmux and Herdr runtimes (#1079).

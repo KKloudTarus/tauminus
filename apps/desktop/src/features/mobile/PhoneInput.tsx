@@ -355,6 +355,7 @@ export function PhoneInput({
         <textarea
           id="phone-compose-text"
           ref={editor}
+          spellCheck={agent}
           placeholder={agent ? "Message the agent" : "Type a command"}
           value={text}
           {...draftEvents}
