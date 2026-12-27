@@ -16,6 +16,7 @@ import { agentKeyId, type FilesClient, type TransferView } from "@/ipc/index.ts"
 import type { Tab } from "@/features/workspace/workspace.ts";
 import { useTabActivity, TAB_ACTIVITY_LABEL } from "@/features/workspace/tab-activity.ts";
 import { reportedAttentionLabel } from "./agents-store.ts";
+import { AgentStatusIcon } from "./AgentStatusIcon.tsx";
 import {
   agentSessionName,
   labelsOf,
@@ -198,6 +199,7 @@ function NeedsInputPopover({ shell, opener }: { shell: Workbench; opener: HTMLEl
                       })}
                     </time>
                   )}
+                  <AgentStatusIcon status={{ kind: "row", row }} />
                 </button>
               </li>
             );
@@ -223,6 +225,7 @@ function NeedsInputPopover({ shell, opener }: { shell: Workbench; opener: HTMLEl
                     {statusLabel(run.row)} · found in terminal
                   </span>
                 </span>
+                <AgentStatusIcon status={{ kind: "observed", row: run.row }} />
               </button>
             </li>
           ))}

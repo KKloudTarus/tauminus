@@ -19,6 +19,7 @@ import { fakeVault } from "@/ipc/fake-vault.ts";
 import type { ObservedAgentView } from "@/ipc/observed-agents.ts";
 import { paneIds } from "@/features/workspace/layout.ts";
 import { HOME_TERMINAL } from "@/features/workspace/workspace.ts";
+import { ObservedAgentRow } from "./ObservedAgentRow.tsx";
 import { RUN_GONE } from "./run-activation.ts";
 
 let source: FakeObservedAgents;
@@ -526,4 +527,86 @@ it("leads its group with an unseen found run and marks it not opened yet, until 
   await expect.element(row).not.toHaveAccessibleName(/Not opened yet/);
   expect(weight()).toBe("500");
   expect(found()).toEqual([false, true]);
+});
+
+const plain = (shell: Workbench) =>
+  expect(
+    shell.tabs.openPlainAgent(
+      { cli: "codex", hostId: null, projectId: null, folder: null, executable: null, args: [] },
+      "Codex",
+      "This computer",
+    ).ok,
+  ).toBe(true);
+
+it("keeps the count in the open palette in step with observed runs", async () => {
+  const shell = await boot();
+  plain(shell);
+  shell.workspace.newTab(HOME_TERMINAL);
+  const [, found] = await sessions(shell, 2);
+  fakeAgents.report(fakeAgents.rows()[0]!.key, {
+    activity: "needsInput",
+    inputKind: "permission",
+  });
+  source.put(observed({ sessionId: found!, activity: "needsInput", inputKind: "permission" }));
+  shell.setPaletteOpen(true);
+  await page.getByRole("combobox", { name: "Search commands" }).fill("Needs input");
+  const option = page.getByRole("option", { name: /^Needs input/ });
+  await expect.poll(() => option.element().textContent).toBe("Needs input2 need attention");
+  source.put(observed({ sessionId: found!, activity: "working", revision: 2 }));
+  await expect.poll(() => option.element().textContent).toBe("Needs input1 needs attention");
+  source.put(observed({ sessionId: found!, activity: "needsInput", revision: 3 }));
+  await expect.poll(() => option.element().textContent).toBe("Needs input2 need attention");
+});
+
+/** The size and fill of each request's status mark in `within`. */
+const marks = (within: Element) =>
+  ["Needs input: permission", "Failed", "Needs input: question"].map((name) => {
+    const svg = within.querySelector(`[role="img"][aria-label="${name}"] svg`);
+    // Layout size: the popover may still be scaling in.
+    const box = svg && getComputedStyle(svg);
+    return box && [parseFloat(box.width), parseFloat(box.height), svg.getAttribute("fill")];
+  });
+
+it("marks the status of both sources in Needs input as the list does", async () => {
+  const shell = await boot();
+  plain(shell);
+  plain(shell);
+  shell.workspace.newTab(HOME_TERMINAL);
+  const [, , found] = await sessions(shell, 3);
+  const [asks, failed] = fakeAgents.rows().map((row) => row.key);
+  fakeAgents.report(asks!, { activity: "needsInput", inputKind: "permission" });
+  fakeAgents.report(failed!, { activity: "idle", result: "failed" });
+  source.put(observed({ sessionId: found!, activity: "needsInput", inputKind: "question" }));
+
+  const expected = [
+    [8, 8, "currentColor"],
+    [12, 12, "currentColor"],
+    [8, 8, "currentColor"],
+  ];
+  await expect.element(agents().getByRole("heading", { name: "Needs input (3)" })).toBeVisible();
+  expect(marks(agents().element())).toEqual(expected);
+  await page.getByRole("button", { name: "3 need attention" }).click();
+  const popover = page.getByRole("dialog", { name: "Needs input" });
+  await expect.element(popover).toBeVisible();
+  expect(marks(popover.element())).toEqual(expected);
+});
+
+it("shows the kind of a found run's request on a touch row", async () => {
+  const shell = await boot();
+  shell.workspace.newTab(HOME_TERMINAL);
+  const [found] = await sessions(shell, 1);
+  source.put(observed({ sessionId: found!, activity: "needsInput", inputKind: "permission" }));
+  await expect.element(observedRows()).toBeVisible();
+  await render(
+    <ul>
+      <ObservedAgentRow
+        run={shell.observedRuns.getSnapshot().runs[0]!}
+        rowId="touch"
+        shell={shell}
+        phone
+      />
+    </ul>,
+  );
+  const row = document.getElementById("touch")!;
+  await expect.element(page.elementLocator(row).getByText("permission")).toBeVisible();
 });

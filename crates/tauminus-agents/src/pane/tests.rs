@@ -846,7 +846,7 @@ fn screen_text_between_two_reports_of_a_batch_comes_between_them() {
         let mut out = Vec::new();
         for batch in batches {
             pane.status.output(batch);
-            let changes = pane.status.records().drain();
+            let changes = pane.status.records().drain_at();
             let times = (Instant::now(), AT);
             pane.screen
                 .take(batch, changes, times, Some(&rules), &mut out);
@@ -898,4 +898,73 @@ fn screen_text_between_two_reports_of_a_batch_comes_between_them() {
     assert_eq!((seen, left), (vec!["Idle".into(), "busy".into()], None));
     let (seen, _) = read(&[join(&[&idle, &ask, &working])]);
     assert_eq!(seen, ["ask", "Idle", "Working"]);
+}
+
+/// The outcome does not depend on how the output is cut into batches, with the
+/// screen rules run between them whenever they could be.
+#[test]
+fn the_same_output_gives_the_same_state_however_it_is_cut() {
+    use tauminus_domain::agent_status::{Activity, AgentState};
+
+    let rules = crate::rules::RuleBook::built_in()
+        .rules_for(&tauminus_domain::HostRef::Local, "claude-code")
+        .unwrap();
+    let report = |state: &str| format!("\x1b]7501;app=claude-code:state={state}\x07");
+    let (idle, clear, working) = (report("idle"), report("clear"), report("working"));
+    let busy = "\r\nesc to interrupt".to_owned();
+    let gone = "\r\x1b[K".to_owned();
+    // What `batches` leave.
+    let read = |batches: &[&[u8]]| {
+        let mut pane = pane_of(size(40, 10), "claude-code");
+        let mut state = AgentState::launched(AT);
+        for batch in batches {
+            let mut out = Vec::new();
+            pane.status.output(batch);
+            let changes = pane.status.records().drain_at();
+            let times = (Instant::now(), AT);
+            pane.screen
+                .take(batch, changes, times, Some(&rules), &mut out);
+            out.extend(pane.screen.evaluate(times.0, AT, Some(&rules)));
+            for signal in out {
+                let PaneSignal::Evidence { evidence, .. } = signal else {
+                    panic!("{signal:?}");
+                };
+                state = state.apply(evidence);
+            }
+        }
+        (state.activity(), state.result(), state.result_serial())
+    };
+    for (parts, want) in [
+        // Claude Code's `clear` and `idle` after the hint.
+        (
+            vec![&idle, &busy, &clear, &idle],
+            Some((Activity::Idle, None, 0)),
+        ),
+        (vec![&idle, &busy, &idle, &clear, &idle], None),
+        (vec![&busy, &idle, &clear, &idle], None),
+        (vec![&idle, &idle, &busy, &clear, &idle], None),
+        (vec![&idle, &busy, &gone, &working, &clear, &idle], None),
+        (vec![&working, &busy, &idle, &gone, &clear], None),
+    ] {
+        let bytes: Vec<u8> = parts.iter().flat_map(|part| part.bytes()).collect();
+        let whole = read(&[&bytes]);
+        if let Some(want) = want {
+            assert_eq!(whole, want);
+        }
+        // Each batch ends where a report does.
+        let mut at_reports = Vec::new();
+        let mut start = 0;
+        for (end, &byte) in bytes.iter().enumerate() {
+            if byte == 7 {
+                at_reports.push(&bytes[start..=end]);
+                start = end + 1;
+            }
+        }
+        if start < bytes.len() {
+            at_reports.push(&bytes[start..]);
+        }
+        let every_byte: Vec<&[u8]> = bytes.chunks(1).collect();
+        assert_eq!(read(&at_reports), whole, "cut at each report: {parts:?}");
+        assert_eq!(read(&every_byte), whole, "cut at every byte: {parts:?}");
+    }
 }

@@ -1715,15 +1715,25 @@ impl Close {
             follower.ended(end.lost);
         }
         // Taken out first: `end` may take a while to write its last lines.
-        let taps = {
+        // An agent's tap set after the pump stopped had nobody to hand it the
+        // changes the records hold; with no batch to come, it hears them here.
+        let (taps, pending) = {
             let mut taps = lock(&pump.control.tap.0);
             taps.ended = true;
-            [
+            let pending = taps
+                .agent
+                .clone()
+                .filter(|_| pump.control.status.records().has_pending());
+            let all = [
                 taps.recording.take(),
                 taps.agent.take(),
                 taps.outputs.take(),
-            ]
+            ];
+            (all, pending)
         };
+        if let Some(agent) = pending {
+            agent.reported();
+        }
         for tap in taps.into_iter().flatten() {
             tap.end();
         }
@@ -2111,6 +2121,14 @@ impl Pump {
         if let Some(observed) = &self.control.observed {
             observed.repaint(&paint);
         }
+        // The taps hear the picture as it comes; its end below, once the
+        // records took its reports.
+        if !matches!(paint, Repaint::End { .. }) {
+            let taps = lock(&self.control.tap.0).all();
+            for tap in taps.into_iter().flatten() {
+                tap.repaint(&paint);
+            }
+        }
         match paint {
             Repaint::Start { fresh } => {
                 self.flush();
@@ -2138,15 +2156,18 @@ impl Pump {
                 self.redrawn();
                 // A registering agent either finds the changes pending or
                 // is in this snapshot. Call the taps outside both locks.
-                let notified = {
+                let (taps, notified) = {
                     let taps = lock(&self.control.tap.0);
-                    self.control.status.repaint_end().then(|| taps.all())
+                    (taps.all(), self.control.status.repaint_end())
                 };
-                if let Some(taps) = notified {
-                    if let Some(observed) = &self.control.observed {
-                        observed.reported();
-                    }
-                    for tap in taps.into_iter().flatten() {
+                if notified && let Some(observed) = &self.control.observed {
+                    observed.reported();
+                }
+                // The picture's end first: a screen model reads the picture
+                // before the reports it brought count.
+                for tap in taps.into_iter().flatten() {
+                    tap.repaint(&Repaint::End { same });
+                    if notified {
                         tap.reported();
                     }
                 }

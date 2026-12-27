@@ -131,7 +131,7 @@ use tauminus_domain::agent_status::{
     Activity, AgentState, Evidence, InputKind, ScreenReport, Source, Stamp, TurnResult,
     result_unseen,
 };
-use tauminus_domain::osc_status::{StatusReport, StatusState};
+use tauminus_domain::osc_status::{AgentQuestion, StatusReport, StatusState};
 use tauminus_domain::{HostRef, SessionId};
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
@@ -249,6 +249,9 @@ pub struct Observation {
     pub status: RunStatus,
     /// The result serial this device last showed.
     pub seen_serial: u64,
+    /// Counts the requests the run reported, so two of one kind read apart.
+    /// No view carries it.
+    pub request: u64,
     pub revision: u64,
 }
 
@@ -454,6 +457,10 @@ struct Run {
     /// The status machine its activity evidence went through; `None` until
     /// the first report.
     state: Option<AgentState>,
+    /// See [`Observation::request`].
+    request: u64,
+    /// Stands for the last question asked; the feed keeps no text of it.
+    question: Option<AgentQuestion>,
 }
 
 impl ObservationHub {
@@ -730,6 +737,8 @@ impl Batch<'_> {
                     status,
                     seen: 0,
                     state: None,
+                    request: 0,
+                    question: None,
                 });
                 state.runs.insert(id, session);
                 id
@@ -804,14 +813,28 @@ impl Batch<'_> {
         {
             return Err(Rejected::Unbound);
         }
-        let next = run
-            .state
-            .map_or_else(
-                || AgentState::discovered(stamp.at),
-                AgentState::forget_screen,
-            )
-            .apply(Evidence::Osc7501(stamp, report.state));
-        Ok(settle(run, next, None, &mut self.touched))
+        let last = run.state.map_or_else(
+            || AgentState::discovered(stamp.at),
+            AgentState::forget_screen,
+        );
+        let next = last.apply(Evidence::Osc7501(stamp, report.state));
+        let taken = next.confirmation_revision() != last.confirmation_revision();
+        let new_question = report
+            .question
+            .as_ref()
+            .filter(|&question| taken && run.question.as_ref() != Some(question));
+        let asked = taken
+            && next.activity().needs_input()
+            && (new_question.is_some()
+                || !run.status.activity.needs_input()
+                || run.status.input_kind != next.input_kind());
+        if new_question.is_some() {
+            run.question.clone_from(&report.question);
+        }
+        if asked {
+            run.request += 1;
+        }
+        Ok(settle(run, next, None, asked, &mut self.touched))
     }
 
     /// Applies what the screen rules read of the pane's run (ADR 0051):
@@ -840,7 +863,7 @@ impl Batch<'_> {
             .state
             .unwrap_or_else(|| AgentState::discovered(stamp.at))
             .apply(Evidence::Screen(stamp, report));
-        Ok(settle(run, next, rule, &mut self.touched))
+        Ok(settle(run, next, rule, false, &mut self.touched))
     }
 
     /// This device showed the result numbered `serial` of run `id`. Only the
@@ -1098,11 +1121,12 @@ fn current<'a>(
 }
 
 /// Takes what the run's status machine says after new evidence. Returns
-/// whether the row changed.
+/// whether the row changed, as it does when the run `asked` again.
 fn settle(
     run: &mut Run,
     next: AgentState,
     rule: Option<RuleRef>,
+    asked: bool,
     touched: &mut BTreeSet<ObservationId>,
 ) -> bool {
     run.state = Some(next);
@@ -1115,7 +1139,7 @@ fn settle(
         rule: rule.filter(|_| next.source() == Some(Source::Screen)),
         ..run.status.clone()
     };
-    if status == run.status {
+    if status == run.status && !asked {
         return false;
     }
     run.status = status;
@@ -1153,6 +1177,7 @@ fn publish(
                         && old.generation == pane.generation
                         && old.status == run.status
                         && old.seen_serial == run.seen
+                        && old.request == run.request
                 });
                 if !unchanged {
                     upserts.push(Observation {
@@ -1161,6 +1186,7 @@ fn publish(
                         generation: pane.generation,
                         status: run.status.clone(),
                         seen_serial: run.seen,
+                        request: run.request,
                         revision: old.map_or(1, |old| old.revision + 1),
                     });
                 }

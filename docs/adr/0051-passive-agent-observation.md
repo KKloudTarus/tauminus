@@ -368,16 +368,21 @@ runs below a `pwsh -s` host. `Start-ThreadJob` has no such host, so an agent
 in one reads as in front and can get the badge.
 
 The observer reads only after evidence: an attach, a reconnect, an accepted
-submit, an OSC 133 boundary or a fresh interactive mode change, within a
-bounded window (the epic proposes probes at 150, 550, 1300 and 2000 ms).
+submit, an OSC 133 boundary, a fresh interactive mode change or a change in
+the pane's OSC 7501 records, within a bounded window (the epic proposes
+probes at 150, 550, 1300 and 2000 ms).
 It never polls an idle prompt. A CLI that starts silently after the window,
 with no new evidence, is missed until the next interaction in that pane.
 The scripts in `foreground-traces.ts` allow for this: each start appears
 within 2 s of its evidence and must show within 3 s.
 
 A row also needs the run's own interactive evidence: a mode the program
-turns on after the submit. A CLI that opens with a plain line prompt, as a
-first-run question or a sign-in start, turns on none. The observer lab met
+turns on after the submit, or an OSC 7501 record naming the product a read
+found. Such a report, as a CLI sends with its trust question, starts the
+check and is the evidence before any mode changes; the process must be
+confirmed all the same. A CLI that opens with a plain line prompt and
+reports nothing, as a first-run question or a sign-in start, gives neither.
+The observer lab met
 this on Windows with Hermes, Goose, Cline, Amp, Cursor CLI and Kiro CLI on
 a machine where they were not set up (`docs/testing/agents/`). Such a run,
 confirmed by two reads, gets the product's badge (#1145): the tab shows
@@ -507,7 +512,13 @@ read that finds nothing in front drops the reports that came before it was
 issued and keeps the later ones: a new CLI keeps what it said while the read
 was out, and a report a command printed, in a shell without marks, does not
 become the state of a CLI started afterwards.
-Once a run is bound, another product's reports are dropped; `status_report`
+While a run is bound, another product's reports do not reach its records.
+They wait aside, and so does a holder's picture, which may be of a program
+that took the run's place: one program's records at the most. A read issued
+after them that finds the run still in front drops them, as the end of the
+command does. Once the run's process is gone they become the pane's records
+and wait for a process of that product to be confirmed, so a successor that
+asked once shows Needs input without asking again. `status_report`
 also refuses a change under a generation the pane has left, for another
 process or naming another product or none (`Unbound`), except the release
 (`state=clear` with no `app`), which Codex 0.180.0 sends when it exits: a

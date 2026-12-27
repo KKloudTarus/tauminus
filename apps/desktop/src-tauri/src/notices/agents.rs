@@ -250,13 +250,18 @@ impl Watcher {
                     !matches!(notice, Notice::Completed | Notice::Failed) || row.unseen
                 });
                 let current = Observation::from(row.as_ref());
+                // Not recorded, and a held notice keeps its deadline: delivery
+                // reads the row again.
+                if current.stale {
+                    return;
+                }
                 let last = self.known.insert(row.key.clone(), current.clone());
                 let finished = last
                     .as_ref()
                     .map_or(current.serial != 0, |l| l.serial != current.serial);
                 let notice = NoticeKey::Managed(row.key.clone());
                 let mut s = notices.lock();
-                if current.stale || (finished && kind.is_none()) {
+                if finished && kind.is_none() {
                     s.gate.seen(&notice);
                     return;
                 }
@@ -295,6 +300,7 @@ struct Found {
     activity: Activity,
     serial: u64,
     input: Option<InputKind>,
+    request: u64,
     stale: bool,
 }
 
@@ -305,6 +311,7 @@ impl From<&ObservedRun> for Found {
             activity: settled(row.status.activity),
             serial: row.status.result_serial,
             input: row.status.input_kind,
+            request: row.request,
             stale: row.status.stale,
         }
     }
@@ -389,21 +396,21 @@ impl ObservedWatcher {
     ) {
         let notices = app.state::<AgentNotices>();
         let current = Found::from(row);
-        let notice = NoticeKey::Observed(row.session);
-        let mut s = notices.lock();
         // Not recorded: what a stale run says is told once it is current again.
+        // A held notice keeps its deadline: delivery reads the run again.
         if current.stale {
-            s.gate.seen(&notice);
             return;
         }
+        let notice = NoticeKey::Observed(row.session);
+        let mut s = notices.lock();
         let last = self.known.insert(row.id, current);
         if let Some(old) = last.filter(|old| old.session != row.session) {
             s.gate.remove(&NoticeKey::Observed(old.session));
         }
         // A run can be found with a result: it starts at what the CLI said.
         let finished = last.map_or(current.serial != 0, |l| l.serial != current.serial);
-        let asks = current.activity.needs_input()
-            && last.is_none_or(|l| l.activity != current.activity || l.input != current.input);
+        let asks =
+            current.activity.needs_input() && last.is_none_or(|l| l.request != current.request);
         let kind = if asks {
             Some(Notice::NeedsInput)
         } else if finished && !current.activity.is_working() {
@@ -1342,6 +1349,193 @@ pub(crate) mod tests {
                 .batch(|b| b.mark_fresh(SessionId::new(1), generation, identity(1)))
                 .unwrap();
             assert_eq!(desk.after(1).await, [(desk.run(id), Notice::NeedsInput)]);
+        });
+    }
+
+    /// What happens to a Done while its status is stale.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Meanwhile {
+        Recovered,
+        StillStale,
+        Viewed,
+        Replaced,
+        WorkingAgain,
+    }
+
+    const MEANWHILE: [Meanwhile; 5] = [
+        Meanwhile::Recovered,
+        Meanwhile::StillStale,
+        Meanwhile::Viewed,
+        Meanwhile::Replaced,
+        Meanwhile::WorkingAgain,
+    ];
+
+    #[test]
+    fn a_held_done_of_a_managed_agent_is_checked_again_after_a_screen_gap() {
+        let (mut desk, runtime) = desk("notice-managed-gap-done");
+        let cases: Vec<_> = [StatusState::Done, StatusState::Idle]
+            .into_iter()
+            .flat_map(|end| MEANWHILE.map(|case| (end, case, quiet_agent(&desk))))
+            .collect();
+        runtime.block_on(async {
+            for (end, case, agent) in &cases {
+                let sessions = Arc::clone(&desk.app.state::<AgentsState>().sessions);
+                let screen = |signal| sessions.pane(agent.session, &signal).unwrap();
+                desk.say(agent, 1, StatusState::Working);
+                desk.pump().await;
+                desk.say(agent, 2, *end);
+                assert_eq!(desk.after(500).await, []);
+                screen(PaneSignal::Gap);
+                assert_eq!(desk.after(250).await, []);
+                match case {
+                    Meanwhile::Recovered | Meanwhile::StillStale => {}
+                    Meanwhile::Viewed => crate::agents::agent_seen(
+                        desk.app.state(),
+                        desk.app.state(),
+                        AgentKeyView::from(&agent.key),
+                        None,
+                        Some("1".into()),
+                    )
+                    .unwrap(),
+                    Meanwhile::Replaced => sessions.remove(&agent.key).unwrap(),
+                    Meanwhile::WorkingAgain => desk.say(agent, 3, StatusState::Working),
+                }
+                if !matches!(case, Meanwhile::StillStale | Meanwhile::Replaced) {
+                    screen(PaneSignal::Redrawn);
+                }
+                assert_eq!(desk.after(749).await, [], "{end:?} {case:?}");
+                let done = (*case == Meanwhile::Recovered)
+                    .then(|| (agent_target(agent), Notice::Completed));
+                assert_eq!(
+                    desk.after(2).await,
+                    Vec::from_iter(done),
+                    "{end:?} {case:?}"
+                );
+                assert_eq!(desk.after(10_000).await, [], "{end:?} {case:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_held_done_of_an_observed_run_is_checked_again_after_it_was_stale() {
+        let (mut desk, runtime) = desk("notice-observed-stale-done");
+        let cases = [StatusState::Done, StatusState::Idle]
+            .into_iter()
+            .flat_map(|end| MEANWHILE.map(|case| (end, case)));
+        runtime.block_on(async {
+            for (session, (end, case)) in (1..).zip(cases) {
+                let (id, generation) = desk.find(session);
+                let pid = u32::try_from(session).unwrap();
+                desk.run_says(session, generation, 1, StatusState::Working);
+                desk.pump().await;
+                desk.run_says(session, generation, 2, end);
+                assert_eq!(desk.after(500).await, []);
+                desk.producer.stale(session, generation).unwrap();
+                assert_eq!(desk.after(250).await, []);
+                match case {
+                    Meanwhile::Recovered | Meanwhile::StillStale => {}
+                    Meanwhile::Viewed => crate::observed_agents::observed_agent_seen(
+                        desk.app.state(),
+                        desk.app.state(),
+                        crate::observed_agents::observation_id(id),
+                        "1".into(),
+                    )
+                    .unwrap(),
+                    Meanwhile::Replaced => {
+                        let next = desk.producer.exited(session, generation, pid).unwrap();
+                        desk.producer.found(session, next, "codex", pid).unwrap();
+                    }
+                    Meanwhile::WorkingAgain => {
+                        desk.run_says(session, generation, 3, StatusState::Working);
+                    }
+                }
+                if !matches!(case, Meanwhile::StillStale | Meanwhile::Replaced) {
+                    desk.producer
+                        .hub
+                        .batch(|b| {
+                            b.mark_fresh(SessionId::new(session.into()), generation, identity(pid))
+                        })
+                        .unwrap();
+                }
+                assert_eq!(desk.after(749).await, [], "{end:?} {case:?}");
+                let done =
+                    (case == Meanwhile::Recovered).then(|| (desk.run(id), Notice::Completed));
+                assert_eq!(
+                    desk.after(2).await,
+                    Vec::from_iter(done),
+                    "{end:?} {case:?}"
+                );
+                assert_eq!(desk.after(10_000).await, [], "{end:?} {case:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_report_made_during_a_screen_gap_is_delivered_once_after_the_redraw() {
+        let (mut desk, runtime) = desk("notice-managed-gap-report");
+        let cases = [
+            (
+                StatusState::Blocked(Some(InputKind::Permission)),
+                Notice::NeedsInput,
+            ),
+            (StatusState::Error, Notice::Failed),
+            (StatusState::Done, Notice::Completed),
+        ]
+        .map(|(end, kind)| (end, kind, quiet_agent(&desk)));
+        runtime.block_on(async {
+            for (end, kind, agent) in &cases {
+                let sessions = Arc::clone(&desk.app.state::<AgentsState>().sessions);
+                let screen = |signal| sessions.pane(agent.session, &signal).unwrap();
+                desk.say(agent, 1, StatusState::Working);
+                desk.pump().await;
+                screen(PaneSignal::Gap);
+                desk.say(agent, 2, *end);
+                assert_eq!(desk.after(2_000).await, [], "{end:?} while stale");
+                screen(PaneSignal::Redrawn);
+                if *kind == Notice::Completed {
+                    assert_eq!(desk.after(1_499).await, [], "{end:?} waits");
+                }
+                assert_eq!(
+                    desk.after(2).await,
+                    [(agent_target(agent), *kind)],
+                    "{end:?}"
+                );
+                desk.pump().await;
+                screen(PaneSignal::Gap);
+                desk.pump().await;
+                screen(PaneSignal::Redrawn);
+                assert_eq!(desk.after(10_000).await, [], "{end:?} redrawn again");
+            }
+        });
+    }
+
+    #[test]
+    fn a_new_question_of_an_observed_run_is_told_and_a_repeat_is_not() {
+        use tauminus_domain::osc_status::AgentQuestion;
+
+        let (mut desk, runtime) = desk("notice-observed-questions");
+        runtime.block_on(async {
+            let (id, generation) = desk.find(1);
+            for (seq, text, told) in [
+                (1, "First?", true),
+                (2, "First?", false),
+                (3, "Second?", true),
+            ] {
+                let report = StatusReport {
+                    state: StatusState::Blocked(Some(InputKind::Question)),
+                    question: Some(AgentQuestion {
+                        text: text.into(),
+                        keys: vec![],
+                    }),
+                    app: Some("codex".to_owned()),
+                    id: None,
+                };
+                desk.producer
+                    .status_report(1, generation, 1, &report, seq)
+                    .unwrap();
+                let told = told.then(|| (desk.run(id), Notice::NeedsInput));
+                assert_eq!(desk.after(6_000).await, Vec::from_iter(told), "{seq}");
+            }
         });
     }
 

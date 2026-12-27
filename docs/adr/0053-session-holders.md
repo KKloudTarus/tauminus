@@ -190,10 +190,19 @@ scope of the service manager would end when the user signs out.
 The holder is the same program with the same files, in
 `%USERPROFILE%\.tauminus\hold`, with no folder for the machine. What differs:
 
-- The terminal is a pseudoconsole of the system's console host, as the app's
-  own terminals are. The holder makes it without asking the terminal where the
-  cursor is, since its screen starts empty, so a program starts with nobody
+- The terminal is a pseudoconsole of the console host the app ships, as the
+  app's own terminals are (#1181). The system's drops the terminal's answer to
+  the OSC 7501 status query, so an agent that asks first, as Claude Code does,
+  would report nothing. The holder makes it without asking the terminal where
+  the cursor is, since its screen starts empty, so a program starts with nobody
   there.
+- The holder loads `conpty.dll` only from beside its own program, by that
+  absolute path, and only if it and `OpenConsole.exe` there have their pinned
+  SHA-256, by the check the app makes of its own copy. No search path and no
+  environment variable names a library. It opens both before it says that it is
+  ready and holds them until it ends: the terminal is made only when an app
+  attaches, maybe long after. Without both files, or with a changed one, the
+  holder uses the system's console host.
 - The holder starts without a console and, where the app's job allows it,
   outside that job, and runs from its start: if the launcher ends at once, no
   holder is left suspended. It inherits only the standard input that brings
@@ -238,12 +247,18 @@ The holder is the same program with the same files, in
   The holders run from a copy of the helper in the app's local data folder, one
   folder for each build, which the app keeps open while it runs. An update can
   then replace the app's own files while the holders of the release before go on.
+  `conpty.dll` and `OpenConsole.exe` are copied beside it from the app's
+  resources, checked and kept open the same way. A release with other files has
+  another helper, since the helper holds their pins, so it gets a folder of its
+  own. If they cannot be copied, the app's log says so once and the holders run
+  in the system's console host.
   A junction above that folder is followed. The folder and the build's own
   folder in it must be no link, and every folder from the drive down stays
-  where it is until the copy is pinned, so nothing is written elsewhere. Of
-  the other builds' folders only the helper and a partial copy, named
-  `.tauminus-guard-<random>.partial`, are removed, and a folder with anything
-  else in it stays.
+  where it is until the copy is pinned, so nothing is written elsewhere. When
+  a newer build first starts a terminal, of the other builds' folders only the
+  helper, the two console host files and a partial copy, named
+  `.tauminus-guard-<random>.partial`, are removed. A file that a holder holds
+  stays, and so does a folder with anything else in it.
 - A launch is text. A program, argument, folder or environment that is not valid
   Unicode gets an ordinary terminal. The app sends the program as its own
   terminal finds it, as a whole path, since a name such as `C:tool.exe` or a
@@ -360,9 +375,9 @@ the system libraries it shares with every other process.
 
 | Process | Private bytes | Working set |
 |---|---|---|
-| Holder | 2.28 MiB | 9.94 MiB |
-| Its console host (`conhost.exe`) | 1.39 MiB | 8.72 MiB |
-| Together | 3.67 MiB | 18.66 MiB |
+| Holder | 1.84 MiB | 7.12 MiB |
+| Its console host (the shipped `OpenConsole.exe`) | 1.99 MiB | 9.38 MiB |
+| Together | 3.83 MiB | 16.50 MiB |
 
 Windows 10 was not measured.
 

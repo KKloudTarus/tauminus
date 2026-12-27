@@ -173,14 +173,14 @@ pub struct AgentRow {
     pub order: String,
 }
 
-/// The last published input request and result for a session. Attention belongs
+/// The last request and result published while current. Attention belongs
 /// to a row change; a snapshot supplies current state without replaying it.
 #[derive(Debug, PartialEq, Eq)]
 struct AttentionObservation {
     activity: tauminus_domain::agent_status::Activity,
     serial: u64,
-    input: Option<tauminus_domain::agent_status::InputKind>,
-    question: Option<(HostTime, tauminus_domain::osc_status::AgentQuestion)>,
+    /// [`Record::request`]; no row carries it.
+    request: u64,
 }
 
 impl From<&AgentRow> for AttentionObservation {
@@ -188,8 +188,7 @@ impl From<&AgentRow> for AttentionObservation {
         Self {
             activity: row.state.activity(),
             serial: row.state.result_serial(),
-            input: row.state.input_kind(),
-            question: row.question.clone(),
+            request: 0,
         }
     }
 }
@@ -199,13 +198,7 @@ impl AttentionObservation {
         if row.state.is_stale() {
             return None;
         }
-        if self.activity.needs_input()
-            && previous.is_none_or(|old| {
-                old.activity != self.activity
-                    || old.input != self.input
-                    || old.question != self.question
-            })
-        {
+        if self.activity.needs_input() && previous.is_none_or(|old| old.request != self.request) {
             return Some(Notice::NeedsInput);
         }
         if self.activity.is_working() || self.serial == previous.map_or(0, |old| old.serial) {
@@ -423,6 +416,8 @@ struct Record {
     // transitions invalidate it even when another question has the same kind.
     question: Option<(u64, HostTime, tauminus_domain::osc_status::AgentQuestion)>,
     answered_revision: Option<u64>,
+    /// Counts the requests reported. A gap or a redraw makes none.
+    request: u64,
     report_after_cancel: bool,
     cancel_report: u32,
     /// The record's place in the start order (see `order_of`), set once when it
@@ -546,9 +541,16 @@ impl Book {
     fn publish_row(&mut self, key: &SessionKey, changes: &broadcast::Sender<AgentChange>) {
         if let Some(record) = self.records.get(key) {
             let row = Self::row(key, record);
-            let current = AttentionObservation::from(&row);
+            let current = AttentionObservation {
+                request: record.request,
+                ..AttentionObservation::from(&row)
+            };
             let edge = current.edge(self.attention.get(key), &row);
-            self.attention.insert(key.clone(), current);
+            // A stale row is told nothing, so the next fresh one is compared
+            // with what was said before it.
+            if !row.state.is_stale() {
+                self.attention.insert(key.clone(), current);
+            }
             let _ = changes.send(AgentChange::Row(Box::new(row), edge));
         }
     }
@@ -724,6 +726,7 @@ impl AgentSessions {
             {
                 record.question = None;
             }
+            let mut new_question = false;
             if state.confirmation_revision() != record.state.confirmation_revision()
                 && state.source() == Some(Source::Osc7501)
             {
@@ -738,12 +741,20 @@ impl AgentSessions {
                 };
                 let previous = record.question.as_ref().map(|(_, _, question)| question);
                 if previous != question {
+                    new_question = question.is_some();
                     if state.prompt_revision() == record.state.prompt_revision() {
                         state = state.question_changed();
                     }
                     record.question = question
                         .map(|q| (state.prompt_revision(), state.confirmed_at(), q.clone()));
                 }
+            }
+            if state.activity().needs_input()
+                && (new_question
+                    || !record.state.activity().needs_input()
+                    || state.input_kind() != record.state.input_kind())
+            {
+                record.request += 1;
             }
             record.accept_evidence(state);
         }
@@ -817,6 +828,7 @@ impl AgentSessions {
             seen_serial: [0; 2],
             question: None,
             answered_revision: None,
+            request: 0,
             report_after_cancel: false,
             cancel_report: 0,
             order: order_of(at, book.made),

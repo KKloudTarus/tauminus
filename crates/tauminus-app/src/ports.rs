@@ -2112,6 +2112,11 @@ pub trait OutputTap: Send + Sync + 'static {
     /// A holder drew the screen anew, past the taps. Called on the pump: it
     /// must never wait.
     fn repainted(&self) {}
+    /// A picture of a screen the app did not have, every part from `Start`
+    /// to `End` in order. `End` comes once the records took the picture's
+    /// reports and before [`Self::reported`] says so. Called by the pump. It
+    /// must never wait.
+    fn repaint(&self, _paint: &Repaint) {}
     /// The session ended, or the tap was taken off.
     fn end(&self);
 }
