@@ -4998,7 +4998,7 @@ async fn a_tap_that_comes_after_a_repaint_hears_it_once() {
 
 /// Registers an agent's tap as its stream ends, once the pump has stopped.
 struct TapsAtTheEnd {
-    manager: std::sync::Weak<SessionManager>,
+    manager: Weak<SessionManager>,
     id: Mutex<Option<SessionId>>,
     tap: Arc<StatusTap>,
     set: Mutex<Option<bool>>,
