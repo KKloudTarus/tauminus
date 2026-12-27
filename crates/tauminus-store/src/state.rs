@@ -150,7 +150,7 @@ impl SqliteStateStore {
     /// # Errors
     /// As [`open`](Self::open).
     pub fn open_at(dir: &Path, now_secs: u64) -> Result<StateOpened, StateError> {
-        Self::open_with(dir, now_secs, false)
+        Self::open_with(dir, now_secs, false, None)
     }
 
     /// Starts empty on the user's choice after a refusal: quarantines the
@@ -160,25 +160,34 @@ impl SqliteStateStore {
     /// As [`open`](Self::open), or [`StateError::Unavailable`] when the
     /// workspace can be opened again and should be used after a restart.
     pub fn start_empty(dir: &Path, now_secs: u64) -> Result<StateOpened, StateError> {
-        Self::open_with(dir, now_secs, true)
+        Self::open_with(dir, now_secs, true, None)
     }
 
-    fn open_with(dir: &Path, now_secs: u64, reset: bool) -> Result<StateOpened, StateError> {
+    /// Starts empty only for the refusal the user was shown. A changed
+    /// condition requires restarting to review it and make a fresh choice.
+    /// An existing, valid recovery record can still resume a partial reset.
+    ///
+    /// # Errors
+    /// As [`start_empty`](Self::start_empty), or [`StateError::Unavailable`]
+    /// when the current refusal differs from `expected`.
+    pub fn start_empty_after(
+        dir: &Path,
+        now_secs: u64,
+        expected: &StateError,
+    ) -> Result<StateOpened, StateError> {
+        Self::open_with(dir, now_secs, true, Some(expected))
+    }
+
+    fn open_with(
+        dir: &Path,
+        now_secs: u64,
+        reset: bool,
+        expected: Option<&StateError>,
+    ) -> Result<StateOpened, StateError> {
         create_dir_private(dir)?;
         let lock = lock(dir)?;
         files::check_regular(dir)?;
-        // Starting empty can clear malformed or oversized records. A
-        // temporary read failure says nothing about their contents and
-        // must not authorize replacing the workspace.
-        let mut earlier: Vec<String> = Vec::new();
-        let mut record = match files::read_record(dir) {
-            Ok(record) => record,
-            Err(StateError::Quarantine(_) | StateError::TooLarge { .. }) if reset => {
-                earlier.push(files::archive_record(dir, now_secs)?);
-                None
-            }
-            Err(error) => return Err(error),
-        };
+        let (mut record, mut earlier) = prepare_record(dir, now_secs, reset, expected)?;
         if record
             .as_ref()
             .is_some_and(|record| record.phase == Phase::Renaming)
@@ -187,7 +196,7 @@ impl SqliteStateStore {
             // blocked. Recheck an existing phase-1 record before any move,
             // on normal startup as well as an explicit reset. A record just
             // created by this call still carries the user's fresh choice.
-            recheck_phase_one(dir)?;
+            recheck_phase_one(dir, reset)?;
         }
         let mut fresh_made = false;
         let mut resumed = false;
@@ -576,7 +585,7 @@ fn needs_quarantine(dir: &Path, reset: bool, record_unusable: bool) -> Result<bo
 }
 
 /// A pending move cannot establish that the current source is still damaged.
-fn recheck_phase_one(dir: &Path) -> Result<(), StateError> {
+fn recheck_phase_one(dir: &Path, reset: bool) -> Result<(), StateError> {
     if !files::main_path(dir).exists() {
         return Ok(());
     }
@@ -584,10 +593,70 @@ fn recheck_phase_one(dir: &Path) -> Result<(), StateError> {
         Ok(Health::Healthy) => Err(StateError::Unavailable(
             "state.db can be read, but an earlier state.db.quarantine record is still present; the files were left unchanged for recovery".into(),
         )),
-        Ok(Health::Corrupt(_))
-        | Err(StateError::NewerVersion { .. } | StateError::TooLarge { .. }) => Ok(()),
+        Ok(Health::Corrupt(_)) => Ok(()),
+        Err(StateError::NewerVersion { .. } | StateError::TooLarge { .. }) if reset => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+/// Starting empty can clear malformed or oversized records only after
+/// checking the choice. A temporary read failure says nothing about their
+/// contents and must not authorize replacing the workspace.
+fn prepare_record(
+    dir: &Path,
+    now_secs: u64,
+    reset: bool,
+    expected: Option<&StateError>,
+) -> Result<(Option<Record>, Vec<String>), StateError> {
+    if let Some(expected) = expected {
+        recheck_choice(dir, expected)?;
+    }
+    match files::read_record(dir) {
+        Ok(record) => Ok((record, Vec::new())),
+        Err(StateError::Quarantine(_) | StateError::TooLarge { .. }) if reset => {
+            Ok((None, vec![files::archive_record(dir, now_secs)?]))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Check before archiving even the record: an old prompt is not authority
+/// to clear a new malformed record over a replacement workspace.
+fn recheck_choice(dir: &Path, expected: &StateError) -> Result<(), StateError> {
+    let current = match files::read_record(dir) {
+        Err(error @ (StateError::Quarantine(_) | StateError::TooLarge { .. })) => error,
+        Err(error) => return Err(error),
+        Ok(Some(record)) if record.phase != Phase::NoticePending => {
+            // Keep the journal of a partial reset, but a restored source
+            // that now requires consent must match the displayed refusal.
+            if !files::main_path(dir).exists() {
+                return Ok(());
+            }
+            match files::diagnose(dir) {
+                Err(error @ (StateError::NewerVersion { .. } | StateError::TooLarge { .. })) => {
+                    error
+                }
+                Ok(_) => return Ok(()),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(_) => match files::diagnose(dir) {
+            Ok(Health::Healthy) => {
+                return Err(StateError::Unavailable(
+                    "the workspace can be opened again; quit and reopen Tauminus to use it".into(),
+                ));
+            }
+            Ok(Health::Corrupt(reason)) => StateError::Corrupt(reason),
+            Err(error @ (StateError::NewerVersion { .. } | StateError::TooLarge { .. })) => error,
+            Err(error) => return Err(error),
+        },
+    };
+    if &current != expected {
+        return Err(StateError::Unavailable(
+            "the recovery condition changed; quit and restart Tauminus to review it before choosing Start empty again".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Drives a record to phase 3: finishes the renames (phase 1), creates the

@@ -134,7 +134,16 @@ rewrite, so an older device never erases a value that a newer one saved.
   can then retire the stale record. This check also stops an interrupted
   explicit reset of a healthy file rather than assuming its earlier consent
   still applies. A newly requested reset can still set aside a healthy file
-  whose recovery record is malformed. Otherwise phase 1 finishes the
+  whose recovery record is malformed, provided that was the refusal shown
+  for this choice. The desktop rechecks that refusal under the store lock
+  before archiving anything. A changed refusal requires quitting and
+  restarting to review the current condition and choose again; an old
+  newer-version prompt cannot clear a new malformed record over a restored
+  healthy database. A valid in-progress record can still resume the same
+  partial reset. A restored source with a newer schema or over a read budget
+  is still refused on ordinary startup, even under an existing phase-1
+  record. It moves only after a fresh explicit choice for that refusal;
+  the pending record and database stay unchanged until then. Otherwise phase 1 finishes the
   remaining renames; phase 2 creates the fresh database if it is not there yet
   (and never reuses a half-written one), and phase 3 shows the notice again.
   The store never creates a fresh `state.db` while the record is in phase 1, and

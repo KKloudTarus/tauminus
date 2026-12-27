@@ -74,7 +74,7 @@ pub const MAX_RECENTS_PER_KIND: usize = 50;
 pub const MAX_RECENT_KINDS: usize = 32;
 
 /// Why a state call failed.
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum StateError {
     /// The file was written by a newer build. It was left as it is, not
     /// opened for writing, and no state is read or saved until a build that

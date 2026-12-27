@@ -87,6 +87,105 @@ fn a_valid_older_schema_under_phase_one_is_left_for_a_normal_restart() {
     assert_eq!(fs::read(dir.0.join("state.db.quarantine")).unwrap(), record);
 }
 
+#[test]
+fn a_phase_one_record_cannot_bypass_a_newer_workspace_refusal_on_ordinary_startup() {
+    let dir = Dir::new("phase-one-newer-refused");
+    seeded(&dir);
+    raw(&dir).pragma_update(None, "user_version", 999).unwrap();
+    write_record(&dir, 1, &[]);
+    let original = fs::read(dir.db()).unwrap();
+    let pending = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+    let names = dir.names();
+    let error = open_err(&dir);
+    assert!(
+        matches!(error, StateError::NewerVersion { found: 999, .. }),
+        "{error:?}"
+    );
+    assert_eq!(dir.names(), names);
+    assert_eq!(fs::read(dir.db()).unwrap(), original);
+    assert_eq!(
+        fs::read(dir.0.join("state.db.quarantine")).unwrap(),
+        pending
+    );
+    let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 1, &error).unwrap();
+    assert!(opened.notice.is_some());
+    assert_eq!(fs::read(preserved(&dir, "")).unwrap(), original);
+}
+
+#[test]
+fn an_old_quarantine_choice_cannot_reset_a_newer_phase_one_source() {
+    let dir = Dir::new("phase-one-changed-refusal");
+    seeded(&dir);
+    raw(&dir).pragma_update(None, "user_version", 999).unwrap();
+    write_record(&dir, 1, &[]);
+    let original = fs::read(dir.db()).unwrap();
+    let pending = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+    let names = dir.names();
+    let old = StateError::Quarantine("the earlier damaged file could not be moved".into());
+    let error = SqliteStateStore::start_empty_after(&dir.0, NOW, &old).unwrap_err();
+    assert!(
+        error.to_string().contains("recovery condition changed"),
+        "{error:?}"
+    );
+    assert_eq!(dir.names(), names);
+    assert_eq!(fs::read(dir.db()).unwrap(), original);
+    assert_eq!(
+        fs::read(dir.0.join("state.db.quarantine")).unwrap(),
+        pending
+    );
+}
+
+#[test]
+fn a_newer_version_choice_cannot_clear_a_new_malformed_record_over_a_restored_database() {
+    let dir = Dir::new("changed-reset-condition");
+    seeded(&dir);
+    let healthy = fs::read(dir.db()).unwrap();
+    raw(&dir).pragma_update(None, "user_version", 999).unwrap();
+    let expected = open_err(&dir);
+    assert!(matches!(expected, StateError::NewerVersion { .. }));
+    fs::write(dir.db(), &healthy).unwrap();
+    fs::write(dir.0.join("state.db.quarantine"), b"new malformed record").unwrap();
+    let names = dir.names();
+    for now in [NOW, NOW + 1] {
+        let error = SqliteStateStore::start_empty_after(&dir.0, now, &expected).unwrap_err();
+        assert!(matches!(error, StateError::Unavailable(_)), "{error:?}");
+        assert!(error.to_string().contains("restart Tauminus"));
+        assert_eq!(dir.names(), names);
+        assert_eq!(fs::read(dir.db()).unwrap(), healthy);
+        assert_eq!(
+            fs::read(dir.0.join("state.db.quarantine")).unwrap(),
+            b"new malformed record"
+        );
+    }
+    // A new launch presents the malformed-record refusal. A fresh choice
+    // for that condition remains valid, including its restored database.
+    let fresh = open_err(&dir);
+    let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 2, &fresh).unwrap();
+    assert!(opened.notice.is_some());
+}
+
+#[test]
+fn a_changed_version_requires_a_new_choice_but_the_same_version_can_start_empty() {
+    let dir = Dir::new("changed-version-choice");
+    seeded(&dir);
+    raw(&dir).pragma_update(None, "user_version", 999).unwrap();
+    let expected = open_err(&dir);
+    raw(&dir).pragma_update(None, "user_version", 1000).unwrap();
+    let before = fs::read(dir.db()).unwrap();
+    let names = dir.names();
+    let error = SqliteStateStore::start_empty_after(&dir.0, NOW, &expected).unwrap_err();
+    assert!(error.to_string().contains("recovery condition changed"));
+    assert_eq!(dir.names(), names);
+    assert_eq!(fs::read(dir.db()).unwrap(), before);
+    let fresh = open_err(&dir);
+    assert!(
+        SqliteStateStore::start_empty_after(&dir.0, NOW, &fresh)
+            .unwrap()
+            .notice
+            .is_some()
+    );
+}
+
 struct Dir(PathBuf);
 
 impl Dir {

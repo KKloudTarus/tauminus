@@ -34,6 +34,82 @@ fn a_healthy_start_has_no_state_notice() {
 }
 
 #[test]
+fn a_newer_database_under_phase_one_is_refused_until_a_fresh_start_empty_choice() {
+    let mut original = Vec::new();
+    let record = r#"{"phase":1,"time":"20261201T000000Z","paths":[]}"#;
+    let (app, scratch) = app_with_config("state-notice-newer-phase-one", |config| {
+        drop(SqliteStateStore::open(config).unwrap());
+        original = std::fs::read(config.join("state.db")).unwrap();
+        assert_eq!(&original[..16], b"SQLite format 3\0");
+        original[60..64].copy_from_slice(&999_i32.to_be_bytes());
+        std::fs::write(config.join("state.db"), &original).unwrap();
+        seed(config, "state.db.quarantine", record);
+    });
+    let config = config_of(&scratch);
+    let shown = notice(&app);
+    assert_eq!(shown["kind"], "unavailable");
+    assert_eq!(shown["canStartEmpty"], true);
+    assert!(shown["reason"].as_str().unwrap().contains("schema 999"));
+    assert_eq!(std::fs::read(config.join("state.db")).unwrap(), original);
+    assert_eq!(
+        std::fs::read_to_string(config.join("state.db.quarantine")).unwrap(),
+        record
+    );
+    call(&app, "state_start_empty", json!({})).unwrap();
+    assert_eq!(notice(&app)["kind"], "restartNeeded");
+    let reopened = SqliteStateStore::open(&config).unwrap();
+    assert!(
+        reopened
+            .notice
+            .unwrap()
+            .files
+            .iter()
+            .any(|name| { std::fs::read(config.join(name)).is_ok_and(|bytes| bytes == original) })
+    );
+}
+
+#[test]
+fn an_old_newer_version_prompt_cannot_reset_a_restored_file_with_a_new_bad_record() {
+    let mut healthy = Vec::new();
+    let (app, scratch) = app_with_config("state-notice-changed-condition", |config| {
+        drop(SqliteStateStore::open(config).unwrap());
+        healthy = std::fs::read(config.join("state.db")).unwrap();
+        let mut newer = healthy.clone();
+        assert_eq!(&newer[..16], b"SQLite format 3\0");
+        newer[60..64].copy_from_slice(&999_i32.to_be_bytes());
+        std::fs::write(config.join("state.db"), newer).unwrap();
+    });
+    let shown = notice(&app);
+    assert_eq!(shown["canStartEmpty"], true);
+    assert!(shown["reason"].as_str().unwrap().contains("newer version"));
+    let config = config_of(&scratch);
+    std::fs::write(config.join("state.db"), &healthy).unwrap();
+    seed(&config, "state.db.quarantine", "a newly malformed record");
+    for _ in 0..2 {
+        let error = call(&app, "state_start_empty", json!({})).unwrap_err();
+        assert_eq!(error["code"], "store_failed");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("restart Tauminus")
+        );
+        assert_eq!(std::fs::read(config.join("state.db")).unwrap(), healthy);
+        assert_eq!(
+            std::fs::read_to_string(config.join("state.db.quarantine")).unwrap(),
+            "a newly malformed record"
+        );
+        assert!(!std::fs::read_dir(&config).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".broken-")
+        }));
+    }
+}
+
+#[test]
 fn a_damaged_state_file_is_reported_with_its_folder_until_it_is_dismissed() {
     let (app, scratch) = app_with_config("state-notice-damaged", |config| {
         seed(config, "state.db", DAMAGED);

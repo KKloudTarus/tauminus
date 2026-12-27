@@ -22,6 +22,7 @@ use crate::settings::StateDb;
 pub(crate) struct StateRecovery {
     folder: PathBuf,
     can_start_empty: bool,
+    refusal: Option<StateError>,
     /// The user started empty in this run. The lock is held while the files
     /// move, so a second click waits and then finds nothing left to do.
     started: Mutex<bool>,
@@ -32,6 +33,7 @@ impl StateRecovery {
         Self {
             folder: folder.to_owned(),
             can_start_empty: error.is_some_and(needs_a_choice),
+            refusal: error.cloned(),
             started: Mutex::new(false),
         }
     }
@@ -128,12 +130,18 @@ pub(crate) async fn state_start_empty(
         return Ok(());
     }
     let folder = recovery.folder.clone();
+    let refusal = recovery.refusal.clone().ok_or_else(|| {
+        CommandError::new(
+            ErrorCode::NotAllowed,
+            "there is no recovery choice to apply",
+        )
+    })?;
     tauri::async_runtime::spawn_blocking(move || {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
         // Dropped at once: the next start opens the file.
-        SqliteStateStore::start_empty(&folder, now).map(drop)
+        SqliteStateStore::start_empty_after(&folder, now, &refusal).map(drop)
     })
     .await
     .map_err(store_failed)?
