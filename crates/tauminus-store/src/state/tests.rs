@@ -1525,6 +1525,114 @@ fn an_unrelated_wal_without_an_active_source_is_never_paired_with_the_archive() 
     );
 }
 
+fn partial_archive_with_distinct_wals(dir: &Dir) -> (Vec<u8>, Vec<u8>) {
+    fs::create_dir_all(&dir.0).unwrap();
+    let source = Connection::open(dir.db()).unwrap();
+    source
+        .execute_batch(
+            "PRAGMA journal_mode=WAL;
+         PRAGMA wal_autocheckpoint=0;
+         CREATE TABLE quarantine_number (value INTEGER);
+         CREATE TABLE quarantine_theme (value TEXT);
+         INSERT INTO quarantine_number VALUES (1);
+         INSERT INTO quarantine_theme VALUES ('dark');
+         PRAGMA user_version=999;
+         PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+    let original = fs::read(dir.db()).unwrap();
+    source
+        .execute("UPDATE quarantine_number SET value=2", [])
+        .unwrap();
+    let active_wal = fs::read(dir.0.join("state.db-wal")).unwrap();
+    let active_shm = fs::read(dir.0.join("state.db-shm")).unwrap();
+    let foreign_dir = Dir::new("two-table-foreign-wal");
+    fs::create_dir_all(&foreign_dir.0).unwrap();
+    fs::write(foreign_dir.db(), &original).unwrap();
+    let foreign = Connection::open(foreign_dir.db()).unwrap();
+    foreign
+        .execute_batch(
+            "PRAGMA wal_autocheckpoint=0;
+         UPDATE quarantine_theme SET value='foreign';",
+        )
+        .unwrap();
+    let foreign_wal = fs::read(foreign_dir.0.join("state.db-wal")).unwrap();
+    drop(foreign);
+    drop(source);
+    fs::write(dir.db(), &original).unwrap();
+    fs::write(dir.0.join("state.db-wal"), active_wal).unwrap();
+    fs::write(dir.0.join("state.db-shm"), active_shm).unwrap();
+    fs::rename(dir.db(), preserved(dir, "")).unwrap();
+    fs::write(preserved(dir, "-wal"), &foreign_wal).unwrap();
+    (original, foreign_wal)
+}
+
+#[test]
+fn every_listed_database_in_a_rebuilt_partial_set_has_independent_correct_data() {
+    for recorded in [false, true] {
+        let dir = Dir::new("independent-partial-archive");
+        let (original, foreign_wal) = partial_archive_with_distinct_wals(&dir);
+        let paths = if recorded {
+            vec![preserved(&dir, ""), preserved(&dir, "-wal")]
+        } else {
+            vec![]
+        };
+        write_record(&dir, 1, &paths);
+        let expected = open_err(&dir);
+        assert!(
+            matches!(expected, StateError::Quarantine(_)),
+            "{expected:?}"
+        );
+        let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &expected).unwrap();
+        let files = opened.notice.unwrap().files;
+        let mut readings = Vec::new();
+        // Read and close every advertised database in its displayed order.
+        // Opening an unsafe old pair must not mutate the later recovery copy.
+        for name in &files {
+            if !name.starts_with("state.db.broken-")
+                || name.ends_with("-wal")
+                || name.ends_with("-shm")
+            {
+                continue;
+            }
+            let connection = Connection::open(dir.0.join(name)).unwrap();
+            let number: i64 = connection
+                .query_row("SELECT value FROM quarantine_number", [], |row| row.get(0))
+                .unwrap();
+            let theme: String = connection
+                .query_row("SELECT value FROM quarantine_theme", [], |row| row.get(0))
+                .unwrap();
+            drop(connection);
+            readings.push((name.clone(), number, theme));
+        }
+        assert_eq!(readings.len(), 1, "{readings:?}");
+        assert!(
+            readings
+                .iter()
+                .all(|(_, number, theme)| *number == 2 && theme == "dark"),
+            "{readings:?}"
+        );
+        assert!(
+            !files.contains(&format!("state.db.broken-{STAMP}")),
+            "{files:?}"
+        );
+        assert!(
+            !files.contains(&format!("state.db.broken-{STAMP}-wal")),
+            "{files:?}"
+        );
+        assert_eq!(
+            fs::read(preserved(&dir, "")).unwrap(),
+            original,
+            "reading the new copy must not write through to the original database"
+        );
+        assert_eq!(
+            fs::read(preserved(&dir, "-wal")).unwrap(),
+            foreign_wal,
+            "the unrelated WAL remains byte-identical after every listed database was closed"
+        );
+    }
+}
+
 #[test]
 fn a_healthy_phase_two_replacement_requires_reopening_instead_of_an_old_reset_choice() {
     let dir = Dir::new("phase-two-healthy-choice");

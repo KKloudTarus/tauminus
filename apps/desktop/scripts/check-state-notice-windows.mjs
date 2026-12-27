@@ -618,6 +618,70 @@ try {
     "an unrelated WAL with no active source is excluded from the notice; the archive reads dark and the foreign WAL stays byte-identical",
   );
 
+  const partial = createProfile("independent-partial-set-current");
+  const partialDb = path.join(partial.config, "state.db");
+  fs.writeFileSync(partialDb, Buffer.alloc(0));
+  const partialSource = new DatabaseSync(partialDb);
+  partialSource.exec(
+    "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;" +
+      "CREATE TABLE quarantine_number(value INTEGER); CREATE TABLE quarantine_theme(value TEXT);" +
+      "INSERT INTO quarantine_number VALUES(1); INSERT INTO quarantine_theme VALUES('dark');" +
+      "PRAGMA user_version=999; PRAGMA wal_checkpoint(TRUNCATE);",
+  );
+  const partialBase = fs.readFileSync(partialDb);
+  partialSource.exec("UPDATE quarantine_number SET value=2;");
+  const partialWal = fs.readFileSync(`${partialDb}-wal`);
+  const partialShm = fs.readFileSync(`${partialDb}-shm`);
+  const partialForeignPath = path.join(partial.root, "foreign.db");
+  fs.writeFileSync(partialForeignPath, partialBase);
+  const partialForeign = new DatabaseSync(partialForeignPath);
+  partialForeign.exec("PRAGMA wal_autocheckpoint=0; UPDATE quarantine_theme SET value='foreign';");
+  const partialForeignWal = fs.readFileSync(`${partialForeignPath}-wal`);
+  partialForeign.close();
+  partialSource.close();
+  const partialOldDb = path.join(partial.config, "state.db.broken-20261201T000000Z");
+  const partialOldWal = `${partialOldDb}-wal`;
+  fs.writeFileSync(partialDb, partialBase);
+  fs.writeFileSync(`${partialDb}-wal`, partialWal);
+  fs.writeFileSync(`${partialDb}-shm`, partialShm);
+  fs.renameSync(partialDb, partialOldDb);
+  fs.writeFileSync(partialOldWal, partialForeignWal);
+  fs.writeFileSync(path.join(partial.config, "state.db.quarantine"), pendingRecord);
+  app = await start(partial);
+  await app.page.getByRole("button", { name: "Start empty", exact: true }).click();
+  await focused(app.page.getByRole("button", { name: "Quit Tauminus", exact: true }));
+  await closeNative(app);
+  app = undefined;
+  app = await start(partial);
+  const partialList = app.page.getByRole("list", { name: "Files kept" });
+  await partialList.waitFor();
+  const partialNames = (await partialList.getByRole("listitem").allTextContents()).map((name) =>
+    name.trim(),
+  );
+  const partialReadings = [];
+  for (const name of partialNames) {
+    if (!/^state\.db\.broken-\d{8}T\d{6}Z$/.test(name)) continue;
+    const advertisedDb = new DatabaseSync(path.join(partial.config, name));
+    const number = advertisedDb.prepare("SELECT value FROM quarantine_number").get().value;
+    const theme = advertisedDb.prepare("SELECT value FROM quarantine_theme").get().value;
+    advertisedDb.close();
+    partialReadings.push({ name, number, theme });
+  }
+  assert.ok(partialReadings.length > 0);
+  assert.ok(
+    partialReadings.every((row) => row.number === 2 && row.theme === "dark"),
+    JSON.stringify(partialReadings),
+  );
+  assert.equal(partialNames.includes(path.basename(partialOldDb)), false);
+  assert.equal(partialNames.includes(path.basename(partialOldWal)), false);
+  assert.ok(fs.readFileSync(partialOldDb).equals(partialBase));
+  assert.ok(fs.readFileSync(partialOldWal).equals(partialForeignWal));
+  await closeNative(app);
+  app = undefined;
+  note(
+    "every advertised partial-set database reads (2, dark) in order; the old database and unrelated WAL remain byte-identical",
+  );
+
   const b = createProfile("start-empty-current", true);
   app = await start(b);
   const startEmpty = app.page.getByRole("button", { name: "Start empty", exact: true });

@@ -582,12 +582,27 @@ pub(super) fn retarget(
 ) -> Result<Record, StateError> {
     let stamp = free_stamp(dir, now_secs)?;
     let partly_moved = !main_path(dir).exists() && target(dir, &previous.stamp, "").exists();
+    if partly_moved {
+        // Advertise the complete replacement set, not the unsafe old partial
+        // pair: its WAL destination may belong to somebody else. Preserve the
+        // original files, but remove these names even if the old journal had
+        // already recorded them. Other earlier archive sets remain listed.
+        let old_set: Vec<_> = SUFFIXES
+            .iter()
+            .map(|suffix| target(dir, &previous.stamp, suffix))
+            .collect();
+        earlier.retain(|name| {
+            old_set
+                .iter()
+                .all(|old| Path::new(name).file_name() != old.file_name())
+        });
+    }
     for suffix in SUFFIXES {
         let active = dir.join(format!("{DB}{suffix}"));
         let old = target(dir, &previous.stamp, suffix);
         if partly_moved && !active.exists() && old.exists() {
             let new = target(dir, &stamp, suffix);
-            preserve_no_replace(&old, &new).map_err(|error| {
+            copy_no_replace(&old, &new).map_err(|error| {
                 tracing::warn!(error = %error, "cannot preserve a partially moved set");
                 StateError::Unavailable(
                     "the partially moved workspace could not be preserved under one name".into(),
@@ -606,12 +621,12 @@ pub(super) fn retarget(
     Ok(record)
 }
 
-/// Keep the old name until the new journal is durable. A failed copy can
-/// leave an unused destination, but the old journal still names the intact
-/// original and the next attempt reserves another entirely free stamp.
-fn preserve_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
-    if fs::hard_link(from, to).is_ok() {
-        return Ok(());
+/// Make an independent file: opening SQLite on an old DB/WAL pair must not
+/// write through to the replacement archive. A failed copy leaves the old
+/// journal and originals intact; retries reserve another free stamp.
+fn copy_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    if !fs::symlink_metadata(from)?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
     }
     let mut source = fs::File::open(from)?;
     let mut destination = create_new_private(to)?;
