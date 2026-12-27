@@ -14,7 +14,7 @@ use tauminus_app::held::{HistoryLimit, Looks, Renewed, is_older, renew_older};
 use tauminus_app::held_host::{HostShells, NoHelper};
 use tauminus_app::ports::{KeptShells, PtyLauncher, ScreenModel};
 use tauminus_app::{LocalShells, SessionManager, SessionSummary};
-use tauminus_domain::agent_journal::HELPER_VERSION;
+use tauminus_domain::agent_helper::HELPER_VERSION;
 use tauminus_domain::hold::{Launch, Rgb, Secret, Upgrade};
 use tauminus_domain::settings::Value;
 use tauminus_domain::{HostId, SessionKind};
@@ -600,7 +600,7 @@ mod tests {
     use tauminus_app::ports::{HeldNote, KeptSession, KeptShells, KeptState, TerminalStream};
     use tauminus_app::{LocalShells, SessionConfig, SessionManager, SessionSummary};
     use tauminus_domain::SessionKind;
-    use tauminus_domain::agent_journal::HELPER_VERSION;
+    use tauminus_domain::agent_helper::HELPER_VERSION;
     use tauminus_domain::hold::{Rgb, Upgrade};
     use tauminus_domain::{SessionId, SessionMeta, TerminalSize};
     use tauminus_pty::{IntegratedPtyLauncher, ShellIntegration};

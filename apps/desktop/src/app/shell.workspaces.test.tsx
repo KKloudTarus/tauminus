@@ -1652,7 +1652,8 @@ describe("Workbench workspaces", () => {
     await expect
       .element(view.getByRole("button", { name: "Pane layout", exact: true }))
       .toBeDisabled();
-    await expect.element(view.getByRole("button", { name: "New tab", exact: true })).toBeDisabled();
+    // A diff belongs to a project, so a new terminal can open in it.
+    await expect.element(view.getByRole("button", { name: "New tab", exact: true })).toBeEnabled();
     const before = fresh.workspace.activeTab!.root;
     fresh.commands.run("pane.splitRight");
     expect(fresh.workspace.activeTab!.root).toEqual(before);

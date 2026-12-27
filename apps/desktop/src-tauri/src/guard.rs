@@ -20,7 +20,7 @@ use tauminus_app::guard_broker::{
 };
 use tauminus_app::ports::{BoxFuture, HostAction, Transport};
 use tauminus_domain::HostId;
-use tauminus_domain::agent_journal::HELPER_VERSION;
+use tauminus_domain::agent_helper::HELPER_VERSION;
 use tauri::State;
 
 use crate::ipc::{CommandError, ErrorCode};

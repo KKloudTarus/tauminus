@@ -493,7 +493,7 @@ pub struct SshHosts {
     /// What admits an agent start. Without one no agent starts: the
     /// production guard is decided by it, at the start.
     agent_admission: std::sync::OnceLock<Arc<dyn crate::ports::AgentAdmission>>,
-    /// The guard helper already on each host, verified, and its journal streams.
+    /// The guard helper already on each host, verified.
     helpers: helper::Helpers,
 }
 

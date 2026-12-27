@@ -79,7 +79,7 @@ test("M7 saves README, includes it, sends its line note to the chosen agent, and
   const editor = page.getByRole("region", { name: "Editor: README.md" });
   const contents = editor.getByRole("textbox", { name: "Edit README.md" });
   await expect(contents).toHaveText("# Demo");
-  await contents.press("Control+End");
+  await contents.press("ControlOrMeta+End");
   await page.keyboard.insertText(added + "\n");
   await expect(editor.getByText("Saving", { exact: true })).toBeVisible();
   await inspector.getByRole("tab", { name: "Changes" }).click();

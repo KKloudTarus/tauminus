@@ -139,6 +139,17 @@ fn start_of(
     ))
 }
 
+/// Starts the agent with the `PATH` a terminal has (ADR 0054): the agent, the
+/// `node` of its script and what it runs are found there. One the launch
+/// names itself stays.
+fn set_path(shell: &mut LocalShell, path: &std::ffi::OsStr) {
+    if let Some(path) = path.to_str()
+        && !shell.env.iter().any(|(name, _)| name == "PATH")
+    {
+        shell.env.push(("PATH".into(), path.to_owned()));
+    }
+}
+
 /// The refusal of a YOLO launch whose grant no longer holds.
 fn unverified_elevation() -> CommandError {
     CommandError::new(
@@ -304,7 +315,6 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
         Arc::clone(preflight_book),
         agents.state_store.clone(),
     )))
-    .with_helper(Arc::clone(&agents.helper))
     .plan(
         &host,
         match &host {
@@ -372,7 +382,12 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
     // launchers. The wrapper inherits the cwd opened under the registration handles.
     // A task's wrapper checks its checkout, so it stays in between.
     let direct = yolo.is_some() && pin.is_none();
-    let launch = start_of(plan, &host, family, request.folder.as_deref(), direct)?;
+    let mut launch = start_of(plan, &host, family, request.folder.as_deref(), direct)?;
+    if let Start::Local(shell, _) = &mut launch
+        && let Some(path) = tauminus_app::search_path::settled().await
+    {
+        set_path(shell, &path);
+    }
     let session_slot = sessions.reserve()?;
     let conversation = conversation.reference();
     let note = HeldNote {
@@ -461,50 +476,36 @@ mod tests {
         assert_eq!(plan.mode, Some(AgentMode::Normal));
     }
 
+    /// A saved host gets one command line for its shell, and a holder there
+    /// gets the same words with no shell in between.
+    #[cfg(unix)]
     #[tokio::test]
-    #[cfg_attr(
-        windows,
-        ignore = "requires a POSIX shell for the saved host exec request"
-    )]
-    async fn a_saved_posix_foreground_launch_runs_the_verified_codex_helper() {
-        let found = tauminus_app::ports::FoundAgent {
-            executable: "/vendor/codex".into(),
-            version: Some("0.174.0".into()),
-        };
+    async fn a_start_on_a_saved_posix_host_has_the_same_words_with_and_without_a_shell() {
         let request = LaunchRequest {
             cli: AgentCli::Codex,
-            mode: AgentMode::Required,
-            args: vec!["resume".into(), "--last".into()],
+            mode: AgentMode::Normal,
+            args: vec!["resume".into(), "it's $HOME".into()],
             agent: tauminus_domain::agent_launch::LaunchToken::from_bytes([1; 16]),
             session: None,
             family: OsFamily::Posix,
             executable: None,
             conversation: None,
         };
+        let plan = tauminus_agents::launch::plan("/bin/echo", &request).unwrap();
         let host = HostRef::Saved(tauminus_domain::HostId::parse("web").unwrap());
-        let plan =
-            tauminus_agents::launch::plan_supervised_codex(&found, &request, "/bin/echo").unwrap();
         let Start::Remote(command, None, Some(agent)) =
             start_of(plan, &host, OsFamily::Posix, Some("/"), false).unwrap()
         else {
             panic!("expected a POSIX SSH exec request")
         };
-        let terminal = tokio::process::Command::new(
-            std::env::var_os("TAUMINUS_TEST_POSIX_SH").unwrap_or_else(|| "sh".into()),
-        )
-        .args(["-c", &command])
-        .output()
-        .await
-        .unwrap();
+        let terminal = tokio::process::Command::new("sh")
+            .args(["-c", &command])
+            .output()
+            .await
+            .unwrap();
         assert!(terminal.status.success());
-        assert_eq!(
-            String::from_utf8(terminal.stdout).unwrap().trim(),
-            "codex-supervised --codex /vendor/codex -- resume --last"
-        );
-        // A holder starts the same words, without a shell in between.
-        assert_eq!(agent.argv[0], "/bin/echo");
-        let words = "codex-supervised --codex /vendor/codex -- resume --last";
-        assert_eq!(agent.argv[1..].join(" "), words);
+        assert_eq!(terminal.stdout, b"resume it's $HOME\n");
+        assert_eq!(agent.argv, ["/bin/echo", "resume", "it's $HOME"]);
         assert_eq!(agent.folder.as_deref(), Some("/"));
     }
 
@@ -521,7 +522,7 @@ mod tests {
             "/bin/echo",
             &LaunchRequest {
                 cli,
-                mode: AgentMode::Required,
+                mode: AgentMode::Normal,
                 args,
                 agent: tauminus_domain::agent_launch::LaunchToken::from_bytes([1; 16]),
                 session: None,
@@ -553,10 +554,19 @@ mod tests {
             assert!(child.status.success());
             assert_eq!(
                 String::from_utf8(child.stdout).unwrap(),
-                format!("--permission-mode default --resume {id}\n")
+                format!("--resume {id}\n")
             );
         }
         assert_eq!(conversation.reference().unwrap().as_str(), id);
+    }
+
+    #[test]
+    fn an_agent_gets_the_path_of_a_terminal_unless_it_names_its_own() {
+        let mut shell = LocalShell::default();
+        set_path(&mut shell, "/opt/homebrew/bin:/bin".as_ref());
+        set_path(&mut shell, "/later".as_ref());
+        let path = ("PATH".to_owned(), "/opt/homebrew/bin:/bin".to_owned());
+        assert_eq!(shell.env, [path]);
     }
 
     #[cfg(unix)]

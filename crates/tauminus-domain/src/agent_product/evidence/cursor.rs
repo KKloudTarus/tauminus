@@ -50,6 +50,10 @@ pub(super) static EVIDENCE: Evidence = Evidence {
                 "mcp",
                 "plugin",
                 "worker",
+                // Not in the help: the server for editors, and the worker a
+                // session starts, which outlives it by minutes.
+                "acp",
+                "worker-server",
                 "status",
                 "whoami",
                 "models",
@@ -163,6 +167,16 @@ pub(super) static EVIDENCE: Evidence = Evidence {
                     0,
                     CURSOR_NODE,
                     r"C:\Users\me\AppData\Local\cursor-agent\versions\2026.12.15-99da7c2\index.js mcp list",
+                )],
+                Expect::Other,
+            ),
+            // A session's worker, still there at the prompt after it.
+            case(
+                Check::LongOneShot,
+                &[other(
+                    0,
+                    CURSOR_NODE,
+                    r"C:\Users\me\AppData\Local\cursor-agent\versions\2026.12.15-99da7c2\index.js worker-server",
                 )],
                 Expect::Other,
             ),

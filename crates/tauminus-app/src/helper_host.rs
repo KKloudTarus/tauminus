@@ -2,19 +2,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! A saved host for tests that may have a guard helper on it: the production
-//! [`SshHosts`] over a connection that answers what the helper probe and the
-//! journal stream ask, with no network. It models the host side only: the
-//! home folder, the helper file's attributes, the line `version` prints, and the
-//! bytes of the journal, and the terminals of agents. Nothing here runs a program.
+//! [`SshHosts`] over a connection that answers what the helper probe asks, with
+//! no network. It models the host side only: the home folder, the helper file's
+//! attributes, the line `version` prints, and the terminals of agents. Nothing
+//! here runs a program.
 //!
-//! The probe and the stream are the production code: the fake only records
+//! The probe is the production code: the fake only records
 //! what was run, so a test can say that no helper was ever executed from a path
 //! the host did not verify.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use tauminus_domain::agent_journal::{HELPER_FILE, HELPER_FOLDER, HELPER_PROTOCOL, HELPER_VERSION};
+use tauminus_domain::agent_helper::{HELPER_FILE, HELPER_FOLDER, HELPER_PROTOCOL, HELPER_VERSION};
 use tauminus_domain::{
     AuthOptions, Endpoint, Forward, HostId, HostName, Route, SessionOptions, SshTarget,
     TerminalSize, UserName,
@@ -43,19 +43,13 @@ pub struct HelperState {
     pub version_code: u32,
     /// `version` ends with no exit status, as a run ended by a signal does.
     pub version_unreported: bool,
-    /// Every command line run through an exec channel, and every command given to
-    /// a stdout-only channel (the journal stream).
+    /// Every command line run through an exec channel.
     pub execs: Vec<String>,
-    pub journals: Vec<String>,
     replies: Vec<(String, String)>,
-    /// The journal streams the host will give, one per open, in order.
-    feeds: VecDeque<mpsc::Receiver<TerminalEvent>>,
     /// The terminals the host will give agents, one per open, in order.
     terminals: VecDeque<(mpsc::Receiver<TerminalEvent>, mpsc::Sender<TerminalInput>)>,
     /// Every command an agent's terminal was opened with.
     pub agents: Vec<String>,
-    /// How many journal streams were asked to end.
-    pub terminated: usize,
     /// How many times the host was asked for its state paths: once for each
     /// probe of the helper.
     pub env_reads: usize,
@@ -221,14 +215,6 @@ impl HelperHost {
         line.clone_into(&mut self.state().version_says);
     }
 
-    /// The next journal stream the host gives: what to send it.
-    #[must_use]
-    pub fn next_journal(&self) -> mpsc::Sender<TerminalEvent> {
-        let (to, from) = mpsc::channel(64);
-        self.state().feeds.push_back(from);
-        to
-    }
-
     /// The next terminal the host gives an agent: what to show on it, and what it is sent.
     #[must_use]
     pub fn next_agent(&self) -> (mpsc::Sender<TerminalEvent>, mpsc::Receiver<TerminalInput>) {
@@ -338,12 +324,9 @@ pub async fn helper_hosts(id: &str) -> HelperHosts {
             version_code: 127,
             version_unreported: false,
             execs: Vec::new(),
-            journals: Vec::new(),
             replies: Vec::new(),
-            feeds: VecDeque::new(),
             terminals: VecDeque::new(),
             agents: Vec::new(),
-            terminated: 0,
             env_reads: 0,
             open: true,
             fail_metadata: false,
@@ -462,14 +445,6 @@ struct Ended;
 
 impl Terminator for Ended {
     fn terminate(&self) {}
-}
-
-struct JournalEnds(Arc<HelperHost>);
-
-impl Terminator for JournalEnds {
-    fn terminate(&self) {
-        self.0.state().terminated += 1;
-    }
 }
 
 struct Files {
@@ -656,27 +631,6 @@ impl SshConnection for HelperHost {
         _forward: &'a Forward,
     ) -> BoxFuture<'a, Result<ForwardHandle, TunnelError>> {
         Box::pin(async { Err(TunnelError::Closed) })
-    }
-
-    fn open_stdout_control<'a>(
-        &'a self,
-        command: &'a str,
-    ) -> BoxFuture<'a, Result<TerminalStream, ConnectError>> {
-        Box::pin(async move {
-            let mut state = self.state();
-            state.journals.push(command.to_owned());
-            let events = state
-                .feeds
-                .pop_front()
-                .ok_or_else(|| ConnectError::Protocol("no journal stream to give".into()))?;
-            drop(state);
-            let (input, _inputs) = mpsc::channel::<TerminalInput>(1);
-            Ok(TerminalStream {
-                input,
-                events,
-                terminator: Box::new(JournalEnds(self.me())),
-            })
-        })
     }
 
     fn open_session(&self) -> BoxFuture<'_, Result<Box<dyn ControlChannel>, ConnectError>> {
