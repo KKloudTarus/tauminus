@@ -832,7 +832,7 @@ export class SavedWorkspaces {
    * unseen: its tab was not saved before the page went, or was put aside for
    * another workspace. O(sessions).
    */
-  #openUnclaimed(live: LiveSessions): void {
+  #openUnclaimed(live: LiveSessions, watch = true): void {
     this.#unlisted = live.unknown;
     for (const one of live.unclaimed()) {
       this.#app.workspace.openTemplate(
@@ -847,7 +847,7 @@ export class SavedWorkspaces {
       this.#sessions.end?.(id).catch((error: unknown) => {
         console.warn("could not close a session that ended", error);
       });
-    if (live.unknown) this.#lookAgain();
+    if (live.unknown && watch) this.#lookAgain();
   }
 
   /**
@@ -869,6 +869,10 @@ export class SavedWorkspaces {
       await answered.closed;
       const live = await this.#settledSessions();
       if (shownAll) return;
+      for (const id of named) if (id !== undefined) live.forget(id);
+      // Known rows can open even when another holder has not answered. Keep
+      // this watcher until discovery is complete rather than nesting watchers.
+      if (!this.#heldWorkspace) this.#openBehind(live, false);
       if (live.unknown) {
         if (asking.size === 0) this.#sayUnlisted();
         return;
@@ -877,9 +881,6 @@ export class SavedWorkspaces {
       for (const stop of asking.values()) stop();
       asking.clear();
       stopWatching();
-      for (const id of named) if (id !== undefined) live.forget(id);
-      // Restore session shows them otherwise: some may be of its panes.
-      if (!this.#heldWorkspace) this.#openBehind(live);
     };
     // A closed pane says nothing more. It leaves its tab before its terminal
     // is closed, so this looks once both are done.
@@ -921,14 +922,14 @@ export class SavedWorkspaces {
   }
 
   /** Opens tabs for sessions that have none, and leaves what is in front there. */
-  #openBehind(live: LiveSessions): void {
+  #openBehind(live: LiveSessions, watch = true): void {
     const shown = this.#app.workspace.activeTab?.id;
     // A restore may have opened some since they were listed.
     this.#forgetShown(live);
     this.openingSaved = true;
     this.#keepStart = true;
     try {
-      this.#openUnclaimed(live);
+      this.#openUnclaimed(live, watch);
       if (shown !== undefined) this.#app.workspace.activateTab(shown);
     } finally {
       this.openingSaved = false;

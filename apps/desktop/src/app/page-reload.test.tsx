@@ -239,6 +239,37 @@ describe("a page that loads while sessions run", () => {
     expect(backend.started).toBe(2);
   });
 
+  it.each([false, true])(
+    "opens newly known sessions when rediscovery is complete: %s",
+    async (complete) => {
+      const backend = new Backend();
+      const store = fakeWorkspace();
+      const saved = backend.run({ outlives: true });
+      await load(backend, store);
+      await settle();
+      const known = backend.run({ kind: "ssh", hostId: "web", outlives: true });
+      const page = backend.page.bind(backend);
+      const discover = vi
+        .fn<NonNullable<SessionClient["discovery"]>>()
+        .mockResolvedValueOnce({ sessions: [], complete: false })
+        .mockResolvedValue({ sessions: [known.view], complete });
+      vi.spyOn(backend, "page").mockImplementation(() => {
+        const made = page();
+        made.client.discovery = discover;
+        return made;
+      });
+      const app = await load(backend, store);
+      await vi.waitFor(() =>
+        expect(new Set(terminals(app).map((one) => one.keptSession))).toEqual(
+          new Set([saved.view.id, known.view.id]),
+        ),
+      );
+      expect(discover.mock.calls.length).toBeGreaterThanOrEqual(2);
+      await vi.waitFor(() => expect(known.attaches).toBe(1));
+      expect(backend.started).toBe(2);
+    },
+  );
+
   it("offers Try again through the workspace toast when closing a recovery record fails", async () => {
     const backend = new Backend();
     const held = backend.run({ end: { exitCode: null, lost: true } });
