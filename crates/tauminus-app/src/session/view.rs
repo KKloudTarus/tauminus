@@ -8,8 +8,8 @@
 //! more.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 use tauminus_domain::{FlowControl, SessionId, SessionMeta, TerminalSize};
 use tokio::sync::{mpsc, oneshot};
@@ -17,7 +17,7 @@ use tracing::debug;
 
 use super::screen::ScreenHistory;
 use super::{Pump, SessionError, SessionManager, ShellState, lock};
-use crate::ports::OutputSink;
+use crate::ports::{KeptShells, OutputSink};
 
 /// The number of the view a session starts with. Later ones count up.
 pub const FIRST_VIEW: u32 = 1;
@@ -109,6 +109,7 @@ impl ViewRequest {
 
 /// A session whose stream ended.
 struct Ended {
+    record: Option<RecoveryRecord>,
     screen: ScreenHistory,
     at: u64,
     meta: SessionMeta,
@@ -116,6 +117,11 @@ struct Ended {
     seen: bool,
     /// Orders the sessions by when they ended.
     order: u64,
+}
+
+struct RecoveryRecord {
+    kept: Arc<dyn KeptShells>,
+    runtime: tokio::runtime::Handle,
 }
 
 /// Keeps all unseen exits and the latest seen ones until closed.
@@ -158,6 +164,7 @@ impl EndedSessions {
         self.kept.insert(
             id,
             Ended {
+                record: None,
                 screen,
                 at,
                 meta,
@@ -184,7 +191,12 @@ impl EndedSessions {
     }
 
     pub(super) fn forget(&mut self, id: SessionId) -> bool {
-        self.kept.remove(&id).is_some()
+        if let Some(mut ended) = self.kept.remove(&id) {
+            release_record(id, ended.record.take());
+            true
+        } else {
+            false
+        }
     }
 
     /// Gives `view` the last screen of `id` and how it ended. A page that
@@ -198,8 +210,9 @@ impl EndedSessions {
         let shell = ended.screen.shell();
         let drawn = match ended.screen.snapshot_with_above(true) {
             Ok(snapshot) => view.sink.send_screen(ended.at, snapshot),
-            // Too much for the model to draw. How it ended still counts.
-            Err(_) => true,
+            // Ordinary exits still count when the model cannot draw. A durable
+            // recovery message must reach a view before its record can go.
+            Err(_) => ended.record.is_none(),
         };
         if !drawn {
             return Err(SessionError::ViewReplaced);
@@ -214,12 +227,39 @@ impl EndedSessions {
             meta: ended.meta.clone(),
         };
         ended.seen = true;
+        release_record(id, ended.record.take());
         self.trim();
         Ok(attached)
     }
 }
 
+fn release_record(id: SessionId, record: Option<RecoveryRecord>) {
+    if let Some(RecoveryRecord { kept, runtime }) = record {
+        runtime.spawn_blocking(move || kept.forget(id));
+    }
+}
+
 impl SessionManager {
+    /// Retains durable recovery evidence until a view receives it or closes.
+    pub(crate) fn keep_ended_record(
+        &self,
+        slot: super::SessionSlot,
+        meta: SessionMeta,
+        words: &str,
+        end: SessionEnd,
+        record: Option<Arc<dyn KeptShells>>,
+    ) {
+        let (id, size) = slot.into_parts();
+        let mut screen = ScreenHistory::new(size);
+        screen.output(words.as_bytes());
+        let mut ended = lock(&self.ended);
+        ended.keep(id, screen, 0, meta, end, false);
+        ended.kept.get_mut(&id).expect("just inserted").record =
+            record.map(|kept| RecoveryRecord {
+                kept,
+                runtime: tokio::runtime::Handle::current(),
+            });
+    }
     /// Shows session `id` in a new view: `sink` gets a checkpoint, then every
     /// byte after it, then the end. The view before it gets nothing from then
     /// on, so of two that attach in a row the last one stays. A session that

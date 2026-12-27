@@ -265,7 +265,10 @@ impl App {
     /// Gives the ids of those that still run.
     fn restore(&self) -> Vec<SessionId> {
         let (shells, launcher) = (self.shells.clone(), Arc::clone(&self.launcher));
-        self.blocking(move || shells.restore(&*launcher, None));
+        self.blocking(move || {
+            let kept: Arc<dyn KeptShells> = launcher;
+            shells.restore(&kept, None)
+        });
         let all = self.sessions.list().into_iter();
         all.filter(|one| one.end.is_none())
             .map(|one| one.id)
@@ -634,7 +637,10 @@ fn an_agent_is_in_the_list_again_and_a_shell_is_not() {
     );
     let (shells, launcher) = (next.shells.clone(), Arc::clone(&next.launcher));
     let list = Arc::clone(&agents);
-    next.blocking(move || shells.restore(&*launcher, Some((&list, &screens))));
+    next.blocking(move || {
+        let kept: Arc<dyn KeptShells> = launcher;
+        shells.restore(&kept, Some((&list, &screens)))
+    });
     let rows = agents.rows();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].attached, Some(agent));
@@ -685,11 +691,25 @@ fn a_lost_holder_is_told_once() {
         states.iter().all(|(_, state)| *state == lost).then_some(())
     });
 
+    for _ in 0..2 {
+        let app = App::start(&home);
+        assert_eq!(app.restore(), []);
+        assert!(
+            app.sessions
+                .list()
+                .iter()
+                .any(|one| one.id == unseen && !one.seen && one.end.is_some_and(|end| end.lost))
+        );
+        assert!(app.kept().iter().any(|(id, _)| *id == unseen));
+    }
     let app = App::start(&home);
     assert_eq!(app.restore(), []);
     let view = app.show(unseen);
     view.wait("was lost");
     assert!(view.0.lock().unwrap().lost);
+    eventually("the shown loss to be forgotten", || {
+        app.kept().is_empty().then_some(())
+    });
     drop(app);
     let app = App::start(&home);
     app.restore();

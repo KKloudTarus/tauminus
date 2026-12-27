@@ -111,7 +111,7 @@ impl LocalShells {
     /// nobody takes that for no sessions.
     pub fn restore(
         &self,
-        kept: &dyn KeptShells,
+        kept: &Arc<dyn KeptShells>,
         agents: Option<(&Arc<AgentSessions>, &dyn ScreenModel)>,
     ) -> bool {
         let found = match kept.list() {
@@ -124,13 +124,14 @@ impl LocalShells {
         let (silent, here): (Vec<_>, Vec<_>) =
             (found.into_iter()).partition(|one| one.state == KeptState::Unreachable);
         for one in here {
-            self.restore_one(kept, one, agents);
+            self.restore_one(Arc::clone(kept), one, agents);
         }
         // Each is given its time to answer, and the window waits for the last.
         let runtime = tokio::runtime::Handle::current();
         std::thread::scope(|scope| {
             for one in silent {
                 let runtime = &runtime;
+                let kept = Arc::clone(kept);
                 scope.spawn(move || {
                     let _runtime = runtime.enter();
                     self.restore_one(kept, one, agents);
@@ -142,7 +143,7 @@ impl LocalShells {
 
     fn restore_one(
         &self,
-        kept: &dyn KeptShells,
+        kept: Arc<dyn KeptShells>,
         KeptSession { id, state }: KeptSession,
         agents: Option<(&Arc<AgentSessions>, &dyn ScreenModel)>,
     ) {
@@ -204,11 +205,16 @@ impl LocalShells {
                 true,
             ),
         };
+        let record = match state {
+            KeptState::Orphaned { .. } | KeptState::Lost { restarted: false } => Some(kept),
+            KeptState::Here | KeptState::Unreachable => None,
+            KeptState::Ended { .. } | KeptState::Lost { restarted: true } => {
+                kept.forget(id);
+                None
+            }
+        };
         self.sessions
-            .keep_ended(slot, meta, words, SessionEnd { code, lost });
-        if !matches!(state, KeptState::Here | KeptState::Unreachable) {
-            kept.forget(id);
-        }
+            .keep_ended_record(slot, meta, words, SessionEnd { code, lost }, record);
     }
 
     /// Starts a local shell and streams its output to `sink` until it exits.
@@ -237,6 +243,172 @@ impl LocalShells {
 mod tests {
     use super::*;
     use crate::session::SessionConfig;
+
+    struct DurableLost(std::sync::atomic::AtomicBool, KeptState);
+
+    impl KeptShells for DurableLost {
+        fn list(&self) -> Result<Vec<KeptSession>, String> {
+            Ok(if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                vec![KeptSession {
+                    id: SessionId::new(4711),
+                    state: self.1,
+                }]
+            } else {
+                vec![]
+            })
+        }
+        fn attach(
+            &self,
+            _: SessionId,
+        ) -> Result<(HeldNote, TerminalSize, crate::ports::TerminalStream), String> {
+            unreachable!()
+        }
+        fn forget(&self, _: SessionId) {
+            self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn set_looks(&self, _: &crate::held::Looks) {}
+        fn release(&self) -> Result<tauminus_domain::hold::Upgrade, String> {
+            unreachable!()
+        }
+    }
+
+    struct RecoveryView(bool, Option<u64>);
+    impl OutputSink for RecoveryView {
+        fn page(&self) -> Option<u64> {
+            self.1
+        }
+        fn send_output(&self, _: u64, _: Vec<u8>) -> Result<(), crate::ports::SinkClosed> {
+            Ok(())
+        }
+        fn send_exit(&self, _: Option<u32>) {}
+        fn send_screen(&self, _: u64, snapshot: crate::ScreenSnapshot) -> bool {
+            assert!(snapshot.contents.contains("This session was lost"));
+            assert!(snapshot.contents.contains("4711"));
+            assert!(snapshot.contents.contains("still runs"));
+            self.0
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unopened_lost_tab_retains_its_record_across_app_restarts() {
+        let record: Arc<dyn KeptShells> = Arc::new(DurableLost(
+            std::sync::atomic::AtomicBool::new(true),
+            KeptState::Orphaned { pid: Some(4711) },
+        ));
+        for _ in 0..2 {
+            let app = shells();
+            assert!(app.restore(&record, None));
+            assert_eq!(record.list().unwrap().len(), 1);
+            drop(app);
+            assert_eq!(record.list().unwrap().len(), 1);
+        }
+        let app = shells();
+        assert!(app.restore(&record, None));
+        let id = SessionId::new(4711);
+        assert!(
+            app.sessions
+                .attach_view(id, RecoveryView(false, None))
+                .await
+                .is_err()
+        );
+        assert_eq!(record.list().unwrap().len(), 1);
+        let stale_page = app.sessions.page();
+        app.sessions.page_gone();
+        assert!(
+            app.sessions
+                .attach_view(id, RecoveryView(true, Some(stale_page)))
+                .await
+                .is_err()
+        );
+        assert_eq!(record.list().unwrap().len(), 1);
+        let shown = app
+            .sessions
+            .attach_view(id, RecoveryView(true, None))
+            .await
+            .unwrap();
+        assert!(shown.end.unwrap().lost);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !record.list().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_an_unopened_lost_tab_releases_its_record() {
+        let record: Arc<dyn KeptShells> = Arc::new(DurableLost(
+            std::sync::atomic::AtomicBool::new(true),
+            KeptState::Orphaned { pid: Some(4711) },
+        ));
+        let app = shells();
+        assert!(app.restore(&record, None));
+        app.sessions.close(SessionId::new(4711)).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !record.list().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn closing_a_lost_tab_does_not_require_an_entered_runtime() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let record: Arc<dyn KeptShells> = Arc::new(DurableLost(
+            std::sync::atomic::AtomicBool::new(true),
+            KeptState::Orphaned { pid: Some(4711) },
+        ));
+        let app = shells();
+        runtime.block_on(async {
+            assert!(app.restore(&record, None));
+        });
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        app.sessions.close(SessionId::new(4711)).unwrap();
+        runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !record.list().unwrap().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        });
+    }
+
+    #[tokio::test]
+    async fn a_lost_program_without_a_known_pid_also_retains_its_record() {
+        for state in [
+            KeptState::Orphaned { pid: None },
+            KeptState::Lost { restarted: false },
+        ] {
+            let record: Arc<dyn KeptShells> =
+                Arc::new(DurableLost(std::sync::atomic::AtomicBool::new(true), state));
+            let app = shells();
+            assert!(app.restore(&record, None));
+            drop(app);
+            assert_eq!(record.list().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_known_exit_or_computer_restart_still_releases_its_record_immediately() {
+        for state in [
+            KeptState::Ended { code: Some(0) },
+            KeptState::Lost { restarted: true },
+        ] {
+            let record: Arc<dyn KeptShells> =
+                Arc::new(DurableLost(std::sync::atomic::AtomicBool::new(true), state));
+            let app = shells();
+            assert!(app.restore(&record, None));
+            assert_eq!(record.list().unwrap().len(), 0);
+        }
+    }
 
     struct Unused;
 
