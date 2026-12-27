@@ -6,9 +6,9 @@
 //!
 //! [`AgentSessions`] keeps one record per [`SessionKey`]: two sessions of one
 //! agent in one project are two keys, so two records, and nothing merges
-//! them (9.1-R3). A record holds the applied [`AgentState`], the launch key
-//! the journal names it by, and the agent CLI's conversation reference
-//! beside it, which is never used to find a record (1-R15).
+//! them (9.1-R3). A record holds the applied [`AgentState`], its launch key,
+//! and the agent CLI's conversation reference beside it, which is never used
+//! to find a record (1-R15).
 //!
 //! # Evidence
 //!

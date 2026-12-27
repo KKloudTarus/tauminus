@@ -73,7 +73,7 @@ NATIVE = (
     "engine::identity_tests::an_unshared_identity_stays_out_of_every_published_document",
     "engine::tests::device_layout_seen_marks_agent_mode_and_sessions_stay_out_of_sync",
     "engine::tests::agent_mode_host_keys_never_enter_any_sync_document_and_are_stripped_on_receive",
-    "agent_fill::a_plain_agent_receives_only_user_input_on_each_launch",
+    "a_plain_agent_receives_only_user_input_on_each_launch",
     "a_plain_agent_gets_no_socket_from_a_login_that_forwards_one",
     "host_access::tests::a_plain_agent_gets_its_complete_data_before_its_pty",
     "ipc_tests::agent_terminal::a_saved_host_agent_delivers_its_key_and_screen_to_the_webview",

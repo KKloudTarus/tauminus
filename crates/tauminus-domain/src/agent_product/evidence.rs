@@ -37,7 +37,7 @@ pub struct Presence {
     /// A native binary whose version resource names the product and its
     /// vendor, for an install the catalog has no path for.
     pub signer: Option<Signer>,
-    /// What tells a Linux process of the product whose executable is at no
+    /// What tells a Linux or macOS process of the product whose executable is at no
     /// catalog path: a binary in a folder other programs share, or a Python
     /// interpreter.
     pub process: Option<ProcessEvidence>,
@@ -176,7 +176,7 @@ pub struct Signer {
     pub company: &'static str,
 }
 
-/// Evidence a Linux process carries beyond its executable's name. Each path is
+/// Evidence a Linux or macOS process carries beyond its executable's name. Each path is
 /// written as an [`EntryPoint`](super::EntryPoint) path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessEvidence {

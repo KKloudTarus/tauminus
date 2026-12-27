@@ -225,23 +225,33 @@ impl Sshd {
     /// found by its pid, leads a process group with its own children, and
     /// the whole group goes. Nothing else on the machine is touched.
     pub(crate) fn kill_sessions(&self) {
-        let children = Command::new("pgrep")
-            .args(["-P", &self.child.id().to_string()])
-            .stderr(Stdio::null())
-            .output_text();
-        let groups: Vec<String> = children
-            .split_whitespace()
-            .map(|pid| format!("-{pid}"))
-            .collect();
-        assert!(!groups.is_empty(), "sshd has no session to kill");
-        let status = Command::new("kill")
-            .arg("-KILL")
-            .arg("--")
-            .args(&groups)
-            .status()
-            .expect("kill runs");
-        assert!(status.success(), "could not kill {groups:?}");
+        kill_sessions_of(self.pid());
     }
+
+    pub(crate) fn pid(&self) -> u32 {
+        self.child.id()
+    }
+}
+
+/// [`Sshd::kill_sessions`] of the sshd with this pid, for a hook that cannot
+/// borrow it.
+pub(crate) fn kill_sessions_of(sshd: u32) {
+    let children = Command::new("pgrep")
+        .args(["-P", &sshd.to_string()])
+        .stderr(Stdio::null())
+        .output_text();
+    let groups: Vec<String> = children
+        .split_whitespace()
+        .map(|pid| format!("-{pid}"))
+        .collect();
+    assert!(!groups.is_empty(), "sshd has no session to kill");
+    let status = Command::new("kill")
+        .arg("-KILL")
+        .arg("--")
+        .args(&groups)
+        .status()
+        .expect("kill runs");
+    assert!(status.success(), "could not kill {groups:?}");
 }
 
 impl Drop for Sshd {

@@ -866,7 +866,7 @@ fn manage_guard<R: tauri::Runtime>(app: &tauri::App<R>, saved: &Arc<tauminus_app
         let helpers = tauminus_app::guard_broker::HelperInstaller::new(
             tauminus_app::guard_broker::InstallerDeps {
                 new_nonce: rand::random,
-                version: tauminus_domain::agent_journal::HELPER_VERSION.to_owned(),
+                version: tauminus_domain::agent_helper::HELPER_VERSION.to_owned(),
                 links: Arc::clone(saved) as Arc<dyn tauminus_app::guard_broker::InstallLinks>,
                 source: Arc::new(guard::BundledHelpers::new(
                     app.path()
@@ -987,6 +987,21 @@ fn manage_agents<R: tauri::Runtime>(
     let consent = app
         .try_state::<Arc<dyn agents::AgentConsent>>()
         .map_or(consent, |injected| Arc::clone(&injected));
+    // A test may have managed a passive hub first; managing again keeps it,
+    // and the producer then stays off rather than feed a hub nobody reads.
+    // Both happen in setup, before any session attaches: also before those of
+    // the last run are looked for, since a pane is observed from its attach on.
+    let hub = Arc::new(tauminus_app::observer::ObservationHub::new(
+        observed_agents::OBSERVER_MODE,
+    ));
+    if app.manage(observed_agents::ObservedAgents::new(hub.clone())) {
+        let probe = tauminus_pty::local_probe();
+        #[cfg(test)]
+        let probe = app
+            .try_state::<Arc<dyn tauminus_app::ports::ForegroundProbe>>()
+            .map_or(probe, |injected| Arc::clone(&injected));
+        observed_agents::start_observer(sessions, &hub, probe);
+    }
     app.state::<Arc<held::Kept>>().look(
         app.state::<LocalShells>().inner().clone(),
         Arc::clone(&agent_sessions),
@@ -997,15 +1012,6 @@ fn manage_agents<R: tauri::Runtime>(
             .with_consent(consent)
             .with_state_store(state_store),
     );
-    // A test may have managed a passive hub first; managing again keeps it,
-    // and the producer then stays off rather than feed a hub nobody reads.
-    // Both happen in setup, before any session attaches.
-    let hub = Arc::new(tauminus_app::observer::ObservationHub::new(
-        observed_agents::OBSERVER_MODE,
-    ));
-    if app.manage(observed_agents::ObservedAgents::new(hub.clone())) {
-        observed_agents::start_observer(sessions, &hub);
-    }
 }
 
 fn manage_clipboard_gate<R: tauri::Runtime>(app: &tauri::App<R>, sessions: Arc<SessionManager>) {
@@ -1426,6 +1432,33 @@ fn init_process() {
     }
 }
 
+#[cfg(unix)]
+struct LoginShell {
+    _asked: tauminus_pty::LoginShell,
+}
+
+#[cfg(unix)]
+impl tauri::Resource for LoginShell {}
+
+/// Keeps the shell for the app's life. It sits in the app's resource table,
+/// which Tauri clears before it exits or restarts, so a shell that still runs
+/// ends then.
+#[cfg(unix)]
+fn hold_login_shell<R: tauri::Runtime>(app: &tauri::AppHandle<R>, asked: tauminus_pty::LoginShell) {
+    app.resources_table().add(LoginShell { _asked: asked });
+}
+
+/// Finds out where a terminal finds programs (ADR 0054). Not before the setup: a
+/// second launch has handed over and ended by then.
+fn read_login_path<R: tauri::Runtime>(app: &tauri::App<R>) {
+    #[cfg(unix)]
+    if let Some(asked) = tauminus_pty::read_login_path() {
+        hold_login_shell(app.handle(), asked);
+    }
+    #[cfg(not(unix))]
+    let _ = app;
+}
+
 pub fn run() -> anyhow::Result<()> {
     init_process();
 
@@ -1443,6 +1476,7 @@ pub fn run() -> anyhow::Result<()> {
         .manage(update::Updates::default())
         .invoke_handler(bounded_invoke_handler(invoke_handler()))
         .setup(|app| {
+            read_login_path(app);
             ipc_bounds::attach(app.handle());
             let paths = resolve_paths(app)?;
             // Before anything in the data folder is opened: another desktop

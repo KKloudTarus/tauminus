@@ -144,6 +144,8 @@ impl Preflight {
         } else {
             OsFamily::Posix
         };
+        // Not in the time of the check: a launch waits for its answer.
+        crate::search_path::ready(&HostRef::Local).await;
         probe_inventory(
             &HostRef::Local,
             family,
@@ -214,6 +216,8 @@ impl Preflight {
             inventory = HostInventory::default();
         }
         inventory.host_binding = binding;
+        // Not in the time of the first group.
+        crate::search_path::ready(host).await;
         probe_inventory(
             host,
             family,

@@ -29,11 +29,6 @@ path = "fuzz_targets/hold_frame.rs"
 doc = false
 
 [[bin]]
-name = "hook_journal"
-path = "fuzz_targets/hook_journal.rs"
-doc = false
-
-[[bin]]
 name = "osc_status"
 path = "fuzz_targets/osc_status.rs"
 doc = false

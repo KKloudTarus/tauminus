@@ -80,6 +80,7 @@ use tauminus_agents::LaunchPlan;
 use tauminus_app::PlainStaging;
 use tauminus_app::ports::Terminator;
 use tauminus_domain::agent_launch::{MAX_ARG_BYTES, MAX_ARGS};
+use tauminus_domain::windows_command::{self, BatchRefused};
 
 use super::launch_error;
 use crate::ipc::CommandError;
@@ -449,65 +450,18 @@ pub(super) fn windows_word(value: &str) -> String {
     quoted
 }
 
-/// Appends one word for a batch file run by cmd.exe, as the Rust standard
-/// library quotes `Command` arguments for one (CVE-2024-24576): a word with
-/// any ASCII symbol outside a known safe set is quoted, `"` doubles, and each
-/// `%` becomes `%%cd:~,%`, which cmd.exe reads as `%` followed by an empty
-/// substring of `%cd%`, so no `%name%` expands. O(n).
-fn batch_word(line: &mut String, word: &str, always_quote: bool) {
-    const UNQUOTED: &str = r"#$*+-./:?@\_";
-    let quote = always_quote
-        || word.is_empty()
-        || word.ends_with('\\')
-        || word.chars().any(|c| {
-            (c.is_ascii() && !(c.is_ascii_alphanumeric() || UNQUOTED.contains(c))) || c.is_control()
-        });
-    if quote {
-        line.push('"');
-    }
-    let mut slashes = 0;
-    for c in word.chars() {
-        if c == '\\' {
-            slashes += 1;
-        } else {
-            if c == '"' {
-                line.extend(repeat_n('\\', slashes));
-                line.push('"');
-            } else if c == '%' {
-                line.push_str("%%cd:~,");
-            }
-            slashes = 0;
-        }
-        line.push(c);
-    }
-    if quote {
-        line.extend(repeat_n('\\', slashes));
-        line.push('"');
-    }
-}
-
-/// The arguments of cmd.exe that run `script` with `args`. cmd.exe drops the
-/// outer quotes after `/c`; `/v:OFF` leaves `!` alone. O(n).
+/// The arguments of cmd.exe that run `script` with `args`, as the Rust
+/// standard library quotes them for a batch file (CVE-2024-24576). O(n).
 fn batch_line(script: &str, args: &[String]) -> Result<String, CommandError> {
-    if script.contains('"') || script.ends_with('\\') {
-        return Err(launch_error(
-            "The batch launcher's path cannot be passed to cmd.exe.",
-        ));
-    }
-    let mut line = String::from("/e:ON /v:OFF /d /c \"");
-    batch_word(&mut line, script, true);
-    for arg in args {
-        // cmd.exe ends a command at a line break.
-        if arg.contains(['\r', '\n']) {
-            return Err(launch_error(
-                "A batch launcher cannot receive an argument with a line break. Remove the line break from the agent's launch arguments.",
-            ));
-        }
-        line.push(' ');
-        batch_word(&mut line, arg, false);
-    }
-    line.push('"');
-    Ok(line)
+    windows_command::batch_arguments(script, args).map_err(|why| {
+        launch_error(match why {
+            BatchRefused::ScriptName => "The batch launcher's path cannot be passed to cmd.exe.",
+            // cmd.exe ends a command at a line break.
+            BatchRefused::LineBreak => {
+                "A batch launcher cannot receive an argument with a line break. Remove the line break from the agent's launch arguments."
+            }
+        })
+    })
 }
 
 /// A folder cmd.exe cannot start in: it would run in the Windows folder
@@ -1266,25 +1220,6 @@ mod tests {
             windows_word("quoted \"text\" and a trailing slash\\"),
             "\"quoted \\\"text\\\" and a trailing slash\\\\\""
         );
-    }
-
-    #[test]
-    fn batch_words_are_quoted_as_the_standard_library_does() {
-        let word = |text: &str| {
-            let mut line = String::new();
-            batch_word(&mut line, text, false);
-            line
-        };
-        assert_eq!(word("--model"), "--model");
-        assert_eq!(word(""), "\"\"");
-        assert_eq!(
-            word("Use 100% of the input"),
-            "\"Use 100%%cd:~,% of the input\""
-        );
-        assert_eq!(word("%PATH%"), "\"%%cd:~,%PATH%%cd:~,%\"");
-        assert_eq!(word("say \"hi\""), "\"say \"\"hi\"\"\"");
-        assert_eq!(word(r"C:\dir\"), r#""C:\dir\\""#);
-        assert_eq!(word("a&b|c<d>e^f!g"), "\"a&b|c<d>e^f!g\"");
     }
 
     #[test]

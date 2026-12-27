@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tauminus_domain::agent_product::AgentProduct;
 
@@ -52,6 +52,12 @@ struct Fake {
     open: Mutex<Vec<String>>,
     /// Paths and the files they link to.
     links: Mutex<HashMap<String, String>>,
+    /// Starts are the clock's, as on macOS.
+    clock: AtomicBool,
+    /// A process whose second read of a stat fails, and why.
+    stat_refused: Mutex<Option<(u32, Refused)>>,
+    /// A process the pass over all of them misses.
+    missed: Mutex<Option<u32>>,
 }
 
 impl Fake {
@@ -130,8 +136,13 @@ impl ProcFs for Arc<Fake> {
                 .unwrap()
                 .values()
                 .map(|p| p.stat)
+                .filter(|stat| *self.missed.lock().unwrap() != Some(stat.pid))
                 .collect(),
         )
+    }
+
+    fn starts_in_order(&self) -> bool {
+        !self.clock.load(Ordering::Relaxed)
     }
 
     fn stat(&self, pid: u32) -> Result<Stat, Refused> {
@@ -139,6 +150,11 @@ impl ProcFs for Arc<Fake> {
             && changed == pid
         {
             return Ok(stat);
+        }
+        if let Some((refused, reason)) = *self.stat_refused.lock().unwrap()
+            && refused == pid
+        {
+            return Err(reason);
         }
         self.procs
             .lock()
@@ -256,6 +272,16 @@ fn the_prompt_reads_no_foreground_and_each_install_reads_as_its_product() {
             "/home/me/.npm-global/lib/node_modules/@anthropic-ai/claude-code-linux-x64/claude",
             "claude-code",
         ),
+        (
+            "/opt/homebrew/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex",
+            "codex",
+        ),
+        (
+            "/opt/homebrew/Caskroom/claude-code/2.1.352/claude",
+            "claude-code",
+        ),
+        ("/Users/me/.opencode/bin/opencode", "opencode"),
+        ("/usr/local/Caskroom/codex/0.180.0/bin/codex", "codex"),
     ] {
         fake.job(300, SHELL, 300, executable, "agent");
         fake.front(300);
@@ -400,6 +426,19 @@ fn only_the_shells_terminal_and_session_count() {
     assert_eq!(read(&probe, &lease), ForegroundRead::OtherProcess);
 }
 
+/// The clock was set back between an agent's start and its tool's.
+#[test]
+fn a_tool_older_than_its_agent_by_the_clock_is_still_its_child() {
+    let fake = Fake::new();
+    fake.clock.store(true, Ordering::Relaxed);
+    let (probe, lease) = probe(&fake);
+    fake.job(300, SHELL, 300, CLAUDE, "claude");
+    fake.job(301, 300, 300, RG, "rg needle");
+    fake.edit(301, |stat| stat.start = 15);
+    fake.front(300);
+    assert_eq!(read(&probe, &lease), candidate("claude-code", 300));
+}
+
 #[test]
 fn a_reused_pid_never_reads_as_the_shell_or_as_a_parent() {
     let fake = Fake::new();
@@ -466,6 +505,114 @@ fn ctrl_z_and_bg_suspend_and_only_a_clean_prompt_is_no_foreground() {
     );
 }
 
+/// The run's own process in the background keeps it, whatever the other jobs
+/// are: ones before it that nobody can read, or more than are looked at.
+#[test]
+fn a_run_in_the_background_lives_whatever_else_runs_there() {
+    let fake = Fake::new();
+    let (probe, lease) = probe(&fake);
+    let suspended = ForegroundRead::Unavailable(Unavailable::Suspended);
+    fake.job(300, SHELL, 300, CLAUDE, "claude");
+    fake.front(300);
+    assert_eq!(read(&probe, &lease), candidate("claude-code", 300));
+    // `bg`, with its program unreadable at that moment.
+    fake.front(SHELL);
+    for reason in [Refused::Failed, Refused::Denied] {
+        fake.refuse(300, reason);
+        assert_eq!(read(&probe, &lease), suspended);
+    }
+    fake.job(300, SHELL, 300, CLAUDE, "claude");
+    // Behind more jobs than one read inspects, none of them readable.
+    for pid in 200..=200 + u32::try_from(MAX_INSPECTED).unwrap() {
+        fake.job(pid, SHELL, pid, "/usr/bin/sleep", "sleep 100");
+        fake.refuse(pid, Refused::Denied);
+    }
+    assert_eq!(read(&probe, &lease), suspended);
+    // Its session cannot be read for a moment.
+    fake.edit(300, |stat| stat.session = NO_SESSION);
+    assert_eq!(read(&probe, &lease), suspended);
+    fake.edit(300, |stat| stat.session = SHELL_GROUP);
+    // `fg`: the same run.
+    fake.front(300);
+    assert_eq!(read(&probe, &lease), candidate("claude-code", 300));
+    // It exits; the other jobs do not keep it, nor does its reused pid.
+    fake.front(SHELL);
+    fake.remove(300);
+    assert_eq!(read(&probe, &lease), ForegroundRead::NoForeground);
+    fake.job(300, SHELL, 300, "/usr/bin/sleep", "sleep 100");
+    fake.edit(300, |stat| stat.start += 1);
+    assert_eq!(read(&probe, &lease), ForegroundRead::NoForeground);
+}
+
+/// A pass that misses the run's process is no proof of its end: its own record
+/// is.
+#[test]
+fn a_run_the_pass_misses_is_looked_up_by_its_own_record() {
+    let fake = Fake::new();
+    let (probe, lease) = probe(&fake);
+    fake.job(300, SHELL, 300, CLAUDE, "claude");
+    fake.front(300);
+    assert_eq!(read(&probe, &lease), candidate("claude-code", 300));
+    fake.front(SHELL);
+    *fake.missed.lock().unwrap() = Some(300);
+    let suspended = ForegroundRead::Unavailable(Unavailable::Suspended);
+    assert_eq!(read(&probe, &lease), suspended);
+    *fake.stat_refused.lock().unwrap() = Some((300, Refused::Failed));
+    assert_eq!(
+        read(&probe, &lease),
+        ForegroundRead::Failed(ReadFailure::Identity)
+    );
+    for end in [Refused::Gone, Refused::Failed] {
+        *fake.stat_refused.lock().unwrap() = (end == Refused::Gone).then_some((300, end));
+        fake.edit(300, |stat| stat.start += 1);
+        assert_eq!(read(&probe, &lease), ForegroundRead::NoForeground);
+    }
+}
+
+/// Each root keeps its own agent, and forgets it when its session ends.
+#[test]
+fn an_agent_is_kept_for_the_root_it_was_found_in() {
+    let fake = Fake::new();
+    let (probe, lease) = probe(&fake);
+    fake.job(300, SHELL, 300, CLAUDE, "claude");
+    fake.front(300);
+    assert_eq!(read(&probe, &lease), candidate("claude-code", 300));
+    fake.front(SHELL);
+    fake.refuse(300, Refused::Failed);
+    let other = probe.register(SHELL).unwrap();
+    assert_eq!(read(&probe, &other), ForegroundRead::NoForeground);
+    assert_eq!(probe.found.lock().unwrap().len(), 1);
+    drop(lease);
+    assert_eq!(read(&probe, &other), ForegroundRead::NoForeground);
+    assert!(probe.found.lock().unwrap().is_empty());
+}
+
+/// A read that fails on the way is neither the agent nor another program:
+/// the run stays, stale, until a later one can tell.
+#[test]
+fn a_process_that_cannot_be_read_again_is_no_answer() {
+    let fake = Fake::new();
+    let (probe, lease) = probe(&fake);
+    fake.job(300, SHELL, 300, CLAUDE, "claude");
+    fake.front(300);
+    for pid in [300, SHELL] {
+        *fake.stat_refused.lock().unwrap() = Some((pid, Refused::Failed));
+        assert_eq!(
+            read(&probe, &lease),
+            ForegroundRead::Failed(ReadFailure::Identity)
+        );
+        *fake.stat_refused.lock().unwrap() = Some((pid, Refused::Gone));
+        assert_eq!(read(&probe, &lease), ForegroundRead::OtherProcess);
+    }
+    *fake.stat_refused.lock().unwrap() = None;
+    // The shell's own session is not known.
+    fake.edit(SHELL, |stat| stat.session = NO_SESSION);
+    assert_eq!(
+        read(&probe, &lease),
+        ForegroundRead::Failed(ReadFailure::Identity)
+    );
+}
+
 /// PowerShell has no job control: what it runs stays in its own group, so
 /// the terminal's foreground group never leaves the shell (#1152).
 #[test]
@@ -511,6 +658,19 @@ fn under_pwsh_the_shells_own_group_holds_what_runs_in_front() {
     fake.job(401, 400, 401, CLAUDE, "claude");
     fake.front(401);
     assert_eq!(read(&probe, &lease), candidate("claude-code", 401));
+}
+
+/// The clock was set back between the shell's start and its agent's.
+#[test]
+fn under_pwsh_an_agent_older_than_the_shell_by_the_clock_is_in_front() {
+    let fake = Fake::new();
+    let mut shell = fake.stat(SHELL).unwrap();
+    shell.start = 1000;
+    fake.put(shell, PWSH, "pwsh");
+    fake.clock.store(true, Ordering::Relaxed);
+    let (probe, lease) = probe(&fake);
+    fake.job(300, SHELL, SHELL, CLAUDE, "claude");
+    assert_eq!(read(&probe, &lease), candidate("claude-code", 300));
 }
 
 /// A shell that cannot be read is no proof of a prompt: the run of an agent
@@ -790,7 +950,7 @@ fn without_pidfd_the_watch_fails_and_the_prompt_still_ends_the_run() {
     let ForegroundRead::Candidate(found) = read(&probe, &lease) else {
         panic!("claude is in front");
     };
-    assert!(probe.watch_exit(found.process, Box::new(|| {})).is_err());
+    assert!(probe.watch_exit(found.process, Box::new(|_| {})).is_err());
     fake.remove(300);
     fake.front(SHELL);
     assert_eq!(read(&probe, &lease), ForegroundRead::NoForeground);
@@ -907,6 +1067,12 @@ fn a_shared_folder_binary_is_its_product_only_with_its_own_file_open() {
         (
             "kiro-cli",
             "kiro-cli",
+            "/Users/me/Library/Application Support/kiro-cli/data.sqlite3",
+            "kiro-cli whoami",
+        ),
+        (
+            "kiro-cli",
+            "kiro-cli",
             "/home/me/.local/share/kiro-cli/data.sqlite3",
             "kiro-cli whoami",
         ),
@@ -930,13 +1096,54 @@ fn a_shared_folder_binary_is_its_product_only_with_its_own_file_open() {
     }
 }
 
-/// Aider runs as the system's Python with its tool environment's script,
-/// typed through a link in `~/.local/bin` (#1130).
+/// Cursor CLI on macOS runs on the Node of its own release, behind options.
 #[test]
-fn python_running_a_package_environments_script_is_its_product() {
+fn cursors_own_node_running_its_release_is_its_product() {
     let fake = Fake::new();
     let (probe, lease) = probe(&fake);
-    let python = "/usr/bin/python3.12";
+    let release = "/Users/me/.local/share/cursor-agent/versions/2026.12.23-045d656";
+    let node = format!("{release}/node");
+    let line = |script: &str| {
+        format!("/Users/me/.local/bin/cursor-agent --disable-sigusr1 --use-system-ca {script}")
+    };
+    let own = format!("{release}/index.js");
+    fake.links.lock().unwrap().insert(own.clone(), own.clone());
+    fake.job(300, SHELL, 300, &node, &line(&own));
+    fake.front(300);
+    assert_eq!(read(&probe, &lease), candidate("cursor", 300));
+    // The worker a session started, in its group, stays for minutes after it.
+    let worker = line(&format!("{own} worker-server"));
+    fake.job(310, 300, 300, &node, &worker);
+    assert_eq!(read(&probe, &lease), candidate("cursor", 300));
+    fake.remove(300);
+    fake.edit(310, |stat| stat.parent = 1);
+    fake.front(SHELL);
+    assert_eq!(read(&probe, &lease), ForegroundRead::NoForeground);
+    fake.remove(310);
+    fake.front(300);
+    let other = "/Users/me/index.js";
+    fake.links
+        .lock()
+        .unwrap()
+        .insert(other.into(), other.into());
+    fake.job(300, SHELL, 300, &node, &line(other));
+    assert_eq!(read(&probe, &lease), ForegroundRead::OtherProcess);
+}
+
+/// Aider runs as the system's Python with its tool environment's script,
+/// typed through a link in `~/.local/bin` (#1130). Homebrew's Python on macOS
+/// runs on as the app inside its framework (#1175).
+#[test]
+fn python_running_a_package_environments_script_is_its_product() {
+    aider_runs_as("/usr/bin/python3.12");
+    aider_runs_as(
+        "/opt/homebrew/Cellar/python@3.12/3.12.14/Frameworks/Python.framework/Versions/3.12/Resources/Python.app/Contents/MacOS/Python",
+    );
+}
+
+fn aider_runs_as(python: &str) {
+    let fake = Fake::new();
+    let (probe, lease) = probe(&fake);
     let env = "/home/me/.local/share/uv/tools/aider-chat/bin";
     let shim = "/home/me/.local/bin/aider";
     fake.links

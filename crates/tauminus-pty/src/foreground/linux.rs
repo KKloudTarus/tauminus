@@ -26,7 +26,9 @@ use nix::errno::Errno;
 use nix::fcntl::OFlag;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
-use tauminus_app::ports::{ExitCallback, ExitWatch, ExitWatchError, ProcessIdentity, ReadFailure};
+use tauminus_app::ports::{
+    ExitCallback, ExitWatch, ExitWatchError, ProcessIdentity, ReadFailure, WaitEnd,
+};
 
 use super::group::{ProcFs, Refused, Stat};
 
@@ -181,7 +183,8 @@ impl Drop for PidfdWatch {
 }
 
 /// Waits for the process's exit or the watch's drop, whichever comes first.
-/// A drop seen at the same time as the exit wins: no callback after it.
+/// A drop seen at the same time as the exit wins: no callback after it. A
+/// wait that breaks says so.
 fn wait(pidfd: &OwnedFd, cancelled: &OwnedFd, exited: ExitCallback) {
     loop {
         let mut fds = [
@@ -190,8 +193,7 @@ fn wait(pidfd: &OwnedFd, cancelled: &OwnedFd, exited: ExitCallback) {
         ];
         match poll(&mut fds, PollTimeout::NONE) {
             Err(Errno::EINTR) => continue,
-            // It cannot wait: the run stays until a read ends it.
-            Err(_) => return,
+            Err(_) => return exited(WaitEnd::Lost),
             Ok(_) => {}
         }
         if fds[1].revents().is_some_and(|events| !events.is_empty()) {
@@ -201,7 +203,7 @@ fn wait(pidfd: &OwnedFd, cancelled: &OwnedFd, exited: ExitCallback) {
             .revents()
             .is_some_and(|events| events.intersects(PollFlags::POLLIN))
         {
-            exited();
+            exited(WaitEnd::Exited);
             return;
         }
     }
@@ -215,40 +217,41 @@ fn look(process: ProcessIdentity, cancelled: &OwnedFd, exited: ExitCallback) {
         let mut fds = [PollFd::new(cancelled.as_fd(), PollFlags::POLLIN)];
         match poll(&mut fds, every) {
             Err(Errno::EINTR) | Ok(0) => {}
-            // Dropped, or it cannot wait: no callback.
-            Err(_) | Ok(_) => return,
+            // Dropped: no callback.
+            Ok(_) => return,
+            Err(_) => return exited(WaitEnd::Lost),
         }
         if ended(process) {
-            exited();
+            exited(WaitEnd::Exited);
             return;
         }
     }
 }
 
-/// Whether `process` is gone: no entry, another start time on its pid, or
-/// a zombie waiting to be reaped. A refused look is not an end. A thread
-/// group leader that exits before its other threads also shows as a
-/// zombie; agent CLIs do not do that, and the run then ends early rather
-/// than stay.
+/// Whether `process` is gone: no entry, a zombie, or another start time on its
+/// pid. A refused look is not an end.
 fn ended(process: ProcessIdentity) -> bool {
-    let line = match fs::read_to_string(format!("/proc/{}/stat", process.pid())) {
-        Ok(line) => line,
-        Err(error) => return refused(&error) == Refused::Gone,
-    };
-    let line = line.trim_end();
-    let Some(stat) = Stat::parse(line) else {
-        return false;
-    };
-    let zombie = line
-        .rsplit_once(") ")
-        .and_then(|(_, rest)| rest.split_ascii_whitespace().next())
-        .is_some_and(|state| matches!(state, "Z" | "X"));
-    stat.start != process.started() || zombie
+    match read_stat(process.pid()) {
+        Ok(stat) => stat.start != process.started(),
+        Err(reason) => reason == Refused::Gone,
+    }
 }
 
+/// A process's record. A zombie waiting to be reaped is gone. A thread group
+/// leader that exits before its other threads also shows as a zombie; agent
+/// CLIs do not do that, and the run then ends early rather than stay.
 fn read_stat(pid: u32) -> Result<Stat, Refused> {
-    let line = fs::read_to_string(format!("/proc/{pid}/stat")).map_err(|e| refused(&e))?;
-    Stat::parse(line.trim_end()).ok_or(Refused::Failed)
+    let line = fs::read(format!("/proc/{pid}/stat")).map_err(|e| refused(&e))?;
+    // The name in it is any bytes.
+    let line = String::from_utf8_lossy(&line);
+    let line = line.trim_end();
+    let state = line
+        .rsplit_once(") ")
+        .and_then(|(_, rest)| rest.split_ascii_whitespace().next());
+    if matches!(state, Some("Z" | "X")) {
+        return Err(Refused::Gone);
+    }
+    Stat::parse(line).ok_or(Refused::Failed)
 }
 
 fn refused(error: &io::Error) -> Refused {

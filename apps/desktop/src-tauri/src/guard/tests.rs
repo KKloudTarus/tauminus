@@ -20,7 +20,7 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 #[test]
-fn a_saved_windows_host_explains_the_local_helper_and_offers_no_install() {
+fn a_saved_windows_host_says_why_it_has_no_helper_and_offers_no_install() {
     let view = helper_view(
         HelperStatus::Unavailable {
             why: Unavailable::WindowsHost,
@@ -40,7 +40,7 @@ fn a_saved_windows_host_explains_the_local_helper_and_offers_no_install() {
         panic!("not unavailable");
     };
     assert_eq!(code, "windows-host");
-    assert!(reason.contains("on this computer only"));
+    assert!(reason.contains("Windows host"));
     assert_eq!(action, None);
     assert_eq!(offer, None);
     assert_eq!(remove, None);

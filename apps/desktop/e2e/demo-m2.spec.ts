@@ -11,7 +11,6 @@ import { frame } from "./pages/index.ts";
 // The Inspector docks beside the demo; retain room for its deliberate 40/60 split.
 test.use({ viewport: { width: 1440, height: 900 } });
 
-const shortcut = process.platform === "darwin" ? "Meta" : "Control";
 const seed = {
   groups: [],
   hosts: [],
@@ -123,7 +122,7 @@ test("M2 demo: add, split, maximise, flyout, reorder and restart", async ({ page
     await renameTab(page, 1, "Review");
     await expect(f.tabs).toHaveCount(2);
     await f.tabs.nth(0).click();
-    await page.keyboard.press(`${shortcut}+Shift+D`);
+    await page.keyboard.press("Control+Shift+D");
     await expect(f.panes).toHaveCount(2);
     await separator.focus();
     await page.keyboard.press("ArrowLeft");
@@ -147,7 +146,7 @@ test("M2 demo: add, split, maximise, flyout, reorder and restart", async ({ page
   await test.step("select the first tab through the rail flyout", async () => {
     await f.tabs.nth(1).click();
     await expect(f.tabs.nth(1)).toHaveAttribute("aria-selected", "true");
-    await page.keyboard.press(`${shortcut}+Shift+H`);
+    await page.keyboard.press("Control+Shift+H");
     await expect(f.rail).toBeVisible();
     await f.railHost("This computer").click();
     const flyout = f.flyout("This computer");
@@ -158,7 +157,7 @@ test("M2 demo: add, split, maximise, flyout, reorder and restart", async ({ page
     await expect(f.panes).toHaveCount(2);
     await expect(f.focusedScreen).toContainText("m2-session-survives-collapse");
     // Build is deliberately not the last restored tab: ignoring activeTab must fail.
-    await page.keyboard.press(`${shortcut}+Shift+H`);
+    await page.keyboard.press("Control+Shift+H");
     await expect(f.sidebar).toBeVisible();
   });
 
