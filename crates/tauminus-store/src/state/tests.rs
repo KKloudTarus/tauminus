@@ -1568,6 +1568,113 @@ fn partial_archive_with_distinct_wals(dir: &Dir) -> (Vec<u8>, Vec<u8>) {
 }
 
 #[test]
+fn interrupted_quarantine_moves_keep_the_matching_wal_at_the_original_stamp() {
+    for after_last_rename in [false, true] {
+        let dir = Dir::new("interrupted-move-wal-proof");
+        partial_archive_with_distinct_wals(&dir);
+        fs::remove_file(preserved(&dir, "-wal")).unwrap();
+        fs::rename(preserved(&dir, ""), dir.db()).unwrap();
+        let record = files::begin(&dir.0, NOW, vec![]).unwrap();
+        files::MOVE_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |from, to| {
+                if from.file_name().unwrap() == "state.db-shm" && !after_last_rename {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+                fs::rename(from, to)?;
+                assert!(
+                    from.file_name().unwrap() != "state.db-shm",
+                    "simulated crash after the last rename, before journal update"
+                );
+                Ok(())
+            }));
+        });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            files::finish_renames(&dir.0, record)
+        }));
+        files::MOVE_HOOK.with(|hook| *hook.borrow_mut() = None);
+        if after_last_rename {
+            assert!(
+                result.is_err(),
+                "the simulated process ended before updating its journal"
+            );
+        } else {
+            assert!(matches!(result.unwrap(), Err(StateError::Unavailable(_))));
+        }
+        let record = files::read_record(&dir.0).unwrap().unwrap();
+        let resumed = files::finish_renames(&dir.0, record).unwrap();
+        assert_eq!(resumed.stamp, STAMP);
+        let db = Connection::open(preserved(&dir, "")).unwrap();
+        let value: i64 = db
+            .query_row("SELECT value FROM quarantine_number", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(value, 2);
+    }
+}
+
+#[test]
+fn retargeting_an_unrelated_shm_records_each_copied_archive_member() {
+    let dir = Dir::new("retarget-recorded-db-wal-foreign-shm");
+    partial_archive_with_distinct_wals(&dir);
+    fs::remove_file(preserved(&dir, "-wal")).unwrap();
+    fs::rename(dir.0.join("state.db-wal"), preserved(&dir, "-wal")).unwrap();
+    fs::remove_file(dir.0.join("state.db-shm")).unwrap();
+    fs::write(preserved(&dir, "-shm"), b"unrelated archived shm").unwrap();
+    let before_db = fs::read(preserved(&dir, "")).unwrap();
+    let before_wal = fs::read(preserved(&dir, "-wal")).unwrap();
+    write_record(&dir, 1, &[preserved(&dir, ""), preserved(&dir, "-wal")]);
+    let expected = open_err(&dir);
+    let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &expected).unwrap();
+    let names = opened.notice.unwrap().files;
+    let copied = "state.db.broken-20261201T000010Z";
+    assert!(names.contains(&copied.to_owned()), "{names:?}");
+    assert!(names.contains(&format!("{copied}-wal")), "{names:?}");
+    let database = Connection::open(dir.0.join(copied)).unwrap();
+    let value: i64 = database
+        .query_row("SELECT value FROM quarantine_number", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(value, 2);
+    drop(database);
+    assert_eq!(fs::read(preserved(&dir, "")).unwrap(), before_db);
+    assert_eq!(fs::read(preserved(&dir, "-wal")).unwrap(), before_wal);
+}
+
+#[test]
+fn a_recorded_archive_is_isolated_from_a_foreign_wal_even_when_the_damaged_source_returns() {
+    let dir = Dir::new("recorded-archive-returned-source");
+    let (original, foreign_wal) = partial_archive_with_distinct_wals(&dir);
+    fs::remove_file(dir.0.join("state.db-wal")).unwrap();
+    fs::remove_file(dir.0.join("state.db-shm")).unwrap();
+    fs::write(dir.db(), garbage()).unwrap();
+    write_record(&dir, 1, &[preserved(&dir, "")]);
+    let expected = open_err(&dir);
+    let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &expected).unwrap();
+    let names = opened.notice.unwrap().files;
+    assert!(
+        !names.contains(&format!("state.db.broken-{STAMP}")),
+        "{names:?}"
+    );
+    let copy = names
+        .iter()
+        .find(|name| {
+            name.starts_with("state.db.broken-") && fs::read(dir.0.join(name)).unwrap() == original
+        })
+        .expect("independent recorded database copy");
+    let database = Connection::open(dir.0.join(copy)).unwrap();
+    let theme: String = database
+        .query_row("SELECT value FROM quarantine_theme", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(theme, "dark");
+    drop(database);
+    assert_eq!(fs::read(preserved(&dir, "")).unwrap(), original);
+    assert_eq!(fs::read(preserved(&dir, "-wal")).unwrap(), foreign_wal);
+    assert!(
+        names
+            .iter()
+            .any(|name| fs::read(dir.0.join(name)).unwrap() == garbage())
+    );
+}
+
+#[test]
 fn every_listed_database_in_a_rebuilt_partial_set_has_independent_correct_data() {
     for recorded in [false, true] {
         let dir = Dir::new("independent-partial-archive");
@@ -2547,6 +2654,7 @@ fn a_record_keeps_only_its_latest_paths() {
         phase: files::Phase::Creating,
         stamp: STAMP.into(),
         paths,
+        planned: std::collections::BTreeMap::default(),
     };
     files::notice_pending(&dir.0, record).unwrap();
     let read = files::read_record(&dir.0).unwrap().unwrap();
@@ -3338,11 +3446,16 @@ fn a_flush_error_while_start_empty_archives_the_marker_never_leaves_a_silent_bla
                 let notice = opened
                     .notice
                     .unwrap_or_else(|| panic!("{pair:?}: a silent open"));
-                for name in [
-                    format!("state.db.broken-{STAMP}"),
-                    format!("state.db.broken-{STAMP}-wal"),
-                ] {
-                    assert!(notice.files.contains(&name), "{pair:?}: {notice:?}");
+                // A returned active database gives the earlier set independent
+                // names. Require the same preserved bytes in the notice, rather
+                // than advertising the original DB beside a possibly foreign WAL.
+                let shown: Vec<_> = notice
+                    .files
+                    .iter()
+                    .map(|name| fs::read(dir.0.join(name)).unwrap())
+                    .collect();
+                for bytes in [garbage().clone(), b"wal bytes".to_vec()] {
+                    assert!(shown.contains(&bytes), "{pair:?}: {notice:?}");
                 }
             }
         }

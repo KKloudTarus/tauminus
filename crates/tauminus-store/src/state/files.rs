@@ -362,6 +362,8 @@ pub(super) struct Record {
     /// earlier quarantines whose notice was never dismissed; from phase 2 on
     /// they also hold this quarantine's files.
     pub paths: Vec<String>,
+    /// Native identities bound to destination suffixes before the first move.
+    pub planned: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -380,6 +382,7 @@ impl Record {
             "phase": self.phase as u8,
             "time": self.stamp,
             "paths": self.paths,
+            "planned": self.planned,
         })
         .to_string()
     }
@@ -406,10 +409,25 @@ impl Record {
             .iter()
             .map(|p| p.as_str().map(str::to_string))
             .collect::<Option<Vec<_>>>()?;
+        let planned: std::collections::BTreeMap<String, String> = serde_json::from_value(
+            value
+                .get("planned")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({})),
+        )
+        .ok()?;
+        if planned.len() > SUFFIXES.len()
+            || planned
+                .iter()
+                .any(|(suffix, id)| !SUFFIXES.contains(&suffix.as_str()) || id.len() > 128)
+        {
+            return None;
+        }
         Some(Self {
             phase,
             stamp,
             paths,
+            planned,
         })
     }
 
@@ -555,6 +573,7 @@ pub(super) fn begin(dir: &Path, now_secs: u64, earlier: Vec<String>) -> Result<R
         phase: Phase::Renaming,
         stamp,
         paths: earlier,
+        planned: available_identities(dir),
     };
     write_record(dir, &record)?;
     Ok(record)
@@ -580,13 +599,13 @@ pub(super) fn retarget(
     previous: &Record,
     mut earlier: Vec<String>,
 ) -> Result<Record, StateError> {
-    let stamp = free_stamp(dir, now_secs)?;
-    let partly_moved = !main_path(dir).exists() && target(dir, &previous.stamp, "").exists();
-    if partly_moved {
-        // Advertise the complete replacement set, not the unsafe old partial
-        // pair: its WAL destination may belong to somebody else. Preserve the
-        // original files, but remove these names even if the old journal had
-        // already recorded them. Other earlier archive sets remain listed.
+    let copy_stamp = free_stamp(dir, now_secs)?;
+    let main_present = main_path(dir).exists();
+    let old_database = target(dir, &previous.stamp, "");
+    let isolate = old_database.exists()
+        && ((!main_present && !previous.planned.contains_key(""))
+            || recorded(previous, &old_database));
+    if isolate {
         let old_set: Vec<_> = SUFFIXES
             .iter()
             .map(|suffix| target(dir, &previous.stamp, suffix))
@@ -596,30 +615,37 @@ pub(super) fn retarget(
                 .iter()
                 .all(|old| Path::new(name).file_name() != old.file_name())
         });
-    }
-    for suffix in SUFFIXES {
-        let active = dir.join(format!("{DB}{suffix}"));
-        let old = target(dir, &previous.stamp, suffix);
-        if partly_moved
-            && !active.exists()
-            && old.exists()
-            && (suffix.is_empty() || recorded(previous, &old))
-        {
-            let new = target(dir, &stamp, suffix);
-            copy_no_replace(&old, &new).map_err(|error| {
-                tracing::warn!(error = %error, "cannot preserve a partially moved set");
-                StateError::Unavailable(
-                    "the partially moved workspace could not be preserved under one name".into(),
-                )
-            })?;
+        for suffix in SUFFIXES {
+            let old = target(dir, &previous.stamp, suffix);
+            let active = dir.join(format!("{DB}{suffix}"));
+            if old.exists()
+                && (suffix.is_empty()
+                    || (recorded(previous, &old) && (main_present || !active.exists())))
+            {
+                let new = target(dir, &copy_stamp, suffix);
+                copy_no_replace(&old, &new).map_err(|error| {
+                    tracing::warn!(%error, "cannot preserve a partially moved set");
+                    StateError::Unavailable(
+                        "the partially moved workspace could not be preserved under one name"
+                            .into(),
+                    )
+                })?;
+                earlier.push(new.display().to_string());
+            }
         }
     }
     sync_dir(dir)?;
+    let stamp = if isolate && main_present {
+        free_stamp(dir, now_secs)?
+    } else {
+        copy_stamp
+    };
     earlier.push(archive_record(dir, now_secs)?);
     let record = Record {
         phase: Phase::Renaming,
         stamp,
         paths: earlier,
+        planned: available_identities(dir),
     };
     write_record(dir, &record)?;
     Ok(record)
@@ -647,6 +673,33 @@ fn copy_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 /// in phase 1.
 pub(super) fn finish_renames(dir: &Path, mut record: Record) -> Result<Record, StateError> {
     check_destinations(dir, &record)?;
+    let mut changed = false;
+    for suffix in SUFFIXES {
+        let from = dir.join(format!("{DB}{suffix}"));
+        if !from.exists() {
+            continue;
+        }
+        let identity = native_identity(&from).map_err(|error| {
+            tracing::warn!(%error, path = %from.display(), "cannot identify a workspace file before archiving");
+            StateError::Unavailable(format!("{} could not be identified for recovery", short_name(&from)))
+        })?;
+        match record.planned.get(suffix) {
+            Some(expected) if expected != &identity => {
+                return Err(StateError::Quarantine(format!(
+                    "{} changed before it could be preserved",
+                    short_name(&from)
+                )));
+            }
+            Some(_) => {}
+            None => {
+                record.planned.insert(suffix.to_owned(), identity);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        write_record(dir, &record)?;
+    }
     // A record that is visible is not yet known to be durable: the flush that
     // followed its rename may have failed. Flush before the first move, and
     // move nothing if that fails, so a power loss cannot leave a partly
@@ -706,7 +759,8 @@ pub(super) fn check_destinations(dir: &Path, record: &Record) -> Result<(), Stat
         let to = target(dir, &record.stamp, suffix);
         let source_exists = from.exists();
         let unrecorded_sidecar = !suffix.is_empty() && !recorded(record, &to);
-        if (main_unmoved || source_exists || unrecorded_sidecar)
+        let wrong_identity = record.planned.contains_key(suffix) && !recorded(record, &to);
+        if (main_unmoved || source_exists || unrecorded_sidecar || wrong_identity)
             && lexists(&to)
             && !same_file(&from, &to)
         {
@@ -740,7 +794,9 @@ pub(super) fn archived_paths(dir: &Path, record: &Record) -> Vec<String> {
             let owned = if main_unmoved {
                 linked
             } else {
-                suffix.is_empty() || recorded(record, &path) || linked
+                (suffix.is_empty() && !record.planned.contains_key(""))
+                    || recorded(record, &path)
+                    || linked
             };
             owned.then_some(path)
         })
@@ -750,10 +806,51 @@ pub(super) fn archived_paths(dir: &Path, record: &Record) -> Vec<String> {
 }
 
 fn recorded(record: &Record, path: &Path) -> bool {
+    for suffix in SUFFIXES {
+        let destination = format!("{DB}.broken-{}{suffix}", record.stamp);
+        if path
+            .file_name()
+            .is_some_and(|name| name == destination.as_str())
+            && let Some(expected) = record.planned.get(suffix)
+        {
+            return native_identity(path).is_ok_and(|found| &found == expected);
+        }
+    }
     record
         .paths
         .iter()
         .any(|name| Path::new(name).file_name() == path.file_name())
+}
+
+fn available_identities(dir: &Path) -> std::collections::BTreeMap<String, String> {
+    SUFFIXES
+        .iter()
+        .filter_map(|suffix| {
+            native_identity(&dir.join(format!("{DB}{suffix}")))
+                .ok()
+                .map(|id| ((*suffix).to_owned(), id))
+        })
+        .collect()
+}
+
+fn native_identity(path: &Path) -> std::io::Result<String> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(match file_id::get_file_id(path)? {
+        file_id::FileId::Inode {
+            device_id,
+            inode_number,
+        } => format!("unix:{device_id:x}:{inode_number:x}"),
+        file_id::FileId::LowRes {
+            volume_serial_number,
+            file_index,
+        } => format!("win32:{volume_serial_number:x}:{file_index:x}"),
+        file_id::FileId::HighRes {
+            volume_serial_number,
+            file_id,
+        } => format!("win128:{volume_serial_number:x}:{file_id:x}"),
+    })
 }
 
 /// Phase 3: the fresh database is committed.

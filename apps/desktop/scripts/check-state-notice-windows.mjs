@@ -131,11 +131,11 @@ const note = (message) => {
 };
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 fs.mkdirSync(out, { recursive: true });
-function createProfile(name, record = false) {
+function createProfile(name, record = false, seedDamagedDatabase = true) {
   const root = path.join(out, `tauminus-mixed-${name}-${Date.now()}`);
   const config = path.join(root, "home/config/io.github.kkloudtarus.tauminus");
   fs.mkdirSync(config, { recursive: true });
-  fs.writeFileSync(path.join(config, "state.db"), damaged);
+  if (seedDamagedDatabase) fs.writeFileSync(path.join(config, "state.db"), damaged);
   if (record) fs.writeFileSync(path.join(config, "state.db.quarantine"), "not a record");
   const created = { root, config, webview: path.join(root, "webview") };
   profiles.push(created);
@@ -682,7 +682,7 @@ try {
     "every advertised partial-set database reads (2, dark) in order; the old database and unrelated WAL remain byte-identical",
   );
 
-  const recordedPartial = createProfile("recorded-db-only-foreign-wal-current");
+  const recordedPartial = createProfile("recorded-db-only-foreign-wal-current", false, false);
   const recordedDb = path.join(recordedPartial.config, "state.db.broken-20261201T000000Z");
   const recordedWal = `${recordedDb}-wal`;
   fs.writeFileSync(recordedDb, partialBase);
@@ -695,6 +695,7 @@ try {
       paths: [recordedDb],
     }),
   );
+  assert.equal(fs.existsSync(path.join(recordedPartial.config, "state.db")), false);
   app = await start(recordedPartial);
   await app.page.getByRole("button", { name: "Start empty", exact: true }).click();
   await focused(app.page.getByRole("button", { name: "Quit Tauminus", exact: true }));
@@ -725,7 +726,7 @@ try {
     "a recorded partial DB with no active WAL is rebuilt without adopting an unrecorded WAL; originals remain byte-identical",
   );
 
-  const orphaned = createProfile("phase-two-orphaned-wal-current");
+  const orphaned = createProfile("phase-two-orphaned-wal-current", false, false);
   const orphanArchive = path.join(orphaned.config, "state.db.broken-20261201T000000Z");
   const orphanWalPath = path.join(orphaned.config, "state.db-wal");
   const orphanJournal = path.join(orphaned.config, "state.db.quarantine");
@@ -746,6 +747,7 @@ try {
   fs.writeFileSync(orphanWalPath, orphanBytes);
   fs.writeFileSync(orphanJournal, orphanRecord);
   for (let restart = 0; restart < 2; restart += 1) {
+    assert.equal(fs.existsSync(path.join(orphaned.config, "state.db")), false);
     app = await start(orphaned);
     const orphanNotice = await app.page.evaluate(() =>
       window["__TAURI_INTERNALS__"].invoke("state_notice"),
