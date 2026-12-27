@@ -4984,6 +4984,10 @@ async fn a_tap_that_comes_after_a_repaint_hears_it_once() {
     manager
         .set_tap(id, TapKind::Agent, Some(tap.clone()))
         .unwrap();
+    // The pump hands them over between batches, never the registering
+    // thread, which could take a batch's changes before its bytes.
+    assert_eq!(*lock(&tap.seen), []);
+    settle().await;
     assert_eq!(
         *lock(&tap.seen),
         [("repaint", vec![StatusState::Blocked(None)])]
