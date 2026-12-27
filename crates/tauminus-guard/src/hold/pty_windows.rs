@@ -314,13 +314,16 @@ impl Drop for Pty {
 }
 
 /// Closes a console without waiting: closing it waits until what it still
-/// has to say is read.
+/// has to say is read, which the loop that calls this may be the one to
+/// pass on. With no thread to close it on, it stays open until the holder
+/// ends, which closes it.
 fn close(console: Option<PseudoConsole>) {
     if let Some(console) = console {
-        // Without a thread it is closed here, with the closure.
+        // A closure that never runs is dropped here, and must not close it.
+        let console = std::mem::ManuallyDrop::new(console);
         let _ = std::thread::Builder::new()
             .name("hold-close".into())
-            .spawn(move || drop(console));
+            .spawn(move || drop(std::mem::ManuallyDrop::into_inner(console)));
     }
 }
 
