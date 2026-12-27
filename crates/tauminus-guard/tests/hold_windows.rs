@@ -433,6 +433,10 @@ impl Client {
     fn closed(&mut self) {
         while self.next().is_some() {}
     }
+
+    fn wait_for(&mut self, wanted: &Frame) {
+        while self.next().expect("still connected") != *wanted {}
+    }
 }
 
 fn clean(place: &Place, held: &Held) {
@@ -772,4 +776,71 @@ fn a_watcher_changes_nothing() {
     }
     assert!(!owner.sees("evil"));
     assert_eq!(place.state(&held).unwrap(), "running");
+}
+
+/// A launch given twice starts its program once, also after its holder died.
+#[test]
+fn a_session_starts_once() {
+    let place = Place::new();
+    let launch = place.cmd("echo run>>runs & set /p a= & exit 1");
+    let held = place.start(&launch).unwrap();
+    assert!(place.start(&launch).is_err_and(|r| r.contains("before")));
+    let (mut client, _) = held.attach();
+    eventually("the program", || {
+        place.root.join("runs").exists().then_some(())
+    });
+    assert!(place.start(&launch).is_err());
+    // Its holder dies, and nobody knows how the program ended.
+    place.end(&held);
+    client.closed();
+    eventually("the loss", || (place.state(&held)? == "lost").then_some(()));
+    assert!(place.start(&launch).is_err());
+    let runs = std::fs::read_to_string(place.root.join("runs")).unwrap();
+    assert_eq!(runs.trim_end(), "run");
+    // The app takes note, and the name is free.
+    let forget = Command::new(GUARD)
+        .args(["hold-forget", &held.session.to_string(), "--folder"])
+        .arg(place.folder())
+        .status()
+        .unwrap();
+    assert!(forget.success());
+    assert_eq!(place.files(), Vec::<String>::new());
+}
+
+/// Only the controller types and sizes; another device takes control when
+/// it asks, and the same device again replaces its own old connection.
+#[test]
+fn control_moves_to_whoever_takes_it() {
+    let place = Place::new();
+    let held = place
+        .start(&place.powershell(
+            "$a = Read-Host; \"<$a>\"; $a = Read-Host; \"<$a>\"; \
+             $s = $Host.UI.RawUI.WindowSize; 'size {0}x{1}' -f $s.Width, $s.Height; Read-Host",
+        ))
+        .unwrap();
+    let (mut first, _) = held.attach();
+    let mut second = held.proven(Role::Control);
+    second.send(&Frame::Attach(Attach {
+        size: Some(size(100, 30)),
+        ..asks(2)
+    }));
+    assert!(second.attached().control);
+    first.wait_for(&Frame::Control(Control::NotYours));
+    first.type_in("lost\r");
+    second.type_in("two\r");
+    second.until("<two>");
+    first.until("<two>");
+    first.send(&Frame::Control(Control::Take));
+    first.wait_for(&Frame::Control(Control::Yours));
+    second.wait_for(&Frame::Control(Control::NotYours));
+    first.send(&Frame::Resize(size(70, 20)));
+    first.type_in("one\r");
+    first.until("<one>");
+    first.until("size 70x20");
+    assert!(!first.sees("lost"));
+    // The same app again takes the place of its own old connection.
+    let mut again = held.proven(Role::Control);
+    again.send(&Frame::Attach(asks(1)));
+    assert!(again.attached().control);
+    first.closed();
 }
