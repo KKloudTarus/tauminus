@@ -809,6 +809,46 @@ fn a_batch_file_gets_its_arguments_as_they_are() {
     assert!(!place.root.join("pwned.txt").exists());
 }
 
+/// A batch file named from the root of the drive, or found in a `PATH`
+/// folder named so, is on the drive of the launch's folder.
+#[test]
+fn a_batch_file_from_the_root_of_the_drive_runs() {
+    let place = Place::new();
+    let tools = place.root.join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    std::fs::write(
+        tools.join("sample.bat"),
+        "@echo off\r\n>\"%~dp0seen.txt\" echo [%*]\r\n",
+    )
+    .unwrap();
+    let full = tools.to_str().unwrap();
+    // The same folder without its drive: `\Users\...\tools`.
+    let rooted = &full[2..];
+    let system = std::env::var("SystemRoot").unwrap();
+    let named = format!(r"{rooted}\sample.bat");
+    let mut by_path = place.launch(&["sample", "plain"]);
+    by_path.env.retain(|(name, _)| {
+        !name.eq_ignore_ascii_case(b"PATH") && !name.eq_ignore_ascii_case(b"PATHEXT")
+    });
+    by_path.env.push((
+        b"PATH".to_vec(),
+        format!(r"{rooted};{system}\System32").into_bytes(),
+    ));
+    by_path.env.push((b"PATHEXT".to_vec(), b".BAT".to_vec()));
+    for launch in [place.launch(&[&named, "plain"]), by_path] {
+        let held = place.start(&launch).unwrap();
+        let (mut client, attached) = held.attach();
+        assert_eq!(attached.failure, None);
+        assert_eq!(client.exit().code, Some(0));
+        client.send(&Frame::ExitAck);
+        client.closed();
+        clean(&place, &held);
+        let seen = std::fs::read_to_string(tools.join("seen.txt")).unwrap();
+        assert_eq!(seen.trim_end(), "[plain]");
+        std::fs::remove_file(tools.join("seen.txt")).unwrap();
+    }
+}
+
 /// What one held shell costs, with its console host: run by hand with a
 /// release build, `TAUMINUS_HOLDER` naming its `tauminus-guard.exe`.
 #[test]

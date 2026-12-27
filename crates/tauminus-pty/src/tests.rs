@@ -1273,6 +1273,41 @@ mod windows {
         (output, code)
     }
 
+    /// A batch file named from the root of the drive, or found in a `PATH`
+    /// folder named so, is on the drive of the folder it starts from.
+    #[tokio::test]
+    async fn a_batch_file_from_the_root_of_the_drive_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = dir.path().join("tools");
+        std::fs::create_dir(&tools).unwrap();
+        std::fs::write(
+            tools.join("sample.bat"),
+            "@echo off\r\n>\"%~dp0seen.txt\" echo [%*]\r\n",
+        )
+        .unwrap();
+        let full = tools.to_str().unwrap();
+        // The same folder without its drive: `\Users\...\tools`.
+        let rooted = &full[2..];
+        let system = std::env::var("SystemRoot").unwrap();
+        let named = format!(r"{rooted}\sample.bat");
+        let mut by_path = shell("sample", &["plain"]);
+        by_path.env = vec![
+            ("PATH".into(), format!(r"{rooted};{system}\System32")),
+            ("PATHEXT".into(), ".BAT".into()),
+        ];
+        for mut spec in [shell(&named, &["plain"]), by_path] {
+            spec.cwd = Some(dir.path().to_owned());
+            let mut handle = NativePtyLauncher
+                .launch(&spec, TerminalSize::default())
+                .unwrap();
+            let (_, code) = collect_answering_cursor_queries(&mut handle).await;
+            assert_eq!(code, Some(0), "{:?}", spec.program);
+            let seen = std::fs::read_to_string(tools.join("seen.txt")).unwrap();
+            assert_eq!(seen.trim_end(), "[plain]");
+            std::fs::remove_file(tools.join("seen.txt")).unwrap();
+        }
+    }
+
     /// A batch file gets each argument as it is: nothing in one starts a
     /// second command or names a variable.
     #[tokio::test]

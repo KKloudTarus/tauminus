@@ -237,16 +237,57 @@ fn has_extension(path: &str) -> bool {
     name.rfind('.').is_some_and(|dot| dot > 0)
 }
 
-/// `name` from `folder`: itself when it is a whole path or from the root.
+/// `name` from `folder`, as Windows reads it: a whole path, with a drive or
+/// on another machine, is itself; one from the root, such as `\tools`, is
+/// on the drive or share of `folder`.
 fn join(folder: &str, name: &str) -> String {
-    let whole = name.starts_with(['\\', '/']) || name.as_bytes().get(1) == Some(&b':');
+    let separator = |c: char| c == '\\' || c == '/';
+    let mut start = name.chars();
+    let rooted = start.next().is_some_and(separator);
+    let whole =
+        (rooted && start.next().is_some_and(separator)) || name.as_bytes().get(1) == Some(&b':');
     if whole || folder.is_empty() {
         name.to_owned()
-    } else if folder.ends_with(['\\', '/']) {
+    } else if rooted {
+        format!("{}{name}", root(folder))
+    } else if folder.ends_with(separator) {
         format!("{folder}{name}")
     } else {
         format!("{folder}\\{name}")
     }
+}
+
+/// The drive or share `path` is on, without the separator after it: `C:`,
+/// `\\server\share`, `\\?\C:` or `\\?\UNC\server\share`. Nothing for a
+/// path that names neither.
+fn root(path: &str) -> &str {
+    let separator = |c: char| c == '\\' || c == '/';
+    // How many names after the leading separators make the root.
+    let (lead, names) = if let Some(rest) = path
+        .strip_prefix(r"\\?\")
+        .or_else(|| path.strip_prefix(r"\\.\"))
+    {
+        let unc = rest
+            .get(..4)
+            .is_some_and(|unc| unc.eq_ignore_ascii_case(r"UNC\"));
+        (4, if unc { 3 } else { 1 })
+    } else if path.starts_with(r"\\") || path.starts_with("//") {
+        (2, 2)
+    } else if path.as_bytes().get(1) == Some(&b':') {
+        return &path[..2];
+    } else {
+        return "";
+    };
+    let mut end = lead;
+    for _ in 0..names {
+        let rest = &path[end..];
+        let next = rest.find(separator).unwrap_or(rest.len());
+        end += next;
+        if end < path.len() {
+            end += 1;
+        }
+    }
+    path[..end].trim_end_matches(separator)
 }
 
 #[cfg(test)]
@@ -295,6 +336,45 @@ mod tests {
         same(find(r"bin\mine", None), r"C:\home\bin\mine.bat");
         same(find(r"C:\two\tool", None), r"C:\two\tool.cmd");
         assert_eq!(find("missing", None), None);
+        // From the root, on the launch folder's drive or share; a whole path
+        // stays as it is.
+        let rooted = [r"C:\tools\sample.bat", r"\\server\share\tools\sample.bat"];
+        // Windows reads `/` as `\`.
+        let is_rooted = |file: &str| {
+            let file = file.replace('/', "\\");
+            rooted.iter().any(|known| known.eq_ignore_ascii_case(&file))
+        };
+        let from = |name: &str, path: Option<&str>, cwd: &str| {
+            find_program(name, path, Some(".BAT"), cwd, is_rooted)
+        };
+        same(
+            from(r"\tools\sample.bat", None, r"C:\home"),
+            r"C:\tools\sample.bat",
+        );
+        same(
+            from(r"/tools/sample", None, r"C:\home").map(|found| found.replace('/', "\\")),
+            r"C:\tools\sample.bat",
+        );
+        same(
+            from("sample", Some(r"\tools"), r"C:\home"),
+            r"C:\tools\sample.bat",
+        );
+        same(
+            from(r"\tools\sample", None, r"\\server\share\project"),
+            r"\\server\share\tools\sample.bat",
+        );
+        same(
+            from(r"C:\tools\sample", None, r"\\server\share\project"),
+            r"C:\tools\sample.bat",
+        );
+        same(
+            from(r"\\server\share\tools\sample", None, r"C:\home"),
+            r"\\server\share\tools\sample.bat",
+        );
+        assert_eq!(root(r"\\?\C:\a"), r"\\?\C:");
+        assert_eq!(root(r"\\?\UNC\server\share\a"), r"\\?\UNC\server\share");
+        assert_eq!(root(r"\\server\share"), r"\\server\share");
+        assert_eq!(root("relative"), "");
         assert_eq!(path_folders(r#";"a;b";;c"#), ["a;b", "c"]);
     }
 
