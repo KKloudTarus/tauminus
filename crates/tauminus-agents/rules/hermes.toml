@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Herdr contributors
+# SPDX-FileCopyrightText: 2026 Tauminus contributors
 # SPDX-License-Identifier: Apache-2.0
-# From herdr at fc0f99a5, src/detect/manifests/hermes.toml.
+# From herdr at fc0f99a5, src/detect/manifests/hermes.toml. Changed: see UPSTREAM.md.
 
 id = "hermes"
 version = "2026.07.24.1"
@@ -36,9 +37,7 @@ any = [
   { contains = ["allow once", "deny"] },
   { line_regex = ['(?i)^\s*[▸>]?\s*1\.\s*allow'] },
 ]
-all = [
-  { any = [{ contains = ["enter confirm"] }, { contains = ["enter to confirm"] }, { contains = ["↑/↓ to select"] }, { contains = ["show full command"] }] },
-]
+line_regex = ['(?i)(?:^\s*[▸>❯]\s*\d+\.|↑/↓ to select|(?:^|[·│])\s*enter (?:to )?confirm\b|\S+\s+·\s+show full command)']
 
 [[rules]]
 id = "clarification_prompt"
@@ -51,9 +50,7 @@ any = [
   { line_regex = ['^\s*ask\s+\S'] },
   { contains = ["type your answer"] },
 ]
-all = [
-  { any = [{ contains = ["enter confirm"] }, { contains = ["enter to confirm"] }, { contains = ["enter send"] }, { contains = ["press enter"] }, { contains = ["↑/↓ select"] }, { contains = ["↑/↓ to select"] }, { contains = ["other (type"] }] },
-]
+line_regex = ['(?i)(?:↑/↓ (?:to )?select|(?:^|[·│])\s*(?:enter (?:to confirm|confirm|send)|press enter|other \(type)\b)']
 
 [[rules]]
 id = "credential_prompt"
@@ -62,9 +59,9 @@ priority = 900
 region = "bottom_non_empty_lines(14)"
 visible_blocker = true
 any = [
-  { contains = ["sudo password"] },
-  { contains = ["skill setup"] },
-  { contains = ["🔑", "for "] },
+  { line_regex = ['(?i)^\s*(?:🔑\s*)?sudo password(?: for .+)?\s*:\s*$'] },
+  { contains = ["skill setup"], line_regex = ['^\s*[▸>❯]\s*'] },
+  { line_regex = ['^\s*🔑.* for .+:\s*$'] },
 ]
 
 [[rules]]

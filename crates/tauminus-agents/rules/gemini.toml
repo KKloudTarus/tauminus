@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Herdr contributors
+# SPDX-FileCopyrightText: 2026 Tauminus contributors
 # SPDX-License-Identifier: Apache-2.0
-# From herdr at fc0f99a5, src/detect/manifests/gemini.toml.
+# From herdr at fc0f99a5, src/detect/manifests/gemini.toml. Changed: see UPSTREAM.md.
 
 id = "gemini"
 version = "2026.06.10.1"
@@ -13,11 +14,16 @@ state = "blocked"
 priority = 300
 region = "whole_recent"
 visible_blocker = true
+# The cursor can move to No. A bordered list can also show the selection
+# by colour alone, which the reader does not see.
+line_regex = ['(?i)^\s*(?:│\s*\d+\.\s*|(?:│\s*)?[❯›>●]\s*(?:\d+\.\s*)?)(?:yes|no|allow|deny)\b']
 any = [
   { contains = ["│ Apply this change"] },
   { contains = ["│ Allow execution"] },
-  { all = [{ contains = ["yes"] }, { any = [{ contains = ["waiting for user confirmation"] }, { contains = ["│ Do you want to proceed"] }, { contains = ["do you want to proceed?"] }] }] },
-  { line_regex = ['(?i)^\s*❯.*(yes|allow)'] },
+  { contains = ["waiting for user confirmation"] },
+  { contains = ["│ Do you want to proceed"] },
+  { contains = ["do you want to proceed?"] },
+  { line_regex = ['(?i)^\s*❯\s*(?:\d+\.\s*)?(?:yes|allow)\b'] },
 ]
 
 [[rules]]

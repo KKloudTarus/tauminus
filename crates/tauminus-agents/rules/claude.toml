@@ -119,6 +119,7 @@ priority = 980
 region = "whole_recent"
 visible_blocker = true
 contains = ["run a dynamic workflow?", "esc to cancel"]
+line_regex = ['^\s*[❯>]\s+\S']
 
 [[rules]]
 id = "mcp_elicitation_prompt"
@@ -181,21 +182,8 @@ any = [
   { contains = ["tab to amend"] },
   { contains = ["ctrl+e to explain"] },
 ]
-# Claude marks the selected option with "❯", so every option branch has to allow
-# that prefix. Numbered branches that omit it only match options the cursor has
-# moved away from, which left the resting layout below unmatched here (#2650):
-#   ❯ 1. Yes / 2. Yes, and don't ask again for: <cmd> / 3. No
-# Cover both the two-option and "don't ask again" three-option shapes so this
-# rule, not the narrower generic_permission_prompt, claims Bash approvals.
-all = [
-  { any = [
-    { line_regex = ['(?i)^\s*❯?\s*yes\b'] },
-    { line_regex = ['(?i)^\s*❯?\s*1\.\s*yes\b'] },
-    { line_regex = ['(?i)^\s*❯?\s*2\.\s*yes\b'] },
-    { line_regex = ['(?i)^\s*❯?\s*2\.\s*no\b'] },
-    { line_regex = ['(?i)^\s*❯?\s*3\.\s*no\b'] },
-  ] },
-]
+# The selected option can be any of the numbered rows, including No.
+line_regex = ['(?i)^\s*[❯>]\s*(?:\d+\.\s*)?(?:yes|no)\b']
 
 [[rules]]
 id = "generic_permission_prompt"
@@ -205,20 +193,14 @@ priority = 840
 region = "after_last_horizontal_rule"
 visible_blocker = true
 contains = ["do you want to proceed?", "esc to cancel"]
-all = [
-  { any = [
-    { line_regex = ['(?i)^\s*❯?\s*1\.\s*yes\b'] },
-    { line_regex = ['(?i)^\s*2\.\s*yes\b'] },
-    { line_regex = ['(?i)^\s*2\.\s*no\b'] },
-    { line_regex = ['(?i)^\s*3\.\s*no\b'] },
-  ] },
-]
+line_regex = ['(?i)^\s*[❯>]\s*\d+\.\s*(?:yes|no)\b']
 
 [[rules]]
 id = "legacy_no_prompt_blocker"
 state = "blocked"
 priority = 300
 region = "whole_recent"
+line_regex = ['(?i)^\s*(?:[❯>]\s*(?:\d+\.\s*\S|yes\b|no\b|allow\b|deny\b|submit\b|skip interview\b)|esc to cancel\s+·\s+(?:tab to amend|ctrl\+e to explain))']
 any = [
   { contains = ["do you want to"], any = [{ contains = ["yes"] }, { contains = ["❯"] }] },
   { contains = ["would you like to"], any = [{ contains = ["yes"] }, { contains = ["❯"] }] },

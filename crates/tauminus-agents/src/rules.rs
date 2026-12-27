@@ -223,7 +223,7 @@ impl RuleBook {
         let Some(sets) = self.overrides.get_mut(host) else {
             return false;
         };
-        let removed = sets.remove(agent).is_some();
+        let removed = sets.remove(agent_of(agent)).is_some();
         if sets.is_empty() {
             self.overrides.remove(host);
         }
@@ -233,6 +233,7 @@ impl RuleBook {
     /// The set that applies to `agent` on `host`, and whether it is an
     /// override. O(1) expected.
     pub fn rules_for(&self, host: &HostRef, agent: &str) -> Option<(Arc<RuleSet>, bool)> {
+        let agent = agent_of(agent);
         if let Some(set) = self.overrides.get(host).and_then(|sets| sets.get(agent)) {
             return Some((Arc::clone(set), true));
         }

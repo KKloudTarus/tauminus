@@ -87,6 +87,10 @@ and this project adheres to
 
 ### Fixed
 
+- A CLI that quotes a permission question in its answer no longer asks for
+  input on those words alone. A new command in a shell without command marks
+  no longer inherits the previous command's title or progress in its status
+  ([#1183](https://github.com/KKloudTarus/tauminus/issues/1183)).
 - **Transfers** says when a file's folder has not been published yet. A
   collapsed queue stays collapsed when you switch hosts or sections in
   **Host tools** ([#1158](https://github.com/KKloudTarus/tauminus/issues/1158)).

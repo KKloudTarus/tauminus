@@ -89,6 +89,106 @@ fn gemini_and_copilot_read_their_prompt_and_their_work() {
 }
 
 #[test]
+fn prompt_words_in_an_answer_are_not_a_request_for_input() {
+    let book = RuleBook::built_in();
+    for (agent, answer) in [
+        ("gemini-cli", "Do you want to proceed?\n1. Yes 2. No"),
+        ("gemini-cli", "Waiting for user confirmation? Yes."),
+        ("gemini-cli", "❯ Yesterday we allowed access"),
+        ("claude-code", "Do you want to proceed?\n1. Yes 2. No"),
+        ("claude-code", "The process is waiting for permission."),
+        (
+            "claude-code",
+            "Run a dynamic workflow? Press Esc to cancel.",
+        ),
+        (
+            "claude-code",
+            "Bash command\nDo you want to proceed?\n1. Yes 2. No",
+        ),
+        ("codex", "Would you like to continue? Yes."),
+        ("codex", "The dialog asks: Allow command?"),
+        (
+            "codex",
+            "Press enter to confirm or esc to cancel the change.",
+        ),
+        (
+            "codex",
+            "Folder access: Do you trust the contents of this directory?",
+        ),
+        ("amp", "Run this command? It is waiting for approval."),
+        ("cline", "You can let Cline use this tool."),
+        ("hermes", "Skill setup requires a sudo password."),
+        ("hermes", "Type your answer and press Enter."),
+        (
+            "hermes",
+            "For a dangerous action, choose Show full command.",
+        ),
+        (
+            "kiro-cli",
+            "Use arrows to navigate, Enter to submit and Esc to cancel.",
+        ),
+        ("qwen-code", "Apply this change? Yes, allow once."),
+    ] {
+        let (set, _) = book.rules_for(&HostRef::Local, agent).unwrap();
+        let report = matched(&set, "", answer).and_then(|found| found.1);
+        assert!(
+            !matches!(report, Some(ScreenReport::NeedsInput(_))),
+            "{agent}: {answer}"
+        );
+    }
+}
+
+#[test]
+fn a_visible_choice_or_input_control_still_requests_input() {
+    let book = RuleBook::built_in();
+    for (agent, prompt) in [
+        ("gemini-cli", "Do you want to proceed?\n❯ 1. Yes\n  2. No"),
+        (
+            "gemini-cli",
+            "Waiting for user confirmation\n  1. Yes\n❯ 2. No",
+        ),
+        ("claude-code", "Do you want to proceed?\n❯ 1. Yes\n  2. No"),
+        (
+            "claude-code",
+            "Run a dynamic workflow?\n❯ Yes\nEsc to cancel",
+        ),
+        ("codex", "Would you like to continue?\n❯ Yes\n  No"),
+        ("codex", "Allow command? [y/n]"),
+        (
+            "codex",
+            "› 1. Yes\n  2. No\nPress enter to confirm or esc to cancel",
+        ),
+        (
+            "codex",
+            "Folder access\nDo you trust the contents of this directory?\n› 1. Yes",
+        ),
+        ("amp", "Run this command?\n❯ Approve\n  Deny with feedback"),
+        ("cline", "Let Cline use this tool?\n❯ Yes\n  No"),
+        ("hermes", "Sudo password: "),
+        (
+            "hermes",
+            "Hermes needs your input\n▸ Option A\n↑/↓ select · Enter confirm",
+        ),
+        (
+            "hermes",
+            "Dangerous command\n▸ 1. Allow once\nEnter confirm",
+        ),
+        (
+            "kiro-cli",
+            "↑↓ to navigate · Enter to submit · Esc to cancel",
+        ),
+        ("qwen-code", "Apply this change?\n❯ 1. Yes, allow once"),
+    ] {
+        let (set, _) = book.rules_for(&HostRef::Local, agent).unwrap();
+        let report = matched(&set, "", prompt).and_then(|found| found.1);
+        assert!(
+            matches!(report, Some(ScreenReport::NeedsInput(_))),
+            "{agent}: {prompt}"
+        );
+    }
+}
+
+#[test]
 fn only_the_codex_status_prefix_reads_action_required_in_the_title() {
     let set = built_in("codex");
     // As the permission replay sets it.
@@ -149,6 +249,31 @@ fn a_files_short_agent_name_means_the_product() {
         book.set_override(host("a"), product, &agent_set(name, 1, "x"))
             .unwrap();
         assert!(book.rules_for(&host("a"), product).unwrap().1);
+    }
+}
+
+#[test]
+fn an_empty_override_can_be_set_read_and_cleared_under_either_name() {
+    let mut book = RuleBook::built_in();
+    let host = host("a");
+    let names = ["gemini", "gemini-cli"];
+    let base = book.rules_for(&host, "gemini-cli").unwrap().0;
+    for set_as in names {
+        for clear_as in names {
+            assert_eq!(
+                book.set_override(host.clone(), set_as, ""),
+                Ok(Change::Added)
+            );
+            for name in names {
+                let (set, overridden) = book.rules_for(&host, name).unwrap();
+                assert!(overridden && set.rules().is_empty());
+            }
+            assert!(book.clear_override(&host, clear_as));
+            for name in names {
+                let (set, overridden) = book.rules_for(&host, name).unwrap();
+                assert!(!overridden && Arc::ptr_eq(&base, &set));
+            }
+        }
     }
 }
 
