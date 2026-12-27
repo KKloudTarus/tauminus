@@ -34,8 +34,8 @@ const LONGEST: u64 = 256 * 1024;
 const ENDING: Duration = Duration::from_secs(1);
 
 /// The login shell while it is asked for its `PATH`. The app keeps this as long
-/// as it runs. Dropping it ends a shell that still runs, with all it started,
-/// and returns once that is over.
+/// as it runs. Dropping it ends a shell that still runs, with its process
+/// group, and returns once that is over.
 #[derive(Debug)]
 #[must_use = "dropping it ends the shell"]
 pub struct LoginShell {
@@ -217,7 +217,7 @@ async fn leave(shell: &mut Child, stopping: &mut watch::Receiver<bool>) {
     }
 }
 
-/// Ends a shell that still runs, with all it started.
+/// Ends a shell that still runs, with its process group.
 async fn end(shell: &mut Child) {
     let Some(group) = shell.id().and_then(|pid| i32::try_from(pid).ok()) else {
         return;

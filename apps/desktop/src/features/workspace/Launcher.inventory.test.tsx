@@ -264,31 +264,47 @@ it("does not look again for a CLI that a newer scan in Settings no longer found"
   }
 });
 
-it("reads the saved scan again when one ended while it was read", async () => {
-  const localShells = vi.fn<() => Promise<LocalShellView[]>>().mockResolvedValue([]);
-  const { preflight, found, none, shell, open, lists } = await newTab({
-    ...fakeSessions,
-    localShells,
-  });
-  const get = vi.spyOn(preflight, "get").mockResolvedValue(none);
-  const scan = pending<typeof found>();
-  const run = vi.spyOn(preflight, "run").mockReturnValue(scan.promise);
-  try {
-    const closed = await open();
-    await expect.poll(() => run.mock.calls.length).toBe(1);
-    await closed.unmount();
-    const old = pending<typeof none>();
-    get.mockReturnValueOnce(old.promise).mockResolvedValue(found);
-    const menu = await open();
-    await expect.poll(() => get.mock.calls.length).toBe(2);
-    scan.resolve(found);
-    await scan.promise;
-    old.resolve(none);
-    await lists(menu);
-    expect(run).toHaveBeenCalledTimes(1);
-    // Once for each menu, and again after the scan.
-    expect(localShells).toHaveBeenCalledTimes(3);
-  } finally {
-    shell.dispose();
-  }
-});
+it.each([
+  { ends: "first", answer: "none" },
+  { ends: "first", answer: "found" },
+  // What the scan saved is there a moment before its own answer.
+  { ends: "later", answer: "found" },
+] as const)(
+  "lists what a scan found while the saved one was read (ends $ends, answer $answer)",
+  async ({ ends, answer }) => {
+    const [zsh, nu] = ["zsh", "nu"].map((name) => ({ path: `/bin/${name}`, name, default: false }));
+    const localShells = vi.fn<() => Promise<LocalShellView[]>>().mockResolvedValue([zsh!]);
+    const { preflight, found, none, shell, open, lists } = await newTab({
+      ...fakeSessions,
+      localShells,
+    });
+    const get = vi.spyOn(preflight, "get").mockResolvedValue(none);
+    const scan = pending<typeof found>();
+    const run = vi.spyOn(preflight, "run").mockReturnValue(scan.promise);
+    try {
+      const closed = await open();
+      await expect.poll(() => run.mock.calls.length).toBe(1);
+      await closed.unmount();
+      const read = pending<typeof none>();
+      get.mockReturnValueOnce(read.promise).mockResolvedValue(found);
+      const menu = await open();
+      await expect.poll(() => get.mock.calls.length).toBe(2);
+      expect(localShells).toHaveBeenCalledTimes(2);
+      localShells.mockResolvedValue([zsh!, nu!]);
+      if (ends === "first") {
+        scan.resolve(found);
+        // With what New tab does after it.
+        await new Promise((done) => setTimeout(done, 0));
+      }
+      read.resolve(answer === "none" ? none : found);
+      await lists(menu);
+      const added = menu.getByRole("menuitem", { name: "nu", exact: true });
+      await expect.element(added).toBeVisible();
+      expect(run).toHaveBeenCalledTimes(1);
+      // Once for each menu, and again after the scan.
+      expect(localShells).toHaveBeenCalledTimes(3);
+    } finally {
+      shell.dispose();
+    }
+  },
+);

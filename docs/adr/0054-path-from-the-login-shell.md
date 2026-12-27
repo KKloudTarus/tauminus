@@ -30,7 +30,9 @@ up with. Any other `PATH` was chosen by someone and stays.
   for a terminal or start another program in the shell's place. After that the
   app goes on with the `PATH` it has. A shell that does not answer is ended with
   its process group. So is one that still runs a second after its answer, for
-  example in a file for the end of a session.
+  example in a file for the end of a session. What a shell that ended by itself
+  left running goes on, for example an agent that keeps keys, and so does what it
+  started in a group of its own.
 - **The answer** is printed by one program, between two marks with 128 random
   bits, so the files may print anything, also text of others such as a message of
   the day. Only `PATH` is read, no other variable.

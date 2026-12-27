@@ -108,7 +108,7 @@ const scans = new WeakMap<PreflightClient, Promise<InventoryView>>();
 /** Where New tab needs no scan of its own: one ended well, or CLIs were saved. */
 const scanned = new WeakSet<PreflightClient>();
 
-/** The agent CLIs of a place, and whether a scan for them has ended just now. */
+/** The agent CLIs of a place, and whether a scan for them has ended since they were asked for. */
 type Agents = { value: InventoryView; scanned: boolean };
 
 /**
@@ -118,12 +118,14 @@ type Agents = { value: InventoryView; scanned: boolean };
  */
 async function localAgents(preflight: PreflightClient): Promise<Agents> {
   const over = scanned.has(preflight);
+  const during = scans.has(preflight);
   const saved = await preflight.get(null);
   const known = saved.probes.some(
     (probe) => probe.status === "found" && agentTools.some(([group]) => probe.group === group),
   );
   if (known) scanned.add(preflight);
-  if (known || over) return { value: saved, scanned: false };
+  // Found while a scan ran: it has saved them.
+  if (known || over) return { value: saved, scanned: during };
   // Another menu's scan ended since: `saved` can be from before it.
   if (scanned.has(preflight)) return { value: await preflight.get(null), scanned: true };
   let scan = scans.get(preflight);

@@ -1241,9 +1241,13 @@ pub(super) mod runtime {
         if std::env::var_os(CHILD).is_none() {
             let thread = std::thread::current();
             let name = thread.name().expect("named libtest thread");
+            // The child's folders are named after its number, which may have
+            // been another process's: they go into a new one.
+            let dir = tempfile::tempdir().unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", name, "--nocapture", "--color", "never"])
                 .env(CHILD, "1")
+                .env("TMPDIR", dir.path())
                 .env("PATH", "/usr/bin:/bin")
                 .output()
                 .unwrap();
