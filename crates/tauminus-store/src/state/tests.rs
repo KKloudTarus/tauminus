@@ -18,6 +18,75 @@ use super::files::{self, Cause};
 use super::schema;
 use super::{SqliteStateStore, StateOpened};
 
+#[cfg(unix)]
+#[test]
+fn an_unlink_failure_after_linking_retains_the_original_recovery_record() {
+    let dir = Dir::new("linked-unlink-failure");
+    fs::create_dir_all(&dir.0).unwrap();
+    fs::write(dir.db(), garbage()).unwrap();
+    let record = files::begin(&dir.0, NOW, vec![]).unwrap();
+    let original = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+    files::MOVE_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|from, to| {
+            fs::hard_link(from, to)?;
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        }));
+    });
+    let result = files::finish_renames(&dir.0, record);
+    files::MOVE_HOOK.with(|hook| *hook.borrow_mut() = None);
+    assert!(
+        matches!(result, Err(StateError::Unavailable(_))),
+        "{result:?}"
+    );
+    assert_eq!(
+        fs::read(dir.0.join("state.db.quarantine")).unwrap(),
+        original
+    );
+    let opened = SqliteStateStore::start_empty(&dir.0, NOW + 1).unwrap();
+    assert!(opened.notice.is_some());
+    assert_eq!(fs::read(preserved(&dir, "")).unwrap(), garbage());
+    assert_eq!(opened.notice.unwrap().files, [preserved(&dir, "")]);
+}
+
+#[test]
+fn an_older_foreign_schema_resumes_its_phase_one_quarantine() {
+    let dir = Dir::new("older-foreign-phase-one");
+    fs::create_dir_all(&dir.0).unwrap();
+    let mut conn = Connection::open(dir.db()).unwrap();
+    schema::migrate(&mut conn, &schema::MIGRATIONS[..1]).unwrap();
+    conn.execute_batch("CREATE TABLE unexpected (value TEXT)")
+        .unwrap();
+    drop(conn);
+    let original = fs::read(dir.db()).unwrap();
+    write_record(&dir, 1, &[]);
+    assert!(matches!(
+        files::diagnose(&dir.0),
+        Ok(files::Health::Corrupt(_))
+    ));
+    let opened = open(&dir);
+    assert!(opened.notice.is_some());
+    assert_eq!(fs::read(preserved(&dir, "")).unwrap(), original);
+}
+
+#[test]
+fn a_valid_older_schema_under_phase_one_is_left_for_a_normal_restart() {
+    let dir = Dir::new("older-valid-phase-one");
+    fs::create_dir_all(&dir.0).unwrap();
+    let mut conn = Connection::open(dir.db()).unwrap();
+    schema::migrate(&mut conn, &schema::MIGRATIONS[..1]).unwrap();
+    drop(conn);
+    let original = fs::read(dir.db()).unwrap();
+    write_record(&dir, 1, &[]);
+    let record = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+    assert!(matches!(open_err(&dir), StateError::Unavailable(_)));
+    assert!(matches!(
+        SqliteStateStore::start_empty(&dir.0, NOW),
+        Err(StateError::Unavailable(_))
+    ));
+    assert_eq!(fs::read(dir.db()).unwrap(), original);
+    assert_eq!(fs::read(dir.0.join("state.db.quarantine")).unwrap(), record);
+}
+
 struct Dir(PathBuf);
 
 impl Dir {

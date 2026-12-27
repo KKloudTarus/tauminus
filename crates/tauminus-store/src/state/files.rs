@@ -311,7 +311,12 @@ pub(super) fn diagnose(dir: &Path) -> Result<Health, StateError> {
             Err(e) => judge(&e),
         };
     }
-    Ok(Health::Healthy)
+    let at = usize::try_from(version).unwrap_or(usize::MAX);
+    match schema::verify_before(&conn, schema::MIGRATIONS, at) {
+        Ok(None) => Ok(Health::Healthy),
+        Ok(Some(problem)) => Ok(Health::Corrupt(problem)),
+        Err(e) => judge(&e),
+    }
 }
 
 fn judge(error: &rusqlite::Error) -> Result<Health, StateError> {
@@ -591,7 +596,7 @@ pub(super) fn finish_renames(dir: &Path, mut record: Record) -> Result<Record, S
         }
         move_no_replace(&from, &to).map_err(|e| {
             tracing::warn!(from = %from.display(), to = %to.display(), error = %e, "rename failed");
-            if lexists(&to) {
+            if lexists(&to) && !same_file(&from, &to) {
                 StateError::Quarantine(format!(
                     "{} and {} both exist",
                     short_name(&from),
@@ -740,6 +745,10 @@ pub(super) fn lexists(path: &Path) -> bool {
 /// checked first and the file renamed: the store holds its lock, so nothing
 /// else creates the target in between, and no half-moved state exists.
 pub(super) fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(result) = MOVE_HOOK.with(|hook| hook.borrow_mut().as_mut().map(|f| f(from, to))) {
+        return result;
+    }
     #[cfg(unix)]
     {
         match fs::hard_link(from, to) {
@@ -837,7 +846,13 @@ fn flush_dir(dir: &Path) -> std::io::Result<()> {
 type FlushHook = Box<dyn FnMut(&Path) -> std::io::Result<()>>;
 
 #[cfg(test)]
+type MoveHook = Box<dyn FnMut(&Path, &Path) -> std::io::Result<()>>;
+
+#[cfg(test)]
 thread_local! {
+    /// Replaces a move on this thread, including a failed unlink after linking.
+    pub(super) static MOVE_HOOK: std::cell::RefCell<Option<MoveHook>> =
+        const { std::cell::RefCell::new(None) };
     /// Replaces the folder flush on this thread, for tests.
     pub(super) static FLUSH_HOOK: std::cell::RefCell<Option<FlushHook>> =
         const { std::cell::RefCell::new(None) };
