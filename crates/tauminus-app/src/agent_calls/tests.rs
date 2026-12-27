@@ -660,6 +660,43 @@ impl World {
             .collect()
     }
 
+    /// Runs `send` in a task and lets it go as far as it can.
+    async fn sending(
+        &self,
+        caller: SessionId,
+        id: &str,
+        text: &str,
+    ) -> tokio::task::JoinHandle<Result<Sent, CallError>> {
+        let calls = self.calls.clone();
+        let (id, text) = (id.to_owned(), text.to_owned());
+        let handle = tokio::spawn(async move { calls.send(caller, &id, &text).await });
+        settle().await;
+        handle
+    }
+
+    /// A headless worker whose first turn is over and whose second run is
+    /// inside its terminal's open.
+    async fn opening_again(
+        &self,
+        caller: SessionId,
+    ) -> (String, tokio::task::JoinHandle<Result<Sent, CallError>>) {
+        let id = self.headless(caller, "first").await;
+        self.works(&id).await;
+        self.exits(&id, 0).await;
+        self.launcher.open_gate.close();
+        let second = self.sending(caller, &id, "second").await;
+        self.launcher.open_gate.holds(1).await;
+        (id, second)
+    }
+
+    /// The text of each run's task, without its sender line.
+    fn tasks(&self) -> Vec<String> {
+        let tasks = self.launches().into_iter().filter_map(|launch| launch.task);
+        tasks
+            .map(|task| task.split_once('\n').unwrap().1.to_owned())
+            .collect()
+    }
+
     /// Runs `wait` in a task and lets it register.
     async fn waiting(
         &self,
@@ -1518,6 +1555,128 @@ async fn a_headless_run_that_exits_before_its_start_returns_is_idle() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_task_sent_after_an_exit_inside_the_terminals_open_runs_once() {
+    let world = world();
+    let shell = world.shell();
+    let (id, second) = world.opening_again(shell).await;
+    world.exits(&id, 0).await;
+    let third = world.sending(shell, &id, "third").await;
+    world.launcher.open_gate.release(10);
+    assert_eq!(second.await.unwrap(), Ok(Sent::Delivered));
+    assert_eq!(third.await.unwrap(), Ok(Sent::Delivered));
+    settle().await;
+    world.exits(&id, 0).await;
+    assert_eq!(world.tasks(), ["first", "second", "third"]);
+    assert_eq!(world.state(shell, &id).await, CallState::Idle);
+}
+
+#[tokio::test(start_paused = true)]
+async fn closing_a_worker_that_exited_inside_the_terminals_open_ends_it() {
+    let world = world();
+    let shell = world.shell();
+    let (id, second) = world.opening_again(shell).await;
+    world.exits(&id, 0).await;
+    world.calls.close_requested(world.session(&id));
+    assert_eq!(world.state(shell, &id).await, CallState::Ended);
+    world.launcher.open_gate.release(1);
+    assert_eq!(second.await.unwrap(), Ok(Sent::Delivered));
+    assert_eq!(world.state(shell, &id).await, CallState::Ended);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_open_leaves_the_newer_session_alone() {
+    for fails in [false, true] {
+        let world = world();
+        let shell = world.shell();
+        let (id, second) = world.opening_again(shell).await;
+        world.exits(&id, 0).await;
+        world.adapters.launch_gate.close();
+        let third = world.sending(shell, &id, "third").await;
+        world.adapters.launch_gate.holds(1).await;
+        let newer = world.session(&id);
+
+        if fails {
+            *lock(&world.launcher.open_error) = Some("boom".into());
+        }
+        world.launcher.open_gate.release(1);
+        assert_eq!(second.await.unwrap().is_err(), fails);
+        *lock(&world.launcher.open_error) = None;
+
+        // The third run is still the one that is starting.
+        let fourth = world.sending(shell, &id, "fourth").await;
+        assert!(fourth.is_finished(), "it started another run");
+        assert_eq!(fourth.await.unwrap(), Ok(Sent::Held));
+        assert_eq!(world.session(&id), newer);
+        world.adapters.launch_gate.release(10);
+        world.launcher.open_gate.release(10);
+        assert_eq!(third.await.unwrap(), Ok(Sent::Delivered));
+        settle().await;
+        world.exits(&id, 0).await;
+        assert_eq!(world.tasks(), ["first", "second", "third", "fourth"]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_open_leaves_the_run_reserved_for_held_messages_alone() {
+    // A first and a later run, whose open returns or fails as it exits.
+    for (later, fails) in [(false, false), (false, true), (true, false), (true, true)] {
+        let world = world();
+        let shell = world.shell();
+        let (id, second) = if later {
+            let (id, second) = world.opening_again(shell).await;
+            (id, Some(second))
+        } else {
+            world.launcher.open_gate.close();
+            let id = world.headless(shell, "first").await;
+            world.launcher.open_gate.holds(1).await;
+            world.works(&id).await;
+            (id, None)
+        };
+        assert_eq!(world.calls.send(shell, &id, "held").await, Ok(Sent::Held));
+        world.adapters.launch_gate.close();
+        if fails {
+            *lock(&world.launcher.open_error) = Some("boom".into());
+        }
+
+        // The open returns before the run for the held message has a session.
+        world.launcher.open_gate.release(1);
+        world.exits(&id, 0).await;
+        *lock(&world.launcher.open_error) = None;
+        if let Some(second) = second {
+            assert_eq!(second.await.unwrap().is_err(), fails);
+        }
+        assert_eq!(world.state(shell, &id).await, CallState::Idle);
+        let next = world.sending(shell, &id, "next").await;
+        assert!(next.is_finished(), "it started another run");
+        assert_eq!(next.await.unwrap(), Ok(Sent::Held));
+
+        world.adapters.launch_gate.release(10);
+        world.launcher.open_gate.release(10);
+        settle().await;
+        world.exits(&id, 0).await;
+        let mut tasks = vec!["first", "held", "next"];
+        if later {
+            tasks.insert(1, "second");
+        }
+        assert_eq!(world.tasks(), tasks, "later: {later}, fails: {fails}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_hook_after_a_run_that_did_not_open_changes_nothing() {
+    let world = world();
+    let shell = world.shell();
+    let id = world.headless(shell, "x").await;
+    world.works(&id).await;
+    world.exits(&id, 0).await;
+    let first = world.session(&id);
+    *lock(&world.launcher.open_error) = Some("boom".into());
+    assert!(world.calls.send(shell, &id, "again").await.is_err());
+    world.hook(first, "UserPromptSubmit", json!({})).await;
+    assert_eq!(world.state(shell, &id).await, CallState::Idle);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_run_that_cannot_resume_leaves_the_worker_as_it_was() {
     for (in_adapter, code) in [(true, "cannot_receive"), (false, "failed")] {
         let world = world();
@@ -1986,6 +2145,32 @@ async fn ids_are_long_only_where_two_start_the_same() {
     assert_eq!(
         world.calls.read(shell, "42424242").await,
         Err(CallError::Ambiguous)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_task_names_its_sender_with_the_new_worker_among_the_ids() {
+    let world = world();
+    let root = world.root(0).await;
+    let mut twin = [0xe0; 16];
+    twin[15] = 0;
+    lock(&world.launcher.tokens).push_back(LaunchToken::from_bytes(twin));
+    let child = world.start(root, "x").await;
+    let sender = "e0".repeat(16);
+    assert_eq!(
+        world.launches()[0].task,
+        Some(format!("[tauminus from {sender}]\nx"))
+    );
+
+    world.works(&child).await;
+    let session = world.session(&child);
+    assert_eq!(
+        world.calls.send(session, &sender, "done").await,
+        Ok(Sent::Delivered)
+    );
+    assert_eq!(
+        world.delivered().pop().unwrap(),
+        (0, format!("[tauminus from {child}]\ndone"))
     );
 }
 

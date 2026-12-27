@@ -698,13 +698,13 @@ impl AgentCalls {
                 .filter(|entry| entry.node.parent == Some(caller) && !entry.ended())
                 .count();
             limits.admit(depth, running).map_err(CallError::Limit)?;
-            let run = Run {
+            let mut run = Run {
                 cli,
                 host: host.clone(),
                 folder: request.folder.clone(),
                 args: request.args,
                 intro: intro.clone(),
-                task: marked(&book.name(caller, Some(caller)), &request.task),
+                task: String::new(),
                 resume: None,
                 headless: request.headless,
                 adapter: Arc::clone(&adapter),
@@ -724,14 +724,14 @@ impl AgentCalls {
             entry.root = root;
             self.write(LinkWrite::Put(entry.link()));
             book.insert(entry);
+            // Only now is the new ID among those the sender's must differ from.
+            run.task = marked(&book.name(caller, Some(caller)), &request.task);
             (book.shown(token.as_str(), Some(caller)), run)
         };
         let calls = self.clone();
         tokio::spawn(async move {
             if let Err(unopened) = calls.open(slot, run).await {
-                let ended = AgentEvent::Ended(Reason::Error(unopened.cause()));
-                let debt = calls.apply(&mut calls.lock(), session, ended);
-                drop(debt);
+                calls.fail_start(session, unopened.cause());
             }
         });
         Ok(id)
@@ -1251,6 +1251,8 @@ impl AgentCalls {
         };
         entry.open = false;
         entry.exited = true;
+        // The run is over, also when its terminal's open has yet to return.
+        entry.resuming = false;
         if let Some(reason) = entry.closing.take() {
             return (self.apply(book, session, AgentEvent::Ended(reason)), None);
         }
@@ -1443,6 +1445,8 @@ impl AgentCalls {
                 headless: true,
                 adapter: Arc::clone(&entry.adapter),
             };
+            // The new run has not exited.
+            entry.exited = false;
             self.rekey(&mut book, before.session, slot.session());
             (slot, run, before)
         };
@@ -1454,6 +1458,12 @@ impl AgentCalls {
                 return Ok(());
             };
             match opened {
+                // This run has exited, or a newer one has the worker: the
+                // reservation and the turn are no longer this run's.
+                opened if entry.node.session != session || entry.exited => {
+                    let failed = |unopened: Unopened| CallError::Failed(unopened.cause());
+                    (None, opened.map_err(failed))
+                }
                 Ok(()) => {
                     entry.resuming = false;
                     (None, Ok(()))
@@ -1499,6 +1509,8 @@ impl AgentCalls {
         entry.node.held.clear();
         let session = if let Some((from, before)) = rekeyed {
             entry.node.restore_turn(before);
+            // Back at the run that had exited.
+            entry.exited = true;
             self.rekey(book, from, before.session);
             before.session
         } else {
@@ -1622,6 +1634,19 @@ impl AgentCalls {
                 Err(cause) => calls.fail_launch(&token, cause),
             }
         });
+    }
+
+    /// Ends a worker whose first run did not open, unless that run did start
+    /// and its exit has already ended the turn.
+    fn fail_start(&self, session: SessionId, cause: String) {
+        let debt = {
+            let mut book = self.lock();
+            if book.agents.get(&session).is_some_and(|entry| entry.exited) {
+                return;
+            }
+            self.apply(&mut book, session, AgentEvent::Ended(Reason::Error(cause)))
+        };
+        drop(debt);
     }
 
     /// Closes the terminal of a worker whose task did not arrive. The end is
