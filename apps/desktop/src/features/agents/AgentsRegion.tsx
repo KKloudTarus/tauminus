@@ -172,7 +172,8 @@ export function useOpenRow(shell: Workbench, dismiss: () => void) {
         dismiss();
         return;
       }
-      const asked = new Set(overlays());
+      // Weak, as the lookup keeps this check: a dialog that closes meanwhile goes, with what was typed.
+      const asked = new WeakSet(overlays());
       const noneNewer = () => overlays().every((one) => asked.has(one));
       void shell.savedWorkspaces.reopenAgent(row.key, noneNewer).then((shown) => {
         // `dismiss` must not close a surface other than the one that asked.

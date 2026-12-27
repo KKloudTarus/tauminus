@@ -9,7 +9,7 @@
 import "@/app/styles.css";
 
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { page, userEvent } from "vitest/browser";
+import { cdp, page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
 import { Workbench } from "@/app/workbench.ts";
@@ -2550,6 +2550,17 @@ const askOutside = () =>
     </div>,
   );
 
+/** A question with the keyboard, then a Codex notice whose session list is held. */
+async function heldAfterQuestion() {
+  const made = await paneless();
+  await askOutside();
+  await expect.element(page.getByLabelText("Password")).toHaveFocus();
+  const release = made.backend.hold();
+  made.lifecycle.openAgentNotice(made.key);
+  await waitFor(() => expect(made.backend.lists).toBe(1));
+  return { ...made, release };
+}
+
 describe("a question of a connection while an agent is looked for", () => {
   it("keeps the keyboard outside the panes too, as in the Inspector", async () => {
     const { app, backend, toasts } = await paneless();
@@ -2591,21 +2602,42 @@ describe("a question of a connection while an agent is looked for", () => {
     expect(toasts).toEqual([]);
   });
 
-  it("keeps an agent closed once its text was clicked, which takes the keyboard out", async () => {
-    const { app, backend } = await paneless();
+  it("gives way to a press on its text, before the click", async () => {
+    const { app, backend, release, toasts } = await heldAfterQuestion();
     const shown = app.workspace.activeTab?.id;
-    const release = backend.hold();
-    await codexRow().click();
-    await waitFor(() => expect(backend.lists).toBe(1));
-    const field = await askOutside().then(() => page.getByLabelText("Password"));
-    await expect.element(field).toHaveFocus();
-    await page.getByText("Password for me@dev").click();
-    await expect.element(field).not.toHaveFocus();
+    const text = page.getByText("Password for me@dev").element().getBoundingClientRect();
+    const mouse = (type: "mousePressed" | "mouseReleased") =>
+      cdp().send("Input.dispatchMouseEvent", {
+        type,
+        x: text.x + 4,
+        y: text.y + text.height / 2,
+        button: "left",
+        clickCount: 1,
+      });
+    await mouse("mousePressed");
+    onTestFinished(async () => {
+      await mouse("mouseReleased");
+    });
+    // The button is still held, as by a person who copies the text.
     release();
     await settle();
     await settle();
     expect(app.workspace.activeTab?.id).toBe(shown);
     expect(backend.attached).toEqual([]);
+    expect(toasts).toEqual([]);
+  });
+
+  it("gives way to a click without a press, as a screen reader can make it", async () => {
+    const { app, backend, release, toasts } = await heldAfterQuestion();
+    const shown = app.workspace.activeTab?.id;
+    const text = page.getByText("Password for me@dev").element();
+    if (text instanceof HTMLElement) text.click();
+    release();
+    await settle();
+    await settle();
+    expect(app.workspace.activeTab?.id).toBe(shown);
+    expect(backend.attached).toEqual([]);
+    expect(toasts).toEqual([]);
   });
 
   it("stops a notice clicked after it was asked in a modal", async () => {
@@ -2632,6 +2664,21 @@ describe("a question of a connection while an agent is looked for", () => {
     expect(backend.attached).toEqual([]);
   });
 
+  it("does not hide that the agent of a notice has ended, also with a question in a modal", async () => {
+    const { lifecycle, toasts } = await paneless();
+    await render(
+      <Dialog title="Add project" onClose={vi.fn<() => void>()}>
+        <PromptDialog
+          prompt={{ kind: "password", endpoint: "me@dev" }}
+          onAnswer={vi.fn<() => void>()}
+        />
+      </Dialog>,
+    );
+    await expect.element(page.getByLabelText("Password")).toHaveFocus();
+    lifecycle.openAgentNotice({ hostId: null, instance: "plain:gone", runtimeId: "pty" });
+    await waitFor(() => expect(toasts).toEqual(["This agent session has ended"]));
+  });
+
   it("does not hide that the agent has ended", async () => {
     const { backend, toasts } = await paneless();
     const release = backend.hold();
@@ -2654,6 +2701,80 @@ describe("a question of a connection while an agent is looked for", () => {
     await waitFor(() => expect(backend.lists).toBe(1));
     release();
     await waitFor(() => expect(backend.attached).toEqual(["session-1"]));
+  });
+});
+
+/** Types into the shown password question, and gives its field without keeping it. */
+async function typedSecret(): Promise<WeakRef<Element>> {
+  const field = document.querySelector('[data-connect-question] input[type="password"]')!;
+  await waitFor(() => expect(document.activeElement === field).toBe(true));
+  await userEvent.keyboard("dummy");
+  expect(field).toHaveValue("dummy");
+  return new WeakRef(field);
+}
+
+/** Takes a question down. React itself keeps a text field that goes while it has the keyboard. */
+async function cancelled(asked: { unmount: () => Promise<void> }): Promise<void> {
+  if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+  await asked.unmount();
+}
+
+/** Waits until nothing holds the field any more. */
+const isGone = (field: WeakRef<Element>) =>
+  waitFor(async () => {
+    await cdp().send("HeapProfiler.collectGarbage");
+    expect(field.deref() === undefined).toBe(true);
+  });
+
+describe("a question cancelled after a notice was clicked", () => {
+  it("is not kept, with what was typed, when it stopped the notice", async () => {
+    const { backend, key, lifecycle, toasts } = await paneless();
+    const asked = await render(
+      <Dialog title="Add project" onClose={vi.fn<() => void>()}>
+        <PromptDialog
+          prompt={{ kind: "password", endpoint: "me@dev" }}
+          onAnswer={vi.fn<() => void>()}
+        />
+      </Dialog>,
+    );
+    const field = await typedSecret();
+    lifecycle.openAgentNotice(key);
+    await waitFor(() => expect(toasts).toEqual([ANSWER_FIRST]));
+    await cancelled(asked);
+    await isGone(field);
+    expect(backend.attached).toEqual([]);
+  });
+
+  it("is not kept, with what was typed, when the agent opened", async () => {
+    const { backend, key, lifecycle } = await paneless();
+    const asked = await askOutside();
+    const field = await typedSecret();
+    lifecycle.openAgentNotice(key);
+    await waitFor(() => expect(backend.attached).toEqual(["session-1"]));
+    await cancelled(asked);
+    await isGone(field);
+  });
+
+  it("is not kept while the agent is still looked for, and a newer one keeps its first key", async () => {
+    const { app, backend, key, lifecycle, toasts } = await paneless();
+    const shown = app.workspace.activeTab?.id;
+    const asked = await askOutside();
+    const field = await typedSecret();
+    const release = backend.hold();
+    lifecycle.openAgentNotice(key);
+    await waitFor(() => expect(backend.lists).toBe(1));
+    await cancelled(asked);
+    await isGone(field);
+    await askOutside();
+    const newer = page.getByLabelText("Password");
+    await expect.element(newer).toHaveFocus();
+    release();
+    await waitFor(() => expect(toasts).toEqual([ANSWER_FIRST]));
+    await settle();
+    await userEvent.keyboard("z");
+    await expect.element(newer).toHaveValue("z");
+    expect(app.workspace.activeTab?.id).toBe(shown);
+    expect(backend.attached).toEqual([]);
   });
 });
 

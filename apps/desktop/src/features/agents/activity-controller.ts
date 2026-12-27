@@ -58,7 +58,7 @@ export class AgentActivityController {
   }
 
   /** The workspace's count of picks, and the question with the keyboard, at the last notice. */
-  #atNotice: { choices: number; question: Element | null } = { choices: 0, question: null };
+  #atNotice: { choices: number; question?: WeakRef<Element> | undefined } = { choices: 0 };
 
   /** A newer notice replaces one still waiting, as a newer pick does. */
   queueNotification(key: AgentKeyView): void {

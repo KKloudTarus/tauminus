@@ -1159,7 +1159,7 @@ export class SavedWorkspaces {
   #choicesThen = 0;
 
   /** The question that had the keyboard when that request was made. */
-  #questionThen: Element | null = null;
+  #questionThen: WeakRef<Element> | undefined;
 
   /** Whether that request's session may still take the keyboard. */
   #mayFocus: () => boolean = () => true;

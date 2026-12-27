@@ -509,19 +509,28 @@ export class Workbench {
    * The question that holds the keyboard now: one of a pane, or of a connection in the Inspector or
    * the file page. Showing another tab could take the keyboard from it, and the answer with it.
    */
-  openQuestion(): Element | null {
-    if (typeof document === "undefined") return null;
+  #questionWithKeyboard(): Element | undefined {
+    if (typeof document === "undefined") return undefined;
     const question = "[data-pane-id] dialog, [data-connect-question]";
-    return document.activeElement?.closest(question) ?? null;
+    return document.activeElement?.closest(question) ?? undefined;
+  }
+
+  /**
+   * That question now, for {@link questionCame} later. Held weakly: whoever keeps it does not keep
+   * the password typed into a question that is gone.
+   */
+  openQuestion(): WeakRef<Element> | undefined {
+    const question = this.#questionWithKeyboard();
+    return question && new WeakRef(question);
   }
 
   /**
    * Whether a question other than `then` holds the keyboard. Says so, as the agent stays closed. One
    * in a modal always counts: the modal stays on top and would move the keyboard to another field.
    */
-  questionCame(then: Element | null): boolean {
-    const now = this.openQuestion();
-    if (now === null || (now === then && !now.closest('[aria-modal="true"]'))) return false;
+  questionCame(then: WeakRef<Element> | undefined): boolean {
+    const now = this.#questionWithKeyboard();
+    if (!now || (now === then?.deref() && !now.closest('[aria-modal="true"]'))) return false;
     this.toast("Answer the question first, then open the agent again.");
     return true;
   }
