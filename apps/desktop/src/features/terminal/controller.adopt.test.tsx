@@ -27,6 +27,10 @@ import { TerminalView } from "./TerminalView.tsx";
 const ID = "0123456789abcdef0123456789abcdef";
 const SIZE: GridSize = { cols: 60, rows: 12 };
 const encoder = new TextEncoder();
+const frames = () =>
+  new Promise<void>((resolve) =>
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+  );
 const gone = () => new SessionCommandError({ code: "not_found", message: "no such session" });
 
 const unlisted = () =>
@@ -53,6 +57,7 @@ class LiveSession implements SessionClient {
     writeBytes: vi.fn<TerminalSession["writeBytes"]>(async () => {}),
     resize: vi.fn<TerminalSession["resize"]>(async () => {}),
     acknowledge: vi.fn<TerminalSession["acknowledge"]>(async () => {}),
+    shown: vi.fn<() => Promise<void>>(async () => {}),
     close: vi.fn<TerminalSession["close"]>(async () => {}),
   } satisfies TerminalSession;
   extra: Partial<TerminalSession> = {};
@@ -133,6 +138,20 @@ function adopt(sessions: LiveSession, options: Options = {}): TerminalController
   return controller;
 }
 
+function lostSession(): LiveSession {
+  const sessions = new LiveSession(
+    "This session was lost. Its program still runs (process 4711).",
+    {},
+    0,
+  );
+  const begin = sessions.begin;
+  sessions.begin = (events) => {
+    begin(events);
+    events.onExit(null, true, 0);
+  };
+  return sessions;
+}
+
 function written(sessions: LiveSession): string {
   return sessions.session.write.mock.calls.map(([data]) => data).join("");
 }
@@ -207,6 +226,68 @@ const scrollback = (shell: Partial<ShellStateView> = SHELL, rows = "older\r\n"):
 });
 
 describe("a terminal that shows a session already running", () => {
+  it("confirms a restored PID warning only after its background pane becomes visible", async () => {
+    const sessions = lostSession();
+    const background = adopt(sessions, { renderer: "dom" });
+    const frontSessions = new LiveSession("foreground");
+    frontSessions.session.id = "f".repeat(32);
+    const foreground = adopt(frontSessions, { renderer: "dom", adopt: frontSessions.session.id });
+    background.setUnseen(true);
+    await vi.waitFor(() => expect(background.status.kind).toBe("exited"));
+    expect(screen(background).join("\n")).toContain("4711");
+    expect(sessions.session.shown).not.toHaveBeenCalled();
+    await render(
+      <div>
+        <TerminalView controller={foreground} className="h-[300px] w-[600px]" />
+        <div data-recovery-pane style={{ display: "none", width: 600, height: 300 }}>
+          <TerminalView controller={background} className="h-full w-full" />
+        </div>
+      </div>,
+    );
+    await frames();
+    expect(sessions.session.shown).not.toHaveBeenCalled();
+    document.querySelector<HTMLElement>("[data-recovery-pane]")!.style.display = "block";
+    await frames();
+    expect(sessions.session.shown).not.toHaveBeenCalled();
+    background.setUnseen(false);
+    await vi.waitFor(() => expect(sessions.session.shown).toHaveBeenCalledTimes(1));
+    background.setUnseen(true);
+    background.setUnseen(false);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await frames();
+    expect(sessions.session.shown).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits for the attach reply before confirming an already painted loss", async () => {
+    const sessions = lostSession();
+    let reply!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      reply = resolve;
+    });
+    const attach = sessions.attach.bind(sessions);
+    sessions.attach = async (id, events) => {
+      const opened = await attach(id, events);
+      await pending;
+      return opened;
+    };
+    const controller = adopt(sessions, { renderer: "dom" });
+    await render(<TerminalView controller={controller} className="h-[300px] w-[600px]" />);
+    await vi.waitFor(() => expect(screen(controller).join("\n")).toContain("4711"));
+    expect(sessions.session.shown).not.toHaveBeenCalled();
+    reply();
+    await vi.waitFor(() => expect(sessions.session.shown).toHaveBeenCalledTimes(1));
+  });
+
+  it("retries a visible warning's display confirmation after an IPC failure", async () => {
+    const sessions = lostSession();
+    sessions.session.shown.mockRejectedValueOnce(
+      new SessionCommandError({ code: "unavailable", message: "lost reply" }),
+    );
+    const controller = adopt(sessions, { renderer: "dom" });
+    await render(<TerminalView controller={controller} className="h-[300px] w-[600px]" />);
+    await vi.waitFor(() => expect(sessions.session.shown).toHaveBeenCalledTimes(2));
+  });
+
   it("shows its screen, title, folder and commands before any view is there", async () => {
     const sessions = new LiveSession(SHELL_SCREEN, SHELL);
     const controller = adopt(sessions);

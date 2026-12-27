@@ -295,6 +295,8 @@ export interface TerminalSession {
   resize(size: GridSize): Promise<void>;
   /** Reports output bytes the terminal has parsed, so the backend can resume. */
   acknowledge(bytes: number): Promise<void>;
+  /** Confirms that an ended session's checkpoint reached a visible terminal. */
+  shown?(): Promise<void>;
   close(): Promise<void>;
   /** Local foreground activity and an optional recognized agent identifier. */
   foreground?(): Promise<ForegroundView>;
@@ -562,6 +564,7 @@ function sessionOf(opened: OpenedSession, view: number, fills: boolean): Termina
     writeBytes: (data) => done(commands.sessionWriteBytes(id, [...data])),
     resize: (next) => done(commands.sessionResize(id, next)),
     acknowledge: (bytes) => done(commands.sessionAcknowledge(id, view, bytes)),
+    shown: () => done(commands.sessionAcknowledge(id, view, 0)),
     close: () => done(commands.sessionClose(id)),
     foreground: () => unwrap(commands.sessionForeground(id)),
     ...(fills

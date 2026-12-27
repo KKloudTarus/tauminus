@@ -122,6 +122,7 @@ struct Ended {
 struct RecoveryRecord {
     kept: Arc<dyn KeptShells>,
     runtime: tokio::runtime::Handle,
+    delivered: Option<(u32, u64)>,
 }
 
 /// Keeps all unseen exits and the latest seen ones until closed.
@@ -131,6 +132,7 @@ pub(super) struct EndedSessions {
     order: u64,
     /// The page now loaded, as [`SessionManager::page`] counts them.
     page: u64,
+    next_recovery_view: u32,
 }
 
 impl std::fmt::Debug for EndedSessions {
@@ -148,6 +150,7 @@ impl EndedSessions {
             max_seen,
             order: 0,
             page: 0,
+            next_recovery_view: FIRST_VIEW,
         }
     }
 
@@ -218,23 +221,49 @@ impl EndedSessions {
             return Err(SessionError::ViewReplaced);
         }
         ended.end.report(&*view.sink);
+        let number = if let Some(record) = &mut ended.record {
+            self.next_recovery_view = self
+                .next_recovery_view
+                .checked_add(1)
+                .ok_or(SessionError::ViewReplaced)?;
+            record.delivered = Some((self.next_recovery_view, self.page));
+            self.next_recovery_view
+        } else {
+            ended.seen = true;
+            view.number
+        };
         let attached = AttachedView {
-            view: view.number,
+            view: number,
             size: ended.screen.size(),
             at: ended.at,
             end: Some(ended.end),
             shell,
             meta: ended.meta.clone(),
         };
-        ended.seen = true;
-        release_record(id, ended.record.take());
         self.trim();
         Ok(attached)
+    }
+
+    pub(super) fn confirm_shown(&mut self, id: SessionId, view: u32, bytes: usize) -> bool {
+        let Some(ended) = self.kept.get_mut(&id) else {
+            return false;
+        };
+        if bytes == 0
+            && ended
+                .record
+                .as_ref()
+                .is_some_and(|record| record.delivered == Some((view, self.page)))
+        {
+            ended.seen = true;
+            release_record(id, ended.record.take());
+            self.trim();
+        }
+        true
     }
 }
 
 fn release_record(id: SessionId, record: Option<RecoveryRecord>) {
-    if let Some(RecoveryRecord { kept, runtime }) = record {
+    if let Some(RecoveryRecord { kept, runtime, .. }) = record {
         runtime.spawn_blocking(move || kept.forget(id));
     }
 }
@@ -258,6 +287,7 @@ impl SessionManager {
             record.map(|kept| RecoveryRecord {
                 kept,
                 runtime: tokio::runtime::Handle::current(),
+                delivered: None,
             });
     }
     /// Shows session `id` in a new view: `sink` gets a checkpoint, then every

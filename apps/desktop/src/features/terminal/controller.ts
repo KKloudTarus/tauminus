@@ -3339,6 +3339,7 @@ export class TerminalController {
       if (this.#host) this.#scheduleFit();
       else this.#resizeSession();
       this.#settleExit();
+      this.#confirmShown();
     });
   }
 
@@ -4158,6 +4159,7 @@ export class TerminalController {
       this.detach();
     }
     this.#host = host;
+    host.ownerDocument.addEventListener("visibilitychange", this.#confirmShown);
     this.terminal.options.theme = themeFrom(host);
     if (this.terminal.element) {
       host.append(this.terminal.element);
@@ -4186,7 +4188,10 @@ export class TerminalController {
       this.#fitGrid();
       this.#resizeSession();
     });
-    this.#observer = new ResizeObserver(() => this.#scheduleFit());
+    this.#observer = new ResizeObserver(() => {
+      this.#scheduleFit();
+      this.#confirmShown();
+    });
     this.#observer.observe(host);
     if (!this.#started) {
       this.#started = true;
@@ -4207,7 +4212,61 @@ export class TerminalController {
   /** The find runs while the terminal is in the page and in sight. */
   #syncFind(): void {
     this.find.setAttached(this.#host !== undefined && !this.#unseen);
+    this.#confirmShown();
   }
+
+  #shownEnd: TerminalSession | undefined;
+  #shownFrame: number | undefined;
+  #shownRetry: ReturnType<typeof setTimeout> | undefined;
+
+  #canConfirmShown(session: TerminalSession): boolean {
+    const host = this.#host;
+    if (
+      this.#disposed ||
+      this.#opening ||
+      this.#ended !== session ||
+      !this.#painted ||
+      this.#screenGap ||
+      this.#unseen ||
+      !host?.isConnected ||
+      host.ownerDocument.visibilityState !== "visible"
+    )
+      return false;
+    const rect = host.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && getComputedStyle(host).visibility !== "hidden";
+  }
+
+  /** The checkpoint must pass a paint opportunity in a pane that is in sight. */
+  #confirmShown = (): void => {
+    const session = this.#ended;
+    const confirm = session?.shown?.bind(session);
+    if (
+      !session ||
+      !confirm ||
+      this.#shownEnd === session ||
+      this.#shownFrame !== undefined ||
+      !this.#canConfirmShown(session)
+    )
+      return;
+    this.#shownFrame = requestAnimationFrame(() => {
+      this.#shownFrame = requestAnimationFrame(() => {
+        this.#shownFrame = undefined;
+        if (!this.#canConfirmShown(session)) {
+          if (this.#ended !== session) this.#confirmShown();
+          return;
+        }
+        this.#shownEnd = session;
+        void Promise.resolve()
+          .then(() => confirm())
+          .catch((error: unknown) => {
+            if (this.#disposed || this.#ended !== session || isEndedSession(error)) return;
+            this.#shownEnd = undefined;
+            clearTimeout(this.#shownRetry);
+            this.#shownRetry = setTimeout(this.#confirmShown, ACK_RETRY_MS);
+          });
+      });
+    });
+  };
 
   /** An ordinary shell, serial connection or agent process stays alive after its tab leaves the view. */
   get keepsProcessOnSwitch(): boolean {
@@ -4220,6 +4279,10 @@ export class TerminalController {
 
   /** Removes the terminal from its host. The session keeps running. */
   detach(): void {
+    this.#host?.ownerDocument.removeEventListener("visibilitychange", this.#confirmShown);
+    if (this.#shownFrame !== undefined) cancelAnimationFrame(this.#shownFrame);
+    this.#shownFrame = undefined;
+    clearTimeout(this.#shownRetry);
     this.find.setAttached(false);
     this.#observer?.disconnect();
     this.#observer = undefined;
@@ -4558,6 +4621,7 @@ export class TerminalController {
           this.#coalescedClipboard = 0;
           // The exit callback already handled this session.
           this.#ended = opened;
+          this.#confirmShown();
           this.#specChanged?.();
           this.#settleOpened?.(undefined);
           return undefined;

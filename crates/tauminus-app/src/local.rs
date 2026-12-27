@@ -289,6 +289,17 @@ mod tests {
         }
     }
 
+    struct ForegroundView;
+    impl OutputSink for ForegroundView {
+        fn send_output(&self, _: u64, _: Vec<u8>) -> Result<(), crate::ports::SinkClosed> {
+            Ok(())
+        }
+        fn send_exit(&self, _: Option<u32>) {}
+        fn send_screen(&self, _: u64, _: crate::ScreenSnapshot) -> bool {
+            true
+        }
+    }
+
     #[tokio::test]
     async fn an_unopened_lost_tab_retains_its_record_across_app_restarts() {
         let record: Arc<dyn KeptShells> = Arc::new(DurableLost(
@@ -298,7 +309,31 @@ mod tests {
         for _ in 0..2 {
             let app = shells();
             assert!(app.restore(&record, None));
+            let foreground = app.sessions.reserve().unwrap();
+            let foreground_id = foreground.id();
+            app.sessions.keep_ended(
+                foreground,
+                SessionMeta::local(),
+                "foreground",
+                SessionEnd::default(),
+            );
+            app.sessions
+                .attach_view(foreground_id, ForegroundView)
+                .await
+                .unwrap();
+            app.sessions
+                .attach_view(SessionId::new(4711), RecoveryView(true, None))
+                .await
+                .unwrap();
             assert_eq!(record.list().unwrap().len(), 1);
+            assert!(
+                !app.sessions
+                    .list()
+                    .iter()
+                    .find(|one| one.id == SessionId::new(4711))
+                    .unwrap()
+                    .seen
+            );
             drop(app);
             assert_eq!(record.list().unwrap().len(), 1);
         }
@@ -327,6 +362,51 @@ mod tests {
             .await
             .unwrap();
         assert!(shown.end.unwrap().lost);
+        assert_eq!(record.list().unwrap().len(), 1);
+        app.sessions.acknowledge(id, shown.view, 0).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !record.list().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_the_current_page_and_view_can_confirm_a_recovery_warning() {
+        let record: Arc<dyn KeptShells> = Arc::new(DurableLost(
+            std::sync::atomic::AtomicBool::new(true),
+            KeptState::Orphaned { pid: Some(4711) },
+        ));
+        let app = shells();
+        assert!(app.restore(&record, None));
+        let id = SessionId::new(4711);
+        let first = app
+            .sessions
+            .attach_view(id, RecoveryView(true, None))
+            .await
+            .unwrap();
+        let second = app
+            .sessions
+            .attach_view(id, RecoveryView(true, None))
+            .await
+            .unwrap();
+        assert_ne!(first.view, second.view);
+        app.sessions.acknowledge(id, first.view, 0).unwrap();
+        app.sessions.acknowledge(id, second.view, 1).unwrap();
+        assert!(!app.sessions.list()[0].seen);
+        assert_eq!(record.list().unwrap().len(), 1);
+        app.sessions.page_gone();
+        app.sessions.acknowledge(id, second.view, 0).unwrap();
+        assert!(!app.sessions.list()[0].seen);
+        let current = app
+            .sessions
+            .attach_view(id, RecoveryView(true, Some(app.sessions.page())))
+            .await
+            .unwrap();
+        app.sessions.acknowledge(id, current.view, 0).unwrap();
+        assert!(app.sessions.list()[0].seen);
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while !record.list().unwrap().is_empty() {
                 tokio::task::yield_now().await;

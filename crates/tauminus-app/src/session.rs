@@ -1129,6 +1129,9 @@ impl SessionManager {
     /// view that was replaced counts for nothing: its bytes are not the ones
     /// the current view has in flight.
     pub fn acknowledge(&self, id: SessionId, view: u32, bytes: usize) -> Result<(), SessionError> {
+        if lock(&self.ended).confirm_shown(id, view, bytes) {
+            return Ok(());
+        }
         let control = self.control(id)?;
         {
             let mut acks = lock(&control.acks);

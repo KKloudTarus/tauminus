@@ -286,6 +286,7 @@ impl App {
             .runtime
             .block_on(self.sessions.attach_view(id, view.clone()))
             .unwrap();
+        self.sessions.acknowledge(id, attached.view, 0).unwrap();
         (view, attached.view)
     }
 
