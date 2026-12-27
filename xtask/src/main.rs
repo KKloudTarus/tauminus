@@ -118,10 +118,48 @@ const RUST_STEPS: &[&[&str]] = &[
 
 fn rust(root: &Path) -> Result<()> {
     check_evidence_format(root)?;
-    for step in RUST_STEPS {
-        cargo(root, step)?;
+    let memory = test_folder_in_memory();
+    let done = RUST_STEPS.iter().try_for_each(|step| {
+        let mut command = cargo_command(root, step);
+        if let Some(folder) = memory.as_ref().filter(|_| step[0] == "test") {
+            command.env("TMPDIR", folder);
+        }
+        run_command(&mut command)
+    });
+    if let Some(folder) = memory {
+        let _ = std::fs::remove_dir_all(folder);
     }
-    Ok(())
+    done
+}
+
+/// A new folder in memory for what the tests write, on Linux. They sync their
+/// files some 26,000 times, and waiting for the disk took most of the run.
+/// `TMPDIR` still chooses another place.
+fn test_folder_in_memory() -> Option<PathBuf> {
+    if !cfg!(target_os = "linux") || std::env::var_os("TMPDIR").is_some() {
+        return None;
+    }
+    if !runs_programs_in_memory(&std::fs::read_to_string("/proc/mounts").ok()?) {
+        return None;
+    }
+    let folder = Path::new("/dev/shm").join(format!("tauminus-{}", std::process::id()));
+    std::fs::create_dir(&folder).ok()?;
+    Some(folder)
+}
+
+/// Whether `/dev/shm` in this `/proc/mounts` is memory whose files may run:
+/// the tests start scripts they write, and containers mount it `noexec`.
+fn runs_programs_in_memory(mounts: &str) -> bool {
+    mounts
+        .lines()
+        .map(|line| line.split(' ').collect::<Vec<_>>())
+        .rfind(|fields| fields.get(1) == Some(&"/dev/shm"))
+        .is_some_and(|fields| {
+            fields.get(2) == Some(&"tmpfs")
+                && fields
+                    .get(3)
+                    .is_some_and(|options| !options.split(',').any(|option| option == "noexec"))
+        })
 }
 
 const WEB_STEPS: &[&[&str]] = &[
@@ -502,8 +540,13 @@ fn adapter_violations(metadata: &serde_json::Value) -> Vec<String> {
 }
 
 fn cargo(root: &Path, args: &[&str]) -> Result<()> {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    run_command(Command::new(cargo).args(args).current_dir(root))
+    run_command(&mut cargo_command(root, args))
+}
+
+fn cargo_command(root: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    command.args(args).current_dir(root);
+    command
 }
 
 fn pnpm(root: &Path) -> Command {
@@ -531,7 +574,19 @@ fn run_command(command: &mut Command) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ADAPTERS, RUST_STEPS, WEB_STEPS, adapter_violations, layer_violations};
+    use super::{
+        ADAPTERS, RUST_STEPS, WEB_STEPS, adapter_violations, layer_violations,
+        runs_programs_in_memory,
+    };
+
+    #[test]
+    fn the_tests_use_memory_only_where_programs_run() {
+        let disk = "/dev/sda1 / ext4 rw,relatime 0 0\n";
+        let mount = |options: &str| format!("{disk}tmpfs /dev/shm tmpfs {options} 0 0\n");
+        assert!(runs_programs_in_memory(&mount("rw,nosuid,nodev")));
+        assert!(!runs_programs_in_memory(&mount("rw,nosuid,nodev,noexec")));
+        assert!(!runs_programs_in_memory(disk));
+    }
 
     fn metadata(domain_deps: &[(&str, Option<&str>)]) -> serde_json::Value {
         let deps: Vec<_> = domain_deps
