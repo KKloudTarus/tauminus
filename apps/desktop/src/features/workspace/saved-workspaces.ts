@@ -201,6 +201,14 @@ export class SavedWorkspaces {
    * Home; see `#openSaved` for how the kept tabs open.
    */
   async restoreWorkspace(client: WorkspacesClient, restore = true): Promise<void> {
+    try {
+      await this.#restoreWorkspace(client, restore);
+    } finally {
+      this.#app.agentActivity.keepNotice();
+    }
+  }
+
+  async #restoreWorkspace(client: WorkspacesClient, restore: boolean): Promise<void> {
     this.#workspaceClient = client;
     // An empty list while it loads would read every saved host as deleted.
     if (this.#app.hosts.getSnapshot().status === "loading") await this.#app.hosts.load();
@@ -1150,6 +1158,9 @@ export class SavedWorkspaces {
   /** The workspace's count of picks when that request was made. */
   #choicesThen = 0;
 
+  /** The question that had the keyboard when that request was made. */
+  #questionThen: Element | null = null;
+
   /** Whether that request's session may still take the keyboard. */
   #mayFocus: () => boolean = () => true;
 
@@ -1162,14 +1173,15 @@ export class SavedWorkspaces {
    * Shows the agent `key`, which no tab has, on the session it runs. Never
    * starts a process. False when it could not, with a toast that says why, or
    * silently when a newer pick, also of a tab or pane, or any input replaced it.
-   * While `mayFocus` is false the session shows without taking the keyboard,
-   * and it does not show at all over a pane's question that has it.
+   * While `mayFocus` is false the session shows without taking the keyboard.
+   * It does not show at all when a question took the keyboard since.
    */
   reopenAgent(key: AgentKeyView, mayFocus: () => boolean = () => true): Promise<boolean> {
     // A request belongs to its layout: a pick after a switch does not join it.
     const id = `${this.#layout} ${agentKeyId(key)}`;
     this.#wanted = id;
     this.#choicesThen = this.#app.workspace.choices;
+    this.#questionThen = this.#app.openQuestion();
     this.#mayFocus = mayFocus;
     let opening = this.#reopening.get(id);
     if (!opening) {
@@ -1203,12 +1215,16 @@ export class SavedWorkspaces {
       return false;
     }
     if (!wanted()) return false;
-    // A pane asked since the pick and has the keyboard: another tab would get the keys meant for it.
-    if (!this.#mayFocus() && this.#app.paneQuestion()) return false;
-    if (this.showAgent(key, this.#mayFocus)) return true;
     const id = agentKeyId(key);
     const own = list.filter((s) => s.agent && agentKeyId(s.agent.key) === id);
     const one = own.find((s) => s.end === null);
+    // Another tab would get the keys meant for the question.
+    if (
+      (one || this.#app.agentActivity.agentPane(key)) &&
+      this.#app.questionCame(this.#questionThen)
+    )
+      return false;
+    if (this.showAgent(key, this.#mayFocus)) return true;
     if (!one) {
       // A lost link says nothing of the process. The list can say so before the row turns stale.
       const stale = this.#app.agentSessions

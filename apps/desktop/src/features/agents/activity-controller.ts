@@ -57,28 +57,33 @@ export class AgentActivityController {
     this.#app.setState({ ...this.#state });
   }
 
-  /** The workspace's count of picks, and the pane question with the keyboard, at the last notice. */
+  /** The workspace's count of picks, and the question with the keyboard, at the last notice. */
   #atNotice: { choices: number; question: Element | null } = { choices: 0, question: null };
 
   /** A newer notice replaces one still waiting, as a newer pick does. */
   queueNotification(key: AgentKeyView): void {
     const { choices } = this.#app.workspace;
-    this.#atNotice = { choices, question: this.#app.paneQuestion() };
+    this.#atNotice = { choices, question: this.#app.openQuestion() };
     this.#app.setState({ ...this.#state, notificationTarget: key });
+  }
+
+  /** The page opened its tabs by itself, before it took any input: a waiting notice is not older. */
+  keepNotice(): void {
+    this.#atNotice = { ...this.#atNotice, choices: this.#app.workspace.choices };
   }
 
   /**
    * Takes the waiting notice off. False when it is not `expected`, or when it is stale: the person
-   * picked or typed something since, or a pane has asked a question that holds the keyboard.
+   * picked or typed something since, or a question asked since holds the keyboard. For an agent
+   * that has `ended` no question counts, as nothing opens.
    */
-  takeNotificationTarget(expected: AgentKeyView): boolean {
+  takeNotificationTarget(expected: AgentKeyView, ended = false): boolean {
     if (this.#state.notificationTarget !== expected) return false;
     const { notificationTarget: _target, ...rest } = this.#state;
     this.#app.setState(rest);
-    const question = this.#app.paneQuestion();
     return (
       this.#app.workspace.choices === this.#atNotice.choices &&
-      (question === null || question === this.#atNotice.question)
+      (ended || !this.#app.questionCame(this.#atNotice.question))
     );
   }
 

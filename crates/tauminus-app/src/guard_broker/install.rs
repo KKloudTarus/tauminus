@@ -67,7 +67,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
-use tauminus_domain::agent_journal::{HELPER_FILE, HELPER_FOLDER, HELPER_PROTOCOL};
+use tauminus_domain::agent_helper::{HELPER_FILE, HELPER_FOLDER, HELPER_PROTOCOL};
 use tauminus_domain::agent_launch::is_plain_path;
 use tauminus_domain::{HostId, HostRef, OsFamily};
 

@@ -39,6 +39,7 @@ export function PromptDialog({ prompt, onAnswer }: PromptDialogProps) {
       <dialog
         ref={dialog}
         open
+        data-connect-question=""
         aria-labelledby={titleId}
         onKeyDown={(event) => {
           if (event.key === "Escape") {

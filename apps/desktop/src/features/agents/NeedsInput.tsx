@@ -47,7 +47,7 @@ export function NeedsInputButton({ shell, phone = false }: { shell: Workbench; p
       ?.backendRows()
       .find((item) => agentKeyId(item.key) === agentKeyId(target));
     if (row) openNotice(row, () => shell.agentActivity.takeNotificationTarget(target));
-    else if (shell.agentActivity.takeNotificationTarget(target)) {
+    else if (shell.agentActivity.takeNotificationTarget(target, true)) {
       shell.savedWorkspaces.supersede();
       shell.toast("This agent session has ended");
     }

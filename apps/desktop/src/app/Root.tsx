@@ -395,9 +395,11 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
   // prompt and phone bar passes. What a terminal answers by itself raises none of these events.
   useEffect(() => {
     const note = () => shell.workspace.noteChoice();
-    // A click or a scroll counts only on a pane or its input bar.
+    // A click or a scroll counts only on a pane, its input bar or a connection's question. A click
+    // on the text of a question takes the keyboard out of it, as when its fingerprint is copied.
+    const own = "[data-pane-id], [data-pane-input], [data-connect-question]";
     const noteOnPane = ({ target }: Event) => {
-      if (target instanceof Element && target.closest("[data-pane-id], [data-pane-input]")) note();
+      if (target instanceof Element && target.closest(own)) note();
     };
     const typed = ["keydown", "beforeinput", "compositionstart", "paste", "drop"] as const;
     for (const type of typed) window.addEventListener(type, note, true);

@@ -14,7 +14,9 @@ pub(crate) struct TestDir(PathBuf);
 impl TestDir {
     /// `/tmp/tg-<16 hex>`, mode 0700.
     pub(crate) fn new() -> Self {
-        let name = sys::random_hex(8).expect("random");
+        let mut name = [0_u8; 8];
+        sys::random(&mut name).expect("random");
+        let name = sys::hex(&name);
         let path = PathBuf::from("/tmp").join(format!("tg-{name}"));
         sys::create_private_dir(&path).expect("test folder");
         Self(path)

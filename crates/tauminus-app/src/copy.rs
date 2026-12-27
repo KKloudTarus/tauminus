@@ -93,8 +93,11 @@ pub async fn copy(
         crate::ports::CopyPublication::Standard,
     )
     .await
+    .map(|(moved, _)| moved)
 }
 
+/// [`copy`] with the way to publish it given. Also returns what the user has to
+/// know of the finished copy.
 pub(crate) async fn copy_with_publication(
     from: &dyn SftpPort,
     to: &dyn SftpPort,
@@ -102,7 +105,7 @@ pub(crate) async fn copy_with_publication(
     progress: watch::Sender<TransferProgress>,
     cancel: watch::Receiver<()>,
     publication: crate::ports::CopyPublication,
-) -> Result<u64, SftpError> {
+) -> Result<(u64, Option<String>), SftpError> {
     copy_within(
         from,
         to,
@@ -125,7 +128,7 @@ async fn copy_within(
     mut cancel: watch::Receiver<()>,
     budget: Arc<Semaphore>,
     publication: crate::ports::CopyPublication,
-) -> Result<u64, SftpError> {
+) -> Result<(u64, Option<String>), SftpError> {
     if job.from_host == job.to_host {
         let checked = tokio::select! {
             checked = same_file(from, to, job) => checked,
@@ -185,7 +188,7 @@ async fn copy_within(
     let outcome = match outcome {
         Ok(moved) => finish(from, &*reader, &*writer, &job.from, cancel)
             .await
-            .map(|()| moved),
+            .map(|()| (moved, writer.warning())),
         Err(error) => Err(error),
     };
     reader.close().await;

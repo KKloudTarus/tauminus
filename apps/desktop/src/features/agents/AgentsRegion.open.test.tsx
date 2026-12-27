@@ -14,6 +14,7 @@ import { render } from "vitest-browser-react";
 
 import { Workbench } from "@/app/workbench.ts";
 import { Root } from "@/app/Root.tsx";
+import { Dialog } from "@/design/Dialog.tsx";
 import { fakeFiles } from "@/ipc/fake-files.ts";
 import { FakeLifecycle } from "@/ipc/fake-lifecycle.ts";
 import { type FilesClient } from "@/ipc/files.ts";
@@ -29,6 +30,7 @@ import { fakeVault } from "@/ipc/fake-vault.ts";
 import { fakeWorkspace } from "@/ipc/fake-workspace.ts";
 import { connectedLink, reconnectingLink } from "@/features/hosts/test-support.ts";
 import type { HostLinkClient, LinkView } from "@/ipc/host-links.ts";
+import { PromptDialog } from "@/features/ssh/PromptDialog.tsx";
 import { type PaneId, paneIds } from "@/features/workspace/layout.ts";
 import { HOME_TERMINAL } from "@/features/workspace/workspace.ts";
 import { workspaceSpecOf } from "@/features/workspace/persist.ts";
@@ -1446,6 +1448,7 @@ const UNLISTED =
   "The terminals that go on without the app could not be listed. This one may still run.";
 const codex = { ...startRequest, cli: "codex" };
 const LOST = "The connection to this agent was lost and it may still run.";
+const ANSWER_FIRST = "Answer the question first, then open the agent again.";
 
 /** The session of the agent `key` as the backend lists it. */
 function running(id: string, key: AgentKeyView): LiveSessionView {
@@ -2204,25 +2207,53 @@ describe("a notice that arrives before the first list of agents", () => {
     await waitFor(() => expect(backend.attached).toEqual(["session-1"]));
   });
 
-  it("is dropped once a pane's question took the keyboard", async () => {
-    const listAgents = holdFirstList();
-    const { app, backend, key, lifecycle } = await paneless();
-    let ask!: () => void;
-    backend.asks = new Promise<void>((resolve) => (ask = resolve));
-    expect(app.workspace.split("row", { kind: "local", project: "home" }).ok).toBe(true);
-    const shown = app.workspace.activeTab?.id;
+  it.each([
+    ["still opens", ["session-1"]],
+    ["is dropped for a key typed", []],
+  ] as const)("%s after the page showed its own tabs", async (_what, attached) => {
+    const { app, listAgents, backend, key, lifecycle } = await beforeFirstList();
+    const store = fakeWorkspace();
+    await store.save(
+      workspaceSpecOf(app.workspace.getSnapshot(), (id) => app.workspace.terminal(id)?.spec),
+    );
     lifecycle.openAgentNotice(key);
-    ask();
-    const field = page.getByLabelText("Password");
-    await expect.element(field).toHaveFocus();
-    listAgents();
-    await settle();
-    await settle();
-    await userEvent.keyboard("z");
-    await expect.element(field).toHaveValue("z");
-    expect(app.workspace.activeTab?.id).toBe(shown);
+    const { choices } = app.workspace;
+    // Not listed yet, or the page would show it by itself.
+    const live = backend.live.splice(0);
+    await app.savedWorkspaces.restoreWorkspace(store);
+    backend.live.push(...live);
+    expect(app.workspace.choices).toBeGreaterThan(choices);
     expect(backend.attached).toEqual([]);
+    if (attached.length === 0) await userEvent.keyboard("x");
+    listAgents();
+    await waitFor(() => expect(app.getState().notificationTarget).toBeUndefined());
+    await settle();
+    await waitFor(() => expect(backend.attached).toEqual(attached));
   });
+
+  it.each(["no pane", "a pane"] as const)(
+    "is dropped once a pane's question took the keyboard, for an agent with %s",
+    async (where) => {
+      const { app, listAgents, backend, key, review, lifecycle, toasts } = await beforeFirstList();
+      let ask!: () => void;
+      backend.asks = new Promise<void>((resolve) => (ask = resolve));
+      expect(app.workspace.split("row", { kind: "local", project: "home" }).ok).toBe(true);
+      const shown = app.workspace.activeTab?.id;
+      lifecycle.openAgentNotice(where === "no pane" ? key : review.key);
+      ask();
+      const field = page.getByLabelText("Password");
+      await expect.element(field).toHaveFocus();
+      listAgents();
+      await waitFor(() => expect(app.getState().notificationTarget).toBeUndefined());
+      await settle();
+      await settle();
+      await userEvent.keyboard("z");
+      await expect.element(field).toHaveValue("z");
+      expect(app.workspace.activeTab?.id).toBe(shown);
+      expect(backend.attached).toEqual([]);
+      expect(toasts).toEqual([ANSWER_FIRST]);
+    },
+  );
 });
 
 describe("what a session is called", () => {
@@ -2480,7 +2511,7 @@ describe("a tab or pane picked while an agent is looked for", () => {
   it.each(["the active pane", "another pane"] as const)(
     "leaves the keyboard in a question %s asked by itself",
     async (where) => {
-      const { app, backend } = await paneless();
+      const { app, backend, toasts } = await paneless();
       let ask!: () => void;
       backend.asks = new Promise<void>((resolve) => (ask = resolve));
       const first = app.workspace.activeTab!.focused;
@@ -2503,8 +2534,127 @@ describe("a tab or pane picked while an agent is looked for", () => {
       expect(app.workspace.activeTab?.id).toBe(shown);
       expect(backend.written).toEqual([]);
       expect(backend.attached).toEqual([]);
+      expect(toasts).toEqual([ANSWER_FIRST]);
     },
   );
+});
+
+/** A password question outside every pane, in a corner that leaves the Agents rows free. */
+const askOutside = () =>
+  render(
+    <div style={{ position: "relative", width: 300, height: 240 }}>
+      <PromptDialog
+        prompt={{ kind: "password", endpoint: "me@dev" }}
+        onAnswer={vi.fn<() => void>()}
+      />
+    </div>,
+  );
+
+describe("a question of a connection while an agent is looked for", () => {
+  it("keeps the keyboard outside the panes too, as in the Inspector", async () => {
+    const { app, backend, toasts } = await paneless();
+    const shown = app.workspace.activeTab?.id;
+    const release = backend.hold();
+    await codexRow().click();
+    await waitFor(() => expect(backend.lists).toBe(1));
+    await askOutside();
+    const field = page.getByLabelText("Password");
+    await expect.element(field).toHaveFocus();
+    release();
+    await settle();
+    await settle();
+    await userEvent.keyboard("z");
+    await expect.element(field).toHaveValue("z");
+    expect(app.workspace.activeTab?.id).toBe(shown);
+    expect(backend.attached).toEqual([]);
+    expect(toasts).toEqual([ANSWER_FIRST]);
+  });
+
+  it("keeps the keyboard when it was asked before and gets it meanwhile", async () => {
+    const { app, backend, toasts } = await paneless();
+    await askOutside();
+    const shown = app.workspace.activeTab?.id;
+    const release = backend.hold();
+    await codexRow().click();
+    await waitFor(() => expect(backend.lists).toBe(1));
+    const field = page.getByLabelText("Password");
+    await field.click();
+    await expect.element(field).toHaveFocus();
+    release();
+    await settle();
+    await settle();
+    await userEvent.keyboard("z");
+    await expect.element(field).toHaveValue("z");
+    expect(app.workspace.activeTab?.id).toBe(shown);
+    expect(backend.attached).toEqual([]);
+    // The click was the person's own pick, so nothing is said.
+    expect(toasts).toEqual([]);
+  });
+
+  it("keeps an agent closed once its text was clicked, which takes the keyboard out", async () => {
+    const { app, backend } = await paneless();
+    const shown = app.workspace.activeTab?.id;
+    const release = backend.hold();
+    await codexRow().click();
+    await waitFor(() => expect(backend.lists).toBe(1));
+    const field = await askOutside().then(() => page.getByLabelText("Password"));
+    await expect.element(field).toHaveFocus();
+    await page.getByText("Password for me@dev").click();
+    await expect.element(field).not.toHaveFocus();
+    release();
+    await settle();
+    await settle();
+    expect(app.workspace.activeTab?.id).toBe(shown);
+    expect(backend.attached).toEqual([]);
+  });
+
+  it("stops a notice clicked after it was asked in a modal", async () => {
+    const { app, backend, key, lifecycle, toasts } = await paneless();
+    const shown = app.workspace.activeTab?.id;
+    await render(
+      <Dialog title="Add project" onClose={vi.fn<() => void>()}>
+        <input data-autofocus aria-label="Folder" />
+        <PromptDialog
+          prompt={{ kind: "password", endpoint: "me@dev" }}
+          onAnswer={vi.fn<() => void>()}
+        />
+      </Dialog>,
+    );
+    const field = page.getByLabelText("Password");
+    field.element().focus();
+    await expect.element(field).toHaveFocus();
+    lifecycle.openAgentNotice(key);
+    await waitFor(() => expect(toasts).toEqual([ANSWER_FIRST]));
+    await settle();
+    await userEvent.keyboard("z");
+    await expect.element(field).toHaveValue("z");
+    expect(app.workspace.activeTab?.id).toBe(shown);
+    expect(backend.attached).toEqual([]);
+  });
+
+  it("does not hide that the agent has ended", async () => {
+    const { backend, toasts } = await paneless();
+    const release = backend.hold();
+    await codexRow().click();
+    await waitFor(() => expect(backend.lists).toBe(1));
+    await askOutside();
+    await expect.element(page.getByLabelText("Password")).toHaveFocus();
+    backend.live.splice(0);
+    release();
+    await waitFor(() => expect(toasts).toEqual(["No running terminal was found for this agent."]));
+  });
+
+  it("does not stop a notice clicked after it was asked", async () => {
+    const { app, backend, key, lifecycle } = await paneless();
+    backend.asks = Promise.resolve();
+    expect(app.workspace.split("row", { kind: "local", project: "home" }).ok).toBe(true);
+    await expect.element(page.getByLabelText("Password")).toHaveFocus();
+    const release = backend.hold();
+    lifecycle.openAgentNotice(key);
+    await waitFor(() => expect(backend.lists).toBe(1));
+    release();
+    await waitFor(() => expect(backend.attached).toEqual(["session-1"]));
+  });
 });
 
 /** A Codex notice whose session list is held, with the keyboard already in the shown pane. */

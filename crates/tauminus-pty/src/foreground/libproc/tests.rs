@@ -3,6 +3,7 @@
 
 //! Against this machine's own processes and kqueues.
 
+use std::io::Write as _;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -350,6 +351,54 @@ fn a_program_run_by_exec_replaces_the_path() {
         }
         end(&mut child);
     }
+}
+
+#[test]
+fn the_open_files_of_a_process_are_listed_by_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = fs::canonicalize(dir.path()).unwrap();
+    let store = real.join("agent.db");
+    // Through a link, as `/tmp` is one.
+    std::os::unix::fs::symlink(&real, real.join("link")).unwrap();
+    let script = format!(
+        "exec 7>'{}' 8</dev/null; {WAITING}; exec 7>&-; {WAITING}",
+        real.join("link/agent.db").display()
+    );
+    let mut child = started(Path::new("/bin/bash"), &script);
+    let system = Libproc::default();
+    let store = store.display().to_string();
+    let open = system.open_files(child.id()).unwrap();
+    assert!(open.contains(&store), "{open:?}");
+    // The pipes have no path.
+    assert_eq!(open.iter().filter(|p| !p.starts_with('/')).count(), 0);
+    writeln!(child.stdin.as_mut().unwrap()).unwrap();
+    told(&mut child);
+    let open = system.open_files(child.id()).unwrap();
+    assert!(!open.contains(&store), "closed again: {open:?}");
+    let pid = child.id();
+    end(&mut child);
+    assert_eq!(system.open_files(pid), Err(Refused::Gone));
+    // Another user's process.
+    assert_eq!(system.open_files(1), Err(Refused::Denied));
+}
+
+/// Of a process with very many files open, the first ones are listed.
+#[test]
+fn only_the_lowest_descriptors_are_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = fs::canonicalize(dir.path()).unwrap();
+    let script = format!(
+        "ulimit -n 1024; exec 9>'{0}/first'; i=20; \
+         while [ $i -lt 320 ]; do eval \"exec $i</dev/null\"; i=$((i+1)); done; \
+         exec 330>'{0}/last'; {WAITING}",
+        dir.display()
+    );
+    let mut child = started(Path::new("/bin/bash"), &script);
+    let open = Libproc::default().open_files(child.id()).unwrap();
+    let listed = |name: &str| open.contains(&dir.join(name).display().to_string());
+    assert!(listed("first"), "{open:?}");
+    assert!(!listed("last"), "{} files", open.len());
+    end(&mut child);
 }
 
 #[test]

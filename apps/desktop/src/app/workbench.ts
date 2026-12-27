@@ -505,10 +505,25 @@ export class Workbench {
     });
   }
 
-  /** The question of a pane that holds the keyboard now. Showing another tab would take it away. */
-  paneQuestion(): Element | null {
+  /**
+   * The question that holds the keyboard now: one of a pane, or of a connection in the Inspector or
+   * the file page. Showing another tab could take the keyboard from it, and the answer with it.
+   */
+  openQuestion(): Element | null {
     if (typeof document === "undefined") return null;
-    return document.activeElement?.closest("[data-pane-id] dialog") ?? null;
+    const question = "[data-pane-id] dialog, [data-connect-question]";
+    return document.activeElement?.closest(question) ?? null;
+  }
+
+  /**
+   * Whether a question other than `then` holds the keyboard. Says so, as the agent stays closed. One
+   * in a modal always counts: the modal stays on top and would move the keyboard to another field.
+   */
+  questionCame(then: Element | null): boolean {
+    const now = this.openQuestion();
+    if (now === null || (now === then && !now.closest('[aria-modal="true"]'))) return false;
+    this.toast("Answer the question first, then open the agent again.");
+    return true;
   }
 
   /**

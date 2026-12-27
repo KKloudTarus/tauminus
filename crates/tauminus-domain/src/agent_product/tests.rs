@@ -492,7 +492,7 @@ fn every_privilege_is_explicit_and_launch_bound_ones_need_an_adapter() {
     for product in AgentProduct::ALL {
         let profile = product.profile();
         let permits = profile.permits;
-        // Launching, hooks and supervised mode go through a launch adapter.
+        // Launching and hooks go through a launch adapter.
         assert_eq!(
             permits.launch == Yes,
             profile.launch.is_some(),
@@ -500,7 +500,6 @@ fn every_privilege_is_explicit_and_launch_bound_ones_need_an_adapter() {
         );
         if profile.launch.is_none() {
             assert_eq!(permits.hooks, No, "{product:?}");
-            assert_eq!(permits.supervised, No, "{product:?}");
         }
         // Tauminus installs no agent CLI.
         assert_eq!(permits.install, No, "{product:?}");
@@ -520,12 +519,12 @@ fn every_privilege_is_explicit_and_launch_bound_ones_need_an_adapter() {
     }
     let flags = |p: AgentProduct| {
         let s = p.profile().permits;
-        [s.launch, s.install, s.update, s.hooks, s.supervised]
+        [s.launch, s.install, s.update, s.hooks]
     };
-    assert_eq!(flags(AgentProduct::ClaudeCode), [Yes, No, Yes, Yes, Yes]);
-    assert_eq!(flags(AgentProduct::Codex), [Yes, No, Yes, Yes, Yes]);
-    assert_eq!(flags(AgentProduct::OpenCode), [Yes, No, Yes, No, No]);
-    assert_eq!(flags(AgentProduct::GeminiCli), [Yes, No, Yes, No, Yes]);
+    assert_eq!(flags(AgentProduct::ClaudeCode), [Yes, No, Yes, Yes]);
+    assert_eq!(flags(AgentProduct::Codex), [Yes, No, Yes, Yes]);
+    assert_eq!(flags(AgentProduct::OpenCode), [Yes, No, Yes, No]);
+    assert_eq!(flags(AgentProduct::GeminiCli), [Yes, No, Yes, No]);
 }
 
 #[test]
@@ -587,8 +586,10 @@ fn every_product_has_an_install_source_and_npm_names_are_valid() {
 }
 
 /// The Linux installs the passive observer verified on 2026-12-23: each
-/// vendor installer's release and each x64 npm package's binary, and
-/// nothing beside them.
+/// vendor installer's release and each x64 npm package's binary. Then the
+/// npm packages for ARM (2026-12-27): Codex, Copilot CLI and Cline's own copy
+/// were seen in the app, the packages of Claude Code and Cline have the
+/// layout of x64. And nothing beside them.
 #[test]
 fn linux_vendor_layouts_identify_their_product() {
     let native = |path: &str| by_entry_point(path, EntryKind::Native).collect::<Vec<_>>();
@@ -606,8 +607,28 @@ fn linux_vendor_layouts_identify_their_product() {
             AgentProduct::Codex,
         ),
         (
+            "/usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex",
+            AgentProduct::Codex,
+        ),
+        (
             "/usr/lib/node_modules/@anthropic-ai/claude-code-linux-x64/claude",
             AgentProduct::ClaudeCode,
+        ),
+        (
+            "/usr/local/lib/node_modules/@anthropic-ai/claude-code/node_modules/@anthropic-ai/claude-code-linux-arm64/claude",
+            AgentProduct::ClaudeCode,
+        ),
+        (
+            "/usr/local/lib/node_modules/@github/copilot/node_modules/@github/copilot-linux-arm64/copilot",
+            AgentProduct::CopilotCli,
+        ),
+        (
+            "/usr/local/lib/node_modules/cline/node_modules/@cline/cli-linux-arm64/bin/cline",
+            AgentProduct::Cline,
+        ),
+        (
+            "/usr/local/lib/node_modules/cline/bin/.cline",
+            AgentProduct::Cline,
         ),
     ] {
         assert_eq!(native(path), [product], "{path}");
@@ -728,6 +749,21 @@ fn windows_vendor_layouts_identify_their_product() {
         r"C:\Users\dev\AppData\Local\hermes\bin\hermes.exe",
     ] {
         assert_eq!(launcher(path).len(), 0, "{path}");
+    }
+    // The script its own node runs, in a release's folder.
+    let script = |path: &str| by_entry_point(path, EntryKind::Script).collect::<Vec<_>>();
+    let versions = "/Users/dev/.local/share/cursor-agent/versions";
+    let release = format!("{versions}/2026.12.23-045d656");
+    assert_eq!(
+        script(&format!("{release}/index.js")),
+        [AgentProduct::CursorCli]
+    );
+    for path in [
+        format!("{versions}/index.js"),
+        format!("{release}/other/index.js"),
+        format!("{release}/worker.js"),
+    ] {
+        assert_eq!(script(&path).len(), 0, "{path}");
     }
 }
 
