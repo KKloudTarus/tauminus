@@ -195,7 +195,9 @@ The holder is the same program with the same files, in
   cursor is, since its screen starts empty, so a program starts with nobody
   there.
 - The holder starts without a console and, where the app's job allows it,
-  outside that job. It inherits only the standard input that brings the launch.
+  outside that job, and runs from its start: if the launcher ends at once, no
+  holder is left suspended. It inherits only the standard input that brings
+  the launch.
   A job that forbids leaving keeps the holder in it for as long as the job
   lives. `cargo run`, and with it `pnpm dev`, runs the app in a job that ends
   every process in it when cargo exits, so the sessions of a development build
@@ -212,8 +214,10 @@ The holder is the same program with the same files, in
   pseudoconsole and one writes to it, each through a pair of sockets in the
   holder's folder, and another waits for the program to end.
 - The socket is an `AF_UNIX` one. The folder's access list allows its owner
-  alone and passes nothing on. Each side asks the system which process is at
-  the other end and checks that it runs as the same user.
+  alone and passes nothing on. The app checks that again each time before it
+  connects, so a folder whose access was widened later is refused. Each side
+  asks the system which process is at the other end and checks that it runs
+  as the same user.
 - `hold-stop` asks by setting an event named after the holder's process, which
   only the same user can open, as `SIGTERM` asks on Unix. A holder still there
   5 s later is ended.
@@ -222,7 +226,9 @@ The holder is the same program with the same files, in
   before typed input that is still waiting. A hang-up closes the
   pseudoconsole, which tells its programs to close, and a kill ends the job.
 - Windows has no `exec`, so a running holder cannot become another release. It
-  keeps its release until its session ends, and the app is told so when it asks.
+  keeps its release until its session ends. Updates & dependencies says so
+  ("Kept until closed") and offers no update for them, while older holders of
+  a host still get one.
   The holders run from a copy of the helper in the app's local data folder, one
   folder for each build, which the app keeps open while it runs. An update can
   then replace the app's own files while the holders of the release before go on.
@@ -322,6 +328,20 @@ macOS counts for the process.
 | Coming back, 1 MiB and 8 MiB, without the app and its page | 2.4 to 3.5 ms, 19 ms |
 | Start of a session | 6.4 to 7.1 ms |
 | Update of a holder, 1 MiB and 8 MiB | 37 ms, 75 ms |
+
+On Windows 11 (build 26300), with the `guard-helper` build: a `cmd.exe` shell
+that wrote 2,000 lines and waits for input, 3 s after the app left, median of 5
+runs (`what_a_held_shell_costs` in `tauminus-guard/tests/hold_windows.rs`). The
+private bytes are what the process alone uses; the working set also counts
+the system libraries it shares with every other process.
+
+| Process | Private bytes | Working set |
+|---|---|---|
+| Holder | 2.28 MiB | 9.94 MiB |
+| Its console host (`conhost.exe`) | 1.39 MiB | 8.72 MiB |
+| Together | 3.67 MiB | 18.66 MiB |
+
+Windows 10 was not measured.
 
 ## Consequences
 
