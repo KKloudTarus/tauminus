@@ -15,6 +15,7 @@ import { type IDisposable, type IMarker, type ITheme, Terminal } from "@xterm/xt
 import { SerializeAddon } from "@xterm/addon-serialize";
 
 import { snapshot } from "@/features/recording/snapshot.ts";
+import { screenIsVisible, screenTextIsVisible } from "./visible-screen.ts";
 import type { RecordingView } from "@/ipc/recordings.ts";
 import { describePort } from "@/ipc/serial.ts";
 import { sessionHost } from "@/features/workspace/session-place.ts";
@@ -4193,6 +4194,10 @@ export class TerminalController {
       this.#confirmShown();
     });
     this.#observer.observe(host);
+    // A fixed-size terminal can be clipped by a split whose own size changes.
+    for (let parent = host.parentElement; parent; parent = parent.parentElement) {
+      this.#observer.observe(parent);
+    }
     if (!this.#started) {
       this.#started = true;
       this.#open();
@@ -4232,8 +4237,9 @@ export class TerminalController {
       host.ownerDocument.visibilityState !== "visible"
     )
       return false;
-    const rect = host.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0 && getComputedStyle(host).visibility !== "hidden";
+    return (
+      screenIsVisible(host) && screenTextIsVisible(this.terminal.buffer.active, this.terminal.rows)
+    );
   }
 
   /** The checkpoint must pass a paint opportunity in a pane that is in sight. */
@@ -5121,6 +5127,7 @@ export class TerminalController {
         this.#fitGrid(proposed);
       }
       this.#resizeSession(proposed);
+      this.#confirmShown();
     });
   }
 

@@ -226,6 +226,104 @@ const scrollback = (shell: Partial<ShellStateView> = SHELL, rows = "older\r\n"):
 });
 
 describe("a terminal that shows a session already running", () => {
+  it("does not confirm a warning whose wrapped lines are above the visible terminal grid", async () => {
+    const sessions = lostSession();
+    const controller = adopt(sessions, { renderer: "dom" });
+    await render(
+      <div data-wrapped-warning style={{ width: 150, height: 50, overflow: "hidden" }}>
+        <TerminalView controller={controller} className="h-full w-full" />
+      </div>,
+    );
+    await vi.waitFor(() => expect(controller.status.kind).toBe("exited"));
+    await vi.waitFor(() => expect(controller.terminal.buffer.active.baseY).toBeGreaterThan(0));
+    await frames();
+    await frames();
+    expect(sessions.session.shown).not.toHaveBeenCalled();
+    document.querySelector<HTMLElement>("[data-wrapped-warning]")!.style.height = "300px";
+    await vi.waitFor(() => expect(sessions.session.shown).toHaveBeenCalledTimes(1));
+  });
+
+  it("waits for the PID warning to fit in the restored nested five-row split", async () => {
+    const sessions = lostSession();
+    const controller = adopt(sessions, { renderer: "dom" });
+    await render(
+      <div
+        data-five-rows
+        style={{
+          width: 1100,
+          height: 500,
+          display: "grid",
+          gridTemplateRows: "minmax(0, 8fr) repeat(4, minmax(0, 23fr))",
+          overflow: "hidden",
+        }}
+      >
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "1fr 1fr",
+            minHeight: 0,
+            overflow: "hidden",
+          }}
+        >
+          <div
+            data-nested-rows
+            style={{
+              display: "grid",
+              gridTemplateRows: "minmax(0, 8fr) minmax(0, 92fr)",
+              minHeight: 0,
+              overflow: "hidden",
+            }}
+          >
+            <div style={{ minHeight: 0, overflow: "hidden" }}>
+              <TerminalView controller={controller} className="h-full w-full" />
+            </div>
+            <div />
+          </div>
+          <div />
+        </div>
+        <div />
+        <div />
+        <div />
+        <div />
+      </div>,
+    );
+    await vi.waitFor(() => expect(controller.status.kind).toBe("exited"));
+    await frames();
+    await frames();
+    expect(sessions.session.shown).not.toHaveBeenCalled();
+    document.querySelector<HTMLElement>("[data-five-rows]")!.style.gridTemplateRows =
+      "minmax(0, 80fr) repeat(4, minmax(0, 5fr))";
+    document.querySelector<HTMLElement>("[data-nested-rows]")!.style.gridTemplateRows =
+      "minmax(0, 80fr) minmax(0, 20fr)";
+    await vi.waitFor(() => expect(sessions.session.shown).toHaveBeenCalledTimes(1));
+    await frames();
+    expect(sessions.session.shown).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["short pane", "clipping ancestor"] as const)(
+    "keeps a PID warning unread in a %s until its terminal screen fits",
+    async (where) => {
+      const sessions = lostSession();
+      const controller = adopt(sessions, { renderer: "dom" });
+      await render(
+        <div data-clipped-warning style={{ width: 600, height: 2.78, overflow: "hidden" }}>
+          <TerminalView
+            controller={controller}
+            className={where === "short pane" ? "h-full w-full" : "h-[300px] w-full"}
+          />
+        </div>,
+      );
+      await vi.waitFor(() => expect(controller.status.kind).toBe("exited"));
+      await frames();
+      await frames();
+      expect(sessions.session.shown).not.toHaveBeenCalled();
+      document.querySelector<HTMLElement>("[data-clipped-warning]")!.style.height = "300px";
+      await vi.waitFor(() => expect(sessions.session.shown).toHaveBeenCalledTimes(1));
+      await frames();
+      expect(sessions.session.shown).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("confirms a restored PID warning only after its background pane becomes visible", async () => {
     const sessions = lostSession();
     const background = adopt(sessions, { renderer: "dom" });

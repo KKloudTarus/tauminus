@@ -1,0 +1,48 @@
+// SPDX-FileCopyrightText: 2026 Tauminus contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import type { IBuffer } from "@xterm/xterm";
+
+/** A narrow terminal may have reflowed warning lines above its viewport. */
+export function screenTextIsVisible(buffer: IBuffer, rows: number): boolean {
+  for (let line = 0; line < buffer.length; line++) {
+    if (line >= buffer.viewportY && line < buffer.viewportY + rows) continue;
+    if (buffer.getLine(line)?.translateToString(true).trim()) return false;
+  }
+  return true;
+}
+
+/** Require the checkpoint's screen, including wrapped warning lines, to fit. */
+export function screenIsVisible(host: HTMLElement): boolean {
+  const screen = host.querySelector<HTMLElement>(".xterm-screen");
+  if (!screen) return false;
+  const bounds = screen.getBoundingClientRect();
+  if (bounds.width <= 0 || bounds.height <= 0) return false;
+  const view = host.ownerDocument.defaultView;
+  if (!view) return false;
+  let left = 0;
+  let top = 0;
+  let right = view.innerWidth;
+  let bottom = view.innerHeight;
+  for (let parent: HTMLElement | null = screen; parent; parent = parent.parentElement) {
+    const style = view.getComputedStyle(parent);
+    if (style.visibility !== "visible" || style.display === "none") return false;
+    const rect = parent.getBoundingClientRect();
+    if (style.overflowX !== "visible") {
+      left = Math.max(left, rect.left + parent.clientLeft);
+      right = Math.min(right, rect.left + parent.clientLeft + parent.clientWidth);
+    }
+    if (style.overflowY !== "visible") {
+      top = Math.max(top, rect.top + parent.clientTop);
+      bottom = Math.min(bottom, rect.top + parent.clientTop + parent.clientHeight);
+    }
+  }
+  // Layout and client sizes round differently at fractional split boundaries.
+  const rounding = 0.5;
+  return (
+    bounds.left >= left - rounding &&
+    bounds.top >= top - rounding &&
+    bounds.right <= right + rounding &&
+    bounds.bottom <= bottom + rounding
+  );
+}
