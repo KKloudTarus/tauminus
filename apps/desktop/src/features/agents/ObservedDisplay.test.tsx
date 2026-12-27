@@ -499,3 +499,32 @@ it("leads its group with an unseen found run and marks it not opened yet, until 
   expect(weight()).toBe("500");
   expect(found()).toEqual([false, true]);
 });
+
+const plain = (shell: Workbench) =>
+  expect(
+    shell.tabs.openPlainAgent(
+      { cli: "codex", hostId: null, projectId: null, folder: null, executable: null, args: [] },
+      "Codex",
+      "This computer",
+    ).ok,
+  ).toBe(true);
+
+it("keeps the count in the open palette in step with observed runs", async () => {
+  const shell = await boot();
+  plain(shell);
+  shell.workspace.newTab(HOME_TERMINAL);
+  const [, found] = await sessions(shell, 2);
+  fakeAgents.report(fakeAgents.rows()[0]!.key, {
+    activity: "needsInput",
+    inputKind: "permission",
+  });
+  source.put(observed({ sessionId: found!, activity: "needsInput", inputKind: "permission" }));
+  shell.setPaletteOpen(true);
+  await page.getByRole("combobox", { name: "Search commands" }).fill("Needs input");
+  const option = page.getByRole("option", { name: /^Needs input/ });
+  await expect.poll(() => option.element().textContent).toBe("Needs input2 need attention");
+  source.put(observed({ sessionId: found!, activity: "working", revision: 2 }));
+  await expect.poll(() => option.element().textContent).toBe("Needs input1 needs attention");
+  source.put(observed({ sessionId: found!, activity: "needsInput", revision: 3 }));
+  await expect.poll(() => option.element().textContent).toBe("Needs input2 need attention");
+});
