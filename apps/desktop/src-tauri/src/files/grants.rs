@@ -482,14 +482,6 @@ impl TransferGrants {
         }
     }
 
-    #[cfg(all(test, not(feature = "bench-mixed-profile")))]
-    pub(super) fn observe_benchmark(&self, id: u32, login: &tauminus_app::Login, home: &str) {
-        #[cfg(feature = "bench-mixed-profile")]
-        self.benchmark.observe(id, login, home);
-        #[cfg(not(feature = "bench-mixed-profile"))]
-        let _ = (self, id, login, home);
-    }
-
     fn benchmark_approved(
         &self,
         id: Option<u32>,
@@ -1770,19 +1762,6 @@ mod tests {
                 .unwrap()
                 .starts_with("tauminus-mixed-")
         );
-        let grants = TransferGrants::default();
-        let login = fixture_login("mixed-sftp", "127.0.0.1");
-        grants.observe_benchmark(7, &login, "/fixture");
-        assert!(!grants.benchmark_approved(
-            Some(7),
-            TransferAccess::Read,
-            &["/fixture/source/payload.bin".into()]
-        ));
-        assert!(!grants.benchmark_approved(
-            None,
-            TransferAccess::Write,
-            &[profile.join("home/received").display().to_string()]
-        ));
         tokio::task::spawn_blocking(move || {
             struct Refuse(std::sync::atomic::AtomicUsize);
             impl ApproveTransfer for Refuse {
@@ -1798,6 +1777,24 @@ mod tests {
                 |_| {},
                 tauri::test::mock_builder().manage(TransferConsent(consent.clone())),
             );
+            let grants = app.state::<TransferGrants>();
+            grants.observe_benchmark_at(
+                7,
+                &fixture_login("mixed-sftp", "127.0.0.1"),
+                "/fixture",
+                grants.generation(),
+                Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            );
+            assert!(!grants.benchmark_approved(
+                Some(7),
+                TransferAccess::Read,
+                &["/fixture/source/payload.bin".into()]
+            ));
+            assert!(!grants.benchmark_approved(
+                None,
+                TransferAccess::Write,
+                &[profile.join("home/received").display().to_string()]
+            ));
             let error = crate::ipc_tests::call(&app, "transfer_authorize", serde_json::json!({
             "id": null, "paths": [profile.join("home/received")], "access": "write", "plan": null
         })).unwrap_err();
