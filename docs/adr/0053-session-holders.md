@@ -50,15 +50,26 @@ Without the final marker it rejects the list so a live session cannot look lost.
 ### Where it is found
 
 `~/.tauminus/hold`, with a folder for each machine below it on Linux, where home
-folders are shared. A session has three files: a lock the holder keeps for its
-whole life, a socket, and a record. The record says when the program started and
-how it ended. It names both processes by number and start time, so that a number
-the system has given to another process is never taken for one of them, and never
-killed. It holds no secret and nothing the terminal showed. Terminal
+folders are shared. A session has three files: a lock the holder keeps for its whole
+life, a socket, and a record. The record says when the program started and how it
+ended. It names both processes by number and start time, so that a number the system
+has given to another process is told apart from them. Where a start cannot be read,
+the process counts as running and is not killed, unless it is a holder that answers
+for the session. It holds no secret and nothing the terminal showed. Terminal
 content is never written to a disk.
 
 The folder and its files are for their owner only, and a holder accepts only
 connections of the same user.
+
+Only the record tells of a program that outlived its holder. `hold-forget` keeps it
+while that program may run, until the app has put that in its tab. `hold-stop`
+succeeds once nothing of the session runs. When there was nothing to end it fails
+and says that. Any other failure means that the program may still run, for example
+because the record cannot be read. On this computer the app then opens no other
+shell in its place. On a host it goes on trying to end the session. When the host
+has answered three times in a row that it cannot end the program, the app gives up
+and its next start tells the user. A list that leaves sessions out is no proof that
+one of them is over.
 
 ### Who may connect
 
@@ -141,7 +152,10 @@ The app says that a session is over only when it knows. These are different:
   it, and its tab opens a new shell. The session goes on on the host, where
   `tauminus-guard hold-list` finds it.
 - **The holder is gone and its program is not.** The tab says so, with the number
-  of the process. If the tab was being closed, the program is ended.
+  of the process, or that it may still run if nobody can tell. If the tab was
+  being closed, the program is ended. Where that fails, for example because the
+  program is another user's or nobody can tell which one it is, the next start
+  shows the tab again and says so.
 - **The app starts while a local holder is silent.** Its tab shows the session as
   ended in this run of the app. The next start finds it again.
 - **The same host name leads to another machine, or the home folder is not

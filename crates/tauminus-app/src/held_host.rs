@@ -18,13 +18,13 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use tauminus_domain::SessionId;
-use tauminus_domain::hold::{HeldId, Launch, Launched, Nonce};
+use tauminus_domain::hold::{HeldId, Launch, Launched, NOTHING_RUNS, Nonce, TOLD};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::time::timeout;
 use tracing::debug;
 
 use crate::held::{DialError, Dialled, Duplex, HolderDial};
-use crate::ports::{BoxFuture, KeptSession, KeptState, SocketError, SshConnection};
+use crate::ports::{BoxFuture, KeptSession, KeptState, Orphan, SocketError, SshConnection};
 
 /// How long the helper may take for one thing.
 const ANSWER: Duration = Duration::from_secs(15);
@@ -35,6 +35,9 @@ const MAX_LIST: u64 = 64 * 1024 * 1024;
 const PATIENCE: Duration = Duration::from_hours(30 * 24);
 /// Printed after a list that is whole.
 const WHOLE: &str = "tauminus-list-is-whole";
+/// Follows what a command printed that failed. With neither the answer was cut
+/// off.
+const FAILED: &str = "tauminus-it-failed";
 
 pub use shells::{
     HostAgent, HostLinks, HostSession, HostSessionStore, HostShells, NewNonce, NoHelper, NotKept,
@@ -153,29 +156,46 @@ impl HostHolders {
     }
 
     /// Drops what is left of one that is over. The helper refuses while its
-    /// holder may live.
-    pub async fn forget(&self, id: HeldId) {
+    /// holder may live, or its program, unless the user was `told` of that.
+    pub async fn forget(&self, id: HeldId, told: bool) {
         let work = async {
-            let mut pipe = self.run(&format!("hold-forget {id}")).await?;
-            let read = pipe.read_to_end(&mut Vec::new()).await;
-            read.map(|_| ()).map_err(|error| error.to_string())
+            if told && self.did(&format!("hold-forget {TOLD} {id}")).await?.0 {
+                return Ok(true);
+            }
+            // An older helper does not know the option.
+            Ok::<_, String>(self.did(&format!("hold-forget {id}")).await?.0)
         };
-        match timeout(ANSWER, work).await {
-            Ok(Ok(())) => {}
-            Ok(Err(why)) => debug!(%id, why, "a session's record stays on its host"),
-            Err(_) => debug!(%id, "a session's record stays on its host"),
-        }
+        let why = match timeout(ANSWER, work).await {
+            Ok(Ok(true)) => return,
+            Ok(Ok(false)) => "the helper refused".to_owned(),
+            Ok(Err(why)) => why,
+            Err(_) => "the helper did not answer".to_owned(),
+        };
+        debug!(%id, why, "a session's record stays on its host");
     }
 
-    /// Ends the session's program, and its holder with it.
-    async fn stop(&self, id: HeldId) -> Result<(), String> {
+    /// Whether the helper did it, and what it printed. An error when nobody can
+    /// tell.
+    async fn did(&self, args: &str) -> Result<(bool, String), String> {
+        let command = format!("{args} && echo {WHOLE} || echo {FAILED}");
+        let pipe = self.run(&command).await?;
+        let mut said = Vec::new();
+        let read = pipe.take(1024 * 1024).read_to_end(&mut said).await;
+        read.map_err(|error| error.to_string())?;
+        let said = String::from_utf8_lossy(&said).into_owned();
+        let done = said.contains(WHOLE);
+        if !done && !said.contains(FAILED) {
+            return Err("the answer of the helper was cut off".into());
+        }
+        Ok((done, said))
+    }
+
+    /// Ends the session's program, and its holder with it. Whether nothing of
+    /// it runs now, and an error when the helper did not say.
+    async fn stop(&self, id: HeldId) -> Result<bool, String> {
         let work = async {
-            let pipe = self.run(&format!("hold-stop {id} && echo {WHOLE}")).await?;
-            let mut said = Vec::new();
-            let read = pipe.take(1024 * 1024).read_to_end(&mut said).await;
-            read.map_err(|error| error.to_string())?;
-            let stopped = String::from_utf8_lossy(&said).contains(WHOLE);
-            stopped.then_some(()).ok_or_else(|| "it did not end".into())
+            let (done, said) = self.did(&format!("hold-stop {id}")).await?;
+            Ok(done || nothing_runs(&said))
         };
         timeout(ANSWER, work)
             .await
@@ -305,15 +325,12 @@ impl HolderDial for HostDial {
         Ok(self.holders.way.nonce()?)
     }
 
-    fn clear(&self) -> BoxFuture<'_, ()> {
-        Box::pin(self.holders.forget(self.id))
+    fn clear(&self, told: bool) -> BoxFuture<'_, ()> {
+        Box::pin(self.holders.forget(self.id, told))
     }
 
-    fn orphan(&self) -> BoxFuture<'_, Result<Option<u32>, String>> {
-        Box::pin(async move {
-            let there = self.holders.listed().await?;
-            KeptState::orphan(there.find(self.id).map(|one| one.session.state))
-        })
+    fn orphan(&self) -> BoxFuture<'_, Result<Option<Orphan>, String>> {
+        Box::pin(async move { self.holders.listed().await?.orphan(self.id) })
     }
 }
 
@@ -349,9 +366,23 @@ struct Listing {
     /// say.
     place: Option<(String, bool)>,
     all: Vec<Listed>,
+    /// It leaves some out.
+    more: bool,
 }
 
 impl Listing {
+    /// See [`orphan`].
+    fn orphan(self, id: HeldId) -> Result<Option<Orphan>, String> {
+        let more = self.more;
+        match self.find(id).map(|one| one.session.state) {
+            // It leaves out only sessions without a holder.
+            None if more => Ok(Some(Orphan { pid: None })),
+            Some(KeptState::Unreachable) => Err("its holder does not answer".into()),
+            Some(KeptState::Orphaned { pid }) => Ok(Some(Orphan { pid })),
+            _ => Ok(None),
+        }
+    }
+
     /// Whether a session that listened at `socket` would be in it.
     fn covers(&self, socket: Option<&str>) -> bool {
         let (Some((folder, missing)), Some(socket)) = (&self.place, socket) else {
@@ -379,6 +410,8 @@ struct Line {
     folder: Option<String>,
     #[serde(default)]
     missing: bool,
+    #[serde(default)]
+    more: bool,
     id: Option<String>,
     state: Option<String>,
     #[serde(default)]
@@ -405,6 +438,22 @@ pub fn kept_sessions(text: &str) -> Vec<KeptSession> {
     begun(listed(text).all)
 }
 
+/// The program of session `id` that goes on although its holder is gone, from
+/// what `hold-list` printed.
+///
+/// # Errors
+/// The reason, when its holder may still run.
+pub fn orphan(text: &str, id: HeldId) -> Result<Option<Orphan>, String> {
+    listed(text).orphan(id)
+}
+
+/// Whether `hold-stop` found nothing to stop, from what it printed. It fails
+/// then, as it does when something may still run.
+#[must_use]
+pub fn nothing_runs(said: &str) -> bool {
+    said.lines().any(|line| line.trim_end() == NOTHING_RUNS)
+}
+
 /// Without those whose program never ran: the app that started them died.
 fn begun(all: Vec<Listed>) -> Vec<KeptSession> {
     let begun = all.into_iter().filter(|one| !one.waiting);
@@ -428,6 +477,7 @@ impl Listing {
             self.place = Some((folder, line.missing));
             return;
         }
+        self.more |= line.more;
         let (Some(id), Some(word)) = (line.id.and_then(|id| id.parse::<HeldId>().ok()), line.state)
         else {
             return;
@@ -462,18 +512,21 @@ mod tests {
     #[test]
     fn a_program_nobody_can_name_is_not_taken_for_none() {
         let id = "00000000000000000000000000000001";
-        let orphan = |state: &str, pid: &str| {
+        let of = |state: &str, pid: &str| {
             let record = format!(
                 r#"{{"holder":7,"started":1,"boot":"b","version":"0.0.7","full_access":false{pid}}}"#
             );
             let line = format!(r#"{{"id":"{id}","state":"{state}","record":{record}}}"#);
-            let one = listed(&line).find(id.parse().unwrap()).unwrap();
-            KeptState::orphan(Some(one.session.state))
+            orphan(&line, id.parse().unwrap())
         };
-        assert_eq!(orphan("orphaned", r#","pid":42"#), Ok(Some(42)));
-        assert!(orphan("orphaned", "").is_err());
-        assert_eq!(orphan("lost", r#","pid":42"#), Ok(None));
-        assert_eq!(KeptState::orphan(None), Ok(None));
+        let program = |pid| Ok(Some(Orphan { pid }));
+        assert_eq!(of("orphaned", r#","pid":42"#), program(Some(42)));
+        assert_eq!(of("orphaned", ""), program(None));
+        assert_eq!(of("lost", r#","pid":42"#), Ok(None));
+        let missing = |text| orphan(text, id.parse().unwrap());
+        assert_eq!(missing(""), Ok(None));
+        assert_eq!(missing(r#"{"more":true}"#), program(None));
+        assert!(of("unreachable", r#","pid":42"#).is_err());
     }
 
     #[tokio::test]

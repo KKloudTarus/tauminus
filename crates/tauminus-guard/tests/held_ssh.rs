@@ -10,7 +10,7 @@ mod support;
 
 use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -118,20 +118,28 @@ impl Host {
     }
 
     fn helper(&self, args: &[&str]) -> String {
-        #[expect(clippy::disallowed_methods, reason = "a test on its own thread")]
-        let out = std::process::Command::new(&self.helper)
-            .args(args)
-            .output()
-            .unwrap();
-        String::from_utf8(out.stdout).unwrap()
+        ask(&self.helper, args)
     }
 
-    /// The lines of the list, without the one that names the folder.
     fn sessions(&self) -> String {
-        let list = self.helper(&["hold-list"]);
-        let lines = list.split_inclusive('\n');
-        lines.filter(|line| line.contains("\"id\"")).collect()
+        listed(&self.helper)
     }
+}
+
+fn ask(helper: &Path, args: &[&str]) -> String {
+    #[expect(clippy::disallowed_methods, reason = "a test on its own thread")]
+    let out = std::process::Command::new(helper)
+        .args(args)
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// The lines of the list, without the one that names the folder.
+fn listed(helper: &Path) -> String {
+    let list = ask(helper, &["hold-list"]);
+    let lines = list.split_inclusive('\n');
+    lines.filter(|line| line.contains("\"id\"")).collect()
 }
 
 impl Drop for Host {
@@ -516,7 +524,7 @@ impl HostLinks for App {
             Err(NoHelper::Unknown)
         } else if self.older.lock().unwrap().is_some() {
             Err(NoHelper::Absent)
-        } else if std::path::Path::new(&self.helper).exists() {
+        } else if Path::new(&self.helper).exists() {
             Ok(self.helper.clone())
         } else {
             Err(NoHelper::Absent)
@@ -658,6 +666,9 @@ fn the_app_finds_its_shells_on_a_host_again() {
         })
         .await;
         assert_ne!(host.sessions(), "");
+        // However often it is not reached.
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        assert!(run.files.load().unwrap().iter().all(|one| one.ending));
         drop((sessions, run));
 
         // Even by the next run of the app, which shows it no more.
@@ -1264,6 +1275,10 @@ fn a_session_is_not_lost_because_another_machine_does_not_know_it() {
             let id = HeldId::from_bytes(1_u128.to_be_bytes()).to_string();
             assert!(records.iter().any(|record| record.id == id));
             assert!(host.sessions().contains("running"));
+            if made {
+                // The end of the test clears only the home folder of `host`.
+                eventually("ending its own", || listed(&guard).is_empty()).await;
+            }
         }
         // On its own machine it is there again.
         let run = host.run();
@@ -1374,6 +1389,205 @@ fn sessions_that_do_not_end_hold_up_no_other_on_a_removed_host() {
         assert_eq!(left.lines().count(), 3, "{left}");
         assert!(stuck.iter().all(|id| left.contains(id)), "{left}");
         assert_eq!(run.files.load().unwrap(), []);
+    });
+}
+
+/// Their holders are gone, and what is left of two does not say what they ran.
+/// The host's list leaves the second one out. It says the same of the third,
+/// of which nothing is left.
+#[test]
+fn sessions_that_nobody_can_tell_the_end_of_are_not_taken_for_over() {
+    let Some(host) = Host::start(&[]) else { return };
+    let ids = [SessionId::new(1), SessionId::new(u128::MAX)];
+    let over = SessionId::new(700);
+    runtime().block_on(async {
+        let run = host.run();
+        let mut screens = Vec::new();
+        for id in ids.into_iter().chain([over]) {
+            let opened = run.open(id, &SessionOptions::default()).await;
+            let mut one = screen(opened.unwrap());
+            one.type_in("echo up\n").await;
+            one.until("up").await;
+            screens.push(one);
+        }
+        let place = host.helper(&["hold-list"]);
+        let place: serde_json::Value = serde_json::from_str(place.lines().next().unwrap()).unwrap();
+        let folder = Path::new(place["folder"].as_str().unwrap());
+        let record = |id: SessionId| folder.join(format!("{}.json", id.hex()));
+        for id in ids {
+            host.helper(&["hold-stop", &id.hex()]);
+            std::fs::write(record(id), "").unwrap();
+        }
+        host.helper(&["hold-stop", &over.hex()]);
+        host.helper(&["hold-forget", &over.hex()]);
+        assert!(!record(over).exists());
+        let others: Vec<_> = (2..=600).map(|at| record(SessionId::new(at))).collect();
+        for other in &others {
+            std::fs::write(other, "").unwrap();
+        }
+        assert!(!host.sessions().contains(&ids[1].hex()));
+        let left = run.shells.removing(&run.saved.id).await.end().await;
+        for other in &others {
+            std::fs::remove_file(other).unwrap();
+        }
+        assert_eq!(left, 2);
+        assert!(ids.iter().all(|&id| record(id).exists()));
+        for id in ids {
+            std::fs::remove_file(record(id)).unwrap();
+        }
+    });
+}
+
+impl Host {
+    /// A helper that is `script`, with this one as `$guard`.
+    fn other_helper(&self, name: &str, script: &str) -> PathBuf {
+        let path = self.home.join(name);
+        let script = format!("#!/bin/sh\nguard={}\n{script}", self.helper.display());
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// Kills the holder of the only session. Its program was told to go on,
+    /// and its record is lost unless it is `named`. Returns that record and
+    /// the program.
+    async fn outlived(&self, screen: &mut Screen, named: bool) -> (PathBuf, nix::unistd::Pid) {
+        // The words differ from what is typed.
+        let program = "trap '' HUP; echo u''p; exec sleep 300\n";
+        screen.type_in(program).await;
+        screen.until("up").await;
+        let line: serde_json::Value = serde_json::from_str(self.sessions().trim()).unwrap();
+        let number = |name: &str| i32::try_from(line["record"][name].as_i64().unwrap()).unwrap();
+        let place = self.helper(&["hold-list"]);
+        let place: serde_json::Value = serde_json::from_str(place.lines().next().unwrap()).unwrap();
+        let folder = Path::new(place["folder"].as_str().unwrap());
+        let record = folder.join(format!("{}.json", line["id"].as_str().unwrap()));
+        if !named {
+            std::fs::write(&record, "").unwrap();
+        }
+        let holder = nix::unistd::Pid::from_raw(number("holder"));
+        nix::sys::signal::kill(holder, nix::sys::signal::Signal::SIGKILL).unwrap();
+        (record, nix::unistd::Pid::from_raw(number("pid")))
+    }
+}
+
+/// A program that a test left running, also when that fails.
+struct Left(nix::unistd::Pid);
+
+impl Left {
+    fn runs(&self) -> bool {
+        // A container without a real init keeps what is left of one that ended.
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.0));
+        let ended = stat.is_ok_and(|stat| stat.contains(") Z "));
+        !ended && nix::sys::signal::kill(self.0, None).is_ok()
+    }
+}
+
+impl Drop for Left {
+    fn drop(&mut self) {
+        if self.runs() {
+            let _ = nix::sys::signal::kill(self.0, nix::sys::signal::Signal::SIGKILL);
+        }
+    }
+}
+
+/// Its holder is gone and its record cannot be read, so nobody can tell which
+/// process its program is. The tab says so, and that was all there was to say.
+#[test]
+fn a_program_that_a_host_cannot_name_is_told() {
+    let Some(host) = Host::start(&[]) else { return };
+    // One that does not know that the user was told.
+    let older = r#"case "$1 $2" in
+"hold-forget --told") exit 2 ;;
+"hold-forget "*) shift; exec "$guard" hold-forget --told "$@" ;;
+esac
+exec "$guard" "$@"
+"#;
+    let older = host.other_helper("older", older);
+    runtime().block_on(async {
+        for (at, helper) in (1..).zip([&host.helper, &older]) {
+            let what = helper.display().to_string();
+            let run = host.run_with(helper.to_str().unwrap());
+            let id = SessionId::new(at);
+            let opened = run.open(id, &SessionOptions::default()).await;
+            let mut one = screen(opened.unwrap());
+            let (record, program) = host.outlived(&mut one, false).await;
+            let program = Left(program);
+            let end = one.until("nothing more comes").await;
+            assert!(matches!(end, Some(TerminalEvent::Lost)), "{what}: {end:?}");
+            assert!(one.text.contains("may still run"), "{what}: {}", one.text);
+            drop(one);
+            eventually(&what, || run.files.load().unwrap().is_empty()).await;
+            eventually(&what, || !record.exists()).await;
+            assert!(program.runs(), "{what}");
+        }
+    });
+}
+
+/// The user closed the tab of a session whose holder is gone, and the host
+/// cannot end its program. The app does not ask for ever, and its next start
+/// says what goes on.
+#[test]
+fn a_program_that_a_host_cannot_end_is_told_by_the_next_start() {
+    let Some(host) = Host::start(&[]) else { return };
+    // As with a program of another user.
+    let refuses = r#"[ "$1" = hold-stop ] && exit 1
+exec "$guard" "$@"
+"#;
+    // As when a look at the processes fails.
+    let twice = r#"[ "$1" = hold-stop ] && mkdir "$0.1" 2> /dev/null && exit 1
+[ "$1" = hold-stop ] && mkdir "$0.2" 2> /dev/null && exit 1
+exec "$guard" "$@"
+"#;
+    let refuses = host.other_helper("refuses", refuses);
+    let twice = host.other_helper("twice", twice);
+    let cases = [
+        (&host.helper, false, Some("may still run")),
+        (&refuses, true, Some("still runs (process ")),
+        (&twice, true, None),
+    ];
+    runtime().block_on(async {
+        for (at, (helper, named, words)) in (1..).zip(cases) {
+            let what = helper.display().to_string();
+            let run = host.run_with(helper.to_str().unwrap());
+            let id = SessionId::new(at);
+            let opened = run.open(id, &SessionOptions::default()).await;
+            let mut one = screen(opened.unwrap());
+            let (record, program) = host.outlived(&mut one, named).await;
+            let program = Left(program);
+            one.stream.terminator.terminate();
+            let end = one.until("nothing more comes").await;
+            assert!(
+                matches!(end, Some(TerminalEvent::Closed)),
+                "{what}: {end:?}"
+            );
+            let ending = || run.files.load().unwrap().first().map(|one| one.ending);
+            assert_eq!(ending(), Some(true), "{what}");
+            let Some(words) = words else {
+                eventually(&what, || ending().is_none()).await;
+                assert!(!record.exists() && !program.runs(), "{what}");
+                continue;
+            };
+            eventually(&what, || ending() == Some(false)).await;
+            assert!(record.exists() && program.runs(), "{what}");
+            drop((one, run));
+
+            let run = host.run_with(helper.to_str().unwrap());
+            let sessions = SessionManager::new(SessionConfig::default());
+            run.shells.restore(&sessions, None).await;
+            let page = Page::default();
+            sessions.attach_view(id, page.clone()).await.unwrap();
+            eventually(&what, || {
+                let shots = page.0.lock().unwrap();
+                shots.iter().any(|shot| shot.contents.contains(words))
+                    || String::from_utf8_lossy(&page.1.lock().unwrap()).contains(words)
+            })
+            .await;
+            // The next one has nothing to say.
+            eventually(&what, || run.files.load().unwrap().is_empty()).await;
+            eventually(&what, || !record.exists()).await;
+            assert!(program.runs(), "{what}");
+        }
     });
 }
 

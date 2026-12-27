@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tauminus_domain::agent_journal::HELPER_VERSION;
+use tauminus_domain::agent_helper::HELPER_VERSION;
 use tauminus_domain::hold::{HeldId, Launch, Nonce, Profile, Secret, StartFailure};
 use tauminus_domain::{
     Encoding, Endpoint, HostId, HostName, HostRef, IdentityId, OsFamily, SavedHost, SessionId,
@@ -27,7 +27,7 @@ use crate::held::{
     attach_under, numbers, profile,
 };
 use crate::ports::{
-    AdmissionFence, BoxFuture, ConnectError, HeldNote, KeptState, QueueFence, ScreenModel,
+    AdmissionFence, BoxFuture, ConnectError, HeldNote, KeptState, Orphan, QueueFence, ScreenModel,
     SshConnection, TerminalStream,
 };
 use crate::{SessionEnd, SessionError, SessionManager};
@@ -35,6 +35,9 @@ use crate::{SessionEnd, SessionError, SessionManager};
 /// Between two tries to end a session whose host was away, at first and later.
 const SOONEST: Duration = Duration::from_secs(2);
 const LATEST: Duration = Duration::from_secs(60);
+/// How often in a row a host has to say that it cannot end a program. A look
+/// at its processes may have failed once.
+const GIVE_UP: u32 = 3;
 /// How long the removal of a host waits for its sessions to end.
 const REMOVAL: Duration = Duration::from_secs(10);
 /// How long the way to it may take before that.
@@ -698,6 +701,19 @@ impl HostShells {
         true
     }
 
+    /// The host cannot end it. The record stays, so the next start shows the
+    /// session again, and its tab says what goes on.
+    async fn give_up(&self, id: HeldId) {
+        let name = id.to_string();
+        let record = self.known().iter().find(|one| one.id == name).cloned();
+        if let Some(mut record) = record {
+            record.ending = false;
+            if let Err(why) = self.save(record).await {
+                warn!(%id, why, "the next start tries to end the session again");
+            }
+        }
+    }
+
     /// Ends a session as soon as its host can be reached, also in a later run
     /// of the app.
     async fn end_later(&self, id: HeldId, host: &HostId) {
@@ -794,7 +810,8 @@ impl Removing {
                     let Some(holders) = holders else {
                         return false;
                     };
-                    loop {
+                    let mut refused = 0;
+                    while refused < GIVE_UP {
                         // Given back before the wait, so that one that cannot
                         // end yet does not hold up the others.
                         let turn = turns.acquire().await;
@@ -802,9 +819,11 @@ impl Removing {
                             return true;
                         };
                         drop(turn);
-                        debug!(%id, why, "a session on a removed host is not ended yet");
+                        debug!(%id, %why, "a session on a removed host is not ended yet");
+                        refused = why.refused(refused);
                         tokio::time::sleep(AGAIN).await;
                     }
+                    false
                 };
                 let ended = tokio::time::timeout_at(until, ending).await;
                 let ended = ended.unwrap_or(false);
@@ -868,14 +887,57 @@ impl Drop for Opening<'_> {
     }
 }
 
-/// Tries until the session is over on its host.
+/// Why a session on a host is not ended yet.
+#[derive(Debug, thiserror::Error)]
+enum NotEnded {
+    /// Its program is another user's, or nobody can tell which process it is.
+    #[error("the host cannot end its program")]
+    Refused,
+    #[error("{0}")]
+    Other(String),
+}
+
+impl NotEnded {
+    /// How often in a row the host has refused by now.
+    fn refused(&self, before: u32) -> u32 {
+        match self {
+            Self::Refused => before + 1,
+            Self::Other(_) => 0,
+        }
+    }
+}
+
+impl From<String> for NotEnded {
+    fn from(why: String) -> Self {
+        Self::Other(why)
+    }
+}
+
+/// Tries until the session is over on its host, or the host has said a few
+/// times that it cannot end it.
 async fn end(shells: Weak<Shared>, holders: HostHolders, id: HeldId, socket: Option<String>) {
-    let mut wait = SOONEST;
+    let (mut wait, mut refused) = (SOONEST, 0);
     let name = id.to_string();
     loop {
         match holders.end(id, socket.as_deref()).await {
-            Ok(()) => break,
-            Err(why) => debug!(%id, why, "a session on a host is not ended yet"),
+            Ok(()) => {
+                info!(%id, "ended a session on a host that was away");
+                if let Some(shells) = shells.upgrade() {
+                    HostShells(shells).forget(id).await;
+                }
+                return;
+            }
+            Err(why) => {
+                debug!(%id, %why, "a session on a host is not ended yet");
+                refused = why.refused(refused);
+            }
+        }
+        if refused == GIVE_UP {
+            warn!(%id, "a session on a host cannot be ended, the next start of the app says so");
+            if let Some(shells) = shells.upgrade() {
+                HostShells(shells).give_up(id).await;
+            }
+            return;
         }
         tokio::time::sleep(wait).await;
         wait = (wait * 2).min(LATEST);
@@ -884,38 +946,40 @@ async fn end(shells: Weak<Shared>, holders: HostHolders, id: HeldId, socket: Opt
             return;
         }
     }
-    info!(%id, "ended a session on a host that was away");
-    if let Some(shells) = shells.upgrade() {
-        HostShells(shells).forget(id).await;
-    }
 }
 
 impl HostHolders {
     /// Ends the session and clears what is left of it. Fine when there is
     /// none, if the host could know: it listened at `socket`.
-    async fn end(&self, id: HeldId, socket: Option<&str>) -> Result<(), String> {
+    async fn end(&self, id: HeldId, socket: Option<&str>) -> Result<(), NotEnded> {
         let list = self.listed().await?;
         let elsewhere = !list.covers(socket);
+        let more = list.more;
         let first = list.find(id);
         if first.is_none() && elsewhere {
-            return Err("the host does not have its folder".into());
+            return Err("the host does not have its folder".to_owned().into());
         }
         if first.as_ref().is_some_and(|one| one.waiting) {
             // What starts its program may still be on its way. If nothing
             // comes it ends by itself.
-            return Err("nothing runs in it yet".into());
+            return Err("nothing runs in it yet".to_owned().into());
         }
         match first.map(|one| one.session.state) {
-            None => return Ok(()),
-            Some(KeptState::Here | KeptState::Unreachable | KeptState::Orphaned { .. }) => {
-                self.stop(id).await?;
-            }
+            None if !more => return Ok(()),
             Some(KeptState::Ended { .. } | KeptState::Lost { .. }) => {}
+            state => {
+                if !self.stop(id).await? {
+                    // A holder that was killed may only take its time.
+                    let holder = matches!(state, Some(KeptState::Here | KeptState::Unreachable));
+                    let waits = || NotEnded::Other("its holder did not end".into());
+                    return Err(if holder { waits() } else { NotEnded::Refused });
+                }
+            }
         }
-        self.forget(id).await;
+        self.forget(id, false).await;
         match self.listed().await?.find(id).map(|one| one.session.state) {
             Some(KeptState::Here | KeptState::Unreachable | KeptState::Orphaned { .. }) => {
-                Err("it still runs".into())
+                Err("it still runs".to_owned().into())
             }
             _ => Ok(()),
         }
@@ -1000,14 +1064,14 @@ impl HolderDial for Kept {
         self.dial.nonce()
     }
 
-    fn clear(&self) -> BoxFuture<'_, ()> {
+    fn clear(&self, told: bool) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            self.dial.clear().await;
+            self.dial.clear(told).await;
             self.over().await;
         })
     }
 
-    fn orphan(&self) -> BoxFuture<'_, Result<Option<u32>, String>> {
+    fn orphan(&self) -> BoxFuture<'_, Result<Option<Orphan>, String>> {
         self.dial.orphan()
     }
 

@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use tauminus_domain::TerminalSize;
 use tauminus_domain::hold::{
     Attach, Attached, Control, Decoder, Exit, Frame, Greeting, HeldId, Hello, Launch, Launched,
-    Profile, Resume, Role, Secret, SessionState, Side, Signal, StartFailure, VERSIONS,
+    NOTHING_RUNS, Profile, Resume, Role, Secret, SessionState, Side, Signal, StartFailure,
+    VERSIONS,
 };
 
 #[path = "hold/upgrade.rs"]
@@ -941,17 +942,25 @@ fn a_session_can_be_stopped_without_its_secret() {
     let again = stop(&held.session.to_string());
     assert!(!again.status.success());
     assert!(String::from_utf8_lossy(&again.stderr).contains("hold-failed"));
+    let said = String::from_utf8_lossy(&again.stdout);
+    assert_eq!(said.trim_end(), NOTHING_RUNS);
 }
 
 impl Place {
     fn stop(&self, held: &Held) -> bool {
+        self.stopped(held).0
+    }
+
+    /// Also whether it says that nothing of it runs.
+    fn stopped(&self, held: &Held) -> (bool, bool) {
         let out = Command::new(GUARD)
             .args(["hold-stop", "--folder"])
             .arg(self.folder())
             .arg(held.session.to_string())
             .output()
             .unwrap();
-        out.status.success()
+        let said = String::from_utf8(out.stdout).unwrap();
+        (out.status.success(), said.trim_end() == NOTHING_RUNS)
     }
 }
 
@@ -1085,13 +1094,13 @@ fn a_process_that_got_the_number_of_a_lost_program_is_left_alone() {
     record["holder"] = other.pid.into();
     std::fs::write(&file, record.to_string()).unwrap();
     assert_eq!(place.state(&held).as_deref(), Some("lost"));
-    assert!(!place.stop(&held));
+    assert_eq!(place.stopped(&held), (false, true));
     assert!(alive(other.pid));
     // Not even when someone else has the lock.
     let lock = place.folder().join(format!("{}.lock", held.session));
     let lock = std::fs::File::create(lock).unwrap();
     lock.lock().unwrap();
-    assert!(!place.stop(&held));
+    assert_eq!(place.stopped(&held), (false, false));
     assert!(alive(other.pid));
 }
 

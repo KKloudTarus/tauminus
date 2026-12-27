@@ -62,13 +62,19 @@ impl Record {
         self.exit.is_none() && self.lost.is_none()
     }
 
-    /// One of a holder whose start nobody noted, so it does not seem to run.
+    /// The number of its program, unless that is known to have ended.
+    pub(super) fn program(&self) -> Option<u32> {
+        self.pid.filter(|_| self.exit.is_none())
+    }
+
+    /// One of a holder that is gone: this process has its number, and another
+    /// start.
     #[cfg(test)]
     pub(super) fn of_this_process() -> Self {
         Self {
             holder: std::process::id(),
             pid: None,
-            holder_start: None,
+            holder_start: Some(0),
             pid_start: None,
             started: 1,
             boot: boot(),
@@ -196,13 +202,26 @@ fn boot_session() -> Option<String> {
     (out.status.success() && !id.is_empty()).then_some(id)
 }
 
-/// Whether two [`boot`] names mean the same start. A clock that is set moves
-/// the time a little.
+/// When this machine started, by the clock as it is now.
+pub(super) fn started() -> Option<SystemTime> {
+    // The one of Linux that goes on while the machine sleeps.
+    #[cfg(target_os = "linux")]
+    let clock = ClockId::CLOCK_BOOTTIME;
+    #[cfg(not(target_os = "linux"))]
+    let clock = ClockId::CLOCK_MONOTONIC;
+    let up = clock_gettime(clock).ok().map(Duration::from)?;
+    SystemTime::now().checked_sub(up)
+}
+
+/// Whether two [`boot`] names can mean the same start. A clock that is set
+/// moves the time a little. A name and a time cannot be compared: the system
+/// did not say its name once. The starts of the processes still tell.
 pub(super) fn same_boot(a: &str, b: &str) -> bool {
     let time = |name: &str| name.strip_prefix("at ")?.parse::<i64>().ok();
     match (time(a), time(b)) {
         (Some(a), Some(b)) => a.abs_diff(b) <= 120,
-        _ => a == b,
+        (None, None) => a == b,
+        _ => true,
     }
 }
 
@@ -262,6 +281,22 @@ impl Files {
         }
     }
 
+    /// Whether the record is older than this start of the machine, so that
+    /// nothing of its session runs. For one that cannot say so itself, as a
+    /// power cut can leave it. A clock that is set forward by more than the age
+    /// of the record deceives it, as on a virtual machine that was paused.
+    pub(super) fn is_old(&self) -> bool {
+        started()
+            .zip(self.written())
+            .is_some_and(|(started, written)| written < started)
+    }
+
+    /// When the record was written.
+    pub(super) fn written(&self) -> Option<SystemTime> {
+        let record = fs::symlink_metadata(self.path("json"));
+        record.and_then(|meta| meta.modified()).ok()
+    }
+
     /// Replaces the record, so a reader never sees half of one, also after a
     /// power cut. With no room for another file it is written over.
     pub(super) fn write_record(&self, record: &Record) -> io::Result<()> {
@@ -282,7 +317,7 @@ impl Files {
         let temporary = self.path("new");
         let replace = || -> io::Result<()> {
             let _ = fs::remove_file(&temporary);
-            let mut file = sys::open_private(&temporary, false)?;
+            let mut file = sys::open_private(&temporary)?;
             file.write_all(&bytes)?;
             keep(&file)?;
             fs::rename(&temporary, self.path("json"))
@@ -316,7 +351,7 @@ impl Files {
     pub(super) fn try_lock(&self) -> io::Result<Option<Lock>> {
         let path = self.lock();
         loop {
-            let Some(lock) = sys::try_lock(sys::open_private(&path, false)?)? else {
+            let Some(lock) = sys::try_lock(sys::open_private(&path)?)? else {
                 return Ok(None);
             };
             let held = lock.metadata()?;
@@ -629,6 +664,8 @@ mod tests {
         assert!(same_boot(&boot(), &boot()));
         assert!(same_boot("at 1000", "at 1100"));
         assert!(!same_boot("at 1000", "at 9000"));
-        assert!(!same_boot("abc", "at 9000"));
+        assert!(!same_boot("abc", "abd"));
+        // `sysctl` could not be started for one of them.
+        assert!(same_boot("abc", "at 9000") && same_boot("at 9000", "abc"));
     }
 }

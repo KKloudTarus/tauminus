@@ -22,15 +22,15 @@ use tauminus_app::held::{
     DialError, Dialled, HeldError, HeldSession, HeldTerminal, HistoryLimit, HolderDial, Looks,
     attach, profile,
 };
-use tauminus_app::held_host::kept_sessions;
-#[cfg(target_os = "linux")]
+use tauminus_app::held_host::{kept_sessions, nothing_runs, orphan};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use tauminus_app::ports::ProbeRoot;
 use tauminus_app::ports::{
-    BoxFuture, Foreground, HeldNote, KeptSession, KeptShells, KeptState, LaunchError, PtyLauncher,
+    BoxFuture, Foreground, HeldNote, KeptSession, KeptShells, LaunchError, Orphan, PtyLauncher,
     TerminalStream,
 };
 use tauminus_domain::hold::{
-    FOLDER, HeldId, Launch, Launched, Nonce, Profile, Secret, StartFailure, Upgrade,
+    FOLDER, HeldId, Launch, Launched, Nonce, Profile, Secret, StartFailure, TOLD, Upgrade,
 };
 use tauminus_domain::{LocalShell, SessionId, TerminalSize};
 use tokio::net::UnixStream;
@@ -77,30 +77,27 @@ impl Holders {
     }
 
     /// Removes what is left of `id`. The helper refuses while its holder may
-    /// live. Blocks.
-    fn forget(&self, id: HeldId) -> bool {
-        self.run("hold-forget", id)
+    /// live, or its program, unless the user was `told` of that. Blocks.
+    fn forget(&self, id: HeldId, told: bool) {
+        self.run("hold-forget", id, told.then_some(TOLD));
     }
 
     /// Ends whatever holds `id`. True when nothing of it runs any more.
     /// Blocks, for some seconds when it does not react.
     fn end(&self, id: HeldId) -> bool {
-        if self.run("hold-stop", id) {
-            self.forget(id);
-            return true;
+        // Only the stop itself can say that nothing was left to end. A list may
+        // leave the session out.
+        let over = self
+            .run("hold-stop", id, None)
+            .is_some_and(|(done, said)| done || nothing_runs(&said));
+        if over {
+            self.forget(id, false);
         }
-        // There may have been nothing to stop. Its program may also go on, and
-        // without its holder only the record tells of it.
-        let session = SessionId::new(u128::from_be_bytes(*id.as_bytes()));
-        let goes_on = |one: &KeptSession| {
-            let over = matches!(one.state, KeptState::Ended { .. } | KeptState::Lost { .. });
-            one.id == session && !over
-        };
-        let listed = self.list(LISTING);
-        listed.is_ok_and(|all| !all.iter().any(goes_on)) && self.forget(id)
+        over
     }
 
-    fn list(&self, limit: Duration) -> Result<Vec<KeptSession>, String> {
+    /// What `hold-list` prints.
+    fn list(&self, limit: Duration) -> Result<String, String> {
         let command = self
             .command("hold-list", None)
             .ok_or("this build has no helper")?;
@@ -118,27 +115,30 @@ impl Holders {
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
         }
-        Ok(kept_sessions(&String::from_utf8_lossy(&out.stdout)))
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
-    fn run(&self, mode: &str, id: HeldId) -> bool {
-        let Some(mut command) = self.command(mode, Some(id)) else {
-            return false;
-        };
+    /// Whether the helper did it, and what it printed. `None` when it did not
+    /// run.
+    fn run(&self, mode: &str, id: HeldId, option: Option<&str>) -> Option<(bool, String)> {
+        let mut command = self.command(mode, Some(id))?;
+        command.args(option);
         #[expect(
             clippy::disallowed_methods,
             reason = "callers run this off the async workers"
         )]
         match command.output() {
-            Ok(out) if out.status.success() => true,
             Ok(out) => {
-                let why = String::from_utf8_lossy(&out.stderr);
-                debug!(%id, mode, why = why.trim(), "the helper refused");
-                false
+                let done = out.status.success();
+                if !done {
+                    let why = String::from_utf8_lossy(&out.stderr);
+                    debug!(%id, mode, why = why.trim(), "the helper refused");
+                }
+                Some((done, String::from_utf8_lossy(&out.stdout).into_owned()))
             }
             Err(error) => {
                 warn!(%id, mode, %error, "the helper did not start");
-                false
+                None
             }
         }
     }
@@ -148,7 +148,7 @@ impl Holders {
             holders: self.clone(),
             id,
             observed: AtomicBool::new(false),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             root: std::sync::OnceLock::new(),
         })
     }
@@ -325,7 +325,7 @@ impl KeptShells for HeldPtyLauncher {
         if !self.holders.folder.exists() {
             return Ok(Vec::new());
         }
-        self.holders.list(LISTING)
+        Ok(kept_sessions(&self.holders.list(LISTING)?))
     }
 
     fn attach(&self, id: SessionId) -> Result<(HeldNote, TerminalSize, TerminalStream), String> {
@@ -348,14 +348,14 @@ impl KeptShells for HeldPtyLauncher {
         let helper = (self.holders.helper)().ok_or("this build has no helper")?;
         let program = std::fs::read(helper).map_err(|error| error.to_string())?;
         Ok(Upgrade {
-            version: tauminus_domain::agent_journal::HELPER_VERSION.to_owned(),
+            version: tauminus_domain::agent_helper::HELPER_VERSION.to_owned(),
             sha256: sha2::Sha256::digest(program).into(),
         })
     }
 
     fn forget(&self, id: SessionId) {
-        self.holders
-            .forget(HeldId::from_bytes(id.get().to_be_bytes()));
+        let id = HeldId::from_bytes(id.get().to_be_bytes());
+        self.holders.forget(id, true);
     }
 }
 
@@ -502,7 +502,7 @@ struct SocketDial {
     id: HeldId,
     /// The passive observer may read what its program runs.
     observed: AtomicBool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     root: std::sync::OnceLock<Option<foreground::roots::RootLease>>,
 }
 
@@ -563,22 +563,20 @@ impl HolderDial for SocketDial {
         Ok(random()?)
     }
 
-    fn clear(&self) -> BoxFuture<'_, ()> {
+    fn clear(&self, told: bool) -> BoxFuture<'_, ()> {
         let (holders, id) = (self.holders.clone(), self.id);
         Box::pin(async move {
-            let _ = tokio::task::spawn_blocking(move || holders.forget(id)).await;
+            let _ = tokio::task::spawn_blocking(move || holders.forget(id, told)).await;
         })
     }
 
-    fn orphan(&self) -> BoxFuture<'_, Result<Option<u32>, String>> {
+    fn orphan(&self) -> BoxFuture<'_, Result<Option<Orphan>, String>> {
         let (holders, id) = (self.holders.clone(), self.id);
         Box::pin(async move {
-            let session = SessionId::new(u128::from_be_bytes(*id.as_bytes()));
-            let all = tokio::task::spawn_blocking(move || holders.list(LISTING))
+            let list = tokio::task::spawn_blocking(move || holders.list(LISTING))
                 .await
                 .map_err(|error| error.to_string())??;
-            let mut states = all.into_iter().filter(|one| one.id == session);
-            KeptState::orphan(states.next().map(|one| one.state))
+            orphan(&list, id)
         })
     }
 
@@ -590,7 +588,7 @@ impl HolderDial for SocketDial {
         })
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn probe_root(&self, pid: u32) -> Option<ProbeRoot> {
         let register = || {
             let observed = self.observed.load(Ordering::Relaxed);
@@ -618,7 +616,7 @@ fn machine() -> String {
     machine_folder(&machine_id(ids))
 }
 
-fn random<const N: usize>() -> io::Result<[u8; N]> {
+pub(crate) fn random<const N: usize>() -> io::Result<[u8; N]> {
     let mut bytes = [0; N];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(bytes)
@@ -634,7 +632,10 @@ pub fn new_key() -> io::Result<Secret> {
 
 #[cfg(test)]
 mod tests {
+    use tauminus_domain::hold::NOTHING_RUNS;
+
     use super::*;
+    use crate::ShellIntegration;
 
     /// A helper that is this script.
     fn helped(script: &str) -> (tempfile::TempDir, Holders) {
@@ -651,36 +652,78 @@ mod tests {
         (folder, holders)
     }
 
-    /// A stop fails when nothing was left to stop, and when the program of a
-    /// dead holder goes on. The record of that one stays.
+    /// A list that calls the session lost, or leaves it out, is no proof that
+    /// it is over: only the helper's stop can tell.
     #[test]
-    fn a_session_has_ended_only_when_its_program_has() {
+    fn a_shell_starts_beside_no_session_that_may_still_run() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
         let id = HeldId::from_bytes([7; 16]);
         let entry = |id: HeldId, state: &str| {
             format!(r#"echo '{{"id":"{id}","state":"{state}","restarted":false,"socket":"/s"}}'"#)
         };
-        let other = entry(HeldId::from_bytes([8; 16]), "orphaned");
-        let with = |state: &str| format!("{other}; {}", entry(id, state));
-        for (stop, list, ended) in [
-            ("exit 0", "exit 1".to_owned(), true),
-            ("exit 1", other.clone(), true),
-            ("exit 1", with("lost"), true),
-            ("exit 1", with("orphaned"), false),
-            ("exit 1", with("unreachable"), false),
-            ("exit 1", with("running"), false),
-            ("exit 1", "exit 1".to_owned(), false),
+        let lost = entry(id, "lost");
+        let cut = format!(
+            r#"{}; echo '{{"more":true}}'"#,
+            entry(HeldId::from_bytes([8; 16]), "lost")
+        );
+        let nothing = format!("echo {NOTHING_RUNS}; exit 1");
+        for (stop, list, over) in [
+            ("exit 0", "exit 1", true),
+            (nothing.as_str(), "exit 1", true),
+            ("exit 1", lost.as_str(), false),
+            ("exit 1", cut.as_str(), false),
+            ("exit 1", "exit 1", false),
         ] {
+            let what = format!("{stop}, {list}");
+            // Its holder says that it listens, and nobody does.
+            let ready = Launched::Ready {
+                pid: 1,
+                socket: b"/s".to_vec(),
+            };
+            let ready = ready.encode();
             let (folder, holders) = helped(&format!(
-                r#"case "$1" in
+                r#"here=$(dirname "$0")
+case "$1" in
+hold) cat > /dev/null; cat "$here/ready" ;;
 hold-stop) {stop} ;;
 hold-list) {list} ;;
-hold-forget) echo "$4" > "$3/forgotten" ;;
+hold-forget) echo "$4 $5" > "$here/forgotten" ;;
 esac"#
             ));
-            assert_eq!(holders.end(id), ended, "{stop}, {list}");
-            let told = std::fs::read_to_string(folder.path().join("forgotten")).ok();
-            let expected = ended.then(|| format!("{id}\n"));
-            assert_eq!(told, expected, "{stop}, {list}");
+            std::fs::write(folder.path().join("ready"), ready).unwrap();
+            let launcher = HeldPtyLauncher {
+                plain: IntegratedPtyLauncher::new(ShellIntegration::new(
+                    folder.path().join("integration"),
+                )),
+                holders,
+                key: Arc::new(|| Ok(Secret::from_bytes([1; 32]))),
+                history: Arc::new(|_| Launch::HISTORY),
+                known: Mutex::default(),
+                client: [2; 16],
+                profile: watch::Sender::new(None),
+            };
+            let shell = LocalShell {
+                program: Some("/bin/sh".into()),
+                ..LocalShell::default()
+            };
+            let session = SessionId::new(u128::from_be_bytes(*id.as_bytes()));
+            let size = TerminalSize::default();
+            let note = HeldNote::default();
+            let opened = std::thread::scope(|scope| {
+                let open = || {
+                    let _entered = runtime.enter();
+                    launcher.launch_kept(session, &shell, size, &note)
+                };
+                scope.spawn(open).join().unwrap()
+            });
+            match &opened {
+                Ok(stream) => stream.terminator.terminate(),
+                Err(error) => assert!(error.to_string().contains("may still run"), "{error}"),
+            }
+            assert_eq!(opened.is_ok(), over, "{what}");
+            let forgotten = std::fs::read_to_string(folder.path().join("forgotten")).ok();
+            assert_eq!(forgotten, over.then(|| format!("{id} \n")), "{what}");
         }
     }
 

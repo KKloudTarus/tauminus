@@ -62,7 +62,7 @@ test("Ctrl+Up shows the last command's block, and a key for the shell ends it", 
   await frame(page).run("echo one");
   await frame(page).run("echo two");
   await expect(screen(page)).toContainText("two");
-  await page.keyboard.press("ControlOrMeta+ArrowUp");
+  await page.keyboard.press("Control+ArrowUp");
   await expect(blocks.block).toBeVisible();
   await expect(frame(page).terminalInput).toBeFocused();
   await page.keyboard.type("x");
@@ -72,7 +72,7 @@ test("Ctrl+Up shows the last command's block, and a key for the shell ends it", 
 test("Ctrl+Up goes on to a shell that marks no commands", async ({ page }) => {
   await frame(page).run("echo plain");
   await expect(screen(page)).toContainText("plain");
-  await page.keyboard.press("ControlOrMeta+ArrowUp");
+  await page.keyboard.press("Control+ArrowUp");
   // The fake shell prints what follows the escape of Ctrl+Up (ESC [1;5A).
   await expect(screen(page)).toContainText("[1;5A");
   await expect(page.getByText("This pane has no finished command to move to")).toHaveCount(0);

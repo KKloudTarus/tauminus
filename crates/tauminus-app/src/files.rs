@@ -1047,14 +1047,13 @@ impl Files {
         Ok(())
     }
 
-    /// Native name for the endpoint requesting access to transfer paths.
-    pub fn transfer_endpoint(&self, id: u64) -> Result<String, FilesError> {
+    /// The saved host and the address of a session, for the question that
+    /// asks for access to transfer paths.
+    pub fn transfer_endpoint(&self, id: u64) -> Result<(HostId, String), FilesError> {
         let (host, login, _) = self.session_parts(id)?;
         let endpoint = &login.target.destination;
-        Ok(format!(
-            "{} ({}@{}:{})",
-            host, endpoint.user, endpoint.host, endpoint.port
-        ))
+        let address = format!("{}@{}:{}", endpoint.user, endpoint.host, endpoint.port);
+        Ok((host, address))
     }
 
     /// Whether the planner can still enqueue children under this queue row.
@@ -3205,9 +3204,9 @@ async fn transfer_on_session(
                 upload_attempt,
             )
             .await
-            .map(|_| None),
+            .map(|_| upload_attempt.warning.take()),
         TransferJob::Copy(job) => match copy_job(inner, run, origin, session, job, later).await {
-            Ok(result) => result.map(|_| None),
+            Ok(result) => result.map(|(_, warning)| warning),
             Err(ended) => return Some(ended),
         },
     };
@@ -3240,7 +3239,7 @@ async fn copy_job(
     session: &dyn SftpPort,
     job: &HostCopy,
     later: &mut Option<String>,
-) -> Result<Result<u64, SftpError>, Ended> {
+) -> Result<Result<(u64, Option<String>), SftpError>, Ended> {
     // The source gets a session of its own, so a copy holds one per side
     // whatever the hosts are.
     let from = if let Some(from) = origin.clone() {

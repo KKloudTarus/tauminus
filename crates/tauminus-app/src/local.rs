@@ -7,8 +7,8 @@ use tauminus_domain::{LocalShell, SessionId, SessionMeta, TerminalSize};
 
 use crate::agents::AgentSessions;
 use crate::ports::{
-    FoundShell, HeldNote, KeptSession, KeptShells, KeptState, OutputSink, PtyLauncher, ScreenModel,
-    ShellFinder,
+    FoundShell, HeldNote, KeptSession, KeptShells, KeptState, Orphan, OutputSink, PtyLauncher,
+    ScreenModel, ShellFinder,
 };
 use crate::session::{SessionEnd, SessionError, SessionManager};
 
@@ -195,7 +195,7 @@ impl LocalShells {
                 true,
             ),
             KeptState::Orphaned { pid } => {
-                orphan = crate::held::orphan_words(pid);
+                orphan = crate::held::orphan_words(Orphan { pid });
                 (&*orphan, None, true)
             }
             KeptState::Lost { restarted: false } => (

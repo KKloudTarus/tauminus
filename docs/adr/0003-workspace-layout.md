@@ -126,6 +126,11 @@ the helper also has `embed-resource` as a build dependency, which compiles
 the version information SignPath requires of every file it signs. It is
 allowlisted in `LAYER_RULES` with the others.
 
+Amended 2026-12-27 for issue #1169: the status hook, the journal and supervised
+Codex are gone, and the helper keeps terminals running (ADR 0053). On Windows it
+no longer depends on `uds_windows` or `getrandom`, and `windows-sys` serves the
+pinned image only.
+
 ### Managed worktree VM service and client
 
 The `tauminus-managed` operator service composes its SQLite lease ledger and

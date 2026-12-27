@@ -3,8 +3,8 @@
 
 //! What the helper asks of the OS: who it runs as, who is at the other end
 //! of a socket, the folder rule of ADR 0045 ("The socket and its folder"),
-//! private files and `flock(2)` with a deadline. Every call goes
-//! through `std` or `nix`'s safe wrappers.
+//! private files and `flock(2)`. Every call goes through `std` or `nix`'s
+//! safe wrappers.
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io;
@@ -12,8 +12,6 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
-use std::thread;
-use std::time::{Duration, Instant};
 
 use nix::fcntl::{Flock, FlockArg, OFlag};
 use nix::sys::stat::{Mode, umask};
@@ -179,34 +177,19 @@ pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
 
 /// Opens `path` for reading and writing, created with mode 0600 when
 /// missing, never through a symbolic link.
-pub(crate) fn open_private(path: &Path, append: bool) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options
+pub(crate) fn open_private(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
         .read(true)
+        .write(true)
         .create(true)
+        .truncate(false)
         .mode(0o600)
-        .custom_flags(OFlag::O_NOFOLLOW.bits() | OFlag::O_CLOEXEC.bits());
-    if append {
-        options.append(true);
-    } else {
-        options.write(true);
-    }
-    options.open(path)
+        .custom_flags(OFlag::O_NOFOLLOW.bits() | OFlag::O_CLOEXEC.bits())
+        .open(path)
 }
 
 /// A `flock(2)`, released on drop.
 pub(crate) type Lock = Flock<File>;
-
-/// Takes `flock(2)` exclusive on `file`, retrying every 20 ms until
-/// `deadline`. `Err` gives the file back when the deadline passes.
-pub(crate) fn lock_until(file: File, deadline: Instant) -> Result<Lock, File> {
-    lock_with(file, deadline, FlockArg::LockExclusiveNonblock)
-}
-
-/// Takes `flock(2)` shared on `file`, like [`lock_until`].
-pub(crate) fn lock_shared_until(file: File, deadline: Instant) -> Result<Lock, File> {
-    lock_with(file, deadline, FlockArg::LockSharedNonblock)
-}
 
 /// Takes `flock(2)` exclusive on `file` without waiting. `Ok(None)` when
 /// another process has it; an error when this file system has no locks.
@@ -216,22 +199,6 @@ pub(crate) fn try_lock(file: File) -> io::Result<Option<Lock>> {
         Ok(lock) => Ok(Some(lock)),
         Err((_, Errno::EWOULDBLOCK)) => Ok(None),
         Err((_, error)) => Err(error.into()),
-    }
-}
-
-fn lock_with(mut file: File, deadline: Instant, how: FlockArg) -> Result<Lock, File> {
-    loop {
-        match Flock::lock(file, how) {
-            Ok(lock) => return Ok(lock),
-            Err((back, _)) => file = back,
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(file);
-        }
-        // The helper has no async runtime; this thread only waits.
-        #[expect(clippy::disallowed_methods, reason = "no async runtime in the helper")]
-        thread::sleep((deadline - now).min(Duration::from_millis(20)));
     }
 }
 
@@ -255,13 +222,6 @@ pub(crate) fn with_umask<T>(mask: u16, f: impl FnOnce() -> T) -> T {
 pub(crate) fn random(buffer: &mut [u8]) -> io::Result<()> {
     use std::io::Read;
     File::open("/dev/urandom")?.read_exact(buffer)
-}
-
-/// `count` random bytes as lower-case hex.
-pub(crate) fn random_hex(count: usize) -> io::Result<String> {
-    let mut bytes = vec![0_u8; count];
-    random(&mut bytes)?;
-    Ok(hex(&bytes))
 }
 
 /// Lower-case hex of `bytes`. O(n).
@@ -345,29 +305,24 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn lock_waits_until_its_deadline() {
+    fn a_lock_has_one_holder_until_it_is_dropped() {
         let dir = TestDir::new();
         let path = dir.path().join("x.lock");
-        let held = lock_until(open_private(&path, false).unwrap(), Instant::now()).unwrap();
-        let start = Instant::now();
-        let second = lock_until(
-            open_private(&path, false).unwrap(),
-            start + Duration::from_millis(100),
-        );
-        assert!(second.is_err());
-        assert!(start.elapsed() >= Duration::from_millis(100));
+        let held = try_lock(open_private(&path).unwrap()).unwrap();
+        assert!(held.is_some());
+        assert!(try_lock(open_private(&path).unwrap()).unwrap().is_none());
         drop(held);
-        assert!(lock_until(open_private(&path, false).unwrap(), Instant::now()).is_ok());
+        assert!(try_lock(open_private(&path).unwrap()).unwrap().is_some());
     }
 
     #[test]
     fn private_files_refuse_links_and_get_mode_0600() {
         let dir = TestDir::new();
         let path = dir.path().join("f");
-        drop(open_private(&path, true).unwrap());
+        drop(open_private(&path).unwrap());
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
         let link = dir.path().join("l");
         std::os::unix::fs::symlink(&path, &link).unwrap();
-        assert!(open_private(&link, true).is_err());
+        assert!(open_private(&link).is_err());
     }
 }

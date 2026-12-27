@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 use tauminus_app::agents::AgentSessions;
 use tauminus_app::held::{DialError, Dialled, HeldSession, HolderDial, attach};
 use tauminus_app::ports::{
-    BoxFuture, Foreground, HeldAgent, HeldNote, KeptShells, KeptState, LaunchError, OutputSink,
-    PtyLauncher, Repaint, SinkClosed, TerminalEvent, TerminalInput, TerminalStream,
+    BoxFuture, Foreground, HeldAgent, HeldNote, KeptShells, KeptState, LaunchError, Orphan,
+    OutputSink, PtyLauncher, Repaint, SinkClosed, TerminalEvent, TerminalInput, TerminalStream,
 };
 use tauminus_app::{FIRST_VIEW, LocalShells, ScreenSnapshot, SessionConfig, SessionManager};
 use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
@@ -555,7 +555,7 @@ fn agent_note() -> HeldNote {
 
 /// The passive observer looks at a kept shell as at any other (ADR 0051), also
 /// after the app started again.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn the_observer_can_look_at_a_kept_shell() {
     use tauminus_app::ports::{ForegroundRead, Unavailable};
@@ -1330,6 +1330,8 @@ fn a_program_that_outlives_its_holder_is_told_with_its_process() {
     let view = app.show(id);
     view.wait(&format!("still runs (process {pid})"));
     assert!(view.0.lock().unwrap().lost);
+    // It was told, so the next start says nothing of it.
+    assert_eq!(app.kept(), []);
     let program = nix::unistd::Pid::from_raw(pid);
     nix::sys::signal::kill(program, nix::sys::signal::Signal::SIGKILL).unwrap();
 }
@@ -1377,10 +1379,11 @@ fn a_program_that_goes_on_is_told_while_the_app_runs() {
 /// A holder that is gone, and what the place where it was says of its program.
 struct Left {
     there: Arc<Breaking>,
-    program: Result<Option<u32>, String>,
+    program: Result<Option<Orphan>, String>,
     /// Whether its program can be ended.
     ends: bool,
-    cleared: AtomicBool,
+    /// Whether the user was told of a program, once what is left goes.
+    cleared: Mutex<Option<bool>>,
 }
 
 impl HolderDial for Left {
@@ -1399,7 +1402,7 @@ impl HolderDial for Left {
         self.there.nonce()
     }
 
-    fn orphan(&self) -> BoxFuture<'_, Result<Option<u32>, String>> {
+    fn orphan(&self) -> BoxFuture<'_, Result<Option<Orphan>, String>> {
         Box::pin(std::future::ready(self.program.clone()))
     }
 
@@ -1407,8 +1410,8 @@ impl HolderDial for Left {
         Box::pin(std::future::ready(self.ends))
     }
 
-    fn clear(&self) -> BoxFuture<'_, ()> {
-        self.cleared.store(true, Ordering::Relaxed);
+    fn clear(&self, told: bool) -> BoxFuture<'_, ()> {
+        *self.cleared.lock().unwrap() = Some(told);
         Box::pin(std::future::ready(()))
     }
 }
@@ -1482,6 +1485,125 @@ fn the_wish_to_end_a_session_is_noted_while_its_holder_is_silent() {
     });
 }
 
+/// Ends what it started, also where a test fails.
+struct Program(std::process::Child);
+
+impl Program {
+    /// One that leads a session of its own, as that of a holder does.
+    fn start() -> Self {
+        let script = "use POSIX; setsid() > 0 or die; print qq(up\\n); close STDOUT; sleep 120";
+        let mut command = std::process::Command::new("/usr/bin/perl");
+        command
+            .args(["-e", script])
+            .stdout(std::process::Stdio::piped());
+        let mut program = Self(command.spawn().unwrap());
+        let mut said = String::new();
+        let mut from = program.0.stdout.take().unwrap();
+        io::Read::read_to_string(&mut from, &mut said).unwrap();
+        assert_eq!(said, "up\n");
+        program
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A holder starts and is gone before the app reaches it. What it left says
+/// whether the app may open another shell in its place.
+#[test]
+fn no_shell_opens_beside_a_program_that_may_still_run() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = Home::new();
+    // The record of a session as the helper writes it, with its program.
+    let app = App::start(&home);
+    let (id, view) = app.open("echo up; read a");
+    view.wait("up");
+    let record = std::fs::read(home.folder().join(format!("{}.json", id.hex()))).unwrap();
+    app.sessions.close(id).unwrap();
+    eventually("its end", || app.kept().is_empty().then_some(()));
+    drop(app);
+    let mut program = Program::start();
+    let mut record: serde_json::Value = serde_json::from_slice(&record).unwrap();
+    let fields = record.as_object_mut().unwrap();
+    fields.insert("holder".into(), 0.into());
+    fields.insert("pid".into(), program.0.id().into());
+    // The system did not say when it started, so nobody can tell that it is
+    // the program, and nobody may end it.
+    fields.remove("pid_start");
+    fields.remove("exit");
+    let undated = record.to_string();
+
+    // It starts a holder, ends it, and leaves `left` in its place.
+    let left = home.0.join("left");
+    let folder = home.folder();
+    let script = format!(
+        r#"#!/bin/sh
+[ "$1" = hold ] || exec {GUARD} "$@"
+{GUARD} hold > "{home}/answer" || exit
+lock=$(ls "{folder}" | grep 'lock$')
+{GUARD} hold-stop --folder "{folder}" "${{lock%.lock}}" || exit
+[ ! -e "{left}" ] || cp "{left}" "{folder}/${{lock%.lock}}.json"
+cat "{home}/answer"
+"#,
+        home = home.0.display(),
+        folder = folder.display(),
+        left = left.display(),
+    );
+    let helper = home.0.join("helper");
+    std::fs::write(&helper, script).unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let helper: &'static str = helper.to_str().unwrap().to_owned().leak();
+
+    let older = |at: u128| folder.join(format!("{}.json", SessionId::new(at).hex()));
+    for (what, record, crowded) in [
+        ("nothing", None, false),
+        ("a record nobody can read", Some(""), false),
+        ("a program without its start", Some(undated.as_str()), false),
+        ("one that the list leaves out", Some(&undated), true),
+    ] {
+        let _ = std::fs::remove_file(&left);
+        if let Some(record) = record {
+            std::fs::write(&left, record).unwrap();
+        }
+        for at in (1..=600).filter(|_| crowded) {
+            std::fs::write(older(at), &undated).unwrap();
+        }
+        let app = App::with(launcher(&home.0, Some(helper), KEY));
+        let shell = LocalShell {
+            program: Some("/bin/sh".into()),
+            args: vec!["-c".into(), "echo up; read a".into()],
+            ..LocalShell::default()
+        };
+        let opened = app.try_open(shell);
+        for at in (1..=600).filter(|_| crowded) {
+            std::fs::remove_file(older(at)).unwrap();
+        }
+        let kept: Vec<_> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|file| file.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|end| end == "json"))
+            .collect();
+        match opened {
+            Ok((_, view)) => {
+                assert_eq!((record, kept), (None, vec![]), "{what}");
+                view.wait("up");
+            }
+            Err(error) => {
+                assert!(error.to_string().contains("may still run"), "{error}");
+                assert!(record.is_some(), "{what}: {error}");
+                assert_eq!(kept.len(), 1, "{what}: its record is not forgotten");
+                std::fs::remove_file(&kept[0]).unwrap();
+            }
+        }
+        assert!(program.0.try_wait().unwrap().is_none(), "{what}");
+    }
+}
+
 /// The next start of the app tells then.
 #[test]
 fn what_is_left_stays_while_its_program_may_run_and_nobody_was_told() {
@@ -1489,16 +1611,19 @@ fn what_is_left_stays_while_its_program_may_run_and_nobody_was_told() {
     let app = App::start(&home);
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let unsure = || Err("no answer".to_owned());
-    for (program, closed, ends, kept) in [
-        (Ok(None), false, false, false),
-        (Ok(Some(7)), false, false, false),
-        (unsure(), false, false, true),
+    let orphan = |pid| Ok(Some(Orphan { pid }));
+    for (program, closed, ends, told) in [
+        (Ok(None), false, false, Some(false)),
+        (orphan(Some(7)), false, false, Some(true)),
+        (orphan(None), false, false, Some(true)),
+        (unsure(), false, false, None),
         // The user closed its tab.
-        (Ok(None), true, false, false),
-        (Ok(Some(7)), true, false, true),
-        (unsure(), true, false, true),
+        (Ok(None), true, false, Some(false)),
+        (orphan(Some(7)), true, false, None),
+        (orphan(None), true, false, None),
+        (unsure(), true, false, None),
         // Whoever ended the program has cleared up.
-        (Ok(Some(7)), true, true, true),
+        (orphan(Some(7)), true, true, None),
     ] {
         let what = format!("{program:?}, closed: {closed}, ends: {ends}");
         let (id, view) = app.open("echo up; read a");
@@ -1508,7 +1633,7 @@ fn what_is_left_stays_while_its_program_may_run_and_nobody_was_told() {
             there: Arc::clone(&there),
             program,
             ends,
-            cleared: AtomicBool::new(false),
+            cleared: Mutex::default(),
         });
         runtime.block_on(async {
             let mut held = attach(dial.clone(), session_of(id)).await.unwrap();
@@ -1530,7 +1655,7 @@ fn what_is_left_stays_while_its_program_may_run_and_nobody_was_told() {
             drop(held);
             tokio::time::sleep(Duration::from_millis(500)).await;
         });
-        assert_eq!(dial.cleared.load(Ordering::Relaxed), !kept, "{what}");
+        assert_eq!(*dial.cleared.lock().unwrap(), told, "{what}");
     }
 }
 

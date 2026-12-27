@@ -50,6 +50,13 @@ pub const MAX_SOCKET_PATH: usize = 100;
 /// share.
 pub const FOLDER: &str = ".tauminus/hold";
 
+/// What `hold-stop` prints when it fails because nothing of the session runs.
+/// Any other failure means that something may.
+pub const NOTHING_RUNS: &str = "tauminus-nothing-runs";
+/// With this `hold-forget` removes the record of a program that may go on: the
+/// user was told of it.
+pub const TOLD: &str = "--told";
+
 /// The rows above its screen that a user's terminal keeps, unless the setting
 /// says something else. A restored cursor depends on it.
 pub const SCROLLBACK: usize = 10_000;

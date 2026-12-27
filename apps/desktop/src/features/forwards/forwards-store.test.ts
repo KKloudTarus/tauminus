@@ -11,6 +11,35 @@ import { ForwardsStore, ruleKey } from "./forwards-store.ts";
 const label = (_host: string, rule: string) => rule;
 
 describe("ForwardsStore", () => {
+  it("lets a caller own its sign-in without replacing another tunnel's waiting question", async () => {
+    const inner = fakeForwards(label);
+    const client: ForwardsClient = {
+      ...inner,
+      start: async (host, rule, ask) => {
+        const answer = await ask({ kind: "password", endpoint: host });
+        if (answer.kind === "cancel") {
+          throw new SessionCommandError({ code: "cancelled", message: "cancelled" });
+        }
+        return inner.start(host, rule, ask);
+      },
+    };
+    const store = new ForwardsStore(client, () => {});
+    const other = store.start("other", "pg");
+    const waiting = store.getSnapshot().prompt;
+    const ownQuestion = vi
+      .fn<Parameters<ForwardsClient["start"]>[2]>()
+      .mockResolvedValue({ kind: "cancel" });
+    await store.start("mine", "pg", ownQuestion);
+    expect(ownQuestion).toHaveBeenCalledWith({ kind: "password", endpoint: "mine" });
+    expect(store.getSnapshot().prompt).toBe(waiting);
+    expect(store.isStarting("other", "pg")).toBe(true);
+    expect(store.isStarting("mine", "pg")).toBe(false);
+    expect(store.getSnapshot().errors.size).toBe(0);
+    waiting?.answer({ kind: "secret", value: "other password" });
+    await other;
+    expect(store.isRunning("other", "pg")).toBe(true);
+  });
+
   it("starts, lists, and stops a rule", async () => {
     const store = new ForwardsStore(fakeForwards(label), () => {});
     await store.toggle("db", "pg");

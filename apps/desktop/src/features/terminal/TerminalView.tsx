@@ -586,6 +586,13 @@ function CachedPane({
       ? ""
       : (status.error ?? cachedConnectionText(status));
   const canOpen = !removed && connection?.kind !== "disabled";
+  // The host is up again, but this session ended with the old connection:
+  // connecting once more brings nothing back. A new terminal does.
+  const hostBack =
+    status.kind === "cached" &&
+    status.link?.kind === "status" &&
+    connection?.kind === "connected" &&
+    status.link.unconfirmed === null;
   const retrying =
     connection?.kind === "connecting" ||
     connection?.kind === "reconnecting" ||
@@ -603,7 +610,7 @@ function CachedPane({
           : `Cached at ${observedAt(at, nowMs)}. Input is locked because this session ${status.kept ? "can no longer be found on its host" : "ended with its connection"}.`}{" "}
         {notice}
       </output>
-      {connection && canOpen && connection.kind !== "connecting" && (
+      {connection && canOpen && connection.kind !== "connecting" && !hostBack && (
         <button
           type="button"
           className="tm-btn tm-btn-sm"

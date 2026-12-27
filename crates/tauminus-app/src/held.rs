@@ -26,7 +26,7 @@ use tokio::time::{Instant, timeout};
 use tracing::{debug, warn};
 
 use crate::ports::{
-    BoxFuture, Foreground, InputDelivery, ProbeRoot, QueueFence, Repaint, TerminalEvent,
+    BoxFuture, Foreground, InputDelivery, Orphan, ProbeRoot, QueueFence, Repaint, TerminalEvent,
     TerminalInput, TerminalStream, Terminator,
 };
 
@@ -192,14 +192,15 @@ pub trait HolderDial: Send + Sync + 'static {
     fn nonce(&self) -> Result<Nonce, DialError>;
 
     /// Clears what a holder that is gone left behind. Called once, after the
-    /// session has recorded that it was lost.
-    fn clear(&self) -> BoxFuture<'_, ()> {
+    /// session has recorded that it was lost. `told`: a program of it goes on,
+    /// and the user knows.
+    fn clear(&self, _told: bool) -> BoxFuture<'_, ()> {
         Box::pin(std::future::ready(()))
     }
 
     /// The program of a holder that is gone, if it goes on without a
-    /// terminal. An error when nobody can tell now.
-    fn orphan(&self) -> BoxFuture<'_, Result<Option<u32>, String>> {
+    /// terminal. An error when nobody can tell whether the holder is gone.
+    fn orphan(&self) -> BoxFuture<'_, Result<Option<Orphan>, String>> {
         Box::pin(std::future::ready(Ok(None)))
     }
 
@@ -234,11 +235,14 @@ pub trait HolderDial: Send + Sync + 'static {
 }
 
 /// What the user is told of such a program.
-pub(crate) fn orphan_words(pid: Option<u32>) -> String {
-    let process = pid.map_or_else(String::new, |pid| format!(" (process {pid})"));
+pub(crate) fn orphan_words(Orphan { pid }: Orphan) -> String {
+    let runs = pid.map_or_else(
+        || "may still run".to_owned(),
+        |pid| format!("still runs (process {pid})"),
+    );
     format!(
-        "This session was lost: the process that kept it is gone. Its program still \
-         runs{process}, without a terminal."
+        "This session was lost: the process that kept it is gone. Its program {runs}, \
+         without a terminal."
     )
 }
 
@@ -423,8 +427,8 @@ impl Ends {
             return;
         }
         let orphan = left.ok().flatten().filter(|_| !ended);
-        if let Some(pid) = orphan {
-            let words = format!("\x1b[0m\r\n{}\r\n", orphan_words(Some(pid)));
+        if let Some(orphan) = orphan {
+            let words = format!("\x1b[0m\r\n{}\r\n", orphan_words(orphan));
             waiting.extend(
                 [
                     Repaint::Start { fresh: false },
@@ -450,7 +454,7 @@ impl Ends {
         if gone && known {
             // If the app dies before that, its next start tells.
             self.events.closed().await;
-            dial.clear().await;
+            dial.clear(goes_on).await;
         }
     }
 
@@ -1019,6 +1023,7 @@ impl Driver {
 
     /// Moves frames both ways until the connection or the session ends.
     async fn serve(&mut self) -> Stop {
+        let ending = self.ends.ending.clone();
         let mut killed = false;
         let mut overdue = None;
         loop {
@@ -1089,7 +1094,7 @@ impl Driver {
                     }
                     Turn::Given
                 }
-                () = self.ends.events.closed(), if !ended && self.waiting.is_empty() => return Stop::Left,
+                () = left(&self.ends.events, &ending), if !ended && self.waiting.is_empty() => return Stop::Left,
                 moved = self.link.exchange(room) => Turn::Moved(moved.is_ok()),
             };
             match turn {
@@ -1498,6 +1503,16 @@ async fn connect(
     }
 }
 
+/// Whoever showed the session let go of it without ending it. One that ends it
+/// and lets go at once can do both after the loop looked for an end and before
+/// it looks here: that is an end, which its next turn sees.
+async fn left(events: &mpsc::Sender<TerminalEvent>, ending: &watch::Receiver<bool>) {
+    events.closed().await;
+    if *ending.borrow() {
+        std::future::pending::<()>().await;
+    }
+}
+
 /// The next change of the profile, `None` once there will be none.
 async fn next_profile(profile: &mut Option<watch::Receiver<Option<Profile>>>) -> Option<Profile> {
     let Some(now) = profile else {
@@ -1508,5 +1523,53 @@ async fn next_profile(profile: &mut Option<watch::Receiver<Option<Profile>>>) ->
         if let Some(profile) = &*now.borrow_and_update() {
             return Some(profile.clone());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Nowhere;
+
+    impl HolderDial for Nowhere {
+        fn dial(&self) -> BoxFuture<'_, Result<Dialled, DialError>> {
+            Box::pin(std::future::ready(Err(DialError::Gone)))
+        }
+
+        fn patience(&self) -> Duration {
+            Duration::ZERO
+        }
+
+        fn nonce(&self) -> Result<Nonce, DialError> {
+            Err(DialError::Gone)
+        }
+    }
+
+    /// The loop looks for an end first and for a view that let go last. Both
+    /// can happen between the two looks.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_ended_and_let_go_at_once_is_ended_and_not_left() {
+        let dial: Arc<dyn HolderDial> = Arc::new(Nowhere);
+        let look = Duration::from_secs(1);
+
+        let (stream, ends) = ends(&dial);
+        stream.terminator.terminate();
+        drop(stream);
+        assert!(
+            timeout(look, left(&ends.events, &ends.ending))
+                .await
+                .is_err()
+        );
+        assert!(ends.ended());
+
+        let (stream, ends) = super::ends(&dial);
+        drop(stream);
+        assert!(
+            timeout(look, left(&ends.events, &ends.ending))
+                .await
+                .is_ok()
+        );
+        assert!(!ends.ended());
     }
 }

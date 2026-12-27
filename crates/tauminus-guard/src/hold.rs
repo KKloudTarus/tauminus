@@ -29,7 +29,7 @@ use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use tauminus_domain::hold::HeldId;
+use tauminus_domain::hold::{HeldId, NOTHING_RUNS, TOLD};
 
 use crate::say;
 
@@ -47,7 +47,8 @@ pub(crate) enum Task {
     /// Becomes the program in the terminal.
     Child(Vec<OsString>),
     List(Option<PathBuf>),
-    Forget(Option<PathBuf>, HeldId),
+    /// Also with a program that goes on, if the user was told.
+    Forget(Option<PathBuf>, HeldId, bool),
     Stop(Option<PathBuf>, HeldId),
     Connect(Option<PathBuf>, HeldId),
 }
@@ -74,13 +75,15 @@ impl Task {
         if mode == pty::CHILD {
             return Some(Self::Child(args.collect()));
         }
-        let (mut folder, mut id) = (None, None);
+        let (mut folder, mut id, mut told) = (None, None, false);
         while let Some(arg) = args.next() {
             if arg == "--folder" && folder.is_none() {
                 folder = Some(PathBuf::from(args.next()?));
                 if folder.as_ref().is_some_and(|path| !path.is_absolute()) {
                     return None;
                 }
+            } else if arg == TOLD && mode == "hold-forget" && !told {
+                told = true;
             } else if let Some(named) = arg.to_str().and_then(|text| text.parse().ok())
                 && id.is_none()
             {
@@ -95,7 +98,7 @@ impl Task {
             (upgrade::CHECK, None) if folder.is_none() => Some(Self::Check),
             (upgrade::RESUME, None) if folder.is_none() => Some(Self::Resume),
             ("hold-list", None) => Some(Self::List(folder)),
-            ("hold-forget", Some(id)) => Some(Self::Forget(folder, id)),
+            ("hold-forget", Some(id)) => Some(Self::Forget(folder, id, told)),
             ("hold-stop", Some(id)) => Some(Self::Stop(folder, id)),
             ("hold-connect", Some(id)) => Some(Self::Connect(folder, id)),
             _ => None,
@@ -124,8 +127,17 @@ impl Task {
             Self::Resume => start::resume(),
             Self::Child(args) => pty::child(&args),
             Self::List(folder) => within(folder, &|folder| list::list(&folder)),
-            Self::Forget(folder, id) => within(folder, &|folder| list::drop_record(&folder, id)),
-            Self::Stop(folder, id) => within(folder, &|folder| list::stop(&folder, id)),
+            Self::Forget(folder, id, told) => {
+                within(folder, &|folder| list::drop_record(&folder, id, told))
+            }
+            Self::Stop(folder, id) => within(folder, &|folder| {
+                if list::stop(&folder, id)? {
+                    return Ok(());
+                }
+                // Whoever asked can tell this from a stop that failed.
+                say(io::stdout(), format_args!("{NOTHING_RUNS}"));
+                Err(io::Error::new(io::ErrorKind::NotFound, "no holder runs"))
+            }),
             Self::Connect(folder, id) => within(folder, &|folder| list::connect(&folder, id)),
         }
     }
@@ -148,7 +160,11 @@ mod tests {
         assert_eq!(parse(&["hold-list"]), Some(Task::List(None)));
         assert_eq!(
             parse(&["hold-forget", "--folder", "/a", id]),
-            Some(Task::Forget(Some("/a".into()), held))
+            Some(Task::Forget(Some("/a".into()), held, false))
+        );
+        assert_eq!(
+            parse(&["hold-forget", TOLD, id]),
+            Some(Task::Forget(None, held, true))
         );
         assert_eq!(
             parse(&["hold-connect", id]),
@@ -164,6 +180,8 @@ mod tests {
             &["hold-list", "--folder", "/a", "--folder", "/b"],
             &["hold-forget"],
             &["hold-forget", "../../x"],
+            &["hold-forget", TOLD, TOLD, id],
+            &["hold-stop", TOLD, id],
             &["hold-connect", id, id],
         ] {
             assert_eq!(parse(bad), None, "{bad:?}");
