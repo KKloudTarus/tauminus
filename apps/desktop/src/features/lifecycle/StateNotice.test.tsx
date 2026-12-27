@@ -94,6 +94,24 @@ it("shows why starting empty failed and lets the user try again", async () => {
   await expect.element(dialog().getByText(/Quit Tauminus and open it again/)).toBeVisible();
 });
 
+it("shows restart instructions after a successful reset without depending on a second read", async () => {
+  const client = fakeStateNotice(UNAVAILABLE);
+  const read = vi
+    .spyOn(client, "read")
+    .mockResolvedValueOnce(UNAVAILABLE)
+    .mockRejectedValueOnce(new Error("the notice could not be refreshed"));
+  const reset = vi.spyOn(client, "startEmpty");
+  await render(<StateNotice client={client} onQuit={() => {}} />);
+  await dialog().getByRole("button", { name: "Start empty" }).click();
+  await expect.element(dialog().getByText(/Quit Tauminus and open it again/)).toBeVisible();
+  await expect.element(dialog().getByRole("button", { name: "Quit Tauminus" })).toHaveFocus();
+  await expect
+    .element(dialog().getByRole("button", { name: "Start empty" }))
+    .not.toBeInTheDocument();
+  expect(reset).toHaveBeenCalledOnce();
+  expect(read).toHaveBeenCalledOnce();
+});
+
 it("focuses Quit after starting empty with the keyboard", async () => {
   await render(<StateNotice client={fakeStateNotice(UNAVAILABLE)} onQuit={() => {}} />);
   const start = dialog().getByRole("button", { name: "Start empty" });

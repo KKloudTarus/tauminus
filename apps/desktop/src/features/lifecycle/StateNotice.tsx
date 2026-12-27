@@ -64,12 +64,12 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
     setNotice(null);
     setLoadFailed(false);
   };
-  const act = async (action: () => Promise<void>) => {
+  const act = async (action: () => Promise<void>, noticeAfter?: StateNoticeView) => {
     setBusy(true);
     setError(undefined);
     try {
       await action();
-      setNotice(await client.read());
+      setNotice(noticeAfter ?? (await client.read()));
       setLoadFailed(false);
     } catch (failure) {
       setError(messageOf(failure));
@@ -113,7 +113,10 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
           {notice?.kind === "unavailable" && (
             <>
               {notice.canStartEmpty && (
-                <Button busy={busy} onClick={() => void act(() => client.startEmpty())}>
+                <Button
+                  busy={busy}
+                  onClick={() => void act(() => client.startEmpty(), { kind: "restartNeeded" })}
+                >
                   Start empty
                 </Button>
               )}

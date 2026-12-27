@@ -126,12 +126,23 @@ rewrite, so an older device never erases a value that a newer one saved.
   3. **Notice pending.** The fresh database is ready and committed. The record
      stays, and the next window shows the notice with the preserved paths.
   4. **Done.** The user dismisses the notice. The store removes the record.
-  A restart in any phase resumes from the record: phase 1 finishes the
-  remaining renames, phase 2 creates the fresh database if it is not there yet
+  A restart in any phase resumes from the record. Before phase 1 moves any
+  remaining source, it rechecks an existing `state.db`. A healthy database
+  may have been restored while a previous launch was blocked: in that case
+  normal startup and Start empty both stop with an unavailable error and
+  leave the database and record unchanged. The person restoring the files
+  can then retire the stale record. This check also stops an interrupted
+  explicit reset of a healthy file rather than assuming its earlier consent
+  still applies. A newly requested reset can still set aside a healthy file
+  whose recovery record is malformed. Otherwise phase 1 finishes the
+  remaining renames; phase 2 creates the fresh database if it is not there yet
   (and never reuses a half-written one), and phase 3 shows the notice again.
   The store never creates a fresh `state.db` while the record is in phase 1, and
   a start after phase 2 never opens an empty workspace without the notice
   pending. If a rename fails, the store stays closed and reports the error.
+  A transient move or unlink failure is unavailable, including a locked WAL.
+  Retrying resumes the same record and timestamp; it never archives that
+  record and separates a WAL from the database whose committed pages it holds.
   Acceptance includes a restart immediately after the final rename, one after
   the fresh database is created, and one before the notice is dismissed. Nothing
   is deleted.

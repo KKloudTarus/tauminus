@@ -179,6 +179,16 @@ impl SqliteStateStore {
             }
             Err(error) => return Err(error),
         };
+        if record
+            .as_ref()
+            .is_some_and(|record| record.phase == Phase::Renaming)
+        {
+            // The source may have been restored while an earlier launch was
+            // blocked. Recheck an existing phase-1 record before any move,
+            // on normal startup as well as an explicit reset. A record just
+            // created by this call still carries the user's fresh choice.
+            recheck_phase_one(dir)?;
+        }
         let mut fresh_made = false;
         let mut resumed = false;
         if reset && let Some(current) = record.clone().filter(|r| r.phase != Phase::NoticePending) {
@@ -561,6 +571,21 @@ fn needs_quarantine(dir: &Path, reset: bool, record_unusable: bool) -> Result<bo
         )),
         Ok(health) => Ok(health != Health::Healthy),
         Err(StateError::NewerVersion { .. } | StateError::TooLarge { .. }) if reset => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+/// A pending move cannot establish that the current source is still damaged.
+fn recheck_phase_one(dir: &Path) -> Result<(), StateError> {
+    if !files::main_path(dir).exists() {
+        return Ok(());
+    }
+    match files::diagnose(dir) {
+        Ok(Health::Healthy) => Err(StateError::Unavailable(
+            "state.db can be read, but an earlier state.db.quarantine record is still present; the files were left unchanged for recovery".into(),
+        )),
+        Ok(Health::Corrupt(_))
+        | Err(StateError::NewerVersion { .. } | StateError::TooLarge { .. }) => Ok(()),
         Err(error) => Err(error),
     }
 }

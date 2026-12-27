@@ -1042,6 +1042,160 @@ fn a_phase_one_conflict_names_both_files_and_start_empty_clears_it() {
 }
 
 #[test]
+fn a_restored_workspace_stops_phase_one_before_any_more_moves() {
+    for reset in [false, true] {
+        let dir = Dir::new("restored-during-phase-one");
+        fs::create_dir_all(&dir.0).unwrap();
+        write_record(&dir, 1, &[]);
+        fs::write(dir.db(), garbage()).unwrap();
+        let target = dir.0.join(format!("state.db.broken-{STAMP}"));
+        fs::write(&target, b"conflicting older archive").unwrap();
+        assert!(matches!(open_err(&dir), StateError::Quarantine(_)));
+
+        let restored = Dir::new("restored-phase-one-source");
+        seeded(&restored);
+        let opened = open(&restored);
+        futures_block(opened.store.put_setting("theme".into(), "dark".into())).unwrap();
+        drop(opened);
+        fs::copy(restored.db(), dir.db()).unwrap();
+        fs::remove_file(&target).unwrap();
+        let names = dir.names();
+        let bytes = fs::read(dir.db()).unwrap();
+        let record = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+        let error = if reset {
+            SqliteStateStore::start_empty(&dir.0, NOW).unwrap_err()
+        } else {
+            open_err(&dir)
+        };
+        assert!(
+            matches!(error, StateError::Unavailable(_)),
+            "reset={reset}: {error:?}"
+        );
+        assert_eq!(dir.names(), names);
+        assert_eq!(fs::read(dir.db()).unwrap(), bytes);
+        assert_eq!(fs::read(dir.0.join("state.db.quarantine")).unwrap(), record);
+
+        // The person restoring the database can retire the stale recovery
+        // record without having to recover another newly archived copy.
+        fs::remove_file(dir.0.join("state.db.quarantine")).unwrap();
+        let reopened = open(&dir);
+        assert_eq!(
+            futures_block(reopened.store.workspaces()).unwrap(),
+            [workspace("w1")]
+        );
+        assert_eq!(
+            futures_block(reopened.store.setting("theme".into())).unwrap(),
+            Some("dark".into())
+        );
+    }
+}
+
+#[test]
+fn an_interrupted_explicit_reset_rechecks_a_healthy_phase_one_source() {
+    let dir = Dir::new("healthy-reset-marker-interrupted");
+    seeded(&dir);
+    fs::write(dir.0.join("state.db.quarantine"), b"malformed record").unwrap();
+    let bytes = fs::read(dir.db()).unwrap();
+    fail_flush_number(2); // after archiving the malformed record, before any database move
+    let failure = SqliteStateStore::start_empty(&dir.0, NOW).unwrap_err();
+    clear_flush_hook();
+    assert!(matches!(failure, StateError::Unavailable(_)));
+    let names = dir.names();
+    assert!(matches!(open_err(&dir), StateError::Unavailable(_)));
+    assert!(matches!(
+        SqliteStateStore::start_empty(&dir.0, NOW),
+        Err(StateError::Unavailable(_))
+    ));
+    assert_eq!(dir.names(), names);
+    assert_eq!(fs::read(dir.db()).unwrap(), bytes);
+    assert!(!dir.0.join(format!("state.db.broken-{STAMP}")).exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_locked_wal_keeps_one_phase_one_record_and_a_readable_archive_pair() {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = Dir::new("locked-wal-reset-retry");
+    seeded(&dir);
+    let connection = Connection::open(dir.db()).unwrap();
+    connection
+        .execute_batch(
+            "PRAGMA journal_mode=WAL;
+         PRAGMA wal_autocheckpoint=0;
+         CREATE TABLE quarantine_payload (value TEXT NOT NULL);
+         PRAGMA user_version=999;
+         PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO quarantine_payload VALUES ('committed in WAL')",
+            [],
+        )
+        .unwrap();
+    let snapshots: Vec<_> = ["", "-wal", "-shm"]
+        .into_iter()
+        .map(|suffix| {
+            (
+                suffix,
+                fs::read(dir.0.join(format!("state.db{suffix}"))).unwrap(),
+            )
+        })
+        .collect();
+    drop(connection);
+    // Restore the crash image: closing SQLite normally checkpoints its WAL.
+    for (suffix, bytes) in &snapshots {
+        fs::write(dir.0.join(format!("state.db{suffix}")), bytes).unwrap();
+    }
+    let rows = |path| {
+        Connection::open(path)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM quarantine_payload", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    let plain = Dir::new("locked-wal-main-only");
+    fs::create_dir_all(&plain.0).unwrap();
+    fs::write(plain.db(), &snapshots[0].1).unwrap();
+    assert_eq!(rows(plain.db()), 0, "the committed row is only in the WAL");
+
+    let held = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(dir.0.join("state.db-wal"))
+        .unwrap();
+    let first = SqliteStateStore::start_empty(&dir.0, NOW).unwrap_err();
+    let record = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+    let second = SqliteStateStore::start_empty(&dir.0, NOW + 1).unwrap_err();
+    let retried_record = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+    let record_archived = aside(&dir, STAMP).exists();
+    drop(held);
+
+    let reopened = SqliteStateStore::open_at(&dir.0, NOW + 2).unwrap();
+    let files = reopened.notice.unwrap().files;
+    assert_eq!(
+        rows(dir.0.join(format!("state.db.broken-{STAMP}"))),
+        1,
+        "the archive pair reads its committed row without manual repair"
+    );
+    assert!(matches!(first, StateError::Unavailable(_)), "{first:?}");
+    assert!(matches!(second, StateError::Unavailable(_)), "{second:?}");
+    assert_eq!(retried_record, record);
+    assert!(!record_archived, "the original record is not archived");
+    assert!(
+        files.contains(&format!("state.db.broken-{STAMP}")),
+        "{files:?}"
+    );
+    assert!(
+        files.contains(&format!("state.db.broken-{STAMP}-wal")),
+        "{files:?}"
+    );
+}
+
+#[test]
 fn a_phase_two_record_over_a_corrupt_database_names_it_and_start_empty_clears_it() {
     let dir = Dir::new("phase-two-corrupt");
     fs::create_dir_all(&dir.0).unwrap();

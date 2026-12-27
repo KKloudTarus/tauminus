@@ -585,7 +585,7 @@ pub(super) fn finish_renames(dir: &Path, mut record: Record) -> Result<Record, S
             // A crash between the link and the removal: finish the move.
             fs::remove_file(&from).map_err(|e| {
                 tracing::warn!(path = %from.display(), error = %e, "cannot remove the old name");
-                StateError::Quarantine(format!("{} could not be moved", short_name(&from)))
+                StateError::Unavailable(format!("{} could not be moved", short_name(&from)))
             })?;
             continue;
         }
@@ -598,7 +598,7 @@ pub(super) fn finish_renames(dir: &Path, mut record: Record) -> Result<Record, S
                     short_name(&to)
                 ))
             } else {
-                StateError::Quarantine(format!("{} could not be moved", short_name(&from)))
+                StateError::Unavailable(format!("{} could not be moved", short_name(&from)))
             }
         })?;
     }
