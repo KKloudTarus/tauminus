@@ -332,9 +332,13 @@ pub(crate) async fn sftp_open(
     on_prompt: Channel<PromptRequest>,
     on_closed: Channel<()>,
 ) -> Result<SftpHandle, CommandError> {
+    let generation = grants.picker_generation();
     let login = crate::ssh::login(&hosts, &vault, &gate, &host).await?;
     let prompter = crate::ssh::prompter(&broker, on_prompt);
+    let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let connection_live = Arc::clone(&live);
     let notify = Box::new(move || {
+        connection_live.store(false, std::sync::atomic::Ordering::Release);
         let _ = on_closed.send(());
     });
     let id = files.open_observed(&login, prompter, Some(notify)).await?;
@@ -347,7 +351,7 @@ pub(crate) async fn sftp_open(
     };
     let id = u32::try_from(id)
         .map_err(|_| CommandError::new(ErrorCode::LimitReached, "too many sessions"))?;
-    grants.observe_benchmark(id, &login, &home);
+    grants.observe_benchmark_at(id, &login, &home, generation, live);
     Ok(SftpHandle { id, home })
 }
 
@@ -580,6 +584,7 @@ pub(crate) async fn transfer_existing_entries(
 ) -> Result<Vec<EntryView>, CommandError> {
     let grants = grants.plan(plan)?;
     let folder = checked(&folder)?;
+    grants.check_existing(id, folder, &names)?;
     if names.len() > 64 {
         return Err(invalid("Check at most 64 destination names at a time"));
     }
@@ -857,7 +862,7 @@ pub(crate) async fn transfer_sftp_file(
     operation: Option<u32>,
 ) -> Result<u32, CommandError> {
     let grants = grants.plan(plan)?;
-    grants.begin_enqueue(operation)?;
+    grants.begin_file(&spec, operation)?;
     let result = async {
         let path = checked(&spec.path)?;
         let into = checked(&spec.into)?;

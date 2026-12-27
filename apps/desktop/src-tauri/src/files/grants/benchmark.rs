@@ -14,7 +14,13 @@ use super::{TransferAccess, local_path, remote_path};
 
 pub(super) struct FixtureGrants {
     destination: Option<PathBuf>,
-    source: Mutex<Option<(u32, String)>>,
+    source: Mutex<Option<FixtureSession>>,
+}
+
+struct FixtureSession {
+    id: u32,
+    path: String,
+    live: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Default for FixtureGrants {
@@ -28,7 +34,16 @@ impl Default for FixtureGrants {
 }
 
 impl FixtureGrants {
-    fn for_profile(root: Option<&Path>) -> Self {
+    pub(super) fn session(&self) -> Option<u32> {
+        self.source
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|source| source.live.load(std::sync::atomic::Ordering::Acquire))
+            .map(|source| source.id)
+    }
+
+    pub(super) fn for_profile(root: Option<&Path>) -> Self {
         let destination = root
             .and_then(|root| crate::bench_profile_paths(root).ok())
             .and_then(|paths| paths.downloads)
@@ -39,7 +54,23 @@ impl FixtureGrants {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn observe(&self, id: u32, login: &Login, home: &str) {
+        self.observe_live(
+            id,
+            login,
+            home,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        );
+    }
+
+    pub(super) fn observe_live(
+        &self,
+        id: u32,
+        login: &Login,
+        home: &str,
+        live: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
         if self.destination.is_none()
             || login.host.as_str() != "mixed-sftp"
             || login.target.destination.host.as_str() != "127.0.0.1"
@@ -53,7 +84,11 @@ impl FixtureGrants {
         *self
             .source
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((id, source));
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(FixtureSession {
+            id,
+            path: source,
+            live,
+        });
     }
 
     pub(super) fn approves(
@@ -69,11 +104,14 @@ impl FixtureGrants {
             .source
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some((session, source)) = source.as_ref() else {
+        let Some(source) = source.as_ref() else {
             return false;
         };
+        if !source.live.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
         match (id, access) {
-            (Some(id), TransferAccess::Read) => id == *session && path == source,
+            (Some(id), TransferAccess::Read) => id == source.id && path == &source.path,
             (None, TransferAccess::Write) => self.destination.as_ref().is_some_and(|expected| {
                 local_path(path).is_ok_and(|selected| &selected == expected)
             }),
@@ -86,11 +124,7 @@ impl FixtureGrants {
             .source
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if id.is_none()
-            || source
-                .as_ref()
-                .is_some_and(|(session, _)| Some(*session) == id)
-        {
+        if id.is_none() || source.as_ref().is_some_and(|source| Some(source.id) == id) {
             *source = None;
         }
     }
