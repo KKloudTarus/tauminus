@@ -11,7 +11,7 @@
 
 use std::process::Command;
 
-use tauminus_domain::agent_journal::{HELPER_PROTOCOL, HELPER_VERSION};
+use tauminus_domain::agent_helper::{HELPER_PROTOCOL, HELPER_VERSION};
 
 const HELPER: &str = env!("CARGO_BIN_EXE_tauminus-guard");
 
@@ -28,7 +28,7 @@ fn version_prints_the_protocol() {
 
 #[test]
 fn unknown_arguments_exit_with_usage() {
-    for mode in ["brokr", "broker", "check", "codex"] {
+    for mode in ["brokr", "broker", "check", "codex", "status", "journal"] {
         let output = Command::new(HELPER).arg(mode).output().unwrap();
         assert_eq!(output.status.code(), Some(64), "{mode}");
         assert!(output.stdout.is_empty(), "{mode}");

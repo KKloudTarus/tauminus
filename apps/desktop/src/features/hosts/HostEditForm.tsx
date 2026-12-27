@@ -540,6 +540,7 @@ export function HostForm({
         </Field>
         <Field label="Notes">
           <textarea
+            spellCheck
             value={notes}
             onChange={(event) => setNotes(event.target.value)}
             rows={2}

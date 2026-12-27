@@ -44,6 +44,18 @@ test("launch never shows Start; the palette opens it and Escape returns to the t
   await expect(frame(page).tabs).toHaveCount(1);
 });
 
+test("names, paths and commands are not spell checked", async ({ page }) => {
+  await page.goto("/");
+  await frame(page).ready();
+  // On macOS a word in a field that is takes the first Escape for itself.
+  await palette(page).open();
+  await expect(page.locator("body")).toHaveAttribute("spellcheck", "false");
+  await expect(palette(page).input).not.toHaveAttribute("spellcheck", "true");
+  await page.keyboard.type("record");
+  await page.keyboard.press("Escape");
+  await expect(palette(page).input).toHaveCount(0);
+});
+
 test("the app menu opens Start, and Open terminal adds one local tab", async ({ page }) => {
   await page.goto("/");
   await frame(page).ready();

@@ -29,3 +29,12 @@ source = "npm @ampcode/cli"
 inventory = { outcome = "pass", detail = "confirmed by its npm entry point; version 0.0.1798171249-g3ab116 from the package metadata, source npm; the host check's own script, run on Linux without the desktop app (the_installed_agent_clis, 2026-12-25)" }
 presence = { outcome = "blocked", detail = "the passive observer has not been measured on this install yet (#1130)" }
 activity = { outcome = "blocked", detail = "no status report from start to Ctrl+C with no prompt sent in 20 s, which ended on its sign-in question" }
+
+[[run]]
+os = "macOS 27.2.1, Apple silicon"
+date = "2026-12-27"
+version = "0.0.1798286451-gb7ff14"
+source = "npm @ampcode/cli"
+inventory = { outcome = "pass", detail = "confirmed by its npm entry point; version 0.0.1798286451-gb7ff14 from the package metadata, source npm; the host check's own script, run on macOS without the desktop app (the_installed_agent_clis, 2026-12-27)" }
+presence = { outcome = "blocked", detail = "the macOS adapter names it in every start by its npm package, but its sign-in question (Would you like to log in to Amp?) turns on no terminal mode, so the passive observer showed no row: 10 of 10 typed starts got the badge, and none of 10 behind a 2.5 s sleep; a row needs its own screen, which was not reached without setting it up; no wrong row, and --help, --version and echo gave none; the observer lab (#1046), 2026-12-27, 5 starts each with builds and tests running on the machine, no prompt sent" }
+activity = { outcome = "blocked", detail = "not measured: no row, and no prompt sent" }

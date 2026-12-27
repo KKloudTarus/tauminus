@@ -11,7 +11,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use tauminus_app::guard_broker::MAX_HELPER_BYTES;
-use tauminus_domain::agent_journal::{HELPER_PROTOCOL, HELPER_VERSION};
+use tauminus_domain::agent_helper::{HELPER_PROTOCOL, HELPER_VERSION};
 
 /// Return the verified resource's absolute path for the local agent's PTY.
 pub async fn verified_bundled_helper(path: PathBuf, digest: &str) -> Option<String> {

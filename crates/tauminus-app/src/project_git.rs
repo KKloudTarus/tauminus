@@ -228,6 +228,7 @@ impl ProjectGit {
     /// Working files are then inspected under their own deadline; files left when it
     /// expires are counted in `skipped` and the partial status is still returned.
     pub async fn status(&self, scope: &ProjectScope) -> Result<GitStatus, String> {
+        crate::search_path::ready(&scope.host).await;
         let started = tokio::time::Instant::now();
         let (index, head, format, untracked, branch, file_mode) =
             tokio::time::timeout(TIMEOUT, self.metadata(scope))
@@ -565,6 +566,7 @@ impl ProjectGit {
         if lexical == scope.root {
             return Err("Choose a file.".into());
         }
+        crate::search_path::ready(&scope.host).await;
         tokio::time::timeout(TIMEOUT, async {
             self.supported(scope).await?;
             let pathspec = format!("./{path}");

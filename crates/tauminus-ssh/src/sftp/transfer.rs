@@ -1048,7 +1048,9 @@ pub(super) async fn upload_attempt(
     {
         return reject_changed_upload(sftp, job, &record).await;
     }
-    result
+    let (copied, warning) = result?;
+    attempt.warning = warning;
+    Ok(copied)
 }
 
 async fn reject_changed_upload(sftp: &Sftp, job: &Upload, record: &Path) -> Result<u64, SftpError> {
@@ -1079,7 +1081,7 @@ async fn upload_pinned(
     source: &PinnedUploadSource,
     (interactive, approval): (bool, Option<tauminus_app::FileVersion>),
     record: &Path,
-) -> Result<u64, SftpError> {
+) -> Result<(u64, Option<String>), SftpError> {
     let destination = UploadDestination {
         sftp,
         job,
@@ -1153,7 +1155,7 @@ async fn upload_pinned(
         return Err(SftpError::Cancelled);
     }
     if let Some(swap) = swap.filter(|_| interactive && approval.is_some()) {
-        relay::finish_upload(
+        let warning = relay::finish_upload(
             sftp,
             swap,
             approval,
@@ -1163,7 +1165,7 @@ async fn upload_pinned(
             upload_copy_metadata(local),
         )
         .await?;
-        return Ok(copied);
+        return Ok((copied, warning));
     }
     destination
         .publish(
@@ -1178,7 +1180,7 @@ async fn upload_pinned(
     let _ = tokio::fs::remove_file(record).await;
     let _ = tokio::fs::remove_file(&part_record).await;
     let _ = tokio::fs::remove_file(owner_path(record)).await;
-    Ok(copied)
+    Ok((copied, None))
 }
 
 fn upload_copy_metadata(local: &std::fs::Metadata) -> tauminus_app::ports::CopyMeta {

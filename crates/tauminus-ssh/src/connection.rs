@@ -43,6 +43,7 @@ const SFTP_CLOSE_GRACE: Duration = Duration::from_secs(2);
 const SFTP_RETRY_INITIAL: Duration = Duration::from_millis(25);
 const SFTP_RETRY_MAX: Duration = Duration::from_millis(250);
 const EXEC_TIMEOUT: &str = "remote command timed out";
+const EXEC_TOO_LONG: &str = "remote command output exceeded limit";
 
 struct CloseOnDrop {
     channel: Option<Channel<Msg>>,
@@ -71,9 +72,27 @@ impl Drop for CloseOnDrop {
     }
 }
 
+/// How long a remote command may take.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Patience {
+    /// From its start to its end.
+    Total(Duration),
+    /// Until its first output, and after each part of it. A command that works
+    /// for long says this line now and then. It is not kept, so it does not
+    /// count against the limit of the output.
+    Silence(Duration, &'static str),
+}
+
+impl Patience {
+    fn first(self) -> Instant {
+        let (Self::Total(time) | Self::Silence(time, _)) = self;
+        Instant::now() + time
+    }
+}
+
 async fn capture_exec<'a>(
     runtime: &tokio::runtime::Handle,
-    deadline: Instant,
+    (patience, deadline): (Patience, Instant),
     permit: OwnedSemaphorePermit,
     mut closed: watch::Receiver<bool>,
     max_bytes: usize,
@@ -107,19 +126,23 @@ async fn capture_exec<'a>(
         guard.finish(deadline).await;
         return Ok(None);
     };
-    let result = timeout_at(deadline, read_exec(guard.channel(), command, max_bytes)).await;
+    let mut deadline = deadline;
+    let result = read_exec(guard.channel(), command, max_bytes, patience, &mut deadline).await;
     guard.finish(deadline).await;
-    result.map_err(timed_out)?.map(Some)
+    result.map(Some)
 }
 
 async fn read_exec(
     channel: &mut Channel<Msg>,
     command: &str,
     max_bytes: usize,
+    patience: Patience,
+    deadline: &mut Instant,
 ) -> Result<ExecCapture, String> {
-    channel
-        .exec(true, command)
+    let timed_out = |_| EXEC_TIMEOUT.to_owned();
+    timeout_at(*deadline, channel.exec(true, command))
         .await
+        .map_err(timed_out)?
         .map_err(|error| error.to_string())?;
     let mut capture = ExecCapture {
         stdout: Vec::new(),
@@ -127,13 +150,34 @@ async fn read_exec(
         signaled: false,
     };
     let mut eof = false;
-    while let Some(message) = channel.wait().await {
+    // Where the last line of the output begins.
+    let mut line = 0;
+    while let Some(message) = timeout_at(*deadline, channel.wait())
+        .await
+        .map_err(timed_out)?
+    {
         match message {
             ChannelMsg::Data { data } => {
-                if data.len() > max_bytes - capture.stdout.len() {
-                    return Err("remote command output exceeded limit".into());
+                let mut works = None;
+                if let Patience::Silence(_, said) = patience {
+                    *deadline = patience.first();
+                    works = Some(said.as_bytes());
                 }
-                capture.stdout.extend_from_slice(&data);
+                for part in data.split_inclusive(|&byte| byte == b'\n') {
+                    capture.stdout.extend_from_slice(part);
+                    if part.ends_with(b"\n") {
+                        if works == Some(&capture.stdout[line..]) {
+                            capture.stdout.truncate(line);
+                        }
+                        line = capture.stdout.len();
+                    }
+                    // What may still become such a line does not count yet.
+                    let open = works.is_some_and(|said| said.starts_with(&capture.stdout[line..]));
+                    let counted = if open { line } else { capture.stdout.len() };
+                    if counted > max_bytes {
+                        return Err(EXEC_TOO_LONG.into());
+                    }
+                }
             }
             ChannelMsg::ExitStatus { exit_status } => capture.exit_status = Some(exit_status),
             ChannelMsg::ExitSignal { .. } => capture.signaled = true,
@@ -146,6 +190,9 @@ async fn read_exec(
         if eof && (capture.exit_status.is_some() || capture.signaled) {
             break;
         }
+    }
+    if capture.stdout.len() > max_bytes {
+        return Err(EXEC_TOO_LONG.into());
     }
     Ok(capture)
 }
@@ -301,7 +348,7 @@ impl Connection {
         timeout: Duration,
         max_bytes: usize,
     ) -> Result<ExecCapture, String> {
-        self.exec_capture_if(|| Some(command), timeout, max_bytes)
+        self.exec_capture_if(|| Some(command), Patience::Total(timeout), max_bytes)
             .await?
             .ok_or_else(|| "Command was cancelled before dispatch".to_owned())
     }
@@ -310,10 +357,10 @@ impl Connection {
     pub(crate) async fn exec_capture_if<'a>(
         &self,
         command: impl FnOnce() -> Option<&'a str>,
-        timeout: Duration,
+        patience: Patience,
         max_bytes: usize,
     ) -> Result<Option<ExecCapture>, String> {
-        let deadline = Instant::now() + timeout;
+        let deadline = patience.first();
         let permit = timeout_at(deadline, Arc::clone(&self.exec_opens).acquire_owned())
             .await
             .map_err(|_| EXEC_TIMEOUT.to_owned())?
@@ -327,7 +374,7 @@ impl Connection {
         let (interest, _caller) = oneshot::channel::<()>();
         capture_exec(
             &self.runtime,
-            deadline,
+            (patience, deadline),
             permit,
             self.closed_watch(),
             max_bytes,

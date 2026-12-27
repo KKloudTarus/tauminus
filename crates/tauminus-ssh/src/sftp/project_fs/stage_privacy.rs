@@ -322,7 +322,7 @@ pub(super) fn acl_probe_command(script_hex: &str, args: &[&str], python: bool) -
     format!(
         "sh -c 'PATH=/usr/bin:/bin; export PATH; {python}{SHELL_ACL_FALLBACK}' sh {} {}",
         script_hex,
-        args.join(" ")
+        words(args)
     )
 }
 
@@ -331,8 +331,18 @@ pub(crate) fn python_command(script_hex: &str, args: &[&str]) -> String {
     format!(
         r#"sh -c 'PATH=/usr/bin:/bin; export PATH; exec python3 -I -c "import sys;exec(bytes.fromhex(sys.argv.pop(1)))" "$@"' sh {} {}"#,
         script_hex,
-        args.join(" ")
+        words(args)
     )
+}
+
+/// The arguments as shell words. One without text is written `''`: as nothing
+/// at all the shell drops it, and the script gets one argument too few.
+fn words(args: &[&str]) -> String {
+    let words: Vec<_> = args
+        .iter()
+        .map(|arg| if arg.is_empty() { "''" } else { arg })
+        .collect();
+    words.join(" ")
 }
 
 pub(crate) fn framed_token<'a>(

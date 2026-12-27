@@ -556,7 +556,7 @@ fn agent_note() -> HeldNote {
 
 /// The passive observer looks at a kept shell as at any other (ADR 0051), also
 /// after the app started again.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn the_observer_can_look_at_a_kept_shell() {
     use tauminus_app::ports::{ForegroundRead, Unavailable};

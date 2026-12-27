@@ -2437,6 +2437,47 @@ plugin=org.kde.plasma.digitalclock
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// ADR 0054: the user's shell files can hang, and nobody ends them once the
+    /// app is gone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_login_shell_that_still_runs_ends_once_the_app_cleans_up_to_exit() {
+        use nix::{sys::signal::kill, unistd::Pid};
+        use std::os::unix::fs::PermissionsExt as _;
+        use tauri::test::{mock_builder, mock_context, noop_assets};
+
+        async fn until(what: &str, done: impl Fn() -> bool) {
+            let polls = async {
+                while !done() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            let ended = tokio::time::timeout(Duration::from_secs(60), polls).await;
+            assert!(ended.is_ok(), "{what}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (shell, pids) = (dir.path().join("shell"), dir.path().join("pids"));
+        let text = "#!/bin/sh\ncd \"${0%/*}\" || exit\nsleep 600 &\necho $$ $! > pids\nwait\n";
+        std::fs::write(&shell, text).unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let app = mock_builder().build(mock_context(noop_assets())).unwrap();
+        // Far longer than this test waits: nothing but the cleanup ends it.
+        let limits = [Duration::from_secs(3600); 2];
+        crate::hold_login_shell(app.handle(), tauminus_pty::read_path_of(shell, limits));
+        let read = || std::fs::read_to_string(&pids).unwrap_or_default();
+        until("the shell hangs", || read().ends_with('\n')).await;
+        app.cleanup_before_exit();
+        let runs = |pid: &str| kill(Pid::from_raw(pid.parse().unwrap()), None).is_ok();
+        let text = read();
+        let (shell, child) = text.trim().split_once(' ').unwrap();
+        // The app ends right after this, so it must be over by now.
+        assert!(!runs(shell), "the cleanup waits for the shell's end");
+        // This one goes to init, which reaps it soon.
+        until("what the shell started ends", || !runs(child)).await;
+    }
+
     #[test]
     fn a_lock_that_cannot_be_taken_refuses_the_launch_and_says_why() {
         use tauri::test::{mock_builder, mock_context, noop_assets};

@@ -1202,6 +1202,17 @@ describe("a terminal that shows a session already running", () => {
     });
     await view.getByRole("button", { name: "Reconnect host" }).click();
     expect(reconnect).toHaveBeenCalledOnce();
+    // Its session goes on: a new connection may still find it.
+    publish?.({
+      kind: "status",
+      connection: { kind: "connected" },
+      freshness: { kind: "neverRead" },
+      unconfirmed: null,
+    });
+    await expect
+      .element(bar.getByText("The host is connected; looking for the session.", { exact: false }))
+      .toBeVisible();
+    await expect.element(view.getByRole("button", { name: "Reconnect host" })).toBeVisible();
 
     sessions.events.onAway?.(false);
     await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
