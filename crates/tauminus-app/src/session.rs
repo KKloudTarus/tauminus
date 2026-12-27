@@ -1334,7 +1334,9 @@ impl SessionManager {
     /// Puts `tap` in the session's `kind` slot, or takes it off with
     /// `None`, returning the one it replaces; that one hears nothing more
     /// but is not ended, which is the caller's to do, except an outputs
-    /// tap, which is ended here. The other slots are left alone.
+    /// tap, which is ended here. The other slots are left alone. An agent's
+    /// tap hears the status changes pending now from the pump, between two
+    /// batches, so none comes before the bytes of a batch it hears.
     pub fn set_tap(
         &self,
         id: SessionId,
@@ -1347,20 +1349,12 @@ impl SessionManager {
             return Err(SessionError::NotFound(id));
         }
         let replaced = std::mem::replace(taps.slot(kind), tap);
-        let pending = if matches!(kind, TapKind::Agent) {
+        if matches!(kind, TapKind::Agent) {
             // After the tap is in place, under the lock, so what the pump
             // reads next is tapped from its first byte.
             control.agent_tap_set.notify_one();
-            taps.agent
-                .clone()
-                .filter(|_| control.status.records().has_pending())
-        } else {
-            None
-        };
-        drop(taps);
-        if let Some(agent) = pending {
-            agent.reported();
         }
+        drop(taps);
         // An outputs tap hears nothing more: it ends, so what it holds for
         // the session is let go.
         if let (TapKind::Outputs, Some(replaced)) = (kind, &replaced) {
@@ -1829,8 +1823,9 @@ impl Pump {
                     grace.as_mut().reset(Instant::now() + self.closing_wait());
                     Step::Continue
                 }
-                () = self.control.agent_tap_set.notified(), if self.awaiting_tap => {
+                () = self.control.agent_tap_set.notified() => {
                     self.awaiting_tap = false;
+                    self.report_pending();
                     Step::Continue
                 }
                 () = &mut tap_wait, if self.awaiting_tap => {
@@ -2056,8 +2051,16 @@ impl Pump {
 
     /// Paints the screen model alone, and then the view from it. What a held
     /// session showed before is not new output: nothing that reacts to
-    /// output, records it or counts it may see it.
+    /// output, records it or counts it may see it. The observer takes the
+    /// terminal's modes from it.
     fn repaint(&mut self, paint: Repaint) {
+        if matches!(paint, Repaint::End { .. }) {
+            // Output that came before the picture is older than its modes.
+            self.flush();
+        }
+        if let Some(observed) = &self.control.observed {
+            observed.repaint(&paint);
+        }
         match paint {
             Repaint::Start { fresh } => {
                 self.flush();
@@ -2107,6 +2110,21 @@ impl Pump {
     }
 
     /// The screen changed by other than the output so far.
+    /// An agent's tap was set: it hears the changes the records hold. Here,
+    /// between batches, they are all of batches the tap did not hear; taken
+    /// while a batch is tapped, its own changes would come before its bytes.
+    fn report_pending(&self) {
+        let agent = {
+            let taps = lock(&self.control.tap.0);
+            taps.agent
+                .clone()
+                .filter(|_| self.control.status.records().has_pending())
+        };
+        if let Some(agent) = agent {
+            agent.reported();
+        }
+    }
+
     fn redrawn(&self) {
         let mut recent = lock(&self.control.recent);
         recent.redrawn = Some(self.control.received.load(Ordering::Relaxed));
