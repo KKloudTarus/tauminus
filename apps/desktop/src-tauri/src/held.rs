@@ -595,19 +595,30 @@ fn installed_helper(
 
 /// Where `folder` really is, made first. A copy is pinned only where no
 /// link leads to it, so a junction above it, as when the profile was moved
-/// to another drive, is followed here. A folder on another machine has
-/// none.
+/// to another drive, is followed here. `folder` itself must be no link: the
+/// copies, and what is cleaned up beside them, would be somewhere else. A
+/// folder on another machine has none.
 #[cfg(windows)]
 fn real_folder(folder: &Path) -> Option<PathBuf> {
+    use std::os::windows::fs::MetadataExt as _;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     std::fs::create_dir_all(folder).ok()?;
-    let real = std::fs::canonicalize(folder).ok()?;
+    let itself = std::fs::symlink_metadata(folder).ok()?;
+    if !itself.is_dir() || itself.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return None;
+    }
+    let real = std::fs::canonicalize(folder.parent()?)
+        .ok()?
+        .join(folder.file_name()?);
     let text = real.to_str()?.strip_prefix(r"\\?\")?;
     let drive = text.as_bytes();
     (drive.get(1) == Some(&b':') && drive.get(2) == Some(&b'\\')).then(|| PathBuf::from(text))
 }
 
 /// Removes the copies of other builds of the helper below `folder`. One that
-/// a holder still runs from is in use, and stays until it is not.
+/// a holder still runs from is in use, and stays until it is not. Only what
+/// [`installed_helper`] writes goes: a folder with anything else in it, or
+/// that is a link, stays as it is.
 #[cfg(windows)]
 fn forget_other_builds(folder: &Path, own: &str) {
     let Ok(entries) = std::fs::read_dir(folder) else {
@@ -617,10 +628,29 @@ fn forget_other_builds(folder: &Path, own: &str) {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         let build = name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit());
+        // A link is neither a folder nor a file here: it is not followed.
         if build && name != own && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            let _ = std::fs::remove_dir_all(entry.path());
+            forget_build(&entry.path());
         }
     }
+}
+
+/// Removes the copy in `build` and a partial one, then the folder if that
+/// left it empty.
+#[cfg(windows)]
+fn forget_build(build: &Path) {
+    let Ok(entries) = std::fs::read_dir(build) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let ours = name == "tauminus-guard.exe" || name.starts_with(".tmp");
+        if ours && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let _ = std::fs::remove_dir(build);
 }
 
 /// Tests start no process that outlives them, and leave the keychain alone.
@@ -944,6 +974,33 @@ mod windows_tests {
         assert_eq!(std::fs::read(&copy).unwrap(), b"a helper");
     }
 
+    /// A junction at the folder itself: nothing is pinned, and what is where
+    /// it leads stays, also a folder named like a build.
+    #[test]
+    fn a_junction_at_the_folder_is_refused_and_what_it_leads_to_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("tauminus-guard.exe");
+        std::fs::write(&source, b"a helper").unwrap();
+        let digest = tauminus_app::ports::sha256_hex(b"a helper");
+        let elsewhere = root.path().join("elsewhere");
+        let fixture = elsewhere.join("0123456789abcdef").join("fixture.txt");
+        std::fs::create_dir_all(fixture.parent().unwrap()).unwrap();
+        std::fs::write(&fixture, b"kept").unwrap();
+        let link = root.path().join("holder");
+        let made = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&elsewhere)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let pinned = std::sync::Mutex::new(None);
+        assert_eq!(installed_helper(&source, &digest, &link, &pinned), None);
+        assert_eq!(std::fs::read(&fixture).unwrap(), b"kept");
+        assert!(!elsewhere.join(&digest[..16]).exists());
+    }
+
     #[test]
     fn the_helper_runs_from_a_pinned_copy_of_its_own_build() {
         let root = tempfile::tempdir().unwrap();
@@ -1001,12 +1058,18 @@ mod windows_tests {
                 .unwrap()
         };
         std::fs::write(folder.join("key"), b"kept").unwrap();
+        // A folder named like a build, with something else in it.
+        let foreign = folder.join("00000000000000aa");
+        std::fs::create_dir_all(&foreign).unwrap();
+        std::fs::write(foreign.join("tauminus-guard.exe"), b"old").unwrap();
+        std::fs::write(foreign.join("notes.txt"), b"kept").unwrap();
         let pinned = std::sync::Mutex::new(None);
         assert_eq!(
             installed_helper(&source, &digest, &folder, &pinned),
             Some(copy.clone())
         );
         assert!(!older.exists() && running.exists() && folder.join("key").exists());
+        assert!(foreign.join("notes.txt").exists());
         drop((in_use, pinned));
         // Nothing is made from a bundle that is not the build's.
         let other = std::sync::Mutex::new(None);
