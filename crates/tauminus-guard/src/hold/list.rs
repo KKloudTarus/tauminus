@@ -15,7 +15,7 @@ use serde::Serialize;
 use tauminus_domain::hold::{Decoder, Frame, HeldId, Hello, Nonce, SessionState, VERSIONS};
 
 use super::place::{self, Files, Known, Record};
-use crate::sys;
+use crate::sys::{self, Lock};
 
 /// How long a holder may take to answer. It never blocks, so a slower one is
 /// stopped or the machine is overloaded.
@@ -24,6 +24,8 @@ const ANSWER: Duration = Duration::from_secs(1);
 const OLD: u64 = 30 * 24 * 60 * 60 * 1000;
 /// Short lists include older records up to this size.
 const MOST: usize = 512;
+/// How long forgetting a session waits for a list that has its lock.
+const MOMENT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -102,40 +104,52 @@ fn entry(files: &Files, id: HeldId, boot: &str, until: Instant) -> Option<Entry>
             .is_some_and(|record| !place::same_boot(&record.boot, boot)),
         record,
     };
-    let unreachable = || Some(made(State::Unreachable, files.known().record()));
-    let lock = if files.lock().exists() {
-        match files.try_lock() {
-            Ok(Some(lock)) => Some(lock),
-            Ok(None) => return Some(made(answer(files, id, until), files.known().record())),
-            Err(_) => return unreachable(),
+    let mut lock = None;
+    if files.lock().exists() {
+        let mut state = State::Unreachable;
+        let _ = within(until.saturating_duration_since(Instant::now()), || {
+            lock = files.try_lock()?;
+            // Nobody answers either while another list looks at a dead
+            // holder. That one has the lock only for a moment.
+            if lock.is_none() {
+                state = answer(files, id, until);
+            }
+            Ok(lock.is_some() || state != State::Unreachable)
+        });
+        if lock.is_none() {
+            return Some(made(state, files.known().record()));
         }
-    } else {
-        None
-    };
+    }
     // Its lock file may have been removed while it runs.
     if files.listens() {
         return Some(made(answer(files, id, until), files.known().record()));
     }
+    let mut known = files.known();
+    let now = place::now_ms();
     if let Some(lock) = lock {
-        files.remove(lock, true);
+        let mut noted = true;
+        if let Known::Record(record) = &mut known
+            && record.exit.is_none()
+            && record.lost.is_none()
+        {
+            record.lost = Some(now);
+            // Only under the lock: a session that is forgotten in between
+            // would be back.
+            noted = files.note_record(record).is_ok();
+        }
+        // The next list tries again while the lock file is there.
+        if noted {
+            files.remove(lock, true);
+        }
     }
-    let mut record = match files.known() {
+    let record = match known {
         // Its program never ran.
         Known::Nothing => return None,
         Known::Broken => return Some(made(State::Lost, None)),
         Known::Record(record) => *record,
     };
-    let now = place::now_ms();
-    let known = match (record.exit, record.lost) {
-        (Some(exit), _) => exit.at,
-        (None, Some(lost)) => lost,
-        (None, None) => {
-            record.lost = Some(now);
-            // Tried again by the next list.
-            let _ = files.write_record(&record);
-            now
-        }
-    };
+    let known = record.exit.map_or(record.lost, |exit| Some(exit.at));
+    let known = known.unwrap_or(now);
     if now.saturating_sub(known) > OLD {
         let _ = forget(files);
         return None;
@@ -196,10 +210,21 @@ fn zombie(pid: Pid) -> bool {
         })
 }
 
+/// The lock of a holder that is gone, `None` when one lives. A list has it for
+/// a moment while it looks, which is waited for up to `time`.
+fn lock_of_dead(files: &Files, time: Duration) -> io::Result<Option<Lock>> {
+    let mut lock = None;
+    within(time, || {
+        lock = files.try_lock()?;
+        Ok(lock.is_some() || files.listens())
+    })?;
+    Ok(lock)
+}
+
 /// Removes what a dead holder left.
 fn forget(files: &Files) -> io::Result<()> {
     let busy = || io::Error::new(io::ErrorKind::ResourceBusy, "this session still runs");
-    let lock = files.try_lock()?.ok_or_else(busy)?;
+    let lock = lock_of_dead(files, MOMENT)?.ok_or_else(busy)?;
     if files.listens() {
         return Err(busy());
     }
@@ -365,7 +390,7 @@ fn end_left(files: &Files) -> io::Result<()> {
 }
 
 /// Whether `done` became true in `time`.
-fn within(time: Duration, done: impl Fn() -> io::Result<bool>) -> io::Result<bool> {
+fn within(time: Duration, mut done: impl FnMut() -> io::Result<bool>) -> io::Result<bool> {
     let until = Instant::now() + time;
     loop {
         if done()? {
@@ -410,5 +435,91 @@ fn pump(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+    use crate::testdir::TestDir;
+
+    /// What a holder that was killed left of `id`.
+    fn dead(folder: &Path, id: HeldId) -> Files {
+        let files = Files::new(folder, id);
+        let record = Record {
+            holder: 7,
+            pid: None,
+            holder_start: None,
+            pid_start: None,
+            started: 1,
+            boot: place::boot(),
+            version: "1".into(),
+            full_access: false,
+            exit: None,
+            stopped: false,
+            fault: None,
+            lost: None,
+        };
+        files.note_record(&record).unwrap();
+        drop(files.try_lock().unwrap());
+        files
+    }
+
+    /// Longer than any machine needs.
+    const LONG: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn a_list_that_looks_does_not_make_a_dead_session_a_living_one() {
+        let dir = TestDir::new();
+        let folder = dir.path().join("hold");
+        sys::create_private_dir(&folder).unwrap();
+        let id = HeldId::from_bytes([1; 16]);
+        let files = dead(&folder, id);
+        let lock = files.try_lock().unwrap().unwrap();
+        let (boot, until) = (place::boot(), Instant::now() + LONG);
+        let (listed, taken) = std::thread::scope(|scope| {
+            let lists = scope.spawn(|| entry(&files, id, &boot, until).unwrap().state);
+            let forgets = scope.spawn(|| lock_of_dead(&files, LONG).unwrap().is_some());
+            #[expect(clippy::disallowed_methods, reason = "no async runtime in the helper")]
+            std::thread::sleep(Duration::from_millis(100));
+            drop(lock);
+            (lists.join().unwrap(), forgets.join().unwrap())
+        });
+        assert_eq!((listed, taken), (State::Lost, true));
+    }
+
+    #[test]
+    fn a_session_forgotten_right_after_a_list_looked_does_not_come_back() {
+        struct Over<'a>(&'a AtomicBool);
+        impl Drop for Over<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let dir = TestDir::new();
+        let folder = dir.path().join("hold");
+        sys::create_private_dir(&folder).unwrap();
+        let over = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !over.load(Ordering::Relaxed) {
+                    entries(&folder).unwrap();
+                }
+            });
+            let _over = Over(&over);
+            for n in 0..=255 {
+                let id = HeldId::from_bytes([n; 16]);
+                let files = dead(&folder, id);
+                // The list removes the lock file when it lets go.
+                let until = Instant::now() + LONG;
+                while files.lock().exists() {
+                    assert!(Instant::now() < until, "the list looks");
+                }
+                drop_record(&folder, id).unwrap();
+            }
+        });
+        assert_eq!(entries(&folder).unwrap().0.len(), 0);
     }
 }
