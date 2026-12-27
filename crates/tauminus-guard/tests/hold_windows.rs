@@ -748,8 +748,12 @@ fn a_batch_file_gets_its_arguments_as_they_are() {
 
     // A bare name found on the `PATH` by `PATHEXT` is a batch file too, and
     // a variable's name in an argument stays a name.
-    let bin = place.root.join("bin");
+    // The script for other shells beside it, as npm writes, is not what
+    // runs, and an empty extension in an earlier folder ends nothing.
+    let (first, bin) = (place.root.join("first"), place.root.join("bin"));
+    std::fs::create_dir(&first).unwrap();
     std::fs::create_dir(&bin).unwrap();
+    std::fs::write(bin.join("sample"), "#!/bin/sh\necho wrong\n").unwrap();
     std::fs::write(
         bin.join("sample.cmd"),
         "@echo off\r\n>\"%~dp0seen.txt\" echo [%*]\r\n",
@@ -757,11 +761,18 @@ fn a_batch_file_gets_its_arguments_as_they_are() {
     .unwrap();
     let mut launch = place.launch(&["sample", "%TAUMINUS_SAMPLE%", BATCH_ARGS[2]]);
     let system = std::env::var("SystemRoot").unwrap();
-    let path = format!(r"{};{system}\System32", bin.to_str().unwrap());
+    let path = format!(
+        r"{};{};{system}\System32",
+        first.to_str().unwrap(),
+        bin.to_str().unwrap()
+    );
+    launch.env.retain(|(name, _)| {
+        !name.eq_ignore_ascii_case(b"PATH") && !name.eq_ignore_ascii_case(b"PATHEXT")
+    });
+    launch.env.push((b"PATH".to_vec(), path.into_bytes()));
     launch
         .env
-        .retain(|(name, _)| !name.eq_ignore_ascii_case(b"PATH"));
-    launch.env.push((b"PATH".to_vec(), path.into_bytes()));
+        .push((b"PATHEXT".to_vec(), b".COM;.EXE;.CMD;".to_vec()));
     launch
         .env
         .push((b"TAUMINUS_SAMPLE".to_vec(), b"blue".to_vec()));

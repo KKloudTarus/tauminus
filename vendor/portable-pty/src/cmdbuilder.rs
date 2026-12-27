@@ -610,9 +610,15 @@ impl CommandBuilder {
                 // user specified path, so this is potentially wrong.
                 for ext in std::env::split_paths(&extensions) {
                     // PATHEXT includes the leading `.`, but `with_extension`
-                    // doesn't want that
-                    let ext = ext.to_str().expect("PATHEXT entries must be utf8");
-                    let path = path.join(&exe).with_extension(&ext[1..]);
+                    // doesn't want that. An empty or broken entry is skipped.
+                    let Some(ext) = ext
+                        .to_str()
+                        .and_then(|ext| ext.strip_prefix('.'))
+                        .filter(|ext| !ext.is_empty())
+                    else {
+                        continue;
+                    };
+                    let path = path.join(&exe).with_extension(ext);
                     if path.exists() {
                         return path.into_os_string();
                     }

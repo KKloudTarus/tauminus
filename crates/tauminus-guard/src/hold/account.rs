@@ -180,39 +180,15 @@ pub(super) fn ready(
     Some(Ready { argv, cwd, env })
 }
 
-/// The file `name` starts, as a shell would find it: a path from `cwd`, or a
-/// name in a folder of `path`, which is also from `cwd` when it is relative. A name without an extension gets one of
-/// `extensions`, as a script without one beside its `.cmd` is not what runs.
-/// `name` itself when there is none, which then fails to start.
+/// The file `name` starts, as the app's own terminal finds it: see
+/// [`tauminus_domain::windows_command::find_program`]. `name` itself when
+/// there is none, which then fails to start.
 #[cfg(windows)]
 fn find_program(name: &str, path: Option<&str>, extensions: Option<&str>, cwd: &str) -> String {
-    use std::path::Path;
-    let extensions = extensions.unwrap_or(".COM;.EXE;.BAT;.CMD");
-    let bare = Path::new(name).extension().is_none();
-    let found = |base: &Path| -> Option<String> {
-        let mut tries = if bare {
-            Vec::new()
-        } else {
-            vec![base.to_path_buf()]
-        };
-        for extension in extensions.split(';').filter(|e| e.starts_with('.')) {
-            let mut with = base.as_os_str().to_owned();
-            with.push(extension);
-            tries.push(with.into());
-        }
-        tries
-            .into_iter()
-            .find(|file| file.is_file())
-            .and_then(|file| file.into_os_string().into_string().ok())
-    };
-    if name.contains(['\\', '/', ':']) {
-        return found(&Path::new(cwd).join(name)).unwrap_or_else(|| name.to_owned());
-    }
-    // As Windows reads it: a folder may be quoted, with `;` in it.
-    std::env::split_paths(path.unwrap_or_default())
-        .filter(|folder| !folder.as_os_str().is_empty())
-        .find_map(|folder| found(&Path::new(cwd).join(folder).join(name)))
-        .unwrap_or_else(|| name.to_owned())
+    tauminus_domain::windows_command::find_program(name, path, extensions, cwd, |file| {
+        std::path::Path::new(file).is_file()
+    })
+    .unwrap_or_else(|| name.to_owned())
 }
 
 #[cfg(all(test, unix))]

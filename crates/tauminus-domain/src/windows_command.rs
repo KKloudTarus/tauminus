@@ -167,9 +167,136 @@ fn batch_word(line: &mut String, word: &str, always_quote: bool) {
     }
 }
 
+/// The file `name` starts, as cmd.exe finds it, where `is_file` says which
+/// files there are. Windows paths are text here, read the same on every
+/// system.
+///
+/// A name with a folder in it is from `cwd`; another is looked for in each
+/// folder of `path`, which is also from `cwd` when it is relative. A name
+/// with no extension gets one of `extensions` and is never the file without
+/// one, as a script beside its `.cmd`, like the ones npm writes, is not what
+/// runs. An entry of `extensions` that is not a `.` and a name is skipped.
+/// `None` when nothing is found.
+pub fn find_program(
+    name: &str,
+    path: Option<&str>,
+    extensions: Option<&str>,
+    cwd: &str,
+    is_file: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let extensions: Vec<&str> = extensions
+        .unwrap_or(".COM;.EXE;.BAT;.CMD")
+        .split(';')
+        .map(str::trim)
+        .filter(|extension| {
+            extension.strip_prefix('.').is_some_and(|rest| {
+                !rest.is_empty() && !rest.contains(['.', '\\', '/', ':', ' ', '"'])
+            })
+        })
+        .collect();
+    let bare = !has_extension(name);
+    let found = |base: String| {
+        let own = (!bare).then(|| base.clone());
+        own.into_iter()
+            .chain(
+                extensions
+                    .iter()
+                    .map(|extension| format!("{base}{extension}")),
+            )
+            .find(|file| is_file(file))
+    };
+    if name.contains(['\\', '/', ':']) {
+        return found(join(cwd, name));
+    }
+    path_folders(path.unwrap_or_default())
+        .into_iter()
+        .find_map(|folder| found(join(&join(cwd, &folder), name)))
+}
+
+/// The folders of a `PATH` as Windows reads it: split at each `;` outside
+/// quotes, the quotes taken out, and none that is empty.
+pub fn path_folders(path: &str) -> Vec<String> {
+    let mut folders = vec![String::new()];
+    let mut quoted = false;
+    for c in path.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            ';' if !quoted => folders.push(String::new()),
+            c => folders.last_mut().map_or((), |folder| folder.push(c)),
+        }
+    }
+    folders.retain(|folder| !folder.is_empty());
+    folders
+}
+
+/// Whether the last name in `path` has an extension, as Windows reads it:
+/// `x.cmd\.` is `x.cmd`, and `.profile` has none.
+fn has_extension(path: &str) -> bool {
+    let path = path.trim_end_matches(['.', ' ', '\\', '/']);
+    let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    name.rfind('.').is_some_and(|dot| dot > 0)
+}
+
+/// `name` from `folder`: itself when it is a whole path or from the root.
+fn join(folder: &str, name: &str) -> String {
+    let whole = name.starts_with(['\\', '/']) || name.as_bytes().get(1) == Some(&b':');
+    if whole || folder.is_empty() {
+        name.to_owned()
+    } else if folder.ends_with(['\\', '/']) {
+        format!("{folder}{name}")
+    } else {
+        format!("{folder}\\{name}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_is_found_as_cmd_finds_it() {
+        let files = [
+            r"C:\one\tool",
+            r"C:\two\tool",
+            r"C:\two\tool.cmd",
+            r"C:\two\other.exe",
+            r"C:\home\bin\mine.bat",
+            r"C:\a;b\quoted.exe",
+        ];
+        let is_file = |file: &str| files.iter().any(|known| known.eq_ignore_ascii_case(file));
+        // Windows reads names in any case.
+        let same = |found: Option<String>, wanted: &str| {
+            assert!(
+                found
+                    .as_deref()
+                    .is_some_and(|found| found.eq_ignore_ascii_case(wanted)),
+                "{found:?} for {wanted}"
+            );
+        };
+        let find = |name: &str, extensions: Option<&str>| {
+            find_program(
+                name,
+                Some(r#"C:\one;;C:\two\;bin;"C:\a;b""#),
+                extensions,
+                r"C:\home",
+                is_file,
+            )
+        };
+        // An empty or broken extension is skipped, and a script without one
+        // is passed over for the `.cmd` in a later folder.
+        for extensions in [Some(".EXE;.CMD;"), Some(";.;CMD;.EXE;.CMD"), None] {
+            same(find("tool", extensions), r"C:\two\tool.cmd");
+        }
+        same(find("tool.cmd", None), r"C:\two\tool.cmd");
+        same(find("other", None), r"C:\two\other.exe");
+        // A relative folder is from the launch's own.
+        same(find("mine", None), r"C:\home\bin\mine.bat");
+        same(find("quoted", None), r"C:\a;b\quoted.exe");
+        same(find(r"bin\mine", None), r"C:\home\bin\mine.bat");
+        same(find(r"C:\two\tool", None), r"C:\two\tool.cmd");
+        assert_eq!(find("missing", None), None);
+        assert_eq!(path_folders(r#";"a;b";;c"#), ["a;b", "c"]);
+    }
 
     #[test]
     fn cmd_is_known_by_its_name_however_it_is_spelled() {

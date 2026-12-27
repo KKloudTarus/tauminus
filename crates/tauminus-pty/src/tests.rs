@@ -1168,6 +1168,38 @@ mod windows {
         assert_eq!(drain.join().unwrap(), b"tailend");
     }
 
+    /// A held launch is checked for what starts as this terminal finds it:
+    /// the `.cmd` in the second folder, through cmd.exe, past an empty
+    /// extension and a script beside it for other shells.
+    #[test]
+    fn a_held_launch_finds_the_program_as_this_terminal_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, bin) = (dir.path().join("first"), dir.path().join("bin"));
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(bin.join("tool"), "#!/bin/sh\n").unwrap();
+        std::fs::write(bin.join("tool.cmd"), "@echo off\r\n").unwrap();
+        let path = format!("{};{}", first.display(), bin.display());
+        let mut command = CommandBuilder::new("tool");
+        command.env("PATH", &path);
+        command.env("PATHEXT", ".EXE;.CMD;");
+        command.cwd(dir.path());
+        let starts = starts_as(&command).unwrap();
+        assert!(
+            tauminus_domain::windows_command::is_cmd(&starts.to_string_lossy()),
+            "{starts:?}"
+        );
+        // An executable is itself.
+        std::fs::copy(std::env::current_exe().unwrap(), bin.join("tool.exe")).unwrap();
+        let starts = starts_as(&command).unwrap();
+        assert!(
+            starts
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&bin.join("tool.exe").to_string_lossy()),
+            "{starts:?}"
+        );
+    }
+
     #[test]
     fn cmd_refuses_a_unc_working_directory_for_explicit_and_default_shells() {
         let refused = |command: &mut CommandBuilder| {
@@ -1281,22 +1313,31 @@ mod windows {
         }
 
         // A bare name found on the `PATH` by `PATHEXT` is a batch file too,
-        // and a variable's name in an argument stays a name.
-        let bin = dir.path().join("bin");
+        // and a variable's name in an argument stays a name. The script for
+        // other shells beside it, as npm writes, is not what runs, and an
+        // empty extension in an earlier folder ends nothing.
+        let (first, bin) = (dir.path().join("first"), dir.path().join("bin"));
+        std::fs::create_dir(&first).unwrap();
         std::fs::create_dir(&bin).unwrap();
         std::fs::write(
             bin.join("sample.cmd"),
             "@echo off\r\n>\"%~dp0seen.txt\" echo [%*]\r\n",
         )
         .unwrap();
+        std::fs::write(bin.join("sample"), "#!/bin/sh\necho wrong\n").unwrap();
         let mut spec = shell("sample", &["%TAUMINUS_SAMPLE%", ARGS[2]]);
         spec.cwd = Some(dir.path().to_owned());
         let system = std::env::var("SystemRoot").unwrap();
         spec.env = vec![
             (
                 "PATH".into(),
-                format!(r"{};{system}\System32", bin.to_str().unwrap()),
+                format!(
+                    r"{};{};{system}\System32",
+                    first.to_str().unwrap(),
+                    bin.to_str().unwrap()
+                ),
             ),
+            ("PATHEXT".into(), ".COM;.EXE;.CMD;".into()),
             ("TAUMINUS_SAMPLE".into(), "blue".into()),
         ];
         let mut handle = NativePtyLauncher

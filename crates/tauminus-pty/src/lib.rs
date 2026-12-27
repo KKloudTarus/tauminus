@@ -587,7 +587,7 @@ pub(crate) fn starts_as(command: &CommandBuilder) -> Option<std::path::PathBuf> 
     if command.is_default_prog() {
         return None;
     }
-    let program = command.resolved_program();
+    let program = resolved(command);
     let named = Path::new(&program)
         .is_absolute()
         .then(|| std::path::absolute(&program).ok())
@@ -597,6 +597,29 @@ pub(crate) fn starts_as(command: &CommandBuilder) -> Option<std::path::PathBuf> 
         return Some(system_cmd().unwrap_or_else(|_| "cmd.exe".into()));
     }
     Some(named)
+}
+
+/// The program `command` names, found as the holder finds it, so a held
+/// terminal starts what this one would: see
+/// [`tauminus_domain::windows_command::find_program`]. The name itself when
+/// nothing is found, which then fails to start.
+#[cfg(windows)]
+fn resolved(command: &CommandBuilder) -> std::ffi::OsString {
+    use std::ffi::OsStr;
+    let name = &command.get_argv()[0];
+    let cwd = held::start_folder(command).and_then(|folder| folder.into_string().ok());
+    let (Some(text), Some(cwd)) = (name.to_str(), cwd) else {
+        return name.clone();
+    };
+    let env = |key: &str| command.get_env(key).and_then(OsStr::to_str);
+    tauminus_domain::windows_command::find_program(
+        text,
+        env("PATH"),
+        env("PATHEXT"),
+        &cwd,
+        |file| std::path::Path::new(file).is_file(),
+    )
+    .map_or_else(|| name.clone(), Into::into)
 }
 
 /// Even when `CreateProcessW` accepts a UNC cwd, cmd.exe silently changes to
@@ -651,7 +674,7 @@ fn quote_for_batch(
     if command.is_default_prog() {
         return Ok(None);
     }
-    let program = command.resolved_program();
+    let program = resolved(command);
     // As Windows reads it: `x.cmd\.` and `x.cmd .` are `x.cmd`.
     let full = Path::new(&program)
         .is_absolute()

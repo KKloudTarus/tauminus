@@ -464,7 +464,7 @@ fn argv_of(command: &CommandBuilder, shell: &LocalShell) -> Result<Program, Unhe
 /// The folder the app's own terminal would start `command` in: its own, the
 /// user's, or the app's.
 #[cfg(windows)]
-fn start_folder(command: &CommandBuilder) -> Option<std::ffi::OsString> {
+pub(crate) fn start_folder(command: &CommandBuilder) -> Option<std::ffi::OsString> {
     let home = command
         .get_env("USERPROFILE")
         .filter(|home| Path::new(home).is_dir());
