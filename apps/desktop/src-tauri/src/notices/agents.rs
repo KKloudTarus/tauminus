@@ -1467,6 +1467,45 @@ pub(crate) mod tests {
         });
     }
 
+    #[test]
+    fn a_report_made_during_a_screen_gap_is_delivered_once_after_the_redraw() {
+        let (mut desk, runtime) = desk("notice-managed-gap-report");
+        let cases = [
+            (
+                StatusState::Blocked(Some(InputKind::Permission)),
+                Notice::NeedsInput,
+            ),
+            (StatusState::Error, Notice::Failed),
+            (StatusState::Done, Notice::Completed),
+        ]
+        .map(|(end, kind)| (end, kind, quiet_agent(&desk)));
+        runtime.block_on(async {
+            for (end, kind, agent) in &cases {
+                let sessions = Arc::clone(&desk.app.state::<AgentsState>().sessions);
+                let screen = |signal| sessions.pane(agent.session, &signal).unwrap();
+                desk.say(agent, 1, StatusState::Working);
+                desk.pump().await;
+                screen(PaneSignal::Gap);
+                desk.say(agent, 2, *end);
+                assert_eq!(desk.after(2_000).await, [], "{end:?} while stale");
+                screen(PaneSignal::Redrawn);
+                if *kind == Notice::Completed {
+                    assert_eq!(desk.after(1_499).await, [], "{end:?} waits");
+                }
+                assert_eq!(
+                    desk.after(2).await,
+                    [(agent_target(agent), *kind)],
+                    "{end:?}"
+                );
+                desk.pump().await;
+                screen(PaneSignal::Gap);
+                desk.pump().await;
+                screen(PaneSignal::Redrawn);
+                assert_eq!(desk.after(10_000).await, [], "{end:?} redrawn again");
+            }
+        });
+    }
+
     /// Looking within the hold drops a Done: by the mark of its serial, or by
     /// selecting its pane.
     #[test]
