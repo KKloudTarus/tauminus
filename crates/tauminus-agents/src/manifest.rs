@@ -21,7 +21,7 @@
 //! priority = 30
 //! region = "bottom_non_empty_lines(8)"
 //! contains = ["do you want to proceed?"]
-//! line_regex = ['^\s*1\. Yes']
+//! line_regex = ['^\s*❯\s*1\. Yes']
 //! not = [{ contains = ["? for shortcuts"] }]
 //! ```
 //!
@@ -359,6 +359,12 @@ impl Manifest {
                 Some(region) => Region::parse(region.get_ref())
                     .ok_or_else(|| at(region.span(), Problem::Region(region.get_ref().clone())))?,
             };
+            if matches!(region, Region::TopNonEmptyLines(_))
+                && let Some(engine) = &file.min_engine_version
+                && *engine.get_ref() < 3
+            {
+                return Err(at(engine.span(), Problem::TopLinesEngine));
+            }
             let report = report(&spec)
                 .map_err(|(span, problem)| at(span.unwrap_or_else(|| spec.id.span()), problem))?;
             let gate = GateSpec {
@@ -440,6 +446,8 @@ pub enum Problem {
     TooManyRules,
     #[error("unknown region `{0}`")]
     Region(String),
+    #[error("top_non_empty_lines needs min_engine_version of at least 3 when declared")]
+    TopLinesEngine,
     #[error("kind must be `permission`, `question` or `sign-in`, not `{0}`")]
     Kind(String),
     #[error("kind only applies to `blocked`")]

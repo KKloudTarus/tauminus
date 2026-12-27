@@ -357,6 +357,21 @@ fn a_counted_region_needs_a_canonical_positive_bounded_count() {
 }
 
 #[test]
+fn top_non_empty_lines_requires_engine_three_when_declared() {
+    let rule = r#"
+[[rules]]
+id = "background"
+state = "working"
+region = " top_non_empty_lines(1) "
+contains = ["active"]
+"#;
+    let error = refused(&format!("min_engine_version = 2\n{rule}"));
+    assert_eq!((error.line, error.problem), (2, Problem::TopLinesEngine));
+    manifest(&format!("min_engine_version = 3\n{rule}"));
+    manifest(rule);
+}
+
+#[test]
 fn unknown_fields_regions_and_regexes_are_refused() {
     for rules in [
         "[[rules]]\nid = \"typo\"\nstate = \"working\"\ncontain = [\"Working\"]\n",
