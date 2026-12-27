@@ -226,6 +226,58 @@ const scrollback = (shell: Partial<ShellStateView> = SHELL, rows = "older\r\n"):
 });
 
 describe("a terminal that shows a session already running", () => {
+  it.each(["pane", "page"] as const)(
+    "requires fresh visible frames after hiding the %s between confirmation frames",
+    async (where) => {
+      const sessions = lostSession();
+      const controller = adopt(sessions, { renderer: "dom" });
+      controller.setUnseen(true);
+      await render(<TerminalView controller={controller} className="h-[300px] w-[600px]" />);
+      await vi.waitFor(() => expect(controller.status.kind).toBe("exited"));
+      await frames();
+      const pending = new Map<number, FrameRequestCallback>();
+      let serial = 0;
+      const request = vi
+        .spyOn(globalThis, "requestAnimationFrame")
+        .mockImplementation((callback) => {
+          pending.set(++serial, callback);
+          return serial;
+        });
+      const cancel = vi.spyOn(globalThis, "cancelAnimationFrame").mockImplementation((id) => {
+        pending.delete(id);
+      });
+      const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+      const flush = () => {
+        const ready = [...pending.values()];
+        pending.clear();
+        for (const callback of ready) callback(performance.now());
+      };
+      try {
+        controller.setUnseen(false);
+        flush();
+        if (where === "pane") {
+          controller.setUnseen(true);
+          controller.setUnseen(false);
+        } else {
+          visibility.mockReturnValue("hidden");
+          document.dispatchEvent(new Event("visibilitychange"));
+          visibility.mockReturnValue("visible");
+          document.dispatchEvent(new Event("visibilitychange"));
+        }
+        flush();
+        await Promise.resolve();
+        expect(sessions.session.shown).not.toHaveBeenCalled();
+        flush();
+        await Promise.resolve();
+        expect(sessions.session.shown).toHaveBeenCalledTimes(1);
+      } finally {
+        request.mockRestore();
+        cancel.mockRestore();
+        visibility.mockRestore();
+      }
+    },
+  );
+
   it("does not confirm a warning whose wrapped lines are above the visible terminal grid", async () => {
     const sessions = lostSession();
     const controller = adopt(sessions, { renderer: "dom" });

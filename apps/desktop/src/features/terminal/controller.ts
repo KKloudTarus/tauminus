@@ -4160,7 +4160,7 @@ export class TerminalController {
       this.detach();
     }
     this.#host = host;
-    host.ownerDocument.addEventListener("visibilitychange", this.#confirmShown);
+    host.ownerDocument.addEventListener("visibilitychange", this.#visibilityChanged);
     this.terminal.options.theme = themeFrom(host);
     if (this.terminal.element) {
       host.append(this.terminal.element);
@@ -4209,6 +4209,7 @@ export class TerminalController {
   setUnseen(unseen: boolean): void {
     if (unseen === this.#unseen) return;
     this.#unseen = unseen;
+    if (unseen) this.#cancelShown();
     this.#syncFind();
   }
 
@@ -4223,6 +4224,19 @@ export class TerminalController {
   #shownEnd: TerminalSession | undefined;
   #shownFrame: number | undefined;
   #shownRetry: ReturnType<typeof setTimeout> | undefined;
+  #shownEpoch = 0;
+
+  #cancelShown(): void {
+    this.#shownEpoch += 1;
+    if (this.#shownFrame !== undefined) cancelAnimationFrame(this.#shownFrame);
+    this.#shownFrame = undefined;
+    clearTimeout(this.#shownRetry);
+  }
+
+  #visibilityChanged = (): void => {
+    if (this.#host?.ownerDocument.visibilityState !== "visible") this.#cancelShown();
+    else this.#confirmShown();
+  };
 
   #canConfirmShown(session: TerminalSession): boolean {
     const host = this.#host;
@@ -4254,8 +4268,11 @@ export class TerminalController {
       !this.#canConfirmShown(session)
     )
       return;
+    const epoch = this.#shownEpoch;
     this.#shownFrame = requestAnimationFrame(() => {
+      if (epoch !== this.#shownEpoch) return;
       this.#shownFrame = requestAnimationFrame(() => {
+        if (epoch !== this.#shownEpoch) return;
         this.#shownFrame = undefined;
         if (!this.#canConfirmShown(session)) {
           if (this.#ended !== session) this.#confirmShown();
@@ -4285,10 +4302,8 @@ export class TerminalController {
 
   /** Removes the terminal from its host. The session keeps running. */
   detach(): void {
-    this.#host?.ownerDocument.removeEventListener("visibilitychange", this.#confirmShown);
-    if (this.#shownFrame !== undefined) cancelAnimationFrame(this.#shownFrame);
-    this.#shownFrame = undefined;
-    clearTimeout(this.#shownRetry);
+    this.#host?.ownerDocument.removeEventListener("visibilitychange", this.#visibilityChanged);
+    this.#cancelShown();
     this.find.setAttached(false);
     this.#observer?.disconnect();
     this.#observer = undefined;
