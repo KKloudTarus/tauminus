@@ -572,11 +572,29 @@ fn let_programs_take_ctrl_c() {
     }
 }
 
-/// Resolves what `command` starts once, and checks its folder for that.
+/// Resolves once where `command` starts and what it starts, and checks the
+/// one for the other. The folder is fixed as the holder finds it: the one
+/// named, else the user's, else the app's. A folder that cannot be read is
+/// told as such, whatever else failed, so the pane can offer another.
 #[cfg(windows)]
 fn prepare(command: &mut CommandBuilder) -> Result<(), LaunchError> {
-    let starts = quote_for_batch(command)?;
-    check_cmd_working_directory(command, starts.as_deref())
+    if let Some(folder) = held::start_folder(command) {
+        command.cwd(folder);
+    }
+    quote_for_batch(command)
+        .and_then(|starts| check_cmd_working_directory(command, starts.as_deref()))
+        .map_err(|error| unreadable_folder(command).unwrap_or(error))
+}
+
+/// The folder `command` starts in, when it cannot be read.
+#[cfg(windows)]
+fn unreadable_folder(command: &CommandBuilder) -> Option<LaunchError> {
+    let path = std::path::Path::new(command.get_cwd()?);
+    let source = std::fs::read_dir(path).err()?;
+    Some(LaunchError::FolderUnavailable {
+        path: path.to_owned(),
+        source,
+    })
 }
 
 /// What `command` starts, as [`quote_for_batch`] would choose it, without

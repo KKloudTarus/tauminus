@@ -1236,6 +1236,65 @@ mod windows {
         }
     }
 
+    /// The folder a launch starts in when none is named, the user's, is
+    /// checked as one that is named: cmd.exe cannot start in a share.
+    #[test]
+    fn cmd_refuses_a_unc_profile_when_no_folder_is_named() {
+        let refused = |command: &mut CommandBuilder| {
+            matches!(prepare(command), Err(LaunchError::FolderUnavailable { .. }))
+        };
+        let local = tempfile::tempdir().unwrap();
+        let script = local.path().join("sample.cmd");
+        std::fs::write(&script, "@echo off\r\n").unwrap();
+        let script = script.to_str().unwrap().to_owned();
+        let system = std::env::var("SystemRoot").unwrap();
+        let cmd = format!(r"{system}\System32\cmd.exe");
+        let programs = [cmd.clone(), script.clone(), format!(r"{script}\.")];
+        // The same folder, reached through this machine's own share.
+        let text = local.path().to_str().unwrap();
+        let (drive, rest) = text.split_once(':').unwrap();
+        let profiles = [
+            format!(r"\\localhost\{drive}${rest}"),
+            format!(r"\\?\UNC\localhost\{drive}${rest}"),
+        ];
+        for profile in &profiles {
+            assert!(std::path::Path::new(profile).is_dir(), "{profile}");
+            for program in &programs {
+                let mut unnamed = CommandBuilder::new(program);
+                unnamed.env("USERPROFILE", profile);
+                assert!(refused(&mut unnamed), "{program} from {profile}");
+                let mut here = CommandBuilder::new(program);
+                here.env("USERPROFILE", profile);
+                here.cwd(local.path());
+                assert!(prepare(&mut here).is_ok(), "{program} here");
+            }
+            let mut default = CommandBuilder::new_default_prog();
+            default.env("USERPROFILE", profile);
+            default.env("ComSpec", "cmd.exe");
+            assert!(refused(&mut default));
+            default.env("ComSpec", "pwsh.exe");
+            assert!(prepare(&mut default).is_ok());
+        }
+    }
+
+    /// A batch file whose folder is gone is told as a folder that is gone,
+    /// not as a program that is missing.
+    #[test]
+    fn a_batch_file_in_a_folder_that_is_gone_is_told_as_the_folder() {
+        let local = tempfile::tempdir().unwrap();
+        let folder = local.path().join("project");
+        std::fs::create_dir(&folder).unwrap();
+        let script = folder.join("sample.cmd");
+        std::fs::write(&script, "@echo off\r\n").unwrap();
+        let mut command = CommandBuilder::new(&script);
+        command.cwd(&folder);
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(matches!(
+            prepare(&mut command),
+            Err(LaunchError::FolderUnavailable { path, .. }) if path == folder
+        ));
+    }
+
     /// `ConPTY` asks for the cursor position (`ESC[6n`) at startup and holds the
     /// client until the terminal answers. xterm.js answers in the app; here the
     /// test plays the terminal.
