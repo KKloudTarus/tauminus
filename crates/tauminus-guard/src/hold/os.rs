@@ -183,20 +183,34 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     use super::Entry;
-    use crate::winsys::{self, PollSocket};
+    use crate::winsys;
+    use std::cell::RefCell;
     use std::io;
     use std::os::windows::io::AsRawSocket as _;
     use windows_sys::Win32::Networking::WinSock::{
-        POLLERR, POLLHUP, POLLNVAL, POLLRDNORM, POLLWRNORM,
+        POLLERR, POLLHUP, POLLNVAL, POLLRDNORM, POLLWRNORM, WSAPOLLFD,
     };
 
+    thread_local! {
+        /// The entries asked for, by their place, and what is given to
+        /// `WSAPoll`: kept from one wait to the next, so a wait reuses them
+        /// instead of making new ones. The caller's own list of entries is
+        /// its own.
+        static ASKED: RefCell<(Vec<usize>, Vec<WSAPOLLFD>)> = const {
+            RefCell::new((Vec::new(), Vec::new()))
+        };
+    }
+
     pub(super) fn wait(entries: &mut [Entry<'_>], ms: Option<u32>) -> io::Result<usize> {
-        // A socket that waits for nothing is left out: WSAPoll refuses one.
-        let mut asked: Vec<(usize, PollSocket)> = entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| entry.read || entry.write)
-            .map(|(index, entry)| {
+        ASKED.with_borrow_mut(|(places, fds)| {
+            places.clear();
+            fds.clear();
+            // A socket that waits for nothing is left out: WSAPoll refuses one.
+            for (index, entry) in entries.iter_mut().enumerate() {
+                entry.ready = false;
+                if !entry.read && !entry.write {
+                    continue;
+                }
                 let mut events = 0;
                 if entry.read {
                     events |= POLLRDNORM;
@@ -204,35 +218,30 @@ mod imp {
                 if entry.write {
                     events |= POLLWRNORM;
                 }
-                let socket = PollSocket {
-                    socket: entry.source.as_raw_socket(),
-                    events,
-                    revents: 0,
-                };
-                (index, socket)
-            })
-            .collect();
-        for entry in entries.iter_mut() {
-            entry.ready = false;
-        }
-        if asked.is_empty() {
-            // Nothing to wait for but the time.
-            if let Some(ms) = ms {
-                #[expect(clippy::disallowed_methods, reason = "no async runtime in the helper")]
-                std::thread::sleep(std::time::Duration::from_millis(u64::from(ms)));
+                fds.push(winsys::poll_entry(entry.source.as_raw_socket(), events)?);
+                places.push(index);
             }
-            return Ok(0);
-        }
-        let mut sockets: Vec<PollSocket> = asked.iter().map(|(_, socket)| *socket).collect();
-        let count = match winsys::poll(&mut sockets, ms) {
-            Ok(count) => count,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(0),
-            Err(error) => return Err(error),
-        };
-        let any = POLLRDNORM | POLLHUP | POLLERR | POLLNVAL;
-        for ((index, _), socket) in asked.iter_mut().zip(&sockets) {
-            entries[*index].ready = socket.revents & any != 0;
-        }
-        Ok(count)
+            if fds.is_empty() {
+                // Nothing to wait for but the time.
+                if let Some(ms) = ms {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "no async runtime in the helper"
+                    )]
+                    std::thread::sleep(std::time::Duration::from_millis(u64::from(ms)));
+                }
+                return Ok(0);
+            }
+            let count = match winsys::poll(fds, ms) {
+                Ok(count) => count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(0),
+                Err(error) => return Err(error),
+            };
+            let any = POLLRDNORM | POLLHUP | POLLERR | POLLNVAL;
+            for (&index, fd) in places.iter().zip(fds.iter()) {
+                entries[index].ready = fd.revents & any != 0;
+            }
+            Ok(count)
+        })
     }
 }

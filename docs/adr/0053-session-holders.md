@@ -218,9 +218,15 @@ The holder is the same program with the same files, in
   connects, so a folder whose access was widened later is refused. Each side
   asks the system which process is at the other end and checks that it runs
   as the same user.
-- `hold-stop` asks by setting an event named after the holder's process, which
-  only the same user can open, as `SIGTERM` asks on Unix. A holder still there
-  5 s later is ended.
+- `hold-stop` asks by setting an event named after the holder's process and
+  its start, which only the same user can open, as `SIGTERM` asks on Unix. Any
+  account may make a name in session 0 first; with the start in it, nobody can
+  make one ahead for a number. A holder still there 5 s later is ended.
+  `hold-stop` opens the holder once, checks its start against its record, and
+  keeps that handle for both steps: the event is named by it, and only it is
+  ended, so a process that got the number meanwhile is never reached. A holder
+  that waits for its first client has no record yet: once its handle is open,
+  its socket must still give its number, or it is left alone.
 - Ctrl+C is the byte the key types. Windows cannot signal only what runs in
   front, so Interrupt and Terminate are both Ctrl+C, which the holder writes
   before typed input that is still waiting. A hang-up closes the
@@ -232,6 +238,12 @@ The holder is the same program with the same files, in
   The holders run from a copy of the helper in the app's local data folder, one
   folder for each build, which the app keeps open while it runs. An update can
   then replace the app's own files while the holders of the release before go on.
+  A junction above that folder is followed. The folder and the build's own
+  folder in it must be no link, and every folder from the drive down stays
+  where it is until the copy is pinned, so nothing is written elsewhere. Of
+  the other builds' folders only the helper and a partial copy, named
+  `.tauminus-guard-<random>.partial`, are removed, and a folder with anything
+  else in it stays.
 - A launch is text. A program, argument, folder or environment that is not valid
   Unicode gets an ordinary terminal. The holder finds the program on the `PATH`
   it is given, with `PATHEXT`, and quotes the command line as the C runtime

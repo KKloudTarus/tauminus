@@ -6,7 +6,10 @@
 //! so on a socket the loop waits on.
 //!
 //! `hold-stop` asks by setting the event [`stop_event`] names, as SIGTERM
-//! asks on Unix. Only processes of this account may set it.
+//! asks on Unix. Only processes of this account may set it. Its name has the
+//! holder's start in it: any account may make a name in session 0 first, and
+//! one made ahead for a number would keep every holder with that number from
+//! starting.
 
 use std::io::{self, Read as _, Write as _};
 use std::sync::{Mutex, PoisonError};
@@ -21,9 +24,14 @@ static NOTIFY: Mutex<Option<Stream>> = Mutex::new(None);
 const CHILD: u8 = 1;
 const STOP: u8 = 2;
 
-/// The name of the event that asks holder `pid` to stop.
-pub(super) fn stop_event(pid: u32) -> String {
-    format!("tauminus-hold-stop-{pid}")
+/// The name of the event that asks holder `pid` to stop, while it runs.
+pub(super) fn stop_event(pid: u32) -> Option<String> {
+    Some(stop_event_of(pid, crate::sys::noted_start(pid)?))
+}
+
+/// The name of the event of the holder `pid` that started at `start`.
+pub(super) fn stop_event_of(pid: u32, start: u64) -> String {
+    format!("tauminus-hold-stop-{pid}-{start}")
 }
 
 /// What came since the last look.
@@ -71,7 +79,9 @@ fn hear_stop() -> io::Result<()> {
     if *hears {
         return Ok(());
     }
-    let stop = Event::create(&stop_event(std::process::id()))?;
+    let name = stop_event(std::process::id())
+        .ok_or_else(|| io::Error::other("this process has no start time"))?;
+    let stop = Event::create(&name)?;
     std::thread::Builder::new()
         .name("hold-stop".into())
         .spawn(move || {
