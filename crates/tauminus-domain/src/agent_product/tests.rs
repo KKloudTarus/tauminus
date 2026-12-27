@@ -586,8 +586,10 @@ fn every_product_has_an_install_source_and_npm_names_are_valid() {
 }
 
 /// The Linux installs the passive observer verified on 2026-12-23: each
-/// vendor installer's release and each x64 npm package's binary, and
-/// nothing beside them.
+/// vendor installer's release and each x64 npm package's binary. Then the
+/// npm packages for ARM (2026-12-27): Codex, Copilot CLI and Cline's own copy
+/// were seen in the app, the packages of Claude Code and Cline have the
+/// layout of x64. And nothing beside them.
 #[test]
 fn linux_vendor_layouts_identify_their_product() {
     let native = |path: &str| by_entry_point(path, EntryKind::Native).collect::<Vec<_>>();
@@ -605,8 +607,28 @@ fn linux_vendor_layouts_identify_their_product() {
             AgentProduct::Codex,
         ),
         (
+            "/usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex",
+            AgentProduct::Codex,
+        ),
+        (
             "/usr/lib/node_modules/@anthropic-ai/claude-code-linux-x64/claude",
             AgentProduct::ClaudeCode,
+        ),
+        (
+            "/usr/local/lib/node_modules/@anthropic-ai/claude-code/node_modules/@anthropic-ai/claude-code-linux-arm64/claude",
+            AgentProduct::ClaudeCode,
+        ),
+        (
+            "/usr/local/lib/node_modules/@github/copilot/node_modules/@github/copilot-linux-arm64/copilot",
+            AgentProduct::CopilotCli,
+        ),
+        (
+            "/usr/local/lib/node_modules/cline/node_modules/@cline/cli-linux-arm64/bin/cline",
+            AgentProduct::Cline,
+        ),
+        (
+            "/usr/local/lib/node_modules/cline/bin/.cline",
+            AgentProduct::Cline,
         ),
     ] {
         assert_eq!(native(path), [product], "{path}");

@@ -6,23 +6,82 @@
 //! gone (ADR 0053).
 
 mod account;
+#[cfg_attr(
+    windows,
+    expect(
+        dead_code,
+        reason = "a holder on Windows keeps its release, so it never writes down its state for the next one"
+    )
+)]
 mod carry;
+#[cfg_attr(
+    all(windows, not(test)),
+    expect(
+        dead_code,
+        reason = "a holder on Windows keeps its release, so it never writes down its state for the next one"
+    )
+)]
 mod history;
 mod list;
+#[cfg_attr(
+    all(windows, not(test)),
+    expect(
+        dead_code,
+        reason = "a holder on Windows keeps its release, so it never writes down its state for the next one"
+    )
+)]
 mod model;
 mod modes;
+mod os;
 mod pace;
 mod place;
+#[cfg(unix)]
 mod pty;
+#[cfg(windows)]
+#[path = "hold/pty_windows.rs"]
+mod pty;
+#[cfg_attr(
+    windows,
+    expect(
+        dead_code,
+        reason = "a holder on Windows keeps its release, so it never writes down its state for the next one"
+    )
+)]
 mod ring;
 mod server;
+#[cfg(unix)]
+mod signals;
+#[cfg(windows)]
+#[path = "hold/signals_windows.rs"]
 mod signals;
 mod start;
+#[cfg(unix)]
 mod stay;
+#[cfg_attr(
+    windows,
+    expect(
+        dead_code,
+        reason = "a holder on Windows keeps its release, so it never writes down its state for the next one"
+    )
+)]
 mod stream;
 #[cfg(test)]
 mod testing;
+#[cfg(unix)]
 mod upgrade;
+/// Windows has no `exec`, so a holder there keeps its release: these modes
+/// are known, and refuse.
+#[cfg(windows)]
+mod upgrade {
+    use std::process::ExitCode;
+
+    pub(super) const CHECK: &str = "hold-check";
+    pub(super) const RESUME: &str = "hold-resume";
+
+    pub(crate) fn checker() -> ExitCode {
+        ExitCode::FAILURE
+    }
+}
 
 use std::ffi::OsString;
 use std::io;
@@ -103,6 +162,8 @@ impl Task {
     }
 
     pub(crate) fn run(self) -> ExitCode {
+        #[cfg(windows)]
+        crate::winsys::keep_system_root();
         let within = |folder: Option<PathBuf>, task: &dyn Fn(PathBuf) -> io::Result<()>| {
             let Some(folder) = folder.or_else(start::own_folder) else {
                 say(io::stderr(), format_args!("hold-failed: HOME is not set"));
@@ -143,12 +204,13 @@ mod tests {
         };
         let id = "00112233445566778899aabbccddeeff";
         let held: HeldId = id.parse().unwrap();
+        let absolute = if cfg!(windows) { r"C:\a" } else { "/a" };
         assert_eq!(parse(&["hold"]), Some(Task::Launch));
         assert_eq!(parse(&["hold-run"]), Some(Task::Run));
         assert_eq!(parse(&["hold-list"]), Some(Task::List(None)));
         assert_eq!(
-            parse(&["hold-forget", "--folder", "/a", id]),
-            Some(Task::Forget(Some("/a".into()), held))
+            parse(&["hold-forget", "--folder", absolute, id]),
+            Some(Task::Forget(Some(absolute.into()), held))
         );
         assert_eq!(
             parse(&["hold-connect", id]),

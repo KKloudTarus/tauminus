@@ -1525,7 +1525,8 @@ fn many_connections_do_not_shut_the_app_out_for_long() {
         .filter_map(|_| UnixStream::connect(&held.socket).ok())
         .collect();
     client.send(&Frame::InfoRequest);
-    while !matches!(client.next(), Some(Frame::Info(_))) {}
+    // A holder that closes the connection fails it here, not by a wait.
+    while !matches!(client.next().expect("the info"), Frame::Info(_)) {}
     drop(idle);
     let (_again, attached) = eventually("room again", || {
         std::panic::catch_unwind(|| held.attach()).ok()
