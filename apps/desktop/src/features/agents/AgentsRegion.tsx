@@ -167,7 +167,7 @@ export function useOpenRow(shell: Workbench, dismiss: () => void) {
       if (!held) {
         shell.toast(
           shell.agentActivity.mayHoldAgent(row.key)
-            ? "This agent's terminal is not connected yet."
+            ? "No connected terminal shows this agent."
             : "This agent's terminal is closed.",
         );
         return;

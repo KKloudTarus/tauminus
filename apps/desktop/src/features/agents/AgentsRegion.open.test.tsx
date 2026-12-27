@@ -729,7 +729,7 @@ describe("opening an Agents row", () => {
       const { app, answer, toast, shown } = await reload();
       answer.reject?.(new SessionCommandError({ code: "unavailable", message: "It may run." }));
       await waitFor(() => expect(app.getState().notificationTarget).toBeUndefined());
-      expect(toast.mock.calls).toEqual([["This agent's terminal is not connected yet."]]);
+      expect(toast.mock.calls).toEqual([["No connected terminal shows this agent."]]);
       expect(shown).not.toHaveBeenCalled();
     });
   });
