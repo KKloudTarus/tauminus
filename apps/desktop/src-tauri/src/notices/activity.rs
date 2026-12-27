@@ -2,12 +2,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Device settings for notifications from transfers and connection changes.
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
+
 use tauminus_app::Files;
+use tauminus_app::host_links::LinkStatus;
 use tauminus_app::notify::TransferNotice;
 use tauminus_domain::HostId;
 use tauminus_domain::settings::Value;
 use tauri::{AppHandle, Manager, Runtime};
+use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
+
+/// The least time between two transfer notices, and between two connection
+/// notices, about one host (spec 17).
+const INTERVAL: Duration = Duration::from_secs(5);
 
 pub(crate) fn native<R: Runtime>(
     app: &AppHandle<R>,
@@ -24,63 +34,140 @@ pub(crate) fn native<R: Runtime>(
     }
 }
 
-pub(crate) fn event<R: Runtime>(
+/// Shows a notice about `host`, if the settings allow it now.
+fn event<R: Runtime>(
     app: &AppHandle<R>,
     setting: &'static str,
-    host: Option<&HostId>,
-    status: &'static str,
+    host: Option<HostId>,
+    title: String,
 ) {
     let settings = app.state::<crate::settings::Settings>();
     let Ok(book) = settings.book() else { return };
-    if !tauminus_app::notify::permitted(book, setting, host) {
+    if !tauminus_app::notify::permitted(book, setting, host.as_ref()) {
         return;
     }
     let sound = matches!(book.get("notify.sound", None), Ok((Value::Bool(true), _)));
-    let body = host.map_or("This computer", HostId::as_str).to_owned();
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let body = super::notice_text(&body, 120, cfg!(target_os = "linux"));
-        let item = native(&app, status, &body, sound);
-        if let Err(error) = item.show() {
-            tracing::warn!(%error,"could not show activity notification");
+        let host = super::host_label(&app, host.as_ref());
+        let body = super::notice_text(&host, super::BODY_CHARS, cfg!(target_os = "linux"));
+        if let Some(Err(error)) = app.state::<super::Notices>().show(title, body, sound) {
+            tracing::warn!(%error, "could not show activity notification");
         }
     });
 }
 
-fn transfer_title(notice: TransferNotice) -> &'static str {
-    match notice {
-        TransferNotice::Completed => "Transfer completed",
-        TransferNotice::CompletedWithWarning => "Transfer completed. Check the transfer queue.",
-        TransferNotice::Failed => "Transfer failed",
+/// How the transfers of one host ended since its group was opened.
+#[derive(Debug, Default)]
+struct Finished {
+    total: usize,
+    failed: usize,
+    warned: bool,
+}
+
+impl Finished {
+    fn add(&mut self, notice: TransferNotice) {
+        self.total += 1;
+        match notice {
+            TransferNotice::Completed => {}
+            TransferNotice::CompletedWithWarning => self.warned = true,
+            TransferNotice::Failed => self.failed += 1,
+        }
+    }
+
+    fn title(&self) -> String {
+        let title = match (self.total, self.failed) {
+            (1, 0) => "Transfer completed".to_owned(),
+            (total, 0) => format!("{total} transfers completed"),
+            (1, _) => "Transfer failed".to_owned(),
+            (total, failed) if failed == total => format!("{total} transfers failed"),
+            (total, failed) => format!("{failed} of {total} transfers failed"),
+        };
+        if self.warned {
+            format!("{title}. Check the transfer queue.")
+        } else {
+            title
+        }
     }
 }
 
 pub(crate) fn transfers<R: Runtime>(app: AppHandle<R>) {
-    let mut events = app.state::<Arc<Files>>().notice_events();
-    tauri::async_runtime::spawn(async move {
-        loop {
-            match events.recv().await {
-                Ok((host, notice)) => {
-                    event(
-                        &app,
-                        "notify.transfer",
-                        host.as_ref(),
-                        transfer_title(notice),
-                    );
+    let events = app.state::<Arc<Files>>().notice_events();
+    tauri::async_runtime::spawn(group_transfers(events, move |host, title| {
+        event(&app, "notify.transfer", host, title);
+    }));
+}
+
+/// One notice for all transfers of a host that end within [`INTERVAL`] of
+/// the first. O(1) amortized per transfer.
+async fn group_transfers(
+    mut events: mpsc::UnboundedReceiver<(Option<HostId>, TransferNotice)>,
+    show: impl Fn(Option<HostId>, String),
+) {
+    let mut groups = HashMap::<Option<HostId>, Finished>::new();
+    // Groups stay open equally long, so the first opened is the first due.
+    let mut due = VecDeque::<(Instant, Option<HostId>)>::new();
+    loop {
+        let next = due.front().map(|(at, _)| *at);
+        tokio::select! {
+            event = events.recv() => {
+                let Some((host, notice)) = event else { break };
+                let group = groups.entry(host.clone()).or_default();
+                if group.total == 0 {
+                    due.push_back((Instant::now() + INTERVAL, host));
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                group.add(notice);
+            }
+            () = tokio::time::sleep_until(next.unwrap_or_else(Instant::now)), if next.is_some() => {
+                if let Some((_, host)) = due.pop_front()
+                    && let Some(group) = groups.remove(&host)
+                {
+                    show(host, group.title());
+                }
             }
         }
-    });
+    }
+}
+
+/// Reports the changes between connected and lost. After a notice the next
+/// one waits for [`INTERVAL`] and then says how the link is by that time, or
+/// nothing if that is what the user was told last. A link ends only with its
+/// saved host, and what was still waiting then concerns nobody.
+async fn report_changes(mut link: watch::Receiver<LinkStatus>, show: impl Fn(bool)) {
+    let mut told = None;
+    let mut current = None;
+    let mut next = Instant::now();
+    loop {
+        current = match &*link.borrow_and_update() {
+            LinkStatus::Connected | LinkStatus::Syncing | LinkStatus::StateUnavailable(_) => {
+                Some(true)
+            }
+            lost if lost.is_lost() => Some(false),
+            _ => current,
+        };
+        // The first state is where the link began, which is no change.
+        told = told.or(current);
+        tokio::select! {
+            changed = link.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
+            () = tokio::time::sleep_until(next), if told != current => {
+                told = current;
+                next = Instant::now() + INTERVAL;
+                if let Some(up) = current {
+                    show(up);
+                }
+            }
+        }
+    }
 }
 
 /// One passive observer for each generation of a saved host link, shared across webview subscriptions.
 #[derive(Default)]
 pub(crate) struct Links(
-    std::sync::Mutex<
-        std::collections::HashMap<HostId, (u64, tauri::async_runtime::JoinHandle<()>)>,
-    >,
+    std::sync::Mutex<HashMap<HostId, (u64, tauri::async_runtime::JoinHandle<()>)>>,
 );
 impl Links {
     pub(crate) fn follow<R: Runtime>(
@@ -89,8 +176,7 @@ impl Links {
         host: &HostId,
         saved: &crate::host_links::SavedLinks,
     ) {
-        use tauminus_app::host_links::LinkStatus;
-        let Some((mut link, generation)) = saved.status_with_incarnation(host) else {
+        let Some((link, generation)) = saved.status_with_incarnation(host) else {
             return;
         };
         let mut current = self
@@ -109,35 +195,19 @@ impl Links {
         }
         let device = app.clone();
         let key = host.clone();
-        let task = tauri::async_runtime::spawn(async move {
-            let mut previous = None;
-            loop {
-                let state = match &*link.borrow_and_update() {
-                    LinkStatus::Connected
-                    | LinkStatus::Syncing
-                    | LinkStatus::StateUnavailable(_) => Some(true),
-                    lost if lost.is_lost() => Some(false),
-                    _ => None,
-                };
-                if let Some(up) = state
-                    && previous.replace(up).is_some_and(|old| old != up)
-                {
-                    event(
-                        &device,
-                        "notify.connection",
-                        Some(&key),
-                        if up {
-                            "Host reconnected"
-                        } else {
-                            "Host disconnected"
-                        },
-                    );
-                }
-                if link.changed().await.is_err() {
-                    break;
-                }
-            }
-        });
+        let task = tauri::async_runtime::spawn(report_changes(link, move |up| {
+            let title = if up {
+                "Host reconnected"
+            } else {
+                "Host disconnected"
+            };
+            event(
+                &device,
+                "notify.connection",
+                Some(key.clone()),
+                title.to_owned(),
+            );
+        }));
         current.insert(host.clone(), (generation, task));
     }
 }
@@ -145,17 +215,168 @@ impl Links {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc::{Receiver, channel};
+
+    use tauminus_domain::ConnectionErrorClass;
+
+    fn ended(notices: &[TransferNotice]) -> String {
+        let mut group = Finished::default();
+        for notice in notices {
+            group.add(*notice);
+        }
+        group.title()
+    }
 
     #[test]
-    fn only_completion_with_a_warning_directs_the_user_to_the_queue() {
+    fn a_title_counts_the_failures_and_only_a_warning_directs_the_user_to_the_queue() {
+        use TransferNotice::{Completed, CompletedWithWarning, Failed};
+        for (notices, title) in [
+            (&[Completed][..], "Transfer completed"),
+            (
+                &[CompletedWithWarning],
+                "Transfer completed. Check the transfer queue.",
+            ),
+            (&[Failed], "Transfer failed"),
+            (&[Completed, Completed], "2 transfers completed"),
+            (&[Failed, Failed], "2 transfers failed"),
+            (
+                &[CompletedWithWarning, Failed, Completed],
+                "1 of 3 transfers failed. Check the transfer queue.",
+            ),
+        ] {
+            assert_eq!(ended(notices), title);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn many_finished_transfers_of_a_host_raise_one_notice_that_counts_the_failure() {
+        let (ends, events) = mpsc::unbounded_channel();
+        let (shown, notices) = channel();
+        tokio::spawn(group_transfers(events, move |host, title| {
+            shown.send((host, title)).unwrap();
+        }));
+        let web = HostId::parse("web").unwrap();
+        for n in 0..200 {
+            let end = if n == 70 {
+                TransferNotice::Failed
+            } else {
+                TransferNotice::Completed
+            };
+            ends.send((Some(web.clone()), end)).unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Another host and this computer have groups of their own.
+        let db = HostId::parse("db").unwrap();
+        ends.send((Some(db.clone()), TransferNotice::Failed))
+            .unwrap();
+        ends.send((None, TransferNotice::Completed)).unwrap();
+        assert!(notices.try_recv().is_err());
+        tokio::time::sleep(INTERVAL * 2).await;
+        let group = |host: &HostId, title: &str| (Some(host.clone()), title.to_owned());
         assert_eq!(
-            transfer_title(TransferNotice::Completed),
-            "Transfer completed"
+            notices.try_iter().collect::<Vec<_>>(),
+            [
+                group(&web, "1 of 200 transfers failed"),
+                group(&db, "Transfer failed"),
+                (None, "Transfer completed".to_owned()),
+            ]
         );
+        // The next one opens a new group.
+        ends.send((Some(web.clone()), TransferNotice::Completed))
+            .unwrap();
+        tokio::time::sleep(INTERVAL * 2).await;
         assert_eq!(
-            transfer_title(TransferNotice::CompletedWithWarning),
-            "Transfer completed. Check the transfer queue."
+            notices.try_iter().collect::<Vec<_>>(),
+            [group(&web, "Transfer completed")]
         );
-        assert_eq!(transfer_title(TransferNotice::Failed), "Transfer failed");
+    }
+
+    fn lost() -> LinkStatus {
+        LinkStatus::Unreachable {
+            since_ms: 0,
+            reason: "gone".into(),
+            class: ConnectionErrorClass::NetworkOrDns,
+        }
+    }
+
+    const NONE: [bool; 0] = [];
+
+    /// The states reported for a link that starts connected.
+    fn follow() -> (watch::Sender<LinkStatus>, Receiver<bool>) {
+        let (link, status) = watch::channel(LinkStatus::Connected);
+        let (shown, reports) = channel();
+        tokio::spawn(report_changes(status, move |up| shown.send(up).unwrap()));
+        (link, reports)
+    }
+
+    async fn after(wait: Duration, reports: &Receiver<bool>) -> Vec<bool> {
+        tokio::time::sleep(wait).await;
+        reports.try_iter().collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flapping_host_raises_few_notices_and_the_last_state_is_reported() {
+        const SOON: Duration = Duration::from_millis(100);
+        let (link, reports) = follow();
+        assert_eq!(after(INTERVAL, &reports).await, NONE);
+        // A first drop is told at once.
+        link.send_replace(lost());
+        assert_eq!(after(SOON, &reports).await, [false]);
+        // It comes back and drops 20 times within two seconds.
+        for _ in 0..20 {
+            link.send_replace(LinkStatus::Connected);
+            assert_eq!(after(SOON / 2, &reports).await, NONE);
+            link.send_replace(lost());
+            assert_eq!(after(SOON / 2, &reports).await, NONE);
+        }
+        // It ends as the user was told, then comes back for good.
+        assert_eq!(after(INTERVAL, &reports).await, NONE);
+        link.send_replace(LinkStatus::Connected);
+        assert_eq!(after(SOON, &reports).await, [true]);
+        // A drop right after that waits, and is not lost.
+        link.send_replace(lost());
+        assert_eq!(after(SOON, &reports).await, NONE);
+        assert_eq!(after(INTERVAL, &reports).await, [false]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn states_on_the_way_to_a_connection_are_no_change() {
+        let (link, reports) = follow();
+        for status in [LinkStatus::Syncing, LinkStatus::Connecting] {
+            link.send_replace(status);
+            assert_eq!(after(INTERVAL, &reports).await, NONE);
+        }
+        link.send_replace(LinkStatus::Connected);
+        assert_eq!(after(INTERVAL, &reports).await, NONE);
+    }
+
+    #[test]
+    fn a_notice_about_a_saved_host_shows_its_label() {
+        let (app, _dir) = crate::ipc_tests::app("activity-notice-label");
+        super::super::agents::tests::enable_os_notices(&app);
+        crate::ipc_tests::call(
+            &app,
+            "host_save",
+            serde_json::json!({"host": {"id": "h-1", "label": "Build host", "address": "127.0.0.1"}}),
+        )
+        .unwrap();
+        let (shown, notices) = channel();
+        app.state::<super::super::Notices>()
+            .set_show(Box::new(move |title, body, _sound| {
+                shown.send((title, body)).map_err(|error| error.to_string())
+            }));
+        let host = HostId::parse("h-1").unwrap();
+        for (host, body) in [(Some(host), "Build host"), (None, "This computer")] {
+            event(
+                app.handle(),
+                "notify.connection",
+                host,
+                "Host disconnected".to_owned(),
+            );
+            assert_eq!(
+                notices.recv_timeout(Duration::from_secs(5)).unwrap(),
+                ("Host disconnected".to_owned(), body.to_owned())
+            );
+        }
     }
 }

@@ -138,6 +138,12 @@ and this project adheres to
   a file of the same name. The check for it always failed, so it stayed disabled.
   The old file stays beside the new one, and the finished transfer names it
   ([#1215](https://github.com/KKloudTarus/tauminus/issues/1215)).
+- Notifications about transfers and connections name the saved host instead of an
+  internal id. Transfers of a host that end within five seconds share one
+  notification, which counts the failed ones, and a host that keeps dropping
+  raises at most one in five seconds. A click on an agent notification while the
+  window reloads opens the session afterwards
+  ([#1157](https://github.com/KKloudTarus/tauminus/issues/1157)).
 
 ## [0.1.0] - 2026-12-13
 

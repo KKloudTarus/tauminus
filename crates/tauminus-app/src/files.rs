@@ -37,7 +37,7 @@ use tauminus_domain::{
 };
 pub use tauminus_domain::{MAX_LIVE_TRANSFERS as MAX_QUEUED, TransferEffect, TransferStatus};
 use thiserror::Error;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use crate::connections::{Connections, Login};
 use crate::notify::TransferNotice;
@@ -543,7 +543,7 @@ fn same_login(a: &Login, b: &Login) -> bool {
 
 #[derive(Default)]
 struct State {
-    notices: Option<tokio::sync::broadcast::Sender<(Option<HostId>, TransferNotice)>>,
+    notices: Option<mpsc::UnboundedSender<(Option<HostId>, TransferNotice)>>,
     sessions: HashMap<u64, Session>,
     next_session: u64,
     machine: TransferMachine,
@@ -741,14 +741,12 @@ impl Files {
     }
 
     /// Completed and failed transfers, for this device's notifications. No path or output leaves the queue.
-    pub fn notice_events(
-        &self,
-    ) -> tokio::sync::broadcast::Receiver<(Option<HostId>, TransferNotice)> {
-        self.inner
-            .lock()
-            .notices
-            .get_or_insert_with(|| tokio::sync::broadcast::channel(256).0)
-            .subscribe()
+    /// One listener: a later call takes over. None is lost when many end at
+    /// once, as after a refused login; at most [`MAX_QUEUED`] can.
+    pub fn notice_events(&self) -> mpsc::UnboundedReceiver<(Option<HostId>, TransferNotice)> {
+        let (notices, events) = mpsc::unbounded_channel();
+        self.inner.lock().notices = Some(notices);
+        events
     }
 
     /// The owner token of item `id` in this run: see [`Inner::epoch`] and

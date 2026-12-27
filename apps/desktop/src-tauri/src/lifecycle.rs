@@ -938,6 +938,9 @@ pub(crate) struct LifecycleState {
     /// Set when Quit is requested before the main webview registers its channel,
     /// so confirmation is never bypassed during startup.
     pending_quit: AtomicBool,
+    /// The session of the last clicked agent notification, while no page has
+    /// taken it.
+    pending_agent_notice: Mutex<Option<crate::agents::AgentKeyView>>,
     events: Mutex<Option<Channel<LifecycleEvent>>>,
 }
 
@@ -1146,8 +1149,15 @@ impl LifecycleState {
         })
     }
 
+    /// The main webview starts another page: what the last one registered
+    /// still takes events, but nobody reads them.
+    pub(crate) fn page_reloaded(&self) {
+        *self.events.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
     /// Registers the main webview's event channel and flushes any Quit request
-    /// that arrived while the view was still initializing.
+    /// or clicked agent notification that arrived while the view was still
+    /// initializing.
     pub(crate) fn set_channel(&self, channel: Channel<LifecycleEvent>) {
         *self.events.lock().unwrap_or_else(PoisonError::into_inner) = Some(channel);
         if self.pending_quit.swap(false, Ordering::SeqCst)
@@ -1155,6 +1165,26 @@ impl LifecycleState {
         {
             self.pending_quit.store(true, Ordering::SeqCst);
         }
+        let clicked = self
+            .pending_agent_notice
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(key) = clicked {
+            self.open_agent_notice(key);
+        }
+    }
+
+    /// Opens the session of a clicked agent notification in the main webview,
+    /// or keeps it for the next page that registers. Only the last click counts.
+    pub(crate) fn open_agent_notice(&self, key: crate::agents::AgentKeyView) {
+        // Held while sending, so a page cannot register in between and miss it.
+        let mut pending = self
+            .pending_agent_notice
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let sent = self.send(LifecycleEvent::AgentNoticeOpened { key: key.clone() });
+        *pending = (!sent).then_some(key);
     }
 
     /// Sends an event to the main webview. Returns `true` when delivered.
@@ -2399,6 +2429,37 @@ plugin=org.kde.plasma.digitalclock
                 opened
             ]
         );
+    }
+
+    #[test]
+    fn a_click_without_a_page_opens_the_last_session_once_one_registers() {
+        use crate::agents::AgentKeyView;
+        use crate::notices::agents::activate_session;
+
+        let (app, _dir) = crate::ipc_tests::app("agent-notice-click");
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+            .build()
+            .unwrap();
+        let state = app.state::<LifecycleState>();
+        let key = |runtime: &str| AgentKeyView {
+            host_id: Some("web".into()),
+            instance: "plain:0123456789abcdef0123456789abcdef".into(),
+            runtime_id: runtime.into(),
+        };
+        // Before the first page registers, then while the window reloads.
+        for _ in 0..2 {
+            activate_session(app.handle(), key("first"));
+            activate_session(app.handle(), key("last"));
+            let (channel, seen) = capture_channel();
+            state.set_channel(channel);
+            let opened = [LifecycleEvent::AgentNoticeOpened { key: key("last") }];
+            assert_eq!(*seen.lock().unwrap(), opened);
+            // A page that registers again does not open it again.
+            let (channel, again) = capture_channel();
+            state.set_channel(channel);
+            assert_eq!(*again.lock().unwrap(), []);
+            crate::page_reloaded(window.as_ref());
+        }
     }
 
     #[test]

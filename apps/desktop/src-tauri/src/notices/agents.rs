@@ -14,7 +14,6 @@ use tauminus_domain::{HostRef, SessionKey};
 use tauri::{AppHandle, Manager, Runtime, State};
 
 use crate::agents::{AgentKeyView, AgentsState};
-use crate::hosts::Hosts;
 use crate::ipc::CommandError;
 use crate::projects::ProjectsState;
 use crate::settings::Settings;
@@ -293,14 +292,10 @@ struct AgentNotification {
 
 fn show_native<R: Runtime>(app: &AppHandle<R>, notice: &AgentNotification) {
     let host = match &notice.key.host {
-        HostRef::Saved(id) => app
-            .state::<Hosts>()
-            .book()
-            .ok()
-            .and_then(|book| book.label(id))
-            .map_or_else(|| id.as_str().to_owned(), |label| label.as_str().to_owned()),
-        HostRef::Local => "This computer".to_owned(),
+        HostRef::Saved(id) => Some(id),
+        HostRef::Local => None,
     };
+    let host = super::host_label(app, host);
     let project = notice
         .project
         .as_ref()
@@ -343,7 +338,7 @@ pub(crate) fn activate_session<R: Runtime>(app: &AppHandle<R>, key: AgentKeyView
         crate::lifecycle::restore_main_window(&handle);
         handle
             .state::<crate::lifecycle::LifecycleState>()
-            .send(crate::lifecycle::LifecycleEvent::AgentNoticeOpened { key });
+            .open_agent_notice(key);
     }) {
         tracing::warn!(%error, "could not activate the agent notification on the main thread");
     }

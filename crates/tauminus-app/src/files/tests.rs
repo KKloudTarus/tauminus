@@ -1288,13 +1288,14 @@ async fn two_uploads_to_one_remote_file_are_not_run_together() {
 #[tokio::test]
 async fn a_refused_login_fails_every_waiting_item_of_the_host_once() {
     let (connector, files) = files();
+    let mut notices = files.notice_events();
     let id = open(&files).await;
     let fake = sftp(&connector);
     fake.drops.store(100, Ordering::SeqCst);
     connector.made.lock().unwrap()[0].drop_link();
     // Every new login is cancelled, as a user closing the prompt.
     connector.refuse.store(true, Ordering::SeqCst);
-    for n in 0..5 {
+    for n in 0..300 {
         download(&files, id, &format!("f{n}"));
     }
     let states = settle(&files).await;
@@ -1304,6 +1305,15 @@ async fn a_refused_login_fails_every_waiting_item_of_the_host_once() {
             .all(|t| t.status == TransferStatus::Failed && t.cause.is_some()),
         "{states:?}"
     );
+    // Each is reported, though nobody listened while they all failed at once.
+    let db = HostId::parse("db").unwrap();
+    for _ in 0..300 {
+        assert_eq!(
+            notices.try_recv().unwrap(),
+            (Some(db.clone()), TransferNotice::Failed)
+        );
+    }
+    assert!(notices.try_recv().is_err());
     // One login was tried for the host, not one per transfer.
     assert_eq!(connector.logins(), 1, "only the first login succeeded");
     assert!(fake.downloads.lock().unwrap().is_empty());

@@ -12,7 +12,7 @@ use tauminus_app::notify::TransferNotice;
 use tauminus_domain::HostId;
 use tauri::test::MockRuntime;
 use tauri::{App, Manager as _};
-use tokio::sync::broadcast;
+use tokio::sync::mpsc;
 
 use super::status_subscriptions::app_with_events;
 use super::{SecretFlowCanaries, call, project_with_remote, save_password_identity};
@@ -49,7 +49,7 @@ fn transfer_row(app: &App<MockRuntime>, id: u64) -> Value {
         .clone()
 }
 
-fn expect_completion(events: &mut broadcast::Receiver<(Option<HostId>, TransferNotice)>) {
+fn expect_completion(events: &mut mpsc::UnboundedReceiver<(Option<HostId>, TransferNotice)>) {
     let event = tauri::async_runtime::block_on(async {
         tokio::time::timeout(WAIT, events.recv())
             .await
@@ -64,7 +64,7 @@ fn copy_folder(
     plan: u32,
     source: &Path,
     into: &Path,
-    events: &mut broadcast::Receiver<(Option<HostId>, TransferNotice)>,
+    events: &mut mpsc::UnboundedReceiver<(Option<HostId>, TransferNotice)>,
 ) {
     let staged = call(
         app,
@@ -291,7 +291,7 @@ fn local_project_transfer_reports_progress_and_preserves_both_copies() {
     assert_eq!(fs::read(copy).unwrap(), body.as_bytes());
     assert!(matches!(
         events.try_recv(),
-        Err(broadcast::error::TryRecvError::Empty)
+        Err(mpsc::error::TryRecvError::Empty)
     ));
     assert_eq!(prompts.try_iter().count(), 0);
 }
