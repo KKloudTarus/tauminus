@@ -292,7 +292,7 @@ struct SessionControl {
     /// Views up to this number are gone, whether or not their channel says so.
     views_gone: AtomicU32,
     view_gone: Notify,
-    /// Someone sent the session a line.
+    /// A line was sent since the pump last checked for a submission.
     line_sent: AtomicBool,
     /// The session's host cannot be reached for now.
     away: AtomicBool,
@@ -1534,6 +1534,16 @@ impl SessionManager {
 }
 
 impl SessionControl {
+    /// Apply a submission once, before the next output or a reader that
+    /// starts before any output arrives.
+    fn screen_after_input(&self) -> MutexGuard<'_, screen::ScreenHistory> {
+        let mut screen = lock(&self.screen);
+        if self.line_sent.swap(false, Ordering::Relaxed) {
+            screen.line_sent();
+        }
+        screen
+    }
+
     /// Waits until the session's pump ended.
     async fn released(&self) {
         loop {
@@ -1905,7 +1915,7 @@ impl Pump {
         // The screen has every byte received, a batch not yet sent included:
         // it goes out first, so the reader hears none of it again.
         self.flush();
-        let checkpoint = lock(&self.control.screen).checkpoint();
+        let checkpoint = self.control.screen_after_input().checkpoint();
         // A screen the model cannot draw: the request is dropped with `make`.
         if let Ok(checkpoint) = checkpoint {
             observed.screen().install(number, make(checkpoint));
@@ -2167,10 +2177,7 @@ impl Pump {
             }
         }
         {
-            let mut screen = lock(&self.control.screen);
-            if self.control.line_sent.load(Ordering::Relaxed) {
-                screen.line_sent();
-            }
+            let mut screen = self.control.screen_after_input();
             for bytes in chunk.chunks(RECENT_OUTPUT) {
                 screen.output(bytes);
             }

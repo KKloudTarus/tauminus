@@ -139,6 +139,23 @@ impl ShellTracker {
             .collect()
     }
 
+    /// Without shell marks the submission starts the command. Between an
+    /// output mark and the return to the shell, Enter belongs to the program.
+    pub(super) fn submitted(&mut self) {
+        if self
+            .marks
+            .back()
+            .is_none_or(|last| last.mark != Mark::Output)
+        {
+            self.start_command();
+        }
+    }
+
+    fn start_command(&mut self) {
+        self.heard.running_title = None;
+        self.heard.progress = None;
+    }
+
     /// `mark` came at `came`, with the model's cursor where it is now.
     /// `untouched`: no line was sent to the session before it.
     pub(super) fn mark(
@@ -150,8 +167,7 @@ impl ShellTracker {
     ) {
         let folder = self.heard.folder.take();
         if mark == Mark::Output {
-            self.heard.running_title = None;
-            self.heard.progress = None;
+            self.start_command();
         }
         if mark == Mark::Input && self.at_prompt && !self.prompted {
             self.prompted = true;
