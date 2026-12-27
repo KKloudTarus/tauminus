@@ -23,7 +23,7 @@ use tauminus_app::held::{
     attach, profile,
 };
 use tauminus_app::held_host::kept_sessions;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use tauminus_app::ports::ProbeRoot;
 use tauminus_app::ports::{
     BoxFuture, Foreground, HeldNote, KeptSession, KeptShells, KeptState, LaunchError, PtyLauncher,
@@ -137,7 +137,7 @@ impl Holders {
             holders: self.clone(),
             id,
             observed: AtomicBool::new(false),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             root: std::sync::OnceLock::new(),
         })
     }
@@ -491,7 +491,7 @@ struct SocketDial {
     id: HeldId,
     /// The passive observer may read what its program runs.
     observed: AtomicBool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     root: std::sync::OnceLock<Option<foreground::roots::RootLease>>,
 }
 
@@ -582,7 +582,7 @@ impl HolderDial for SocketDial {
         })
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn probe_root(&self, pid: u32) -> Option<ProbeRoot> {
         let register = || {
             let observed = self.observed.load(Ordering::Relaxed);

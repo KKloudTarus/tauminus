@@ -24,7 +24,7 @@ use std::sync::{Mutex, PoisonError};
 
 use tauminus_app::ports::{
     ExitCallback, ExitWatch, ExitWatchError, ObserverCapability, ProcessIdentity, ReadFailure,
-    Unavailable, UnsupportedReason,
+    Unavailable, UnsupportedReason, WaitEnd,
 };
 use tauminus_domain::agent_product::{AgentProduct, evidence};
 use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
@@ -442,7 +442,7 @@ unsafe extern "system" fn fired(context: *mut c_void, _timed_out: u8) {
     if !callback.is_null() {
         // SAFETY: swapped out once, so this is its only owner.
         let callback = unsafe { Box::from_raw(callback) };
-        callback();
+        callback(WaitEnd::Exited);
     }
 }
 
