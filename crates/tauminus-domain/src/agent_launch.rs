@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! What an agent launch is made of before any process starts (spec 9.1,
-//! ADR 0037): which agent CLI, and the tokens that tie the launch to the
-//! journal and to the status hook.
+//! ADR 0037): which agent CLI, and the tokens that name the launch.
 
 use std::fmt;
 
@@ -110,35 +109,32 @@ impl fmt::Display for AgentCli {
     }
 }
 
-/// Policy applied to a process. Mandatory safeguards remain internal.
+/// Policy applied to a process.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum AgentMode {
     /// Interactive CLI policy.
     #[default]
     Normal,
-    /// Mandatory safeguards for orchestration and unattended processes.
-    Required,
     /// Native, per-tool YOLO grant.
     Yolo,
 }
 
 impl AgentMode {
-    /// Stable launch record id. The helper still uses its existing wire names.
+    /// Stable launch record id.
     #[must_use]
     pub const fn id(self) -> &'static str {
         match self {
             Self::Normal => "normal",
-            Self::Required => "supervised",
             Self::Yolo => "yolo",
         }
     }
 
-    /// Parses historical records and helper requests. Never used to grant privileges.
+    /// Parses historical records. Never used to grant privileges. A record of
+    /// the supervised mode, which is gone (#1169), reads as Normal.
     #[must_use]
     pub fn from_id(id: &str) -> Option<Self> {
         match id {
-            "normal" => Some(Self::Normal),
-            "supervised" => Some(Self::Required),
+            "normal" | "supervised" => Some(Self::Normal),
             "full-access" | "yolo" => Some(Self::Yolo),
             _ => None,
         }
@@ -193,9 +189,7 @@ pub struct LaunchTokenError;
 
 /// A 128-bit random token as 32 lower-case hex digits: the agent key in
 /// `TAUMINUS_AGENT` and the runtime session token in `TAUMINUS_SESSION`
-/// (ADR 0037, ADR 0044, ADR 0045). The helper and the status hook refuse
-/// any other shape, so a launch never carries one. It names a launch; it
-/// is not a secret.
+/// (ADR 0037, ADR 0044). It names a launch; it is not a secret.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LaunchToken(String);
 
@@ -240,26 +234,14 @@ impl fmt::Display for LaunchToken {
     }
 }
 
-/// Codex releases checked with the offline supervised TUI policy fixture.
-/// The launcher and helper both require an exact match.
-pub const SUPERVISED_CODEX_VERSIONS: &[&str] = &[
-    "0.149.0", "0.149.1", "0.150.0", "0.150.1", "0.151.0", "0.152.0", "0.152.1", "0.153.0",
-    "0.153.1", "0.153.2", "0.153.3", "0.153.4", "0.154.0", "0.155.0", "0.155.1", "0.156.0",
-    "0.156.1", "0.157.0", "0.157.1", "0.158.0", "0.159.0", "0.159.1", "0.159.2", "0.159.3",
-    "0.160.0", "0.160.1", "0.161.0", "0.162.0", "0.162.1", "0.163.0", "0.164.0", "0.165.0",
-    "0.166.0", "0.167.0", "0.167.1", "0.167.2", "0.168.0", "0.169.0", "0.169.1", "0.170.0",
-    "0.171.0", "0.172.0", "0.173.0", "0.174.0", "0.175.0",
-];
-
-/// Codex releases verified for interactive local YOLO (#1040), apart from the
-/// supervised list so adding one never changes supervised or helper behaviour.
+/// Codex releases verified for interactive local YOLO (#1040).
 /// `tests/codex_yolo_policy.py` in `tauminus-agents` reads the official TUI's
 /// own `/status` offline: `--dangerously-bypass-approvals-and-sandbox` shows
 /// Full Access over a read-only or on-request config file, over `--sandbox`
 /// and over a `-c approval_policy` override, and Codex itself refuses it with
 /// `--ask-for-approval`. 0.154.0, 0.179.0 and 0.180.0 passed it on Linux x86-64;
-/// the releases before 0.179.0 were eligible through the supervised list and
-/// stay so. 0.176.0 to 0.178.x were never checked and stay excluded.
+/// the releases before 0.179.0 passed an earlier policy fixture (#1169) and
+/// stay eligible. 0.176.0 to 0.178.x were never checked and stay excluded.
 pub const YOLO_CODEX_VERSIONS: &[&str] = &[
     "0.149.0", "0.149.1", "0.150.0", "0.150.1", "0.151.0", "0.152.0", "0.152.1", "0.153.0",
     "0.153.1", "0.153.2", "0.153.3", "0.153.4", "0.154.0", "0.155.0", "0.155.1", "0.156.0",
@@ -269,9 +251,8 @@ pub const YOLO_CODEX_VERSIONS: &[&str] = &[
     "0.171.0", "0.172.0", "0.173.0", "0.174.0", "0.175.0", "0.179.0", "0.180.0",
 ];
 
-/// First argument before `--` that cannot run the pinned interactive Codex
-/// TUI against the helper. The supervised launcher and the helper's
-/// `codex-supervised` mode share this list.
+/// First argument before `--` that is not known to open the interactive Codex
+/// TUI. YOLO starts with none.
 #[must_use]
 pub fn first_disallowed_codex_arg<'a, I>(args: I) -> Option<&'a str>
 where

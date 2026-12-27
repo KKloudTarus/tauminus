@@ -77,14 +77,6 @@ When you open an agent on a saved host, it runs in Normal mode. The CLI
 uses its own approval settings. Full access (YOLO) is available only on
 This computer after you confirm the selected tools in a system dialog.
 
-Normal mode skips the supervised Codex version check. When supervision
-is required, stable Codex releases before 0.149.0 use approval and sandbox
-flags directly. Later releases need a verified helper. On POSIX systems,
-the release must match an entry in
-[`SUPERVISED_CODEX_VERSIONS`](../crates/tauminus-domain/src/agent_launch.rs)
-(0.149.0 through 0.175.0). On local Windows x64, the helper accepts only
-0.175.0.
-
 A host needs no extra software for terminals. Without the guard helper on the
 host, an SSH terminal or remote agent ends with its connection. With it, most of
 them go on when the connection is lost or the app quits
