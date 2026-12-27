@@ -1889,6 +1889,8 @@ mod tests {
                 loop {
                     match std::fs::read_to_string(&stat) {
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                        // It went between the open and the read.
+                        Err(e) if e.raw_os_error() == Some(nix::libc::ESRCH) => break,
                         Ok(s)
                             if s.rsplit_once(") ")
                                 .is_some_and(|(_, state)| state.starts_with('Z')) =>

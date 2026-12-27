@@ -283,8 +283,11 @@ async fn dynamic_forward_serves_socks5_and_socks4a() {
     four.read_exact(&mut back).await.unwrap();
     assert_eq!(&back, b"4a");
 
-    // A port nothing listens on is refused, not hung.
-    let closed = free_loopback_port();
+    // A port nothing listens on is refused, not hung. This one is taken, so no
+    // other test can get it meanwhile.
+    let taken = tokio::net::TcpSocket::new_v4().unwrap();
+    taken.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let closed = taken.local_addr().unwrap().port();
     let mut refused = TcpStream::connect(proxy).await.unwrap();
     let mut request = vec![5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1];
     request.extend_from_slice(&closed.to_be_bytes());
@@ -541,14 +544,12 @@ fn free_loopback_port() -> u16 {
         .port()
 }
 
-/// Waits until nothing accepts on `port`, which a stopped listener may
-/// take a moment to reach.
+/// Waits until nothing listens on `port`, which a stopped listener may
+/// take a moment to reach. It does not connect: another test may have the port
+/// by then, and counts its connections.
 async fn wait_until_refused(port: u16) {
     let deadline = Instant::now() + Duration::from_secs(5);
-    while TcpStream::connect((Ipv4Addr::LOCALHOST, port))
-        .await
-        .is_ok()
-    {
+    while std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err() {
         assert!(Instant::now() < deadline, "port {port} still accepts");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -558,24 +559,23 @@ async fn wait_until_refused(port: u16) {
 async fn a_rule_restarts_on_the_same_port_at_once() {
     let Some(setup) = setup().await else { return };
     let echo = echo_server().await;
-    let port = free_loopback_port();
-    for (kind, forward) in [
-        (
-            "local",
-            Forward::Local {
-                bind: loopback(port),
-                to: to_loopback(echo),
-            },
-        ),
-        (
-            "remote",
-            Forward::Remote {
-                bind: loopback(port),
-                to: to_loopback(echo),
-            },
-        ),
-    ] {
-        let first = setup.connection.start_forward(&forward).await.unwrap();
+    for kind in ["local", "remote"] {
+        let mut tries = 0;
+        let (port, forward, first) = loop {
+            let port = free_loopback_port();
+            let (bind, to) = (loopback(port), to_loopback(echo));
+            let forward = if kind == "local" {
+                Forward::Local { bind, to }
+            } else {
+                Forward::Remote { bind, to }
+            };
+            // A connection of another test can take a free port first.
+            match setup.connection.start_forward(&forward).await {
+                Ok(first) => break (port, forward, first),
+                Err(e) => assert!(tries < 5, "{kind}: {e}"),
+            }
+            tries += 1;
+        };
         round_trip(first.port(), 1024).await;
         first.stop(Duration::from_secs(2)).await;
         let again = setup
