@@ -2589,6 +2589,8 @@ mod tests {
     async fn a_selected_network_batch_agent_starts_in_its_confirmed_directory() {
         use tauminus_app::ports::TerminalEvent;
         use tauminus_domain::{HostRef, OsFamily, TerminalSize};
+        // Its launch maps a letter, which the other launching tests count.
+        let _launches = one_launcher();
         let temp = tempfile::tempdir().unwrap();
         if !unc(temp.path()).is_dir() {
             eprintln!("requires access to the local drive share");
@@ -3006,17 +3008,25 @@ mod tests {
         let held = LAUNCHES
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Launches {
-            before: mapped(),
-            _held: held,
-        }
+        made_now().clear();
+        Launches { _held: held }
     }
 
-    /// One test's turn to launch. A test that fails leaves no letter behind:
-    /// those it mapped would change what the tests after it start with.
+    /// The (letter, share) mappings the test whose turn it is made: with
+    /// [`map`], or by a launch on a letter no drive used.
+    #[cfg(windows)]
+    fn made_now() -> std::sync::MutexGuard<'static, Vec<(String, String)>> {
+        static MADE: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+        MADE.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// One test's turn to launch. A test that fails removes the mappings it
+    /// made while they still name the share it made them for, since they
+    /// would change what the tests after it start with. A mapping it did
+    /// not make, or that changed hands, stays.
     #[cfg(windows)]
     struct Launches {
-        before: Vec<(String, String)>,
         _held: std::sync::MutexGuard<'static, ()>,
     }
 
@@ -3031,24 +3041,60 @@ mod tests {
             if !std::thread::panicking() {
                 return;
             }
-            let keep = self
-                .before
+            let made = std::mem::take(&mut *made_now());
+            if made.is_empty() {
+                return;
+            }
+            let drops = made
                 .iter()
-                .map(|(letter, _)| format!("'{letter}'"))
+                .map(|(letter, share)| format!("Drop '{letter}' '{share}'"))
                 .collect::<Vec<_>>()
-                .join(",");
+                .join("; ");
             let _ = std::process::Command::new("powershell.exe")
                 .args([
                     "-NoLogo",
                     "-NoProfile",
                     "-Command",
                     &format!(
-                        "$keep = @({keep}); $n = New-Object -ComObject WScript.Network; $d = @($n.EnumNetworkDrives()); \
-                         for ($i = 0; $i + 1 -lt $d.Count; $i += 2) {{ if ($keep -notcontains $d[$i]) {{ try {{ $n.RemoveNetworkDrive($d[$i], $true, $false) }} catch {{ }} }} }}"
+                        "$n = New-Object -ComObject WScript.Network; $d = @($n.EnumNetworkDrives()); \
+                         function Drop($letter, $share) {{ for ($i = 0; $i + 1 -lt $d.Count; $i += 2) {{ if ($d[$i] -eq $letter -and $d[$i + 1] -eq $share) {{ try {{ $n.RemoveNetworkDrive($letter, $true, $false) }} catch {{ }} }} }} }}; {drops}"
                     ),
                 ])
                 .output();
         }
+    }
+
+    /// A test that fails removes the mapping it made, and leaves one made
+    /// during its turn by someone else.
+    #[cfg(windows)]
+    #[test]
+    fn a_failing_test_removes_only_the_mapping_it_made() {
+        // A name for the share no launch maps: between the failure and the
+        // checks, the tests that launch take their turns, and a launch would
+        // use a letter of its share.
+        let share =
+            share_of(&unc(&std::env::temp_dir())).replacen(r"\\localhost\", r"\\127.0.0.1\", 1);
+        let letters = std::sync::Mutex::new(Vec::new());
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _launches = one_launcher();
+            let free = free_letters();
+            let (own, other) = (free[0].clone(), free[1].clone());
+            map(&own, &share, false);
+            ps(&format!(
+                "(New-Object -ComObject WScript.Network).MapNetworkDrive('{other}', '{share}', $false)"
+            ));
+            *letters.lock().unwrap() = vec![own, other];
+            panic!("the test fails with both letters mapped");
+        }));
+        let _launches = one_launcher();
+        let [own, other] = <[String; 2]>::try_from(letters.lock().unwrap().clone()).unwrap();
+        let after = mapped();
+        if after.contains(&(other.clone(), share.clone())) {
+            unmap(&other, false);
+        }
+        assert!(failed.is_err());
+        assert!(!after.contains(&(own, share.clone())), "{after:?}");
+        assert!(after.contains(&(other, share)), "{after:?}");
     }
 
     /// The network drives once they are `expected` again, or as they are
@@ -3313,8 +3359,8 @@ mod tests {
         pipe: String,
     }
 
-    /// A launch a failing test leaves ends with its processes, and its letter
-    /// goes, so the tests after it find the mappings as they were. Nothing
+    /// A launch a failing test leaves ends with its processes. Its letter is
+    /// the turn's to remove, if the launch made it ([`Launches`]). Nothing
     /// here may panic: it runs while the test unwinds.
     #[cfg(windows)]
     impl Drop for Waiting {
@@ -3335,10 +3381,8 @@ mod tests {
                     "-NoProfile",
                     "-Command",
                     &format!(
-                        "{} | ForEach-Object {{ taskkill.exe /F /T /PID $_.ProcessId }}; \
-                         try {{ (New-Object -ComObject WScript.Network).RemoveNetworkDrive('{}', $true, $false) }} catch {{ }}",
-                        started_by(script),
-                        self.drive.0
+                        "{} | ForEach-Object {{ taskkill.exe /F /T /PID $_.ProcessId }}",
+                        started_by(script)
                     ),
                 ])
                 .output();
@@ -3347,6 +3391,7 @@ mod tests {
 
     #[cfg(windows)]
     fn start_waiting(tag: &str) -> Waiting {
+        let before = mapped();
         let dir = scratch(tag);
         let share = unc(&dir.join("work"));
         let waits = dir.join("waits.cmd");
@@ -3368,6 +3413,9 @@ mod tests {
             !cd.is_empty()
         });
         let drive = (cd[..2].to_ascii_uppercase(), share_of(&share));
+        if !before.contains(&drive) {
+            made_now().push(drive.clone());
+        }
         assert!(mapped().contains(&drive), "{drive:?}");
         Waiting {
             dir,
@@ -3403,6 +3451,7 @@ mod tests {
         ps(&format!(
             "(New-Object -ComObject WScript.Network).MapNetworkDrive('{letter}', '{share}', ${remembered})"
         ));
+        made_now().push((letter.to_owned(), share.to_owned()));
     }
 
     /// Removes a letter by force, and its remembered connection with
