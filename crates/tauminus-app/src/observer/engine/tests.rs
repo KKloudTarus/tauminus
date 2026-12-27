@@ -1193,6 +1193,92 @@ fn a_command_started_while_a_prompt_return_read_is_in_flight_is_looked_for() {
     assert_eq!(sim.agent(1).as_deref(), Some("claude-code"));
 }
 
+/// A picture comes with the modes of the program in front, while the read that
+/// left before it is under way and has found the program from before.
+#[test]
+fn a_read_from_before_an_attach_state_decides_nothing() {
+    let codex = || agent("codex", CODEX);
+    for before in [
+        agent("claude-code", CLAUDE),
+        ForegroundRead::NoForeground,
+        ForegroundRead::OtherProcess,
+    ] {
+        // The read leaves at 3150 and lands at 3160.
+        for (switch, interactive) in [(3155, true), (3161, true), (3155, false), (3161, false)] {
+            if switch > 3160 && before != agent("claude-code", CLAUDE) {
+                // It was applied, and has ended the run.
+                continue;
+            }
+            let earlier = before.clone();
+            let mut sim = Sim::new(Box::new(move |_, at| match at {
+                ..3100 => agent("claude-code", CLAUDE),
+                _ if at < switch => earlier.clone(),
+                _ => codex(),
+            }));
+            sim.attach(local(1), true);
+            sim.run(3000);
+            sim.evidence(1, Evidence::Attach { interactive: true });
+            sim.run(switch);
+            assert_eq!(sim.agent(1).as_deref(), Some("claude-code"));
+            assert_eq!(sim.reads.last(), Some(&(sid(1), 3150)));
+            sim.evidence(1, Evidence::Attach { interactive });
+            sim.run(10_000);
+            let what = format!("{before:?}, {switch}, {interactive}");
+            let name = |is: bool| is.then(|| "codex".to_owned());
+            assert_eq!(sim.agent(1), name(interactive), "{what}");
+            assert_eq!(sim.badge(1), name(!interactive), "{what}");
+            let watch = sim.watches.get(&sid(1)).map(|(_, process)| *process);
+            assert_eq!(watch, interactive.then(|| identity(CODEX)), "{what}");
+        }
+    }
+}
+
+/// The new program is found wherever in a window its picture comes, also with
+/// the last read under way.
+#[test]
+fn an_attach_state_is_read_at_any_moment_of_a_window() {
+    for switch in (3000..5200).step_by(7) {
+        // A tool of Claude in front does not end the window, and neither does
+        // what starts Codex.
+        let mut sim = Sim::new(Box::new(move |_, at| match at {
+            ..3000 => agent("claude-code", CLAUDE),
+            _ if at < switch + 600 => ForegroundRead::OtherProcess,
+            _ => agent("codex", CODEX),
+        }));
+        sim.delay = Box::new(|_| 60);
+        sim.attach(local(1), true);
+        sim.run(2999);
+        sim.evidence(1, Evidence::Attach { interactive: true });
+        sim.run(switch);
+        assert_eq!(sim.agent(1).as_deref(), Some("claude-code"), "{switch}");
+        sim.evidence(1, Evidence::Attach { interactive: true });
+        sim.run(switch + 5000);
+        assert_eq!(sim.agent(1).as_deref(), Some("codex"), "{switch}");
+        assert_eq!(sim.watches[&sid(1)].1, identity(CODEX), "{switch}");
+    }
+}
+
+/// Pictures of one agent, some while a read is under way, keep its run and its
+/// exit wait, and the reads stop soon after the last.
+#[test]
+fn attach_states_of_one_agent_keep_its_run() {
+    let mut sim = Sim::new(starts("claude-code", CLAUDE, 0));
+    sim.attach(local(1), true);
+    sim.run(3000);
+    let watch = sim.watches[&sid(1)];
+    for at in (3000..5000).step_by(155) {
+        sim.run(at);
+        sim.evidence(1, Evidence::Attach { interactive: true });
+        assert_eq!(sim.shown(1), Some(("claude-code".into(), false)));
+    }
+    sim.run(20_000);
+    assert_eq!(sim.shown(1), Some(("claude-code".into(), false)));
+    assert_eq!(sim.watches[&sid(1)], watch);
+    let reads = [(3000, 5000), (5000, 20_000)];
+    let reads = reads.map(|(from, to)| reads_between(&sim, from, to).len());
+    assert_eq!(reads, [6, 1]);
+}
+
 /// Another process until `until`, then `cli` as `pid`.
 fn other_then(until: u64, cli: &'static str, pid: u32) -> World {
     Box::new(move |_, at| {

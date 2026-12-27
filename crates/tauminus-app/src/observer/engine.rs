@@ -20,7 +20,9 @@
 //! still planning probes is kept: an Enter in a TUI, or a burst of them,
 //! never restarts it. With no fresh run, the latest submit or command
 //! start made during the window is remembered, and a prompt return moves
-//! it to its own time. The pane also counts the lines entered with no
+//! it to its own time. An attach state is remembered too, also with a fresh
+//! run, and discards the read in flight, which may have found the program
+//! from before. The pane also counts the lines entered with no
 //! fresh run whose command has not returned: a prompt return with lines
 //! still waiting starts the next one at that time, even when its own Enter
 //! opened the window that is planning, and a command start with none
@@ -392,9 +394,9 @@ impl Pane {
         floor
     }
 
-    /// A submit or command start at `now` with no fresh run in front. A
-    /// window still planning probes is never restarted: the command waits
-    /// for it to end and then gets a window of its own.
+    /// A submit or command start at `now` with no fresh run in front, or an
+    /// attach state. A window still planning probes is never restarted: what
+    /// came waits for it to end and then gets a window of its own.
     fn submit(&mut self, now: u64) {
         if self.planning() {
             self.restart = Some(now);
@@ -700,7 +702,10 @@ impl RunTracker {
                 // have been replaced unseen, so it counts for the next one too.
                 pane.interactive = interactive.then_some(seen);
                 pane.last_edge = pane.interactive;
-                pane.open(now);
+                // Nor does the read in flight count: it may have found the
+                // program from before.
+                pane.in_flight = None;
+                pane.submit(now);
             }
             Evidence::Reconnect => pane.open(now),
             Evidence::CommandStart => {

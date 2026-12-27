@@ -445,6 +445,45 @@ impl Steps {
     }
 }
 
+/// A picture comes while a read is under way that has found the agent from
+/// before it, which still runs.
+#[tokio::test(start_paused = true)]
+async fn a_read_from_before_a_picture_does_not_keep_the_agent_from_before() {
+    let mut steps = Steps::new(crate::observer::feed::EVIDENCE_QUEUE);
+    steps.picture();
+    steps.read(|_, _| {}).await;
+    let shown = |steps: &Steps| {
+        let rows = steps.hub.snapshot().rows.into_iter();
+        rows.map(|row| row.status.cli.as_str().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shown(&steps), ["codex"]);
+
+    steps.picture();
+    steps.driver.catch_up(None);
+    wait(150).await;
+    let probes = steps.driver.tracker.due(steps.driver.now());
+    assert_eq!(probes.len(), 1);
+    wait(5).await;
+    steps.picture();
+    wait(5).await;
+    steps
+        .driver
+        .applied(probes, Some(vec![agent("codex", CODEX)]));
+    assert_eq!(shown(&steps), ["codex"]);
+    assert_eq!(steps.probe.waits(), 1);
+    let claude = agent("claude-code", CLAUDE);
+    steps.probe.set(root(1), claude.clone());
+    for _ in 0..20 {
+        wait(100).await;
+        let probes = steps.driver.tracker.due(steps.driver.now());
+        let found = vec![claude.clone(); probes.len()];
+        steps.driver.applied(probes, Some(found));
+    }
+    assert_eq!(shown(&steps), ["claude-code"]);
+    assert_eq!(steps.probe.waits(), 1);
+}
+
 /// Enter comes after the picture of a prompt, while a read is under way: the
 /// read decides nothing before the line is known, wherever that waits. Only a
 /// line that found room after the first read changes nothing, as in any pane.
