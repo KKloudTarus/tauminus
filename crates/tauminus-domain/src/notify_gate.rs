@@ -273,7 +273,11 @@ mod tests {
             gate.take(Duration::ZERO, &pane, None, |_| true),
             Some(Notice::NeedsInput)
         );
-        gate.report(INTERVAL.checked_sub(HOLD).unwrap(), &pane, Notice::Completed);
+        gate.report(
+            INTERVAL.checked_sub(HOLD).unwrap(),
+            &pane,
+            Notice::Completed,
+        );
         gate.remove(&pane);
         assert_eq!(gate.cooldown(&pane), Some(INTERVAL));
         assert_eq!(gate.take(INTERVAL, &pane, None, |_| true), None);
@@ -291,7 +295,11 @@ mod tests {
             Some(Notice::Failed)
         );
         gate.remove(&pane);
-        gate.report(INTERVAL.checked_sub(HOLD).unwrap(), &pane, Notice::Completed);
+        gate.report(
+            INTERVAL.checked_sub(HOLD).unwrap(),
+            &pane,
+            Notice::Completed,
+        );
         gate.expire(&pane, INTERVAL);
         assert_eq!(
             gate.take(INTERVAL, &pane, None, |_| true),
