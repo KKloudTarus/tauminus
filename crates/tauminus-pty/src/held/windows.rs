@@ -132,9 +132,10 @@ pub(super) fn bridge(stream: UnixStream, runtime: &tokio::runtime::Handle) -> io
                     _ => break,
                 }
             }
-            // Also wakes the reader, which waits for the holder. What the
-            // holder sent before is still read.
-            let _ = outgoing.shutdown(Shutdown::Both);
+            // The holder sees the app's end of writing. Its reading goes on:
+            // what the holder sends after, as its last output and its exit,
+            // still comes. Dropping the app's side closes the rest.
+            let _ = outgoing.shutdown(Shutdown::Write);
         })?;
     Ok(Bridged {
         stream: app,
