@@ -1566,6 +1566,71 @@ function screen(app: Workbench, pane: PaneId): string {
   ).join("\n");
 }
 
+/**
+ * Two restored tabs with the Home terminal shown. The agent's saved pane still
+ * attaches, and its restore had no list to learn the agent's key from. The
+ * list asked for by a pick is held, and fails.
+ */
+async function restoredAttaching() {
+  const backend = new Listed();
+  const key = fakeAgents.openPlain(codex);
+  backend.live.push(running("session-1", key));
+  backend.failure = new SessionCommandError({ code: "unavailable", message: UNLISTED });
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  onTestFinished(() => vi.mocked(console.warn).mockRestore());
+  let answer!: () => void;
+  const answered = new Promise<void>((resolve) => (answer = resolve));
+  const store = fakeWorkspace();
+  const tab = { title: "", hostId: null, projectId: "home", folder: null };
+  await store.save({
+    tabs: [
+      {
+        ...tab,
+        id: "shell",
+        kind: "terminal",
+        tree: { kind: "pane", launch: { kind: "local" } },
+      },
+      {
+        ...tab,
+        id: "codex",
+        kind: "agent",
+        tree: {
+          kind: "pane",
+          launch: { kind: "unavailable", label: "Codex", reason: "plainAgent" },
+          session: "session-1",
+        },
+      },
+    ],
+    activeTab: "shell",
+  });
+  const made = await setup({
+    store,
+    sessions: {
+      ...backend.client,
+      attach: async (id, events, kind) => {
+        await answered;
+        return { ...(await backend.client.attach!(id, events, kind)), agentKey: key };
+      },
+    },
+  });
+  await show(made.app);
+  const [shell, agent] = made.app.workspace.getSnapshot().tabs;
+  expect(made.app.workspace.activeTab?.id).toBe(shell!.id);
+  expect(made.app.agentActivity.agentPane(key)).toBeUndefined();
+  const toasts: string[] = [];
+  made.app.onToast((message) => toasts.push(message));
+  backend.lists = 0;
+  const release = backend.hold();
+  /** Once the pick waits for its list, the pane attaches and learns the key. */
+  const attach = async () => {
+    await waitFor(() => expect(backend.lists).toBe(1));
+    answer();
+    await waitFor(() => expect(made.app.agentActivity.agentPane(key)).toBeDefined());
+  };
+  const tabs = () => made.app.workspace.getSnapshot().tabs;
+  return { ...made, backend, key, toasts, tabs, shell: shell!, agent: agent!, attach, release };
+}
+
 describe("opening a row whose agent has no pane", () => {
   it("shows its running session in one tab after two quick clicks", async () => {
     const { app, agents, backend, tabs, before } = await paneless();
@@ -1781,6 +1846,81 @@ describe("opening a row whose agent has no pane", () => {
     expect(tabs()).toHaveLength(before + 2);
     expect(backend.attached).toEqual(["session-1"]);
     expect(toasts).toEqual([]);
+  });
+
+  it.each(["row", "palette", "Needs input", "notice"] as const)(
+    "shows the pane that attached while the list failed, picked from the %s",
+    async (from) => {
+      const made = await restoredAttaching();
+      const { app, agents, key, lifecycle, backend, toasts, tabs, agent } = made;
+      if (from === "row") await codexRow().click();
+      else if (from === "notice") lifecycle.openAgentNotice(key);
+      else if (from === "palette") {
+        app.setPaletteOpen(true);
+        await page.getByRole("combobox").fill("codex");
+        // The other "Codex" option is the tab.
+        await page.getByRole("option", { name: "Codex This computer" }).click();
+      } else {
+        agents.report(key, { activity: "needsInput", inputKind: "permission" });
+        await trigger().click();
+        await flyout()
+          .getByRole("button", { name: /^Codex/u })
+          .click();
+      }
+      await made.attach();
+      made.release();
+      await waitFor(() => expect(app.workspace.activeTab?.id).toBe(agent.id));
+      await settle();
+      expect(toasts).toEqual([]);
+      expect(backend.attached).toEqual(["session-1"]);
+      expect(tabs()).toHaveLength(2);
+    },
+  );
+
+  it("leaves a newer pick shown though the pane attached while the list failed", async () => {
+    const made = await restoredAttaching();
+    const { app, backend, toasts, shell } = made;
+    await codexRow().click();
+    await made.attach();
+    app.tabs.showTabFromPalette(shell.id);
+    made.release();
+    await settle();
+    await settle();
+    expect(app.workspace.activeTab?.id).toBe(shell.id);
+    expect(toasts).toEqual([]);
+    expect(backend.attached).toEqual(["session-1"]);
+  });
+
+  it("leaves a question its keyboard though the pane attached while the list failed", async () => {
+    const made = await restoredAttaching();
+    const { app, backend, toasts, shell } = made;
+    await codexRow().click();
+    await made.attach();
+    await askOutside();
+    const field = page.getByLabelText("Password");
+    await expect.element(field).toHaveFocus();
+    made.release();
+    await waitFor(() => expect(toasts).toEqual([ANSWER_FIRST]));
+    await settle();
+    await expect.element(field).toHaveFocus();
+    expect(app.workspace.activeTab?.id).toBe(shell.id);
+    expect(backend.attached).toEqual(["session-1"]);
+  });
+
+  it("leaves a dialog its keyboard when the pane attached while the list failed", async () => {
+    const made = await restoredAttaching();
+    const { app, agents, backend, toasts, agent } = made;
+    agents.report(agents.openPlain(startRequest), {
+      activity: "needsInput",
+      inputKind: "permission",
+    });
+    await codexRow().click();
+    await made.attach();
+    await trigger().click();
+    await keepsFocus(shownFlyout, made.release);
+    expect(app.workspace.activeTab?.id).toBe(agent.id);
+    expect(toasts).toEqual([]);
+    expect(backend.attached).toEqual(["session-1"]);
   });
 
   it("focuses a pane of the agent that appeared, though the list says it ended", async () => {

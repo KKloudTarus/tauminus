@@ -1203,7 +1203,9 @@ export class SavedWorkspaces {
       layout === this.#layout &&
       this.#wanted === request &&
       this.#app.workspace.choices === this.#choicesThen;
-    let list: readonly LiveSessionView[];
+    let list: readonly LiveSessionView[] = [];
+    // Said only if no pane took the agent meanwhile.
+    let failed: { readonly error: unknown } | undefined;
     try {
       // A pane still opening an agent there does not know its key yet. The list
       // is read after it, so an agent that ended meanwhile is not taken to run.
@@ -1216,8 +1218,7 @@ export class SavedWorkspaces {
       );
       list = (await this.#sessions.list?.()) ?? [];
     } catch (error) {
-      if (wanted()) this.#app.toast(messageOf(error), { kind: "error" });
-      return false;
+      failed = { error };
     }
     if (!wanted()) return false;
     const id = agentKeyId(key);
@@ -1230,6 +1231,10 @@ export class SavedWorkspaces {
     )
       return false;
     if (this.showAgent(key, this.#mayFocus)) return true;
+    if (failed) {
+      this.#app.toast(messageOf(failed.error), { kind: "error" });
+      return false;
+    }
     if (!one) {
       // A lost link says nothing of the process. The list can say so before the row turns stale.
       const stale = this.#app.agentSessions
