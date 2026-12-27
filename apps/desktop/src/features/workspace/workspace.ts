@@ -35,7 +35,7 @@ import {
 
 /** What the workspace needs from a terminal; `TerminalController` satisfies it. */
 export interface PaneTerminal {
-  /** An agent pane stays available for an explicit conversation resume. */
+  /** An agent pane stays after a clean exit: its last screen, and a conversation to resume if it has one. */
   readonly keepAfterExit?: boolean;
   /** It failed to show a session that may go on, so it is not over. */
   readonly mayStillRun?: boolean;

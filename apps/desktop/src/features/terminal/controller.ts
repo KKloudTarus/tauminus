@@ -1665,11 +1665,9 @@ export class TerminalController {
       : undefined;
   }
 
+  /** An agent's last screen stays to be read, also when no conversation can be resumed. */
   get keepAfterExit(): boolean {
-    // The PTY may exit before the open reply supplies its conversation.
-    return (
-      this.#spec.kind === "plain-agent" && (this.#opening || this.#spec.conversation !== undefined)
-    );
+    return this.#spec.kind === "plain-agent";
   }
 
   /** The CLI supplied a recognized prompt, turn or result. */

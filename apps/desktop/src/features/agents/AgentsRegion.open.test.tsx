@@ -2338,11 +2338,9 @@ describe("what a session is called", () => {
   });
 
   it("is its tab's name in the palette once it exited and the pane stayed", async () => {
-    const { app, agents, host, pane, key, tabId } = await hostRow();
+    const { app, agents, pane, key, tabId } = await hostRow();
     app.workspace.renameTab(tabId, "Reviewer");
     const controller = app.workspace.terminal(pane)!;
-    // A pane with a conversation to resume outlives its agent.
-    controller.rememberConversation({ hostId: host.id, cli: "claude-code", id: "c1" });
     controller.type("exit\r");
     await waitFor(() => expect(controller.getStatus().kind).toBe("exited"));
     await waitFor(() => expect(agents.rows()).toEqual([]));
@@ -2354,6 +2352,21 @@ describe("what a session is called", () => {
       .poll(() => page.getByRole("option", { name: /^Reviewer/u }).elements())
       .toHaveLength(2);
   });
+});
+
+it("keeps the last screen of an agent that ended cleanly with nothing to resume", async () => {
+  const { app, agents, pane, tabId } = await hostRow();
+  const controller = app.workspace.terminal(pane)!;
+  controller.type("echo APPLE\r");
+  await waitFor(() => expect(screen(app, pane)).toMatch(/^APPLE/mu));
+  controller.type("exit\r");
+  await waitFor(() => expect(controller.getStatus()).toMatchObject({ kind: "exited", code: 0 }));
+  await waitFor(() => expect(agents.rows()).toEqual([]));
+  await settle();
+  expect(controller.lostConversation).toBeUndefined();
+  expect(app.workspace.activeTab?.id).toBe(tabId);
+  expect(app.workspace.terminal(pane)).toBe(controller);
+  expect(screen(app, pane)).toMatch(/^APPLE/mu);
 });
 
 /** The element of the pane `pane`. */
