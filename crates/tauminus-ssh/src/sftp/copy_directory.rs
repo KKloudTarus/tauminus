@@ -92,6 +92,25 @@ with tempfile.TemporaryDirectory() as folder:
     assert!(python.wait().unwrap().success());
 }
 
+/// The probe for Replace names no source file. The shell must still hand the
+/// script five arguments, or the server looks unable to replace anything.
+#[cfg(all(test, unix))]
+#[test]
+fn an_argument_without_text_still_reaches_the_remote_script() {
+    let script = HEXLOWER.encode(b"import sys; print(sys.argv[1:])");
+    let command = python_command(&script, &["70", "", "6d", ""]);
+    #[expect(clippy::disallowed_methods, reason = "a test on its own thread")]
+    let output = std::process::Command::new("sh")
+        .args(["-c", &command])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        "['70', '', '6d', '']"
+    );
+}
+
 const PROBE: &str = r#"import ctypes, sys
 lib = ctypes.CDLL(None)
 supported = (sys.platform.startswith("linux") and hasattr(lib, "renameat2")) or (sys.platform == "darwin" and hasattr(lib, "renameatx_np"))
@@ -301,7 +320,13 @@ impl Sftp {
         let target = tauminus_domain::remote_join(parent, ".tauminus-probe");
         self.file_move_request("probe-file", &target, "")
             .await
-            .unwrap_or(false)
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    ?error,
+                    "could not check whether the server can replace a file"
+                );
+                false
+            })
     }
 
     async fn file_move_request(

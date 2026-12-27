@@ -106,6 +106,9 @@ and this project adheres to
   ([#918](https://github.com/KKloudTarus/tauminus/pull/918)).
 - The Broadcast paused badge stays readable beside the pane controls
   ([#936](https://github.com/KKloudTarus/tauminus/pull/936)).
+- **Replace** can be chosen when a file sent to an SSH host with Python 3 meets
+  a file of the same name. The check for it always failed, so it stayed disabled
+  ([#1215](https://github.com/KKloudTarus/tauminus/issues/1215)).
 
 ## [0.1.0] - 2026-12-13
 

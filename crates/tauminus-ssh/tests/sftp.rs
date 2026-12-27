@@ -2203,6 +2203,26 @@ async fn a_new_file_keeps_the_local_files_permissions() {
 }
 
 #[tokio::test]
+async fn a_server_that_moves_files_exclusively_offers_replace_and_leaves_no_probe() {
+    let Some(setup) = setup().await else { return };
+    let folder = setup.scratch.path("kept");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("report"), b"before").unwrap();
+    assert!(
+        setup
+            .sftp
+            .replacement_supported(folder.to_str().unwrap())
+            .await
+    );
+    let names: Vec<_> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["report"]);
+    assert_eq!(std::fs::read(folder.join("report")).unwrap(), b"before");
+}
+
+#[tokio::test]
 async fn sftp_only_folder_copies_publish_nested_bytes_and_refuse_exclusive_staging_early() {
     let Some(setup) = setup_with_config(vec![
         "Subsystem sftp internal-sftp".into(),
