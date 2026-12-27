@@ -3,6 +3,8 @@
 
 //! Only the native picker, OS file drop, or an explicit native approval adds
 //! a selection. Browsing a path and reading a journal confer no authority.
+//! The dedicated benchmark feature also admits its two exact fixture paths;
+//! that policy and state are absent from ordinary builds.
 use super::{ChangeSpec, DirectoryWork, checked, invalid, sftp_failed};
 use crate::ipc::{CommandError, ErrorCode};
 use serde::{Deserialize, Serialize};
@@ -15,6 +17,9 @@ use tauminus_app::ports::{DirIdentity, EntryKind, ProjectFs, TransferLocalPath};
 use tauminus_domain::project_files::sanitize_display_name;
 use tauminus_pty::TransferDirectory;
 use tauri::{Manager, State};
+
+#[cfg(feature = "bench-mixed-profile")]
+mod benchmark;
 
 const MAX_SELECTIONS: usize = 1024;
 const MAX_PROMPT_PATHS: usize = 16;
@@ -94,6 +99,8 @@ struct Plans {
 }
 
 pub(crate) struct TransferGrants {
+    #[cfg(feature = "bench-mixed-profile")]
+    benchmark: benchmark::FixtureGrants,
     acknowledgement_timeout: std::time::Duration,
     plans: Arc<Mutex<Plans>>,
     // One native question at a time, including when multiple panes are planning.
@@ -103,6 +110,8 @@ pub(crate) struct TransferGrants {
 impl Default for TransferGrants {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "bench-mixed-profile")]
+            benchmark: benchmark::FixtureGrants::default(),
             acknowledgement_timeout: FIRST_APPROVAL_ACK,
             plans: Arc::default(),
             prompt: tokio::sync::Mutex::default(),
@@ -340,6 +349,30 @@ fn native_selection(path: &str, access: TransferAccess) -> Result<Selection, Com
 }
 
 impl TransferGrants {
+    pub(super) fn observe_benchmark(&self, id: u32, login: &tauminus_app::Login, home: &str) {
+        #[cfg(feature = "bench-mixed-profile")]
+        self.benchmark.observe(id, login, home);
+        #[cfg(not(feature = "bench-mixed-profile"))]
+        let _ = (self, id, login, home);
+    }
+
+    fn benchmark_approved(
+        &self,
+        id: Option<u32>,
+        access: TransferAccess,
+        paths: &[String],
+    ) -> bool {
+        #[cfg(feature = "bench-mixed-profile")]
+        {
+            self.benchmark.approves(id, access, paths)
+        }
+        #[cfg(not(feature = "bench-mixed-profile"))]
+        {
+            let _ = (self, id, access, paths);
+            false
+        }
+    }
+
     fn generation(&self) -> u64 {
         self.plans
             .lock()
@@ -363,6 +396,8 @@ impl TransferGrants {
     }
 
     pub(crate) fn page_reloaded(&self) {
+        #[cfg(feature = "bench-mixed-profile")]
+        self.benchmark.clear(None);
         let mut plans = self
             .plans
             .lock()
@@ -518,6 +553,8 @@ impl TransferGrants {
     }
 
     pub(super) fn close(&self, session: u32) {
+        #[cfg(feature = "bench-mixed-profile")]
+        self.benchmark.clear(Some(session));
         let mut plans = self
             .plans
             .lock()
@@ -973,7 +1010,9 @@ pub(crate) async fn transfer_authorize<R: tauri::Runtime>(
     if pending.is_empty() {
         return grants.retain_selection(generation, plan, retained, Vec::new());
     }
-    confirm_transfer(app.clone(), &files, id, access, &pending).await?;
+    if !grants.benchmark_approved(id, access, &pending) {
+        confirm_transfer(app.clone(), &files, id, access, &pending).await?;
+    }
     if let Some(id) = id {
         files.sftp(id.into())?;
     }
@@ -1103,8 +1142,82 @@ async fn approved_selection(
 }
 
 #[cfg(test)]
+fn fixture_login(host: &str, address: &str) -> tauminus_app::Login {
+    use tauminus_domain::{AuthOptions, Endpoint, HostName, Route, SshTarget, UserName};
+    let endpoint = Endpoint::new(
+        UserName::parse("bench").unwrap(),
+        HostName::parse(address).unwrap(),
+        2222,
+    )
+    .unwrap();
+    tauminus_app::Login::new(
+        tauminus_domain::HostId::parse(host).unwrap(),
+        SshTarget::new(endpoint, vec![], Route::Direct, AuthOptions::default()).unwrap(),
+        None,
+        Arc::default(),
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(feature = "bench-mixed-profile"))]
+    #[tokio::test]
+    async fn an_ordinary_build_always_requires_transfer_consent() {
+        // Exercise a valid benchmark environment without changing the
+        // environment shared by the other tests in this process.
+        if std::env::var("TAUMINUS_TEST_ORDINARY_CONSENT")
+            .ok()
+            .as_deref()
+            != Some("child")
+        {
+            let profile = std::env::temp_dir().join(format!(
+                "tauminus-mixed-consent-test-{}",
+                std::process::id()
+            ));
+            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "files::grants::tests::an_ordinary_build_always_requires_transfer_consent",
+                ])
+                .env("TAUMINUS_TEST_ORDINARY_CONSENT", "child")
+                .env("TAUMINUS_BENCH_PROFILE", profile)
+                .output()
+                .await
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "{stdout}\n{stderr}"
+            );
+            return;
+        }
+        let profile = PathBuf::from(std::env::var_os("TAUMINUS_BENCH_PROFILE").unwrap());
+        assert!(profile.is_absolute());
+        assert!(
+            profile
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("tauminus-mixed-")
+        );
+        let grants = TransferGrants::default();
+        let login = fixture_login("mixed-sftp", "127.0.0.1");
+        grants.observe_benchmark(7, &login, "/fixture");
+        assert!(!grants.benchmark_approved(
+            Some(7),
+            TransferAccess::Read,
+            &["/fixture/source/payload.bin".into()]
+        ));
+        assert!(!grants.benchmark_approved(
+            None,
+            TransferAccess::Write,
+            &[profile.join("home/received").display().to_string()]
+        ));
+    }
 
     #[test]
     fn the_transfer_question_names_a_host_as_the_user_did() {

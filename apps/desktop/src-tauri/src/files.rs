@@ -322,6 +322,7 @@ fn sftp_failed(error: SftpError) -> CommandError {
     reason = "Tauri injects services separately from the wire fields"
 )]
 pub(crate) async fn sftp_open(
+    grants: State<'_, TransferGrants>,
     hosts: State<'_, crate::hosts::Hosts>,
     vault: State<'_, Arc<tauminus_app::vault::Vault>>,
     gate: State<'_, crate::sync::Gate>,
@@ -346,6 +347,7 @@ pub(crate) async fn sftp_open(
     };
     let id = u32::try_from(id)
         .map_err(|_| CommandError::new(ErrorCode::LimitReached, "too many sessions"))?;
+    grants.observe_benchmark(id, &login, &home);
     Ok(SftpHandle { id, home })
 }
 

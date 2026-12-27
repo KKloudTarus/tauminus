@@ -19,7 +19,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [features]
 # Correlates the quiet local PTY with raw Tauri dispatches in the terminal benchmark.
 bench-terminal-trace = []
-# Isolates app directories under TAUMINUS_BENCH_PROFILE for cross-platform mixed-load runs.
+# Isolates mixed-load app directories and preapproves only its loopback transfer fixture paths.
 bench-mixed-profile = []
 
 [build-dependencies]
