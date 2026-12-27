@@ -204,9 +204,97 @@ pub(super) fn working_directory(pid: i32) -> Option<String> {
         return None;
     }
     // SAFETY: proc_pidinfo wrote the whole struct, which was zeroed before.
-    let info = unsafe { info.assume_init() };
-    let path: Vec<u8> = info
-        .pvi_cdir
+    path_of(&unsafe { info.assume_init() }.pvi_cdir)
+}
+
+/// The most open files looked at: a run opens its own early, in low slots.
+const MAX_FILES: usize = 256;
+
+/// The flavor of `proc_pidfdinfo` that fills a [`VnodeFile`]
+/// (`PROC_PIDFDVNODEPATHINFO` in `sys/proc_info.h`; libc lacks it).
+const VNODE_PATH: libc::c_int = 2;
+
+/// `struct vnode_fdinfowithpath` of `sys/proc_info.h`, which libc lacks.
+#[repr(C)]
+struct VnodeFile {
+    /// `struct proc_fileinfo`: the flags, the status, the offset, the type and
+    /// the guard flags, 24 bytes aligned to 8.
+    _file: [i64; 3],
+    vnode: libc::vnode_info_path,
+}
+
+/// The size in the SDK's header. With another one every file would be left out.
+const _: () = assert!(size_of::<VnodeFile>() == 1200);
+
+/// The paths of the files and folders `pid` has open, the lowest descriptors
+/// first. One closed meanwhile, refused or without a path is left out.
+#[expect(
+    unsafe_code,
+    reason = "libproc has no safe wrapper in nix; the call writes into an owned buffer of the given size"
+)]
+pub(super) fn open_files(pid: i32) -> Result<Vec<String>, Errno> {
+    let empty = libc::proc_fdinfo {
+        proc_fd: 0,
+        proc_fdtype: 0,
+    };
+    let mut open = vec![empty; MAX_FILES];
+    let size = i32::try_from(size_of_val(open.as_slice())).map_err(|_| Errno::EINVAL)?;
+    Errno::clear();
+    // SAFETY: `open` is writable for `size` bytes. The kernel writes whole
+    // `proc_fdinfo` records, as many as fit.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDLISTFDS,
+            0,
+            open.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    match usize::try_from(written) {
+        Ok(written) if written > 0 => open.truncate(written / size_of::<libc::proc_fdinfo>()),
+        _ if Errno::last_raw() == 0 => return Ok(Vec::new()),
+        _ => return Err(Errno::last()),
+    }
+    let vnode = u32::try_from(libc::PROX_FDTYPE_VNODE).map_err(|_| Errno::EINVAL)?;
+    let mut paths = Vec::new();
+    for file in open.iter().filter(|file| file.proc_fdtype == vnode) {
+        match open_file(pid, file.proc_fd) {
+            Ok(path) => paths.extend(path),
+            // The process ended: a list with a gap would say that a file is
+            // not open.
+            Err(Errno::ESRCH) => return Err(Errno::ESRCH),
+            // Closed meanwhile, or refused: macOS keeps some single files of
+            // a readable process to itself.
+            Err(_) => {}
+        }
+    }
+    Ok(paths)
+}
+
+#[expect(
+    unsafe_code,
+    reason = "libproc has no safe wrapper in nix; the call fills one owned, correctly sized struct"
+)]
+fn open_file(pid: i32, descriptor: i32) -> Result<Option<String>, Errno> {
+    let mut file = std::mem::MaybeUninit::<VnodeFile>::zeroed();
+    let size = i32::try_from(size_of::<VnodeFile>()).map_err(|_| Errno::EINVAL)?;
+    Errno::clear();
+    // SAFETY: `file` is writable for `size` bytes, the size of the struct
+    // PROC_PIDFDVNODEPATHINFO fills.
+    let written = unsafe {
+        libc::proc_pidfdinfo(pid, descriptor, VNODE_PATH, file.as_mut_ptr().cast(), size)
+    };
+    if written != size {
+        return Err(Errno::last());
+    }
+    // SAFETY: proc_pidfdinfo wrote the whole struct, which was zeroed before
+    // and holds only integers.
+    Ok(path_of(&unsafe { file.assume_init() }.vnode))
+}
+
+fn path_of(vnode: &libc::vnode_info_path) -> Option<String> {
+    let path: Vec<u8> = vnode
         .vip_path
         .iter()
         .flatten()

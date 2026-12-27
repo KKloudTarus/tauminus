@@ -1067,6 +1067,12 @@ fn a_shared_folder_binary_is_its_product_only_with_its_own_file_open() {
         (
             "kiro-cli",
             "kiro-cli",
+            "/Users/me/Library/Application Support/kiro-cli/data.sqlite3",
+            "kiro-cli whoami",
+        ),
+        (
+            "kiro-cli",
+            "kiro-cli",
             "/home/me/.local/share/kiro-cli/data.sqlite3",
             "kiro-cli whoami",
         ),
@@ -1090,13 +1096,54 @@ fn a_shared_folder_binary_is_its_product_only_with_its_own_file_open() {
     }
 }
 
-/// Aider runs as the system's Python with its tool environment's script,
-/// typed through a link in `~/.local/bin` (#1130).
+/// Cursor CLI on macOS runs on the Node of its own release, behind options.
 #[test]
-fn python_running_a_package_environments_script_is_its_product() {
+fn cursors_own_node_running_its_release_is_its_product() {
     let fake = Fake::new();
     let (probe, lease) = probe(&fake);
-    let python = "/usr/bin/python3.12";
+    let release = "/Users/me/.local/share/cursor-agent/versions/2026.12.23-045d656";
+    let node = format!("{release}/node");
+    let line = |script: &str| {
+        format!("/Users/me/.local/bin/cursor-agent --disable-sigusr1 --use-system-ca {script}")
+    };
+    let own = format!("{release}/index.js");
+    fake.links.lock().unwrap().insert(own.clone(), own.clone());
+    fake.job(300, SHELL, 300, &node, &line(&own));
+    fake.front(300);
+    assert_eq!(read(&probe, &lease), candidate("cursor", 300));
+    // The worker a session started, in its group, stays for minutes after it.
+    let worker = line(&format!("{own} worker-server"));
+    fake.job(310, 300, 300, &node, &worker);
+    assert_eq!(read(&probe, &lease), candidate("cursor", 300));
+    fake.remove(300);
+    fake.edit(310, |stat| stat.parent = 1);
+    fake.front(SHELL);
+    assert_eq!(read(&probe, &lease), ForegroundRead::NoForeground);
+    fake.remove(310);
+    fake.front(300);
+    let other = "/Users/me/index.js";
+    fake.links
+        .lock()
+        .unwrap()
+        .insert(other.into(), other.into());
+    fake.job(300, SHELL, 300, &node, &line(other));
+    assert_eq!(read(&probe, &lease), ForegroundRead::OtherProcess);
+}
+
+/// Aider runs as the system's Python with its tool environment's script,
+/// typed through a link in `~/.local/bin` (#1130). Homebrew's Python on macOS
+/// runs on as the app inside its framework (#1175).
+#[test]
+fn python_running_a_package_environments_script_is_its_product() {
+    aider_runs_as("/usr/bin/python3.12");
+    aider_runs_as(
+        "/opt/homebrew/Cellar/python@3.12/3.12.14/Frameworks/Python.framework/Versions/3.12/Resources/Python.app/Contents/MacOS/Python",
+    );
+}
+
+fn aider_runs_as(python: &str) {
+    let fake = Fake::new();
+    let (probe, lease) = probe(&fake);
     let env = "/home/me/.local/share/uv/tools/aider-chat/bin";
     let shim = "/home/me/.local/bin/aider";
     fake.links

@@ -22,9 +22,12 @@ and this project adheres to
   - On Windows a terminal still ends with the app
     ([#1143](https://github.com/KKloudTarus/tauminus/issues/1143)).
 - An agent CLI typed into a local terminal on macOS now gets a row in the agent
-  list, as on Windows and Linux, and it goes when the CLI ends. Claude Code and
-  Codex were checked there. Pi, Hermes and some others lose the mark their tab
-  had by name until they are ([#1052](https://github.com/KKloudTarus/tauminus/issues/1052)).
+  list, as on Windows and Linux, and it goes when the CLI ends. One that first
+  asks for a sign-in or a setup has no row until it is past that, at most the
+  mark on its tab. Pi, Oh My Pi from npm and Hermes from Homebrew lose the mark
+  their tab had by name
+  ([#1052](https://github.com/KKloudTarus/tauminus/issues/1052),
+  [#1175](https://github.com/KKloudTarus/tauminus/issues/1175)).
 
 ### Changed
 
