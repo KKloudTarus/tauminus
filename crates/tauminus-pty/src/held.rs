@@ -240,6 +240,7 @@ impl HeldPtyLauncher {
         let id = HeldId::from_bytes(id.get().to_be_bytes());
         let session = self.session(id, Some(size)).map_err(not)?;
         let argv = argv_of(command, shell)?;
+        let given = folder_of(&argv.cwd);
         let folder = text_bytes(self.holders.folder.as_os_str())
             .ok_or_else(|| not("the folder of holders is not text".into()))?;
         let launch = Launch {
@@ -264,7 +265,7 @@ impl HeldPtyLauncher {
             .store(crate::observable(shell), Ordering::Relaxed);
         match tokio::runtime::Handle::current().block_on(attach(dial, session)) {
             Ok(held) => Ok(held.stream),
-            Err(HeldError::Start(failure)) => Err(started(failure, command, shell)),
+            Err(HeldError::Start(failure)) => Err(started(failure, command, &given)),
             // It was not asked to start anything, and ends by itself.
             Err(error @ (HeldError::Refused | HeldError::Version | HeldError::Withheld)) => {
                 Err(not(error.to_string()))
@@ -361,6 +362,15 @@ impl KeptShells for HeldPtyLauncher {
     }
 }
 
+/// A launch's folder as the holder is given it.
+fn folder_of(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    let folder = PathBuf::from(OsStr::from_bytes(bytes));
+    #[cfg(windows)]
+    let folder = PathBuf::from(String::from_utf8_lossy(bytes).into_owned());
+    folder
+}
+
 /// Why a shell did not get a holder.
 enum Unheld {
     /// The program itself cannot start, with or without one.
@@ -369,7 +379,9 @@ enum Unheld {
     Plain(String),
 }
 
-fn started(failure: StartFailure, command: &CommandBuilder, shell: &LocalShell) -> Unheld {
+/// What the app says when the holder could not start `command` in
+/// `folder`, the folder it was given.
+fn started(failure: StartFailure, command: &CommandBuilder, folder: &Path) -> Unheld {
     let program = command.get_argv().first().map_or_else(
         || "default shell".to_owned(),
         |program| program.to_string_lossy().into_owned(),
@@ -378,12 +390,20 @@ fn started(failure: StartFailure, command: &CommandBuilder, shell: &LocalShell) 
         StartFailure::NotFound => io::ErrorKind::NotFound,
         StartFailure::PermissionDenied => io::ErrorKind::PermissionDenied,
         StartFailure::Folder => {
-            let path = shell.cwd.clone().unwrap_or_default();
-            // The same error the folder gives now, if it still does.
-            let source = std::fs::read_dir(&path)
-                .err()
+            // The same error the folder gives now, if it still does. One on
+            // another machine is not reached for that.
+            #[cfg(windows)]
+            let remote = crate::on_another_machine(folder);
+            #[cfg(unix)]
+            let remote = false;
+            let source = (!remote)
+                .then(|| std::fs::read_dir(folder).err())
+                .flatten()
                 .unwrap_or_else(|| io::ErrorKind::NotFound.into());
-            return Unheld::Failed(LaunchError::FolderUnavailable { path, source });
+            return Unheld::Failed(LaunchError::FolderUnavailable {
+                path: folder.to_owned(),
+                source,
+            });
         }
         StartFailure::Storage | StartFailure::Other => {
             return Unheld::Plain(format!("the holder could not start it: {failure:?}"));
@@ -445,25 +465,35 @@ fn folder_there_in(
 /// finds the program on the `PATH` given, as the app's terminal does.
 #[cfg(windows)]
 fn argv_of(command: &CommandBuilder, shell: &LocalShell) -> Result<Program, Unheld> {
-    argv_of_in(command, shell, &|folder| {
-        std::fs::read_dir(folder).map(drop)
-    })
+    argv_of_in(
+        command,
+        shell,
+        &crate::Folders {
+            is_dir: &|folder| folder.is_dir(),
+            read: &|folder| std::fs::read_dir(folder).map(drop),
+        },
+    )
 }
 
-/// [`argv_of`], reading folders through `read`. cmd.exe is refused a folder
-/// on another machine by its name first, so that folder is not read for a
-/// launch refused there.
+/// [`argv_of`], looking at folders through `folders`. Where it starts is
+/// fixed once, the folder named, else the user's, else the app's, so what
+/// is checked is where it starts. cmd.exe is refused a folder on another
+/// machine by its name first, so that folder is not read for a launch
+/// refused there.
 #[cfg(windows)]
 fn argv_of_in(
     command: &CommandBuilder,
     shell: &LocalShell,
-    read: &dyn Fn(&Path) -> io::Result<()>,
+    folders: &crate::Folders<'_>,
 ) -> Result<Program, Unheld> {
-    let starts = crate::starts_as(command);
-    crate::check_cmd_working_directory(command, starts.as_deref()).map_err(Unheld::Failed)?;
-    folder_there_in(shell, read).map_err(Unheld::Failed)?;
     let not_text = || Unheld::Plain("its command is not text".into());
     let text = |word: &OsStr| text_bytes(word).ok_or_else(not_text);
+    let folder = start_folder_in(command, folders.is_dir).ok_or_else(not_text)?;
+    let mut command = command.clone();
+    command.cwd(&folder);
+    let starts = crate::starts_as(&command);
+    crate::check_cmd_working_directory(&command, starts.as_deref()).map_err(Unheld::Failed)?;
+    folder_there_in(shell, folders.read).map_err(Unheld::Failed)?;
     Ok(Program {
         // The default program is the one ComSpec names, which the holder
         // reads from the same environment.
@@ -473,7 +503,7 @@ fn argv_of_in(
             .map(|word| text(word))
             .collect::<Result<_, _>>()?,
         arg0: None,
-        cwd: text(&start_folder(command).ok_or_else(not_text)?)?,
+        cwd: text(&folder)?,
         env: command
             .iter_full_env_as_os()
             // `=C:` and the like are the app's own folder on each drive, which
@@ -845,10 +875,14 @@ mod windows_tests {
                 let shell = shell_in(&program, Path::new(folder));
                 let command = plain.command(&shell);
                 let read = Cell::new(0);
-                let said = argv_of_in(&command, &shell, &|_| {
-                    read.set(read.get() + 1);
-                    Err(io::ErrorKind::NotFound.into())
-                });
+                let folders = crate::Folders {
+                    is_dir: &|_| true,
+                    read: &|_| {
+                        read.set(read.get() + 1);
+                        Err(io::ErrorKind::NotFound.into())
+                    },
+                };
+                let said = argv_of_in(&command, &shell, &folders);
                 assert!(
                     matches!(&said, Err(Unheld::Failed(LaunchError::FolderUnavailable { source, .. }))
                         if source.kind() == io::ErrorKind::Unsupported),
@@ -863,6 +897,71 @@ mod windows_tests {
         assert!(matches!(
             argv_of(&command, &shell),
             Err(Unheld::Failed(LaunchError::FolderUnavailable { path, .. })) if path == gone
+        ));
+    }
+
+    /// With no folder named, a held launch of cmd.exe from a profile on a
+    /// share is refused by the app, which names the profile; the profile is
+    /// looked at once and never read. A launch the holder refuses for its
+    /// folder names the folder it was given.
+    #[test]
+    fn a_held_cmd_from_a_profile_on_a_share_names_it() {
+        use std::cell::Cell;
+        let local = tempfile::tempdir().unwrap();
+        let script = local.path().join("sample.cmd");
+        std::fs::write(&script, "@echo off\r\n").unwrap();
+        let script = script.to_str().unwrap().to_owned();
+        let system = std::env::var("SystemRoot").unwrap();
+        let cmd = format!(r"{system}\System32\cmd.exe");
+        let plain = IntegratedPtyLauncher::new(crate::ShellIntegration::new(
+            local.path().join("integration"),
+        ));
+        for profile in [r"\\server\share\home", r"\\?\UNC\server\share\home"] {
+            for program in [cmd.clone(), script.clone(), format!(r"{script}\.")] {
+                let shell = LocalShell {
+                    program: Some(program.clone()),
+                    ..LocalShell::default()
+                };
+                let mut command = plain.command(&shell);
+                command.env("USERPROFILE", profile);
+                let (looked, read) = (Cell::new(0), Cell::new(0));
+                let folders = crate::Folders {
+                    is_dir: &|folder| {
+                        let remote = folder.to_string_lossy().starts_with(r"\\");
+                        if remote {
+                            looked.set(looked.get() + 1);
+                        }
+                        remote || folder.is_dir()
+                    },
+                    read: &|_| {
+                        read.set(read.get() + 1);
+                        Err(io::ErrorKind::NotFound.into())
+                    },
+                };
+                let said = argv_of_in(&command, &shell, &folders);
+                assert!(
+                    matches!(&said, Err(Unheld::Failed(LaunchError::FolderUnavailable { path, source }))
+                        if path == Path::new(profile) && source.kind() == io::ErrorKind::Unsupported),
+                    "{program} from {profile}"
+                );
+                assert_eq!(
+                    (looked.get(), read.get()),
+                    (1, 0),
+                    "{program} from {profile}"
+                );
+            }
+        }
+        let gone = local.path().join("gone");
+        let command = plain.command(&LocalShell::default());
+        assert!(matches!(
+            started(StartFailure::Folder, &command, &gone),
+            Unheld::Failed(LaunchError::FolderUnavailable { path, source })
+                if path == gone && source.kind() == io::ErrorKind::NotFound
+        ));
+        let share = Path::new(r"\\server\share\project");
+        assert!(matches!(
+            started(StartFailure::Folder, &command, share),
+            Unheld::Failed(LaunchError::FolderUnavailable { path, .. }) if path == share
         ));
     }
 
