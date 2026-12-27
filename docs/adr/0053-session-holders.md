@@ -247,7 +247,10 @@ The holder is the same program with the same files, in
 - A launch is text. A program, argument, folder or environment that is not valid
   Unicode gets an ordinary terminal. The holder finds the program on the `PATH`
   it is given, with `PATHEXT`, and quotes the command line as the C runtime
-  splits it, as the app's own terminal does. The folder of each drive that
+  splits it, as the app's own terminal does. A batch file (`.bat`, `.cmd`)
+  runs through the system's cmd.exe with a line quoted for cmd, as the Rust
+  standard library does, so `&` or `%NAME%` in an argument is only text; an
+  argument with a line break is refused. The folder of each drive that
   Windows keeps in the environment (`=C:`) is not passed on.
 - A process with no environment cannot open sockets without `SystemRoot`. The
   app starts the helper with none, so the holder sets it from the system first.

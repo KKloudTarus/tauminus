@@ -40,7 +40,7 @@ use windows_sys::Win32::{
         },
         JobObjects as jobs,
         Pipes::CreatePipe,
-        SystemInformation::{GetSystemWindowsDirectoryW, GetTickCount64},
+        SystemInformation::{GetSystemDirectoryW, GetSystemWindowsDirectoryW, GetTickCount64},
         Threading::{
             self as threads, CreateEventW, EVENT_MODIFY_STATE, GetCurrentProcess,
             GetExitCodeProcess, GetProcessTimes, OpenEventW, OpenProcess, OpenProcessToken,
@@ -840,6 +840,21 @@ impl Event {
         // SAFETY: the handle is open for as long as `self`.
         unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) == WAIT_OBJECT_0 }
     }
+}
+
+/// The system's own cmd.exe, which runs batch files. Not `ComSpec`, which
+/// names whatever the environment says.
+pub(crate) fn system_cmd() -> io::Result<std::path::PathBuf> {
+    let mut folder = [0_u16; 261];
+    let length = u32::try_from(folder.len()).unwrap_or(u32::MAX);
+    // SAFETY: the buffer is live and `length` units long.
+    let written = unsafe { GetSystemDirectoryW(folder.as_mut_ptr(), length) };
+    let folder = usize::try_from(written)
+        .ok()
+        .and_then(|n| folder.get(..n))
+        .filter(|folder| !folder.is_empty())
+        .ok_or_else(io::Error::last_os_error)?;
+    Ok(std::path::PathBuf::from(std::ffi::OsString::from_wide(folder)).join("cmd.exe"))
 }
 
 /// Whether Windows reads `a` and `b` as the same name of a variable: case
