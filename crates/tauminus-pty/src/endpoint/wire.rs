@@ -9,9 +9,8 @@ use serde_json::{Map, Value, json};
 use tauminus_domain::SessionId;
 use tauminus_domain::agent_call_wire::{
     Call, CallError, ErrorCode, Hook, Listed, OPS, Reply, Start, Status, VERSION, WireReason,
-    Worktree,
+    Worktree, valid_task_name,
 };
-use tauminus_domain::agent_orchestration::request::valid_task_name;
 
 fn invalid(what: &str) -> CallError {
     CallError::new(

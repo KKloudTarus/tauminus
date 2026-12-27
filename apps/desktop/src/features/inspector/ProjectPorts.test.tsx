@@ -27,7 +27,14 @@ afterEach(() => {
 
 function PortsHarness({ shell, tree }: { shell: Workbench; tree: ProjectTree }) {
   const scan = usePortScan(tree.project.id, tree);
-  return <ProjectPorts shell={shell} tree={tree} scan={scan} />;
+  return (
+    <ProjectPorts
+      shell={shell}
+      tree={tree}
+      scan={scan}
+      beginSignIn={() => async () => ({ kind: "cancel" })}
+    />
+  );
 }
 
 it("escapes and bounds project, host, rule, endpoint, process and error strings while forwarding raw process names", async () => {

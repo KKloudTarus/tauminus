@@ -23,11 +23,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": "claude",
-      "statusNote": "hooks report only once the status hook is installed on the host; until then, OSC 7501 and screen rules",
+      "statusNote": "Tauminus installs no status hook, so OSC 7501 and screen rules report",
       "statusSources": [
         "screen",
-        "osc7501",
-        "hook"
+        "osc7501"
       ],
       "update": {
         "state": "available"
@@ -425,11 +424,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": "claude",
-      "statusNote": "hooks report only once the status hook is installed on the host; until then, OSC 7501 and screen rules",
+      "statusNote": "Tauminus installs no status hook, so OSC 7501 and screen rules report",
       "statusSources": [
         "screen",
-        "osc7501",
-        "hook"
+        "osc7501"
       ],
       "update": {
         "state": "available"
@@ -828,11 +826,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "limited"
       },
       "probeGroup": "claude",
-      "statusNote": "hooks report on a POSIX host only, once the status hook is installed there; otherwise OSC 7501 and screen rules",
+      "statusNote": "Tauminus installs no status hook, so OSC 7501 and screen rules report",
       "statusSources": [
         "screen",
-        "osc7501",
-        "hook"
+        "osc7501"
       ],
       "update": {
         "state": "available"
@@ -1247,11 +1244,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "unavailable"
       },
       "probeGroup": "claude",
-      "statusNote": "hooks report on a POSIX host only, once the status hook is installed there; otherwise OSC 7501 and screen rules",
+      "statusNote": "Tauminus installs no status hook, so OSC 7501 and screen rules report",
       "statusSources": [
         "screen",
-        "osc7501",
-        "hook"
+        "osc7501"
       ],
       "update": {
         "state": "available"
@@ -1665,7 +1661,7 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": "claude",
-      "statusNote": "hooks on a Windows host are not measured yet, so OSC 7501 and screen rules report",
+      "statusNote": "Tauminus installs no status hook, so OSC 7501 and screen rules report",
       "statusSources": [
         "screen",
         "osc7501"

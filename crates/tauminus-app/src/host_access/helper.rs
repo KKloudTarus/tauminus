@@ -1,8 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The guard helper that is already on a saved host: verified, then its hook
-//! journal streamed (ADR 0037, ADR 0045).
+//! The guard helper that is already on a saved host, verified (ADR 0045).
 //!
 //! Installing the helper is a user action of its own (ADR 0045, "Installing
 //! and checking the version") and is not here: it is
@@ -32,9 +31,8 @@
 //! host's admission epoch, so a reconnect or an edit of the host asks again. A
 //! helper found is trusted for [`RECHECK_AFTER`] (30 s): after that its
 //! folders and file are looked at again by `lstat`, including the size and the
-//! modification time, and a difference forgets the verdict and asks again. A
-//! journal open looks at once, right before it runs the file. "None" is asked
-//! again after a wait that grows ([`NO_HELPER_TTL`] doubling), since an install
+//! modification time, and a difference forgets the verdict and asks again.
+//! "None" is asked again after a wait that grows ([`NO_HELPER_TTL`] doubling), since an install
 //! may have happened. A probe that could not finish (an SFTP or exec error, or
 //! the timeout) says nothing about the host and is not kept: the next ask
 //! probes again. One probe runs per host at a time, bounded by
@@ -43,34 +41,22 @@
 //! The trust root is the Unix account of the host: the checks keep other
 //! accounts, and a path that a folder or a link could redirect, from standing in
 //! for the helper, and they cannot keep out a program that runs as the account
-//! itself, which can replace the file between a look and a run. What the helper's
-//! journal says is advisory for the same reason (ADR 0038).
-//!
-//! The journal stream is `<path> journal [--generation <n> --offset <n>]` on
-//! one exec channel with no PTY, whose stdin stays open: the helper stops when
-//! it closes. One stream per host. It reads only when the reader asks for the
-//! next bytes, so a full channel holds back the exec channel and never a hook.
-//! It ends when the link is lost, the host is disabled or its sign-in changes.
+//! itself, which can replace the file between a look and a run.
 
 use super::{
-    AgentLink, ExecError, ExecRequest, HostId, Instant, OpenClass, PROBE_TIMEOUT, SshHosts,
-    login_uid, open_sftp, run_exec_command,
+    AgentLink, ExecRequest, HostId, Instant, OpenClass, PROBE_TIMEOUT, SshHosts, login_uid,
+    open_sftp, run_exec_command,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
-use tauminus_domain::agent_journal::{
-    HELPER_FILE, HELPER_FOLDER, HELPER_PROTOCOL, HELPER_VERSION, Position,
-};
+use tauminus_domain::agent_helper::{HELPER_FILE, HELPER_FOLDER, HELPER_PROTOCOL, HELPER_VERSION};
 use tauminus_domain::agent_launch::is_plain_path;
 use tauminus_domain::{HostRef, OsFamily, family_of_login_dir};
 
 use crate::held_host::{HostLinks, NoHelper};
-use crate::ports::{
-    AgentEventSource, BoxFuture, EntryKind, EventSourceError, HelperLocator, JournalStream,
-    Located, RemoteMetadata, SshConnection, TerminalEvent, TerminalStream,
-};
+use crate::ports::{BoxFuture, EntryKind, HelperLocator, Located, RemoteMetadata, SshConnection};
 
 /// How long "no usable helper" holds before the host is asked again, the first
 /// time. Each "none" in a row doubles it up to [`NO_HELPER_TTL_MAX`] (1 min, 2,
@@ -82,10 +68,8 @@ const NO_HELPER_TTL_MAX: Duration = Duration::from_secs(600);
 const VERSION_OUTPUT: usize = 1024;
 
 /// How long a helper found is trusted before its file and its folders are
-/// looked at again: a verdict is not good for the life of a connection. The
-/// task service of a launch uses a verdict at most this old, so the helper
-/// can change on the host for up to this long, and a journal open looks again at
-/// once.
+/// looked at again: a verdict is not good for the life of a connection, and the
+/// helper can change on the host for up to this long.
 const RECHECK_AFTER: Duration = Duration::from_secs(30);
 
 /// A helper found on a host: where it is, and the file as it was checked. The
@@ -134,8 +118,8 @@ fn no_helper_wait(misses: u32) -> Duration {
         .min(NO_HELPER_TTL_MAX)
 }
 
-/// The helper state of the saved hosts: verdicts, the probe gate of each host
-/// and the hosts that have a journal stream open.
+/// The helper state of the saved hosts: verdicts and the probe gate of each
+/// host.
 #[derive(Default)]
 pub(super) struct Helpers {
     verdicts: Mutex<HashMap<HostId, Verdict>>,
@@ -145,7 +129,6 @@ pub(super) struct Helpers {
     /// before it. Locked inside `verdicts`, never alone around it.
     forgets: Mutex<HashMap<HostId, u64>>,
     gates: Mutex<HashMap<HostId, Arc<tokio::sync::Mutex<()>>>>,
-    streams: Arc<Mutex<HashSet<HostId>>>,
 }
 
 impl Helpers {
@@ -531,9 +514,9 @@ impl SshHosts {
         }
     }
 
-    /// Checks again, right before it is run, that the file is the one that was
-    /// verified: the same owner, mode and size. The host may have changed it
-    /// since the version was read. A difference forgets the verdict.
+    /// Checks again that the file is the one that was verified: the same
+    /// owner, mode and size. The host may have changed it since the version was
+    /// read. A difference forgets the verdict.
     async fn still_the_same(&self, link: &AgentLink, found: &Found) -> bool {
         let channels = self.exec_channels(&link.host, &link.connection);
         let same = async {
@@ -561,58 +544,6 @@ impl SshHosts {
         }
         same
     }
-
-    /// Opens the journal stream of the host over `link` from the stored
-    /// position: the verified helper's `journal` on one exec channel, with its
-    /// stdin left open. One stream per host.
-    async fn open_journal(
-        &self,
-        link: AgentLink,
-        from: Option<Position>,
-    ) -> Result<Box<dyn JournalStream>, EventSourceError> {
-        let found = self.verified_helper(&link).await.ok_or_else(|| {
-            EventSourceError::Refused(
-                "no verified guard helper on this host: it is not installed, or its version or protocol is not this app's"
-                    .into(),
-            )
-        })?;
-        if !self.still_the_same(&link, &found).await {
-            return Err(EventSourceError::Refused(
-                "the guard helper on this host changed since it was verified".into(),
-            ));
-        }
-        let slot = StreamSlot::take(&self.helpers.streams, &link.host)?;
-        let mut words = vec![found.path, "journal".to_owned()];
-        if let Some(position) = from {
-            words.extend([
-                "--generation".to_owned(),
-                position.generation.to_string(),
-                "--offset".to_owned(),
-                position.offset.to_string(),
-            ]);
-        }
-        let command = super::remote_command(&ExecRequest::new(words))
-            .map_err(|error| EventSourceError::Failed(exec_text(&error)))?;
-        let stream =
-            tokio::time::timeout(PROBE_TIMEOUT, link.connection.open_stdout_control(&command))
-                .await
-                .map_err(|_| {
-                    EventSourceError::Failed("the journal stream did not open in time".into())
-                })?
-                .map_err(|error| EventSourceError::Failed(error.to_string()))?;
-        let signed = link.sign_in.clone();
-        Ok(Box::new(SshJournal {
-            stream,
-            revoked: Box::pin(link.revoked()),
-            signed: Box::pin(async move {
-                match signed {
-                    Some(key) => key.sign_in_changed().await,
-                    None => std::future::pending().await,
-                }
-            }),
-            _slot: slot,
-        }))
-    }
 }
 
 /// The helper's absolute path under `home`, or `None` when it is not plain: a
@@ -624,108 +555,6 @@ fn helper_path(home: &str, version: &str) -> Option<String> {
         home.trim_end_matches('/')
     );
     is_plain_path(&path).then_some(path)
-}
-
-fn exec_text(error: &ExecError) -> String {
-    match error {
-        ExecError::Unreachable(_) => "the host could not be reached".to_owned(),
-        ExecError::TimedOut => "the host did not answer in time".to_owned(),
-        _ => "the command could not be started on the host".to_owned(),
-    }
-}
-
-/// The right to read one host's journal, held while its stream is open.
-struct StreamSlot {
-    open: Arc<Mutex<HashSet<HostId>>>,
-    host: HostId,
-}
-
-impl StreamSlot {
-    fn take(open: &Arc<Mutex<HashSet<HostId>>>, host: &HostId) -> Result<Self, EventSourceError> {
-        if open
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(host.clone())
-        {
-            Ok(Self {
-                open: Arc::clone(open),
-                host: host.clone(),
-            })
-        } else {
-            Err(EventSourceError::Busy)
-        }
-    }
-}
-
-impl Drop for StreamSlot {
-    fn drop(&mut self) {
-        self.open
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.host);
-    }
-}
-
-/// The journal's bytes as the helper prints them. Dropping it asks the channel
-/// to end, which closes the helper's stdin and stops it.
-struct SshJournal {
-    stream: TerminalStream,
-    revoked: std::pin::Pin<Box<dyn Future<Output = ()> + Send>>,
-    signed: std::pin::Pin<Box<dyn Future<Output = ()> + Send>>,
-    _slot: StreamSlot,
-}
-
-impl JournalStream for SshJournal {
-    fn next(&mut self) -> BoxFuture<'_, Result<Option<Vec<u8>>, EventSourceError>> {
-        Box::pin(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    () = &mut self.revoked => {
-                        return Err(EventSourceError::Failed(
-                            "the host was disabled or changed".into(),
-                        ));
-                    }
-                    () = &mut self.signed => {
-                        return Err(EventSourceError::Failed(
-                            "the sign-in of the host changed".into(),
-                        ));
-                    }
-                    event = self.stream.events.recv() => match event {
-                        Some(TerminalEvent::Output(bytes)) if !bytes.is_empty() => {
-                            return Ok(Some(bytes));
-                        }
-                        Some(
-                            TerminalEvent::Output(_)
-                            | TerminalEvent::Resized(_)
-                            | TerminalEvent::Repaint(_) | TerminalEvent::Away(_),
-                        ) => {}
-                        // The link dropped, or the helper ended cleanly: the
-                        // stream is over, and a reader opens another from its
-                        // position.
-                        Some(
-                            TerminalEvent::Lost
-                            | TerminalEvent::Closed
-                            | TerminalEvent::Exited { code: Some(0) },
-                        )
-                        | None => return Ok(None),
-                        Some(TerminalEvent::Exited { code }) => {
-                            return Err(EventSourceError::Failed(format!(
-                                "the guard helper's journal ended with status {}",
-                                code.map_or_else(|| "unknown".to_owned(), |c| c.to_string())
-                            )));
-                        }
-                    },
-                }
-            }
-        })
-    }
-}
-
-impl Drop for SshJournal {
-    fn drop(&mut self) {
-        self.stream.terminator.terminate();
-    }
 }
 
 impl HelperLocator for SshHosts {
@@ -833,22 +662,6 @@ impl HostLinks for SshHosts {
             let link = link.map(|link| link.connection);
             let connection = link.as_ref().ok().or(own);
             self.look_on(host, connection, version).await.path()
-        })
-    }
-}
-
-impl AgentEventSource for SshHosts {
-    fn open<'a>(
-        &'a self,
-        host: &'a HostRef,
-        from: Option<Position>,
-    ) -> BoxFuture<'a, Result<Box<dyn JournalStream>, EventSourceError>> {
-        Box::pin(async move {
-            let link = self
-                .agent_link(host)
-                .await
-                .map_err(|_| EventSourceError::NotConnected)?;
-            self.open_journal(link, from).await
         })
     }
 }

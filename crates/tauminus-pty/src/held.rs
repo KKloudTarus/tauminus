@@ -23,7 +23,7 @@ use tauminus_app::held::{
     attach, profile,
 };
 use tauminus_app::held_host::kept_sessions;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use tauminus_app::ports::ProbeRoot;
 use tauminus_app::ports::{
     BoxFuture, Foreground, HeldNote, KeptSession, KeptShells, KeptState, LaunchError, PtyLauncher,
@@ -137,7 +137,7 @@ impl Holders {
             holders: self.clone(),
             id,
             observed: AtomicBool::new(false),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             root: std::sync::OnceLock::new(),
         })
     }
@@ -337,7 +337,7 @@ impl KeptShells for HeldPtyLauncher {
         let helper = (self.holders.helper)().ok_or("this build has no helper")?;
         let program = std::fs::read(helper).map_err(|error| error.to_string())?;
         Ok(Upgrade {
-            version: tauminus_domain::agent_journal::HELPER_VERSION.to_owned(),
+            version: tauminus_domain::agent_helper::HELPER_VERSION.to_owned(),
             sha256: sha2::Sha256::digest(program).into(),
         })
     }
@@ -491,7 +491,7 @@ struct SocketDial {
     id: HeldId,
     /// The passive observer may read what its program runs.
     observed: AtomicBool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     root: std::sync::OnceLock<Option<foreground::roots::RootLease>>,
 }
 
@@ -582,7 +582,7 @@ impl HolderDial for SocketDial {
         })
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn probe_root(&self, pid: u32) -> Option<ProbeRoot> {
         let register = || {
             let observed = self.observed.load(Ordering::Relaxed);
@@ -610,7 +610,7 @@ pub(crate) fn machine() -> String {
     machine_folder(&machine_id(ids))
 }
 
-fn random<const N: usize>() -> io::Result<[u8; N]> {
+pub(crate) fn random<const N: usize>() -> io::Result<[u8; N]> {
     let mut bytes = [0; N];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(bytes)

@@ -8,6 +8,7 @@ mod setup;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tauminus_domain::agent_call_wire::valid_task_name as task_name;
 use tauminus_domain::git_status::{DiffScope, FileDiff};
 use tauminus_domain::{HostPath, HostRef, ProjectId};
 use thiserror::Error;
@@ -332,8 +333,6 @@ pub enum TaskWorktreeError {
         source: ExecError,
     },
 }
-
-use tauminus_domain::agent_orchestration::request::valid_task_name as task_name;
 
 fn location(root: &HostPath, name: &str) -> Option<HostPath> {
     let repo = root.file_name()?;
@@ -1445,6 +1444,22 @@ mod tests {
     use super::*;
 
     use tauminus_domain::OsFamily;
+
+    /// The name becomes a branch and a folder beside the project.
+    #[test]
+    fn a_task_name_is_one_plain_word() {
+        let longest = "a".repeat(64);
+        for name in ["fix-login", "7_days", "A", &longest] {
+            assert!(task_name(name), "{name:?}");
+        }
+        let too_long = "a".repeat(65);
+        for name in [
+            "", "-force", "_x", "../task", "a/b", "a\\b", "a.b", "a b", "a\n", "a\0", "ß",
+            &too_long,
+        ] {
+            assert!(!task_name(name), "{name:?}");
+        }
+    }
 
     #[cfg(unix)]
     #[test]

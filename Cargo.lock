@@ -5682,9 +5682,7 @@ dependencies = [
  "tauminus-pty",
  "tauminus-ssh",
  "tauminus-store",
- "tempfile",
  "tokio",
- "uds_windows",
  "windows-sys 0.101.0",
 ]
 
@@ -5724,6 +5722,7 @@ version = "0.1.0"
 dependencies = [
  "tauminus-app",
  "tauminus-domain",
+ "tempfile",
  "tokio",
 ]
 

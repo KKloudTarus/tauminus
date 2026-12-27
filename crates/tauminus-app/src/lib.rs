@@ -49,6 +49,7 @@ pub mod project_git;
 mod projects;
 pub mod recents;
 pub mod recording;
+pub mod search_path;
 mod serial;
 mod session;
 pub mod settings;

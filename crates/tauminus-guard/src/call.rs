@@ -14,9 +14,8 @@ use std::time::Duration;
 use serde_json::{Map, Value};
 use tauminus_domain::agent_call_wire::{
     Call, ENDPOINT_VARIABLE, ErrorCode, Hook, MAX_LINE, Reply, SESSION_VARIABLE, Start, VERSION,
-    Worktree,
+    Worktree, valid_task_name,
 };
-use tauminus_domain::agent_orchestration::request::valid_task_name;
 
 /// What `tauminus guide` prints, with or without the app.
 const GUIDE: &str = include_str!("guide.txt");
