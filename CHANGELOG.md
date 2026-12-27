@@ -21,6 +21,10 @@ and this project adheres to
   - **History after a restart** sets how much scrollback a new terminal keeps.
   - On Windows a terminal still ends with the app
     ([#1143](https://github.com/KKloudTarus/tauminus/issues/1143)).
+- An agent CLI typed into a local terminal on macOS now gets a row in the agent
+  list, as on Windows and Linux, and it goes when the CLI ends. Claude Code and
+  Codex were checked there. Pi, Hermes and some others lose the mark their tab
+  had by name until they are ([#1052](https://github.com/KKloudTarus/tauminus/issues/1052)).
 
 ### Changed
 
