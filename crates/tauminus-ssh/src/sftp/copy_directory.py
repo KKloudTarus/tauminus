@@ -3,7 +3,9 @@
 """Prepare and publish a directory copy on the current SSH account's filesystem."""
 import ctypes
 import errno
+import fcntl
 import hashlib
+import json
 import os
 import secrets
 import signal
@@ -232,16 +234,14 @@ def discard_empty(stack, work, receipt):
     os.rmdir(wrapper, dir_fd=fd)
     return "OK"
 
-# The caller has moved this file aside, so its name is missing until the reply. It
-# waits as long as there is progress. Nobody reads that any more once it has gone,
-# and then the next line ends this. A program can still write to the file afterwards,
-# also through a mapping, whose writes need not show in the times of the file.
-def digest(stack, parent, name):
+# A fingerprint is read while the file keeps its public name. A checked move
+# verifies the same identity and metadata immediately before capturing it.
+def file_version(info):
+    return (identity(info), info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+def digest(stack, parent, name, fingerprint=False):
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent)
     stack.callback(os.close, fd)
-    # Who writes can set the modification time back, but not the time of the change.
-    def version(info):
-        return (identity(info), info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
     before = os.fstat(fd)
     if not stat.S_ISREG(before.st_mode):
         return "CHANGED"
@@ -257,9 +257,48 @@ def digest(stack, parent, name):
         if time.monotonic() - said >= 5:
             print("reading", flush=True)
             said = time.monotonic()
-    if version(os.stat(name, dir_fd=parent, follow_symlinks=False)) != version(before):
+    if (file_version(os.fstat(fd)) != file_version(before) or
+            file_version(os.stat(name, dir_fd=parent, follow_symlinks=False)) != file_version(before)):
         return "CHANGED"
+    if fingerprint:
+        receipt = json.dumps(file_version(before), separators=(",", ":")).encode().hex()
+        return "FINGERPRINT " + contents.hexdigest() + " " + receipt
     return "DIGEST " + contents.hexdigest()
+
+LEGACY_MOVE_PREFIX = b".tauminus-move-"
+MOVE_PREFIX = b".tauminus-move-v2-"
+MOVE_MAGIC = b"tauminus-move-v2\n"
+
+def clear_abandoned_moves(parent):
+    # Every v2 client acquires the directory lock before creating its marker.
+    # Under that lock no v2 marker belongs to another live request. A legacy
+    # client may need to retry if its unverified nonce is retired: verification
+    # fails before its move, while an already verified move keeps its open fd.
+    for entry in os.listdir(parent):
+        name = os.fsencode(entry)
+        version2 = name.startswith(MOVE_PREFIX)
+        prefix = MOVE_PREFIX if version2 else LEGACY_MOVE_PREFIX
+        suffix = name[len(prefix):]
+        if not name.startswith(prefix) or len(suffix) != 32 or any(c not in b"0123456789abcdef" for c in suffix):
+            continue
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent)
+        except (FileNotFoundError, OSError):
+            continue
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1:
+                continue
+            content = os.read(fd, len(MOVE_MAGIC) + 33)
+            # An interrupted SFTP write can leave an empty or partial marker.
+            valid = MOVE_MAGIC.startswith(content) or (content.startswith(MOVE_MAGIC) and len(content) <= len(MOVE_MAGIC) + 32 and all(c in b"0123456789abcdef" for c in content[len(MOVE_MAGIC):]))
+            if not version2:
+                valid = len(content) <= 32 and all(c in b"0123456789abcdef" for c in content)
+            named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if valid and identity(named) == identity(info):
+                os.unlink(name, dir_fd=parent)
+        finally:
+            os.close(fd)
 
 def run():
     action, path, *args = (bytes.fromhex(arg) for arg in sys.argv[1:])
@@ -273,15 +312,26 @@ def run():
             return discard_empty(stack, work, receipt.decode("ascii"))
         target = open_directory(stack, parent)
         if action in (b"move-file", b"probe-file"):
-            source, marker, nonce = args
+            source, marker, nonce, *proof = args
+            if len(proof) > 1 or (proof and action != b"move-file"):
+                return "CHANGED"
             names = (source, marker) if action == b"move-file" else (marker,)
             if any(item in (b"", b".", b"..") or b"/" in item for item in names):
                 return "CHANGED"
             if len(nonce) != 32:
                 return "CHANGED"
+            if marker.startswith(MOVE_PREFIX):
+                # Lock before the client creates its SFTP namespace marker.
+                # The same command then moves the file, using one SSH channel.
+                fcntl.flock(target, fcntl.LOCK_EX)
+                clear_abandoned_moves(target)
+                print("__TAUMINUS_MOVE_READY__", flush=True)
+                if sys.stdin.buffer.read(1) != b"1":
+                    return "CHANGED"
             fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=target)
             stack.callback(os.close, fd)
-            if not stat.S_ISREG(os.fstat(fd).st_mode) or os.read(fd, len(nonce) + 1) != nonce:
+            expected_marker = MOVE_MAGIC + nonce if marker.startswith(MOVE_PREFIX) else nonce
+            if not stat.S_ISREG(os.fstat(fd).st_mode) or os.read(fd, len(expected_marker) + 1) != expected_marker:
                 return "CHANGED"
             rename, flags = native
             if action == b"probe-file":
@@ -298,6 +348,18 @@ def run():
                     raise OSError(code, "exclusive moves unavailable")
                 os.unlink(b"to", dir_fd=directory)
                 return "OK"
+            captured = None
+            if proof:
+                try:
+                    expected = json.loads(bytes.fromhex(proof[0].decode("ascii")))
+                except (ValueError, UnicodeError):
+                    return "CHANGED"
+                captured = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=target)
+                stack.callback(os.close, captured)
+                before = os.fstat(captured)
+                if (not stat.S_ISREG(before.st_mode) or list(file_version(before)) != expected or
+                        file_version(os.stat(source, dir_fd=target, follow_symlinks=False)) != file_version(before)):
+                    return "CHANGED"
             if rename(target, source, target, name, flags):
                 code = ctypes.get_errno()
                 if code in (errno.EEXIST, errno.ENOTEMPTY):
@@ -305,9 +367,17 @@ def run():
                 if code == errno.ENOENT:
                     return "CHANGED"
                 raise OSError(code, "unable to move file exclusively")
+            if captured is not None:
+                # Rename changes ctime. Compare the captured handle to its new
+                # name and keep all other approved metadata unchanged.
+                after = os.fstat(captured)
+                named = os.stat(name, dir_fd=target, follow_symlinks=False)
+                if (file_version(after) != file_version(named) or
+                        file_version(after)[:-1] != file_version(before)[:-1]):
+                    raise OSError(errno.ESTALE, "captured file changed; recovery required")
             return "OK"
-        if action == b"digest-file":
-            return digest(stack, target, name)
+        if action in (b"digest-file", b"fingerprint-file"):
+            return digest(stack, target, name, action == b"fingerprint-file")
         if action == b"prepare":
             return prepare(parent, name, target)
         work, receipt, mode, modified = args

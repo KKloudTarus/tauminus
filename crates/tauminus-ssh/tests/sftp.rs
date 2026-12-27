@@ -935,11 +935,11 @@ fn readers(folder: &Path) -> Vec<String> {
             .fold(String::new(), |all, byte| all + &format!("{byte:02x}"))
     };
     // As an argument: the helper itself, which is there too, names it as well.
-    let action = format!(" {} ", hex("digest-file"));
+    let actions = ["digest-file", "fingerprint-file"].map(|action| format!(" {} ", hex(action)));
     let folder = hex(folder.to_str().unwrap());
     let all = tool("ps", &["-axww", "-o", "pid=,command="]);
     all.lines()
-        .filter(|line| line.contains(&action) && line.contains(&folder))
+        .filter(|line| actions.iter().any(|action| line.contains(action)) && line.contains(&folder))
         .filter_map(|line| line.split_whitespace().next().map(str::to_owned))
         .collect()
 }
@@ -969,10 +969,10 @@ impl Drop for Hung {
     }
 }
 
-/// The disk of the host can hang while the original is read, which is at no
-/// name anybody knows then.
+/// A stalled comparison leaves the original openable at its public name and
+/// gives up without capturing it or changing its bytes.
 #[tokio::test]
-async fn replace_puts_the_original_back_when_the_host_stops_reading_it() {
+async fn replace_keeps_the_original_named_when_the_host_stops_reading_it() {
     use std::os::unix::fs::MetadataExt as _;
     let Some(setup) = setup().await else { return };
     let mut job = upload(&setup, "incoming", "target");
@@ -994,7 +994,10 @@ async fn replace_puts_the_original_back_when_the_host_stops_reading_it() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         hung.signal("-STOP");
-        assert!(!Path::new(&job.remote).exists());
+        let named = std::fs::File::open(&job.remote)
+            .expect("the original keeps its public name throughout the comparison");
+        let named = named.metadata().unwrap();
+        assert_eq!((named.ino(), named.len()), (before.ino(), before.len()));
         (hung, std::time::Instant::now())
     });
     let replace = setup
@@ -4247,6 +4250,108 @@ mod host_to_host {
             assert_eq!(aside_files(&b.scratch.0), std::slice::from_ref(&aside));
             assert_eq!(std::fs::read(&aside).unwrap(), bytes);
         }
+    }
+
+    #[tokio::test]
+    async fn approved_replace_needs_only_one_command_channel_beside_sftp() {
+        let Some(b) = setup_with_config(vec![
+            "Subsystem sftp internal-sftp".into(),
+            "MaxSessions 2".into(),
+        ])
+        .await
+        else {
+            return;
+        };
+        let mut replace = upload(&b, "incoming", "target");
+        replace.destination_login = Some("test-login".into());
+        std::fs::write(&replace.local, b"replacement").unwrap();
+        std::fs::write(&replace.remote, b"original").unwrap();
+        let approval = tauminus_app::FileVersion::remote(b.sftp.as_ref(), &replace.remote)
+            .await
+            .unwrap();
+        b.sftp
+            .upload_interactive(&replace, progress().0, never(), approval)
+            .await
+            .expect("SFTP and one command channel suffice for Replace");
+        assert_eq!(std::fs::read(&replace.remote).unwrap(), b"replacement");
+        let kept = aside_files(&b.scratch.0);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), b"original");
+    }
+
+    #[tokio::test]
+    async fn an_approved_replace_survives_disconnect_after_capturing_the_original() {
+        let Some(b) = setup().await else { return };
+        let mut replace = upload(&b, "incoming", "target");
+        replace.destination_login = Some("test-login".into());
+        std::fs::write(&replace.local, b"replacement").unwrap();
+        std::fs::write(&replace.remote, b"original").unwrap();
+        let approval = tauminus_app::FileVersion::remote(b.sftp.as_ref(), &replace.remote)
+            .await
+            .unwrap();
+        let captured = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook = {
+            let (captured, folder, sshd) =
+                (Arc::clone(&captured), b.scratch.0.clone(), b.sshd.pid());
+            tauminus_ssh::testing::after_file_moved(&replace.remote, move || {
+                assert!(
+                    !folder.join("target").exists(),
+                    "publication has not happened"
+                );
+                let aside = aside_files(&folder);
+                assert_eq!(aside.len(), 1);
+                assert_eq!(std::fs::read(&aside[0]).unwrap(), b"original");
+                captured.store(true, Ordering::SeqCst);
+                kill_sessions_of(sshd);
+            })
+        };
+        let cut = tokio::time::timeout(
+            Duration::from_secs(60),
+            b.sftp
+                .upload_interactive(&replace, progress().0, never(), approval),
+        )
+        .await
+        .expect("the disconnected upload stops");
+        drop(hook);
+        assert!(captured.load(Ordering::SeqCst), "the original was captured");
+        assert!(cut.is_err(), "{cut:?}");
+        assert!(!Path::new(&replace.remote).exists());
+        let aside = aside_files(&b.scratch.0);
+        assert_eq!(aside.len(), 1);
+        assert_eq!(std::fs::read(&aside[0]).unwrap(), b"original");
+        assert_eq!(left_in(&replace.state, ".swap").len(), 1);
+        assert!(
+            std::fs::read_dir(&b.scratch.0).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".tauminus-move-v2-")
+            }),
+            "the interrupted request left a namespace marker"
+        );
+        let (_connection, sftp) = b.again().await;
+        sftp.upload_interactive(&replace, progress().0, never(), approval)
+            .await
+            .expect("reconnection settles the capture before publishing");
+        assert_eq!(std::fs::read(&replace.remote).unwrap(), b"replacement");
+        let kept = aside_files(&b.scratch.0);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), b"original");
+        assert_eq!(
+            left_in(&replace.state, ".swap"),
+            Vec::<std::path::PathBuf>::new()
+        );
+        assert!(
+            std::fs::read_dir(&b.scratch.0).unwrap().all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".tauminus-move-v2-")
+            }),
+            "the next replacement clears abandoned namespace markers"
+        );
     }
 
     /// A Replace of the user never deletes the file it replaced. A program may

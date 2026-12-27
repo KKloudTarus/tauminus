@@ -562,26 +562,10 @@ impl Writer {
     /// whose permissions are not reported is put back, and the copy fails.
     async fn judge_aside(&self, old: &str) -> Result<Option<u32>, SftpError> {
         let looked = target_state(self.sftp.raw.lstat(old).await.map(|a| a.attrs), true);
-        let approved = match (&looked, self.approval) {
-            (Ok(attrs), Some(approval)) => {
-                if approval_matches(self.approval, attrs.as_ref()) {
-                    self.is_version(old, approval).await
-                } else {
-                    Ok(false)
-                }
-            }
-            _ => Ok(true),
-        };
-        match approved {
-            Ok(true) => {}
-            Ok(false) => {
-                return Err(self
-                    .restore(old, SftpError::Exists(self.job.to.clone()))
-                    .await);
-            }
-            Err(error) => return Err(self.restore(old, error).await),
-        }
         match looked {
+            Ok(ref attrs) if !approval_matches(self.approval, attrs.as_ref()) => Err(self
+                .restore(old, SftpError::Exists(self.job.to.clone()))
+                .await),
             Ok(Some(attrs)) if attrs.is_symlink() => Ok(None),
             Ok(Some(attrs)) => Ok(attrs.permissions),
             Ok(None) => Ok(None),
@@ -589,27 +573,25 @@ impl Writer {
         }
     }
 
-    /// Looks whether the file moved aside is still the version the user
-    /// approved. The host reads its contents: until the copy is in its place
-    /// nobody finds a file there, and a download would take the longest part of
-    /// that. The answer is about the bytes the host has read: a program that
-    /// still has the file open can write to it afterwards.
-    async fn is_version(
+    /// Read the approved version while it is still at its public name. The
+    /// receipt lets capture recheck identity without reading its contents again.
+    async fn version_proof(
         &self,
-        old: &str,
+        path: &str,
         approval: tauminus_app::FileVersion,
-    ) -> Result<bool, SftpError> {
-        let Some(attrs) = self.sftp.snapshot_metadata(old).await? else {
-            return Ok(false);
+    ) -> Result<Option<String>, SftpError> {
+        let Some(attrs) = self.sftp.snapshot_metadata(path).await? else {
+            return Ok(None);
         };
-        let digest = match self.sftp.digest_on_host(old).await {
-            Ok(digest) => digest,
-            Err(SftpError::Changed) => return Ok(false),
+        let (digest, proof) = match self.sftp.fingerprint_on_host(path).await {
+            Ok(found) => found,
+            Err(SftpError::Changed) => return Ok(None),
             Err(error) => return Err(error),
         };
         Ok(
-            tauminus_app::FileVersion::of_remote(&attrs, digest) == Some(approval)
-                && self.sftp.snapshot_metadata(old).await? == Some(attrs),
+            (tauminus_app::FileVersion::of_remote(&attrs, digest) == Some(approval)
+                && self.sftp.snapshot_metadata(path).await? == Some(attrs))
+            .then_some(proof),
         )
     }
 
@@ -890,15 +872,14 @@ impl RemoteWrite for Writer {
             {
                 return self.conflict(&part, &handle).await;
             }
-            // Replacing is a swap that fixes the file whose mode this
-            // copy is judged by: it is moved aside under a private name
-            // (a rename that fails if the name is taken), judged there, and
-            // the part is then published with a rename that fails if
-            // anything is at the target. SFTP has no conditional replace,
-            // and a replace after a look would publish a wider file over
-            // one that appeared since. The cost: while it runs the target
-            // path does not exist, and a crash then leaves the old file
-            // under its `.tauminus-old-` name.
+            // Replacing captures the old file with a no-replace move, then
+            // publishes the already uploaded part with another no-replace
+            // move. An approved file is hashed before capture, while its
+            // public name is still present; capture checks the same native
+            // identity and version. Only fixed-size metadata checks happen
+            // between the moves, so the missing-name interval does not grow
+            // with the old file. A crash leaves the original under its
+            // journaled `.tauminus-old-` name for the next connection.
             let mut aside = None;
             let mut judged_by = None;
             if !self.interactive && self.job.overwrite && current.is_some() {
@@ -913,6 +894,14 @@ impl RemoteWrite for Writer {
                         self.job.to
                     )));
                 }
+                let proof = if let Some(approval) = self.approval {
+                    let Some(proof) = self.version_proof(&self.job.to, approval).await? else {
+                        return self.conflict(&part, &handle).await;
+                    };
+                    Some(proof)
+                } else {
+                    None
+                };
                 let name = aside_name(&self.job.to);
                 // The swap is written down before the target moves: a
                 // reply that is lost after the server did it must not leave
@@ -932,7 +921,12 @@ impl RemoteWrite for Writer {
                     },
                 )
                 .await?;
-                match self.move_file(&self.job.to, &name).await {
+                let captured = if let Some(proof) = proof {
+                    self.sftp.move_approved(&self.job.to, &name, &proof).await
+                } else {
+                    self.move_file(&self.job.to, &name).await
+                };
+                match captured {
                     Ok(()) => {
                         judged_by = self.judge_aside(&name).await?;
                         aside = Some(name);

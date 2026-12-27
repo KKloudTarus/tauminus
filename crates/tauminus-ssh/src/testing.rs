@@ -19,6 +19,8 @@ pub(crate) enum Step {
     /// The new file is in place of another one, which is still aside and is
     /// about to be deleted or, when the user chose to replace it, left there.
     EndSwap,
+    /// An exclusive move finished, before its SFTP namespace marker is removed.
+    MovedFile,
 }
 
 static HOOKS: Mutex<Option<HashMap<(Step, String), Hook>>> = Mutex::new(None);
@@ -30,6 +32,13 @@ static HOOKS: Mutex<Option<HashMap<(Step, String), Hook>>> = Mutex::new(None);
 #[must_use = "the hook is removed when the guard is dropped"]
 pub fn before_swap_ends(path: &str, hook: impl FnMut() + Send + 'static) -> HookGuard {
     register(Step::EndSwap, path, hook)
+}
+
+/// Runs after an exclusive file move, before removing its namespace marker.
+/// `path` is the source name before the move. The callback must not block.
+#[must_use = "the hook is removed when the guard is dropped"]
+pub fn after_file_moved(path: &str, hook: impl FnMut() + Send + 'static) -> HookGuard {
+    register(Step::MovedFile, path, hook)
 }
 
 fn register(step: Step, path: &str, hook: impl FnMut() + Send + 'static) -> HookGuard {

@@ -353,6 +353,48 @@ impl Connection {
             .ok_or_else(|| "Command was cancelled before dispatch".to_owned())
     }
 
+    /// Shares the command limit with capture helpers for an interactive command.
+    pub(crate) async fn acquire_exec_permit(&self) -> Result<OwnedSemaphorePermit, String> {
+        Arc::clone(&self.exec_opens)
+            .acquire_owned()
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Retains abandoned opens until a late reply can be closed safely.
+    pub(crate) async fn interactive_exec(
+        &self,
+        command: String,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<TerminalStream, String> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let (send, recv) = oneshot::channel();
+        let connection = self.lease();
+        let mut closed = self.closed_watch();
+        let runtime = self.runtime.clone();
+        self.runtime.spawn(async move {
+            let opened = tokio::select! {
+                biased;
+                _ = closed.wait_for(|closed| *closed) => Err("SSH connection closed".to_owned()),
+                () = sleep_until(deadline + LATE_CLOSE_GRACE) => Err(EXEC_TIMEOUT.to_owned()),
+                result = connection.open_session_channel_while(|| !send.is_closed() && Instant::now() < deadline) => result.map_err(|error| error.to_string()),
+            };
+            drop(permit);
+            let result = opened.map(|channel| CloseOnDrop { channel: Some(channel), runtime });
+            let _ = send.send(result);
+        });
+        let mut opening = timeout_at(deadline, recv)
+            .await
+            .map_err(|_| EXEC_TIMEOUT.to_owned())?
+            .map_err(|error| error.to_string())??;
+        timeout_at(deadline, opening.channel().exec(true, command))
+            .await
+            .map_err(|_| EXEC_TIMEOUT.to_owned())?
+            .map_err(|error| error.to_string())?;
+        let channel = opening.channel.take().expect("open interactive command");
+        Ok(bridge::spawn(channel, self.lease(), Encoding::Utf8, true))
+    }
+
     /// Evaluate the command after acquiring the session channel, immediately before dispatch.
     pub(crate) async fn exec_capture_if<'a>(
         &self,
