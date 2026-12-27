@@ -133,9 +133,10 @@ pinned image only.
 
 Amended 2026-12-27 for issue #1143, which keeps Windows terminals running
 (ADR 0053): on Windows the helper depends again on `uds_windows` (the holder's
-AF_UNIX socket) and `getrandom` (its secrets and the names of its socket and
-stop event), and `windows-sys` also serves the pseudo console, the job object,
-the stop event and the socket folder's access list. They are allowlisted in
+AF_UNIX socket) and `getrandom` (its secrets, its nonces and the names of the
+sockets it pairs), and `windows-sys` also serves the pseudo console, the job
+object, the stop event and the socket folder's access list. The stop event is
+named by the holder's process id and start time, not by a random value. They are allowlisted in
 `LAYER_RULES` with the others.
 
 ### Managed worktree VM service and client

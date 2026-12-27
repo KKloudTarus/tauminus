@@ -245,8 +245,11 @@ The holder is the same program with the same files, in
   `.tauminus-guard-<random>.partial`, are removed, and a folder with anything
   else in it stays.
 - A launch is text. A program, argument, folder or environment that is not valid
-  Unicode gets an ordinary terminal. The holder finds the program on the `PATH`
-  it is given, with `PATHEXT`, and quotes the command line as the C runtime
+  Unicode gets an ordinary terminal. The app sends the program as its own
+  terminal finds it, as a whole path, since a name such as `C:tool.exe` or a
+  `PATH` folder such as `C:bin` is relative to the app's folder on that drive.
+  A name sent as it is, as for the default shell, the holder finds on the
+  `PATH` it is given, with `PATHEXT`. It quotes the command line as the C runtime
   splits it, as the app's own terminal does. A batch file (`.bat`, `.cmd`)
   runs through the system's cmd.exe with a line quoted for cmd, as the Rust
   standard library does, so `&` or `%NAME%` in an argument is only text; an
@@ -254,6 +257,11 @@ The holder is the same program with the same files, in
   Windows keeps in the environment (`=C:`) is not passed on.
 - A process with no environment cannot open sockets without `SystemRoot`. The
   app starts the helper with none, so the holder sets it from the system first.
+- A socket closed while output to it is still unread is reset, and the reset
+  drops what the holder had not read from it yet. The app sends input the
+  holder did not acknowledge again when it connects again, so a broken
+  connection loses nothing, but keys typed just before the app itself ends
+  can be lost, which on Unix still arrive.
 
 This was tested on Windows 11 build 26300. Windows 10 and an update through the
 signed installer were not tried.
