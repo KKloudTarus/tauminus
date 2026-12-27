@@ -582,3 +582,75 @@ fn a_root_question_from_the_panes_own_agent_reaches_the_list() {
     );
     assert_eq!(other, Vec::<PaneSignal>::new());
 }
+
+/// Screen text counts where it was printed among the reports of its batch,
+/// so one batch and two leave the same turn. A prompt still goes first.
+#[test]
+fn screen_text_between_two_reports_of_a_batch_comes_between_them() {
+    use tauminus_domain::agent_status::{AgentState, TurnResult};
+
+    let report = |state: &str| format!("\x1b]7501;app=demo:state={state}\x07").into_bytes();
+    let (idle, clear, working) = (report("idle"), report("clear"), report("working"));
+    let (busy, ask) = (b"\r\nesc to interrupt".to_vec(), b"\r\nAllow?".to_vec());
+    let join =
+        |parts: &[&Vec<u8>]| -> Vec<u8> { parts.iter().flat_map(|p| p.iter().copied()).collect() };
+    let rules = rules();
+    // What one pane says of `batches`, and the turn result it leaves.
+    let read = |batches: &[Vec<u8>]| {
+        let mut pane = pane();
+        let mut out = Vec::new();
+        for batch in batches {
+            pane.status.output(batch);
+            let changes = pane.status.records().drain();
+            let times = (Instant::now(), AT);
+            pane.screen
+                .take(batch, changes, times, Some(&rules), &mut out);
+        }
+        let mut state = AgentState::launched(AT);
+        let mut names = Vec::new();
+        for signal in out {
+            let PaneSignal::Evidence { evidence, rule } = signal else {
+                panic!("{signal:?}");
+            };
+            state = state.apply(evidence);
+            names.push(match (evidence, rule) {
+                (Evidence::Osc7501(_, state), _) => format!("{state:?}"),
+                (_, Some(rule)) => rule.rule,
+                other => panic!("{other:?}"),
+            });
+        }
+        (names, state.result())
+    };
+    let ended = Some(TurnResult::Unconfirmed);
+    for (one, two, names, result) in [
+        (
+            vec![join(&[&idle, &busy, &clear])],
+            vec![idle.clone(), join(&[&busy, &clear])],
+            ["Idle", "busy", "Clear"],
+            None,
+        ),
+        (
+            vec![join(&[&busy, &idle, &clear])],
+            vec![busy.clone(), join(&[&idle, &clear])],
+            ["busy", "Idle", "Clear"],
+            ended,
+        ),
+        // The first report changes nothing: the `clear` is the only change.
+        (
+            vec![idle.clone(), join(&[&idle, &busy, &clear])],
+            vec![idle.clone(), idle.clone(), join(&[&busy, &clear])],
+            ["Idle", "busy", "Clear"],
+            None,
+        ),
+    ] {
+        for batches in [one, two] {
+            let (seen, left) = read(&batches);
+            assert_eq!((seen, left), (names.map(str::to_owned).to_vec(), result));
+        }
+    }
+    // The last report changes nothing: the text still follows the first.
+    let (seen, left) = read(&[join(&[&idle, &busy, &idle])]);
+    assert_eq!((seen, left), (vec!["Idle".into(), "busy".into()], None));
+    let (seen, _) = read(&[join(&[&idle, &ask, &working])]);
+    assert_eq!(seen, ["ask", "Idle", "Working"]);
+}

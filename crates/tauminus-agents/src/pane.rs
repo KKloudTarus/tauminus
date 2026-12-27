@@ -105,8 +105,10 @@ impl PaneScreen {
     /// [`Self::feed`] and [`Self::report`], in the stream's order: with
     /// changes to give, the screen is looked at as it stood at the batch's
     /// last report, so a prompt printed before a report is seen before the
-    /// report counts. The bell's report follows the changes, where a live
-    /// source ignores it, unless it was printed before a `clear`.
+    /// report counts. Anything else the screen began to show after the first
+    /// report goes among the changes (see [`place`]). The bell's report
+    /// follows the changes, where a live source ignores it, unless it was
+    /// printed before a `clear`.
     pub fn take(
         &mut self,
         bytes: &[u8],
@@ -117,21 +119,37 @@ impl PaneScreen {
     ) {
         let mut found = Vec::new();
         self.osc.scan(bytes, &mut found);
-        let (mut reported, mut weak, mut cleared) = (0, false, false);
+        let (mut first, mut reported, mut weak, mut cleared) = (None, 0, false, false);
         for (end, signal) in found {
             match signal {
                 OscSignal::Notification(_) | OscSignal::Bell => (weak, cleared) = (true, false),
                 OscSignal::Status(report) => {
+                    first.get_or_insert(end);
                     reported = end;
                     cleared |= weak && report.state == StatusState::Clear;
                 }
                 OscSignal::StatusQuery => {}
             }
         }
-        let (before, after) = bytes.split_at(reported);
-        self.draw(before);
-        if !changes.is_empty() {
-            out.extend(self.evaluate(now, at, rules));
+        let first = first.unwrap_or(0);
+        self.draw(&bytes[..first]);
+        let shown = (first < reported && !changes.is_empty())
+            .then(|| self.shows(rules))
+            .flatten();
+        self.draw(&bytes[first..reported]);
+        let mut screen = (!changes.is_empty())
+            .then(|| self.evaluate(now, at, rules))
+            .flatten();
+        // A prompt goes first wherever it was printed, and so does what the
+        // screen showed before the first report.
+        let between = first < reported
+            && matches!(
+                screen,
+                Some(PaneSignal::Evidence { evidence: Evidence::Screen(_, report), .. })
+                    if !matches!(report, ScreenReport::NeedsInput(_)) && shown != Some(report)
+            );
+        if !between {
+            out.extend(screen.take());
         }
         let mut weak = weak.then(|| PaneSignal::Evidence {
             evidence: Evidence::Weak(self.stamp(at)),
@@ -140,9 +158,24 @@ impl PaneScreen {
         if cleared {
             out.extend(weak.take());
         }
+        let start = out.len();
         self.report(changes, out);
+        if let Some(screen) = screen {
+            place(screen, start, out);
+        }
         out.extend(weak);
-        self.draw(after);
+        self.draw(&bytes[reported..]);
+    }
+
+    /// What the rules say of the screen now, with nothing kept or reported.
+    /// O(rows * cols) plus [`RuleSet::evaluate`].
+    fn shows(&mut self, rules: Option<&(Arc<RuleSet>, bool)>) -> Option<ScreenReport> {
+        let (set, _) = rules.filter(|_| self.screen.in_sync())?;
+        self.screen.tail(MAX_ROWS, &mut self.tail);
+        match set.evaluate(self.screen.title(), &self.tail) {
+            Verdict::Matched(rule) => Some(rule.report()),
+            Verdict::NoMatch | Verdict::Ambiguous => None,
+        }
     }
 
     fn draw(&mut self, bytes: &[u8]) {
@@ -285,6 +318,22 @@ impl PaneScreen {
             rule: Some(matched),
         })
     }
+}
+
+/// Puts `screen`, printed after a batch's first report and before its last,
+/// among the changes `out` holds from `start`: before the last one, so a
+/// `clear` printed after the text still releases it. A change that is alone
+/// and no `clear` comes from a report printed before the text.
+fn place(screen: PaneSignal, start: usize, out: &mut Vec<PaneSignal>) {
+    let clear = matches!(
+        out[start..].last(),
+        Some(PaneSignal::Evidence {
+            evidence: Evidence::Osc7501(_, StatusState::Clear),
+            ..
+        })
+    );
+    let before_last = out.len() - start > 1 || clear;
+    out.insert(out.len() - usize::from(before_last), screen);
 }
 
 #[cfg(test)]
