@@ -105,9 +105,19 @@ fn entry(files: &Files, id: HeldId, boot: &str, until: Instant) -> Option<Entry>
         record,
     };
     let mut lock = None;
-    if files.lock().exists() {
+    let there = files.lock().exists();
+    // A start that was refused takes the lock file of a dead holder with it.
+    // Without a time in the record, that session would never get old.
+    let undated = |known: &Known| matches!(known, Known::Record(record) if record.undated());
+    let without = (!there).then(|| files.known()).filter(undated);
+    let without = without.filter(|_| !files.listens()).and_then(Known::record);
+    // One that is stopped may take no more connections. Its files stay.
+    if let Some(record) = without.as_ref().filter(|record| holds(record, boot)) {
+        return Some(made(State::Unreachable, Some(record.clone())));
+    }
+    if there || without.is_some() {
         let mut state = State::Unreachable;
-        let _ = within(until.saturating_duration_since(Instant::now()), || {
+        let looked = within(until.saturating_duration_since(Instant::now()), || {
             lock = files.try_lock()?;
             // Nobody answers either while another list looks at a dead
             // holder. That one has the lock only for a moment.
@@ -116,7 +126,8 @@ fn entry(files: &Files, id: HeldId, boot: &str, until: Instant) -> Option<Entry>
             }
             Ok(lock.is_some() || state != State::Unreachable)
         });
-        if lock.is_none() {
+        // Where no lock file can be made, nobody has the lock.
+        if lock.is_none() && (there || looked.is_ok()) {
             return Some(made(state, files.known().record()));
         }
     }
@@ -129,8 +140,7 @@ fn entry(files: &Files, id: HeldId, boot: &str, until: Instant) -> Option<Entry>
     if let Some(lock) = lock {
         let mut noted = true;
         if let Known::Record(record) = &mut known
-            && record.exit.is_none()
-            && record.lost.is_none()
+            && record.undated()
         {
             record.lost = Some(now);
             // Only under the lock: a session that is forgotten in between
@@ -171,6 +181,13 @@ fn answer(files: &Files, id: HeldId, until: Instant) -> State {
         Some(SessionState::Exited) => State::Exited,
         None => State::Unreachable,
     }
+}
+
+/// Whether the process that wrote the record still runs.
+fn holds(record: &Record, boot: &str) -> bool {
+    place::same_boot(&record.boot, boot)
+        && sys::is_same(record.holder, record.holder_start)
+        && i32::try_from(record.holder).is_ok_and(|pid| alive(Pid::from_raw(pid)))
 }
 
 /// Whether the program of a dead holder ignored the end of its terminal.
@@ -230,6 +247,26 @@ fn forget(files: &Files) -> io::Result<()> {
     }
     files.remove(lock, false);
     Ok(())
+}
+
+/// Writes into the record why this process, the holder of the session, failed.
+/// It has let go of its place by then, so the session may be forgotten already
+/// and its name taken again.
+pub(super) fn note_fault(files: &Files, fault: Option<String>) {
+    let Ok(Some(lock)) = lock_of_dead(files, MOMENT) else {
+        return;
+    };
+    match files.known() {
+        Known::Record(mut record) if record.holder == std::process::id() => {
+            record.fault = fault;
+            // Not waiting for the disk: who forgets the session waits for the
+            // lock.
+            let _ = files.note_record(&record);
+        }
+        // The lock file is only this attempt's.
+        Known::Nothing => files.remove(lock, true),
+        Known::Record(_) | Known::Broken => {}
+    }
 }
 
 /// Asks a holder for its state, which needs no secret.
@@ -440,29 +477,13 @@ fn pump(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     use super::*;
     use crate::testdir::TestDir;
 
     /// What a holder that was killed left of `id`.
     fn dead(folder: &Path, id: HeldId) -> Files {
         let files = Files::new(folder, id);
-        let record = Record {
-            holder: 7,
-            pid: None,
-            holder_start: None,
-            pid_start: None,
-            started: 1,
-            boot: place::boot(),
-            version: "1".into(),
-            full_access: false,
-            exit: None,
-            stopped: false,
-            fault: None,
-            lost: None,
-        };
-        files.note_record(&record).unwrap();
+        files.note_record(&Record::of_this_process()).unwrap();
         drop(files.try_lock().unwrap());
         files
     }
@@ -490,36 +511,128 @@ mod tests {
         assert_eq!((listed, taken), (State::Lost, true));
     }
 
-    #[test]
-    fn a_session_forgotten_right_after_a_list_looked_does_not_come_back() {
-        struct Over<'a>(&'a AtomicBool);
-        impl Drop for Over<'_> {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Relaxed);
-            }
-        }
+    /// Runs `race` while one dead session after another is forgotten, each as
+    /// soon as it is `ready`.
+    fn none_comes_back(race: impl Fn(&Files, HeldId) + Sync, ready: impl Fn(&Files), locked: bool) {
         let dir = TestDir::new();
         let folder = dir.path().join("hold");
         sys::create_private_dir(&folder).unwrap();
-        let over = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                while !over.load(Ordering::Relaxed) {
-                    entries(&folder).unwrap();
-                }
-            });
-            let _over = Over(&over);
-            for n in 0..=255 {
-                let id = HeldId::from_bytes([n; 16]);
-                let files = dead(&folder, id);
-                // The list removes the lock file when it lets go.
-                let until = Instant::now() + LONG;
-                while files.lock().exists() {
-                    assert!(Instant::now() < until, "the list looks");
-                }
-                drop_record(&folder, id).unwrap();
+        for n in 0..=255 {
+            let id = HeldId::from_bytes([n; 16]);
+            let files = dead(&folder, id);
+            if !locked {
+                std::fs::remove_file(files.lock()).unwrap();
             }
-        });
+            std::thread::scope(|scope| {
+                scope.spawn(|| race(&files, id));
+                ready(&files);
+                drop_record(&folder, id).unwrap();
+            });
+            assert_eq!(files.known(), Known::Nothing, "session {n}");
+        }
         assert_eq!(entries(&folder).unwrap().0.len(), 0);
+    }
+
+    #[test]
+    fn a_session_forgotten_right_after_a_list_looked_does_not_come_back() {
+        // The list removes the lock file when it lets go.
+        let looked = |files: &Files| {
+            let until = Instant::now() + LONG;
+            while files.lock().exists() {
+                assert!(Instant::now() < until, "the list looks");
+            }
+        };
+        none_comes_back(|files, _| drop(entries(files.folder())), looked, true);
+    }
+
+    /// A list that finds no lock file has to make one before it writes.
+    #[test]
+    fn a_session_without_a_lock_file_does_not_come_back_from_a_list() {
+        // Each time a little later, so some of them meet the list as it writes.
+        let turn = std::cell::Cell::new(0);
+        let later = |files: &Files| {
+            turn.set(turn.get() + 1);
+            for _ in 0..turn.get() {
+                files.known();
+            }
+        };
+        let boot = place::boot();
+        let list = |files: &Files, id| drop(entry(files, id, &boot, Instant::now() + LONG));
+        none_comes_back(list, later, false);
+    }
+
+    #[test]
+    fn a_session_forgotten_while_its_holder_fails_does_not_come_back() {
+        let fails = |files: &Files, _| note_fault(files, Some("server.rs:1:1".into()));
+        none_comes_back(fails, |_| {}, true);
+    }
+
+    #[test]
+    fn a_failed_holder_says_where_only_in_its_own_record() {
+        let dir = TestDir::new();
+        let folder = dir.path().join("hold");
+        sys::create_private_dir(&folder).unwrap();
+        let fault = Some("server.rs:1:1".to_owned());
+        let of = |n: u8, holder: u32| {
+            let files = dead(&folder, HeldId::from_bytes([n; 16]));
+            let mut record = files.known().record().unwrap();
+            record.holder = holder;
+            files.note_record(&record).unwrap();
+            note_fault(&files, fault.clone());
+            files.known().record().unwrap().fault
+        };
+        assert_eq!(of(1, std::process::id()), fault);
+        // The name was free and another holder took it.
+        assert_eq!(of(2, std::process::id() + 1), None);
+        let gone = dead(&folder, HeldId::from_bytes([3; 16]));
+        forget(&gone).unwrap();
+        note_fault(&gone, fault.clone());
+        assert_eq!(gone.known(), Known::Nothing);
+        assert!(!gone.lock().exists());
+        // The next list says the session is lost, and why.
+        let (listed, _) = entries(&folder).unwrap();
+        let listed = listed[0].record.as_ref().unwrap();
+        assert!(listed.lost.is_some());
+        assert_eq!(listed.fault, fault);
+    }
+
+    /// A stopped holder whose queue is full refuses connections on macOS.
+    #[test]
+    fn a_list_leaves_the_files_of_a_holder_that_runs_without_its_lock_file() {
+        let dir = TestDir::new();
+        let folder = dir.path().join("hold");
+        sys::create_private_dir(&folder).unwrap();
+        let files = dead(&folder, HeldId::from_bytes([1; 16]));
+        std::fs::remove_file(files.lock()).unwrap();
+        // Nobody listens there any more.
+        drop(std::os::unix::net::UnixListener::bind(files.socket()).unwrap());
+        let mut record = files.known().record().unwrap();
+        record.holder_start = sys::noted_start(std::process::id());
+        files.note_record(&record).unwrap();
+        assert_eq!(entries(&folder).unwrap().0[0].state, State::Unreachable);
+        assert!(files.socket().exists());
+        assert_eq!(files.known().record().unwrap(), record);
+    }
+
+    /// A start that is refused takes the lock file of the dead holder with it.
+    #[test]
+    fn a_dead_session_gets_old_also_without_its_lock_file() {
+        let dir = TestDir::new();
+        let folder = dir.path().join("hold");
+        sys::create_private_dir(&folder).unwrap();
+        let id = HeldId::from_bytes([1; 16]);
+        let files = dead(&folder, id);
+        place::claim(&folder, id).unwrap_err();
+        assert!(!files.lock().exists());
+        assert_eq!(entries(&folder).unwrap().0[0].state, State::Lost);
+        assert!(!files.lock().exists());
+        let mut record = files.known().record().unwrap();
+        let lost = record.lost.expect("the list notes when");
+        assert_eq!(entries(&folder).unwrap().0[0].state, State::Lost);
+        assert_eq!(files.known().record().unwrap().lost, Some(lost));
+        record.lost = Some(lost - OLD - 1);
+        files.note_record(&record).unwrap();
+        assert_eq!(entries(&folder).unwrap().0.len(), 0);
+        assert_eq!(files.known(), Known::Nothing);
     }
 }

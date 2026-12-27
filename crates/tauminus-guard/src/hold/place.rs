@@ -55,6 +55,33 @@ pub(super) struct Record {
     pub(super) lost: Option<u64>,
 }
 
+impl Record {
+    /// Whether it says neither when the program ended nor when the holder was
+    /// found gone. While the holder lives, that is so too.
+    pub(super) fn undated(&self) -> bool {
+        self.exit.is_none() && self.lost.is_none()
+    }
+
+    /// One of a holder whose start nobody noted, so it does not seem to run.
+    #[cfg(test)]
+    pub(super) fn of_this_process() -> Self {
+        Self {
+            holder: std::process::id(),
+            pid: None,
+            holder_start: None,
+            pid_start: None,
+            started: 1,
+            boot: boot(),
+            version: "1".into(),
+            full_access: false,
+            exit: None,
+            stopped: false,
+            fault: None,
+            lost: None,
+        }
+    }
+}
+
 /// A record on disk is filled up to this, so the end of a session can still be
 /// written over it when the disk is full.
 const RECORD: usize = 1024;
