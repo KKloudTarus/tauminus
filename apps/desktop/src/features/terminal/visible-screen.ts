@@ -24,9 +24,14 @@ export function screenIsVisible(host: HTMLElement): boolean {
   let top = 0;
   let right = view.innerWidth;
   let bottom = view.innerHeight;
+  let containingBlock: Element | null | undefined;
   for (let parent: HTMLElement | null = screen; parent; parent = parent.parentElement) {
     const style = view.getComputedStyle(parent);
     if (style.visibility !== "visible" || style.display === "none") return false;
+    // Static ancestors between an absolute pane and its containing block do not clip it.
+    if (containingBlock !== undefined && parent !== containingBlock) continue;
+    containingBlock = undefined;
+    if (style.position === "absolute") containingBlock = parent.offsetParent;
     const rect = parent.getBoundingClientRect();
     if (style.overflowX !== "visible") {
       left = Math.max(left, rect.left + parent.clientLeft);

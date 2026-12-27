@@ -226,6 +226,76 @@ const scrollback = (shell: Partial<ShellStateView> = SHELL, rows = "older\r\n"):
 });
 
 describe("a terminal that shows a session already running", () => {
+  it("keeps an unread recovery record when its workspace layout is disposed", async () => {
+    const sessions = lostSession();
+    const controller = adopt(sessions, { renderer: "dom" });
+    controller.setUnseen(true);
+    await render(<TerminalView controller={controller} className="h-[300px] w-[600px]" />);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("exited"));
+    controller.dispose({ preserveRecovery: true });
+    await controller.closed;
+    expect(sessions.session.close).not.toHaveBeenCalled();
+    expect(sessions.ended).toEqual([]);
+    expect(sessions.session.shown).not.toHaveBeenCalled();
+  });
+
+  it("still closes an ordinary ended session when leaving its layout", async () => {
+    const sessions = new LiveSession("finished");
+    const begin = sessions.begin;
+    sessions.begin = (events) => {
+      begin(events);
+      events.onExit(0, false, sessions.at);
+    };
+    const controller = adopt(sessions, { renderer: "dom" });
+    await render(<TerminalView controller={controller} className="h-[300px] w-[600px]" />);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("exited"));
+    controller.dispose({ preserveRecovery: true });
+    await controller.closed;
+    expect(sessions.session.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves the complete unread warning through Clear scrollback", async () => {
+    const sessions = lostSession();
+    const controller = adopt(sessions, { renderer: "dom" });
+    await render(
+      <div data-clear-warning style={{ width: 150, height: 95, overflow: "hidden" }}>
+        <TerminalView controller={controller} className="h-full w-full" />
+      </div>,
+    );
+    await vi.waitFor(() => expect(controller.status.kind).toBe("exited"));
+    await frames();
+    expect(sessions.session.shown).not.toHaveBeenCalled();
+    const before = screen(controller);
+    controller.clearScrollback();
+    expect(screen(controller)).toEqual(before);
+    document.querySelector<HTMLElement>("[data-clear-warning]")!.style.height = "300px";
+    await vi.waitFor(() => expect(sessions.session.shown).toHaveBeenCalledTimes(1));
+    expect(screen(controller).join("")).toContain("process 4711");
+  });
+
+  it("confirms after maximizing an absolute pane beyond its static split panel", async () => {
+    const sessions = lostSession();
+    const controller = adopt(sessions, { renderer: "dom" });
+    await render(
+      <div style={{ position: "relative", width: 1100, height: 500, overflow: "hidden" }}>
+        <div style={{ width: 550, height: 500, overflow: "hidden" }}>
+          <div
+            data-maximized-warning
+            style={{ position: "relative", width: 150, height: 95, overflow: "hidden" }}
+          >
+            <TerminalView controller={controller} className="h-full w-full" />
+          </div>
+        </div>
+      </div>,
+    );
+    await vi.waitFor(() => expect(controller.status.kind).toBe("exited"));
+    await frames();
+    expect(sessions.session.shown).not.toHaveBeenCalled();
+    const pane = document.querySelector<HTMLElement>("[data-maximized-warning]")!;
+    Object.assign(pane.style, { position: "absolute", inset: "0", width: "auto", height: "auto" });
+    await vi.waitFor(() => expect(sessions.session.shown).toHaveBeenCalledTimes(1));
+  });
+
   it.each(["pane", "page"] as const)(
     "requires fresh visible frames after hiding the %s between confirmation frames",
     async (where) => {

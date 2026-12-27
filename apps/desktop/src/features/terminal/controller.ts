@@ -4318,8 +4318,19 @@ export class TerminalController {
     this.terminal.focus();
   }
 
+  /** A hidden recovery warning must survive the scrollback command. */
+  clearScrollback(): void {
+    if (
+      this.#status.kind === "exited" &&
+      this.#status.lost &&
+      (!this.#ended || this.#shownEnd !== this.#ended)
+    )
+      return;
+    this.terminal.clear();
+  }
+
   /** Closes the session and frees the terminal. The controller is unusable after. */
-  dispose(): void {
+  dispose(options?: { preserveRecovery?: boolean }): void {
     if (this.#disposed) {
       return;
     }
@@ -4362,12 +4373,18 @@ export class TerminalController {
     this.#output.close();
     for (const pending of this.#prompts.splice(0)) pending.resolve(CANCEL);
     if (this.#session) this.#zmodem?.dismiss(this.#session.id);
-    const closing = (this.#session ?? this.#ended)?.close().catch(ignoreEndedSession);
+    const preserveRecovery =
+      options?.preserveRecovery === true &&
+      ((this.#status.kind === "exited" && this.#status.lost === true) ||
+        (!this.#session && !this.#ended && this.#adopt !== undefined));
+    const closing = (this.#session ?? (preserveRecovery ? undefined : this.#ended))
+      ?.close()
+      .catch(ignoreEndedSession);
     this.#ended = undefined;
     // A session it was made for and has yet to show ends with its tab as well.
     // One that only may still run does not: nobody was asked, and the next
     // page opens a tab for it.
-    const adopt = this.mayStillRun ? undefined : this.#adopt;
+    const adopt = this.mayStillRun || preserveRecovery ? undefined : this.#adopt;
     const ending =
       adopt === undefined
         ? undefined

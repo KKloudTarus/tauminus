@@ -42,7 +42,7 @@ export interface PaneTerminal {
   getStatus(): { kind: string; code?: unknown };
   subscribe(listener: () => void): () => void;
   focus(): void;
-  dispose(): void;
+  dispose(options?: { preserveRecovery?: boolean }): void;
   /** Settles once the terminal's session is closed, after `dispose`. */
   readonly closed?: Promise<void>;
 }
@@ -831,7 +831,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     for (const [id, entry] of this.#terminals) {
       const tab = this.#tabOf(id);
       if (!tab || !keep(entry.terminal)) {
-        this.#disposePane(id);
+        this.#disposePane(id, true);
         continue;
       }
       this.#terminals.delete(id);
@@ -883,7 +883,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     this.#paneNames.delete(id);
     this.#refreshRetained();
     entry.unsubscribe();
-    entry.terminal.dispose();
+    entry.terminal.dispose({ preserveRecovery: true });
   }
 
   dispose(): void {
@@ -969,13 +969,14 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     return tab.id;
   }
 
-  #disposePane(paneId: PaneId): void {
+  #disposePane(paneId: PaneId, preserveRecovery = false): void {
     const entry = this.#terminals.get(paneId);
     if (!entry) return;
     this.#terminals.delete(paneId);
     this.#paneNames.delete(paneId);
     entry.unsubscribe();
-    entry.terminal.dispose();
+    if (preserveRecovery) entry.terminal.dispose({ preserveRecovery: true });
+    else entry.terminal.dispose();
   }
 
   #tabOf(paneId: PaneId): Tab | undefined {

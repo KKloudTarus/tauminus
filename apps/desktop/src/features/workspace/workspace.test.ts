@@ -16,6 +16,7 @@ import {
 class FakeTerminal implements PaneTerminal {
   status: { kind: string; code?: number | null } = { kind: "running" };
   disposed = 0;
+  preservedRecovery = false;
   focused = 0;
   #listeners = new Set<() => void>();
 
@@ -32,7 +33,8 @@ class FakeTerminal implements PaneTerminal {
     this.focused += 1;
   }
 
-  dispose() {
+  dispose(options?: { preserveRecovery?: boolean }) {
+    this.preservedRecovery = options?.preserveRecovery === true;
     this.disposed += 1;
   }
 
@@ -555,6 +557,21 @@ describe("Workspace templates", () => {
       expect(workspace.activeTab!.root).toMatchObject({ sizes: [50, 50] });
     }
   });
+});
+
+it("distinguishes leaving a layout from explicitly closing its tabs", () => {
+  const { workspace, terminals } = setup();
+  workspace.newTab(HOME_TERMINAL);
+  const hidden = terminals.get(workspace.activeTab!.focused)!;
+  hidden.exit(null);
+  workspace.leaveLayout(() => false);
+  expect(hidden.disposed).toBe(1);
+  expect(hidden.preservedRecovery).toBe(true);
+  workspace.newTab(HOME_TERMINAL);
+  const closed = terminals.get(workspace.activeTab!.focused)!;
+  workspace.closeTab(workspace.activeTab!.id);
+  expect(closed.disposed).toBe(1);
+  expect(closed.preservedRecovery).toBe(false);
 });
 
 it("returns and reuses retained panes without opening a new terminal", () => {
