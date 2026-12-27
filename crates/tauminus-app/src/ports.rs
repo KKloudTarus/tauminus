@@ -2109,7 +2109,8 @@ pub trait OutputTap: Send + Sync + 'static {
     /// OSC 7501 changes from a repaint or pending at agent registration.
     /// Called by the pump, between batches. It must never wait.
     fn reported(&self) {}
-    /// A holder drew the screen anew, past the taps. Called on the pump: it
+    /// A holder drew the screen anew. Told to a screen reader alone, which is
+    /// no tap and so does not hear [`Self::repaint`]. Called on the pump: it
     /// must never wait.
     fn repainted(&self) {}
     /// A picture of a screen the app did not have, every part from `Start`

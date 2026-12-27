@@ -444,7 +444,7 @@ impl OutputTap for PaneTap {
     }
 
     /// A reader's screen is not the one drawn anew: it is a loss to it. An
-    /// agent's pane keeps what it read.
+    /// agent's pane takes the picture in [`Self::repaint`].
     fn repainted(&self) {
         if self.status.is_none() {
             lock(&self.shared.inlet).lost = true;
