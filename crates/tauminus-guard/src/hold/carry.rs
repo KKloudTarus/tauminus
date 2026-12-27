@@ -107,6 +107,7 @@ pub(super) struct Session {
     pub(super) done: Vec<([u8; 16], u64)>,
 }
 
+#[cfg(unix)]
 impl Core {
     pub(super) fn new(
         session: &Session,

@@ -2107,7 +2107,7 @@ pub trait OutputTap: Send + Sync + 'static {
     fn output(&self, bytes: &[u8]);
     fn resize(&self, size: TerminalSize);
     /// OSC 7501 changes from a repaint or pending at agent registration.
-    /// Called by the pump or the registering thread. It must never wait.
+    /// Called by the pump, between batches. It must never wait.
     fn reported(&self) {}
     /// A holder drew the screen anew, past the taps. Called on the pump: it
     /// must never wait.

@@ -520,3 +520,134 @@ async fn the_producer_shows_an_agent_started_in_a_local_pane() {
     assert_eq!(hub.detector(id), None);
     task.abort();
 }
+
+/// One terminal the last run of the app left, with bracketed paste on.
+struct Left {
+    root: tauminus_app::ports::ProbeRoot,
+    /// Its picture is being painted: the session is attached.
+    painting: mpsc::SyncSender<()>,
+}
+
+impl tauminus_app::ports::KeptShells for Left {
+    fn list(&self) -> Result<Vec<tauminus_app::ports::KeptSession>, String> {
+        let id = tauminus_domain::SessionId::new(7);
+        let state = tauminus_app::ports::KeptState::Here;
+        Ok(vec![tauminus_app::ports::KeptSession { id, state }])
+    }
+
+    fn attach(
+        &self,
+        _: tauminus_domain::SessionId,
+    ) -> Result<
+        (
+            tauminus_app::ports::HeldNote,
+            tauminus_domain::TerminalSize,
+            tauminus_app::ports::TerminalStream,
+        ),
+        String,
+    > {
+        use tauminus_app::ports::{Repaint, TerminalEvent};
+        // With room for one event, the second is taken once the session reads.
+        let (events_tx, events) = tokio::sync::mpsc::channel(1);
+        let (input, mut typed) = tokio::sync::mpsc::channel(8);
+        let painting = self.painting.clone();
+        std::thread::spawn(move || {
+            for paint in [
+                Repaint::Start { fresh: true },
+                Repaint::Bytes(b"\x1b[?2004h".to_vec()),
+                Repaint::End { same: false },
+            ] {
+                let _ = events_tx.blocking_send(TerminalEvent::Repaint(paint));
+            }
+            let _ = painting.send(());
+            // The terminal stays until the app lets go of it.
+            while typed.blocking_recv().is_some() {}
+            drop(events_tx);
+        });
+        let stream = tauminus_app::ports::TerminalStream {
+            input,
+            events,
+            terminator: Box::new(Rooted(self.root)),
+        };
+        let size = tauminus_domain::TerminalSize::new(80, 24).unwrap();
+        Ok((tauminus_app::ports::HeldNote::default(), size, stream))
+    }
+
+    fn forget(&self, _: tauminus_domain::SessionId) {}
+
+    fn set_looks(&self, _: &tauminus_app::held::Looks) {}
+
+    fn release(&self) -> Result<tauminus_domain::hold::Upgrade, String> {
+        Err("no release".into())
+    }
+}
+
+/// A probe as slow to start as the last run's terminals are to come back, so
+/// an observer set up after them misses them every time.
+struct Slow {
+    probe: Arc<tauminus_app::observer::fake::FakeProbe>,
+    painting: Mutex<Option<mpsc::Receiver<()>>>,
+}
+
+impl ForegroundProbe for Slow {
+    fn capability(&self) -> ObserverCapability {
+        let painting = self.painting.lock().unwrap().take();
+        if let Some(painting) = painting {
+            // Nobody looks for them before the observer is there.
+            let early = painting.recv_timeout(Duration::from_millis(300));
+            *self.painting.lock().unwrap() = early.is_err().then_some(painting);
+        }
+        self.probe.capability()
+    }
+
+    fn read(
+        &self,
+        roots: &[tauminus_app::ports::ProbeRoot],
+    ) -> Vec<tauminus_app::ports::ForegroundRead> {
+        self.probe.read(roots)
+    }
+
+    fn watch_exit(
+        &self,
+        process: tauminus_app::ports::ProcessIdentity,
+        exited: tauminus_app::ports::ExitCallback,
+    ) -> Result<Box<dyn tauminus_app::ports::ExitWatch>, tauminus_app::ports::ExitWatchError> {
+        self.probe.watch_exit(process, exited)
+    }
+}
+
+/// The observer is there before the terminals of the last run come back: an
+/// agent that ran on in one has its row and its exit wait until it ends.
+#[test]
+fn an_agent_from_the_last_run_shows_as_soon_as_its_terminal_is_back() {
+    use tauminus_app::observer::fake::FakeProbe;
+    use tauminus_app::ports::{Candidate, CliId, ForegroundRead, KeptShells, ProbeRoot};
+
+    let root = ProbeRoot::new(1);
+    let probe = Arc::new(FakeProbe::new(ObserverCapability::Supported));
+    probe.set(
+        root,
+        ForegroundRead::Candidate(Candidate {
+            cli: CliId::new("codex").unwrap(),
+            process: identity(10),
+        }),
+    );
+    let (painting, painted) = mpsc::sync_channel(1);
+    let slow = Slow {
+        probe: Arc::clone(&probe),
+        painting: Mutex::new(Some(painted)),
+    };
+    let builder = tauri::test::mock_builder()
+        .manage(Arc::new(Left { root, painting }) as Arc<dyn KeptShells>)
+        .manage(Arc::new(slow) as Arc<dyn ForegroundProbe>);
+    let (app, _scratch) = crate::ipc_tests::app_with_builder("observed-kept", |_| {}, builder);
+    let hub = Arc::clone(&tauri::Manager::state::<ObservedAgents>(&app).observations);
+    wait_until("a row", || hub.snapshot().rows.len() == 1);
+    let row = hub.snapshot().rows.remove(0);
+    assert_eq!(row.session, tauminus_domain::SessionId::new(7));
+    assert_eq!(row.status.cli.as_str(), "codex");
+    wait_until("one exit wait", || probe.waits() == 1);
+    probe.exit(identity(10));
+    wait_until("no row", || hub.snapshot().rows.is_empty());
+    assert_eq!(probe.waits(), 0);
+}

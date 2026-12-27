@@ -6,11 +6,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tauminus_domain::osc_status::{StatusChange, StatusState};
 use tauminus_domain::{HostRef, SessionId, SessionKind, SessionMeta};
+use tokio::time::Instant;
 
-use super::{Feed, FeedQueues, Lifecycle, MAX_SUBMITS, Observed, PaneFeed, Paste, ScreenSlot};
+use super::{
+    Feed, FeedQueues, Lifecycle, MAX_SUBMITS, Observed, PaneFeed, Paste, ScreenSlot, Update,
+};
 use crate::observer::engine::Evidence;
 use crate::observer::{DetectorClaim, ObservationHub, Observations, ObserverMode};
-use crate::ports::{ObserverCapability, OutputTap, ProbeRoot, UnsupportedReason};
+use crate::ports::{ObserverCapability, OutputTap, ProbeRoot, Repaint, UnsupportedReason};
 
 const ROOT: ProbeRoot = ProbeRoot::new(7);
 
@@ -42,16 +45,31 @@ fn pane(feed: &Feed, queues: &mut FeedQueues, raw: u64) -> Arc<PaneFeed> {
     pane
 }
 
-/// The evidence queued so far, without times; a resync as `None` with
-/// its interactive state.
+/// The evidence of one pane so far, without times and as the observer takes it:
+/// a resync first, as an error with its interactive state, and then only what is
+/// newer in the queue.
 fn drain(queues: &mut FeedQueues) -> Vec<Result<Evidence, bool>> {
     let mut out = Vec::new();
+    let mut resynced = 0;
+    for update in queues.updates.take() {
+        if let Some(Observed::Resync {
+            number,
+            interactive,
+            ..
+        }) = update.resync
+        {
+            resynced = number;
+            out.push(Err(interactive));
+        }
+    }
     while let Ok(item) = queues.evidence.try_recv() {
-        out.push(match item {
-            Observed::Evidence { evidence, .. } => Ok(evidence),
-            Observed::Resync { interactive, .. } => Err(interactive),
-            Observed::Status { .. } | Observed::Cleared { .. } => continue,
-        });
+        match item {
+            Observed::Evidence {
+                number, evidence, ..
+            } if number > resynced => out.push(Ok(evidence)),
+            Observed::Resync { .. } => panic!("a resync never needs room in the queue"),
+            Observed::Evidence { .. } | Observed::Status { .. } | Observed::Cleared { .. } => {}
+        }
     }
     out
 }
@@ -231,25 +249,55 @@ fn a_shell_without_marks_makes_every_switch_after_a_submit_fresh() {
 fn a_full_queue_drops_the_evidence_and_resyncs() {
     let (_hub, feed, mut queues) = passive(2);
     let pane = pane(&feed, &mut queues, 1);
+    // The edge does not fit. The resync needs no more from the pane, and
+    // stands for what is still queued too.
     pane.submitted_lines(1);
     pane.output(b"\x1b]133;C\x07\x1b[?1049h");
-    // The edge did not fit; nor does anything after it.
+    assert_eq!(drain(&mut queues), [Err(true)]);
+
+    // Nothing after it fits either: the latest resync counts. The command has
+    // ended, so nothing interactive runs.
+    pane.submitted_lines(1);
+    pane.output(b"\x1b[?2004h\x1b[>1u");
     pane.output(b"\x1b]133;D\x07");
+    assert_eq!(drain(&mut queues), [Err(false)]);
+
+    // With room again, evidence is evidence.
+    pane.submitted_lines(1);
+    pane.output(b"\x1b]133;C\x07");
     assert_eq!(
         drain(&mut queues),
         [Ok(Evidence::Submit), Ok(Evidence::CommandStart)]
     );
-    // With room again, a resync goes first. The command it lost the edge
-    // of has ended, so nothing interactive runs.
-    pane.submitted_lines(1);
-    assert_eq!(drain(&mut queues), [Err(false), Ok(Evidence::Submit)]);
+    pane.output(b"\x1b[?2004h");
+    assert_eq!(drain(&mut queues), [Ok(FRESH)]);
+}
 
-    // A resync stands for a mode edge that was waiting for room.
-    pane.output(b"\x1b]133;C\x07\x1b[?2004h");
-    pane.output(b"\x1b[?1049h");
-    assert_eq!(drain(&mut queues), [Ok(Evidence::CommandStart), Ok(FRESH)]);
-    pane.output(b"\x1b[>1u");
-    assert_eq!(drain(&mut queues), [Err(true)]);
+/// Lines a command with modes of its own reads outdate nothing. Without the
+/// shell's word that one runs, a line may start a program behind those modes,
+/// whether the line itself finds room or not.
+#[test]
+fn a_line_after_lost_evidence_goes_with_the_resync_only_in_a_marked_command() {
+    let lines = vec![Err(true), Ok(Evidence::Submit), Ok(Evidence::Submit)];
+    for (start, room, sent) in [
+        (&b"\x1b]133;C\x07"[..], true, vec![Err(true)]),
+        (b"\x1b]133;C\x07", false, vec![Err(true)]),
+        (b"", true, lines),
+        (b"", false, vec![Err(false)]),
+    ] {
+        let (_hub, feed, mut queues) = passive(3);
+        let pane = pane(&feed, &mut queues, 1);
+        // The edge finds no room.
+        pane.submitted_lines(3);
+        pane.output(start);
+        pane.output(b"\x1b[?1049h");
+        while room && queues.evidence.try_recv().is_ok() {}
+        pane.submitted_lines(2);
+        assert_eq!(drain(&mut queues), sent, "{start:?}, room: {room}");
+        // Nothing waits any more: the next line is a line.
+        pane.submitted_lines(1);
+        assert_eq!(drain(&mut queues), [Ok(Evidence::Submit)]);
+    }
 }
 
 #[test]
@@ -259,6 +307,8 @@ fn a_gone_observer_costs_the_session_nothing() {
     drop(queues);
     pane.submitted_lines(1);
     pane.output(b"\x1b]133;C\x07\x1b[?1049h");
+    paint(&pane, false, &[b"\x1b[?1049h"]);
+    assert!(feed.updates.take().is_empty(), "nothing piles up");
     feed.ended(session(1), SessionKind::Local);
 }
 
@@ -316,10 +366,8 @@ fn a_resync_never_counts_the_shells_own_modes() {
     pane.submitted_lines(1);
     // Full: a command runs and the prompt comes back, all lost.
     pane.output(b"\x1b[?2004l\r\n\x1b]133;C\x07hi\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b[?2004h");
-    assert_eq!(drain(&mut queues), [Ok(INHERITED), Ok(Evidence::Submit)]);
     // Only the line editor's bracketed paste is on: not interactive.
-    pane.submitted_lines(1);
-    assert_eq!(drain(&mut queues), [Err(false), Ok(Evidence::Submit)]);
+    assert_eq!(drain(&mut queues), [Err(false)]);
 }
 
 #[test]
@@ -347,6 +395,79 @@ fn a_mode_one_command_left_on_is_fresh_for_the_next() {
         drain(&mut queues),
         [Ok(Evidence::Submit), Ok(Evidence::CommandStart), Ok(FRESH)]
     );
+}
+
+/// The session is painted with `bytes`, as its holder sends them.
+fn paint(pane: &PaneFeed, same: bool, bytes: &[&[u8]]) {
+    pane.repaint(&Repaint::Start { fresh: true });
+    pane.repaint(&Repaint::Rows(b"\x18\x1bcold\r\n".to_vec()));
+    for bytes in bytes {
+        pane.repaint(&Repaint::Bytes(bytes.to_vec()));
+    }
+    pane.repaint(&Repaint::End { same });
+}
+
+#[test]
+fn a_restored_picture_says_which_modes_are_on() {
+    let (_hub, feed, mut queues) = passive(64);
+    // A CLI on the alternate screen, in pieces that split the sequence.
+    let cli = pane(&feed, &mut queues, 1);
+    paint(&cli, false, &[b"\x1b[H\x1b[?10", b"49hhi"]);
+    assert_eq!(drain(&mut queues), [Err(true)], "and no edge of its own");
+    // It goes on: what it has on already is no edge, its end is a return.
+    cli.output(b"\x1b[?1049h\x1b[?1049l\x1b]133;D;0\x07");
+    assert_eq!(drain(&mut queues), [Ok(Evidence::PromptReturn)]);
+
+    // A program that turned nothing on.
+    let quiet = pane(&feed, &mut queues, 2);
+    paint(&quiet, false, &[b"\x1b[H\x1b[?1049h\x1b[?1049lworking"]);
+    assert_eq!(drain(&mut queues), [Err(false)]);
+
+    // What came before the picture and is still queued counts no more.
+    let behind = pane(&feed, &mut queues, 4);
+    behind.submitted_lines(1);
+    behind.output(b"\x1b[?1049h");
+    paint(&behind, false, &[b"$ "]);
+    assert_eq!(drain(&mut queues), [Err(false)]);
+
+    // All of the output, marks too: only the line editor's mode is on.
+    let prompt = pane(&feed, &mut queues, 3);
+    paint(&prompt, false, &[b"\x1b]133;A\x07$ \x1b[?2004h"]);
+    assert_eq!(drain(&mut queues), [Err(false)]);
+}
+
+/// Enter may start a program behind the modes the picture shows: they are not
+/// its evidence. What it turns on itself still is.
+#[test]
+fn a_line_typed_while_the_picture_is_painted_voids_its_modes() {
+    let (_hub, feed, mut queues) = passive(2);
+    let pane = pane(&feed, &mut queues, 1);
+    pane.output(b"\x1b]133;A\x07\x1b[?2004h\x1b[?2004l\x1b[?2004h");
+    pane.repaint(&Repaint::Start { fresh: true });
+    pane.submitted_lines(1);
+    assert_eq!(drain(&mut queues), [Ok(INHERITED), Ok(Evidence::Submit)]);
+    pane.repaint(&Repaint::Bytes(b"\x1b]133;A\x07$ \x1b[?2004h".to_vec()));
+    pane.repaint(&Repaint::End { same: false });
+    assert_eq!(drain(&mut queues), [Err(false)]);
+    pane.output(b"\x1b[?1049h");
+    assert_eq!(drain(&mut queues), [Ok(FRESH)]);
+    // The next picture starts clean.
+    paint(&pane, false, &[b"\x1b[?1049h"]);
+    assert_eq!(drain(&mut queues), [Err(true)]);
+}
+
+#[test]
+fn a_picture_of_what_the_session_had_changes_nothing() {
+    let (_hub, feed, mut queues) = passive(64);
+    let pane = pane(&feed, &mut queues, 1);
+    pane.output(b"\x1b]133;A\x07$ ");
+    // No picture was announced.
+    pane.repaint(&Repaint::Bytes(b"\x1b[?1049h".to_vec()));
+    pane.repaint(&Repaint::End { same: false });
+    paint(&pane, true, &[b"\x1b[?2004h"]);
+    // The shell is still at its prompt.
+    pane.output(b"\x1b[?2004h");
+    assert_eq!(drain(&mut queues), [Ok(INHERITED)]);
 }
 
 /// Real CLIs, recorded on Windows from the PowerShell prompt they were
@@ -422,32 +543,95 @@ fn reports_wait_in_the_records_without_their_text_and_a_query_is_told() {
         assert_eq!(report.question, None, "no text is kept");
     }
 }
-/// A notice with no room is held and sent at the next output with room.
-/// The records keep the changes, so it owes no resync.
+
+/// A notice with no room waits beside the queue, the newest in the place of
+/// older ones, also over a picture. The records keep the changes, so it owes
+/// no resync.
 #[test]
 fn a_report_with_no_room_waits_without_a_resync() {
+    use tauminus_domain::osc_status::StatusState;
+
     let (_hub, feed, mut queues) = passive(1);
     let pane = pane(&feed, &mut queues, 1);
-    pane.submitted_lines(1);
     // Full with the submit.
+    pane.submitted_lines(1);
     pane.output(b"\x1b]7501;state=working:app=codex\x1b\\");
     pane.output(b"\x1b]7501;state=blocked:app=codex\x1b\\");
-    assert!(matches!(
-        queues.evidence.try_recv(),
-        Ok(Observed::Evidence {
-            evidence: Evidence::Submit,
-            ..
-        })
-    ));
+    // There is room again, but a newer one never overtakes the one that waits.
+    assert!(queues.evidence.try_recv().is_ok());
+    pane.output(b"\x1b]7501;state=idle:app=codex\x1b\\");
     assert!(queues.evidence.try_recv().is_err());
-    // Room again: the notice goes with the next output, alone.
-    pane.output(b"text");
+    let waiting = queues.updates.take();
+    assert!(
+        matches!(
+            waiting[..],
+            [Update {
+                resync: None,
+                report: Some(Observed::Status { .. }),
+                cleared: [None, None],
+            }]
+        ),
+        "one notice alone: {waiting:?}"
+    );
+    let changes = pane.status().records().drain();
+    assert_eq!(changes.len(), 3, "{changes:?}");
     assert!(matches!(
-        queues.evidence.try_recv(),
-        Ok(Observed::Status { .. })
+        changes.last(),
+        Some(StatusChange::Report { report, .. }) if report.state == StatusState::Idle
     ));
-    assert!(queues.evidence.try_recv().is_err(), "no resync");
-    assert_eq!(pane.status().records().drain().len(), 2);
+
+    pane.submitted_lines(1);
+    pane.output(b"\x1b]7501;state=working:app=codex\x1b\\");
+    paint(&pane, false, &[b"\x1b[?1049h"]);
+    let waiting = queues.updates.take();
+    assert!(
+        matches!(
+            waiting[..],
+            [Update {
+                resync: Some(_),
+                report: Some(_),
+                cleared: [None, None],
+            }]
+        ),
+        "{waiting:?}"
+    );
+}
+
+/// A resync says when the shell last came back to its prompt, also the one that
+/// takes the place of another, and also when the prompt itself found no room. A
+/// picture has no time for the prompt it shows.
+#[tokio::test(start_paused = true)]
+async fn a_resync_says_when_the_shell_last_came_back_to_its_prompt() {
+    let (_hub, feed, mut queues) = passive(1);
+    let pane = pane(&feed, &mut queues, 1);
+    let prompted = || match queues.updates.take()[..] {
+        [
+            Update {
+                resync: Some(Observed::Resync { prompted, .. }),
+                ..
+            },
+        ] => prompted,
+        ref other => panic!("one resync: {other:?}"),
+    };
+    let later = || tokio::time::advance(std::time::Duration::from_millis(10));
+    // The second line finds the queue full, and so does all that follows.
+    pane.submitted_lines(2);
+    assert_eq!(prompted(), None);
+    later().await;
+    let first = Instant::now();
+    pane.output(b"\x1b]133;A\x07");
+    later().await;
+    pane.submitted_lines(1);
+    pane.output(b"\x1b]133;C\x07");
+    assert_eq!(prompted(), Some(first));
+    later().await;
+    paint(&pane, false, &[b"\x1b]133;A\x07$ \x1b[?2004h"]);
+    assert_eq!(prompted(), Some(first));
+    later().await;
+    let second = Instant::now();
+    pane.submitted_lines(1);
+    pane.output(b"\x1b]133;D;0\x07\x1b]133;A\x07\x1b]133;C\x07");
+    assert_eq!(prompted(), Some(second));
 }
 
 /// A return to the prompt ends the reports of the command that ran, in
@@ -524,8 +708,8 @@ fn a_write_of_several_lines_submits_each_up_to_the_cap() {
     assert_eq!(drain(&mut queues).len(), MAX_SUBMITS);
 }
 
-/// What a holder painted may be all a pane ever says: its notice goes when
-/// the queue has room, with no more output.
+/// What a holder painted may be all a pane ever says: its notice goes though
+/// the queue has no room, with no more output.
 #[tokio::test]
 async fn a_repaint_notice_with_no_room_goes_when_there_is_room() {
     let (_hub, feed, mut queues) = passive(1);
@@ -533,12 +717,15 @@ async fn a_repaint_notice_with_no_room_goes_when_there_is_room() {
     pane.submitted_lines(1);
     // Full with the submit.
     pane.reported();
+    let woken = tokio::time::timeout(std::time::Duration::from_secs(5), queues.updates.come());
+    woken.await.unwrap();
     assert!(matches!(
-        queues.evidence.recv().await,
-        Some(Observed::Evidence { .. })
+        queues.updates.take()[..],
+        [Update {
+            report: Some(Observed::Status { .. }),
+            ..
+        }]
     ));
-    let next = tokio::time::timeout(std::time::Duration::from_secs(5), queues.evidence.recv());
-    assert!(matches!(next.await, Ok(Some(Observed::Status { .. }))));
 }
 
 /// The observer stops a reader while the session's pump is still making it.
@@ -563,7 +750,7 @@ fn a_reader_made_for_a_stopped_request_is_ended() {
     assert!(slot.reader().is_none());
 }
 
-/// One free slot at a time, with no further output from either pane.
+/// A full queue, with no further output from either pane.
 #[tokio::test(start_paused = true)]
 async fn a_quiet_pane_delivers_its_clear_prompt_and_latest_notice_in_order() {
     let (_hub, feed, mut queues) = passive(1);
@@ -578,29 +765,37 @@ async fn a_quiet_pane_delivers_its_clear_prompt_and_latest_notice_in_order() {
     for _ in 0..100 {
         first.reported();
     }
-    assert_eq!(drain(&mut queues), [Ok(Evidence::Submit)]);
-    let receive = async {
-        assert!(matches!(
-            queues.evidence.recv().await,
-            Some(Observed::Cleared { command: 0, changes, .. }) if changes.len() == 2
-        ));
-        assert!(matches!(
-            queues.evidence.recv().await,
-            Some(Observed::Evidence {
-                evidence: Evidence::PromptReturn,
-                ..
-            })
-        ));
-        assert!(matches!(
-            queues.evidence.recv().await,
-            Some(Observed::Status { command: 1, .. })
-        ));
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(1), receive)
-        .await
-        .unwrap();
-    tokio::task::yield_now().await;
+    assert!(matches!(
+        queues.evidence.try_recv(),
+        Ok(Observed::Evidence {
+            evidence: Evidence::Submit,
+            ..
+        })
+    ));
     assert!(queues.evidence.try_recv().is_err());
+    let waiting = queues.updates.take();
+    let [
+        Update {
+            cleared:
+                [
+                    Some(Observed::Cleared {
+                        command: 0,
+                        changes,
+                        ..
+                    }),
+                    None,
+                ],
+            resync: Some(Observed::Resync {
+                prompted: Some(_), ..
+            }),
+            report: Some(Observed::Status { command: 1, .. }),
+        },
+    ] = &waiting[..]
+    else {
+        panic!("{waiting:?}");
+    };
+    assert_eq!(changes.len(), 2);
+    assert!(queues.updates.take().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -609,10 +804,50 @@ async fn a_prompt_after_lost_evidence_reaches_the_driver_with_the_resync() {
     let first = pane(&feed, &mut queues, 1);
     first.submitted_lines(2);
     first.output(b"\x1b]133;D;0\x07");
-    assert_eq!(drain(&mut queues), [Ok(Evidence::Submit)]);
-    let next = tokio::time::timeout(std::time::Duration::from_secs(1), queues.evidence.recv());
     assert!(matches!(
-        next.await,
-        Ok(Some(Observed::Resync { returned: true, .. }))
+        queues.evidence.try_recv(),
+        Ok(Observed::Evidence {
+            evidence: Evidence::Submit,
+            ..
+        })
     ));
+    let woken = tokio::time::timeout(std::time::Duration::from_secs(1), queues.updates.come());
+    woken.await.unwrap();
+    assert!(matches!(
+        queues.updates.take()[..],
+        [Update {
+            resync: Some(Observed::Resync {
+                prompted: Some(_),
+                ..
+            }),
+            ..
+        }]
+    ));
+}
+
+/// With no room, of the commands that ended with changes waiting, the first is
+/// kept, which a bound run is in, and the latest.
+#[test]
+fn of_the_commands_that_ended_with_no_room_the_first_and_the_latest_stay() {
+    let (_hub, feed, mut queues) = passive(1);
+    let pane = pane(&feed, &mut queues, 1);
+    pane.submitted_lines(1);
+    for _ in 0..3 {
+        pane.output(b"\x1b]7501;state=done:app=codex\x07\x1b]133;D;0\x07");
+    }
+    let waiting = queues.updates.take();
+    assert!(
+        matches!(
+            waiting[..],
+            [Update {
+                cleared: [
+                    Some(Observed::Cleared { command: 0, .. }),
+                    Some(Observed::Cleared { command: 2, .. })
+                ],
+                report: None,
+                ..
+            }]
+        ),
+        "{waiting:?}"
+    );
 }

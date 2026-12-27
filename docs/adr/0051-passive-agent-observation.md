@@ -117,7 +117,7 @@ A read has six states:
 | State | Meaning | Observer |
 |---|---|---|
 | `NoForeground` | The shell waits at its prompt with no stopped job in its session | A verified end of the pane's run |
-| `OtherProcess` | Something runs that is no verified agent: a helper, a generic interpreter, an ambiguous job, a same-name executable | Binds nothing and never ends a run: an agent's own tools run in front of it |
+| `OtherProcess` | Something runs that is no verified agent: a helper, a generic interpreter, an ambiguous job, a same-name executable | Binds nothing and never ends a run: an agent's own tools run in front of it. If the shell came back to its prompt since the last read that found the run, the program is not the agent's, and the run turns stale |
 | `Candidate` | A known CLI with a verified identity | Binds a run under its confirmation rule |
 | `OneShot` | A known CLI with a verified identity running a one-shot command from its slot (`claude -p`, `codex exec`, `--version`) | As `OtherProcess` for a pane with a run; the product's badge on a pane without one |
 | `Unavailable(reason)` | Could not look: access denied, root unknown, disconnected, suspended (including a stopped job) | Keeps the run, stale; retries |
@@ -134,7 +134,11 @@ job in the root's session is stopped, the adapter reports
 `fg` brings back the same process under the same observation id, unless
 another run has replaced it in the pane meanwhile. The
 agent's exit wait is unaffected, so a real exit, stopped or not, still ends
-the run.
+the run. The prompt can come while a read is under way that looked before the
+agent stopped. A read that finds the run then does not end the reading: the
+prompt counts as if it came after that read. A prompt in output that the app
+missed is not known. An agent that stopped there still shows as running behind
+another program, until the next prompt.
 
 `CliId` is opaque and shaped (lowercase letters, digits and inner hyphens,
 at most 32 bytes). An adapter makes one only from the catalog id of the
@@ -156,7 +160,7 @@ inside `ObservationHub::batch`:
 | `report(session, generation, process, status)` | A confirmed candidate, or new activity | Starts or updates the run |
 | `status_report(session, generation, process, report, stamp)` | A change of the pane's OSC 7501 records | Sets the run's activity (see Activity of an observed run) |
 | `status_gap(session, generation, process)` | Changes of the records were lost | A turn end after it counts as a new result |
-| `mark_stale(session, generation)` | A transient read failure, a failed exit registration, a disconnect | The run stays, stale |
+| `mark_stale(session, generation)` | A transient read failure, a failed exit registration, a disconnect, another program in front after a prompt | The run stays, stale |
 | `mark_fresh(session, generation, process)` | A read verified a stale run's process again, after a read failure, a failed exit registration or a reconnect | Only the stale flag changes; another process is refused (`IdentityChanged`) |
 | `advance(session, generation)` | A reset, a run replacement, a verified prompt return | Removes the run; new generation |
 | `exited(session, generation, process)` | An exit wait fired, or a read verified the end | As `advance`, if that process is the run or the pane has none yet |
@@ -393,6 +397,35 @@ probe (2 s), as a start delayed by a command before it, gets none: the lab
 badged 18 of 18 plain starts of the six CLIs above and none of the 18 starts
 delayed by 2.5 s.
 
+An agent may go on in a kept shell while the app is away (ADR 0053). When the
+app attaches again, the modes in the holder's picture of the terminal are the
+run's interactive evidence, and so is a record in the picture that names the
+agent (see Activity of an observed run). Without such a record the agent has
+only the badge, until it next turns a mode on, in two cases: it turned on the
+keyboard protocol alone, which the holder does not keep, or a line was entered
+before the first read after the picture. When the picture makes up for output
+the app missed, a line entered before the gap counts as well, because the shell
+may have read it after the picture was taken. When another agent is found in the place of the listed one,
+the modes in that picture count as the new one's, with the same two exceptions.
+A read that is under way when a picture comes is dropped, as it may have found
+the agent from before. The listed run and its exit wait stay until the next read.
+If the word that the listed agent ended comes before that read, the picture still
+counts for the agent that is read next.
+
+Panes share one bounded queue for their evidence, and the terminal never waits
+for it. A picture, and whatever finds no room, waits beside the queue and wakes
+the observer: for each pane the latest resync, one notice that its records
+changed, and the changes that returns to the prompt cleared from them, of the
+first command to end, which a listed run is in, and of the latest. So nothing
+depends on the pane having more to say. The observer takes all that has come
+before a read decides on a run. A resync stands for all older evidence of
+its pane, also for what is still queued. It says when the shell last came back
+to its prompt, so an agent that was stopped there turns stale behind the next
+program, however full the queue was. A line that found no room voids the
+modes from before it, unless the shell said that a command reads it. An agent
+that Enter was sent to just then may have only its badge until it next turns a
+mode on.
+
 Two scenarios test a late read: "late read after reset" and "out-of-order
 read". Each slows the read that would confirm the agent under the epic's
 proposed schedule (probes at 150, 550, 1300 and 2000 ms, and its two-sample
@@ -467,7 +500,9 @@ product a read found is also the interactive evidence that binds it, so a CLI
 that asks before it turns any mode on is found. Binding comes first and the
 waiting changes are applied in the same batch, so the row starts at what the
 CLI said. The reports go when the prompt returns (OSC 133 `D` or primary `A`),
-the process exits, another product replaces it or a new generation starts. A
+the process exits or another replaces it. A run of the command that ended at
+the prompt still hears what waited, such as its `done`, and takes no later
+command's reports. Lost evidence loses no report, since the records hold them. A
 read that finds nothing in front drops the reports that came before it was
 issued and keeps the later ones: a new CLI keeps what it said while the read
 was out, and a report a command printed, in a shell without marks, does not
@@ -600,7 +635,10 @@ command set), so the reader hears every byte after the checkpoint and none
 before it. The checkpoint does not pass through the reader's bounded queue,
 and no report in old output is read as new. A reader goes with its run, its
 generation and its pane. One that lost output, or whose holder drew the screen
-anew, is replaced from a new checkpoint after 1 s.
+anew, is replaced from a new checkpoint after 1 s. A stale run also has none
+once the shell came back to its prompt since a read found it, as when it was
+stopped there: the screen is then not the run's. It is read again when a read
+finds the run in front.
 
 An OSC 133 output mark starts a fresh title and progress record. Without
 marks, submitting a line starts that record, even if the reader starts before
