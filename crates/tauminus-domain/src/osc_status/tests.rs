@@ -1167,3 +1167,108 @@ fn what_waits_after_an_idle_read_ends_at_what_the_records_show() {
         ]
     );
 }
+
+fn apply_at(records: &mut StatusRecords, pairs: &str, at: u64) -> bool {
+    let Some(OscSignal::Status(found)) = report(pairs) else {
+        panic!("not a report: {pairs}");
+    };
+    records.apply(found, HostTime(at))
+}
+
+/// The state and whether a question shows, of each change that waits.
+fn asked(records: &mut StatusRecords) -> Vec<(StatusState, bool)> {
+    records
+        .drain()
+        .into_iter()
+        .map(|change| match change {
+            StatusChange::Report { report, .. } => (report.state, report.question.is_some()),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+const ASKS: &str = "app=codex:state=blocked:kind=question:msg=SGk:tauminuskeys=y.WWVz";
+
+/// A child that waits hides the root's question, one of the same kind too:
+/// its keys must not stay on offer.
+#[test]
+fn a_waiting_child_of_the_same_kind_hides_the_roots_question() {
+    let mut records = StatusRecords::default();
+    apply_pairs(&mut records, ASKS);
+    assert_eq!(asked(&mut records), [(QUESTION, true)]);
+    apply_pairs(&mut records, "app=codex:id=a:state=blocked:kind=question");
+    apply_pairs(&mut records, "app=codex:state=working");
+    assert_eq!(asked(&mut records), [(QUESTION, false)]);
+}
+
+/// A child an idle read drops, while its change waits, gives the root's
+/// question back, though the state is the same.
+#[test]
+fn a_dropped_child_gives_the_roots_question_back() {
+    let mut records = StatusRecords::default();
+    apply_pairs(&mut records, "app=codex:id=b:state=blocked:kind=permission");
+    apply_pairs(&mut records, "app=codex:id=a:state=blocked:kind=question");
+    let issued = records.mark();
+    apply_pairs(&mut records, "id=b:state=clear");
+    apply_pairs(&mut records, ASKS);
+    records.forget_until(issued);
+    assert_eq!(asked(&mut records), [(QUESTION, false), (QUESTION, true)]);
+}
+
+/// A `working` said again while the first still waits keeps its time: it
+/// answers what a hook asked in between.
+#[test]
+fn a_repeated_working_keeps_its_time_while_the_change_waits() {
+    use crate::agent_gate::check_user_send;
+    use crate::agent_status::HookReport;
+
+    let working = "app=codex:state=working";
+    let mut records = StatusRecords::default();
+    assert!(apply_at(&mut records, working, 50));
+    let state = AgentState::launched(HostTime(0)).apply(Evidence::Hook(
+        Stamp {
+            seq: 1,
+            at: HostTime(100),
+        },
+        HookReport::NeedsInput(Some(InputKind::Permission)),
+    ));
+    assert!(check_user_send(&state).is_err());
+    assert!(!apply_at(&mut records, working, 150));
+    let changes = records.drain();
+    let [StatusChange::Report { report, at }] = changes.as_slice() else {
+        panic!("{changes:?}");
+    };
+    assert_eq!(*at, HostTime(150));
+    let state = state.apply(Evidence::Osc7501(Stamp { seq: 1, at: *at }, report.state));
+    assert_eq!(check_user_send(&state), Ok(()));
+}
+
+/// The same state from another program is a change, and its result is not one
+/// already given.
+#[test]
+fn a_repaint_of_another_program_is_a_change() {
+    for (state, shown) in [
+        ("working", StatusState::Working),
+        ("done", StatusState::Done),
+    ] {
+        let mut records = StatusRecords::default();
+        apply_pairs(&mut records, &format!("app=codex:state={state}"));
+        records.drain();
+        let other = || {
+            let mut painted = StatusRecords::default();
+            apply_pairs(&mut painted, &format!("app=claude-code:state={state}"));
+            painted
+        };
+        assert!(records.replace(other(), HostTime(8)), "{state}");
+        let changes = records.drain();
+        let [StatusChange::Report { report, .. }] = changes.as_slice() else {
+            panic!("{changes:?}");
+        };
+        assert_eq!(
+            (report.app.as_deref(), report.state),
+            (Some("claude-code"), shown)
+        );
+        assert!(!records.replace(other(), HostTime(9)), "{state}");
+        assert_eq!(records.drain(), []);
+    }
+}

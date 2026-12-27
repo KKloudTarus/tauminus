@@ -2093,8 +2093,8 @@ pub trait TelnetConnector: Send + Sync + 'static {
 pub trait OutputTap: Send + Sync + 'static {
     fn output(&self, bytes: &[u8]);
     fn resize(&self, size: TerminalSize);
-    /// The session's OSC 7501 records changed by other than its output: its
-    /// holder painted them. Called on the pump: it must never wait.
+    /// OSC 7501 changes from a repaint or pending at agent registration.
+    /// Called by the pump or the registering thread. It must never wait.
     fn reported(&self) {}
     /// A holder drew the screen anew, past the taps. Called on the pump: it
     /// must never wait.

@@ -866,3 +866,136 @@ async fn a_one_shot_run_has_no_reader() {
     assert_eq!(world.shown(1), None);
     assert_eq!(readers.made(), 0);
 }
+
+/// The driver reads both commands' notices after the second program starts.
+async fn one_command_then_the_next(next: u32, exits: bool) {
+    let world = World::new();
+    let pane = world.attach(1);
+    wait(3000).await;
+    starts(&world, &pane, 1, "codex", CODEX);
+    wait(3000).await;
+    let old = world.row(1).unwrap().id;
+    let mut changes = world.hub.subscribe();
+    // No await: the driver takes none of it before all of it is there.
+    pane.output(b"\x1b]7501;state=working:app=codex\x07");
+    pane.output(b"\x1b]7501;state=done:app=codex\x07\x1b]133;D;0\x07");
+    world.probe.set(root(1), agent("codex", next));
+    pane.output(b"\x1b]7501;state=blocked:app=codex\x07");
+    if exits {
+        world.probe.exit(identity(CODEX));
+    } else {
+        // The old command has finished, but no read has confirmed the next.
+        wait(10).await;
+        assert_eq!(world.row(1).unwrap().id, old);
+        assert_eq!(
+            results(&mut changes),
+            [
+                (Activity::Working, None),
+                (Activity::Idle, Some(TurnResult::Completed)),
+            ]
+        );
+    }
+    wait(10_000).await;
+    let current = world.row(1).unwrap();
+    assert_eq!(current.id == old, next == CODEX);
+    assert_eq!(current.status.activity, Activity::NeedsInput);
+    let mut asked = Vec::new();
+    while let Some(crate::observer::StreamItem::Change(change)) = changes.try_next() {
+        if let crate::observer::ChangeKind::Upsert(row) = change.kind
+            && row.status.activity == Activity::NeedsInput
+        {
+            asked.push(row.id);
+        }
+    }
+    assert_eq!(asked, [current.id]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_reports_of_one_command_reach_no_later_run() {
+    one_command_then_the_next(CODEX + 1, false).await;
+}
+
+/// The same when the first process's end is heard before its last reports.
+#[tokio::test(start_paused = true)]
+async fn an_exit_heard_late_keeps_the_next_commands_reports() {
+    one_command_then_the_next(CODEX + 1, true).await;
+}
+
+/// Without a new process, a mark the program wrote itself: the read finds the
+/// same one and takes what waited, in order.
+#[tokio::test(start_paused = true)]
+async fn reports_after_a_mark_wait_for_the_read_of_the_same_process() {
+    one_command_then_the_next(CODEX, false).await;
+}
+
+/// Fills the queue from another pane: nothing more fits until the driver runs.
+fn fill(other: &PaneFeed) {
+    other.submitted_lines(crate::observer::feed::MAX_SUBMITS);
+}
+
+/// A bound run in pane 1 that works, and a quiet pane 2, with room for eight
+/// items.
+async fn working_and_another() -> (World, Arc<PaneFeed>, Arc<PaneFeed>) {
+    let world = World::with_capacity(crate::observer::feed::MAX_SUBMITS);
+    let pane = world.attach(1);
+    let other = world.attach(2);
+    wait(3000).await;
+    starts(&world, &pane, 1, "codex", CODEX);
+    wait(3000).await;
+    pane.output(b"\x1b]7501;state=working:app=codex\x07");
+    wait(10).await;
+    assert_eq!(world.activity(1), Some(Activity::Working));
+    (world, pane, other)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_status_with_no_room_reaches_a_quiet_pane() {
+    let (world, pane, other) = working_and_another().await;
+    fill(&other);
+    pane.output(b"\x1b]7501;state=blocked:app=codex\x07");
+    wait(30_000).await;
+    assert_eq!(world.activity(1), Some(Activity::NeedsInput));
+    fill(&other);
+    pane.output(b"\x1b]7501;state=clear\x07");
+    wait(10).await;
+    assert_eq!(world.activity(1), Some(Activity::Unknown));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_done_cleared_with_no_room_reaches_a_quiet_pane() {
+    let (world, pane, other) = working_and_another().await;
+    let mut changes = world.hub.subscribe();
+    fill(&other);
+    pane.output(b"\x1b]7501;state=done:app=codex\x07\x1b]133;D;0\x07");
+    wait(30_000).await;
+    assert!(
+        results(&mut changes).contains(&(Activity::Idle, Some(TurnResult::Completed))),
+        "the result"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_prompt_with_no_room_ends_the_run_of_a_quiet_pane() {
+    let (world, pane, other) = working_and_another().await;
+    world.probe.set(root(1), ForegroundRead::NoForeground);
+    fill(&other);
+    pane.output(b"\x1b]133;D;0\x07");
+    wait(30_000).await;
+    assert_eq!(world.shown(1), None);
+}
+
+/// A trust question owed with lost evidence: the resync starts the pane over
+/// and keeps what the records hold.
+#[tokio::test(start_paused = true)]
+async fn a_resync_keeps_the_reports_of_an_unbound_pane() {
+    let world = World::with_capacity(crate::observer::feed::MAX_SUBMITS);
+    let pane = world.attach(1);
+    let other = world.attach(2);
+    wait(3000).await;
+    fill(&other);
+    pane.submitted_lines(1);
+    world.probe.set(root(1), agent("claude-code", CLAUDE));
+    pane.output(TRUST);
+    wait(30_000).await;
+    assert_eq!(world.activity(1), Some(Activity::NeedsInput));
+}

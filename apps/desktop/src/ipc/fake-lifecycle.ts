@@ -8,7 +8,9 @@ type FakeWindowState = "open" | "minimized" | "tray" | "quit";
 
 declare global {
   /** Lets the browser fixture exercise native tray events between window actions. */
-  var tauminusFakeLifecycle: Pick<FakeLifecycle, "windowState" | "triggerTrayQuit"> | undefined;
+  var tauminusFakeLifecycle:
+    | Pick<FakeLifecycle, "windowState" | "triggerTrayQuit" | "openObservedNotice">
+    | undefined;
 }
 
 interface FakeLifecycleOptions {

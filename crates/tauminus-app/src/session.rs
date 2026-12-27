@@ -11,8 +11,8 @@ use std::time::Duration;
 use tauminus_domain::agent_gate::Refusal;
 use tauminus_domain::osc_status::QUERY_ANSWER;
 use tauminus_domain::{
-    FlowControl, FlowSignal, OutputBatcher, PROMPT_TAIL, SessionId, SessionMeta, TerminalSize,
-    Wants, Watermarks, at_secret_prompt,
+    FlowControl, FlowSignal, OutputBatcher, PROMPT_TAIL, ProjectId, SessionId, SessionMeta,
+    TerminalSize, Wants, Watermarks, at_secret_prompt,
 };
 use thiserror::Error;
 use tokio::sync::mpsc::error::TryRecvError;
@@ -215,6 +215,7 @@ struct SessionEntry {
     input: mpsc::Sender<TerminalInput>,
     control: Arc<SessionControl>,
     meta: SessionMeta,
+    project: Option<ProjectId>,
     /// The pump owns the terminator; this only reads what runs in front of
     /// the shell, and never keeps a session's stream from ending.
     terminator: Weak<dyn Terminator>,
@@ -455,7 +456,9 @@ impl Recent {
                         .all(|b| b.is_ascii_digit() || matches!(b, b';' | b':'));
                 let mode = matches!(command[0], b'h' | b'l') && matches!(params, b"?25" | b"?2004");
                 let position = command[0] == b'H'
-                    && cursor.as_ref().is_some_and(|cursor| cursor.is_at(params));
+                    && cursor
+                        .as_mut()
+                        .is_some_and(|cursor| cursor.position(&rest[..end + 3]));
                 if !appearance && !mode && !position {
                     return false;
                 }
@@ -601,22 +604,35 @@ impl EchoCursor {
         }
     }
 
-    /// Whether the parameters of a `CSI H` name the cursor.
-    fn is_at(&self, params: &[u8]) -> bool {
-        let mut numbers = params.split(|&byte| byte == b';').map(|number| {
-            let number = std::str::from_utf8(number).ok()?;
-            if number.is_empty() {
+    /// Apply the position even when it only cancels a pending wrap. The
+    /// terminal resolves the row relative to the margins in origin mode.
+    fn position(&mut self, control: &[u8]) -> bool {
+        if !self.part.is_empty() || !self.terminal.parser_in_ground_state() {
+            return false;
+        }
+        let Ok(control) = std::str::from_utf8(control) else {
+            return false;
+        };
+        let mut numbers = control[2..control.len() - 1].split(';').map(|n| {
+            if n.is_empty() {
                 Some(1)
+            } else if n.bytes().all(|b| b.is_ascii_digit()) {
+                n.parse::<u16>().ok().map(|v| usize::from(v.max(1)))
             } else {
-                number.parse::<usize>().ok().map(|n| n.max(1))
+                None
             }
         });
         let row = numbers.next().flatten();
         let col = numbers.next().unwrap_or(Some(1));
-        let cursor = self.terminal.cursor();
-        numbers.next().is_none()
-            && row == Some(cursor.row + 1)
-            && col == Some(cursor.col.min(self.cols - 1) + 1)
+        let (cols, rows) = self.terminal.size();
+        if numbers.next().is_some() || row.is_none_or(|r| r > rows) || col.is_none_or(|c| c > cols)
+        {
+            return false;
+        }
+        let before = self.terminal.cursor();
+        self.terminal.feed(control);
+        let after = self.terminal.cursor();
+        before.row == after.row && before.col.min(self.cols - 1) == after.col
     }
 }
 
@@ -890,6 +906,7 @@ impl SessionManager {
                         input,
                         control: Arc::clone(&control),
                         meta: meta.clone(),
+                        project: None,
                         terminator: Arc::downgrade(&terminator),
                     },
                 );
@@ -1330,12 +1347,20 @@ impl SessionManager {
             return Err(SessionError::NotFound(id));
         }
         let replaced = std::mem::replace(taps.slot(kind), tap);
-        if matches!(kind, TapKind::Agent) {
+        let pending = if matches!(kind, TapKind::Agent) {
             // After the tap is in place, under the lock, so what the pump
             // reads next is tapped from its first byte.
             control.agent_tap_set.notify_one();
-        }
+            taps.agent
+                .clone()
+                .filter(|_| control.status.records().has_pending())
+        } else {
+            None
+        };
         drop(taps);
+        if let Some(agent) = pending {
+            agent.reported();
+        }
         // An outputs tap hears nothing more: it ends, so what it holds for
         // the session is let go.
         if let (TapKind::Outputs, Some(replaced)) = (kind, &replaced) {
@@ -1414,6 +1439,18 @@ impl SessionManager {
             .get(&id)
             .map(|entry| entry.meta.clone())
             .ok_or(SessionError::NotFound(id))
+    }
+
+    /// Remember where the terminal was opened for as long as it runs.
+    pub fn set_project(&self, id: SessionId, project: ProjectId) {
+        if let Some(entry) = lock(&self.sessions).get_mut(&id) {
+            entry.project = Some(project);
+        }
+    }
+
+    #[must_use]
+    pub fn project(&self, id: SessionId) -> Option<ProjectId> {
+        lock(&self.sessions).get(&id)?.project.clone()
     }
 
     pub fn open_count(&self) -> usize {
@@ -2096,11 +2133,16 @@ impl Pump {
                 // takes the records' place.
                 self.flush();
                 self.redrawn();
-                if self.control.status.repaint_end() {
+                // A registering agent either finds the changes pending or
+                // is in this snapshot. Call the taps outside both locks.
+                let notified = {
+                    let taps = lock(&self.control.tap.0);
+                    self.control.status.repaint_end().then(|| taps.all())
+                };
+                if let Some(taps) = notified {
                     if let Some(observed) = &self.control.observed {
                         observed.reported();
                     }
-                    let taps = lock(&self.control.tap.0).all();
                     for tap in taps.into_iter().flatten() {
                         tap.reported();
                     }

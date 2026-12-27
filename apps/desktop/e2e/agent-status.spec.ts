@@ -126,19 +126,20 @@ test("a failed turn shows a filled x, a mark on its tab, one more to attend and 
     if (!first) throw new Error("the launcher made no agent");
     return first.key;
   }, FAKE);
-  const say = (patch: Partial<AgentRowView>, attention?: "failed") =>
-    page.evaluate(
-      async ({ path, key, update, notice }) => {
-        const { fakeAgents }: { fakeAgents: FakeAgents } = await import(path);
-        fakeAgents.report(key, update, notice);
-      },
-      { path: FAKE, key: launched, update: patch, notice: attention },
-    );
+  const delivered = () =>
+    page.evaluate(async (path) => {
+      const { fakeAgents }: { fakeAgents: FakeAgents } = await import(path);
+      return fakeAgents.deliveredNotices;
+    }, FAKE);
   const count = ui.statusBar.getByRole("button", { name: /attention/u });
-  await say({ activity: "working", source: "hook" });
+  await report(page, launched.runtimeId, { activity: "working", source: "hook" });
   await expect(count).toHaveText("Nothing needs attention");
+  expect(await delivered()).toEqual([]);
 
-  await say({ activity: "idle", result: "failed", source: "hook" }, "failed");
+  const failed = { activity: "idle", result: "failed", source: "hook" } as const;
+  await report(page, launched.runtimeId, failed);
+  expect(await delivered()).toEqual([{ kind: "failed", key: launched }]);
+  await report(page, launched.runtimeId, failed);
   await expect(count).toHaveText("1 needs attention");
   const region = agents(page);
   await expect(region.getByRole("heading", { name: "Needs input (1)" })).toBeVisible();
@@ -148,9 +149,9 @@ test("a failed turn shows a filled x, a mark on its tab, one more to attend and 
   // The filled circle with its x cut out of it.
   await expect(mark.locator("svg")).toHaveAttribute("fill", "currentColor");
   await expect(mark.locator("svg path")).toHaveCount(2);
-  // The notice in the window: its tab is told as failed.
   await count.click();
   const popover = page.getByRole("dialog", { name: "Needs input" });
+  await expect(popover.getByRole("heading", { name: "1 needs attention" })).toBeVisible();
   await expect(popover.getByRole("button", { name: /· Error ·/u })).toBeVisible();
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "Collapse sidebar", exact: true }).click();
@@ -161,6 +162,7 @@ test("a failed turn shows a filled x, a mark on its tab, one more to attend and 
   await expect(ui.tabs).toHaveAttribute("data-tab-id", agentTab!);
   await expect(count).toHaveText("Nothing needs attention");
   await expect(region.getByRole("img", { name: "Idle", exact: true })).toBeVisible();
+  expect(await delivered()).toEqual([{ kind: "failed", key: launched }]);
 });
 
 test("one managed and one found agent wait: every place shows 2, and 1 after one answer", async ({
@@ -172,13 +174,14 @@ test("one managed and one found agent wait: every place shows 2, and 1 after one
   const shows = async (count: number) => {
     const text = `${count} ${count === 1 ? "needs" : "need"} attention`;
     const heading = agents(page).getByRole("button", { name: "Agents", exact: true });
+    await expect(heading.getByText(String(count), { exact: true })).toBeVisible({ timeout: 2000 });
     await expect(heading).toHaveAccessibleDescription(new RegExp(text, "u"));
     const bar = ui.statusBar.getByRole("button", { name: text, exact: true });
     await expect(bar).toBeVisible();
     // The popover.
     await bar.click();
     const popover = page.getByRole("dialog", { name: "Needs input" });
-    await expect(popover.getByRole("heading", { name: `Needs input ${count}` })).toBeVisible();
+    await expect(popover.getByRole("heading", { name: text, exact: true })).toBeVisible();
     // The waiting rows: the running sessions below them are a list of their own.
     await expect(popover.locator(".tm-flyout-body > ul > li")).toHaveCount(count);
     await page.keyboard.press("Escape");
@@ -199,6 +202,44 @@ test("one managed and one found agent wait: every place shows 2, and 1 after one
   await shows(2);
   await report(page, "release-notes", { activity: "working", inputKind: null });
   await shows(1);
+});
+
+test("a phone notice opens only the current run and marks its result seen", async ({ page }) => {
+  const ui = await boot(page);
+  const pane = await ui.focusedPaneId();
+  await found(page, 0, { activity: "working" });
+  await ui.newTab();
+  await ui.ready();
+  expect(await ui.focusedPaneId()).not.toBe(pane);
+  await page.setViewportSize({ width: 390, height: 760 });
+  const views = page.getByRole("navigation", { name: "Workspace views" });
+  const agentsTab = views.getByRole("button", { name: /^Agents/u });
+  await agentsTab.click();
+  const list = page.getByRole("main", { name: "Agents" });
+  await expect(list.getByRole("button", { name: /found in terminal.*Working/u })).toBeVisible();
+  await page.evaluate(() => window.tauminusObserved!.source.remove("o1"));
+  await found(page, 0, {
+    observationId: "o2",
+    generation: 2,
+    activity: "idle",
+    result: "completed",
+    resultSerial: "1",
+    unseen: true,
+  });
+  const row = list.getByRole("button", { name: /found in terminal/u });
+  await expect(row).toHaveAccessibleName(/Done$/u);
+  await page.evaluate(() => window.tauminusFakeLifecycle!.openObservedNotice("o1", 1));
+  await expect(agentsTab).toHaveAttribute("aria-current", "page");
+  await expect(row).toHaveAccessibleName(/Done$/u);
+  await page.evaluate(() => window.tauminusFakeLifecycle!.openObservedNotice("o2", 2));
+  await expect(views.getByRole("button", { name: /^Terminal/u })).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
+  await expect(ui.focusedPane).toHaveAttribute("data-pane-id", pane!);
+  await expect(ui.inputOf(ui.focusedPane)).toBeFocused();
+  await agentsTab.click();
+  await expect(row).toHaveAccessibleName(/Idle$/u);
 });
 
 for (const colorScheme of ["light", "dark"] as const) {

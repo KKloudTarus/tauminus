@@ -119,10 +119,39 @@ impl NotifyGate {
         }
     }
 
-    /// The agent is gone. What is shown stays: only the view says that, and
-    /// a new run may follow in the pane it shows.
+    /// A new run may follow in the same terminal. Keep the pane on show
+    /// and its delivery deadline, but discard anything the old run queued.
     pub fn remove(&mut self, key: &NoticeKey) {
+        if matches!(key, NoticeKey::Observed(_))
+            && let Some(s) = self.sessions.get_mut(key)
+            && s.last.is_some()
+        {
+            *s = Session {
+                last: s.last,
+                ..Session::default()
+            };
+            return;
+        }
         self.sessions.remove(key);
+    }
+
+    /// When the last delivery stops suppressing notices in this session.
+    #[must_use]
+    pub fn cooldown(&self, key: &NoticeKey) -> Option<Duration> {
+        Some(self.sessions.get(key)?.last?.saturating_add(INTERVAL))
+    }
+
+    /// Retire only the deadline the timer was set for. A replacement run
+    /// can already have a pending result or a later delivery.
+    pub fn expire(&mut self, key: &NoticeKey, deadline: Duration) {
+        if self.cooldown(key) == Some(deadline)
+            && let Some(s) = self.sessions.get_mut(key)
+        {
+            s.last = None;
+            if s.pending.is_none() && !s.muted && !s.cancelled {
+                self.sessions.remove(key);
+            }
+        }
     }
 
     /// Returns the candidate deadline: Done waits for [`HOLD`], the others are
@@ -234,6 +263,45 @@ mod tests {
         gate.remove(&pane);
         assert_eq!(gate.report(Duration::ZERO, &pane, Notice::NeedsInput), None);
     }
+
+    #[test]
+    fn removing_a_run_discards_pending_work_but_keeps_its_original_deadline() {
+        let mut gate = NotifyGate::default();
+        let pane = NoticeKey::Observed(SessionId::new(1));
+        gate.report(Duration::ZERO, &pane, Notice::NeedsInput);
+        assert_eq!(
+            gate.take(Duration::ZERO, &pane, None, |_| true),
+            Some(Notice::NeedsInput)
+        );
+        gate.report(INTERVAL.checked_sub(HOLD).unwrap(), &pane, Notice::Completed);
+        gate.remove(&pane);
+        assert_eq!(gate.cooldown(&pane), Some(INTERVAL));
+        assert_eq!(gate.take(INTERVAL, &pane, None, |_| true), None);
+        gate.expire(&pane, INTERVAL);
+        assert!(!gate.sessions.contains_key(&pane));
+    }
+
+    #[test]
+    fn expiry_preserves_a_pending_notice_and_a_renewed_deadline() {
+        let mut gate = NotifyGate::default();
+        let pane = NoticeKey::Observed(SessionId::new(1));
+        gate.report(Duration::ZERO, &pane, Notice::Failed);
+        assert_eq!(
+            gate.take(Duration::ZERO, &pane, None, |_| true),
+            Some(Notice::Failed)
+        );
+        gate.remove(&pane);
+        gate.report(INTERVAL.checked_sub(HOLD).unwrap(), &pane, Notice::Completed);
+        gate.expire(&pane, INTERVAL);
+        assert_eq!(
+            gate.take(INTERVAL, &pane, None, |_| true),
+            Some(Notice::Completed)
+        );
+        gate.remove(&pane);
+        gate.expire(&pane, INTERVAL);
+        assert_eq!(gate.cooldown(&pane), Some(INTERVAL * 2));
+    }
+
     #[test]
     fn a_new_turn_seen_focus_and_cancel_each_discard_a_held_result() {
         let key = key("1");

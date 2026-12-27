@@ -80,11 +80,27 @@ export class AgentActivityController {
     return true;
   }
 
+  #showPhoneTerminal: (() => void) | undefined;
+
+  onPhoneNotice(showTerminal: () => void): () => void {
+    this.#showPhoneTerminal = showTerminal;
+    return () => {
+      this.#showPhoneTerminal = undefined;
+    };
+  }
+
+  showNoticePane(): void {
+    if (this.#showPhoneTerminal) this.#showPhoneTerminal();
+    else {
+      this.#app.savedWorkspaces.closeStart(false);
+      this.#app.focusShownPane();
+    }
+  }
+
   /** A click on the notice of a found run: its pane, while that run is in it. */
   openObservedNotice(ref: ObservedRunRef): void {
-    if (!this.#app.observedRuns.resolve(ref)) return;
-    this.#app.savedWorkspaces.closeStart(false);
-    if (activateRun(this.#app, { kind: "observed", ref })) this.#app.focusShownPane();
+    if (!this.#app.observedRuns.resolve(ref)?.live) return;
+    if (activateRun(this.#app, { kind: "observed", ref })) this.showNoticePane();
   }
 
   setNeedsInputOpen(open: boolean): void {
