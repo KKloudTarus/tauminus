@@ -444,10 +444,11 @@ fn a_lost_holder_is_told() {
     let (id, view) = app.open(&format!("echo up & {AWHILE}"));
     view.wait("up");
     let (holder, program) = (home.holder(id), home.program(id));
-    let _ = Command::new("taskkill")
-        .args(["/F", "/PID"])
-        .arg(holder.to_string())
-        .output();
+    // Only the holder that wrote the record: a process that got its number
+    // since started at another time, and is left alone.
+    let start = home.record(id)["holder_start"].as_u64();
+    let holder = windows_fixture::Opened::open(holder, start).expect("the holder runs");
+    holder.end();
     eventually("the loss", || view.0.lock().unwrap().lost.then_some(()));
     // The session's job ends with its holder: nothing runs unseen.
     eventually("the end of the program", || (!alive(program)).then_some(()));
