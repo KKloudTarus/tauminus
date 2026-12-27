@@ -151,6 +151,7 @@ it("stays open while it starts empty, so a failure is not lost", async () => {
   vi.spyOn(client, "startEmpty").mockReturnValueOnce(pending);
   await render(<StateNotice client={client} onQuit={() => {}} />);
   await dialog().getByRole("button", { name: "Start empty" }).click();
+  await expect.element(dialog().getByRole("button", { name: "Close", exact: true })).toBeDisabled();
   await expect
     .element(dialog().getByRole("button", { name: "Continue without saving" }))
     .toBeDisabled();

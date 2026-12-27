@@ -550,6 +550,17 @@ fn target(dir: &Path, stamp: &str, suffix: &str) -> PathBuf {
 /// # Errors
 /// No free name, or the record could not be written. Nothing was moved.
 pub(super) fn begin(dir: &Path, now_secs: u64, earlier: Vec<String>) -> Result<Record, StateError> {
+    let stamp = free_stamp(dir, now_secs)?;
+    let record = Record {
+        phase: Phase::Renaming,
+        stamp,
+        paths: earlier,
+    };
+    write_record(dir, &record)?;
+    Ok(record)
+}
+
+fn free_stamp(dir: &Path, now_secs: u64) -> Result<String, StateError> {
     let stamp = (0..1_000)
         .map(|i| format_stamp(now_secs.saturating_add(i)))
         .find(|stamp| {
@@ -558,6 +569,34 @@ pub(super) fn begin(dir: &Path, now_secs: u64, earlier: Vec<String>) -> Result<R
                 .all(|suffix| !lexists(&target(dir, stamp, suffix)))
         })
         .ok_or_else(|| StateError::Quarantine("no free quarantine name".into()))?;
+    Ok(stamp)
+}
+
+/// Retarget a partially moved set without ever separating its DB and WAL.
+/// Old names remain durable until the replacement journal is durable too.
+pub(super) fn retarget(
+    dir: &Path,
+    now_secs: u64,
+    previous: &Record,
+    mut earlier: Vec<String>,
+) -> Result<Record, StateError> {
+    let stamp = free_stamp(dir, now_secs)?;
+    let partly_moved = !main_path(dir).exists() && target(dir, &previous.stamp, "").exists();
+    for suffix in SUFFIXES {
+        let active = dir.join(format!("{DB}{suffix}"));
+        let old = target(dir, &previous.stamp, suffix);
+        if partly_moved && !active.exists() && old.exists() {
+            let new = target(dir, &stamp, suffix);
+            preserve_no_replace(&old, &new).map_err(|error| {
+                tracing::warn!(error = %error, "cannot preserve a partially moved set");
+                StateError::Unavailable(
+                    "the partially moved workspace could not be preserved under one name".into(),
+                )
+            })?;
+        }
+    }
+    sync_dir(dir)?;
+    earlier.push(archive_record(dir, now_secs)?);
     let record = Record {
         phase: Phase::Renaming,
         stamp,
@@ -565,6 +604,19 @@ pub(super) fn begin(dir: &Path, now_secs: u64, earlier: Vec<String>) -> Result<R
     };
     write_record(dir, &record)?;
     Ok(record)
+}
+
+/// Keep the old name until the new journal is durable. A failed copy can
+/// leave an unused destination, but the old journal still names the intact
+/// original and the next attempt reserves another entirely free stamp.
+fn preserve_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    if fs::hard_link(from, to).is_ok() {
+        return Ok(());
+    }
+    let mut source = fs::File::open(from)?;
+    let mut destination = create_new_private(to)?;
+    std::io::copy(&mut source, &mut destination)?;
+    destination.sync_all()
 }
 
 /// Phase 1: runs the renames that remain, then records phase 2 with the full
@@ -575,6 +627,7 @@ pub(super) fn begin(dir: &Path, now_secs: u64, earlier: Vec<String>) -> Result<R
 /// A rename failed, or a source and its target both exist. The record stays
 /// in phase 1.
 pub(super) fn finish_renames(dir: &Path, mut record: Record) -> Result<Record, StateError> {
+    check_destinations(dir, &record.stamp)?;
     // A record that is visible is not yet known to be durable: the flush that
     // followed its rename may have failed. Flush before the first move, and
     // move nothing if that fails, so a power loss cannot leave a partly
@@ -617,6 +670,22 @@ pub(super) fn finish_renames(dir: &Path, mut record: Record) -> Result<Record, S
     record.phase = Phase::Creating;
     write_record(dir, &record)?;
     Ok(record)
+}
+
+/// Refuse a conflicting member before moving any part of a SQLite file set.
+pub(super) fn check_destinations(dir: &Path, stamp: &str) -> Result<(), StateError> {
+    for suffix in SUFFIXES {
+        let from = dir.join(format!("{DB}{suffix}"));
+        let to = target(dir, stamp, suffix);
+        if from.exists() && lexists(&to) && !same_file(&from, &to) {
+            return Err(StateError::Quarantine(format!(
+                "{} and {} both exist",
+                short_name(&from),
+                short_name(&to)
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Full paths of the files already archived under `stamp`: the targets that

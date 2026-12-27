@@ -18,6 +18,31 @@ TAUMINUS_SCREENS=/tmp/shots pnpm e2e e2e/screens.spec.ts   # screenshots, see be
 
 Use `--workers=3`; the default of one worker per core overloads the dev server.
 
+## Windows native state notice job
+
+`scripts/check-state-notice-windows.mjs` drives the real Windows WebView and
+IPC using disposable profiles. Run it from a clean checkout of the revision
+being reviewed, with desktop dependencies installed and port 9377 free.
+Build the frontend after checking out that revision: its revision and entry
+asset are checked against the app's embedded frontend. From `apps/desktop`:
+
+```powershell
+corepack pnpm exec vite build
+cargo build -p tauminus-desktop --locked --features tauri/custom-protocol,bench-mixed-profile
+node scripts/check-state-notice-windows.mjs <target-directory>/debug/tauminus-desktop.exe . <new-output-directory-outside-checkout>
+```
+
+The native build uses the test profile feature to isolate its state. The job
+checks notice read failure/retry, actual folder and filenames after closing
+and restarting, dismissal across another restart with identical archived
+bytes, and explicit reset choices when recovery conditions change. It fails
+on any assertion and writes screenshots and `results.json` with the source
+revision, executable SHA-256, frontend entry, platform, WebView version and
+UTC timestamps. Keep stdout and the output directory as review evidence.
+The harness closes only app and lock-helper processes it starts; profiles
+and archives remain available for inspection. It uses real backend commands
+and does not run against the browser fakes described above.
+
 ## Page objects
 
 `e2e/pages` holds every selector for the window, so a change to the frame

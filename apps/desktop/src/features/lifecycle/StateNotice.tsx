@@ -82,6 +82,7 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
     <Dialog
       title={notice ? TITLES[notice.kind] : "Your saved workspace notice could not be read"}
       icon={<Warning />}
+      dismissBlocked={busy ? "Wait for the current command to finish" : undefined}
       onClose={() => {
         // A failure of the running command must still have a place to show.
         if (!busy) close();

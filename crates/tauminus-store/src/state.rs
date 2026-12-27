@@ -219,25 +219,21 @@ impl SqliteStateStore {
                     return Err(error);
                 }
                 Err(_) => {
-                    // The record is archived, so what it did is carried forward:
-                    // its own paths and every file already moved under its
-                    // stamp, which the record may not yet list. Files still at
-                    // their original names are moved by the quarantine below.
-                    // A set keeps this linear in the paths.
-                    let mut seen: std::collections::HashSet<String> =
-                        earlier.iter().cloned().collect();
-                    for path in current
-                        .paths
-                        .iter()
-                        .cloned()
-                        .chain(files::archived_paths(dir, &current.stamp))
-                    {
-                        if seen.insert(path.clone()) {
-                            earlier.push(path);
-                        }
+                    if let Some(expected) = expected {
+                        recheck_choice(dir, expected)?;
                     }
-                    earlier.push(files::archive_record(dir, now_secs)?);
-                    record = None;
+                    carry_forward(dir, &current, &mut earlier);
+                    if current.phase == Phase::Renaming {
+                        record = Some(files::retarget(
+                            dir,
+                            now_secs,
+                            &current,
+                            std::mem::take(&mut earlier),
+                        )?);
+                    } else {
+                        earlier.push(files::archive_record(dir, now_secs)?);
+                        record = None;
+                    }
                 }
             }
         }
@@ -599,6 +595,23 @@ fn recheck_phase_one(dir: &Path, reset: bool) -> Result<(), StateError> {
     }
 }
 
+/// Preserve the paths recorded before and during an interrupted reset.
+fn carry_forward(dir: &Path, current: &Record, earlier: &mut Vec<String>) {
+    // A partial journal may not yet list the files it already moved. Keep
+    // those names as well as prior notices when replacing the journal.
+    let mut seen: std::collections::HashSet<String> = earlier.iter().cloned().collect();
+    for path in current
+        .paths
+        .iter()
+        .cloned()
+        .chain(files::archived_paths(dir, &current.stamp))
+    {
+        if seen.insert(path.clone()) {
+            earlier.push(path);
+        }
+    }
+}
+
 /// Starting empty can clear malformed or oversized records only after
 /// checking the choice. A temporary read failure says nothing about their
 /// contents and must not authorize replacing the workspace.
@@ -636,7 +649,20 @@ fn recheck_choice(dir: &Path, expected: &StateError) -> Result<(), StateError> {
                 Err(error @ (StateError::NewerVersion { .. } | StateError::TooLarge { .. })) => {
                     error
                 }
-                Ok(_) => return Ok(()),
+                Ok(Health::Corrupt(_)) if record.phase == Phase::Creating => {
+                    StateError::Quarantine(
+                        "the fresh state.db is unusable; starting empty sets it aside".into(),
+                    )
+                }
+                Ok(Health::Corrupt(_)) => match files::check_destinations(dir, &record.stamp) {
+                    Err(error) => error,
+                    Ok(()) => {
+                        return Err(StateError::Unavailable(
+                            "the recovery condition changed; quit and restart Tauminus to review it before choosing Start empty again".into(),
+                        ));
+                    }
+                },
+                Ok(Health::Healthy) => return Ok(()),
                 Err(error) => return Err(error),
             }
         }
