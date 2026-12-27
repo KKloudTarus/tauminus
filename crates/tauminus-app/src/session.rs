@@ -1674,15 +1674,25 @@ impl Close {
             follower.ended(end.lost);
         }
         // Taken out first: `end` may take a while to write its last lines.
-        let taps = {
+        // An agent's tap set after the pump stopped had nobody to hand it the
+        // changes the records hold; with no batch to come, it hears them here.
+        let (taps, pending) = {
             let mut taps = lock(&pump.control.tap.0);
             taps.ended = true;
-            [
+            let pending = taps
+                .agent
+                .clone()
+                .filter(|_| pump.control.status.records().has_pending());
+            let all = [
                 taps.recording.take(),
                 taps.agent.take(),
                 taps.outputs.take(),
-            ]
+            ];
+            (all, pending)
         };
+        if let Some(agent) = pending {
+            agent.reported();
+        }
         for tap in taps.into_iter().flatten() {
             tap.end();
         }

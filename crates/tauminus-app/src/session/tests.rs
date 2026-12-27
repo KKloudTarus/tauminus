@@ -4996,6 +4996,65 @@ async fn a_tap_that_comes_after_a_repaint_hears_it_once() {
     assert_eq!(lock(&tap.seen).len(), 1);
 }
 
+/// Registers an agent's tap as its stream ends, once the pump has stopped.
+struct TapsAtTheEnd {
+    manager: std::sync::Weak<SessionManager>,
+    id: Mutex<Option<SessionId>>,
+    tap: Arc<StatusTap>,
+    set: Mutex<Option<bool>>,
+}
+
+impl crate::ports::StreamFollower for TapsAtTheEnd {
+    fn ended(&self, _lost: bool) {
+        let manager = self.manager.upgrade().unwrap();
+        let id = lock(&self.id).unwrap();
+        let set = manager
+            .set_tap(id, TapKind::Agent, Some(self.tap.clone()))
+            .is_ok();
+        *lock(&self.set) = Some(set);
+    }
+}
+
+/// A tap set after the pump's last batch, while the session ends, still
+/// hears the change that waited for it before it is ended.
+#[tokio::test(start_paused = true)]
+async fn a_tap_set_as_the_stream_ends_hears_what_waited() {
+    let manager = Arc::new(SessionManager::new(config()));
+    let tap = Arc::new(StatusTap::default());
+    let follower = Arc::new(TapsAtTheEnd {
+        manager: Arc::downgrade(&manager),
+        id: Mutex::new(None),
+        tap: tap.clone(),
+        set: Mutex::new(None),
+    });
+    let (events, receiver) = mpsc::channel(16);
+    let (input, _receiver) = mpsc::channel(16);
+    let stream = TerminalStream {
+        input,
+        events: receiver,
+        terminator: Box::new(Kept),
+    };
+    let meta = SessionMeta {
+        agent: true,
+        ..SessionMeta::local()
+    };
+    let id = manager.attach_kept(
+        manager.reserve().unwrap(),
+        stream,
+        meta,
+        Some(follower.clone() as Arc<dyn crate::ports::StreamFollower>),
+    );
+    *lock(&follower.id) = Some(id);
+    *lock(&tap.status) = Some(manager.status(id).unwrap());
+    paint(&events, BLOCKED_PICTURE).await;
+    send(&events, TerminalEvent::Closed).await;
+    assert_eq!(*lock(&follower.set), Some(true));
+    assert_eq!(
+        *lock(&tap.seen),
+        [("repaint", vec![StatusState::Blocked(None)])]
+    );
+}
+
 /// The picture and the tap in either order: the report is heard once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tap_that_races_a_repaint_hears_it_once() {
