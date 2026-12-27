@@ -85,8 +85,19 @@ impl Holders {
     /// Ends whatever holds `id`. True when nothing of it runs any more.
     /// Blocks, for some seconds when it does not react.
     fn end(&self, id: HeldId) -> bool {
-        let stopped = self.run("hold-stop", id);
-        self.forget(id) || stopped
+        if self.run("hold-stop", id) {
+            self.forget(id);
+            return true;
+        }
+        // There may have been nothing to stop. Its program may also go on, and
+        // without its holder only the record tells of it.
+        let session = SessionId::new(u128::from_be_bytes(*id.as_bytes()));
+        let goes_on = |one: &KeptSession| {
+            let over = matches!(one.state, KeptState::Ended { .. } | KeptState::Lost { .. });
+            one.id == session && !over
+        };
+        let listed = self.list(LISTING);
+        listed.is_ok_and(|all| !all.iter().any(goes_on)) && self.forget(id)
     }
 
     fn list(&self, limit: Duration) -> Result<Vec<KeptSession>, String> {
@@ -567,10 +578,7 @@ impl HolderDial for SocketDial {
                 .await
                 .map_err(|error| error.to_string())??;
             let mut states = all.into_iter().filter(|one| one.id == session);
-            Ok(match states.next().map(|one| one.state) {
-                Some(KeptState::Orphaned { pid }) => pid,
-                _ => None,
-            })
+            KeptState::orphan(states.next().map(|one| one.state))
         })
     }
 
@@ -628,18 +636,57 @@ pub fn new_key() -> io::Result<Secret> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_helper_that_hangs_does_not_hold_up_the_app() {
+    /// A helper that is this script.
+    fn helped(script: &str) -> (tempfile::TempDir, Holders) {
         use std::os::unix::fs::PermissionsExt as _;
 
         let folder = tempfile::tempdir().unwrap();
         let helper = folder.path().join("helper");
-        std::fs::write(&helper, "#!/bin/sh\nexec /bin/sleep 60\n").unwrap();
+        std::fs::write(&helper, format!("#!/bin/sh\n{script}\n")).unwrap();
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
         let holders = Holders {
             helper: Arc::new(move || Some(helper.clone())),
             folder: folder.path().to_owned(),
         };
+        (folder, holders)
+    }
+
+    /// A stop fails when nothing was left to stop, and when the program of a
+    /// dead holder goes on. The record of that one stays.
+    #[test]
+    fn a_session_has_ended_only_when_its_program_has() {
+        let id = HeldId::from_bytes([7; 16]);
+        let entry = |id: HeldId, state: &str| {
+            format!(r#"echo '{{"id":"{id}","state":"{state}","restarted":false,"socket":"/s"}}'"#)
+        };
+        let other = entry(HeldId::from_bytes([8; 16]), "orphaned");
+        let with = |state: &str| format!("{other}; {}", entry(id, state));
+        for (stop, list, ended) in [
+            ("exit 0", "exit 1".to_owned(), true),
+            ("exit 1", other.clone(), true),
+            ("exit 1", with("lost"), true),
+            ("exit 1", with("orphaned"), false),
+            ("exit 1", with("unreachable"), false),
+            ("exit 1", with("running"), false),
+            ("exit 1", "exit 1".to_owned(), false),
+        ] {
+            let (folder, holders) = helped(&format!(
+                r#"case "$1" in
+hold-stop) {stop} ;;
+hold-list) {list} ;;
+hold-forget) echo "$4" > "$3/forgotten" ;;
+esac"#
+            ));
+            assert_eq!(holders.end(id), ended, "{stop}, {list}");
+            let told = std::fs::read_to_string(folder.path().join("forgotten")).ok();
+            let expected = ended.then(|| format!("{id}\n"));
+            assert_eq!(told, expected, "{stop}, {list}");
+        }
+    }
+
+    #[test]
+    fn a_helper_that_hangs_does_not_hold_up_the_app() {
+        let (_folder, holders) = helped("exec /bin/sleep 60");
         let started = std::time::Instant::now();
         let listed = holders.list(Duration::from_millis(300));
         assert_eq!(listed, Err("the helper does not answer".to_owned()));

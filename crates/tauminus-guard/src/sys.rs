@@ -60,12 +60,9 @@ pub(crate) fn noted_start(pid: u32) -> Option<u64> {
     now_seconds()
 }
 
-/// Whether the process that has the number `pid` now is the one whose start
-/// was noted. False when nobody can tell.
-pub(crate) fn is_same(pid: u32, noted: Option<u64>) -> bool {
-    let Some((started, noted)) = started(pid).zip(noted) else {
-        return false;
-    };
+/// Whether the process of which the system says that it started at `started` is
+/// the one whose start was noted.
+pub(crate) fn is_noted(started: u64, noted: u64) -> bool {
     if cfg!(target_os = "linux") {
         return started == noted;
     }
@@ -75,6 +72,10 @@ pub(crate) fn is_same(pid: u32, noted: Option<u64>) -> bool {
 /// When the process that has the number `pid` now started, `None` when nobody
 /// can tell. The system keeps it, so each answer about one process is the same.
 pub(crate) fn started(pid: u32) -> Option<u64> {
+    #[cfg(test)]
+    if tests::BLIND.get() {
+        return None;
+    }
     if cfg!(target_os = "linux") {
         return start_ticks(pid);
     }
@@ -275,20 +276,25 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
     use crate::testdir::TestDir;
 
+    thread_local! {
+        /// Whether nobody can tell this thread when a process started, as
+        /// when the system starts no `ps`.
+        pub(crate) static BLIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     #[test]
     fn a_process_is_known_by_its_start() {
         let me = std::process::id();
-        let noted = noted_start(me);
-        assert!(is_same(me, noted));
-        assert!(!is_same(me, None));
+        let (now, noted) = (started(me).unwrap(), noted_start(me).unwrap());
+        assert!(is_noted(now, noted));
         // A tick, or on macOS more than what `ps` rounds away.
-        assert!(!is_same(me, Some(1)));
+        assert!(!is_noted(now, 1));
         assert!(started_near(1_000_000, 1_000_000));
         assert!(started_near(1_000_001, 1_000_000));
         // One that got the number later, also when the clock was set back.

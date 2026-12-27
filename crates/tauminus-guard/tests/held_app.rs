@@ -1378,6 +1378,8 @@ fn a_program_that_goes_on_is_told_while_the_app_runs() {
 struct Left {
     there: Arc<Breaking>,
     program: Result<Option<u32>, String>,
+    /// Whether its program can be ended.
+    ends: bool,
     cleared: AtomicBool,
 }
 
@@ -1399,6 +1401,10 @@ impl HolderDial for Left {
 
     fn orphan(&self) -> BoxFuture<'_, Result<Option<u32>, String>> {
         Box::pin(std::future::ready(self.program.clone()))
+    }
+
+    fn end_later(&self) -> BoxFuture<'_, bool> {
+        Box::pin(std::future::ready(self.ends))
     }
 
     fn clear(&self) -> BoxFuture<'_, ()> {
@@ -1478,34 +1484,53 @@ fn the_wish_to_end_a_session_is_noted_while_its_holder_is_silent() {
 
 /// The next start of the app tells then.
 #[test]
-fn what_is_left_stays_while_nobody_can_tell_whether_its_program_runs() {
+fn what_is_left_stays_while_its_program_may_run_and_nobody_was_told() {
     let home = Home::new();
     let app = App::start(&home);
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    for (program, kept) in [(Ok(None), false), (Err("no answer".to_owned()), true)] {
+    let unsure = || Err("no answer".to_owned());
+    for (program, closed, ends, kept) in [
+        (Ok(None), false, false, false),
+        (Ok(Some(7)), false, false, false),
+        (unsure(), false, false, true),
+        // The user closed its tab.
+        (Ok(None), true, false, false),
+        (Ok(Some(7)), true, false, true),
+        (unsure(), true, false, true),
+        // Whoever ended the program has cleared up.
+        (Ok(Some(7)), true, true, true),
+    ] {
+        let what = format!("{program:?}, closed: {closed}, ends: {ends}");
         let (id, view) = app.open("echo up; read a");
         view.wait("up");
         let there = Breaking::new(&home, id, usize::MAX);
         let dial = Arc::new(Left {
             there: Arc::clone(&there),
             program,
+            ends,
             cleared: AtomicBool::new(false),
         });
         runtime.block_on(async {
             let mut held = attach(dial.clone(), session_of(id)).await.unwrap();
             let input = held.stream.input.clone();
             there.cut.store(true, Ordering::Relaxed);
-            let _ = input.send(TerminalInput::Data(b"x".to_vec())).await;
-            loop {
-                let event = tokio::time::timeout(SOON, held.stream.events.recv()).await;
-                if matches!(event.unwrap(), Some(TerminalEvent::Lost) | None) {
-                    break;
-                }
+            if closed {
+                held.stream.terminator.terminate();
             }
+            let _ = input.send(TerminalInput::Data(b"x".to_vec())).await;
+            let last = loop {
+                let event = tokio::time::timeout(SOON, held.stream.events.recv()).await;
+                match event.unwrap() {
+                    Some(event @ (TerminalEvent::Lost | TerminalEvent::Closed)) => break event,
+                    Some(_) => {}
+                    None => panic!("{what}: nothing told the end"),
+                }
+            };
+            assert_eq!(matches!(last, TerminalEvent::Closed), closed, "{what}");
             drop(held);
             tokio::time::sleep(Duration::from_millis(500)).await;
         });
-        assert_eq!(dial.cleared.load(Ordering::Relaxed), !kept);
+        assert_eq!(dial.cleared.load(Ordering::Relaxed), !kept, "{what}");
     }
 }
 

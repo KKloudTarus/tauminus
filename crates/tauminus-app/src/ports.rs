@@ -1193,6 +1193,23 @@ pub enum KeptState {
     Unreachable,
 }
 
+impl KeptState {
+    /// The program that goes on although its holder is gone, from the state of
+    /// a session that a list told, or `None` for one it does not know.
+    ///
+    /// # Errors
+    /// The reason, when such a program may run and nobody can tell which it is.
+    pub fn orphan(state: Option<Self>) -> Result<Option<u32>, String> {
+        match state {
+            Some(Self::Orphaned { pid: None }) => {
+                Err("nobody can tell which process its program is".into())
+            }
+            Some(Self::Orphaned { pid }) => Ok(pid),
+            _ => Ok(None),
+        }
+    }
+}
+
 /// Finds the shells [`PtyLauncher::launch_kept`] started. Every call blocks.
 pub trait KeptShells: Send + Sync + 'static {
     /// # Errors

@@ -955,6 +955,63 @@ impl Place {
     }
 }
 
+fn forget(folder: &Path, session: &str) -> bool {
+    let out = Command::new(GUARD)
+        .args(["hold-forget", session, "--folder"])
+        .arg(folder)
+        .output()
+        .unwrap();
+    out.status.success()
+}
+
+/// Ends these where a test fails: they ignore what ends a session politely.
+struct Stubborn(Vec<u32>);
+
+impl Drop for Stubborn {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            for &pid in self.0.iter().filter(|&&pid| alive(pid)) {
+                signal(pid, nix::sys::signal::Signal::SIGKILL);
+            }
+        }
+    }
+}
+
+/// The holder has to be killed. Meanwhile its session is forgotten, as soon as
+/// that goes, or its record gets unreadable.
+#[test]
+fn a_program_that_goes_on_is_never_a_success() {
+    let stubborn = "trap '' HUP TERM; echo up; while :; do sleep 0.2; done 2>/dev/null";
+    let start = |place: &Place| {
+        let held = place.start(&place.sh(stubborn)).unwrap();
+        let (mut client, attached) = held.attach();
+        client.until("up");
+        signal(held.pid, nix::sys::signal::Signal::SIGSTOP);
+        let both = Stubborn(vec![held.pid, attached.pid]);
+        (held, client, both)
+    };
+    let place = Place::new();
+    let (held, _client, both) = start(&place);
+    let (folder, session) = (place.folder(), held.session.to_string());
+    let forgets = std::thread::spawn(move || {
+        eventually("the holder's end", || {
+            forget(&folder, &session).then_some(())
+        });
+    });
+    assert!(place.stop(&held));
+    assert!(!both.0.iter().any(|&pid| alive(pid)));
+    forgets.join().unwrap();
+    assert_eq!(place.state(&held), None);
+    assert_eq!(place.files(), Vec::<String>::new());
+
+    let (held, _client, both) = start(&place);
+    let record = place.folder().join(format!("{}.json", held.session));
+    std::fs::write(record, "{").unwrap();
+    assert!(!place.stop(&held));
+    assert!(!alive(both.0[0]) && alive(both.0[1]));
+    signal(both.0[1], nix::sys::signal::Signal::SIGKILL);
+}
+
 #[test]
 fn whatever_is_left_of_a_session_can_be_stopped() {
     let stubborn = "trap '' HUP TERM; echo up; while :; do sleep 0.2; done 2>/dev/null";
@@ -1179,12 +1236,7 @@ fn a_session_starts_once() {
     let runs = std::fs::read_to_string(place.root.join("runs")).unwrap();
     assert_eq!(runs, "run\n");
     // The app takes note, and the name is free.
-    let forget = Command::new(GUARD)
-        .args(["hold-forget", &held.session.to_string(), "--folder"])
-        .arg(place.folder())
-        .status()
-        .unwrap();
-    assert!(forget.success());
+    assert!(forget(&place.folder(), &held.session.to_string()));
     assert_eq!(place.files(), Vec::<String>::new());
 }
 

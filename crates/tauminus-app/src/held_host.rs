@@ -312,10 +312,7 @@ impl HolderDial for HostDial {
     fn orphan(&self) -> BoxFuture<'_, Result<Option<u32>, String>> {
         Box::pin(async move {
             let there = self.holders.listed().await?;
-            Ok(match there.find(self.id).map(|one| one.session.state) {
-                Some(KeptState::Orphaned { pid }) => pid,
-                _ => None,
-            })
+            KeptState::orphan(there.find(self.id).map(|one| one.session.state))
         })
     }
 }
@@ -461,6 +458,23 @@ impl Listing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_nobody_can_name_is_not_taken_for_none() {
+        let id = "00000000000000000000000000000001";
+        let orphan = |state: &str, pid: &str| {
+            let record = format!(
+                r#"{{"holder":7,"started":1,"boot":"b","version":"0.0.7","full_access":false{pid}}}"#
+            );
+            let line = format!(r#"{{"id":"{id}","state":"{state}","record":{record}}}"#);
+            let one = listed(&line).find(id.parse().unwrap()).unwrap();
+            KeptState::orphan(Some(one.session.state))
+        };
+        assert_eq!(orphan("orphaned", r#","pid":42"#), Ok(Some(42)));
+        assert!(orphan("orphaned", "").is_err());
+        assert_eq!(orphan("lost", r#","pid":42"#), Ok(None));
+        assert_eq!(KeptState::orphan(None), Ok(None));
+    }
 
     #[tokio::test]
     async fn long_lists_need_a_marker_and_bounded_lines() {

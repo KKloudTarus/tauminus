@@ -415,15 +415,15 @@ impl Ends {
             tokio::time::sleep(Duration::from_secs(1)).await;
             left = dial.orphan().await.or(left);
         }
-        // What is left of it stays then, and the next start of the app tells.
-        let unsure = left.is_err();
-        let orphan = left.ok().flatten();
-        if (unsure || orphan.is_some()) && self.ended() && dial.end_later().await {
+        let ended = self.ended();
+        let goes_on = !matches!(left, Ok(None));
+        if goes_on && ended && dial.end_later().await {
             waiting.push_back(TerminalEvent::Closed);
             self.flush(&mut waiting).await;
             return;
         }
-        if let Some(pid) = orphan.filter(|_| !self.ended()) {
+        let orphan = left.ok().flatten().filter(|_| !ended);
+        if let Some(pid) = orphan {
             let words = format!("\x1b[0m\r\n{}\r\n", orphan_words(Some(pid)));
             waiting.extend(
                 [
@@ -434,13 +434,20 @@ impl Ends {
                 .map(TerminalEvent::Repaint),
             );
         }
-        waiting.push_back(if self.ended() {
+        waiting.push_back(if ended {
             TerminalEvent::Closed
         } else {
             TerminalEvent::Lost
         });
         let told = self.flush(&mut waiting).await;
-        if gone && !unsure && (told || self.ended()) {
+        // What is left of a program that may go on stays until the user was
+        // told of it. If not here, the next start of the app tells.
+        let known = if goes_on {
+            told && orphan.is_some()
+        } else {
+            told || self.ended()
+        };
+        if gone && known {
             // If the app dies before that, its next start tells.
             self.events.closed().await;
             dial.clear().await;

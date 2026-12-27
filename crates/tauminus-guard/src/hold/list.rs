@@ -4,7 +4,9 @@
 //! What the folder of holders says: which sessions live, which ended, and
 //! which were lost. Reading it is also when files of dead holders go.
 
+use std::cell::RefCell;
 use std::io::{self, Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -160,7 +162,7 @@ fn entry(files: &Files, id: HeldId, boot: &str, until: Instant) -> Option<Entry>
             files.remove(lock, true);
         }
     }
-    let record = match known {
+    let mut record = match known {
         // Its program never ran.
         Known::Nothing => return None,
         Known::Broken => return Some(made(State::Lost, None)),
@@ -174,7 +176,9 @@ fn entry(files: &Files, id: HeldId, boot: &str, until: Instant) -> Option<Entry>
     }
     let state = if record.exit.is_some() {
         State::Ended
-    } else if orphaned(&record, boot) {
+    } else if let Some(program) = left_program(&record, boot) {
+        // Someone may end the process that is named here.
+        record.pid = record.pid.filter(|_| program.started.is_some());
         State::Orphaned
     } else {
         State::Lost
@@ -196,11 +200,60 @@ fn holds(record: &Record, boot: &str) -> bool {
     place::same_boot(&record.boot, boot) && runs(record)
 }
 
-/// Whether a process has the number and the start of the one that wrote the
-/// record. After a restart of the machine it may be another one.
+/// A process, and when the system says it started: a number is used again.
+#[derive(Debug, Clone, Copy)]
+struct Process {
+    pid: Pid,
+    /// `None` when nobody could tell.
+    started: Option<u64>,
+}
+
+impl Process {
+    /// The one that has the number now, unless it is known to be another than
+    /// the one whose start was noted.
+    fn noted(number: u32, start: Option<u64>) -> Option<Self> {
+        let (pid, start) = (Pid::from_raw(i32::try_from(number).ok()?), start?);
+        if pid.as_raw() <= 1 || !alive(pid) {
+            return None;
+        }
+        let started = sys::started(number);
+        started
+            .is_none_or(|started| sys::is_noted(started, start))
+            .then_some(Self { pid, started })
+    }
+
+    /// The one that listens for a session.
+    fn listener(files: &Files) -> Option<Self> {
+        let mut stream = place::dial(&files.socket()).ok()?;
+        let pid = peer(&stream)?;
+        let started = sys::started(pid.as_raw().unsigned_abs());
+        // It says nothing before it is asked. If it hung up, it may have ended
+        // before its start was looked for.
+        let waits = stream.read(&mut [0]);
+        let there = waits.is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock);
+        let started = started.filter(|_| there);
+        Some(Self { pid, started })
+    }
+
+    /// Whether it wrote the record.
+    fn wrote(&self, record: &Record, boot: &str) -> bool {
+        let starts = self.started.zip(record.holder_start);
+        u32::try_from(self.pid.as_raw()) == Ok(record.holder)
+            && place::same_boot(&record.boot, boot)
+            && starts.is_none_or(|(started, noted)| sys::is_noted(started, noted))
+    }
+}
+
+/// Who listens at the other end.
+fn peer(stream: &UnixStream) -> Option<Pid> {
+    let pid = sys::peer_pid(stream).ok()?;
+    (pid > 1).then(|| Pid::from_raw(pid))
+}
+
+/// Whether a process has the number of the one that wrote the record, unless it
+/// is known to be another. After a restart of the machine it may be one.
 fn runs(record: &Record) -> bool {
-    i32::try_from(record.holder).is_ok_and(|pid| alive(Pid::from_raw(pid)))
-        && sys::is_same(record.holder, record.holder_start)
+    Process::noted(record.holder, record.holder_start).is_some()
 }
 
 /// The same for one that seems to have let go of its lock: it may be ending.
@@ -208,20 +261,13 @@ fn stays(record: &Record, boot: &str) -> bool {
     !within(GOING, || Ok(!holds(record, boot))).unwrap_or(false)
 }
 
-/// Whether the program of a dead holder ignored the end of its terminal.
-fn orphaned(record: &Record, boot: &str) -> bool {
-    left_program(record, boot).is_some()
-}
-
-/// That program, if it runs. It leads a session of its own.
-fn left_program(record: &Record, boot: &str) -> Option<Pid> {
-    let number = record.pid?;
-    let pid = Pid::from_raw(i32::try_from(number).ok()?);
-    let there = pid.as_raw() > 1
-        && place::same_boot(&record.boot, boot)
-        && leads(pid)
-        && sys::is_same(number, record.pid_start);
-    there.then_some(pid)
+/// The program of a dead holder, if it ignored the end of its terminal and
+/// still runs. It leads a session of its own.
+fn left_program(record: &Record, boot: &str) -> Option<Process> {
+    let number = record.pid.filter(|_| record.exit.is_none())?;
+    let there = place::same_boot(&record.boot, boot);
+    let program = there.then(|| Process::noted(number, record.pid_start))??;
+    leads(program.pid).then_some(program)
 }
 
 /// Whether it runs and leads a session.
@@ -370,63 +416,93 @@ pub(crate) fn drop_record(folder: &Path, id: HeldId) -> io::Result<()> {
 /// both are gone.
 pub(crate) fn stop(folder: &Path, id: HeldId) -> io::Result<()> {
     check(folder)?;
-    let files = Files::new(folder, id);
+    let boot = place::boot();
+    match end_holder(&Files::new(folder, id), &boot)? {
+        Some(record) => end_left(|| left_program(&record, &boot)),
+        None => Ok(()),
+    }
+}
+
+/// Ends the holder of a session. Returns the last that it wrote down, which may
+/// be forgotten by now, and the session's name taken by another holder.
+fn end_holder(files: &Files, boot: &str) -> io::Result<Option<Record>> {
     let none = || io::Error::new(io::ErrorKind::NotFound, "no holder runs");
+    let unreadable = || io::Error::new(io::ErrorKind::InvalidData, "its record is unreadable");
     let record = files.known().record();
     // A holder has no record before its program runs, and the program can
     // write to this folder: the socket knows better.
-    let listener = place::dial(&files.socket())
-        .and_then(|stream| sys::peer_pid(&stream))
-        .ok();
-    // Someone else may have the lock for a moment, and the holder's number.
     let recorded = || {
         let record = record.as_ref()?;
-        let same = place::same_boot(&record.boot, &place::boot())
-            && sys::is_same(record.holder, record.holder_start);
-        same.then(|| i32::try_from(record.holder).ok())?
+        place::same_boot(&record.boot, boot)
+            .then(|| Process::noted(record.holder, record.holder_start))?
     };
-    let holder = listener.or_else(recorded).filter(|&pid| pid > 1);
+    let holder = Process::listener(files).or_else(recorded);
     let held = || -> io::Result<bool> { Ok(files.lock().exists() && files.try_lock()?.is_none()) };
-    // Its lock file may have been removed, and made again by someone else.
-    if !held()? && !holder.is_some_and(|pid| alive(Pid::from_raw(pid))) {
-        let left = record
-            .as_ref()
-            .is_some_and(|record| record.exit.is_none() && orphaned(record, &place::boot()));
-        return if left { end_left(&files) } else { Err(none()) };
+    // Its lock file may have been removed, and made again by someone else. A
+    // list that looks has the lock for a moment.
+    let there = holder.is_some_and(|holder| alive(holder.pid));
+    if !there && within(MOMENT, || Ok(!held()?))? {
+        let left = record.filter(|record| left_program(record, boot).is_some());
+        return left.map(Some).ok_or_else(none);
     }
-    let holder = holder
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "its record is unreadable"))?;
-    let started = || sys::started(holder.unsigned_abs());
-    if !end(Pid::from_raw(holder), started, held, Duration::from_secs(5))? {
+    let holder = holder.ok_or_else(unreadable)?;
+    let last = RefCell::new(record.filter(|record| holder.wrote(record, boot)));
+    // Its program may start meanwhile.
+    let look = || {
+        let record = files.known().record();
+        if let Some(record) = record.filter(|record| holder.wrote(record, boot)) {
+            last.replace(Some(record));
+        }
+    };
+    let ended = end(
+        holder,
+        || sys::started(holder.pid.as_raw().unsigned_abs()),
+        || {
+            look();
+            held()
+        },
+        || place::dial(&files.socket()).is_ok_and(|stream| peer(&stream) == Some(holder.pid)),
+        Duration::from_secs(5),
+    )?;
+    if !ended {
         return Err(io::Error::new(io::ErrorKind::TimedOut, "it did not end"));
     }
-    end_left(&files)
+    look();
+    let last = last.into_inner();
+    // One that never started its program has none.
+    if last.is_none() && files.known() == Known::Broken {
+        return Err(unreadable());
+    }
+    Ok(last)
 }
 
 /// Asks a holder to end and kills one that did not after `time`. Returns
 /// whether it is gone. Another process can get its number as soon as it is, so
-/// that one's start is compared: `started` says it, and `held` whether someone
-/// has the holder's lock.
+/// the start is compared before each signal: `started` says the one of the
+/// process that has the number now. Where nobody can tell, `listens` says
+/// whether that process answers for the session. `held` says whether someone
+/// has the lock, who need not be the holder.
 fn end(
-    pid: Pid,
+    holder: Process,
     started: impl Fn() -> Option<u64>,
     held: impl Fn() -> io::Result<bool>,
+    listens: impl Fn() -> bool,
     time: Duration,
 ) -> io::Result<bool> {
-    let first = started();
-    let same = || Some(first? == started()?);
+    let pid = holder.pid;
+    let same = || Some(holder.started? == started()?);
     // With the lock taken it is most likely there, and the start is asked only
-    // before the kill.
-    let gone = || -> io::Result<bool> { Ok(!held()? && (!alive(pid) || same() == Some(false))) };
+    // before a signal.
+    let gone = || -> io::Result<bool> {
+        let held = held()?;
+        Ok(!alive(pid) || (!held && same() == Some(false)))
+    };
     for signal in [Signal::SIGTERM, Signal::SIGKILL] {
-        if signal == Signal::SIGKILL {
-            match same() {
-                Some(true) => {}
-                Some(false) => return Ok(true),
-                // Nobody can tell: only while it has the lock is it the holder.
-                None if held()? => {}
-                None => return Ok(!alive(pid)),
-            }
+        match same() {
+            Some(true) => {}
+            Some(false) => return Ok(true),
+            None if listens() => {}
+            None => return Ok(!alive(pid)),
         }
         match nix::sys::signal::kill(pid, signal) {
             Ok(()) | Err(nix::Error::ESRCH) => {}
@@ -439,30 +515,29 @@ fn end(
     Ok(false)
 }
 
-/// Ends what the program of a dead holder left running.
-fn end_left(files: &Files) -> io::Result<()> {
-    // Written since, when its program started meanwhile.
-    let Some(record) = files.known().record() else {
+/// Ends what the program of a dead holder left running: `left` says which
+/// process that is now, if any.
+fn end_left(left: impl Fn() -> Option<Process>) -> io::Result<()> {
+    let Some(Process { pid, .. }) = left() else {
         return Ok(());
     };
-    let boot = place::boot();
-    let left = || {
-        let runs = record.exit.is_none();
-        runs.then(|| left_program(&record, &boot)).flatten()
-    };
-    let Some(pid) = left() else { return Ok(()) };
     let over = || Ok(!leads(pid));
     if within(Duration::from_secs(1), over)? {
         return Ok(());
     }
     // Another process may have the number by now.
-    if left() != Some(pid) {
+    let Some(program) = left() else {
+        return Ok(());
+    };
+    // Not where nobody can tell.
+    if program.started.is_some() {
+        let _ = nix::sys::signal::killpg(pid, Signal::SIGKILL);
+    }
+    if within(Duration::from_secs(1), over)? || left().is_none() {
         return Ok(());
     }
-    let _ = nix::sys::signal::killpg(pid, Signal::SIGKILL);
-    within(Duration::from_secs(1), over)?
-        .then_some(())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "its program did not end"))
+    let reason = "its program did not end";
+    Err(io::Error::new(io::ErrorKind::TimedOut, reason))
 }
 
 /// Whether `done` became true in `time`.
@@ -516,7 +591,10 @@ fn pump(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::os::unix::net::UnixListener;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
     use crate::testdir::TestDir;
@@ -590,7 +668,7 @@ mod tests {
     #[test]
     fn a_session_without_a_lock_file_does_not_come_back_from_a_list() {
         // Each time a little later, so some of them meet the list as it writes.
-        let turn = std::cell::Cell::new(0);
+        let turn = Cell::new(0);
         let later = |files: &Files| {
             turn.set(turn.get() + 1);
             for _ in 0..turn.get() {
@@ -737,10 +815,7 @@ mod tests {
             sys::create_private_dir(&folder).unwrap();
             let id = HeldId::from_bytes([1; 16]);
             let files = dead(&folder, id);
-            let mut holder = std::process::Command::new("/bin/sleep")
-                .arg("100")
-                .spawn()
-                .unwrap();
+            let holder = sleeps();
             let mut record = files.known().record().unwrap();
             record.holder = holder.id();
             record.holder_start = sys::noted_start(holder.id());
@@ -748,10 +823,7 @@ mod tests {
             if !lock {
                 std::fs::remove_file(files.lock()).unwrap();
             }
-            std::thread::scope(|scope| {
-                scope.spawn(|| holder.wait().unwrap());
-                stop(&folder, id).unwrap();
-            });
+            beside(holder, || stop(&folder, id)).unwrap();
             assert_eq!(
                 stop(&folder, id).unwrap_err().kind(),
                 io::ErrorKind::NotFound
@@ -759,56 +831,271 @@ mod tests {
         }
     }
 
+    fn sleeps() -> Child {
+        Command::new("/bin/sleep").arg("100").spawn().unwrap()
+    }
+
+    /// Does `work` while someone waits for the child, as its parent has to: one
+    /// that ended still has its number until then. Leaves none behind.
+    fn beside<T>(mut child: Child, work: impl FnOnce() -> T) -> T {
+        struct Over<'a>(&'a AtomicBool);
+        impl Drop for Over<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let over = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let ended = || Ok(over.load(Ordering::Relaxed) || child.try_wait()?.is_some());
+                let _ = within(LONG, ended);
+                let _ = child.kill();
+                let _ = child.wait();
+            });
+            let _over = Over(&over);
+            work()
+        })
+    }
+
     /// Another process can have the holder's number before the stop looks
-    /// again. Only what is known to be the holder is killed.
+    /// again. Only what is known to be the holder gets a signal.
     #[test]
-    fn a_stop_kills_only_the_process_it_asked_to_end() {
+    fn a_stop_signals_only_the_process_it_found() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Has {
+            Nothing,
+            Lock,
+            /// Another holder has taken the name of the session.
+            Successor,
+            Socket,
+        }
         type Starts = fn(u32) -> Option<u64>;
+        // It was found with the start 100.
         let same: Starts = |_| Some(100);
-        let another: Starts = |n| Some(if n == 0 { 100 } else { 200 });
+        let another: Starts = |_| Some(200);
+        let later: Starts = |n| Some(if n == 0 { 100 } else { 200 });
         let unknown: Starts = |_| None;
-        let case = |starts: Starts, locked: bool, gone: bool, killed: bool| {
-            let mut child = std::process::Command::new("/bin/sh")
-                .args(["-c", "trap '' TERM; echo; while :; do sleep 0.1; done"])
-                .stdout(std::process::Stdio::piped())
+        let case = |starts: Starts, has: Has, gone: bool, signals: &str| {
+            let what = format!("{:?}, {has:?}", [starts(0), starts(1)]);
+            let mut child = Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "trap 'echo TERM' TERM; echo; while :; do sleep 0.1; done",
+                ])
+                .stdout(Stdio::piped())
                 .spawn()
                 .unwrap();
-            // It ignores the first signal from here on.
-            let mut ready = [0];
-            child.stdout.take().unwrap().read_exact(&mut ready).unwrap();
+            // It only notes the first signal from here on.
+            let mut said = child.stdout.take().unwrap();
+            said.read_exact(&mut [0]).unwrap();
             let pid = Pid::from_raw(i32::try_from(child.id()).unwrap());
-            let asked = std::cell::Cell::new(0);
+            let holder = Process {
+                pid,
+                started: Some(100),
+            };
+            let asked = Cell::new(0);
             let started = || starts(asked.replace(asked.get() + 1));
-            let looks = std::cell::Cell::new(0);
+            let looks = Cell::new(0);
             let held = || {
                 looks.set(looks.get() + 1);
-                Ok(locked && alive(pid))
+                Ok(has == Has::Successor || (has == Has::Lock && alive(pid)))
             };
-            std::thread::scope(|scope| {
-                scope.spawn(|| child.wait().unwrap());
-                let ended = end(pid, started, held, Duration::from_secs(2)).unwrap();
+            let listens = || has == Has::Socket && alive(pid);
+            let (ended, left) = beside(child, || {
+                let ended = end(holder, started, held, listens, Duration::from_secs(2));
                 let left = alive(pid);
                 if left {
-                    nix::sys::signal::kill(pid, Signal::SIGKILL).unwrap();
+                    // Time to note a signal.
+                    pause(500);
                 }
-                assert_eq!((ended, left), (gone, !killed), "{:?}, {locked}", starts(1));
-                if ended && left && !locked {
-                    assert_eq!(looks.get(), 1, "another process ends the wait at once");
-                }
+                (ended.unwrap(), left)
             });
+            let mut got = String::new();
+            said.read_to_string(&mut got).unwrap();
+            let got = got.replace('\n', " ") + if left { "" } else { "KILL" };
+            assert_eq!((ended, got.trim_end()), (gone, signals), "{what}");
+            if gone && left && has == Has::Nothing {
+                let most = usize::from(signals == "TERM");
+                assert_eq!(looks.get(), most, "{what}: the wait ends at once");
+            }
         };
         std::thread::scope(|scope| {
-            for (starts, locked, gone, killed) in [
-                (same, false, true, true),
-                (same, true, true, true),
-                (another, false, true, false),
-                (another, true, true, false),
-                (unknown, false, false, false),
-                (unknown, true, true, true),
+            for (starts, has, gone, signals) in [
+                (same, Has::Nothing, true, "TERM KILL"),
+                (same, Has::Lock, true, "TERM KILL"),
+                (same, Has::Successor, true, "TERM KILL"),
+                (another, Has::Nothing, true, ""),
+                (another, Has::Lock, true, ""),
+                (later, Has::Nothing, true, "TERM"),
+                (later, Has::Lock, true, "TERM"),
+                (unknown, Has::Nothing, false, ""),
+                (unknown, Has::Lock, false, ""),
+                (unknown, Has::Socket, true, "TERM KILL"),
             ] {
-                scope.spawn(move || case(starts, locked, gone, killed));
+                scope.spawn(move || case(starts, has, gone, signals));
             }
         });
+    }
+
+    fn pause(ms: u64) {
+        #[expect(clippy::disallowed_methods, reason = "no async runtime in the helper")]
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+
+    /// Nobody can tell when a process started, so it may be the one that was
+    /// noted: its files stay, and it gets no signal.
+    #[test]
+    fn a_process_whose_start_nobody_can_tell_is_left_alone() {
+        let dir = TestDir::new();
+        let folder = dir.path().join("hold");
+        sys::create_private_dir(&folder).unwrap();
+        let (files, listener) = stopped(&folder, HeldId::from_bytes([1; 16]));
+        drop(listener);
+        sys::tests::BLIND.set(true);
+        assert_unreachable(&files, "connections are refused");
+        let refused = forget(&files).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::ResourceBusy);
+        assert!(files.known().record().is_some());
+
+        // Its number may be another's by now, whoever has the lock.
+        let id = HeldId::from_bytes([2; 16]);
+        let files = dead(&folder, id);
+        let (holder, program) = (sleeps(), Leader::new());
+        let noted = |record: Record| {
+            files.note_record(&record).unwrap();
+            stop(&folder, id).unwrap_err().kind()
+        };
+        let mut record = Record::of_this_process();
+        (record.holder, record.holder_start) = (holder.id(), Some(1));
+        beside(holder, || {
+            let lock = files.try_lock().unwrap();
+            assert_eq!(noted(record.clone()), io::ErrorKind::TimedOut);
+            drop(lock);
+            assert_eq!(noted(record.clone()), io::ErrorKind::TimedOut);
+            let pid = i32::try_from(record.holder).unwrap();
+            assert!(alive(Pid::from_raw(pid)));
+        });
+
+        // So with a program. The list does not say which process it may be.
+        (record.pid, record.pid_start) = (Some(program.id()), Some(1));
+        assert_eq!(noted(record), io::ErrorKind::TimedOut);
+        assert!(leads(program.0));
+        let id = id.to_string();
+        let (listed, _) = entries(&folder).unwrap();
+        let listed = listed.into_iter().find(|entry| entry.id == id).unwrap();
+        assert_eq!(listed.state, State::Orphaned);
+        assert_eq!(listed.record.unwrap().pid, None);
+        sys::tests::BLIND.set(false);
+    }
+
+    /// A script that leads a session, as the program of a holder does, and
+    /// ignores the end of its terminal and a polite stop.
+    struct Leader(Pid);
+
+    impl Leader {
+        fn new() -> Self {
+            use nix::spawn::{PosixSpawnAttr, PosixSpawnFileActions, PosixSpawnFlags, posix_spawn};
+            // POSIX_SPAWN_SETSID, which `libc` has only for Linux.
+            let session = if cfg!(target_os = "linux") {
+                0x80
+            } else {
+                0x400
+            };
+            let mut attributes = PosixSpawnAttr::init().unwrap();
+            let flags = PosixSpawnFlags::from_bits_retain(session);
+            attributes.set_flags(flags).unwrap();
+            let args = [
+                c"/bin/sh",
+                c"-c",
+                c"trap '' HUP TERM; while :; do sleep 0.1; done",
+            ];
+            let env = [c"PATH=/bin:/usr/bin"];
+            let actions = PosixSpawnFileActions::init().unwrap();
+            let pid = posix_spawn(args[0], &actions, &attributes, &args, &env).unwrap();
+            let leader = Self(pid);
+            assert!(within(LONG, || Ok(leads(pid))).unwrap());
+            leader
+        }
+
+        fn id(&self) -> u32 {
+            self.0.as_raw().unsigned_abs()
+        }
+    }
+
+    impl Drop for Leader {
+        fn drop(&mut self) {
+            // Nobody else collects it, so the number is still its own.
+            let _ = nix::sys::signal::killpg(self.0, Signal::SIGKILL);
+            let _ = nix::sys::wait::waitpid(self.0, None);
+        }
+    }
+
+    /// As its holder ends, the session is forgotten, or its name is taken by
+    /// another holder, or this one notes the program it has just started.
+    #[test]
+    fn a_stop_ends_the_program_of_the_holder_it_ended_and_no_other() {
+        for (then, taken, started) in [
+            ("rm $0.json", false, true),
+            ("mv -f $1.json $0.json", true, true),
+            ("mv -f own.json $0.json", true, false),
+        ] {
+            let dir = TestDir::new();
+            let folder = dir.path().join("hold");
+            sys::create_private_dir(&folder).unwrap();
+            let (id, next) = (HeldId::from_bytes([1; 16]), HeldId::from_bytes([2; 16]));
+            let files = dead(&folder, id);
+            let (program, another) = (Leader::new(), Leader::new());
+            let of = |holder: u32, program: &Leader| {
+                let mut record = Record::of_this_process();
+                (record.holder, record.holder_start) = (holder, sys::noted_start(holder));
+                record.pid = Some(program.id());
+                record.pid_start = sys::noted_start(program.id());
+                record
+            };
+            let next_record = of(std::process::id(), &another);
+            Files::new(&folder, next).note_record(&next_record).unwrap();
+            let script = format!("trap '{then}; exit' TERM; echo; while :; do sleep 0.1; done");
+            let mut holder = Command::new("/bin/sh")
+                .args(["-c", &script, &id.to_string(), &next.to_string()])
+                .current_dir(&folder)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut said = holder.stdout.take().unwrap();
+            said.read_exact(&mut [0]).unwrap();
+            let mut record = of(holder.id(), &program);
+            files.note_record(&record).unwrap();
+            std::fs::rename(folder.join(format!("{id}.json")), folder.join("own.json")).unwrap();
+            if !started {
+                (record.pid, record.pid_start) = (None, None);
+            }
+            files.note_record(&record).unwrap();
+            beside(holder, || stop(&folder, id)).unwrap();
+            let left = [&program, &another].map(|one| leads(one.0));
+            assert_eq!(left, [false, true], "{then}");
+            assert_eq!(files.known().record().is_some(), taken, "{then}");
+        }
+    }
+
+    #[test]
+    fn a_stop_succeeds_only_when_the_program_is_gone() {
+        let program = Leader::new();
+        let known = |started| {
+            Some(Process {
+                pid: program.0,
+                started,
+            })
+        };
+        // Another process has its number when the stop looks again.
+        let asked = Cell::new(false);
+        let replaced = || known(Some(1)).filter(|_| !asked.replace(true));
+        assert!(end_left(|| None).is_ok());
+        assert!(end_left(replaced).is_ok());
+        let refused = end_left(|| known(None)).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::TimedOut);
+        assert!(leads(program.0), "it was not known to be the program");
+        assert!(end_left(|| known(Some(1))).is_ok());
+        assert!(!leads(program.0));
     }
 
     /// A holder without its lock file ends while a list waits for that.
@@ -819,10 +1106,7 @@ mod tests {
             let folder = dir.path().join("hold");
             sys::create_private_dir(&folder).unwrap();
             let files = dead(&folder, HeldId::from_bytes([1; 16]));
-            let mut holder = std::process::Command::new("/bin/sleep")
-                .arg("100")
-                .spawn()
-                .unwrap();
+            let mut holder = Command::new("/bin/sleep").arg("100").spawn().unwrap();
             let mut record = files.known().record().unwrap();
             record.holder = holder.id();
             record.holder_start = sys::noted_start(holder.id());
