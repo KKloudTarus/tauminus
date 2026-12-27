@@ -60,14 +60,17 @@
 //! read issued at least [`MIN_APART_MS`] after the first was applied (a
 //! confirming read [`CONFIRM_MS`] after the first sample, when the window
 //! has none), and the run has interactive evidence of its own: a fresh
-//! mode edge after the evidence that opened the window, or, on attach, the
-//! PTY's trusted mode state. That evidence ends at a prompt return, at an
-//! idle read that follows a read of a process (a shell without marks), or
-//! when a window closes with no command waiting. A submit or a window
-//! restart discards nothing. A new identity, at its first sample, keeps
-//! only evidence that came after the latest submit or command start, also
-//! within one millisecond; an Enter after that sample changes nothing. A
-//! read only clears evidence that came before it was issued. Modes the shell
+//! mode edge after the evidence that opened the window, or, on attach,
+//! the PTY's trusted mode state. A status record that names the product
+//! read is such evidence too, and its arrival starts a check, so no mode
+//! need change first (see Status reports); the two reads are needed all
+//! the same. Mode evidence ends at a prompt return, at an idle read that
+//! follows a read of a process (a shell without marks), or when a window
+//! closes with no command waiting. A submit or a window restart discards
+//! nothing. A new identity, at its first sample, keeps only evidence that
+//! came after the latest submit or command start, also within one
+//! millisecond; an Enter after that sample changes nothing. A read only
+//! clears evidence that came before it was issued. Modes the shell
 //! inherited count for nothing.
 //!
 //! Without marks some sequences look alike, and the tracker then binds
