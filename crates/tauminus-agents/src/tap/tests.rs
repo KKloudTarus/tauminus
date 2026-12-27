@@ -743,6 +743,31 @@ fn fill(tap: &Arc<dyn OutputTap>) {
     }
 }
 
+/// Reports of output the full queue dropped, one batch each, lose what one
+/// batch would: past eight changes only a gap and the latest come.
+#[tokio::test(start_paused = true)]
+async fn reports_the_full_queue_holds_back_keep_the_bound_of_one_batch() {
+    let states = ["working", "idle"];
+    for (count, lost) in [(8, false), (9, true), (40, true)] {
+        let screens = screens();
+        let (tap, mut receiver) = watch(&screens, &HostRef::Local, "demo");
+        settle().await;
+        fill(&tap);
+        for n in 0..count {
+            let report = format!("\x1b]7501;app=demo:state={}\x07", states[n % 2]);
+            tap.output(report.as_bytes());
+        }
+        settle().await;
+        let mut expected = vec!["gap".to_owned()];
+        let shown = |n: usize| format!("osc:{}", ["Working", "Idle"][n % 2]);
+        expected.extend((0..count.min(MAX_CHANGES)).map(shown));
+        if lost {
+            expected.extend(["lost".to_owned(), shown(count - 1)]);
+        }
+        assert_eq!(drain(&mut receiver), expected, "{count} reports");
+    }
+}
+
 /// Claude Code's permission prompt, lost to a full queue, is not answered by
 /// the `working` it reports next: sending stays refused, as when the prompt
 /// was seen.
