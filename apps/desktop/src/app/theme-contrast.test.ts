@@ -100,6 +100,20 @@ test("each theme's two copies match", () => {
   expect([...dark.keys()].toSorted()).toEqual([...light.keys()].toSorted());
 });
 
+// Keep the specified Done and Idle colours. The light hover tint is just
+// faint enough for Idle to read at 4.5:1 on the rail (0.042 falls short).
+test.each([":root", ".light"])("%s uses the light Done and Idle colors", (selector) => {
+  const vars = block(selector);
+  for (const [name, expected] of [
+    ["done", [15, 118, 110]],
+    ["idle", [31, 122, 58]],
+  ] as const) {
+    const value = vars.get(`--tm-status-${name}`) ?? "";
+    expect(value).toMatch(/^oklch\(/u);
+    expect(parse(value).map(Math.round)).toEqual([...expected, 1]);
+  }
+});
+
 describe.each([".dark", ".light"])("%s", (selector) => {
   const vars = block(selector);
   const color = (name: string): Rgba => {

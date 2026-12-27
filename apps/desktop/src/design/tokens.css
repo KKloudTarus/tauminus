@@ -81,9 +81,9 @@
   --tm-git-ignored: oklch(0.62 0 0);
   --tm-git-new: oklch(0.525 0.13 40);
   --tm-status-attention: oklch(0.52 0.196 24.7);
-  --tm-status-done: oklch(0.508 0.086 186.4);
+  --tm-status-done: oklch(0.510938 0.086055 186.3914);
   --tm-status-working: oklch(0.497 0.105 74.7);
-  --tm-status-idle: oklch(0.505 0.129 148.9);
+  --tm-status-idle: oklch(0.511744 0.128976 148.9314);
   --tm-status-unknown: oklch(0.501 0.022 258.4);
   /* Vendor marks drawn in one color (design/brand.ts): the brand hex. */
   --tm-mark-ubuntu: #e95420;
@@ -92,7 +92,7 @@
   --tm-mark-raspberrypi: #a22846;
   --tm-mark-gitlab: #fc6d26;
   --tm-mark-bitbucket: #0052cc;
-  --tm-hover: oklch(0.25 0.02 250 / 0.055);
+  --tm-hover: oklch(0.25 0.02 250 / 0.041);
   --tm-pressed: oklch(0.25 0.02 250 / 0.1);
   --tm-off: oklch(0.86 0.008 250);
   --tm-focus-border: oklch(0.55 0.13 255);
@@ -467,9 +467,9 @@
   --tm-git-ignored: oklch(0.62 0 0);
   --tm-git-new: oklch(0.525 0.13 40);
   --tm-status-attention: oklch(0.52 0.196 24.7);
-  --tm-status-done: oklch(0.508 0.086 186.4);
+  --tm-status-done: oklch(0.510938 0.086055 186.3914);
   --tm-status-working: oklch(0.497 0.105 74.7);
-  --tm-status-idle: oklch(0.505 0.129 148.9);
+  --tm-status-idle: oklch(0.511744 0.128976 148.9314);
   --tm-status-unknown: oklch(0.501 0.022 258.4);
   /* Vendor marks drawn in one color (design/brand.ts): the brand hex. */
   --tm-mark-ubuntu: #e95420;
@@ -478,7 +478,7 @@
   --tm-mark-raspberrypi: #a22846;
   --tm-mark-gitlab: #fc6d26;
   --tm-mark-bitbucket: #0052cc;
-  --tm-hover: oklch(0.25 0.02 250 / 0.055);
+  --tm-hover: oklch(0.25 0.02 250 / 0.041);
   --tm-pressed: oklch(0.25 0.02 250 / 0.1);
   --tm-off: oklch(0.86 0.008 250);
   --tm-focus-border: oklch(0.55 0.13 255);
