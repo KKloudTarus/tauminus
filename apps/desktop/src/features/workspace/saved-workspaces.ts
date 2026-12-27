@@ -1164,9 +1164,15 @@ export class SavedWorkspaces {
   /** Whether that request's session may still take the keyboard. */
   #mayFocus: () => boolean = () => true;
 
-  /** Something else was picked to be shown: an agent still looked for gives way. */
-  supersede(): void {
+  /** Something else was picked to be shown: an agent still looked for gives way, unless it is `picked`. */
+  supersede(picked?: AgentKeyView): void {
+    if (picked && this.#wanted === this.#request(picked)) return;
     this.#wanted = undefined;
+  }
+
+  /** A request belongs to its layout: a pick after a switch does not join it. */
+  #request(key: AgentKeyView): string {
+    return `${this.#layout} ${agentKeyId(key)}`;
   }
 
   /**
@@ -1177,8 +1183,7 @@ export class SavedWorkspaces {
    * It does not show at all when a question took the keyboard since.
    */
   reopenAgent(key: AgentKeyView, mayFocus: () => boolean = () => true): Promise<boolean> {
-    // A request belongs to its layout: a pick after a switch does not join it.
-    const id = `${this.#layout} ${agentKeyId(key)}`;
+    const id = this.#request(key);
     this.#wanted = id;
     this.#choicesThen = this.#app.workspace.choices;
     this.#questionThen = this.#app.openQuestion();

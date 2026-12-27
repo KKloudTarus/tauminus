@@ -563,9 +563,13 @@ function TerminalPane({
       onPointerDown={() => workspace.focusPane(paneId)}
       onFocusCapture={(event) => {
         // The person moved the keyboard here from another control. The pane and its question
-        // take it by themselves, and a window that comes back names no control the focus left.
+        // take it by themselves, the rest of a pick was counted with it, and a window that comes
+        // back names no control the focus left.
         const chosen =
-          !takingFocus.current && event.relatedTarget !== null && !event.target.closest("dialog");
+          !takingFocus.current &&
+          !shell?.finishingPick &&
+          event.relatedTarget !== null &&
+          !event.target.closest("dialog");
         if (!focused) workspace.focusPane(paneId, { focusTerminal: false, chosen });
         else if (chosen) workspace.noteChoice();
       }}

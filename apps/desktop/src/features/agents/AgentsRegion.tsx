@@ -177,7 +177,7 @@ export function useOpenRow(shell: Workbench, dismiss: () => void) {
       const noneNewer = () => overlays().every((one) => asked.has(one));
       void shell.savedWorkspaces.reopenAgent(row.key, noneNewer).then((shown) => {
         // `dismiss` must not close a surface other than the one that asked.
-        if (shown && noneNewer()) dismiss();
+        if (shown && noneNewer()) shell.finishPick(dismiss);
       });
     },
     [dismiss, shell],

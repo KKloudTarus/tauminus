@@ -1547,6 +1547,7 @@ async function paneless({ width, ...options }: SetupOptions & { width?: number }
 }
 
 const codexRow = () => rowButton(/^Codex\./u);
+const paneWithKeyboard = () => document.activeElement?.closest("[data-pane-id]") ?? undefined;
 
 /** A second agent, "work", running in a tab of its own that is not the shown one. */
 async function openedWork(app: Workbench) {
@@ -2081,6 +2082,76 @@ describe("opening a row whose agent has no pane", () => {
     },
   );
 
+  // Steps within one task: from the list for the older pick, over its tab, to the row's surface.
+  it.each([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])(
+    "shows the agent of a notice that comes %i steps after the list for an older pick",
+    async (steps) => {
+      const { app, agents, backend, lifecycle, toasts } = await paneless();
+      const newer = agents.openPlain(startRequest);
+      backend.live.push(running("session-2", newer));
+      await expect.element(rowButton(/^Claude Code\./u)).toBeVisible();
+      const release = backend.hold();
+      await codexRow().click();
+      await waitFor(() => expect(backend.lists).toBe(1));
+      release();
+      let step = Promise.resolve();
+      for (let i = 1; i < steps; i += 1) step = step.then(() => {});
+      await step;
+      lifecycle.openAgentNotice(newer);
+      await waitFor(() => expect(backend.attached.at(-1)).toBe("session-2"));
+      await settle();
+      expect(app.workspace.terminal(app.workspace.activeTab!.focused)!.spec).toMatchObject({
+        key: newer,
+      });
+      expect(toasts).toEqual([]);
+    },
+  );
+
+  it("shows the agent picked last when a notice for it comes with its list", async () => {
+    const { backend, key, lifecycle, tabs, before } = await paneless();
+    const release = backend.hold();
+    await codexRow().click();
+    await waitFor(() => expect(backend.lists).toBe(1));
+    release();
+    await Promise.resolve();
+    lifecycle.openAgentNotice(key);
+    await waitFor(() => expect(backend.attached).toEqual(["session-1"]));
+    await settle();
+    expect(backend.attached).toEqual(["session-1"]);
+    expect(tabs()).toHaveLength(before + 1);
+  });
+
+  it("shows the agent of a notice clicked before the pane of a pick in the sheet has the keyboard", async () => {
+    const { app, agents, backend, lifecycle, toasts } = await paneless({ width: 540 });
+    const newer = agents.openPlain(startRequest);
+    backend.live.push(running("session-2", newer));
+    app.windowLayout.setNavSheet(true);
+    await expect.element(codexRow()).toBeVisible();
+    const frames: FrameRequestCallback[] = [];
+    const later = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((run) => frames.push(run));
+    onTestFinished(() => later.mockRestore());
+    await codexRow().click();
+    await waitFor(() => expect(backend.attached).toEqual(["session-1"]));
+    await settle();
+    // The sheet has closed, and the pane takes the keyboard in the next frame.
+    expect(paneWithKeyboard()).toBeUndefined();
+    const release = backend.hold();
+    lifecycle.openAgentNotice(newer);
+    await waitFor(() => expect(backend.lists).toBe(2));
+    later.mockRestore();
+    for (const run of frames) run(performance.now());
+    await waitFor(() => expect(paneWithKeyboard()).toBeDefined());
+    release();
+    await waitFor(() => expect(backend.attached).toEqual(["session-1", "session-2"]));
+    await settle();
+    expect(app.workspace.terminal(app.workspace.activeTab!.focused)!.spec).toMatchObject({
+      key: newer,
+    });
+    expect(toasts).toEqual([]);
+  });
+
   it("shows an agent picked again after another one", async () => {
     const { app, backend, tabs } = await paneless();
     await openedWork(app);
@@ -2464,6 +2535,9 @@ describe("a tab or pane picked while an agent is looked for", () => {
       const made = await paneless();
       const { app, backend } = made;
       const { first, second } = await splitShown(app);
+      // The app has moved the keyboard once by itself.
+      app.focusActivePane();
+      await settle();
       const release = backend.hold();
       await codexRow().click();
       await waitFor(() => expect(backend.lists).toBe(1));

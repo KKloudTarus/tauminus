@@ -496,12 +496,33 @@ export class Workbench {
     return tab ? this.workspace.terminal(tab.focused) : undefined;
   }
 
+  #finishing = false;
+
+  /** Whether {@link finishPick} runs. */
+  get finishingPick(): boolean {
+    return this.#finishing;
+  }
+
+  /**
+   * Runs `rest`, what is left of a pick that was counted before. Where it moves the keyboard counts
+   * as no pick: one made meanwhile, as a click on a notice, is newer. A tab it shows still counts.
+   */
+  finishPick(rest: () => void): void {
+    const before = this.#finishing;
+    this.#finishing = true;
+    try {
+      rest();
+    } finally {
+      this.#finishing = before;
+    }
+  }
+
   /** `mayFocus` is asked in that frame: something may have opened meanwhile. */
   focusActivePane(mayFocus: () => boolean = () => true): void {
-    this.workspace.noteChoice();
+    if (!this.#finishing) this.workspace.noteChoice();
     // Wait a frame: a split or new tab mounts its view first.
     requestAnimationFrame(() => {
-      if (mayFocus()) this.focusShownPane();
+      if (mayFocus()) this.finishPick(() => this.focusShownPane());
     });
   }
 
