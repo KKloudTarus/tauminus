@@ -76,6 +76,25 @@ pub(crate) fn pin_directories(directory: &Path) -> io::Result<Vec<File>> {
     Ok(pins)
 }
 
+/// A local folder that no link leads to, from its drive down, held so for as
+/// long as it lives: none of those folders can be renamed, removed or made a
+/// link meanwhile, so what is written into it stays there.
+#[derive(Debug)]
+pub struct PinnedFolder {
+    _parts: Vec<File>,
+}
+
+impl PinnedFolder {
+    /// # Errors
+    /// Returns an error for a folder not on a local drive, or one that a
+    /// link leads to or through.
+    pub fn pin(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            _parts: pin_directories(path)?,
+        })
+    }
+}
+
 impl PinnedImage {
     /// Open a regular image on a local drive without traversing reparse points,
     /// deny write/delete sharing, and hash the file read through that handle.
