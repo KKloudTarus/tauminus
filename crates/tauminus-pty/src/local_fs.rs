@@ -1215,7 +1215,10 @@ mod tests {
             let original = workspace.join("original").join(name);
             if name == "occupied" {
                 assert_eq!(row.status, TransferStatus::Failed, "{row:?}");
-                assert_eq!(notices.try_recv().unwrap(), (None, TransferNotice::Failed));
+                assert_eq!(
+                    notices.try_recv().unwrap(),
+                    (None, TransferNotice::Failed.into())
+                );
                 assert!(row.cause.unwrap().contains(&original.display().to_string()));
                 assert!(row.note.is_none());
                 assert_eq!(fs::read(destination).unwrap(), b"late arrival");
@@ -1224,7 +1227,7 @@ mod tests {
                 assert_eq!(row.status, TransferStatus::Completed, "{row:?}");
                 assert_eq!(
                     notices.try_recv().unwrap(),
-                    (None, TransferNotice::CompletedWithWarning)
+                    (None, TransferNotice::CompletedWithWarning.into())
                 );
                 assert_eq!(fs::read(destination).unwrap(), b"incoming");
                 assert!(queue.retry(id).is_err());

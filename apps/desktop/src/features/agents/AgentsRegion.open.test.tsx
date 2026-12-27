@@ -21,6 +21,12 @@ import { hostKey, projectKey } from "@/features/hosts/tree-state.ts";
 import { FakeAgents, fakeAgents } from "@/ipc/fake-agents.ts";
 import type { AgentKeyView } from "@/ipc/agents.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
+import {
+  type SessionClient,
+  SessionCommandError,
+  type TerminalSession,
+  type WorkspacesClient,
+} from "@/ipc/index.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
@@ -67,6 +73,8 @@ interface SetupOptions {
   readonly files?: FilesClient;
   readonly links?: HostLinkClient;
   readonly agents?: FakeAgents;
+  readonly sessions?: SessionClient;
+  readonly workspace?: WorkspacesClient;
 }
 
 async function setup(options: SetupOptions = {}) {
@@ -81,7 +89,7 @@ async function setup(options: SetupOptions = {}) {
   const agents = options.agents ?? fakeAgents;
   const lifecycle = new FakeLifecycle();
   const app = new Workbench({
-    sessions: fakeSessions,
+    sessions: options.sessions ?? fakeSessions,
     lifecycle,
     projects,
     hosts,
@@ -97,7 +105,7 @@ async function setup(options: SetupOptions = {}) {
   });
   shells.push(app);
   await app.hosts.load();
-  await app.savedWorkspaces.restoreWorkspace(fakeWorkspace());
+  await app.savedWorkspaces.restoreWorkspace(options.workspace ?? fakeWorkspace());
   await Promise.all([app.projects.load(), app.tree.load()]);
   const host = app.hosts.getSnapshot().view.hosts[0];
   if (!host) throw new Error("the fake saved a host");
@@ -621,6 +629,109 @@ describe("opening an Agents row", () => {
     } finally {
       list.mockRestore();
     }
+  });
+
+  describe("while the pane of a reloaded page attaches", () => {
+    const key: AgentKeyView = { hostId: null, runtimeId: "kept", instance: "i" };
+
+    /** Two saved tabs, the agent's behind the other, that load while the sessions cannot be listed. */
+    async function reload() {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      fakeAgents.restore(key, "claude-code");
+      const workspace = fakeWorkspace();
+      const tab = { title: "", hostId: null, projectId: "home", folder: null };
+      await workspace.save({
+        tabs: [
+          {
+            ...tab,
+            id: "agent",
+            kind: "agent",
+            tree: {
+              kind: "pane",
+              launch: {
+                kind: "unavailable",
+                label: "work",
+                reason: "plainAgent",
+                conversation: null,
+              },
+              session: "a".repeat(32),
+            },
+          },
+          {
+            ...tab,
+            id: "shell",
+            kind: "terminal",
+            tree: { kind: "pane", launch: { kind: "local", folder: null } },
+          },
+        ],
+        activeTab: "shell",
+        selections: [],
+      });
+      const answer: {
+        resolve?: (session: TerminalSession) => void;
+        reject?: (error: Error) => void;
+      } = {};
+      const attached = new Promise<TerminalSession>((resolve, reject) => {
+        Object.assign(answer, { resolve, reject });
+      });
+      const { app, lifecycle } = await setup({
+        workspace,
+        sessions: {
+          open: (...args) => fakeSessions.open(...args),
+          list: () => Promise.reject(new Error("Too many lists")),
+          attach: () => attached,
+        },
+      });
+      const tabId = app.workspace.getSnapshot().tabs[0]!.id;
+      expect(app.workspace.activeTab?.id).not.toBe(tabId);
+      const toast = vi.spyOn(app, "toast");
+      const shown = vi.spyOn(app.tabs, "showTab");
+      await show(app);
+      await waitFor(() => expect(app.agentSessions?.getSnapshot().loaded).toBe(true));
+      lifecycle.openAgentNotice(key);
+      await settle();
+      expect(app.getState().notificationTarget).toEqual(key);
+      expect(toast).not.toHaveBeenCalled();
+      expect(shown).not.toHaveBeenCalled();
+      return { app, answer, tabId, toast, shown };
+    }
+
+    const session = (): TerminalSession => ({
+      id: "a".repeat(32),
+      agentKey: key,
+      write: () => Promise.resolve(),
+      writeBytes: () => Promise.resolve(),
+      resize: () => Promise.resolve(),
+      acknowledge: () => Promise.resolve(),
+      close: () => Promise.resolve(),
+    });
+
+    it("keeps the click, then shows the tab once", async () => {
+      const { app, answer, tabId, toast, shown } = await reload();
+      answer.resolve?.(session());
+      await waitFor(() => expect(app.workspace.activeTab?.id).toBe(tabId));
+      expect(app.getState().notificationTarget).toBeUndefined();
+      await settle();
+      expect(shown.mock.calls).toEqual([[tabId]]);
+      expect(toast).not.toHaveBeenCalled();
+    });
+
+    it("drops the click of a session that ended meanwhile", async () => {
+      const { app, answer, toast, shown } = await reload();
+      fakeAgents.remove(key);
+      answer.reject?.(new SessionCommandError({ code: "not_found", message: "no session" }));
+      await waitFor(() => expect(app.getState().notificationTarget).toBeUndefined());
+      expect(toast.mock.calls).toEqual([["This agent session has ended"]]);
+      expect(shown).not.toHaveBeenCalled();
+    });
+
+    it("does not call the terminal closed when it could not attach", async () => {
+      const { app, answer, toast, shown } = await reload();
+      answer.reject?.(new SessionCommandError({ code: "unavailable", message: "It may run." }));
+      await waitFor(() => expect(app.getState().notificationTarget).toBeUndefined());
+      expect(toast.mock.calls).toEqual([["This agent's terminal is not connected yet."]]);
+      expect(shown).not.toHaveBeenCalled();
+    });
   });
 
   it("opens the notified sessions one after the other", async () => {

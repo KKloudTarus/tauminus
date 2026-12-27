@@ -8,11 +8,11 @@ use std::time::Duration;
 
 use tauminus_app::Files;
 use tauminus_app::host_links::LinkStatus;
-use tauminus_app::notify::TransferNotice;
+use tauminus_app::notify::{FinishedTransfers, TransferEvents};
 use tauminus_domain::HostId;
 use tauminus_domain::settings::Value;
 use tauri::{AppHandle, Manager, Runtime};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 /// The least time between two transfer notices, and between two connection
@@ -34,17 +34,20 @@ pub(crate) fn native<R: Runtime>(
     }
 }
 
-/// Shows a notice about `host`, if the settings allow it now.
+/// Shows a notice about `host`, if the settings allow it now. Returns whether
+/// they do.
 fn event<R: Runtime>(
     app: &AppHandle<R>,
     setting: &'static str,
     host: Option<HostId>,
     title: String,
-) {
+) -> bool {
     let settings = app.state::<crate::settings::Settings>();
-    let Ok(book) = settings.book() else { return };
+    let Ok(book) = settings.book() else {
+        return false;
+    };
     if !tauminus_app::notify::permitted(book, setting, host.as_ref()) {
-        return;
+        return false;
     }
     let sound = matches!(book.get("notify.sound", None), Ok((Value::Bool(true), _)));
     let app = app.clone();
@@ -55,39 +58,21 @@ fn event<R: Runtime>(
             tracing::warn!(%error, "could not show activity notification");
         }
     });
+    true
 }
 
-/// How the transfers of one host ended since its group was opened.
-#[derive(Debug, Default)]
-struct Finished {
-    total: usize,
-    failed: usize,
-    warned: bool,
-}
-
-impl Finished {
-    fn add(&mut self, notice: TransferNotice) {
-        self.total += 1;
-        match notice {
-            TransferNotice::Completed => {}
-            TransferNotice::CompletedWithWarning => self.warned = true,
-            TransferNotice::Failed => self.failed += 1,
-        }
-    }
-
-    fn title(&self) -> String {
-        let title = match (self.total, self.failed) {
-            (1, 0) => "Transfer completed".to_owned(),
-            (total, 0) => format!("{total} transfers completed"),
-            (1, _) => "Transfer failed".to_owned(),
-            (total, failed) if failed == total => format!("{total} transfers failed"),
-            (total, failed) => format!("{failed} of {total} transfers failed"),
-        };
-        if self.warned {
-            format!("{title}. Check the transfer queue.")
-        } else {
-            title
-        }
+fn transfer_title(group: FinishedTransfers) -> String {
+    let title = match (group.total, group.failed) {
+        (1, 0) => "Transfer completed".to_owned(),
+        (total, 0) => format!("{total} transfers completed"),
+        (1, _) => "Transfer failed".to_owned(),
+        (total, failed) if failed == total => format!("{total} transfers failed"),
+        (total, failed) => format!("{failed} of {total} transfers failed"),
+    };
+    if group.warned {
+        format!("{title}. Check the transfer queue.")
+    } else {
+        title
     }
 }
 
@@ -99,30 +84,27 @@ pub(crate) fn transfers<R: Runtime>(app: AppHandle<R>) {
 }
 
 /// One notice for all transfers of a host that end within [`INTERVAL`] of
-/// the first. O(1) amortized per transfer.
-async fn group_transfers(
-    mut events: mpsc::UnboundedReceiver<(Option<HostId>, TransferNotice)>,
-    show: impl Fn(Option<HostId>, String),
-) {
-    let mut groups = HashMap::<Option<HostId>, Finished>::new();
+/// the first. O(1) amortized per event.
+async fn group_transfers(mut events: TransferEvents, show: impl Fn(Option<HostId>, String)) {
+    let mut groups = HashMap::<Option<HostId>, FinishedTransfers>::new();
     // Groups stay open equally long, so the first opened is the first due.
     let mut due = VecDeque::<(Instant, Option<HostId>)>::new();
     loop {
         let next = due.front().map(|(at, _)| *at);
         tokio::select! {
             event = events.recv() => {
-                let Some((host, notice)) = event else { break };
+                let Some((host, finished)) = event else { break };
                 let group = groups.entry(host.clone()).or_default();
                 if group.total == 0 {
                     due.push_back((Instant::now() + INTERVAL, host));
                 }
-                group.add(notice);
+                group.add(finished);
             }
             () = tokio::time::sleep_until(next.unwrap_or_else(Instant::now)), if next.is_some() => {
                 if let Some((_, host)) = due.pop_front()
                     && let Some(group) = groups.remove(&host)
                 {
-                    show(host, group.title());
+                    show(host, transfer_title(group));
                 }
             }
         }
@@ -131,10 +113,12 @@ async fn group_transfers(
 
 /// Reports the changes between connected and lost. After a notice the next
 /// one waits for [`INTERVAL`] and then says how the link is by that time, or
-/// nothing if that is what the user was told last. A link ends only with its
-/// saved host, and what was still waiting then concerns nobody.
-async fn report_changes(mut link: watch::Receiver<LinkStatus>, show: impl Fn(bool)) {
-    let mut told = None;
+/// nothing if that is what was reported last. `show` returns whether the
+/// settings allowed the notice: one they did not is not shown later, and
+/// holds back no other. A link ends only with its saved host, and what was
+/// still waiting then concerns nobody.
+async fn report_changes(mut link: watch::Receiver<LinkStatus>, show: impl Fn(bool) -> bool) {
+    let mut reported = None;
     let mut current = None;
     let mut next = Instant::now();
     loop {
@@ -146,18 +130,17 @@ async fn report_changes(mut link: watch::Receiver<LinkStatus>, show: impl Fn(boo
             _ => current,
         };
         // The first state is where the link began, which is no change.
-        told = told.or(current);
+        reported = reported.or(current);
         tokio::select! {
             changed = link.changed() => {
                 if changed.is_err() {
                     break;
                 }
             }
-            () = tokio::time::sleep_until(next), if told != current => {
-                told = current;
-                next = Instant::now() + INTERVAL;
-                if let Some(up) = current {
-                    show(up);
+            () = tokio::time::sleep_until(next), if reported != current => {
+                reported = current;
+                if current.is_some_and(&show) {
+                    next = Instant::now() + INTERVAL;
                 }
             }
         }
@@ -206,7 +189,7 @@ impl Links {
                 "notify.connection",
                 Some(key.clone()),
                 title.to_owned(),
-            );
+            )
         }));
         current.insert(host.clone(), (generation, task));
     }
@@ -217,14 +200,15 @@ mod tests {
     use super::*;
     use std::sync::mpsc::{Receiver, channel};
 
+    use tauminus_app::notify::{TransferNotice, transfer_notices};
     use tauminus_domain::ConnectionErrorClass;
 
     fn ended(notices: &[TransferNotice]) -> String {
-        let mut group = Finished::default();
+        let mut group = FinishedTransfers::default();
         for notice in notices {
-            group.add(*notice);
+            group.add((*notice).into());
         }
-        group.title()
+        transfer_title(group)
     }
 
     #[test]
@@ -250,7 +234,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn many_finished_transfers_of_a_host_raise_one_notice_that_counts_the_failure() {
-        let (ends, events) = mpsc::unbounded_channel();
+        let (ends, events) = transfer_notices();
         let (shown, notices) = channel();
         tokio::spawn(group_transfers(events, move |host, title| {
             shown.send((host, title)).unwrap();
@@ -262,14 +246,13 @@ mod tests {
             } else {
                 TransferNotice::Completed
             };
-            ends.send((Some(web.clone()), end)).unwrap();
+            ends.send(Some(web.clone()), end);
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         // Another host and this computer have groups of their own.
         let db = HostId::parse("db").unwrap();
-        ends.send((Some(db.clone()), TransferNotice::Failed))
-            .unwrap();
-        ends.send((None, TransferNotice::Completed)).unwrap();
+        ends.send(Some(db.clone()), TransferNotice::Failed);
+        ends.send(None, TransferNotice::Completed);
         assert!(notices.try_recv().is_err());
         tokio::time::sleep(INTERVAL * 2).await;
         let group = |host: &HostId, title: &str| (Some(host.clone()), title.to_owned());
@@ -282,8 +265,7 @@ mod tests {
             ]
         );
         // The next one opens a new group.
-        ends.send((Some(web.clone()), TransferNotice::Completed))
-            .unwrap();
+        ends.send(Some(web.clone()), TransferNotice::Completed);
         tokio::time::sleep(INTERVAL * 2).await;
         assert_eq!(
             notices.try_iter().collect::<Vec<_>>(),
@@ -303,10 +285,28 @@ mod tests {
 
     /// The states reported for a link that starts connected.
     fn follow() -> (watch::Sender<LinkStatus>, Receiver<bool>) {
+        let (link, reports, _) = follow_with_quiet_mode();
+        (link, reports)
+    }
+
+    /// As [`follow`], with a switch that keeps notices from the user.
+    fn follow_with_quiet_mode() -> (
+        watch::Sender<LinkStatus>,
+        Receiver<bool>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
         let (link, status) = watch::channel(LinkStatus::Connected);
         let (shown, reports) = channel();
-        tokio::spawn(report_changes(status, move |up| shown.send(up).unwrap()));
-        (link, reports)
+        let quiet = Arc::<std::sync::atomic::AtomicBool>::default();
+        let silent = Arc::clone(&quiet);
+        tokio::spawn(report_changes(status, move |up| {
+            let permitted = !silent.load(std::sync::atomic::Ordering::Relaxed);
+            if permitted {
+                shown.send(up).unwrap();
+            }
+            permitted
+        }));
+        (link, reports, quiet)
     }
 
     async fn after(wait: Duration, reports: &Receiver<bool>) -> Vec<bool> {
@@ -337,6 +337,25 @@ mod tests {
         link.send_replace(lost());
         assert_eq!(after(SOON, &reports).await, NONE);
         assert_eq!(after(INTERVAL, &reports).await, [false]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drop_in_quiet_mode_does_not_hide_the_one_after_it() {
+        use std::sync::atomic::Ordering::Relaxed;
+        const SOON: Duration = Duration::from_millis(100);
+        let (link, reports, quiet) = follow_with_quiet_mode();
+        assert_eq!(after(SOON, &reports).await, NONE);
+        quiet.store(true, Relaxed);
+        link.send_replace(lost());
+        assert_eq!(after(SOON, &reports).await, NONE);
+        quiet.store(false, Relaxed);
+        // The drop in quiet mode is not told late, nor does it delay the next change.
+        assert_eq!(after(SOON, &reports).await, NONE);
+        link.send_replace(LinkStatus::Connected);
+        assert_eq!(after(SOON, &reports).await, [true]);
+        link.send_replace(lost());
+        assert_eq!(after(INTERVAL, &reports).await, [false]);
+        assert_eq!(after(INTERVAL * 2, &reports).await, NONE);
     }
 
     #[tokio::test(start_paused = true)]

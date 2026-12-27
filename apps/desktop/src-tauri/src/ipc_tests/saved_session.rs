@@ -76,7 +76,7 @@ fn check_upload(app: &App<MockRuntime>, host: &str, local: &Path, remote: &Path)
             .expect("upload completion notice")
             .unwrap()
     });
-    assert_eq!(status, TransferNotice::Completed);
+    assert_eq!(status, TransferNotice::Completed.into());
     let rows = call(app, "transfers_status", json!({})).unwrap();
     let [row] = rows.as_array().unwrap().as_slice() else {
         panic!("expected one upload")

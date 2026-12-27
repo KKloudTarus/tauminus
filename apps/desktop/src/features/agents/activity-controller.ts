@@ -101,6 +101,51 @@ export class AgentActivityController {
     return undefined;
   }
 
+  /** The restored panes of the host of `key` whose agent is not known yet. O(p). */
+  #unidentifiedPanes(key: AgentKeyView): TerminalController[] {
+    const found: TerminalController[] = [];
+    this.#app.workspace.forEachTerminal((terminal) => {
+      const { spec } = terminal;
+      if (
+        spec.kind === "plain-agent" &&
+        !spec.key &&
+        spec.hostId === key.hostId &&
+        (terminal.seeking || terminal.mayStillRun)
+      )
+        found.push(terminal);
+    });
+    return found;
+  }
+
+  /** Whether no pane holds `key` and one that may hold it is still attaching. O(p). */
+  awaitsAgentPane(key: AgentKeyView): boolean {
+    return !this.agentPane(key) && this.#unidentifiedPanes(key).some((pane) => pane.seeking);
+  }
+
+  /** Whether a pane that may hold `key` did not attach, or not yet. O(p). */
+  mayHoldAgent(key: AgentKeyView): boolean {
+    return this.#unidentifiedPanes(key).length > 0;
+  }
+
+  /** Follows the open panes and the state of each. */
+  subscribePanes = (listener: () => void): (() => void) => {
+    let panes: (() => void)[] = [];
+    const watchPanes = () => {
+      for (const stop of panes) stop();
+      panes = [];
+      this.#app.workspace.forEachTerminal((terminal) => panes.push(terminal.subscribe(listener)));
+    };
+    watchPanes();
+    const stopWorkspace = this.#app.workspace.subscribe(() => {
+      watchPanes();
+      listener();
+    });
+    return () => {
+      stopWorkspace();
+      for (const stop of panes) stop();
+    };
+  };
+
   /** As {@link agentPane}, only while the agent runs or starts there. O(p). */
   plainAgentPane(key: AgentKeyView): { tab: Tab; pane: PaneId } | undefined {
     const held = this.agentPane(key);

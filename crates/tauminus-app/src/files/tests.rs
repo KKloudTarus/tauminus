@@ -938,6 +938,45 @@ async fn reopened_queue_answers_mfa_when_resuming_a_paused_directory() {
     reopened_queue_publication(true).await;
 }
 
+#[tokio::test]
+async fn a_folder_resumed_without_its_session_is_reported_for_its_host() {
+    struct Local;
+    impl crate::ports::CopyDirectory for Local {
+        fn finish(
+            &self,
+            _stop: watch::Receiver<()>,
+        ) -> crate::ports::BoxFuture<'_, Result<(), SftpError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    let (_, files) = files();
+    let mut notices = files.notice_events();
+    let session = open(&files).await;
+    let remote = queued_directory(&files, session).await;
+    let local = |sources: &[u64], name| {
+        files
+            .directory(0, sources, name, name, Arc::new(Local))
+            .unwrap()
+    };
+    let downloaded = local(&[session], "/downloaded");
+    let copied = local(&[], "/copied");
+    let db = Some(HostId::parse("db").unwrap());
+    for (directory, host) in [(remote, db.clone()), (downloaded, db), (copied, None)] {
+        files.pause(directory).unwrap();
+        files.seal_directory(directory, vec![]).unwrap();
+        files.close(session);
+        files.resume(directory).unwrap();
+        until(&files, directory, |row| {
+            row.status == TransferStatus::Completed
+        })
+        .await;
+        assert_eq!(
+            notices.try_recv().unwrap(),
+            (host, TransferNotice::Completed.into())
+        );
+    }
+}
+
 async fn reopened_queue_publication(paused: bool) {
     use crate::ports::{Answer, BoxFuture, Prompt, Secret};
     use std::sync::atomic::AtomicUsize;
@@ -1295,24 +1334,32 @@ async fn a_refused_login_fails_every_waiting_item_of_the_host_once() {
     connector.made.lock().unwrap()[0].drop_link();
     // Every new login is cancelled, as a user closing the prompt.
     connector.refuse.store(true, Ordering::SeqCst);
-    for n in 0..300 {
-        download(&files, id, &format!("f{n}"));
-    }
-    let states = settle(&files).await;
-    assert!(
-        states
-            .iter()
-            .all(|t| t.status == TransferStatus::Failed && t.cause.is_some()),
-        "{states:?}"
-    );
-    // Each is reported, though nobody listened while they all failed at once.
-    let db = HostId::parse("db").unwrap();
-    for _ in 0..300 {
-        assert_eq!(
-            notices.try_recv().unwrap(),
-            (Some(db.clone()), TransferNotice::Failed)
+    // More of them than can be live at once.
+    let mut states = Vec::new();
+    for _ in 0..4 {
+        files.clear_history();
+        for n in 0..300 {
+            download(&files, id, &format!("f{n}"));
+        }
+        states = settle(&files).await;
+        assert_eq!(states.len(), 300);
+        assert!(
+            states
+                .iter()
+                .all(|t| t.status == TransferStatus::Failed && t.cause.is_some()),
+            "{states:?}"
         );
     }
+    // Each is counted, though nobody listened while they failed.
+    let failures = crate::notify::FinishedTransfers {
+        total: 1_200,
+        failed: 1_200,
+        warned: false,
+    };
+    assert_eq!(
+        notices.try_recv().unwrap(),
+        (Some(HostId::parse("db").unwrap()), failures)
+    );
     assert!(notices.try_recv().is_err());
     // One login was tried for the host, not one per transfer.
     assert_eq!(connector.logins(), 1, "only the first login succeeded");
@@ -2860,7 +2907,7 @@ async fn a_stop_after_download_publication_keeps_the_completed_row_and_warning()
         notices.try_recv().unwrap(),
         (
             Some(HostId::parse("db").unwrap()),
-            TransferNotice::CompletedWithWarning
+            TransferNotice::CompletedWithWarning.into()
         )
     );
     assert!(files.retry(id).is_err());

@@ -37,10 +37,10 @@ use tauminus_domain::{
 };
 pub use tauminus_domain::{MAX_LIVE_TRANSFERS as MAX_QUEUED, TransferEffect, TransferStatus};
 use thiserror::Error;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
 use crate::connections::{Connections, Login};
-use crate::notify::TransferNotice;
+use crate::notify::{TransferEvents, TransferNotice, TransferNotices, transfer_notices};
 use crate::ports::{
     ConnectError, Download, HostCopy, OWNER_ID_BITS, Prompter, SftpError, SftpPort, TransferJob,
     TransferLocalPath, TransferProgress, Upload,
@@ -543,7 +543,7 @@ fn same_login(a: &Login, b: &Login) -> bool {
 
 #[derive(Default)]
 struct State {
-    notices: Option<mpsc::UnboundedSender<(Option<HostId>, TransferNotice)>>,
+    notices: Option<TransferNotices>,
     sessions: HashMap<u64, Session>,
     next_session: u64,
     machine: TransferMachine,
@@ -650,16 +650,12 @@ impl State {
 
     fn notify_transfer(&self, id: u64, notice: TransferNotice) {
         if let Some(notices) = &self.notices {
-            let host = self.items.get(&id).and_then(|item| match &item.target {
-                QueuedTarget::Finished(hosts) => hosts.first().cloned(),
-                QueuedTarget::Remote(target) => Some(target.host.clone()),
-                QueuedTarget::Project(project) => project.saved_host().cloned(),
-                QueuedTarget::Directory(_) => self
-                    .sessions
-                    .get(&item.session)
-                    .map(|session| session.host.clone()),
-            });
-            let _ = notices.send((host, notice));
+            // Known since the row was queued: its session may be closed by now.
+            let host = self
+                .items
+                .get(&id)
+                .and_then(|item| item.hosts.first().cloned());
+            notices.send(host, notice);
         }
     }
 }
@@ -742,9 +738,9 @@ impl Files {
 
     /// Completed and failed transfers, for this device's notifications. No path or output leaves the queue.
     /// One listener: a later call takes over. None is lost when many end at
-    /// once, as after a refused login; at most [`MAX_QUEUED`] can.
-    pub fn notice_events(&self) -> mpsc::UnboundedReceiver<(Option<HostId>, TransferNotice)> {
-        let (notices, events) = mpsc::unbounded_channel();
+    /// once, as after a refused login: they are counted for each host until read.
+    pub fn notice_events(&self) -> TransferEvents {
+        let (notices, events) = transfer_notices();
         self.inner.lock().notices = Some(notices);
         events
     }

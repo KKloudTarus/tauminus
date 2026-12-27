@@ -165,7 +165,11 @@ export function useOpenRow(shell: Workbench, dismiss: () => void) {
       if (accept && !accept()) return;
       const held = shell.agentActivity.agentPane(row.key);
       if (!held) {
-        shell.toast("This agent's terminal is closed.");
+        shell.toast(
+          shell.agentActivity.mayHoldAgent(row.key)
+            ? "This agent's terminal is not connected yet."
+            : "This agent's terminal is closed.",
+        );
         return;
       }
       shell.tabs.showTab(held.tab.id);
