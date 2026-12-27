@@ -238,8 +238,9 @@ def discard_empty(stack, work, receipt):
 def digest(stack, parent, name):
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent)
     stack.callback(os.close, fd)
+    # Who writes can set the modification time back, but not the time of the change.
     def version(info):
-        return (identity(info), info.st_mode, info.st_size, info.st_mtime_ns)
+        return (identity(info), info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
     before = os.fstat(fd)
     if not stat.S_ISREG(before.st_mode):
         return "CHANGED"

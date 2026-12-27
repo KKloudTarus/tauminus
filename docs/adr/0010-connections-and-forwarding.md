@@ -199,8 +199,11 @@ file. The transfer moves the original aside and checks its digest before
 publishing. Nobody finds a file at the path until then, so on an SSH host the
 Python helper computes that digest there: a download of the original would keep
 the path empty for as long as it takes. The helper reports while it reads, and
-after 20 seconds without a word the original is put back. On Windows the transfer
-copies the original DACL to the staged replacement.
+after 20 seconds without a word the original is put back. A program that had the
+file open can still write to it. The helper sees that until its reading ends, also
+when the modification time is set back, but may miss a write through a memory
+mapping. What is written after that is deleted with the original. On Windows the
+transfer copies the original DACL to the staged replacement.
 If a local restore cannot put the original back, the error reports its path
 under `.tauminus-replace-*/original/<basename>` beside the destination.
 For a remote replacement, the transfer records the target and backup paths

@@ -76,13 +76,15 @@ impl Drop for CloseOnDrop {
 pub(crate) enum Patience {
     /// From its start to its end.
     Total(Duration),
-    /// Until its first output, and after each part of it.
-    Silence(Duration),
+    /// Until its first output, and after each part of it. A command that works
+    /// for long says this line now and then. It is not kept, so it does not
+    /// count against the limit of the output.
+    Silence(Duration, &'static str),
 }
 
 impl Patience {
     fn first(self) -> Instant {
-        let (Self::Total(time) | Self::Silence(time)) = self;
+        let (Self::Total(time) | Self::Silence(time, _)) = self;
         Instant::now() + time
     }
 }
@@ -147,19 +149,31 @@ async fn read_exec(
         signaled: false,
     };
     let mut eof = false;
+    // Where the last line of the output begins.
+    let mut line = 0;
     while let Some(message) = timeout_at(*deadline, channel.wait())
         .await
         .map_err(timed_out)?
     {
         match message {
             ChannelMsg::Data { data } => {
-                if matches!(patience, Patience::Silence(_)) {
+                let mut works = None;
+                if let Patience::Silence(_, said) = patience {
                     *deadline = patience.first();
+                    works = Some(said.as_bytes());
                 }
-                if data.len() > max_bytes - capture.stdout.len() {
-                    return Err("remote command output exceeded limit".into());
+                for part in data.split_inclusive(|&byte| byte == b'\n') {
+                    if part.len() > max_bytes - capture.stdout.len() {
+                        return Err("remote command output exceeded limit".into());
+                    }
+                    capture.stdout.extend_from_slice(part);
+                    if part.ends_with(b"\n") {
+                        if works == Some(&capture.stdout[line..]) {
+                            capture.stdout.truncate(line);
+                        }
+                        line = capture.stdout.len();
+                    }
                 }
-                capture.stdout.extend_from_slice(&data);
             }
             ChannelMsg::ExitStatus { exit_status } => capture.exit_status = Some(exit_status),
             ChannelMsg::ExitSignal { .. } => capture.signaled = true,

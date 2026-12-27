@@ -187,12 +187,36 @@ impl server::Handler for TestServer {
         if command == b"wait" {
             return Ok(());
         }
+        if command == b"hangs" {
+            let talk = session.handle();
+            tokio::spawn(async move { talk.data(channel, b"works\n".as_slice()).await });
+            return Ok(());
+        }
         if command == b"talks" {
             let talk = session.handle();
             tokio::spawn(async move {
                 for _ in 0..6 {
                     sleep(Duration::from_millis(250)).await;
                     let _ = talk.data(channel, b".".as_slice()).await;
+                }
+                let _ = talk.exit_status_request(channel, 0).await;
+                let _ = talk.close(channel).await;
+            });
+            return Ok(());
+        }
+        if let Some(lines) = command.strip_prefix(b"works ") {
+            // Lines that end in the middle of a packet, after the greeting of
+            // a login file and before the reply.
+            let said = [
+                "hello\n",
+                &str::from_utf8(lines).unwrap().repeat(4096),
+                "OK\n",
+            ]
+            .concat();
+            let talk = session.handle();
+            tokio::spawn(async move {
+                for part in said.as_bytes().chunks(1021) {
+                    let _ = talk.data(channel, part.to_vec()).await;
                 }
                 let _ = talk.exit_status_request(channel, 0).await;
                 let _ = talk.close(channel).await;
@@ -413,14 +437,43 @@ async fn a_command_may_take_longer_than_its_silence() {
     let connection = connected_fixture(Arc::new(Fixture::default())).await;
     let second = Duration::from_secs(1);
     for (command, patience, said) in [
-        ("talks", Patience::Silence(second), Some("......")),
+        (
+            "talks",
+            Patience::Silence(second, "works\n"),
+            Some("......"),
+        ),
         ("talks", Patience::Total(second), None),
-        ("wait", Patience::Silence(second), None),
+        ("wait", Patience::Silence(second, "works\n"), None),
+        ("hangs", Patience::Silence(second, "works\n"), None),
     ] {
         let run = connection.exec_capture_if(|| Some(command), patience, 32);
         let run = run.await.map(|run| run.unwrap().stdout);
         let expected = said.map(|said| said.as_bytes().to_vec());
         assert_eq!(run, expected.ok_or_else(|| EXEC_TIMEOUT.to_owned()));
+    }
+}
+
+/// A command that works for hours says so more often than its output may be long.
+#[tokio::test]
+async fn only_output_that_is_kept_counts_against_its_limit() {
+    let connection = connected_fixture(Arc::new(Fixture::default())).await;
+    let minute = Duration::from_secs(60);
+    let silence = Patience::Silence(minute, "reading\n");
+    let long = Err("remote command output exceeded limit".to_owned());
+    for (command, patience, expected) in [
+        ("works reading\n", silence, Ok(b"hello\nOK\n".to_vec())),
+        // Any other line is kept, and so is this one when nothing is said of it.
+        ("works reading.\n", silence, long.clone()),
+        ("works reading\n", Patience::Total(minute), long.clone()),
+        // One line without an end.
+        ("works reading ", silence, long),
+    ] {
+        let run = connection.exec_capture_if(|| Some(command), patience, 32 * 1024);
+        assert_eq!(
+            run.await.map(|run| run.unwrap().stdout),
+            expected,
+            "{command}"
+        );
     }
 }
 

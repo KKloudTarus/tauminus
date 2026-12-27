@@ -922,6 +922,103 @@ async fn replace_over_a_slow_network_does_not_read_the_original_back() {
     assert_eq!(left, [""; 0]);
 }
 
+/// The processes that compute a digest of a file in `folder` for Replace.
+fn readers(folder: &Path) -> Vec<String> {
+    let hex = |text: &str| {
+        text.bytes()
+            .fold(String::new(), |all, byte| all + &format!("{byte:02x}"))
+    };
+    // As an argument: the helper itself, which is there too, names it as well.
+    let action = format!(" {} ", hex("digest-file"));
+    let folder = hex(folder.to_str().unwrap());
+    let all = tool("ps", &["-axww", "-o", "pid=,command="]);
+    all.lines()
+        .filter(|line| line.contains(&action) && line.contains(&folder))
+        .filter_map(|line| line.split_whitespace().next().map(str::to_owned))
+        .collect()
+}
+
+fn tool(name: &str, args: &[&str]) -> String {
+    #[expect(clippy::disallowed_methods, reason = "a short command of a test")]
+    let out = std::process::Command::new(name)
+        .args(args)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Stopped processes, which are ended with the test.
+struct Hung(Vec<String>);
+
+impl Hung {
+    fn signal(&self, name: &str) {
+        let pids = self.0.iter().map(String::as_str);
+        tool("kill", &[name].into_iter().chain(pids).collect::<Vec<_>>());
+    }
+}
+
+impl Drop for Hung {
+    fn drop(&mut self) {
+        self.signal("-KILL");
+    }
+}
+
+/// The disk of the host can hang while the original is read, which is at no
+/// name anybody knows then.
+#[tokio::test]
+async fn replace_puts_the_original_back_when_the_host_stops_reading_it() {
+    use std::os::unix::fs::MetadataExt as _;
+    let Some(setup) = setup().await else { return };
+    let mut job = upload(&setup, "incoming", "target");
+    job.destination_login = Some("test-login".into());
+    std::fs::write(&job.local, b"incoming content").unwrap();
+    // It needs no room, and far longer to read than to find who does.
+    let original = std::fs::File::create(&job.remote).unwrap();
+    original.set_len(64 << 30).unwrap();
+    let before = original.metadata().unwrap();
+    let attrs = setup.sftp.snapshot_metadata(&job.remote).await.unwrap();
+    let approval = tauminus_app::FileVersion::of_remote(&attrs.unwrap(), [0; 32]).unwrap();
+
+    let stop_it = tokio::time::timeout(Duration::from_secs(60), async {
+        let hung = loop {
+            let hung = Hung(readers(&setup.scratch.0));
+            if !hung.0.is_empty() {
+                break hung;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        hung.signal("-STOP");
+        assert!(!Path::new(&job.remote).exists());
+        (hung, std::time::Instant::now())
+    });
+    let replace = setup
+        .sftp
+        .upload_interactive(&job, progress().0, never(), Some(approval));
+    let replace = tokio::time::timeout(Duration::from_secs(120), replace);
+    let (result, stopped) = tokio::join!(replace, stop_it);
+    let (_hung, since) = stopped.expect("the host reads the original");
+    let waited = since.elapsed();
+    let result = result.expect("a Replace that gives up");
+
+    let Err(SftpError::Server(reason)) = result else {
+        panic!("{result:?}");
+    };
+    assert!(
+        reason.contains("could not read the existing file"),
+        "{reason}"
+    );
+    // It counts from the last sign of the helper, which is before it hung.
+    assert!((15..60).contains(&waited.as_secs()), "after {waited:?}");
+    let after = std::fs::metadata(&job.remote).unwrap();
+    assert_eq!((after.ino(), after.len()), (before.ino(), before.len()));
+    let mut left = std::fs::read_dir(&setup.scratch.0).unwrap();
+    let aside = left.find(|entry| {
+        let name = entry.as_ref().unwrap().file_name();
+        name.to_string_lossy().contains("tauminus-old")
+    });
+    assert!(aside.is_none(), "{aside:?}");
+}
+
 #[tokio::test]
 async fn a_folder_opens_for_listing_only_when_the_account_may_read_it() {
     use std::os::unix::fs::PermissionsExt;

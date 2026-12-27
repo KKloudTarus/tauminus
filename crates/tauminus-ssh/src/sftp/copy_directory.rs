@@ -144,11 +144,31 @@ with tempfile.TemporaryDirectory() as folder:
         old.unlink()
         old.write_bytes(contents)
     assert during(replace) == "CHANGED"
+    # The file was opened before it was moved aside. What is read already is
+    # written, and the time of the file set back.
+    old.write_bytes(contents)
+    # The time of a change may be as coarse as the system's clock tick. The
+    # helper starts long after the move.
+    time.sleep(0.05)
+    writer = os.open(old, os.O_RDWR)
+    def once(fd, count):
+        os.read = read
+        chunk = read(fd, count)
+        assert 0 < len(chunk) < len(contents)
+        time_before = os.fstat(writer).st_mtime_ns
+        os.pwrite(writer, b"edit", 0)
+        os.utime(old, ns=(time_before, time_before))
+        assert os.fstat(writer).st_mtime_ns == time_before
+        return chunk
+    os.read = once
+    assert digest(old) == "CHANGED"
+    assert old.read_bytes()[:4] == b"edit"
+    os.close(writer)
     # A slow disk: each look at the clock is five seconds later.
     clock = itertools.count(step=5)
     time.monotonic = lambda: next(clock)
     old.write_bytes(contents)
-    assert said(old)[:2] == ["reading"] * 2
+    assert said(old)[:3] == ["reading", "reading", "reading"]
     assert digest(old) == "DIGEST " + hashlib.sha256(contents).hexdigest()
 "#;
     let mut python = Command::new("python3")
@@ -194,6 +214,8 @@ print("__TAUMINUS_DIR_END__")"#;
 /// How long one request to the helper may take, or be silent when it reads a
 /// whole file.
 const HELPER_TIME: Duration = Duration::from_secs(20);
+/// What the helper says while it reads a file.
+const READING: &str = "reading\n";
 
 /// A channel may finish before its exit status or framed reply arrives.
 fn directory_reply(
@@ -406,7 +428,11 @@ impl Sftp {
             SftpError::Server("The server could not read the existing file to check it".into())
         };
         let reply = self
-            .helper_request(&["digest-file", path], None, Patience::Silence(HELPER_TIME))
+            .helper_request(
+                &["digest-file", path],
+                None,
+                Patience::Silence(HELPER_TIME, READING),
+            )
             .await
             .map_err(|error| match error {
                 // Its text is about writing.
