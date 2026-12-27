@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { commands, type CommandLineView } from "./bindings.ts";
+import { type CommandError, type CommandLineView, commands } from "./bindings.ts";
 import { SessionCommandError } from "./sessions.ts";
 
 export type { CommandLineView };
@@ -13,7 +13,9 @@ export interface CommandLineClient {
   remove(): Promise<CommandLineView>;
 }
 
-async function view(call: ReturnType<typeof commands.commandLineStatus>): Promise<CommandLineView> {
+async function view(
+  call: Promise<{ status: "ok"; data: CommandLineView } | { status: "error"; error: CommandError }>,
+): Promise<CommandLineView> {
   const result = await call;
   if (result.status === "error") throw new SessionCommandError(result.error);
   return result.data;
