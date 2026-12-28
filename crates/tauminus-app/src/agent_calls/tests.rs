@@ -2662,3 +2662,20 @@ async fn a_limits_file_of_another_shape_or_type_launches_nothing() {
         assert_eq!(world.launches().len(), 0, "{text:?}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_first_task_no_reply_line_can_carry_ends_the_worker() {
+    let world = world();
+    let shell = world.shell();
+    world
+        .adapters
+        .task_not_in_args
+        .store(true, Ordering::SeqCst);
+    lock(&world.adapters.replies).push_back(Ok(Delivery::Hold));
+    let id = world.start(shell, &"\n".repeat(400_000)).await;
+    world.works(&id).await;
+    assert_eq!(*lock(&world.terminals.closed), [world.session(&id)]);
+    world.exits(&id, 1).await;
+    let status = changed(world.calls.wait(shell, Some(&id)).await.unwrap());
+    assert_eq!(report(&status).0, "error");
+}
