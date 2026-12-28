@@ -83,6 +83,9 @@ and this project adheres to
 
 ### Fixed
 
+- An agent's question is not answered from its row while a kept terminal is
+  being painted again: the picture may show another question or a shell
+  ([#1181](https://github.com/KKloudTarus/tauminus/issues/1181)).
 - An automatic write, **Send text** or a broadcast decided at a prompt is
   refused while a kept terminal is being painted again after a reconnect, in
   the pane it goes to and in the pane it was decided at, until the prompt the

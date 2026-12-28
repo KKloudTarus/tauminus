@@ -1242,8 +1242,17 @@ impl AgentSessions {
         hotkey: char,
     ) -> Result<(), AgentError> {
         let book = Arc::clone(&self.book);
+        let sessions = Arc::downgrade(&self.sessions);
         let admitted = Instant::now();
         let check: crate::ports::BeginWrite = Box::new(move |write| {
+            // A picture may have replaced the question, and the record hears
+            // of it only after its end. Taken before the book: nothing nests.
+            let painted = sessions
+                .upgrade()
+                .is_none_or(|sessions| sessions.picture_pending(id).unwrap_or(true));
+            if painted {
+                return false;
+            }
             let mut book = book.lock().unwrap_or_else(PoisonError::into_inner);
             if book.current_stream_key(id).as_ref() != Some(&key) {
                 return false;

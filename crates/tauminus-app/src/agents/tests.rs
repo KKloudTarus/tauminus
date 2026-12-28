@@ -2322,6 +2322,115 @@ mod streams {
         assert!(duplicate.is_err());
     }
 
+    /// Whether the answer `revision` went out, decided at the writer after
+    /// `between` ran.
+    async fn answered(
+        world: &World,
+        key: &SessionKey,
+        session: SessionId,
+        revision: u64,
+        receiver: &mut mpsc::Receiver<crate::ports::TerminalInput>,
+        blocking: bool,
+        between: impl AsyncFnOnce(),
+    ) -> (bool, bool) {
+        let answering = world
+            .agents
+            .answer_question(key.clone(), session, revision, 'y');
+        tokio::pin!(answering);
+        let message = tokio::select! {
+            biased;
+            result = &mut answering => panic!("returned before handoff: {result:?}"),
+            message = receiver.recv() => message.unwrap(),
+        };
+        between().await;
+        let sent = decide(message, blocking);
+        (answering.await.is_ok(), sent)
+    }
+
+    /// A picture may replace the question on screen: its key is refused at
+    /// both writers until the picture's end, then checked as before.
+    #[tokio::test]
+    async fn a_question_is_not_answered_while_a_picture_is_painted() {
+        for blocking in [false, true] {
+            let world = world();
+            let host = HostRef::Local;
+            let token = LaunchToken::from_bytes([3; 16]);
+            let key = world.agents.reserve_plain(&host, &token);
+            world
+                .agents
+                .record_plain(request(&host), key.clone(), token.clone(), None, None)
+                .unwrap();
+            // Not flagged as an agent's: that session would wait for its tap.
+            let (session, output, mut input) = gate_stream_with_input(&world, false);
+            world.agents.attach(&key, session).unwrap();
+            let first = offer_smart_question(&world, &key, session, 1, "First");
+            start_painting(&world, session, &output, b"Choose").await;
+            let painted = answered(
+                &world,
+                &key,
+                session,
+                first,
+                &mut input,
+                blocking,
+                async || {},
+            )
+            .await;
+            assert_eq!(painted, (false, false), "the same, blocking {blocking}");
+            end_painting(&world, session, &output, true).await;
+            let ended = answered(
+                &world,
+                &key,
+                session,
+                first,
+                &mut input,
+                blocking,
+                async || {},
+            )
+            .await;
+            assert_eq!(ended, (true, true), "the same, blocking {blocking}");
+
+            let second = offer_smart_question(&world, &key, session, 2, "Second");
+            start_painting(&world, session, &output, b"Choose").await;
+            let mut third = 0;
+            let replaced = answered(
+                &world,
+                &key,
+                session,
+                second,
+                &mut input,
+                blocking,
+                async || {
+                    third = offer_smart_question(&world, &key, session, 3, "Third");
+                },
+            )
+            .await;
+            assert_eq!(replaced, (false, false), "replaced, blocking {blocking}");
+            end_painting(&world, session, &output, false).await;
+            let old = answered(
+                &world,
+                &key,
+                session,
+                second,
+                &mut input,
+                blocking,
+                async || {},
+            )
+            .await;
+            assert_eq!(old, (false, false), "replaced, blocking {blocking}");
+            let new = answered(
+                &world,
+                &key,
+                session,
+                third,
+                &mut input,
+                blocking,
+                async || {},
+            )
+            .await;
+            assert_eq!(new, (true, true), "the new one, blocking {blocking}");
+        }
+    }
+
     /// A child's question of the same kind hides the root's: the keys the root
     /// offered are refused at dispatch.
     #[tokio::test]
