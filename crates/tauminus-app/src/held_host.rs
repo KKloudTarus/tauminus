@@ -435,6 +435,9 @@ impl Listing {
 
     /// Whether a session that listened at `socket` would be in it.
     fn covers(&self, socket: Option<&str>) -> bool {
+        if self.place.as_ref().is_some_and(|(_, missing)| *missing) {
+            return false;
+        }
         let (Some((folder, missing)), Some(socket)) = (&self.place, socket) else {
             return true;
         };
@@ -616,6 +619,7 @@ mod tests {
             let place = format!(r#"{{"folder":"{folder}","missing":{missing}}}"#);
             let without = || listed(&place);
             let with = || listed(&format!("{place}{row}"));
+            assert_eq!(without().covers(None), !missing, "{what}, unknown socket");
             let found = without().look_up(id, Some(&socket));
             assert_eq!(found.map(|one| one.is_some()).ok(), there.then_some(false));
             let left = without().orphan(id, Some(&socket));

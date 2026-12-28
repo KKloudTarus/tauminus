@@ -1179,6 +1179,7 @@ impl HolderDial for Kept {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     struct NoLinks;
 
@@ -1298,6 +1299,7 @@ mod tests {
     struct FakeHost(Arc<FakeState>);
 
     struct FakeState {
+        missing: std::sync::atomic::AtomicBool,
         /// What the list says of the session, `None` when it has none.
         state: Mutex<Option<&'static str>>,
         stops: Mutex<std::collections::VecDeque<Stop>>,
@@ -1309,6 +1311,7 @@ mod tests {
     impl FakeHost {
         fn new(state: Option<&'static str>, stops: &[Stop]) -> Self {
             Self(Arc::new(FakeState {
+                missing: std::sync::atomic::AtomicBool::new(false),
                 state: Mutex::new(state),
                 stops: Mutex::new(stops.iter().copied().collect()),
                 launching: tokio::sync::Notify::new(),
@@ -1325,6 +1328,11 @@ mod tests {
             const WHOLE: &str = "tauminus-list-is-whole\n";
             let mut state = self.0.state.lock().unwrap();
             if command.contains("hold-list") {
+                if self.0.missing.load(Ordering::SeqCst) {
+                    return format!(
+                        "{{\"folder\":\"/h\",\"missing\":true,\"lost_is_over\":true}}\n{WHOLE}"
+                    );
+                }
                 let id = HeldId::from_bytes([1; 16]);
                 let row = state.map_or_else(String::new, |state| {
                     format!("{{\"id\":\"{id}\",\"state\":\"{state}\"}}\n")
@@ -1462,6 +1470,50 @@ mod tests {
                 let over = tokio::time::timeout(Duration::from_secs(300), over).await;
                 assert!(over.is_ok(), "{what}: it is tried for ever");
                 assert_eq!((store.ending(), host.stops_left()), (left, 0), "{what}");
+            }
+        }
+    }
+
+    /// Nothing of the app can tell of it later, so it goes on while it may.
+    #[tokio::test(start_paused = true)]
+    async fn a_missing_host_folder_keeps_the_close_until_its_session_returns() {
+        for socket in [None, Some("/h/one.sock".to_owned())] {
+            for present in [false, true] {
+                let host = FakeHost::new(
+                    present.then_some("running"),
+                    if present { &[Stop::Ends] } else { &[] },
+                );
+                host.0.missing.store(true, Ordering::SeqCst);
+                let store = Arc::new(PausedStore::default());
+                store.go(true);
+                let shells = shells(Arc::new(host.clone()), &store);
+                let saved = saved_host();
+                let id = HeldId::from_bytes([1; 16]);
+                let mut record = HostSession::new(id, &saved, &HeldNote::default());
+                record.socket.clone_from(&socket);
+                shells.save(record).await.unwrap();
+                shells.end_later(id, &saved.id).await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                assert_eq!(
+                    store.ending(),
+                    Some(true),
+                    "missing folder, socket {socket:?}"
+                );
+                assert_eq!(host.stops_left(), usize::from(present));
+                // A new app reads the still-pending close and retries it.
+                drop(shells);
+                host.0.missing.store(false, Ordering::SeqCst);
+                let restored = self::shells(Arc::new(host.clone()), &store);
+                restored.end_later(id, &saved.id).await;
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    while store.ending().is_some() {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(host.stops_left(), 0);
+                assert_eq!(*host.0.state.lock().unwrap(), None);
             }
         }
     }
