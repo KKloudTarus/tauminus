@@ -181,7 +181,7 @@ last turn** ([ADR 0037](adr/0037-agent-status-from-events.md)).
 
 ### 2.3 Status sources and trust
 
-Sources, in order of precedence:
+Sources, which hold the status as the rules after them say:
 
 1. The agent CLI's hooks or official integration.
 2. **OSC 7501**, the open Program Status Protocol:
@@ -193,8 +193,11 @@ Sources, in order of precedence:
    part the user scrolled to).
 4. Only a known running process.
 
-- A live hook beats screen rules. When the process exits, the hook loses its
-  precedence.
+- While OSC 7501 is live it holds the status: a hook's Idle, Working or Needs
+  input moves nothing, and its turn end, cancel and session end still act. A
+  prompt the screen shows wins over OSC 7501 and over a live hook. Otherwise a
+  live hook beats screen rules; when the process exits, the hook loses its
+  precedence ([ADR 0037](adr/0037-agent-status-from-events.md)).
 - A report older than one already applied from the same source is ignored.
 - Screen rules may set the activity, never a Completed result: a turn they see
   end is Unconfirmed. OSC 9, OSC 777 and BEL count only as weak evidence of
