@@ -57,9 +57,18 @@ fn install(place: &Place, folder: &str, program: &[u8]) -> PathBuf {
     let folder = place.root.join("guard").join(folder);
     std::fs::create_dir_all(&folder).unwrap();
     let file = folder.join("tauminus-guard");
-    // Never over one that may run.
+    // Never over one that may run. Another process writes it: what another test
+    // starts meanwhile would hold a file open that this one writes, and Linux
+    // runs no program that is open for writing.
     let new = folder.join("new");
-    std::fs::write(&new, program).unwrap();
+    let mut writer = Command::new("/bin/sh")
+        .args(["-c", "exec cat > \"$0\""])
+        .arg(&new)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writer.stdin.take().unwrap().write_all(program).unwrap();
+    assert!(writer.wait().unwrap().success());
     std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::rename(&new, &file).unwrap();
     file
