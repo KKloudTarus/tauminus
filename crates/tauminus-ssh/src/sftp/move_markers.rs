@@ -24,8 +24,6 @@ pub(super) struct Store {
 pub(super) struct Abandoned {
     entries: VecDeque<PathBuf>,
     scope: [String; 3],
-    cursor: Option<PathBuf>,
-    cursor_lease: Option<File>,
 }
 
 #[derive(Debug)]
@@ -113,43 +111,12 @@ impl Store {
     /// an OPEN cancelled before its reply may still create a marker later.
     pub(super) async fn abandoned(&self) -> Result<Abandoned, SftpError> {
         let directory = self.directory.clone();
-        let scope = self.scope.clone();
-        tokio::task::spawn_blocking(move || -> std::io::Result<Abandoned> {
-            use std::io::Read as _;
-            let empty = || Abandoned {
-                entries: VecDeque::new(),
-                scope: scope.clone(),
-                cursor: None,
-                cursor_lease: None,
-            };
+        let entries = tokio::task::spawn_blocking(move || -> std::io::Result<VecDeque<PathBuf>> {
             let listing = match std::fs::read_dir(&directory) {
                 Ok(listing) => listing,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(empty()),
-                Err(error) => return Err(error),
-            };
-            // Only pre-capture cleanup uses this nonblocking cursor lease.
-            // Probe, publication and restore never acquire it.
-            let mut options = std::fs::OpenOptions::new();
-            options.read(true).write(true).create(true).truncate(false);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            let lease = options.open(directory.join(".cleanup.lock"))?;
-            match lease.try_lock() {
-                Ok(()) => {}
-                Err(std::fs::TryLockError::WouldBlock) => return Ok(empty()),
-                Err(std::fs::TryLockError::Error(error)) => return Err(error),
-            }
-            let cursor = directory.join(".cleanup-cursor");
-            let position = match File::open(&cursor) {
-                Ok(file) => {
-                    let mut text = String::new();
-                    file.take(128).read_to_string(&mut text)?;
-                    let name = text.trim_end_matches('\n');
-                    name.strip_prefix(".tauminus-move-v2-")
-                        .is_some_and(token)
-                        .then(|| name.to_owned())
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(VecDeque::new());
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => return Err(error),
             };
             let mut names = Vec::new();
@@ -162,20 +129,14 @@ impl Store {
                 }
             }
             names.sort_unstable();
-            if let Some(position) = position {
-                let start = names.partition_point(|name| name <= &position);
-                names.rotate_left(start);
-            }
-            Ok(Abandoned {
-                entries: names.into_iter().map(|name| directory.join(name)).collect(),
-                scope,
-                cursor: Some(cursor),
-                cursor_lease: Some(lease),
-            })
+            Ok(names.into_iter().map(|name| directory.join(name)).collect())
         })
         .await
-        .map_err(std::io::Error::other)?
-        .map_err(SftpError::from)
+        .map_err(std::io::Error::other)??;
+        Ok(Abandoned {
+            entries,
+            scope: self.scope.clone(),
+        })
     }
 }
 
@@ -195,56 +156,24 @@ fn sync_receipt_directories(
     Err(std::io::ErrorKind::InvalidInput.into())
 }
 
-fn save_cursor(path: &Path, marker: &str) -> std::io::Result<()> {
-    use rand::RngExt as _;
-    let directory = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
-    let temporary = directory.join(format!(
-        ".cleanup-next-{:032x}",
-        rand::rng().random::<u128>()
-    ));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let result = (|| {
-        let mut file = options.open(&temporary)?;
-        writeln!(file, "{marker}")?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temporary, path)?;
-        tauminus_pty::transfer_recovery::sync_directory(directory)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
-}
-
 impl Abandoned {
-    /// Open at most eight receipt leases and inspect at most 32 candidates.
-    /// Save progress even past live/absent markers before returning this batch.
+    /// The next inactive receipts, at most eight, with their locks held. An
+    /// empty batch means that every candidate has been looked at once.
     pub(super) async fn next_batch(&mut self) -> Result<Vec<Receipt>, SftpError> {
         let mut entries = std::mem::take(&mut self.entries);
         if entries.is_empty() {
             return Ok(Vec::new());
         }
         let scope = self.scope.clone();
-        let cursor = self.cursor.clone();
-        let lease = self.cursor_lease.take();
-        let (entries, receipts, lease) = tokio::task::spawn_blocking(move || {
+        let (entries, receipts) = tokio::task::spawn_blocking(move || {
             use std::io::{Read as _, Seek as _};
             let mut receipts = Vec::new();
-            let mut last = None;
-            for _ in 0..32 {
-                let Some(path) = entries.pop_front() else {
-                    break;
-                };
+            while let Some(path) = entries.pop_front() {
                 let name = path
                     .file_name()
                     .and_then(|name| name.to_str())
                     .expect("validated receipt name")
                     .to_owned();
-                last = Some(name.clone());
                 let kind = match std::fs::symlink_metadata(&path) {
                     Ok(meta) => meta.file_type(),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -296,15 +225,11 @@ impl Abandoned {
                     break;
                 }
             }
-            if let Some((cursor, last)) = cursor.as_ref().zip(last.as_ref()) {
-                save_cursor(cursor, last)?;
-            }
-            Ok::<_, std::io::Error>((entries, receipts, lease))
+            Ok::<_, std::io::Error>((entries, receipts))
         })
         .await
         .map_err(std::io::Error::other)??;
         self.entries = entries;
-        self.cursor_lease = lease;
         Ok(receipts)
     }
 }
@@ -463,7 +388,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_new_cleanup_resumes_past_receipts_for_absent_markers() {
+    async fn one_cleanup_reaches_every_receipt_past_live_requests() {
         use rand::RngExt as _;
         let context = SftpMoveMarkers {
             state: std::env::temp_dir().join(format!(
@@ -473,38 +398,40 @@ mod tests {
             host: "host".into(),
             login: "login".into(),
         };
-        for index in 0..40 {
-            drop(
-                Store::new(&context, "/folder")
-                    .remember(
-                        &format!(".tauminus-move-v2-{index:032x}"),
-                        &format!("{:032x}", index + 1),
-                    )
-                    .await
-                    .unwrap(),
-            );
-        }
-        let mut visited = std::collections::BTreeSet::new();
-        for _ in 0..5 {
-            let batch = Store::new(&context, "/folder")
-                .abandoned()
-                .await
-                .unwrap()
-                .next_batch()
+        let store = Store::new(&context, "/folder");
+        let mut live = Vec::new();
+        for index in 0..73 {
+            let receipt = store
+                .remember(
+                    &format!(".tauminus-move-v2-{index:032x}"),
+                    &format!("{:032x}", index + 1),
+                )
                 .await
                 .unwrap();
-            assert!(batch.len() <= 8);
-            for receipt in &batch {
-                visited.insert(receipt.request[0].clone());
+            // More requests in progress than one batch come first.
+            if index < 33 {
+                live.push(receipt);
             }
-            // No remote marker appeared. Keep its receipt for a possible late OPEN.
-            drop(batch);
         }
+        let mut abandoned = store.abandoned().await.unwrap();
+        let mut visited = Vec::new();
+        loop {
+            let batch = abandoned.next_batch().await.unwrap();
+            assert!(batch.len() <= 8);
+            if batch.is_empty() {
+                break;
+            }
+            // No remote marker appeared. Keep each receipt for a possible late OPEN.
+            visited.extend(batch.iter().map(|receipt| receipt.request[0].clone()));
+        }
+        let expected: Vec<_> = (33..73)
+            .map(|index| format!(".tauminus-move-v2-{index:032x}"))
+            .collect();
         assert_eq!(
-            visited.len(),
-            40,
-            "a later Replace must reach every retained request"
+            visited, expected,
+            "one Replace reaches every inactive request"
         );
+        drop(live);
         std::fs::remove_dir_all(context.state).unwrap();
     }
 

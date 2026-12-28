@@ -217,31 +217,34 @@ The final content check happens before capture. A program can write to the
 original after that check, including through a handle it already held; such
 writes remain in the retained original and may not prevent publication. Replace
 does not make the original immutable. A changed version detected before capture
-is a conflict. An uncertain result after a rename keeps the swap journal so the
-next connection can reconcile both names.
+is a conflict. A capture that is known not to have moved the original, because
+the helper was never told to go on or the system refused its rename, removes the
+swap journal. An uncertain result keeps it so the next connection can reconcile
+both names. For a free name, a move that is known not to have started falls back to
+the exclusive create and copy.
 
 The helper reports while hashing. After 20 seconds without a word the comparison
 stops without moving the original. The move has a separate deadline, and marker
 cleanup has a bounded grace period that cannot change a confirmed move into a
 failure. Every probe, capture, publication and restore saves its own immutable
-marker receipt locally before creating even a partial remote nonce. Each
+marker receipt locally once the helper asks for the marker, and before creating
+even a partial remote nonce. A command the server refuses leaves no receipt. Each
 request holds only its own receipt lock, including during background marker
 cleanup after cancellation. The receipt and newly created containing directory entries are synced through
 the pre-existing state storage boundary before the remote marker can be created.
 Unchanged ancestors above that boundary need no read/list permission.
 Directory-entry fsync is provided by the shared recovery helper on Unix. That
 helper is a no-op on Windows; power-loss durability of newly created directory
-entries has not been verified there. Before capture, the next Replace in
-that folder skips live requests without waiting and verifies a fresh SFTP
-namespace before cleaning recorded abandoned markers. Missing markers retain
-their receipts in case a cancelled SFTP OPEN finishes later. Each Replace sends
-at most one cleanup command for eight inactive receipts, inspecting at most 32
-local candidates. A persisted cursor advances past absent and live markers so
-later requests eventually reach the rest. Selecting that batch still enumerates
-and sorts local receipt names; it does not bound local enumeration time or disk
-usage. A nonblocking cursor lock serializes only this pre-capture selection;
-publication, restore and probes do not acquire it. Probes and unrelated files
-are never cleanup authority.
+entries entries has not been verified there. Before it compares the original or writes the
+swap journal, the next Replace in that folder clears every recorded abandoned
+marker, eight inactive receipts per command, each time through a freshly verified
+SFTP namespace. or writes the swap journal, the next Replace in that folder clears every
+recorded abandoned marker, eight inactive receipts per command, each time through
+a freshly verified SFTP namespace. It skips live requests without waiting. Missing
+markers retain their receipts in case a cancelled SFTP OPEN finishes later, so
+the number of commands, local enumeration time and disk usage grow with the
+retained receipts. A refused cleanup stops the Replace with the original in place
+and no journal. Probes and unrelated files are never cleanup authority.
 
 On an SSH host the original is never deleted. It stays beside the new file under
 that name, and the finished transfer names it, so every Replace leaves one more

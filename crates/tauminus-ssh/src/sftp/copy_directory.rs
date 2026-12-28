@@ -600,6 +600,24 @@ const MARKER_CLEANUP_TIME: Duration = Duration::from_secs(2);
 /// What the helper says while it reads a file.
 const READING: &str = "reading\n";
 
+/// Why a file move gave no confirmed success.
+#[derive(Debug)]
+pub(super) enum MoveError {
+    /// No name was moved: the helper was not told to go on, or the system
+    /// refused its rename.
+    NotMoved(SftpError),
+    /// Any other answer, or none: the move may have happened.
+    Other(SftpError),
+}
+
+impl From<MoveError> for SftpError {
+    fn from(error: MoveError) -> Self {
+        match error {
+            MoveError::NotMoved(error) | MoveError::Other(error) => error,
+        }
+    }
+}
+
 /// Marker removal cannot change a result already confirmed by the helper.
 async fn file_operation_with_cleanup<T, E>(
     operation: impl Future<Output = Result<T, SftpError>>,
@@ -649,6 +667,17 @@ async fn an_unconfirmed_move_keeps_its_operation_deadline() {
         panic!("{result:?}");
     };
     assert!(why.contains("Timed out waiting for a file replacement"));
+}
+
+/// The name of `from`, which has to be in the same folder as `to`.
+fn sibling_name<'a>(from: &'a str, to: &str) -> Result<&'a str, SftpError> {
+    from.rsplit_once('/')
+        .filter(|_| {
+            from.starts_with('/')
+                && tauminus_domain::remote_parent(from) == tauminus_domain::remote_parent(to)
+        })
+        .map(|(_, name)| name)
+        .ok_or(SftpError::Changed)
 }
 
 /// A channel may finish before its exit status or framed reply arrives.
@@ -887,20 +916,15 @@ impl Sftp {
         from: &str,
         to: &str,
         markers: &SftpMoveMarkers,
-    ) -> Result<bool, SftpError> {
+    ) -> Result<bool, MoveError> {
         if !self.has_directory_helper().await {
             return if self.transfer_transport_closed() {
-                Err(SftpError::Closed)
+                Err(MoveError::NotMoved(SftpError::Closed))
             } else {
                 Ok(false)
             };
         }
-        let source = from.rsplit('/').next().ok_or(SftpError::Changed)?;
-        if tauminus_domain::remote_parent(from) != tauminus_domain::remote_parent(to)
-            || !from.starts_with('/')
-        {
-            return Err(SftpError::Changed);
-        }
+        let source = sibling_name(from, to).map_err(MoveError::NotMoved)?;
         self.run_file_move("move-file", to, source, None, markers, None)
             .await
     }
@@ -912,23 +936,17 @@ impl Sftp {
         to: &str,
         proof: &str,
         markers: &SftpMoveMarkers,
-    ) -> Result<(), SftpError> {
-        let source = from.rsplit('/').next().ok_or(SftpError::Changed)?;
-        if !from.starts_with('/')
-            || tauminus_domain::remote_parent(from) != tauminus_domain::remote_parent(to)
-        {
-            return Err(SftpError::Changed);
-        }
+    ) -> Result<(), MoveError> {
+        let source = sibling_name(from, to).map_err(MoveError::NotMoved)?;
         #[cfg(feature = "testing")]
         crate::testing::reached(crate::testing::Step::BeforeApprovedMove, from);
-        self.clear_owned_move_markers(to, markers).await?;
         if self
             .run_file_move("move-file", to, source, Some(proof), markers, None)
             .await?
         {
             Ok(())
         } else {
-            Err(SftpError::Changed)
+            Err(MoveError::NotMoved(SftpError::Changed))
         }
     }
 
@@ -987,15 +1005,24 @@ impl Sftp {
         }
     }
 
+    /// Checks the original saved as `original` beside the public `target`.
     pub(super) async fn verify_original(
         &self,
-        path: &str,
+        original: &str,
+        target: &str,
         proof: &str,
         markers: &SftpMoveMarkers,
     ) -> Result<(), SftpError> {
-        let source = path.rsplit('/').next().ok_or(SftpError::Changed)?;
+        let source = sibling_name(original, target)?;
         if self
-            .run_file_move("verify-original", path, source, Some(proof), markers, None)
+            .run_file_move(
+                "verify-original",
+                target,
+                source,
+                Some(proof),
+                markers,
+                None,
+            )
             .await?
         {
             Ok(())
@@ -1068,7 +1095,9 @@ impl Sftp {
             })
     }
 
-    async fn clear_owned_move_markers(
+    /// Clears every marker that an earlier request recorded for the folder of
+    /// `to` and left there. It ends before a Replace records or moves anything.
+    pub(super) async fn clear_owned_move_markers(
         &self,
         to: &str,
         markers: &SftpMoveMarkers,
@@ -1077,12 +1106,14 @@ impl Sftp {
         let mut abandoned = super::move_markers::Store::new(markers, parent)
             .abandoned()
             .await?;
-        let batch = abandoned.next_batch().await?;
-        if !batch.is_empty() {
+        loop {
+            let batch = abandoned.next_batch().await?;
+            if batch.is_empty() {
+                return Ok(());
+            }
             self.run_file_move("clean-file-markers", to, "", None, markers, Some(&batch))
                 .await?;
         }
-        Ok(())
     }
 
     /// The helper pins the parent before asking SFTP for its namespace proof.
@@ -1095,20 +1126,18 @@ impl Sftp {
         proof: Option<&str>,
         markers: &SftpMoveMarkers,
         abandoned: Option<&[super::move_markers::Receipt]>,
-    ) -> Result<bool, SftpError> {
+    ) -> Result<bool, MoveError> {
         use rand::RngExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
         use tauminus_domain::{remote_join, remote_parent};
 
-        let parent = remote_parent(to).ok_or(SftpError::Changed)?;
-        if !to.starts_with('/') {
-            return Err(SftpError::Changed);
-        }
+        let parent = remote_parent(to)
+            .filter(|_| to.starts_with('/'))
+            .ok_or(MoveError::NotMoved(SftpError::Changed))?;
         let marker_name = format!(".tauminus-move-v2-{:032x}", rand::rng().random::<u128>());
         let marker = remote_join(parent, &marker_name);
         let nonce = format!("{:032x}", rand::rng().random::<u128>());
-        let owned = super::move_markers::Store::new(markers, parent)
-            .remember(&marker_name, &nonce)
-            .await?;
+        let store = super::move_markers::Store::new(markers, parent);
         let previous = abandoned
             .unwrap_or_default()
             .iter()
@@ -1122,33 +1151,18 @@ impl Sftp {
         if abandoned.is_some() {
             args.push(&previous);
         }
-        let encoded: Vec<_> = args
-            .iter()
-            .map(|arg| HEXLOWER.encode(arg.as_bytes()))
-            .collect();
-        let encoded_args: Vec<_> = encoded.iter().map(String::as_str).collect();
-        let command = python_command(&HEXLOWER.encode(HELPER.as_bytes()), &encoded_args);
-        let connection = self.connection.as_ref().ok_or(SftpError::Closed)?;
+        let started = AtomicBool::new(false);
         let operation = async {
-            let permit = connection
-                .acquire_exec_permit()
-                .await
-                .map_err(SftpError::Server)?;
-            let mut stream =
-                connection
-                    .interactive_exec(command, permit)
-                    .await
-                    .map_err(|error| {
-                        if self.transfer_transport_closed() {
-                            SftpError::Closed
-                        } else {
-                            SftpError::Server(error)
-                        }
-                    })?;
+            let mut stream = self.open_move_command(&args).await?;
             let (capture, guard) = self
-                .read_move_reply(&mut stream, &marker, &nonce, owned)
+                .read_move_reply(
+                    &mut stream,
+                    (parent, &marker_name, &nonce),
+                    &store,
+                    &started,
+                )
                 .await?;
-            let result = self.helper_reply(&args, &capture);
+            let result = self.move_answer(&args, &capture);
             #[cfg(feature = "testing")]
             if action == "move-file" && matches!(result.as_deref(), Ok("OK")) {
                 crate::testing::reached(
@@ -1162,31 +1176,39 @@ impl Sftp {
             }
             Ok((result, guard))
         };
-        let removed = std::sync::atomic::AtomicBool::new(false);
+        let removed = AtomicBool::new(false);
         let (result, guard) = file_operation_with_cleanup(
             operation,
             async {
                 self.raw.remove(marker.as_str()).await.map(|_| {
-                    removed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    removed.store(true, Ordering::Relaxed);
                 })
             },
             &marker,
         )
-        .await?;
+        .await
+        .map_err(|error| {
+            if started.load(Ordering::Relaxed) {
+                MoveError::Other(error)
+            } else {
+                MoveError::NotMoved(error)
+            }
+        })?;
         guard.disarm();
-        if removed.load(std::sync::atomic::Ordering::Relaxed) {
+        if removed.load(Ordering::Relaxed) {
             guard.retire_move_receipt().await;
         }
         let reply = result?;
         if let Some(names) = reply.strip_prefix("CLEARED") {
-            let names = names.trim_start();
             // These names were observed and removed through the fresh namespace.
             // Missing names deliberately keep their receipts for late OPENs.
-            if let Some(receipts) = abandoned {
-                for receipt in receipts {
-                    if names.split(',').any(|name| name == receipt.request[0]) {
-                        receipt.retire_observed().await;
-                    }
+            for receipt in abandoned.unwrap_or_default() {
+                if names
+                    .trim_start()
+                    .split(',')
+                    .any(|name| name == receipt.request[0])
+                {
+                    receipt.retire_observed().await;
                 }
             }
             return Ok(true);
@@ -1194,16 +1216,60 @@ impl Sftp {
         match reply.as_str() {
             "OK" => Ok(true),
             "UNSUPPORTED" => Ok(false),
-            _ => Err(SftpError::Changed),
+            _ => Err(MoveError::Other(SftpError::Changed)),
         }
     }
 
+    async fn open_move_command(
+        &self,
+        args: &[&str],
+    ) -> Result<tauminus_app::ports::TerminalStream, SftpError> {
+        let encoded: Vec<_> = args
+            .iter()
+            .map(|arg| HEXLOWER.encode(arg.as_bytes()))
+            .collect();
+        let encoded_args: Vec<_> = encoded.iter().map(String::as_str).collect();
+        let command = python_command(&HEXLOWER.encode(HELPER.as_bytes()), &encoded_args);
+        let connection = self.connection.as_ref().ok_or(SftpError::Closed)?;
+        let permit = connection
+            .acquire_exec_permit()
+            .await
+            .map_err(SftpError::Server)?;
+        connection
+            .interactive_exec(command, permit)
+            .await
+            .map_err(|error| {
+                if self.transfer_transport_closed() {
+                    SftpError::Closed
+                } else {
+                    SftpError::Server(error)
+                }
+            })
+    }
+
+    /// The answer of a helper that was told to go on.
+    fn move_answer(
+        &self,
+        args: &[&str],
+        capture: &crate::connection::ExecCapture,
+    ) -> Result<String, MoveError> {
+        self.helper_reply(args, capture).map_err(|error| {
+            // Once `move-file` has renamed, it reports any failure as `IO`.
+            match directory_reply(capture, || false) {
+                Ok("DENIED" | "DISK_FULL") if args[0] == "move-file" => MoveError::NotMoved(error),
+                _ => MoveError::Other(error),
+            }
+        })
+    }
+
+    /// Sets `started` before the helper can be told to go on. While it is
+    /// unset, whatever fails here has moved no name.
     async fn read_move_reply(
         &self,
         stream: &mut tauminus_app::ports::TerminalStream,
-        marker: &str,
-        nonce: &str,
-        owned: super::move_markers::Receipt,
+        (parent, marker, nonce): (&str, &str, &str),
+        store: &super::move_markers::Store,
+        started: &std::sync::atomic::AtomicBool,
     ) -> Result<(crate::connection::ExecCapture, super::transfer::OpenGuard), SftpError> {
         use tauminus_app::ports::{TerminalEvent, TerminalInput};
 
@@ -1213,7 +1279,6 @@ impl Sftp {
             signaled: false,
         };
         let mut guard = None;
-        let mut owned = Some(owned);
         while let Some(event) = stream.events.recv().await {
             match event {
                 TerminalEvent::Output(bytes) => {
@@ -1229,14 +1294,12 @@ impl Sftp {
                             .split(|byte| *byte == b'\n')
                             .any(|line| line == b"__TAUMINUS_MOVE_READY__")
                     {
-                        guard = Some(
-                            self.write_move_marker(
-                                marker,
-                                nonce,
-                                owned.take().expect("one marker request"),
-                            )
-                            .await?,
-                        );
+                        // Recorded once the helper asks for the marker, so a
+                        // refused command leaves no receipt behind.
+                        let owned = store.remember(marker, nonce).await?;
+                        let path = tauminus_domain::remote_join(parent, marker);
+                        guard = Some(self.write_move_marker(&path, nonce, owned).await?);
+                        started.store(true, std::sync::atomic::Ordering::Relaxed);
                         stream
                             .input
                             .send(TerminalInput::Data(vec![b'1']))
@@ -1268,7 +1331,7 @@ impl Sftp {
     ) -> Result<super::transfer::OpenGuard, SftpError> {
         use russh_sftp::protocol::{FileAttributes, OpenFlags};
 
-        let file = self
+        let opened = self
             .raw
             .open(
                 marker,
@@ -1278,8 +1341,24 @@ impl Sftp {
                     ..FileAttributes::default()
                 },
             )
-            .await
-            .map_err(super::server_error)?;
+            .await;
+        let file = match opened {
+            Ok(file) => file,
+            Err(error) => {
+                // The server answered this OPEN, so it makes no file later. The
+                // receipt goes only when the name is seen to be absent as well.
+                if matches!(error, russh_sftp::client::error::Error::Status(_))
+                    && self
+                        .raw
+                        .lstat(marker)
+                        .await
+                        .is_err_and(|missing| super::transfer::is_absent(&missing))
+                {
+                    owned.retire().await;
+                }
+                return Err(super::server_error(error));
+            }
+        };
         let guard = super::transfer::OpenGuard::new(self, Some(marker));
         guard.hold_move_receipt(owned);
         guard.set_handle(&file.handle);

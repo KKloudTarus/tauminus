@@ -28,6 +28,7 @@ use super::{
     read_part_record, read_record, read_remote, remove_if_file, remove_part, resumable,
     target_state, with_suffix, write_owner,
 };
+use crate::sftp::copy_directory::MoveError;
 use crate::sftp::{Sftp, base_name, is_eof, server_error};
 
 /// Opens `path` for reading, as a regular file.
@@ -614,9 +615,12 @@ impl Writer {
 
     /// Capture shares the folder's marker history before any public name is
     /// removed. A different account gets its own ownership and lock namespace.
-    async fn capture_original(&self, name: &str, proof: Option<&str>) -> Result<(), SftpError> {
+    async fn capture_original(&self, name: &str, proof: Option<&str>) -> Result<(), MoveError> {
         let Some(proof) = proof else {
-            return self.move_file(&self.job.to, name).await;
+            return self
+                .move_file(&self.job.to, name)
+                .await
+                .map_err(MoveError::Other);
         };
         self.sftp
             .move_approved(
@@ -969,6 +973,14 @@ impl RemoteWrite for Writer {
                     )));
                 }
                 let proof = if let Some(approval) = self.approval {
+                    // Earlier markers go before the comparison and the swap
+                    // record: a refusal here has changed nothing to recover.
+                    self.sftp
+                        .clear_owned_move_markers(
+                            &self.job.to,
+                            &tauminus_app::ports::SftpMoveMarkers::for_copy(&self.job),
+                        )
+                        .await?;
                     let Some(proof) = self.version_proof(&self.job.to, approval).await? else {
                         return self.conflict(&part, &handle).await;
                     };
@@ -1007,15 +1019,23 @@ impl RemoteWrite for Writer {
                         aside = Some(name);
                     }
                     // Gone meanwhile: nothing was moved.
-                    Err(SftpError::Changed) => {
+                    Err(
+                        MoveError::NotMoved(SftpError::Changed)
+                        | MoveError::Other(SftpError::Changed),
+                    ) => {
                         self.clear_swap().await;
                         if self.interactive || self.approval.is_some() {
                             return self.conflict(&part, &handle).await;
                         }
                     }
+                    // The original kept its name: there is nothing to recover.
+                    Err(MoveError::NotMoved(error)) => {
+                        self.clear_swap().await;
+                        return Err(error);
+                    }
                     // Maybe done, maybe not: the record stays for the next
                     // try to settle.
-                    Err(error) => return Err(error),
+                    Err(MoveError::Other(error)) => return Err(error),
                 }
             }
             let mode = copy_mode(meta.mode, judged_by);
@@ -1469,6 +1489,7 @@ async fn verify_retained_original(
     if let Some(proof) = &swap.origin {
         sftp.verify_original(
             &swap.aside,
+            &swap.target,
             proof,
             &tauminus_app::ports::SftpMoveMarkers::for_copy(job),
         )
@@ -1662,7 +1683,7 @@ fn tag() -> u64 {
     rand::rng().random()
 }
 
-pub(super) fn is_absent(error: &russh_sftp::client::error::Error) -> bool {
+pub(in crate::sftp) fn is_absent(error: &russh_sftp::client::error::Error) -> bool {
     use russh_sftp::client::error::Error as RawError;
     matches!(error, RawError::Status(s) if s.status_code == russh_sftp::protocol::StatusCode::NoSuchFile)
 }

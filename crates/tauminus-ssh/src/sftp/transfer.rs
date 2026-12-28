@@ -27,10 +27,12 @@ use tauminus_domain::{Source, Start, plan, tail_start};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::watch;
 
+use super::copy_directory::MoveError;
 use super::{InFlight, Sftp, is_eof, server_error};
 
 mod exclusive_copy;
 mod relay;
+pub(super) use relay::is_absent;
 pub use relay::{RemoteSwapInfo, read_remote_swap_info};
 
 pub(super) use relay::{open_read, open_write};
@@ -1347,16 +1349,49 @@ async fn publish_free_copy(
     if cancelled() {
         return Err(SftpError::Cancelled);
     }
-    match sftp.try_move_exclusive(part, target, markers).await {
+    let not_moved = match sftp.try_move_exclusive(part, target, markers).await {
         Ok(true) => return Ok(false),
-        Ok(false) => {}
-        Err(e @ SftpError::Exists(_)) => return Err(e),
-        Err(error) => {
+        Ok(false) => None,
+        Err(MoveError::Other(e @ SftpError::Exists(_))) => return Err(e),
+        // Nothing was moved, so the copy below is the only publication.
+        Err(MoveError::NotMoved(error)) if !matches!(error, SftpError::Closed) => {
+            tracing::warn!(%target, ?error, "an exclusive move did not start; copying instead");
+            Some(error)
+        }
+        Err(MoveError::NotMoved(error) | MoveError::Other(error)) => {
             return Err(SftpError::PublicationIncomplete(format!(
                 "The server did not confirm the move from {part} to {target} ({error}). Check both names before retrying."
             )));
         }
+    };
+    match (
+        copy_to_free_name(sftp, part, target, &cancelled, reader).await,
+        not_moved,
+    ) {
+        (Ok(()), _) => Ok(true),
+        (
+            Err(
+                error @ (SftpError::Exists(_)
+                | SftpError::Cancelled
+                | SftpError::PublicationIncomplete(_)),
+            ),
+            _,
+        )
+        | (Err(error), None) => Err(error),
+        (Err(error), Some(not_moved)) => Err(SftpError::PublicationIncomplete(format!(
+            "{target} was not published ({not_moved}; {error}). The completed file is at {part}"
+        ))),
     }
+}
+
+/// Creates `target` exclusively and copies the completed stage into it.
+async fn copy_to_free_name(
+    sftp: &Sftp,
+    part: &str,
+    target: &str,
+    cancelled: &(impl Fn() -> bool + Sync),
+    reader: &mut Option<(String, OpenGuard)>,
+) -> Result<(), SftpError> {
     if reader.is_none() {
         *reader = Some(stage_reader(sftp, part).await?);
     }
@@ -1386,7 +1421,7 @@ async fn publish_free_copy(
         {
             return Err(SftpError::Changed);
         }
-        exclusive_copy::copy(sftp, source, &output, size, &cancelled).await?;
+        exclusive_copy::copy(sftp, source, &output, size, cancelled).await?;
         let meta = FileAttributes {
             permissions: Some(permissions),
             atime: attrs.atime.zip(attrs.mtime).map(|t| t.0),
@@ -1429,7 +1464,7 @@ async fn publish_free_copy(
             "Could not finish {target} ({error}). The destination may be incomplete; the completed file is at {part}"
         )));
     }
-    Ok(true)
+    Ok(())
 }
 
 async fn create_free_destination(
@@ -1482,7 +1517,7 @@ pub(super) async fn publish_new(
                 Ok(()) => return Ok(true),
                 Err(RawError::Status(_)) => match sftp.raw.lstat(target).await {
                     Ok(_) => return Err(SftpError::Exists(target.to_owned())),
-                    Err(missing) if relay::is_absent(&missing) => {}
+                    Err(missing) if is_absent(&missing) => {}
                     Err(lookup) => return Err(SftpError::PublicationIncomplete(format!(
                         "Could not establish whether {target} exists ({lookup}). The staging name is at {part}"
                     ))),
@@ -1516,7 +1551,7 @@ pub(super) async fn publish_new(
     match result {
         Ok(true) => match sftp.raw.remove(part).await {
             Ok(_) => Ok(()),
-            Err(e) if relay::is_absent(&e) => Ok(()),
+            Err(e) if is_absent(&e) => Ok(()),
             Err(e) => Err(SftpError::PublicationIncomplete(format!(
                 "The file was published at {target}. Its staging name {part} could not be removed: {e}"
             ))),
