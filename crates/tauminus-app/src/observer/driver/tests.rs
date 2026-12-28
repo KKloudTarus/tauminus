@@ -1475,7 +1475,6 @@ async fn a_prompt_shows_again_after_the_program_withdraws_its_report() {
     for chunks in [
         vec![[WORKING, CLEAR].concat()],
         vec![WORKING.into(), CLEAR.into()],
-        vec![CLEAR.into()],
     ] {
         let (world, readers, pane) = read_world().await;
         readers.says(0, 1, prompt).await;
@@ -1495,6 +1494,21 @@ async fn a_prompt_shows_again_after_the_program_withdraws_its_report() {
         );
         assert_eq!(shown.rule.unwrap().rule, "rule-2");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_release_of_nothing_keeps_the_reader_and_its_prompt() {
+    let (world, readers, pane) = read_world().await;
+    readers.says(0, 1, ScreenReport::NeedsInput(None)).await;
+    pane.output(b"\x1b]7501;state=clear\x07");
+    wait(10).await;
+    pump(&pane);
+    assert_eq!((readers.made(), readers.ended(0)), (1, 0));
+    let shown = row(&world);
+    assert_eq!(
+        (shown.activity, shown.source),
+        (Activity::NeedsInput, Some(Source::Screen))
+    );
 }
 
 #[tokio::test(start_paused = true)]

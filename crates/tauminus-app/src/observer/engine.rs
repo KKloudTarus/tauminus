@@ -877,7 +877,8 @@ impl RunTracker {
                 };
                 batch
                     .status_report(session, generation, process, &report, stamp)
-                    .map(|_| pane.reread = true)
+                    // A report that changed nothing leaves the reader be.
+                    .map(|changed| pane.reread |= changed)
             }
             StatusChange::Gap => batch.status_gap(session, generation, process),
             // An observed run has no hook whose question it would answer.

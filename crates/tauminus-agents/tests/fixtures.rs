@@ -1327,6 +1327,36 @@ async fn a_shell_mark_from_the_cli_itself_does_not_move_the_silence_deadline() {
     );
 }
 
+/// A `clear` with no report to release says nothing: the reader and its
+/// three seconds of silence stay.
+#[tokio::test(start_paused = true)]
+async fn a_release_of_nothing_does_not_move_the_silence_deadline() {
+    const BARE: &str = "\x1b]7501;state=clear\x07";
+    const NAMED: &str = "\x1b]7501;app=gemini-cli:state=clear\x07";
+    const REPORT: &str = "\x1b]7501;app=gemini-cli:state=working\x07";
+    for (released, clear) in [(false, BARE), (true, BARE), (true, NAMED)] {
+        let typed = running("gemini-cli", GEMINI_WORKING).await;
+        if released {
+            typed.output(format!("{REPORT}{NAMED}").as_bytes()).await;
+            wait(500).await;
+        }
+        assert_eq!(typed.activity(), Some(Activity::Working));
+        assert_eq!(typed.row().unwrap().source, Some(Source::Screen));
+        let (started, serial) = (typed.started(), typed.row().unwrap().result_serial);
+        typed.shows("The answer.").await;
+        wait(2800).await;
+        typed.output(clear.as_bytes()).await;
+        wait(400).await;
+        let row = typed.row().unwrap();
+        assert_eq!(
+            (row.activity, row.result, row.result_serial),
+            (Activity::Idle, Some(TurnResult::Unconfirmed), serial + 1),
+            "{released} {clear:?}"
+        );
+        assert_eq!(typed.started(), started, "{released} {clear:?}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_checkpoint_larger_than_the_queue_reaches_the_reader() {
     let size = TerminalSize::new(600, 500).unwrap();

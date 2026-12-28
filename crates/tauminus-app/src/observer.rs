@@ -778,7 +778,8 @@ impl Batch<'_> {
     /// pane's reports.
     ///
     /// The screen is read no more once the program reports itself, so what
-    /// the rules said goes with the first report.
+    /// the rules said goes with the first report. A `clear` with no report to
+    /// release is none: it changes nothing.
     ///
     /// Only a report of the root record that names the run's product in
     /// `app` counts, and the root record's release, which Codex sends with
@@ -812,6 +813,12 @@ impl Batch<'_> {
             || !(release || report.app.as_deref() == Some(run.status.cli.as_str()))
         {
             return Err(Rejected::Unbound);
+        }
+        let reported = run.state.and_then(|state| state.osc_report());
+        if report.state == StatusState::Clear
+            && reported.is_none_or(|last| last == StatusState::Clear)
+        {
+            return Ok(false);
         }
         let last = run.state.map_or_else(
             || AgentState::discovered(stamp.at),
