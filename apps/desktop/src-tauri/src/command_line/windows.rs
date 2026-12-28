@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The user's `Path` in the registry. Other entries and the value's type stay
-//! as they are, and a value that cannot be read in full is never written.
+//! as they are, and a value that cannot be read in full is never written. A
+//! value Install made, and that holds nothing else, goes with Remove.
 
 use std::path::Path;
 
-use super::UserShells;
+use super::{Added, UserShells};
 
 /// The user's `Path` value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +23,8 @@ pub(super) trait UserEnvironment: Send + Sync {
     /// `None` when there is no `Path` value.
     fn read(&self) -> Result<Option<Stored>, String>;
     fn write(&self, value: &Stored) -> Result<(), String>;
+    /// Removes the `Path` value.
+    fn delete(&self) -> Result<(), String>;
     /// Tells running programs that the environment changed.
     fn broadcast(&self);
 }
@@ -141,9 +144,11 @@ impl<E: UserEnvironment> UserShells for UserPath<E> {
             .is_some_and(|value| find(&value.units, &folder).is_some()))
     }
 
-    fn add(&self, copy: &Path) -> Result<Option<String>, String> {
+    fn add(&self, copy: &Path) -> Result<Option<Added>, String> {
         let folder = folder(copy)?;
-        let value = self.0.read()?.unwrap_or(Stored {
+        let value = self.0.read()?;
+        let made = value.is_none();
+        let value = value.unwrap_or(Stored {
             expand: true,
             units: Vec::new(),
         });
@@ -155,10 +160,13 @@ impl<E: UserEnvironment> UserShells for UserPath<E> {
             ..value
         })?;
         self.0.broadcast();
-        Ok(Some(folder.to_owned()))
+        Ok(Some(Added {
+            entry: folder.to_owned(),
+            made,
+        }))
     }
 
-    fn remove(&self, _copy: &Path, entry: Option<&str>) -> Result<(), String> {
+    fn remove(&self, _copy: &Path, entry: Option<&str>, made: bool) -> Result<(), String> {
         let Some(entry) = entry else {
             return Ok(());
         };
@@ -166,10 +174,14 @@ impl<E: UserEnvironment> UserShells for UserPath<E> {
             return Ok(());
         };
         if let Some(without) = without_entry(&value.units, &units(entry)) {
-            self.0.write(&Stored {
-                units: without,
-                ..value
-            })?;
+            if made && without.is_empty() {
+                self.0.delete()?;
+            } else {
+                self.0.write(&Stored {
+                    units: without,
+                    ..value
+                })?;
+            }
             self.0.broadcast();
         }
         Ok(())
@@ -193,7 +205,7 @@ mod registry {
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_EXPAND_SZ, REG_SZ,
-        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
@@ -299,6 +311,18 @@ mod registry {
             }
         }
 
+        fn delete(&self) -> Result<(), String> {
+            let key = Key::open(KEY_SET_VALUE)?;
+            let name = wide("Path");
+            // SAFETY: `name` ends in NUL and the key is open.
+            let status = unsafe { RegDeleteValueW(key.0, name.as_ptr()) };
+            if matches!(status, ERROR_SUCCESS | ERROR_FILE_NOT_FOUND) {
+                Ok(())
+            } else {
+                Err(failed(status))
+            }
+        }
+
         fn broadcast(&self) {
             let what = wide("Environment");
             // SAFETY: `what` ends in NUL and lives through the call, which
@@ -349,6 +373,15 @@ pub(super) mod tests {
             }
             *self.writes.lock().unwrap() += 1;
             *self.value.lock().unwrap() = Some(value.clone());
+            Ok(())
+        }
+
+        fn delete(&self) -> Result<(), String> {
+            if *self.unwritable.lock().unwrap() {
+                return Err("cannot write".into());
+            }
+            *self.writes.lock().unwrap() += 1;
+            *self.value.lock().unwrap() = None;
             Ok(())
         }
 
@@ -454,7 +487,8 @@ pub(super) mod tests {
             *memory.value.lock().unwrap() = Some(before.clone());
             let path = UserPath(Arc::clone(&memory));
             assert_eq!(path.finds(&copy()), Ok(false));
-            assert_eq!(path.add(&copy()).unwrap().as_deref(), Some(OURS));
+            let added = path.add(&copy()).unwrap().map(|added| added.entry);
+            assert_eq!(added.as_deref(), Some(OURS));
             assert_eq!(path.add(&copy()), Ok(None));
             assert_eq!(path.finds(&copy()), Ok(true));
             assert_eq!(
@@ -464,9 +498,9 @@ pub(super) mod tests {
                     units: units(&format!(r"%A%\x;C:\y;{OURS}"))
                 })
             );
-            path.remove(&copy(), None).unwrap();
-            path.remove(&copy(), Some(OURS)).unwrap();
-            path.remove(&copy(), Some(OURS)).unwrap();
+            path.remove(&copy(), None, false).unwrap();
+            path.remove(&copy(), Some(OURS), false).unwrap();
+            path.remove(&copy(), Some(OURS), false).unwrap();
             assert_eq!(memory.value.lock().unwrap().clone(), Some(before));
             assert_eq!(*memory.writes.lock().unwrap(), 2);
             assert_eq!(*memory.told.lock().unwrap(), 2);
@@ -477,7 +511,7 @@ pub(super) mod tests {
     fn a_missing_value_is_made_and_an_unreadable_one_is_never_written() {
         let memory = Arc::new(Memory::default());
         let path = UserPath(Arc::clone(&memory));
-        path.remove(&copy(), Some(OURS)).unwrap();
+        path.remove(&copy(), Some(OURS), false).unwrap();
         assert_eq!(*memory.writes.lock().unwrap(), 0);
         path.add(&copy()).unwrap();
         assert_eq!(
@@ -490,7 +524,7 @@ pub(super) mod tests {
         *memory.unreadable.lock().unwrap() = true;
         assert!(path.finds(&copy()).is_err());
         assert!(path.add(&copy()).is_err());
-        assert!(path.remove(&copy(), Some(OURS)).is_err());
+        assert!(path.remove(&copy(), Some(OURS), false).is_err());
         assert_eq!(*memory.writes.lock().unwrap(), 1);
         assert!(path.add(Path::new("a;b/tauminus")).is_err());
     }

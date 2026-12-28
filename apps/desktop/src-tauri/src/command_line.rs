@@ -39,12 +39,22 @@ trait UserShells: Send + Sync {
     fn finds(&self, copy: &Path) -> Result<bool, String>;
     /// Gives the entry it added to a list the user edits too, which only the
     /// record can tell from theirs later.
-    fn add(&self, copy: &Path) -> Result<Option<String>, String>;
+    fn add(&self, copy: &Path) -> Result<Option<Added>, String>;
     /// Removes what [`Self::add`] made for `copy`, and nothing else: from such
-    /// a list only `entry`, which the record kept.
-    fn remove(&self, copy: &Path, entry: Option<&str>) -> Result<(), String>;
+    /// a list only `entry`, which the record kept, and the list itself when
+    /// `made` says that Install made it and nothing else is in it.
+    fn remove(&self, copy: &Path, entry: Option<&str>, made: bool) -> Result<(), String>;
     /// What may keep an installed command from being found.
     fn warning(&self) -> Option<String>;
+}
+
+/// What [`UserShells::add`] put in a list the user edits too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Added {
+    /// As it was written.
+    entry: String,
+    /// There was no list before.
+    made: bool,
 }
 
 /// The installed command.
@@ -79,6 +89,8 @@ struct Record {
     marked: bool,
     /// The `Path` entry Install added, as it wrote it.
     entry: Option<String>,
+    /// Install made the user's `Path` value too.
+    made: bool,
     /// Old copies moved aside while they ran, by file name and digest.
     old: Vec<(String, String)>,
 }
@@ -106,6 +118,10 @@ impl Record {
                 record.entry = Some(entry.to_owned());
                 continue;
             }
+            if line == "made path" {
+                record.made = true;
+                continue;
+            }
             let (digest, name) = line.strip_prefix("old ")?.split_once(' ')?;
             // Only a name an update gives, beside the copy.
             if !is_digest(digest) || !name.starts_with(MOVED_ASIDE) || name.contains(['/', '\\']) {
@@ -120,6 +136,9 @@ impl Record {
         let mut text = format!("{}\n{MARK}", self.copy);
         if let Some(entry) = &self.entry {
             let _ = write!(text, "\npath {entry}");
+        }
+        if self.made {
+            text.push_str("\nmade path");
         }
         for (name, digest) in &self.old {
             let _ = write!(text, "\nold {digest} {name}");
@@ -234,6 +253,7 @@ impl CommandLine {
                     return Err(foreign(&path));
                 };
                 record.entry = ours.entry;
+                record.made = ours.made;
                 record.old = ours.old;
                 self.write_record(&record)?;
                 Ok((record, previous))
@@ -365,15 +385,16 @@ impl CommandLine {
 
     /// Makes the shells find the copy, and records what that added.
     fn add_to_shells(&self, record: &Record) -> Result<(), String> {
-        let Some(entry) = self.shells.add(&self.copy)? else {
+        let Some(Added { entry, made }) = self.shells.add(&self.copy)? else {
             return Ok(());
         };
         let record = Record {
             entry: Some(entry.clone()),
+            made,
             ..record.clone()
         };
         self.write_record(&record).inspect_err(|_| {
-            let _ = self.shells.remove(&self.copy, Some(&entry));
+            let _ = self.shells.remove(&self.copy, Some(&entry), made);
         })
     }
 
@@ -400,9 +421,11 @@ impl CommandLine {
         let _one = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
         let record = self.recorded();
         let entry = record.as_ref().and_then(|record| record.entry.as_deref());
-        self.shells.remove(&self.copy, entry)?;
+        let made = record.as_ref().is_some_and(|record| record.made);
+        self.shells.remove(&self.copy, entry, made)?;
         if let Some(mut record) = record {
             record.entry = None;
+            record.made = false;
             // A copy that runs right now stays, and its record with it, so
             // that a later install knows it.
             let gone = if self.is_ours() {
@@ -482,11 +505,11 @@ impl UserShells for NoShells {
         Err(self.0.to_owned())
     }
 
-    fn add(&self, _copy: &Path) -> Result<Option<String>, String> {
+    fn add(&self, _copy: &Path) -> Result<Option<Added>, String> {
         Err(self.0.to_owned())
     }
 
-    fn remove(&self, _copy: &Path, _entry: Option<&str>) -> Result<(), String> {
+    fn remove(&self, _copy: &Path, _entry: Option<&str>, _made: bool) -> Result<(), String> {
         Err(self.0.to_owned())
     }
 

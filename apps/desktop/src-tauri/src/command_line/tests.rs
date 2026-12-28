@@ -53,6 +53,11 @@ fn record_in_path(content: &[u8], command: &CommandLine) -> String {
     format!("{}\npath {bin}", record_of(content))
 }
 
+/// And that Install made the user's `Path` value, which had none.
+fn record_made(content: &[u8], command: &CommandLine) -> String {
+    format!("{}\nmade path", record_in_path(content, command))
+}
+
 fn installed(view: &Result<CommandLineView, String>) -> bool {
     view.as_ref().unwrap().installed
 }
@@ -73,7 +78,7 @@ fn install_puts_a_copy_at_the_stable_path_and_remove_takes_it_away() {
     assert_eq!(fs::read_to_string(&command.copy).unwrap(), "build one");
     assert_eq!(
         fs::read_to_string(command.record()).unwrap(),
-        record_in_path(b"build one", &command)
+        record_made(b"build one", &command)
     );
     let bin = folder.path().join("data").join("bin");
     let value = memory.value.lock().unwrap().clone().unwrap();
@@ -84,13 +89,8 @@ fn install_puts_a_copy_at_the_stable_path_and_remove_takes_it_away() {
     assert!(!installed(&command.remove()));
     assert!(!command.copy.exists());
     assert!(!command.record().exists());
-    assert_eq!(
-        memory.value.lock().unwrap().clone(),
-        Some(Stored {
-            expand: true,
-            units: Vec::new()
-        })
-    );
+    // There was no value before Install.
+    assert_eq!(memory.value.lock().unwrap().clone(), None);
 }
 
 #[test]
@@ -108,7 +108,7 @@ fn an_update_replaces_the_installed_copy_at_the_same_path() {
     assert_eq!(fs::read_to_string(&command.copy).unwrap(), "build two");
     assert_eq!(
         fs::read_to_string(command.record()).unwrap(),
-        record_in_path(b"build two", &command)
+        record_made(b"build two", &command)
     );
     // An older copy of ours stays recognised across updates.
     *helper.lock().unwrap() = Some("build three");
@@ -189,7 +189,10 @@ fn a_copy_left_behind_after_remove_is_taken_over_by_the_next_install() {
     assert!(installed(&command.install()));
     // Simulate a running copy surviving `remove`: Path goes, copy and record stay.
     let bin = command.copy.parent().unwrap().to_str().unwrap();
-    command.shells.remove(&command.copy, Some(bin)).unwrap();
+    command
+        .shells
+        .remove(&command.copy, Some(bin), false)
+        .unwrap();
     assert!(!installed(&command.view()));
     assert!(command.is_ours());
 
@@ -259,14 +262,17 @@ fn a_failed_record_write_or_path_update_leaves_state_as_it_was() {
     fs::remove_dir(command.record()).unwrap();
     assert!(installed(&command.install()));
     let bin = command.copy.parent().unwrap().to_str().unwrap();
-    command.shells.remove(&command.copy, Some(bin)).unwrap();
+    command
+        .shells
+        .remove(&command.copy, Some(bin), false)
+        .unwrap();
     *helper.lock().unwrap() = Some("build two");
     *memory.unwritable.lock().unwrap() = true;
     assert!(command.install().is_err());
     assert_eq!(fs::read_to_string(&command.copy).unwrap(), "build one");
     assert_eq!(
         fs::read_to_string(command.record()).unwrap(),
-        record_in_path(b"build one", &command)
+        record_made(b"build one", &command)
     );
 }
 
@@ -353,7 +359,7 @@ fn a_running_command_is_moved_aside_and_that_file_alone_goes_later() {
     );
     assert_eq!(
         fs::read_to_string(command.record()).unwrap(),
-        record_in_path(b"newer", &command)
+        record_made(b"newer", &command)
     );
 }
 
@@ -529,4 +535,46 @@ fn a_record_that_names_a_file_elsewhere_removes_nothing() {
     command.remove().unwrap();
     assert_eq!(fs::read_to_string(&theirs).unwrap(), "mine");
     assert_eq!(fs::read_to_string(command.record()).unwrap(), record);
+}
+
+#[test]
+fn a_path_value_install_made_goes_with_remove_and_an_empty_one_stays() {
+    // None at first: Install makes the value, and Remove takes it away.
+    let Setup {
+        folder: _folder,
+        command,
+        helper,
+        memory,
+    } = setup();
+    assert!(installed(&command.install()));
+    *helper.lock().unwrap() = Some("build two");
+    command.refresh().unwrap();
+    assert!(installed(&command.install()));
+    assert!(!installed(&command.remove()));
+    assert_eq!(memory.value.lock().unwrap().clone(), None);
+    // An empty value was the user's, and stays.
+    let Setup {
+        folder: _folder,
+        command,
+        memory,
+        ..
+    } = setup();
+    set_path(&memory, "");
+    command.install().unwrap();
+    command.remove().unwrap();
+    assert_eq!(
+        memory.value.lock().unwrap().clone().map(|v| v.units),
+        Some(Vec::new())
+    );
+    // What the user added to the value meanwhile keeps it.
+    let Setup {
+        folder: _folder,
+        command,
+        memory,
+        ..
+    } = setup();
+    command.install().unwrap();
+    set_path(&memory, &format!("{};C:\\mine", path_text(&memory)));
+    command.remove().unwrap();
+    assert_eq!(path_text(&memory), "C:\\mine");
 }
