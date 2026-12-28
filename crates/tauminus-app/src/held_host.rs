@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use tauminus_domain::SessionId;
-use tauminus_domain::hold::{HeldId, Launch, Launched, NOTHING_RUNS, Nonce, TOLD};
+use tauminus_domain::hold::{HeldId, Launch, Launched, NOTHING_RUNS, Nonce, STILL_ENDING, TOLD};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::time::timeout;
 use tracing::debug;
@@ -190,12 +190,18 @@ impl HostHolders {
         Ok((done, said))
     }
 
-    /// Ends the session's program, and its holder with it. Whether nothing of
-    /// it runs now, and an error when the helper did not say.
-    async fn stop(&self, id: HeldId) -> Result<bool, String> {
+    /// Ends the session's program, and its holder with it. An error when the
+    /// helper did not say what came of it.
+    async fn stop(&self, id: HeldId) -> Result<Stopped, String> {
         let work = async {
             let (done, said) = self.did(&format!("hold-stop {id}")).await?;
-            Ok(done || nothing_runs(&said))
+            Ok(if done || nothing_runs(&said) {
+                Stopped::Over
+            } else if says(&said, STILL_ENDING) {
+                Stopped::Ending
+            } else {
+                Stopped::Refused
+            })
         };
         timeout(ANSWER, work)
             .await
@@ -212,6 +218,18 @@ impl HostHolders {
             explained: AtomicBool::new(false),
         })
     }
+}
+
+/// What came of a stop, as the helper said it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stopped {
+    /// Nothing of the session runs.
+    Over,
+    /// It was asked to end, and takes its time.
+    Ending,
+    /// The helper cannot end it. An older one also says this of a holder that
+    /// takes its time.
+    Refused,
 }
 
 /// Reaches one holder on a host.
@@ -489,7 +507,11 @@ pub fn orphan(text: &str, id: HeldId) -> Result<Option<Orphan>, String> {
 /// then, as it does when something may still run.
 #[must_use]
 pub fn nothing_runs(said: &str) -> bool {
-    said.lines().any(|line| line.trim_end() == NOTHING_RUNS)
+    says(said, NOTHING_RUNS)
+}
+
+fn says(said: &str, what: &str) -> bool {
+    said.lines().any(|line| line.trim_end() == what)
 }
 
 /// Without those whose program never ran: the app that started them died.

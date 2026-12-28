@@ -20,7 +20,7 @@ use tauminus_domain::{
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
-use super::{HostDial, HostHolders, HostWay, Reached};
+use super::{HostDial, HostHolders, HostWay, Reached, Stopped};
 use crate::agents::AgentSessions;
 use crate::held::{
     DialError, Dialled, HeldError, HeldSession, HistoryLimit, HolderDial, Looks, attach_later,
@@ -452,14 +452,14 @@ impl HostShells {
         launch.note = serde_json::to_vec(note).map_err(|error| plain(error.to_string()))?;
         let looks = self.0.profile.borrow().clone();
         launch.profile = looks.unwrap_or_else(|| profile(&Looks::default()));
-        let mut record = HostSession::new(id, host, note);
+        let record = HostSession::new(id, host, note);
         let mut opening = Opening {
             shells: self,
             id,
             host: &host.id,
             over: false,
         };
-        if let Err(why) = self.save(record.clone()).await {
+        if let Err(why) = self.save(record).await {
             opening.over = true;
             self.forget(id).await;
             return Err(plain(why));
@@ -475,11 +475,12 @@ impl HostShells {
                 return Err(plain(why));
             }
         };
-        record.socket = Some(waiting.socket);
-        if let Err(why) = self.save(record.clone()).await {
-            debug!(%id, why, "the socket of a session is asked for again later");
+        if !self.note_socket(id, &waiting.socket).await {
+            // Nobody attaches, so it ends with nothing run.
+            opening.over = true;
+            return Err(failed("the host was removed".into()));
         }
-        let dial = self.dial(&holders, id, record.socket);
+        let dial = self.dial(&holders, id, Some(waiting.socket));
         let fenced = fence.map(|fence| fence as &dyn QueueFence);
         let attached = attach_under(dial, session, fenced).await;
         opening.over = true;
@@ -723,6 +724,23 @@ impl HostShells {
         }
     }
 
+    /// Writes down where a session that was just started listens. `false` when
+    /// it was forgotten meanwhile, as its host was removed: that stays so.
+    async fn note_socket(&self, id: HeldId, socket: &str) -> bool {
+        let name = id.to_string();
+        let writing = self.writing(&name).lock_owned().await;
+        // Not the record it began with: the session may be about to end by now.
+        let record = self.known().iter().find(|one| one.id == name).cloned();
+        let Some(mut record) = record else {
+            return false;
+        };
+        record.socket = Some(socket.to_owned());
+        if let Err(why) = self.save_under_lock(record, writing).await {
+            debug!(%id, why, "the socket of a session is asked for again later");
+        }
+        true
+    }
+
     /// Writes down that the session is to end, so that a later run of the app
     /// sees to it if this one cannot. False when nothing is known of it.
     async fn mark_ending(&self, id: HeldId) -> bool {
@@ -851,8 +869,9 @@ impl Removing {
                     let Some(holders) = holders else {
                         return false;
                     };
-                    let mut refused = 0;
-                    while refused < GIVE_UP {
+                    // Also after refusals: a later look at the processes may
+                    // tell more, and nothing here can say so once this is over.
+                    loop {
                         // Given back before the wait, so that one that cannot
                         // end yet does not hold up the others.
                         let turn = turns.acquire().await;
@@ -861,10 +880,8 @@ impl Removing {
                         };
                         drop(turn);
                         debug!(%id, %why, "a session on a removed host is not ended yet");
-                        refused = why.refused(refused);
                         tokio::time::sleep(AGAIN).await;
                     }
-                    false
                 };
                 let ended = tokio::time::timeout_at(until, ending).await;
                 let ended = ended.unwrap_or(false);
@@ -931,7 +948,8 @@ impl Drop for Opening<'_> {
 /// Why a session on a host is not ended yet.
 #[derive(Debug, thiserror::Error)]
 enum NotEnded {
-    /// Its program is another user's, or nobody can tell which process it is.
+    /// Its program is another user's, or nobody can tell which process it or
+    /// its holder is.
     #[error("the host cannot end its program")]
     Refused,
     #[error("{0}")]
@@ -1004,12 +1022,11 @@ impl HostHolders {
         match first.map(|one| one.session.state) {
             None if !more => return Ok(()),
             Some(KeptState::Ended { .. } | KeptState::Lost { .. }) => {}
-            state => {
-                if !self.stop(id).await? {
-                    // A holder that was killed may only take its time.
-                    let holder = matches!(state, Some(KeptState::Here | KeptState::Unreachable));
-                    let waits = || NotEnded::Other("its holder did not end".into());
-                    return Err(if holder { waits() } else { NotEnded::Refused });
+            _ => {
+                match self.stop(id).await? {
+                    Stopped::Over => {}
+                    Stopped::Ending => return Err("it takes its time to end".to_owned().into()),
+                    Stopped::Refused => return Err(NotEnded::Refused),
                 }
                 // The first helpers do not say when they could not read what
                 // the holder ran, and forget that when they are asked to.
@@ -1195,7 +1212,6 @@ mod tests {
     struct PausedStore {
         records: Mutex<Vec<HostSession>>,
         saving: tokio::sync::Notify,
-        removed: tokio::sync::Notify,
         proceed: (Mutex<bool>, std::sync::Condvar),
     }
 
@@ -1219,7 +1235,6 @@ mod tests {
 
         fn remove(&self, id: &str) -> io::Result<()> {
             self.records.lock().unwrap().retain(|one| one.id != id);
-            self.removed.notify_one();
             Ok(())
         }
 
@@ -1232,19 +1247,31 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_host_removed_while_giving_up_does_not_return() {
-        let store = Arc::new(PausedStore::default());
-        let shells = HostShells::new(
-            Arc::new(NoLinks),
+    impl PausedStore {
+        /// Whether a save goes on until the end from now on.
+        fn go(&self, on: bool) {
+            *self.proceed.0.lock().unwrap() = on;
+            self.proceed.1.notify_all();
+        }
+
+        fn ending(&self) -> Option<bool> {
+            self.load().unwrap().first().map(|one| one.ending)
+        }
+    }
+
+    fn shells(links: Arc<dyn HostLinks>, store: &Arc<PausedStore>) -> HostShells {
+        HostShells::new(
+            links,
             store.clone(),
-            Arc::new(|_| unreachable!()),
+            Arc::new(|_| Ok(Secret::from_bytes([0; 32]))),
             Arc::new(|| Ok([0; 32])),
             Arc::new(|_| Launch::HISTORY),
         )
-        .unwrap();
-        let id = HeldId::from_bytes([1; 16]);
-        let host = SavedHost {
+        .unwrap()
+    }
+
+    fn saved_host() -> SavedHost {
+        SavedHost {
             id: HostId::parse("test").unwrap(),
             identity: None,
             login: Endpoint::new(
@@ -1253,7 +1280,293 @@ mod tests {
                 22,
             )
             .unwrap(),
-        };
+        }
+    }
+
+    /// What `hold-stop` does on a [`FakeHost`].
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Stop {
+        /// It fails and gives no reason, as the first helpers do.
+        Refused,
+        Ending,
+        CutOff,
+        Ends,
+    }
+
+    /// A host with one session, as its helper tells of it.
+    #[derive(Clone)]
+    struct FakeHost(Arc<FakeState>);
+
+    struct FakeState {
+        /// What the list says of the session, `None` when it has none.
+        state: Mutex<Option<&'static str>>,
+        stops: Mutex<std::collections::VecDeque<Stop>>,
+        /// A session was asked for, and may be there now.
+        launching: tokio::sync::Notify,
+        launched: tokio::sync::Notify,
+    }
+
+    impl FakeHost {
+        fn new(state: Option<&'static str>, stops: &[Stop]) -> Self {
+            Self(Arc::new(FakeState {
+                state: Mutex::new(state),
+                stops: Mutex::new(stops.iter().copied().collect()),
+                launching: tokio::sync::Notify::new(),
+                launched: tokio::sync::Notify::new(),
+            }))
+        }
+
+        fn stops_left(&self) -> usize {
+            self.0.stops.lock().unwrap().len()
+        }
+
+        fn says(&self, command: &str) -> String {
+            const FAILED: &str = "tauminus-it-failed\n";
+            const WHOLE: &str = "tauminus-list-is-whole\n";
+            let mut state = self.0.state.lock().unwrap();
+            if command.contains("hold-list") {
+                let id = HeldId::from_bytes([1; 16]);
+                let row = state.map_or_else(String::new, |state| {
+                    format!("{{\"id\":\"{id}\",\"state\":\"{state}\"}}\n")
+                });
+                let place = r#"{"folder":"/h","missing":false,"lost_is_over":true}"#;
+                return format!("{place}\n{row}{WHOLE}");
+            }
+            if command.contains("hold-forget") {
+                return WHOLE.into();
+            }
+            assert!(command.contains("hold-stop"), "{command}");
+            let stop = self.0.stops.lock().unwrap().pop_front();
+            match stop.expect("no more stops") {
+                Stop::Refused => FAILED.into(),
+                Stop::Ending => format!("tauminus-still-ending\n{FAILED}"),
+                Stop::CutOff => String::new(),
+                Stop::Ends => {
+                    *state = None;
+                    WHOLE.into()
+                }
+            }
+        }
+    }
+
+    impl SshConnection for FakeHost {
+        fn open_pipe<'a>(
+            &'a self,
+            command: &'a str,
+        ) -> BoxFuture<'a, Result<Box<dyn crate::held::Duplex>, ConnectError>> {
+            use tokio::io::AsyncWriteExt as _;
+            let (near, mut far) = tokio::io::duplex(64 * 1024);
+            if command.ends_with(" hold") {
+                let host = self.clone();
+                tokio::spawn(async move {
+                    host.0.launching.notify_one();
+                    host.0.launched.notified().await;
+                    let ready = tauminus_domain::hold::Launched::Ready {
+                        pid: 7,
+                        socket: b"/h/one.sock".to_vec(),
+                    };
+                    let _ = far.write_all(&ready.encode()).await;
+                });
+            } else {
+                let said = self.says(command);
+                tokio::spawn(async move { far.write_all(said.as_bytes()).await });
+            }
+            Box::pin(async { Ok(Box::new(near) as Box<dyn crate::held::Duplex>) })
+        }
+
+        fn open_shell<'a>(
+            &'a self,
+            _: TerminalSize,
+            _: &'a SessionOptions,
+        ) -> BoxFuture<'a, Result<TerminalStream, ConnectError>> {
+            unreachable!()
+        }
+
+        fn start_forward<'a>(
+            &'a self,
+            _: &'a tauminus_domain::Forward,
+        ) -> BoxFuture<'a, Result<crate::ports::ForwardHandle, crate::ports::TunnelError>> {
+            unreachable!()
+        }
+
+        fn open_sftp(
+            &self,
+        ) -> BoxFuture<'_, Result<Arc<dyn crate::ports::SftpPort>, ConnectError>> {
+            unreachable!()
+        }
+
+        fn is_open(&self) -> bool {
+            true
+        }
+
+        fn closed(&self) -> BoxFuture<'_, ()> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    impl HostLinks for FakeHost {
+        fn link<'a>(
+            &'a self,
+            _: &'a HostId,
+        ) -> BoxFuture<'a, Result<Arc<dyn SshConnection>, String>> {
+            Box::pin(async { Ok(Arc::new(self.clone()) as Arc<dyn SshConnection>) })
+        }
+
+        fn helper<'a>(
+            &'a self,
+            _: &'a HostId,
+            _: Option<&'a Arc<dyn SshConnection>>,
+        ) -> BoxFuture<'a, Result<String, NoHelper>> {
+            Box::pin(async { Ok("/h/guard".into()) })
+        }
+
+        fn older_helper<'a>(
+            &'a self,
+            _: &'a HostId,
+            _: Option<&'a Arc<dyn SshConnection>>,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<String, NoHelper>> {
+            unreachable!()
+        }
+    }
+
+    /// Whatever the list said before: a holder that answers nobody may be one
+    /// that the host cannot tell from another process.
+    #[tokio::test(start_paused = true)]
+    async fn refusals_count_and_a_stop_on_its_way_does_not() {
+        use Stop::{CutOff, Ending, Ends, Refused};
+        // What the next start of the app finds: `false` shows the session.
+        for (stops, left) in [
+            (&[Refused; 3][..], Some(false)),
+            (&[Ending, Ending, Ending, Ending, Ends], None),
+            (&[CutOff, CutOff, CutOff, CutOff, Ends], None),
+            (&[Refused, Refused, CutOff, Refused, Refused, Ends], None),
+            (&[Ending, Refused, Refused, Refused], Some(false)),
+        ] {
+            for state in ["unreachable", "running", "orphaned"] {
+                let what = format!("{state}, {stops:?}");
+                let host = FakeHost::new(Some(state), stops);
+                let store = Arc::new(PausedStore::default());
+                store.go(true);
+                let shells = shells(Arc::new(host.clone()), &store);
+                let (id, saved) = (HeldId::from_bytes([1; 16]), saved_host());
+                let record = HostSession::new(id, &saved, &HeldNote::default());
+                shells.save(record).await.unwrap();
+                shells.end_later(id, &saved.id).await;
+                assert_eq!(store.ending(), Some(true), "{what}");
+                let over = async {
+                    while store.ending() == Some(true) {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                };
+                let over = tokio::time::timeout(Duration::from_secs(300), over).await;
+                assert!(over.is_ok(), "{what}: it is tried for ever");
+                assert_eq!((store.ending(), host.stops_left()), (left, 0), "{what}");
+            }
+        }
+    }
+
+    /// Nothing of the app can tell of it later, so it goes on while it may.
+    #[tokio::test(start_paused = true)]
+    async fn a_removed_host_is_asked_again_after_refusals() {
+        use Stop::{Ends, Refused};
+        let host = FakeHost::new(Some("orphaned"), &[Refused, Refused, Refused, Ends]);
+        let store = Arc::new(PausedStore::default());
+        store.go(true);
+        let shells = shells(Arc::new(host.clone()), &store);
+        let saved = saved_host();
+        let id = HeldId::from_bytes([1; 16]);
+        let record = HostSession::new(id, &saved, &HeldNote::default());
+        shells.save(record).await.unwrap();
+        assert_eq!(shells.removing(&saved.id).await.end().await, 0);
+        assert_eq!((host.stops_left(), store.ending()), (0, None));
+        assert_eq!(*host.0.state.lock().unwrap(), None);
+    }
+
+    /// The host is removed from the app while a session starts on it.
+    #[tokio::test]
+    async fn a_late_answer_does_not_bring_back_a_session_of_a_removed_host() {
+        for when in ["before the answer", "while it is saved", "after that"] {
+            let host = FakeHost::new(None, &[]);
+            let store = Arc::new(PausedStore::default());
+            store.go(true);
+            let shells = shells(Arc::new(host.clone()), &store);
+            let saved = saved_host();
+            let opening = tokio::spawn({
+                let (shells, saved, host) = (shells.clone(), saved.clone(), host.clone());
+                async move {
+                    let id = SessionId::new(u128::from_be_bytes([1; 16]));
+                    let options = SessionOptions::default();
+                    let (size, note) = (TerminalSize::default(), HeldNote::default());
+                    let opened = shells
+                        .open(id, &saved, Arc::new(host), &options, size, &note)
+                        .await;
+                    opened
+                        .map(|_| ())
+                        .map_err(|why| matches!(why, NotKept::Failed(_)))
+                }
+            });
+            store.saving.notified().await;
+            host.0.launching.notified().await;
+            assert_eq!(store.ending(), Some(false), "{when}: it is written down");
+            let remove = async || shells.removing(&saved.id).await.end().await;
+            let opened = match when {
+                "before the answer" => {
+                    assert_eq!(remove().await, 0, "{when}");
+                    host.0.launched.notify_one();
+                    let opened = opening.await.unwrap();
+                    assert_eq!(opened, Err(true), "{when}: nobody attaches");
+                    opened
+                }
+                "while it is saved" => {
+                    store.go(false);
+                    host.0.launched.notify_one();
+                    store.saving.notified().await;
+                    let (left, ()) = tokio::join!(remove(), async {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        store.go(true);
+                    });
+                    assert_eq!(left, 0, "{when}");
+                    opening.await.unwrap()
+                }
+                _ => {
+                    host.0.launched.notify_one();
+                    let opened = opening.await.unwrap();
+                    assert_eq!(remove().await, 0, "{when}");
+                    opened
+                }
+            };
+            assert!(opened.is_err(), "{when}");
+            // What ends it in the background may still be removing the record.
+            let writing = shells.writing(&HeldId::from_bytes([1; 16]).to_string());
+            drop(writing.lock().await);
+            assert!(shells.known().is_empty(), "{when}");
+            assert_eq!(store.load().unwrap(), [], "{when}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_answer_does_not_undo_the_wish_to_end_a_session() {
+        let store = Arc::new(PausedStore::default());
+        store.go(true);
+        let shells = shells(Arc::new(NoLinks), &store);
+        let id = HeldId::from_bytes([1; 16]);
+        let record = HostSession::new(id, &saved_host(), &HeldNote::default());
+        shells.save(record).await.unwrap();
+        assert!(shells.mark_ending(id).await);
+        assert!(shells.note_socket(id, "/h/one.sock").await);
+        let saved = store.load().unwrap().remove(0);
+        assert_eq!(
+            (saved.ending, saved.socket.as_deref()),
+            (true, Some("/h/one.sock"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_host_removed_while_giving_up_does_not_return() {
+        let store = Arc::new(PausedStore::default());
+        let shells = shells(Arc::new(NoLinks), &store);
+        let (id, host) = (HeldId::from_bytes([1; 16]), saved_host());
         let mut record = HostSession::new(id, &host, &HeldNote::default());
         record.ending = true;
         shells.known().push(record.clone());
@@ -1267,11 +1580,11 @@ mod tests {
             let shells = shells.clone();
             async move { shells.forget(id).await }
         });
-        // Without serialization, removal completes while the save is paused.
-        // With it, removal waits and runs after the save.
-        let _ = tokio::time::timeout(Duration::from_millis(200), store.removed.notified()).await;
-        *store.proceed.0.lock().unwrap() = true;
-        store.proceed.1.notify_all();
+        // The save has the session's lock until it is through, and a removal
+        // takes that first.
+        let writing = shells.writing(&id.to_string());
+        assert!(writing.try_lock().is_err());
+        store.go(true);
         giving_up.await.unwrap();
         forgetting.await.unwrap();
         assert!(shells.known().is_empty());

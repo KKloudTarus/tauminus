@@ -53,8 +53,11 @@ Without the final marker it rejects the list so a live session cannot look lost.
 are shared. A session has three files: a lock the holder keeps for its whole life, a
 socket, and a record. A stop adds a fourth for as long as it runs. The record says when
 the program started and how it ended. It names both processes by number and start time,
-so that a number the system has given to another process is told apart from them. Where
-a start cannot be read, the process counts as running and is not killed, unless it is a
+so that a number the system has given to another process is told apart from them. The
+start is the one that the system says, which on macOS is a whole second from `ps`.
+Earlier releases noted the clock's time there. That is only near, and fits another
+process that got the number within a minute, so it is no proof. Where a start cannot be
+read or is only near, the process counts as running and is not killed, unless it is a
 holder whose first connection is still open. It holds no secret and nothing the terminal
 showed. Terminal content is never written to a disk.
 
@@ -81,13 +84,15 @@ fails and says that. Any other failure means that the program may still run, for
 because the record cannot be read. It is about the holder that has the session as it
 begins. Another one may take the session's name meanwhile, and even the number. So a
 record that is read later counts only when that holder wrote it, by its number and
-start, or while its first connection is still open. On macOS the noted start is only
-near, so there the number and start have to match a record that was read before. Where
-nobody can tell, `hold-stop` signals nobody else and fails.
+start, or while its first connection is still open. A start that is only near has to
+match a record that was read before. Where nobody can tell, `hold-stop` signals nobody
+else and fails.
 
 When `hold-stop` fails on this computer, the app opens no other shell in its place. On a
 host it goes on trying to end the session. When the host has answered three times in a
-row that it cannot end the program, the app gives up and its next start tells the user.
+row that it cannot end it, the app gives up and its next start tells the user. A stop
+that is still on its way says so and does not count, nor does an answer that was cut
+off. A helper that does not know those words yet only fails, which counts.
 A list that leaves sessions out is no proof that one of them is over. Neither is one
 without `lost_is_over` in its first line: the first helpers call a session lost also
 when its record cannot be read or its program is another user's. The app then says that
@@ -188,7 +193,9 @@ The app says that a session is over only when it knows. These are different:
 - **A saved host is deleted.** The question before that also counts the kept
   terminals that have no tab. The app connects to the host, deletes it, and only
   then ends its sessions, so a host that could not be deleted keeps them. That
-  takes at most 10 seconds, three at a time. What cannot be reached by then goes
+  takes at most 10 seconds, three at a time, and it asks again after a refusal until
+  then. A session that was just starting stays forgotten when its host answers late, and
+  its program does not run. What cannot be reached or ended by then goes
   on on the host, where `tauminus-guard hold-list` and `hold-stop` find it. A host
   that sync removes, since it was deleted on another device, keeps its sessions
   running.
