@@ -1990,3 +1990,36 @@ fn a_report_only_run_is_stale_while_its_link_is_down_and_a_picture_is_not_news()
     let back = p.hub.snapshot().rows[0].clone();
     assert_eq!((back.id, back.status.stale), (row.id, false));
 }
+
+/// A notice tells each request once (#1183): a report-only run counts them
+/// as a run with a process does.
+#[test]
+fn a_report_only_run_counts_each_request() {
+    let p = FakeProducer::new();
+    let g = p.hub.claim_reports(ssh(1).binding, false).unwrap();
+    let request = || p.hub.snapshot().rows[0].request;
+    let blocked = said(StatusState::Blocked(None), Some("claude-code"));
+    followed(&p.hub, 1, g, &blocked, 1).unwrap();
+    assert_eq!(request(), 1);
+    followed(&p.hub, 1, g, &blocked, 2).unwrap();
+    assert_eq!(request(), 1, "the same request again");
+    let working = said(StatusState::Working, Some("claude-code"));
+    followed(&p.hub, 1, g, &working, 3).unwrap();
+    followed(&p.hub, 1, g, &blocked, 4).unwrap();
+    assert_eq!(request(), 2, "asked again after working");
+    let asks = StatusReport {
+        question: Some(tauminus_domain::osc_status::AgentQuestion {
+            text: "Run ls?".to_owned(),
+            keys: Vec::new(),
+        }),
+        ..blocked.clone()
+    };
+    followed(&p.hub, 1, g, &asks, 5).unwrap();
+    assert_eq!(request(), 3, "another question");
+    // A `clear` with nothing to release is none.
+    let clear = said(StatusState::Clear, Some("claude-code"));
+    followed(&p.hub, 1, g, &clear, 6).unwrap();
+    assert_eq!(p.hub.snapshot().rows[0].status.activity, Activity::Unknown);
+    followed(&p.hub, 1, g, &blocked, 7).unwrap();
+    assert_eq!(request(), 4, "asked after a clear");
+}

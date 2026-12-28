@@ -26,6 +26,7 @@ export function paletteCommands(
   openAgent?: (row: AgentRowView) => void,
   agentList: AgentsSnapshot | undefined = shell.agentSessions?.getSnapshot(),
   worktrees?: { selectedProject: ProjectView | undefined; open: (project: ProjectView) => void },
+  observed = shell.observedRuns.getSnapshot().runs,
 ): Command[] {
   const hostNames = new Map(hosts.map((host) => [host.id, host.label]));
   const projectsById = new Map(projects.map((project) => [project.id, project]));
@@ -114,7 +115,7 @@ export function paletteCommands(
       group: "Navigate",
       label: "Needs input",
       keywords: ["attention", "waiting", "agents"],
-      target: reportedAttentionLabel(agentList, shell.observedRuns.getSnapshot().runs),
+      target: reportedAttentionLabel(agentList, observed),
       run: () => shell.agentActivity.setNeedsInputOpen(true),
     },
     ...openTabs,

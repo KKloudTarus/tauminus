@@ -562,8 +562,42 @@ fn reports_wait_in_the_records_without_their_text_and_a_query_is_told() {
             StatusState::Blocked(Some(tauminus_domain::agent_status::InputKind::Question))
         );
         assert_eq!(report.app.as_deref(), Some("codex"));
-        assert_eq!(report.question, None, "no text is kept");
+        let question = report.question.as_ref().expect("what stands for it");
+        assert!(
+            question.text != "Can I run ls?" && question.keys.is_empty(),
+            "no text is kept: {question:?}"
+        );
     }
+}
+
+/// A question that differs from the one before is a change of the records,
+/// in the output and in a holder's picture, though its text is not kept.
+#[test]
+fn a_new_question_is_a_change_and_its_text_is_not_kept() {
+    let ask = |message: &str| {
+        format!("\x1b]7501;state=blocked:kind=question:app=codex:msg={message}\x1b\\")
+    };
+    // "One?" and "Two?".
+    let (one, two) = ("T25lPw", "VHdvPw");
+    let (_hub, feed, mut queues) = passive(64);
+    let pane = pane(&feed, &mut queues, 1);
+    let records = pane.status();
+    let mut kept = Vec::new();
+    for (message, changes) in [(one, 1), (one, 0), (two, 1)] {
+        pane.output(ask(message).as_bytes());
+        let found = records.records().drain();
+        assert_eq!(found.len(), changes, "{message}: {found:?}");
+        kept.extend(found);
+    }
+    for (message, changed) in [(two, false), (one, true)] {
+        records.repaint_start();
+        let picture = format!("\x1b]7501;state=clear\x1b\\{}", ask(message));
+        records.repaint(picture.as_bytes(), false);
+        assert_eq!(records.repaint_end(), changed, "{message}");
+    }
+    kept.extend(records.records().drain());
+    let kept = format!("{kept:?}");
+    assert!(!kept.contains("One?") && !kept.contains("Two?"), "{kept}");
 }
 
 /// A notice with no room waits beside the queue, the newest in the place of

@@ -1000,10 +1000,29 @@ fn a_withdrawn_screen_leaves_what_another_source_says() {
     assert_eq!(both.activity(), Activity::Working);
     assert_eq!(both.source(), Some(Source::Osc7501));
     assert_eq!(both.screen_prompt_evidence(), None);
-    // Alone, the screen takes its status and its turn with it.
+    // Alone, the screen takes its status and its turn with it, and ends
+    // none: turning rules off says nothing of the turn.
     let alone = run(start(), &[screen(1, ScreenReport::Working), off]);
     assert_eq!(alone.activity(), Activity::Unknown);
-    assert_eq!(alone.result(), Some(TurnResult::Unconfirmed));
+    assert_eq!(alone.result(), None);
+    assert_eq!(alone.result_serial(), 0);
+    // An earlier result stays as it was, and the rules turned on again end no
+    // turn with what they see first.
+    let turns = run(
+        start(),
+        &[
+            screen(1, ScreenReport::Working),
+            screen(2, ScreenReport::Idle),
+            screen(3, ScreenReport::Working),
+        ],
+    );
+    let quiet = apply(turns, screen(4, ScreenReport::Withdrawn));
+    for state in [quiet, apply(quiet, screen(5, ScreenReport::Idle))] {
+        assert_eq!(
+            (state.result(), state.result_serial()),
+            (Some(TurnResult::Unconfirmed), turns.result_serial())
+        );
+    }
     // A launch nothing else reported on is not starting for ever.
     let launched = apply(AgentState::launched(HostTime(0)), off);
     assert_eq!(launched.activity(), Activity::Unknown);

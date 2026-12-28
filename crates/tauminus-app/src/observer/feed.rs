@@ -770,7 +770,7 @@ impl PaneState {
                 Found::Switch(switch) => switch_evidence(self, switch, &mut batch),
                 Found::Report(mut report) => {
                     // No text is kept.
-                    report.question = None;
+                    report.question = report.question.as_ref().map(crate::pane_status::unread);
                     batch.push(Pending::Report(report));
                 }
             }

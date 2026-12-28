@@ -203,8 +203,10 @@ Sources, in order of precedence:
   Needs input.
 - A CLI typed into a local terminal is read while it runs interactively and
   does not report itself with OSC 7501. For it alone, 3 s in which no rule
-  matches a complete screen means Idle. A one-shot command is never read. An
-  agent started from the app is always read, and silence never makes it Idle.
+  matches a complete screen means Idle. A one-shot command is never read, and
+  after the shell's prompt comes back the screen counts only once the CLI is
+  found running again. An agent started from the app is always read, and
+  silence never makes it Idle.
 - In an SSH or WSL terminal, and in a macOS one, no process can be read. There
   a CLI is known by its OSC 7501 reports alone: the report's `app` names it,
   and it has no screen rules. The app answers the status query over SSH, never

@@ -1275,3 +1275,93 @@ fn a_repaint_of_another_program_is_a_change() {
         assert_eq!(records.drain(), []);
     }
 }
+
+/// While a program is expected, a picture and another program's reports wait
+/// aside. Once it is gone they are the records', unless a read found it still
+/// there or the command ended.
+#[test]
+fn what_waits_aside_takes_over_when_the_expected_program_is_gone() {
+    let claude = || {
+        let mut records = StatusRecords::default();
+        records.expect("claude-code");
+        apply_pairs(&mut records, "app=claude-code:state=working");
+        records.drain();
+        records
+    };
+    let picture = || {
+        let mut painted = StatusRecords::default();
+        apply_pairs(&mut painted, "app=codex:state=blocked");
+        painted
+    };
+    let asked = |records: &mut StatusRecords| {
+        apply_pairs(records, "app=codex:state=blocked");
+    };
+    let painted = |records: &mut StatusRecords| {
+        assert!(!records.replace(picture(), HostTime(1)));
+    };
+    for brought in [&asked as &dyn Fn(&mut StatusRecords), &painted] {
+        // Nothing shows it.
+        let mut records = claude();
+        brought(&mut records);
+        assert_eq!(records.app(), Some("claude-code"));
+        assert_eq!(records.effective(), Some(StatusState::Working));
+        assert_eq!(drained(&mut records), []);
+        records.hand_over(records.mark());
+        assert_eq!(records.app(), Some("codex"));
+        assert_eq!(drained(&mut records), [Some(BLOCKED)]);
+
+        // The expected program was still there at a read issued after it.
+        let mut records = claude();
+        let before = records.mark();
+        brought(&mut records);
+        let mut early = records.clone();
+        early.drop_aside(before);
+        early.hand_over(early.mark());
+        assert_eq!(early.app(), Some("codex"), "a read from before it");
+        records.drop_aside(records.mark());
+        records.hand_over(records.mark());
+        assert_eq!((records.app(), records.effective()), (None, None));
+
+        // Its command ended.
+        let mut records = claude();
+        brought(&mut records);
+        records.end_command();
+        records.hand_over(records.mark());
+        assert_eq!(records.effective(), None);
+    }
+}
+
+/// Only one program's latest records wait aside.
+#[test]
+fn what_waits_aside_is_one_programs_latest() {
+    let mut records = StatusRecords::default();
+    records.expect("claude-code");
+    apply_pairs(&mut records, "app=codex:state=working");
+    apply_pairs(&mut records, "app=other:state=blocked");
+    apply_pairs(&mut records, "app=other:state=done");
+    let mut gone = records.clone();
+    gone.hand_over(gone.mark());
+    assert_eq!(
+        (gone.app(), gone.effective()),
+        (Some("other"), Some(StatusState::Done))
+    );
+    // What it cleared is not handed over.
+    apply_pairs(&mut records, "app=other:state=clear");
+    records.hand_over(records.mark());
+    assert_eq!(records.effective(), None);
+}
+
+/// A report of the program that took over, newer than what waits, stays.
+#[test]
+fn a_newer_report_of_another_program_is_not_overwritten() {
+    let mut records = StatusRecords::default();
+    records.expect("claude-code");
+    apply_pairs(&mut records, "app=codex:state=blocked");
+    let issued = records.mark();
+    apply_pairs(&mut records, "app=claude-code:state=working");
+    records.hand_over(issued);
+    assert_eq!(
+        (records.app(), records.effective()),
+        (Some("claude-code"), Some(StatusState::Working))
+    );
+}

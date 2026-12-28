@@ -142,7 +142,7 @@ use tauminus_domain::agent_status::{
     Activity, AgentState, Evidence, InputKind, ScreenReport, Source, Stamp, TurnResult,
     result_unseen,
 };
-use tauminus_domain::osc_status::{StatusReport, StatusState};
+use tauminus_domain::osc_status::{AgentQuestion, StatusReport, StatusState};
 use tauminus_domain::{HostRef, SessionId};
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
@@ -260,6 +260,9 @@ pub struct Observation {
     pub status: RunStatus,
     /// The result serial this device last showed.
     pub seen_serial: u64,
+    /// Counts the requests of the run, reported or read from its screen, so
+    /// two of one kind read apart. No view carries it.
+    pub request: u64,
     pub revision: u64,
 }
 
@@ -471,6 +474,10 @@ struct Run {
     /// The status machine its activity evidence went through; `None` until
     /// the first report.
     state: Option<AgentState>,
+    /// See [`Observation::request`].
+    request: u64,
+    /// Stands for the last question asked; the feed keeps no text of it.
+    question: Option<AgentQuestion>,
 }
 
 impl ObservationHub {
@@ -781,6 +788,8 @@ impl Batch<'_> {
                     status,
                     seen: 0,
                     state: None,
+                    request: 0,
+                    question: None,
                 });
                 state.runs.insert(id, session);
                 id
@@ -821,7 +830,8 @@ impl Batch<'_> {
     /// pane's reports.
     ///
     /// The screen is read no more once the program reports itself, so what
-    /// the rules said goes with the first report.
+    /// the rules said goes with the first report. A `clear` with no report to
+    /// release is none: it changes nothing.
     ///
     /// Only a report of the root record that names the run's product in
     /// `app` counts, and the root record's release, which Codex sends with
@@ -856,14 +866,25 @@ impl Batch<'_> {
         {
             return Err(Rejected::Unbound);
         }
-        let next = run
-            .state
-            .map_or_else(
-                || AgentState::discovered(stamp.at),
-                AgentState::forget_screen,
-            )
-            .apply(Evidence::Osc7501(stamp, report.state));
-        Ok(settle(run, next, None, &mut self.touched))
+        let reported = run.state.and_then(|state| state.osc_report());
+        if report.state == StatusState::Clear
+            && reported.is_none_or(|last| last == StatusState::Clear)
+        {
+            return Ok(false);
+        }
+        let last = run.state.map_or_else(
+            || AgentState::discovered(stamp.at),
+            AgentState::forget_screen,
+        );
+        let next = last.apply(Evidence::Osc7501(stamp, report.state));
+        Ok(settle(
+            run,
+            last,
+            next,
+            report.question.as_ref(),
+            None,
+            &mut self.touched,
+        ))
     }
 
     /// Applies what the screen rules read of the pane's run (ADR 0051):
@@ -888,11 +909,11 @@ impl Batch<'_> {
         if run.process != Some(process) {
             return Err(Rejected::IdentityChanged);
         }
-        let next = run
+        let last = run
             .state
-            .unwrap_or_else(|| AgentState::discovered(stamp.at))
-            .apply(Evidence::Screen(stamp, report));
-        Ok(settle(run, next, rule, &mut self.touched))
+            .unwrap_or_else(|| AgentState::discovered(stamp.at));
+        let next = last.apply(Evidence::Screen(stamp, report));
+        Ok(settle(run, last, next, None, rule, &mut self.touched))
     }
 
     /// Takes a report of a pane claimed with
@@ -954,15 +975,24 @@ impl Batch<'_> {
                 status: RunStatus::found(cli),
                 seen: 0,
                 state: None,
+                request: 0,
+                question: None,
             });
             state.runs.insert(id, session);
         }
         let run = pane.run.as_mut().ok_or(Rejected::NoRun)?;
-        let next = run
+        let last = run
             .state
-            .unwrap_or_else(|| AgentState::discovered(stamp.at))
-            .apply(Evidence::Osc7501(stamp, report.state));
-        settle(run, next, None, &mut self.touched);
+            .unwrap_or_else(|| AgentState::discovered(stamp.at));
+        let next = last.apply(Evidence::Osc7501(stamp, report.state));
+        settle(
+            run,
+            last,
+            next,
+            report.question.as_ref(),
+            None,
+            &mut self.touched,
+        );
         if opened {
             if painted {
                 run.seen = run.status.result_serial;
@@ -1280,15 +1310,33 @@ fn current<'a>(
     }
 }
 
-/// Takes what the run's status machine says after new evidence. Returns
-/// whether the row changed.
+/// Takes what the run's status machine says after new evidence moved it from
+/// `last` to `next`. Evidence that was taken is a new request when the run now
+/// needs input and did not before, asks for another kind or asks `question`,
+/// one not asked last. Returns whether the row changed or the run asked.
 fn settle(
     run: &mut Run,
+    last: AgentState,
     next: AgentState,
+    question: Option<&AgentQuestion>,
     rule: Option<RuleRef>,
     touched: &mut BTreeSet<ObservationId>,
 ) -> bool {
     run.state = Some(next);
+    let taken = next.confirmation_revision() != last.confirmation_revision();
+    let new_question =
+        question.filter(|&question| taken && run.question.as_ref() != Some(question));
+    let asked = taken
+        && next.activity().needs_input()
+        && (new_question.is_some()
+            || !run.status.activity.needs_input()
+            || run.status.input_kind != next.input_kind());
+    if let Some(question) = new_question {
+        run.question = Some(question.clone());
+    }
+    if asked {
+        run.request += 1;
+    }
     let status = RunStatus {
         activity: next.activity(),
         input_kind: next.input_kind(),
@@ -1298,7 +1346,7 @@ fn settle(
         rule: rule.filter(|_| next.source() == Some(Source::Screen)),
         ..run.status.clone()
     };
-    if status == run.status {
+    if status == run.status && !asked {
         return false;
     }
     run.status = status;
@@ -1336,6 +1384,7 @@ fn publish(
                         && old.generation == pane.generation
                         && old.status == run.status
                         && old.seen_serial == run.seen
+                        && old.request == run.request
                 });
                 if !unchanged {
                     upserts.push(Observation {
@@ -1344,6 +1393,7 @@ fn publish(
                         generation: pane.generation,
                         status: run.status.clone(),
                         seen_serial: run.seen,
+                        request: run.request,
                         revision: old.map_or(1, |old| old.revision + 1),
                     });
                 }

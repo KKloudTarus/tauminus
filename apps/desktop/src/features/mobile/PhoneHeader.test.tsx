@@ -104,8 +104,12 @@ describe("Phone screen headers", () => {
     await expect.element(view.getByText("2 need attention")).toBeVisible();
     await expect.element(view.getByText("1 running")).toBeVisible();
     await view.rerender(
-      <PhoneHeader screen="Agents" groups={groupRows([agent("c", "idle", null)])} />,
+      <PhoneHeader
+        screen="Agents"
+        groups={groupRows([agent("b", "needsInput", null), agent("c", "idle", null)])}
+      />,
     );
+    await expect.element(view.getByText("1 needs attention")).toBeVisible();
     expect(view.getByText("1 running").query()).toBeNull();
   });
 
@@ -119,6 +123,10 @@ describe("Phone screen headers", () => {
     );
     await expect.element(view.getByText("2 need attention")).toBeVisible();
     await expect.element(view.getByText("1 running")).toBeVisible();
+    await view.rerender(
+      <PhoneHeader screen="Agents" groups={[]} observed={[found("needsInput")]} />,
+    );
+    await expect.element(view.getByText("1 needs attention")).toBeVisible();
   });
 
   it("collapses on the frame main and preserves the scroll range of a short list", async ({

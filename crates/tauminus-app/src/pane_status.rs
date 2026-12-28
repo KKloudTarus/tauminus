@@ -16,12 +16,13 @@
 //! is read apart from them, and only a difference becomes a change. A picture
 //! with no `clear`, from a holder that keeps none, leaves them as they are.
 
+use std::hash::{BuildHasher as _, BuildHasherDefault, DefaultHasher};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tauminus_domain::agent_status::HostTime;
 use tauminus_domain::osc_status::{
-    OscScanner, OscSignal, StatusRecords, StatusReport, StatusState,
+    AgentQuestion, OscScanner, OscSignal, StatusRecords, StatusReport, StatusState,
 };
 
 /// The scanner and records of one session.
@@ -86,11 +87,11 @@ impl PaneStatus {
         let mut found = Vec::new();
         self.scan(bytes, &mut found);
         let mut asked = false;
-        for (_, signal) in found {
+        for (end, signal) in found {
             match signal {
                 OscSignal::StatusQuery => asked = true,
                 OscSignal::Status(report) => {
-                    self.report(report);
+                    lock(&self.records).apply_at(report, now(), end);
                 }
                 OscSignal::Notification(_) | OscSignal::Bell => {}
             }
@@ -105,7 +106,7 @@ impl PaneStatus {
 
     /// Reads a piece of the picture. A query in it is not answered, and its
     /// reports touch no record yet. A question's text is kept only with
-    /// `text`. O(n).
+    /// `text`, else what [`unread`] leaves of it. O(n).
     pub(crate) fn repaint(&self, bytes: &[u8], text: bool) {
         let mut painted = lock(&self.painted);
         let Some(painted) = painted.as_mut() else {
@@ -121,7 +122,7 @@ impl PaneStatus {
                 continue;
             }
             if !text {
-                report.question = None;
+                report.question = report.question.as_ref().map(unread);
             }
             painted.records.apply(report, HostTime(0));
         }
@@ -141,6 +142,16 @@ impl PaneStatus {
     /// The records. Hold the guard only to read or change them.
     pub fn records(&self) -> MutexGuard<'_, StatusRecords> {
         lock(&self.records)
+    }
+}
+
+/// Stands for a question where no text is kept: it holds none of its text or
+/// keys, and is equal only for the same question.
+pub(crate) fn unread(question: &AgentQuestion) -> AgentQuestion {
+    let digest = BuildHasherDefault::<DefaultHasher>::default().hash_one(question);
+    AgentQuestion {
+        text: format!("{digest:016x}"),
+        keys: Vec::new(),
     }
 }
 

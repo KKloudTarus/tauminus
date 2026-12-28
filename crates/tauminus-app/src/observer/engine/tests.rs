@@ -2568,6 +2568,50 @@ fn an_idle_read_after_another_program_keeps_a_later_report() {
     assert_eq!(activity(&sim), Some(Activity::NeedsInput));
 }
 
+/// Another process of the CLI took the run's place, and the read that names it
+/// is still out when it asks. No window is open then.
+#[test]
+fn a_replacement_keeps_what_the_new_program_reported_during_the_read() {
+    let (front, world) = front();
+    let mut sim = Sim::new(world);
+    sim.delay = Box::new(|_| 500);
+    *front.borrow_mut() = agent("codex", CODEX);
+    sim.attach(local(1), true);
+    let reports = Reports::keep(&mut sim, 1);
+    sim.run(3000);
+    assert_eq!(sim.watches[&sid(1)].1, identity(CODEX));
+    *front.borrow_mut() = agent("codex", CODEX + 1);
+    sim.evidence(1, Evidence::Submit);
+    sim.run(3200);
+    reports.blocked(&mut sim, 1);
+    sim.run(9000);
+    assert_eq!(sim.watches[&sid(1)].1, identity(CODEX + 1));
+    assert_eq!(activity(&sim), Some(Activity::NeedsInput));
+}
+
+#[test]
+fn a_replacement_drops_what_was_reported_before_the_read() {
+    let (front, world) = front();
+    let mut sim = Sim::new(world);
+    sim.delay = Box::new(|_| 500);
+    *front.borrow_mut() = agent("codex", CODEX);
+    sim.attach(local(1), true);
+    let reports = Reports::keep(&mut sim, 1);
+    sim.run(3000);
+    reports.blocked(&mut sim, 1);
+    assert_eq!(activity(&sim), Some(Activity::NeedsInput));
+    *front.borrow_mut() = agent("codex", CODEX + 1);
+    sim.evidence(1, Evidence::Submit);
+    sim.run(4000);
+    assert_eq!(sim.agent(1), None, "the old run is gone");
+    assert_eq!(reports.0.records().effective(), None);
+    sim.evidence(1, Evidence::CommandStart);
+    sim.evidence(1, Evidence::ModeEdge { fresh: true });
+    sim.run(9000);
+    assert_eq!(sim.watches[&sid(1)].1, identity(CODEX + 1));
+    assert_eq!(activity(&sim), Some(Activity::Unknown));
+}
+
 /// A report a command printed, with no process found for it, is not the state
 /// of a CLI started later.
 #[test]
@@ -2636,5 +2680,27 @@ fn a_confirmation_in_flight_cannot_bind_the_next_programs_records() {
     assert_eq!(sim.tracker.reported(sid(1), 1, sim.now), []);
     sim.run(6000);
     assert_eq!(sim.agent(1).as_deref(), Some("claude-code"));
+    assert_eq!(activity(&sim), Some(Activity::NeedsInput));
+}
+
+/// Another product takes the run's place and asks while the read that will
+/// name it is still due. The listed run does not show the question.
+#[test]
+fn another_products_report_waits_for_the_read_that_names_it() {
+    let (front, world) = front();
+    let mut sim = Sim::new(world);
+    sim.delay = Box::new(|_| 500);
+    *front.borrow_mut() = agent("claude-code", CLAUDE);
+    sim.attach(local(1), true);
+    let reports = Reports::keep(&mut sim, 1);
+    reports.0.records().expect("claude-code");
+    sim.run(3000);
+    assert_eq!(sim.watches[&sid(1)].1, identity(CLAUDE));
+    *front.borrow_mut() = agent("codex", CODEX);
+    sim.evidence(1, Evidence::Submit);
+    reports.blocked(&mut sim, 1);
+    assert_eq!(activity(&sim), Some(Activity::Unknown));
+    sim.run(9000);
+    assert_eq!(sim.watches[&sid(1)].1, identity(CODEX));
     assert_eq!(activity(&sim), Some(Activity::NeedsInput));
 }

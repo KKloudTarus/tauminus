@@ -7,22 +7,15 @@
 //! checked and then held open so that none changes afterwards. Otherwise every
 //! terminal opens in the built-in host.
 
-use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{self, Read as _};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use sha2::{Digest as _, Sha256};
+use tauminus_domain::console_host::{self, FOLDER};
 use tracing::warn;
 
 use crate::local_fs::hold_resolved_file;
-
-/// The folder in the app's resources, laid out as in the repository.
-const FOLDER: &str = "console-host";
-
-/// The pins, compiled in. build.rs and release.yml read the same file.
-const SUMS: &str = include_str!("../../../apps/desktop/src-tauri/console-host/SHA256SUMS");
 
 /// The checked files, open for the life of the process: `OpenConsole.exe`
 /// starts later, once per terminal.
@@ -43,11 +36,6 @@ pub fn use_shipped_console_host(resources: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Each pinned SHA-256 and its file, relative to [`FOLDER`].
-fn pins() -> impl Iterator<Item = (&'static str, &'static str)> {
-    SUMS.lines().filter_map(|line| line.split_once(" *"))
-}
-
 /// Checks the pinned files below `resources` and gives the library's path to
 /// `load`. The files come back still held.
 fn checked(resources: &Path, load: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<Vec<File>> {
@@ -61,59 +49,15 @@ fn checked(resources: &Path, load: impl FnOnce(&Path) -> io::Result<()>) -> io::
 /// not resolve to their names in one folder. The path returned is where the
 /// library's handle is, without links.
 fn hold_pinned(resources: &Path) -> io::Result<(PathBuf, Vec<File>)> {
-    let mut library = None;
-    let mut held = Vec::new();
-    let mut folder = None;
-    for (pin, name) in pins() {
-        let path = resources.join(FOLDER).join(name);
-        let named =
-            |error: io::Error| io::Error::new(error.kind(), format!("{}: {error}", path.display()));
-        let text = path
-            .to_str()
-            .ok_or_else(|| named(io::Error::other("the path is not valid Unicode")))?;
-        let (mut file, real, _) = hold_resolved_file(text).map_err(named)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).map_err(named)?;
-        let mut hash = String::with_capacity(64);
-        for byte in Sha256::digest(&bytes) {
-            write!(hash, "{byte:02x}").map_err(io::Error::other)?;
-        }
-        if hash != pin {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{} does not have the pinned SHA-256", path.display()),
-            ));
-        }
-        if !beside(&mut folder, Path::new(name), &real) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "{} leads to {}, not under its name beside the other pinned file",
-                    path.display(),
-                    real.display()
-                ),
-            ));
-        }
-        if Path::new(name).extension().is_some_and(|end| end == "dll") {
-            library = Some(real);
-        }
-        held.push(file);
-    }
-    let library = library.ok_or_else(|| io::Error::other("no library is pinned"))?;
-    Ok((library, held))
+    console_host::hold_pinned(
+        |name| resources.join(FOLDER).join(name),
+        |path| {
+            let text = path
+                .to_str()
+                .ok_or_else(|| io::Error::other("the path is not valid Unicode"))?;
+            hold_resolved_file(text).map(|(file, real, _)| (file, real))
+        },
+    )
 }
-
-/// Whether `real`, where the pinned `name` resolved to, has that name and lies
-/// in the folder of those before it: the loader starts `OpenConsole.exe`
-/// beside the library it loads.
-fn beside(folder: &mut Option<PathBuf>, name: &Path, real: &Path) -> bool {
-    let named = real
-        .file_name()
-        .zip(name.file_name())
-        .is_some_and(|(found, pinned)| found.eq_ignore_ascii_case(pinned));
-    real.parent()
-        .is_some_and(|parent| named && folder.get_or_insert_with(|| parent.to_owned()) == parent)
-}
-
 #[cfg(test)]
 pub(crate) mod tests;

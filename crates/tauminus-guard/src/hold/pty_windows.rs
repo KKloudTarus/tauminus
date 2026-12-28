@@ -17,15 +17,15 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
-use tauminus_domain::TerminalSize;
 use tauminus_domain::hold::{Launch, StartFailure};
-use tauminus_domain::windows_command;
+use tauminus_domain::{TerminalSize, console_host, windows_command};
 
 use super::account;
 use super::os::{self, Act, AsSource as _, Source, Stream};
 use super::signals;
+use crate::windows_image::PinnedImage;
 use crate::winsys::{self, Job, Process, PseudoConsole, Start};
 
 /// Not a mode on Windows: the holder starts the program itself.
@@ -36,6 +36,35 @@ const SESSION: &str = "TAUMINUS_SESSION";
 
 /// What Ctrl+C types.
 pub(super) const INTERRUPT: u8 = 0x03;
+
+/// The checked files of the shipped console host, held for the life of the
+/// holder: `OpenConsole.exe` starts only with the terminal, and until then an
+/// update or a cleanup must neither change nor remove them.
+static CONSOLE_HOST: OnceLock<Vec<PinnedImage>> = OnceLock::new();
+
+/// Makes this holder's terminal run in the console host shipped with the app
+/// (#1181), if its pinned files lie beside this program, where the app puts
+/// them. Otherwise it stays with the one built into Windows. A holder has no
+/// log; the app says why it could not put them there.
+pub(super) fn pick_console_host() {
+    let _ = use_console_host_beside_this_program();
+}
+
+fn use_console_host_beside_this_program() -> io::Result<()> {
+    /// More than either file.
+    const LIMIT: u64 = 16 << 20;
+    let program = std::env::current_exe()?;
+    let folder = program.parent().ok_or(io::ErrorKind::NotFound)?;
+    // No link leads to what is opened so, so its path is the one asked for.
+    let (library, held) = console_host::hold_pinned(
+        |name| console_host::beside_program(folder, name),
+        |path| Ok((PinnedImage::open(path, LIMIT)?, path.to_owned())),
+    )?;
+    winsys::use_console_library(&library)?;
+    // Picked once, so nothing is held yet.
+    let _ = CONSOLE_HOST.set(held);
+    Ok(())
+}
 
 #[derive(Debug)]
 pub(super) struct Pty {

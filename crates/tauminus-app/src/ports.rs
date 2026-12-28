@@ -2101,6 +2101,16 @@ pub trait TelnetConnector: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<TerminalStream, ConnectError>>;
 }
 
+/// Why a screen reader decides nothing for now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReaderHold {
+    /// The shell came back to its prompt and no read has found the run in
+    /// front since.
+    Prompt = 1,
+    /// A holder is painting the screen anew, and the picture is not whole.
+    Repaint = 2,
+}
+
 /// Hears a session's output as the view gets it, and its size changes; for
 /// recording. Called on the session's pump: it must never wait.
 pub trait OutputTap: Send + Sync + 'static {
@@ -2109,9 +2119,20 @@ pub trait OutputTap: Send + Sync + 'static {
     /// OSC 7501 changes from a repaint or pending at agent registration.
     /// Called by the pump, between batches. It must never wait.
     fn reported(&self) {}
-    /// A holder drew the screen anew, past the taps. Called on the pump: it
-    /// must never wait.
+    /// A holder drew another screen than the one here. Told to a screen reader
+    /// alone, which is no tap and so does not hear [`Self::repaint`]; its
+    /// [`ReaderHold::Repaint`] stays on. Called on the pump: it must never
+    /// wait.
     fn repainted(&self) {}
+    /// A screen reader decides nothing while one of its holds is on: it goes
+    /// on drawing what it hears, and its waits keep their start. Told to a
+    /// screen reader alone. It must never wait.
+    fn hold(&self, _why: ReaderHold, _held: bool) {}
+    /// A picture of a screen the app did not have, every part from `Start`
+    /// to `End` in order. `End` comes once the records took the picture's
+    /// reports and before [`Self::reported`] says so. Called by the pump. It
+    /// must never wait.
+    fn repaint(&self, _paint: &Repaint) {}
     /// The session ended, or the tap was taken off.
     fn end(&self);
 }

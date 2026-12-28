@@ -60,14 +60,17 @@
 //! read issued at least [`MIN_APART_MS`] after the first was applied (a
 //! confirming read [`CONFIRM_MS`] after the first sample, when the window
 //! has none), and the run has interactive evidence of its own: a fresh
-//! mode edge after the evidence that opened the window, or, on attach, the
-//! PTY's trusted mode state. That evidence ends at a prompt return, at an
-//! idle read that follows a read of a process (a shell without marks), or
-//! when a window closes with no command waiting. A submit or a window
-//! restart discards nothing. A new identity, at its first sample, keeps
-//! only evidence that came after the latest submit or command start, also
-//! within one millisecond; an Enter after that sample changes nothing. A
-//! read only clears evidence that came before it was issued. Modes the shell
+//! mode edge after the evidence that opened the window, or, on attach,
+//! the PTY's trusted mode state. A status record that names the product
+//! read is such evidence too, and its arrival starts a check, so no mode
+//! need change first (see Status reports); the two reads are needed all
+//! the same. Mode evidence ends at a prompt return, at an idle read that
+//! follows a read of a process (a shell without marks), or when a window
+//! closes with no command waiting. A submit or a window restart discards
+//! nothing. A new identity, at its first sample, keeps only evidence that
+//! came after the latest submit or command start, also within one
+//! millisecond; an Enter after that sample changes nothing. A read only
+//! clears evidence that came before it was issued. Modes the shell
 //! inherited count for nothing.
 //!
 //! Without marks some sequences look alike, and the tracker then binds
@@ -107,9 +110,14 @@
 //! Binding applies the waiting changes in the same batch, and no report ever
 //! makes a row without a confirmed process. The reports go when the prompt
 //! returns (the feed), or the process exits or another replaces it before its
-//! command ended. A read that finds nothing in front drops the ones that came
-//! before it was issued, and only those: their program is gone, and what came
-//! since is the next one's.
+//! command ended. A read that finds nothing in front, or another process in
+//! the run's place, drops the ones that came before it was issued, and only
+//! those: their program is gone, and what came since is the next one's.
+//!
+//! While a run is bound, a holder's picture and another product's reports are
+//! also kept aside, and nothing shows the latter. A read that finds the run
+//! still in front drops them; once its process is gone they are the pane's
+//! records, for the next run of that product.
 //!
 //! Each return to the prompt ends a command, and a run takes the changes of
 //! its own command only: the one the records held when the read that found it
@@ -405,13 +413,14 @@ impl Pane {
         })
     }
 
-    /// The bound run's process is gone, and its command's reports with it. A
-    /// later command's stay for its own.
-    fn forget_reports(&self) {
+    /// The bound run's process is gone, and its command's reports with it,
+    /// up to `mark`, or all with none. A later command's stay for its own.
+    fn forget_reports(&self, mark: Option<u64>) {
         if let Some(status) = &self.status {
             let mut records = status.records();
             if records.command() == self.command {
-                records.reset();
+                let mark = mark.unwrap_or_else(|| records.mark());
+                records.hand_over(mark);
             }
         }
     }
@@ -641,6 +650,17 @@ impl Pane {
         self.interactive = window.and_then(|w| self.last_edge.filter(|edge| edge.at >= w.opened));
     }
 
+    /// A read found another process in the bound run's place. The reports up
+    /// to `mark`, taken when it left, were the old program's. What the new one
+    /// reported since is kept, and a window finds its run.
+    fn replaced(&mut self, generation: RunGeneration, mark: u64, now: u64) {
+        self.forget_reports(Some(mark));
+        self.run_replaced(generation);
+        if self.shows_reports() {
+            self.open(now);
+        }
+    }
+
     /// The run's exit wait told its end. The attach state may show what came
     /// after the run.
     fn run_exited(&mut self, generation: RunGeneration) {
@@ -747,8 +767,14 @@ impl Pane {
     /// Whether the run is stale and the shell came back to its prompt since a
     /// read found it: what the terminal shows then is not the run's.
     fn left_behind(&self) -> bool {
+        self.stale_run() && self.unverified_since_prompt()
+    }
+
+    /// Whether the shell came back to its prompt since a read found the bound
+    /// run.
+    fn unverified_since_prompt(&self) -> bool {
         let prompt = self.returned.max(self.prompted);
-        self.stale_run() && prompt.is_some_and(|at| at >= self.verified)
+        self.bound.is_some() && prompt.is_some_and(|at| at >= self.verified)
     }
 
     /// Once nothing more is due, a command remembered during the window
@@ -1014,7 +1040,8 @@ impl RunTracker {
                 };
                 batch
                     .status_report(session, generation, process, &report, stamp)
-                    .map(|_| pane.reread = true)
+                    // A report that changed nothing leaves the reader be.
+                    .map(|changed| pane.reread |= changed)
             }
             StatusChange::Gap => batch.status_gap(session, generation, process),
             // An observed run has no hook whose question it would answer.
@@ -1090,7 +1117,7 @@ impl RunTracker {
         match batch.advance(session, pane.generation) {
             Ok(next) => {
                 if pane.bound.is_some() {
-                    pane.forget_reports();
+                    pane.forget_reports(None);
                 }
                 pane.advance(next);
                 vec![Action::DropWatch { session }]
@@ -1277,6 +1304,15 @@ impl RunTracker {
         (pane.bound.is_some() && !hidden).then_some((pane.generation, cli))
     }
 
+    /// Whether the shell came back to its prompt and no read has found the
+    /// bound run in front since: what the terminal shows may be another
+    /// program's, so nothing its screen says counts.
+    pub fn at_prompt(&self, session: SessionId) -> bool {
+        self.panes
+            .get(&session)
+            .is_some_and(Pane::unverified_since_prompt)
+    }
+
     /// Whether the pane's run took a status report since the last call. It
     /// forgot what its screen had said then, so a reader that told of it must
     /// not keep it as told.
@@ -1355,7 +1391,8 @@ impl RunTracker {
                 if let Some(status) = &pane.status {
                     let mut records = status.records();
                     if records.command() == probe.command {
-                        records.forget_until(probe.reports);
+                        records.drop_aside(probe.reports);
+                        records.hand_over(probe.reports);
                     }
                 }
                 pane.failures = 0;
@@ -1473,6 +1510,9 @@ impl RunTracker {
                     batch.mark_fresh(session, pane.generation, *process)?;
                 }
                 let process = *process;
+                if let Some(status) = &pane.status {
+                    status.records().drop_aside(probe.reports);
+                }
                 pane.found_again(probe.issued, now);
                 if pane.watch_missing {
                     pane.watch_missing = false;
@@ -1492,8 +1532,7 @@ impl RunTracker {
             }
             // Another identity ends the run; look for the new one.
             let next = batch.advance(session, pane.generation)?;
-            pane.forget_reports();
-            pane.run_replaced(next);
+            pane.replaced(next, probe.reports, now);
             actions.push(Action::DropWatch { session });
         }
         // The second read must have sampled at least MIN_APART_MS after
@@ -1620,7 +1659,7 @@ impl RunTracker {
         }
         match batch.exited(session, generation, process) {
             Ok(next) => {
-                pane.forget_reports();
+                pane.forget_reports(None);
                 go_on(pane, next);
                 if !pane.dropped && pane.shows_reports() {
                     pane.open(now);

@@ -550,7 +550,8 @@ Nothing from the program goes into it. It answers once for a batch of output
 that asks, never while old output is replayed or repainted. A terminal kept by
 a holder is answered by the holder. SSH is #1184; Telnet, Serial and Mosh are
 never answered. On Windows the built-in console host drops an answer, so
-reports of Claude Code need the console host Tauminus ships (#1181).
+reports of Claude Code need the console host Tauminus ships (#1181), in the
+app's own terminals and in those of a holder.
 
 ### Records
 
@@ -576,6 +577,11 @@ and applies only a difference, so no result comes twice, a `clear` sent while
 the app was away stays, and nothing in a repaint is answered. A screen the
 holder can no longer paint carries no records, and a picture without the root
 `clear`, as an older holder paints, leaves the app's records as they are.
+
+On Windows a holder makes its terminal with the console host Tauminus ships,
+which lies beside it (ADR 0053). A holder of an earlier build, or one without
+the pinned files, uses the built-in one: an agent that asks before it reports,
+as Claude Code does, shows no OSC 7501 status there.
 
 ### Rules
 
@@ -623,15 +629,17 @@ rule reads a region of the visible screen, the title or the progress report
 or Failed. A rule of state `unknown` leaves the last report standing. The
 matching rule of the highest priority wins. A host's override replaces a set;
 an empty one turns the rules off, and the screen then says nothing: Unknown,
-never Idle. A file past a limit (512 characters a pattern, a compile budget
-for each file) is refused and the set in force stays.
+never Idle. Turning them off ends no turn and makes no result. A file past a
+limit (512 characters a pattern, a compile budget for each file) is refused
+and the set in force stays.
 
 ### The waits
 
 Both run on a timer, not on new output.
 
-- **Idle** needs the same rule to match for 0.3 s: a redraw can show an idle
-  screen for a moment. Working and Needs input count at once.
+- **Idle** needs the same rule of the same loaded set to match for 0.3 s: a
+  redraw can show an idle screen for a moment. A new version or override
+  starts the wait over. Working and Needs input count at once.
 - **Silence**, for a CLI typed by hand only: 3 s in which no rule matches, on a
   screen that is whole, while the CLI does not report itself with OSC 7501,
   mean Idle. Outside a turn that is plain Idle; inside one, the turn ends

@@ -22,8 +22,8 @@ use tracing::{debug, warn};
 
 use crate::pane_status::PaneStatus;
 use crate::ports::{
-    Foreground, InputDelivery, LaunchError, OutputSink, OutputTap, Repaint, Secret, TerminalEvent,
-    TerminalInput, TerminalStream, Terminator, TransferAnswer, TransferHost,
+    Foreground, InputDelivery, LaunchError, OutputSink, OutputTap, ReaderHold, Repaint, Secret,
+    TerminalEvent, TerminalInput, TerminalStream, Terminator, TransferAnswer, TransferHost,
 };
 
 /// Limits and timings for terminal sessions.
@@ -1716,15 +1716,25 @@ impl Close {
             follower.ended(end.lost);
         }
         // Taken out first: `end` may take a while to write its last lines.
-        let taps = {
+        // An agent's tap set after the pump stopped had nobody to hand it the
+        // changes the records hold; with no batch to come, it hears them here.
+        let (taps, pending) = {
             let mut taps = lock(&pump.control.tap.0);
             taps.ended = true;
-            [
+            let pending = taps
+                .agent
+                .clone()
+                .filter(|_| pump.control.status.records().has_pending());
+            let all = [
                 taps.recording.take(),
                 taps.agent.take(),
                 taps.outputs.take(),
-            ]
+            ];
+            (all, pending)
         };
+        if let Some(agent) = pending {
+            agent.reported();
+        }
         for tap in taps.into_iter().flatten() {
             tap.end();
         }
@@ -1942,6 +1952,10 @@ impl Pump {
         let Some(observed) = self.control.observed.clone() else {
             return Step::Continue;
         };
+        // Half a picture is no screen: the request waits for its end.
+        if lock(&self.control.screen).painting() {
+            return Step::Continue;
+        }
         let Some((number, make)) = observed.screen().take_wanted() else {
             return Step::Continue;
         };
@@ -2115,6 +2129,14 @@ impl Pump {
         if let Some(observed) = &self.control.observed {
             observed.repaint(&paint);
         }
+        // The taps hear the picture as it comes; its end below, once the
+        // records took its reports.
+        if !matches!(paint, Repaint::End { .. }) {
+            let taps = lock(&self.control.tap.0).all();
+            for tap in taps.into_iter().flatten() {
+                tap.repaint(&paint);
+            }
+        }
         match paint {
             Repaint::Start { fresh } => {
                 self.flush();
@@ -2123,6 +2145,9 @@ impl Pump {
                 // The view waits for the whole picture.
                 self.desktop_gapped = true;
                 lock(&self.control.screen).start_repaint(fresh);
+                if let Some(reader) = self.control.screen_reader() {
+                    reader.hold(ReaderHold::Repaint, true);
+                }
             }
             Repaint::Rows(bytes) => {
                 let mut screen = lock(&self.control.screen);
@@ -2142,31 +2167,41 @@ impl Pump {
                 self.redrawn();
                 // A registering agent either finds the changes pending or
                 // is in this snapshot. Call the taps outside both locks.
-                let notified = {
+                let (taps, notified) = {
                     let taps = lock(&self.control.tap.0);
-                    self.control.status.repaint_end().then(|| taps.all())
+                    (taps.all(), self.control.status.repaint_end())
                 };
-                if let Some(taps) = notified {
-                    if let Some(observed) = &self.control.observed {
-                        observed.reported();
-                    }
-                    for tap in taps.into_iter().flatten() {
+                if notified && let Some(observed) = &self.control.observed {
+                    observed.reported();
+                }
+                // The picture's end first: a screen model reads the picture
+                // before the reports it brought count.
+                for tap in taps.into_iter().flatten() {
+                    tap.repaint(&Repaint::End { same });
+                    if notified {
                         tap.reported();
                     }
                 }
+                // The same picture again leaves the reader where it was; for
+                // another one it stays held until it is replaced.
                 if let Some(reader) = self.control.screen_reader() {
-                    reader.repainted();
+                    if same {
+                        reader.hold(ReaderHold::Repaint, false);
+                    } else {
+                        reader.repainted();
+                    }
                 }
                 self.drop_gone_view();
                 let watched = self.view.is_some();
                 let snapshot = lock(&self.control.screen).end_repaint(same, watched);
                 // Without a view the next one asks for the picture itself.
                 let _ = self.show_checkpoint(snapshot);
+                // A reader asked for meanwhile starts from the whole picture.
+                self.start_reader();
             }
         }
     }
 
-    /// The screen changed by other than the output so far.
     /// An agent's tap was set: it hears the changes the records hold. Here,
     /// between batches, they are all of batches the tap did not hear; taken
     /// while a batch is tapped, its own changes would come before its bytes.
@@ -2182,6 +2217,7 @@ impl Pump {
         }
     }
 
+    /// The screen changed by other than the output so far.
     fn redrawn(&self) {
         let mut recent = lock(&self.control.recent);
         recent.redrawn = Some(self.control.received.load(Ordering::Relaxed));
