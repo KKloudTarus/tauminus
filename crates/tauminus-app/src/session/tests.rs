@@ -4476,6 +4476,48 @@ async fn a_repaint_replaces_the_records_with_only_a_difference() {
     assert!(input.try_recv().is_err(), "a picture is never answered");
 }
 
+/// A report cut off by a lost link: the holder had the rest, and its picture
+/// says the program waits. What comes after the picture does not finish the
+/// old piece, but a picture over no missing bytes leaves it to be joined
+/// (#1181 rules 2 and 6).
+#[tokio::test(start_paused = true)]
+async fn a_report_cut_off_before_a_picture_over_lost_output_is_not_finished_later() {
+    let blocked = b"\x1b]7501;state=clear\x1b\\\x1b]7501;state=blocked:app=codex\x1b\\";
+    for state in ["working", "done"] {
+        let manager = SessionManager::new(config());
+        let (id, events, _input, _) = asked_on(
+            &manager,
+            tauminus_domain::SessionKind::Local,
+            Box::new(Kept),
+            16,
+        );
+        let cut = format!("\x1b]7501;state={state}:app=codex");
+        send(&events, TerminalEvent::Output(cut.clone().into_bytes())).await;
+        paint(&events, blocked).await;
+        assert_eq!(waiting_changes(&manager, id), [StatusState::Blocked(None)]);
+        // An unrelated bell.
+        send(&events, TerminalEvent::Output(b"\x07".to_vec())).await;
+        assert_eq!(waiting_changes(&manager, id), [], "{state}");
+        assert_eq!(
+            manager.status(id).unwrap().records().effective(),
+            Some(StatusState::Blocked(None))
+        );
+
+        // The link came back where it broke: the rest joins.
+        send(&events, TerminalEvent::Output(cut.into_bytes())).await;
+        for paint in [Repaint::Start { fresh: true }, Repaint::End { same: true }] {
+            send(&events, TerminalEvent::Repaint(paint)).await;
+        }
+        send(&events, TerminalEvent::Output(b"\x07".to_vec())).await;
+        let shown = if state == "working" {
+            StatusState::Working
+        } else {
+            StatusState::Done
+        };
+        assert_eq!(waiting_changes(&manager, id), [shown], "{state}");
+    }
+}
+
 /// A session that is observed tells the observer of what a repaint changed,
 /// and keeps no question text.
 #[tokio::test(start_paused = true)]

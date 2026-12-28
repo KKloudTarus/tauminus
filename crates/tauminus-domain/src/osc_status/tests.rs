@@ -1362,3 +1362,44 @@ fn a_newer_report_of_another_program_is_not_overwritten() {
         (Some("claude-code"), Some(StatusState::Working))
     );
 }
+
+/// A program that took the expected one's place reports a turn and its end
+/// before the expected one is known gone. Once it is, every change comes in
+/// order and once, as if it had come after, within the bound of one batch
+/// (#1181 rules 5, 6 and 8).
+#[test]
+fn a_successors_changes_are_handed_over_in_order_once() {
+    let claude = || {
+        let mut records = StatusRecords::default();
+        records.expect("claude-code");
+        apply_pairs(&mut records, "app=claude-code:state=working");
+        records.drain();
+        records
+    };
+    let many: Vec<&str> = ["working", "idle"].repeat(6);
+    for states in [
+        &["working", "idle"][..],
+        &["done", "idle"],
+        &["error", "idle"],
+        many.as_slice(),
+    ] {
+        let reports = |records: &mut StatusRecords| {
+            for state in states {
+                apply_pairs(records, &format!("app=codex:state={state}"));
+            }
+        };
+        let mut after = claude();
+        after.hand_over(after.mark());
+        reports(&mut after);
+        let after = drained(&mut after);
+
+        let mut before = claude();
+        reports(&mut before);
+        assert_eq!(drained(&mut before), [], "nothing shows it yet");
+        before.hand_over(before.mark());
+        assert_eq!(before.app(), Some("codex"));
+        assert_eq!(drained(&mut before), after, "{states:?}");
+        before.hand_over(before.mark());
+        assert_eq!(drained(&mut before), [], "{states:?}: once");
+    }
+}

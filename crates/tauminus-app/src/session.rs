@@ -363,6 +363,9 @@ struct Recent {
     /// How many bytes had come when the screen last changed by other than
     /// them: a resize or a holder's picture.
     redrawn: Option<u64>,
+    /// How many bytes had come when a holder's picture last showed a screen
+    /// the output did not draw, and the text before the cursor on its row.
+    pictured: Option<(u64, Vec<u8>)>,
 }
 
 impl Recent {
@@ -391,6 +394,9 @@ impl Recent {
 
     fn moved_on(&self, received: u64, seen: u64) -> bool {
         const MARK: &[u8] = b"\x1b]133;A";
+        if self.pictured_since(seen) {
+            return true;
+        }
         let Some(gap) = received.checked_sub(seen).filter(|gap| *gap > 0) else {
             return false;
         };
@@ -416,7 +422,8 @@ impl Recent {
     /// position passes where the echo so far leaves the cursor, and nowhere
     /// else: not another row but by wrapping, not after a scroll. Once output
     /// is lost to the ring or the screen was redrawn, the cursor is known
-    /// only from a position in what is kept ([`EchoCursor::anchored`]).
+    /// only from a position in what is kept ([`EchoCursor::anchored`]). After a
+    /// holder's picture of another screen nothing passes.
     fn still_completing(
         &self,
         received: u64,
@@ -425,7 +432,7 @@ impl Recent {
         size: TerminalSize,
     ) -> bool {
         let gap = received.saturating_sub(seen);
-        if gap > self.buf.len() as u64 {
+        if gap > self.buf.len() as u64 || self.pictured_since(seen) {
             return false;
         }
         let gap = usize::try_from(gap).unwrap_or(self.buf.len());
@@ -473,6 +480,30 @@ impl Recent {
             }
         }
         true
+    }
+
+    /// Whether a picture replaced the screen after the view parsed `seen`
+    /// bytes. A picture adds none, so one that came just before the view
+    /// asked counts too.
+    fn pictured_since(&self, seen: u64) -> bool {
+        self.pictured.as_ref().is_some_and(|&(at, _)| at >= seen)
+    }
+
+    /// The last `n` bytes, from which the line the screen ends on is read.
+    /// After a picture that is its cursor's row, then the output since.
+    /// O(n).
+    fn prompt_tail(&self, received: u64, n: usize) -> Vec<u8> {
+        let Some((at, line)) = &self.pictured else {
+            return self.last(n);
+        };
+        match usize::try_from(received.saturating_sub(*at)) {
+            Ok(since) if since < n && since <= self.buf.len() => {
+                let mut out = line.clone();
+                out.extend_from_slice(&self.last(since));
+                out.split_off(out.len().saturating_sub(n))
+            }
+            _ => self.last(n),
+        }
     }
 
     /// The last `n` bytes, oldest first. O(n).
@@ -1173,19 +1204,19 @@ impl SessionManager {
     }
 
     /// The last [`PROMPT_TAIL`] bytes of output, and how many came in all.
-    /// O(`PROMPT_TAIL`).
+    /// After a holder's picture they begin with the row its cursor is on, as
+    /// the line the output ends on is the screen's. O(`PROMPT_TAIL`).
     pub fn tail(&self, id: SessionId) -> Result<(Vec<u8>, u64), SessionError> {
         let control = self.control(id)?;
         let recent = lock(&control.recent);
-        Ok((
-            recent.last(PROMPT_TAIL),
-            control.received.load(Ordering::Relaxed),
-        ))
+        let received = control.received.load(Ordering::Relaxed);
+        Ok((recent.prompt_tail(received, PROMPT_TAIL), received))
     }
 
     /// Whether the output after its first `seen` bytes holds a line feed
-    /// or a prompt mark (OSC 133;A), or more of it came than is kept: the
-    /// line the view had when it parsed `seen` bytes may be gone.
+    /// or a prompt mark (OSC 133;A), or more of it came than is kept, or a
+    /// holder's picture replaced the screen: the line the view had when it
+    /// parsed `seen` bytes may be gone.
     /// O(`RECENT_OUTPUT`).
     pub fn moved_on(&self, id: SessionId, seen: u64) -> Result<bool, SessionError> {
         let control = self.control(id)?;
@@ -1226,11 +1257,12 @@ impl SessionManager {
             if seen.is_some_and(|seen| !recent.still_completing(received, seen, echo, size)) {
                 return Err(Refusal::PromptMoved);
             }
-            outputs.push(recent);
+            outputs.push((recent, received));
         }
+        // The line the screen shows now, a picture's too.
         if outputs
             .iter()
-            .any(|recent| at_secret_prompt(&recent.last(PROMPT_TAIL)))
+            .any(|(recent, received)| at_secret_prompt(&recent.prompt_tail(*received, PROMPT_TAIL)))
         {
             return Err(Refusal::SecretPrompt);
         }
@@ -2100,6 +2132,11 @@ impl Pump {
                 // takes the records' place.
                 self.flush();
                 self.redrawn();
+                // A report cut off where output was lost is never finished;
+                // with all of it here a split one still joins.
+                if !same {
+                    self.control.status.output_resumed();
+                }
                 // A registering agent either finds the changes pending or
                 // is in this snapshot. Call the taps outside both locks.
                 let (taps, notified) = {
@@ -2125,6 +2162,9 @@ impl Pump {
                 self.drop_gone_view();
                 let watched = self.view.is_some();
                 let snapshot = lock(&self.control.screen).end_repaint(same, watched);
+                if !same {
+                    self.pictured();
+                }
                 if unpainted {
                     self.show_agent_the_screen();
                     self.report_pending();
@@ -2180,6 +2220,15 @@ impl Pump {
     fn redrawn(&self) {
         let mut recent = lock(&self.control.recent);
         recent.redrawn = Some(self.control.received.load(Ordering::Relaxed));
+    }
+
+    /// A picture showed a screen the output did not draw: what was decided on
+    /// the line before it holds no more, and its cursor's row is the line.
+    fn pictured(&self) {
+        let line = lock(&self.control.screen).cursor_line();
+        let mut recent = lock(&self.control.recent);
+        let at = self.control.received.load(Ordering::Relaxed);
+        recent.pictured = Some((at, line.into_bytes()));
     }
 
     fn absorb_output(&mut self, chunk: Vec<u8>) {

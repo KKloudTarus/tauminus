@@ -24,7 +24,8 @@
 //! together, and also before it applies a read, so a read never decides on less
 //! than what had come by then. Before it applies an exit it takes both too, and
 //! applies the ending run's reports first. What an ended command left goes first, then a
-//! resync, and older evidence of its pane is then passed over.
+//! resync, and older evidence of its pane is then passed over. A session that ended
+//! is forgotten only once what it queued before its end is applied.
 //!
 //! Times are milliseconds since the task started, as the tracker takes
 //! them; evidence keeps the time the session path saw it.
@@ -67,6 +68,8 @@ pub struct Driver {
     /// The number of each tracked pane's last resync. Older evidence of the
     /// pane counts no more.
     resynced: HashMap<SessionId, u64>,
+    /// Sessions that ended, forgotten once what they queued before is applied.
+    ending: Vec<SessionId>,
 }
 
 impl std::fmt::Debug for Driver {
@@ -104,6 +107,7 @@ impl Driver {
             watches: HashMap::new(),
             exits: Arc::new(Notify::new()),
             resynced: HashMap::new(),
+            ending: Vec::new(),
         }
     }
 
@@ -127,7 +131,12 @@ impl Driver {
             tokio::select! {
                 biased;
                 item = self.queues.lifecycle.recv() => match item {
-                    Some(item) => self.lifecycle(item),
+                    Some(item) => {
+                        self.lifecycle(item);
+                        if !self.ending.is_empty() {
+                            self.catch_up(None);
+                        }
+                    }
                     None => break,
                 },
                 () = self.exits.notified() => self.collect_exits(),
@@ -183,13 +192,20 @@ impl Driver {
                 self.tracker
                     .evidence(session, Evidence::Attach { interactive: false }, at);
             }
-            Lifecycle::Ended { session } => {
-                self.resynced.remove(&session);
-                let actions = self.tracker.forget(session);
-                self.perform(actions);
-                // The wait is gone first; the claim, whatever it was, goes.
-                self.hub.release(session);
-            }
+            // What its last output said comes first, such as the `done` of a
+            // run whose terminal closed with it.
+            Lifecycle::Ended { session } => self.ending.push(session),
+        }
+    }
+
+    /// Forgets the sessions that ended.
+    fn forget_ended(&mut self) {
+        for session in std::mem::take(&mut self.ending) {
+            self.resynced.remove(&session);
+            let actions = self.tracker.forget(session);
+            self.perform(actions);
+            // The wait is gone first; the claim, whatever it was, goes.
+            self.hub.release(session);
         }
     }
 
@@ -198,6 +214,7 @@ impl Driver {
         for item in self.waiting(first) {
             self.observed(item);
         }
+        self.forget_ended();
     }
 
     /// Takes everything there is by now, in the order to apply it: `first`,
@@ -394,6 +411,7 @@ impl Driver {
         for item in rest {
             self.observed(item);
         }
+        self.forget_ended();
     }
 
     /// Registers and drops exit waits, outside any hub batch. A failed
@@ -454,6 +472,7 @@ impl Driver {
     /// The feed is gone: every wait goes, and every pane it tracked is
     /// released, so no claim outlives the task.
     fn shutdown(&mut self) {
+        self.forget_ended();
         let actions = self.tracker.shutdown();
         let sessions: Vec<SessionId> = actions
             .iter()
