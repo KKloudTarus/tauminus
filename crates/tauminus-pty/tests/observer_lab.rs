@@ -178,8 +178,10 @@ impl Lab {
                     .unwrap()
                     .join("apps")
                     .join("desktop")
-                    .join("src-tauri");
-                tauminus_pty::use_shipped_console_host(&resources).unwrap();
+                    .join("src-tauri")
+                    .join("console-host");
+                let pins = include_str!("../../../apps/desktop/src-tauri/console-host/SHA256SUMS");
+                tauminus_pty::use_shipped_console_host(&resources, pins).unwrap();
             });
         }
         let dir =

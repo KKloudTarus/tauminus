@@ -5,14 +5,14 @@
 //! it. Where a fresh process is needed, this test binary runs itself.
 
 use std::fmt::{Debug, Write as _};
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 use portable_pty::{PtySize, native_pty_system};
 use tauminus_app::ports::{PtyLauncher, TerminalEvent, TerminalInput, TerminalStream};
-use tauminus_domain::console_host::pins;
+use tauminus_domain::console_host::{self, MAX_BYTES};
 use tauminus_domain::{LocalShell, TerminalSize};
 use tracing::field::{Field, Visit};
 use windows_sys::Win32::System::Console::{
@@ -33,6 +33,14 @@ const QUERY: &[u8] = b"\x1b]7501;?\x1b\\";
 const ANSWER: &[u8] =
     b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\";
 const WAIT: Duration = Duration::from_secs(20);
+/// The folder of the console host in the app's resources, as the bundle has it.
+const FOLDER: &str = "console-host";
+/// The pins the app gives, those the guard has compiled in.
+const MANIFEST: &str = include_str!("../../../../apps/desktop/src-tauri/console-host/SHA256SUMS");
+
+fn pins() -> impl Iterator<Item = (&'static str, &'static str)> {
+    console_host::pins(MANIFEST)
+}
 
 /// The resource folder in the repository, laid out as the bundle is.
 fn shipped_resources() -> PathBuf {
@@ -50,7 +58,8 @@ fn shipped_resources() -> PathBuf {
 pub(crate) fn pick_for_tests() {
     static PICKED: OnceLock<()> = OnceLock::new();
     PICKED.get_or_init(|| {
-        use_shipped_console_host(&shipped_resources()).expect("the shipped console host is used");
+        use_shipped_console_host(&shipped_resources().join(FOLDER), MANIFEST)
+            .expect("the shipped console host is used");
     });
 }
 
@@ -109,7 +118,9 @@ fn decide(
 ) -> (io::Result<Vec<File>>, String) {
     let warnings = Warnings::default();
     let log = Arc::clone(&warnings.0);
-    let decided = tracing::subscriber::with_default(warnings, || checked(resources, load));
+    let decided = tracing::subscriber::with_default(warnings, || {
+        checked(&resources.join(FOLDER), MANIFEST, load)
+    });
     let log = log.lock().unwrap().clone();
     (decided, log)
 }
@@ -220,6 +231,21 @@ fn a_missing_file_is_refused() {
         let file = dir.path().join(FOLDER).join(pinned(extension));
         std::fs::remove_file(&file).unwrap();
         refused(dir.path(), file.file_name().unwrap().to_str().unwrap());
+    }
+}
+
+/// A file larger than any pinned one is refused before it is read.
+#[test]
+fn a_file_larger_than_any_pinned_one_is_refused() {
+    for extension in [".dll", ".exe"] {
+        let dir = copy_of_the_resources();
+        let file = dir.path().join(FOLDER).join(pinned(extension));
+        let big = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+        big.set_len(MAX_BYTES + 1).unwrap();
+        drop(big);
+        let name = file.file_name().unwrap().to_str().unwrap();
+        refused(dir.path(), name);
+        refused(dir.path(), "larger than any pinned file");
     }
 }
 
@@ -523,7 +549,7 @@ fn a_helper_program() {
         "orphan" => orphan(),
         "held" => {
             let resources = PathBuf::from(std::env::var_os(RESOURCES).unwrap());
-            use_shipped_console_host(&resources).unwrap();
+            use_shipped_console_host(&resources.join(FOLDER), MANIFEST).unwrap();
             for (_, name) in pins() {
                 let file = resources.join(FOLDER).join(name);
                 let written = std::fs::OpenOptions::new().write(true).open(&file);

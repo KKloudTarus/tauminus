@@ -1052,6 +1052,11 @@ fn apply_postponed_update<R: tauri::Runtime>(
     let _ = update::apply_postponed_on_startup(app.handle(), &updates, &update_staging);
 }
 
+/// Where the console host lies in the app's resources, as the Windows bundle
+/// and the repository have it.
+#[cfg(windows)]
+pub(crate) const CONSOLE_HOST: &str = "console-host";
+
 /// On Windows, local terminals run in the console host shipped with the app;
 /// `tauminus_pty` logs why when the one built into Windows stays. Other systems
 /// have nothing to pick.
@@ -1059,7 +1064,10 @@ fn use_console_host<R: tauri::Runtime>(app: &tauri::App<R>) {
     #[cfg(windows)]
     match app.path().resource_dir() {
         Ok(resources) => {
-            let _ = tauminus_pty::use_shipped_console_host(&resources);
+            let _ = tauminus_pty::use_shipped_console_host(
+                &resources.join(CONSOLE_HOST),
+                tauminus_guard::console_host::MANIFEST,
+            );
         }
         Err(error) => tracing::warn!(%error, "terminals use the console host built into Windows"),
     }
@@ -1073,8 +1081,8 @@ fn use_console_host<R: tauri::Runtime>(app: &tauri::App<R>) {
 pub(crate) fn use_console_host_in_tests() {
     static PICKED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     PICKED.get_or_init(|| {
-        let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        tauminus_pty::use_shipped_console_host(resources)
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(CONSOLE_HOST);
+        tauminus_pty::use_shipped_console_host(&folder, tauminus_guard::console_host::MANIFEST)
             .expect("the shipped console host is used");
     });
 }

@@ -669,6 +669,19 @@ fn pinned_copy(
     PinnedImage::verify(copy, digest, LIMIT)
 }
 
+/// The console host as the app and its holders lay it out (#1181).
+#[cfg(windows)]
+mod console_host {
+    pub(super) use crate::CONSOLE_HOST as FOLDER;
+    pub(super) use tauminus_guard::console_host::beside_program;
+
+    /// Each pinned SHA-256 and its file below [FOLDER], as the helper has
+    /// them compiled in.
+    pub(super) fn pins() -> impl Iterator<Item = (&'static str, &'static str)> {
+        tauminus_domain::console_host::pins(tauminus_guard::console_host::MANIFEST)
+    }
+}
+
 /// The folder of this build's copy below the holders' folder: the start of
 /// its digest, or the next part of it for holders that run in the console
 /// host built into Windows, so that no copy of an earlier package lies beside
@@ -684,7 +697,6 @@ fn build_folder(digest: &str, console_host: bool) -> Option<&str> {
 fn shipped_console_host(
     resources: &Path,
 ) -> std::io::Result<Vec<tauminus_guard::windows_image::PinnedImage>> {
-    use tauminus_domain::console_host;
     use tauminus_guard::windows_image::PinnedImage;
     const LIMIT: u64 = tauminus_app::guard_broker::MAX_HELPER_BYTES as u64;
     console_host::pins()
@@ -704,7 +716,6 @@ fn console_host_beside(
     resources: &Path,
     build: &Path,
 ) -> std::io::Result<Vec<tauminus_guard::windows_image::PinnedImage>> {
-    use tauminus_domain::console_host;
     console_host::pins()
         .map(|(digest, name)| {
             let source = resources.join(console_host::FOLDER).join(name);
@@ -795,7 +806,7 @@ fn forget_build(build: &Path, held: impl FnOnce()) {
         let Some(name) = name.to_str() else { continue };
         let ours = name == "tauminus-guard.exe"
             || partial(name)
-            || tauminus_domain::console_host::pins().any(|(_, pinned)| {
+            || console_host::pins().any(|(_, pinned)| {
                 Path::new(pinned)
                     .file_name()
                     .is_some_and(|file| file == name)
@@ -1111,8 +1122,6 @@ mod tests {
 
 #[cfg(all(test, windows))]
 mod windows_tests {
-    use tauminus_domain::console_host;
-
     use super::*;
 
     /// The resource folder in the repository, which holds the console host as

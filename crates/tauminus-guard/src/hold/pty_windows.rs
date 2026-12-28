@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use tauminus_domain::hold::{Launch, StartFailure};
-use tauminus_domain::{TerminalSize, console_host, windows_command};
+use tauminus_domain::{TerminalSize, windows_command};
 
 use super::account;
 use super::os::{self, Act, AsSource as _, Source, Stream};
@@ -51,15 +51,9 @@ pub(super) fn pick_console_host() {
 }
 
 fn use_console_host_beside_this_program() -> io::Result<()> {
-    /// More than either file.
-    const LIMIT: u64 = 16 << 20;
     let program = std::env::current_exe()?;
     let folder = program.parent().ok_or(io::ErrorKind::NotFound)?;
-    // No link leads to what is opened so, so its path is the one asked for.
-    let (library, held) = console_host::hold_pinned(
-        |name| console_host::beside_program(folder, name),
-        |path| Ok((PinnedImage::open(path, LIMIT)?, path.to_owned())),
-    )?;
+    let (library, held) = crate::console_host::hold_beside(folder)?;
     winsys::use_console_library(&library)?;
     // Picked once, so nothing is held yet.
     let _ = CONSOLE_HOST.set(held);
