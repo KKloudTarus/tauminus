@@ -2503,8 +2503,17 @@ impl Reports {
     }
 
     fn blocked(&self, sim: &mut Sim, session: u64) {
+        self.say(
+            sim,
+            session,
+            tauminus_domain::osc_status::StatusState::Blocked(None),
+        );
+    }
+
+    /// Codex reports `state`.
+    fn say(&self, sim: &mut Sim, session: u64, state: tauminus_domain::osc_status::StatusState) {
         self.0.report(tauminus_domain::osc_status::StatusReport {
-            state: tauminus_domain::osc_status::StatusState::Blocked(None),
+            state,
             question: None,
             app: Some("codex".into()),
             id: None,
@@ -2741,4 +2750,46 @@ fn a_restored_report_marks_what_the_run_showed() {
         say(&mut sim, StatusState::Done, false),
         (Some((1, 0)), 1, 1)
     );
+}
+
+/// In a shell without command marks Codex takes Claude Code's place and
+/// reports a turn and its end, before Claude Code's exit is known or after:
+/// both give the turn's result (#1181 rules 5, 6 and 8).
+#[test]
+fn a_successors_turn_keeps_its_result_whenever_the_exit_is_known() {
+    use tauminus_domain::agent_status::TurnResult;
+    use tauminus_domain::osc_status::StatusState;
+    for (state, result) in [
+        (StatusState::Working, TurnResult::Unconfirmed),
+        (StatusState::Done, TurnResult::Completed),
+        (StatusState::Error, TurnResult::Failed),
+    ] {
+        for early in [false, true] {
+            let (front, world) = front();
+            let mut sim = Sim::new(world);
+            *front.borrow_mut() = agent("claude-code", CLAUDE);
+            sim.attach(local(1), true);
+            let reports = Reports::keep(&mut sim, 1);
+            reports.0.records().expect("claude-code");
+            sim.run(3000);
+            assert_eq!(sim.watches[&sid(1)].1, identity(CLAUDE));
+            *front.borrow_mut() = agent("codex", CODEX);
+            if !early {
+                sim.exit(1, CLAUDE);
+            }
+            sim.evidence(1, Evidence::Submit);
+            reports.say(&mut sim, 1, state);
+            reports.say(&mut sim, 1, StatusState::Idle);
+            if early {
+                sim.exit(1, CLAUDE);
+            }
+            sim.run(20_000);
+            let row = sim.hub.snapshot().rows.into_iter().next();
+            assert_eq!(
+                row.map(|row| (row.status.cli.as_str().to_owned(), row.status.result)),
+                Some(("codex".to_owned(), Some(result))),
+                "{state:?}, early: {early}"
+            );
+        }
+    }
 }

@@ -4495,6 +4495,48 @@ async fn a_repaint_replaces_the_records_with_only_a_difference() {
     assert!(input.try_recv().is_err(), "a picture is never answered");
 }
 
+/// A report cut off by a lost link: the holder had the rest, and its picture
+/// says the program waits. What comes after the picture does not finish the
+/// old piece, but a picture over no missing bytes leaves it to be joined
+/// (#1181 rules 2 and 6).
+#[tokio::test(start_paused = true)]
+async fn a_report_cut_off_before_a_picture_over_lost_output_is_not_finished_later() {
+    let blocked = b"\x1b]7501;state=clear\x1b\\\x1b]7501;state=blocked:app=codex\x1b\\";
+    for state in ["working", "done"] {
+        let manager = SessionManager::new(config());
+        let (id, events, _input, _) = asked_on(
+            &manager,
+            tauminus_domain::SessionKind::Local,
+            Box::new(Kept),
+            16,
+        );
+        let cut = format!("\x1b]7501;state={state}:app=codex");
+        send(&events, TerminalEvent::Output(cut.clone().into_bytes())).await;
+        paint(&events, blocked).await;
+        assert_eq!(waiting_changes(&manager, id), [StatusState::Blocked(None)]);
+        // An unrelated bell.
+        send(&events, TerminalEvent::Output(b"\x07".to_vec())).await;
+        assert_eq!(waiting_changes(&manager, id), [], "{state}");
+        assert_eq!(
+            manager.status(id).unwrap().records().effective(),
+            Some(StatusState::Blocked(None))
+        );
+
+        // The link came back where it broke: the rest joins.
+        send(&events, TerminalEvent::Output(cut.into_bytes())).await;
+        for paint in [Repaint::Start { fresh: true }, Repaint::End { same: true }] {
+            send(&events, TerminalEvent::Repaint(paint)).await;
+        }
+        send(&events, TerminalEvent::Output(b"\x07".to_vec())).await;
+        let shown = if state == "working" {
+            StatusState::Working
+        } else {
+            StatusState::Done
+        };
+        assert_eq!(waiting_changes(&manager, id), [shown], "{state}");
+    }
+}
+
 /// A session that is observed tells the observer of what a repaint changed,
 /// and keeps no question text.
 #[tokio::test(start_paused = true)]
@@ -5145,7 +5187,10 @@ impl OutputTap for PictureTap {
         let part = match paint {
             Repaint::Start { .. } => "start".to_owned(),
             Repaint::Rows(_) => "rows".to_owned(),
-            Repaint::Bytes(bytes) => format!("bytes {}", bytes.len()),
+            Repaint::Bytes(bytes) if bytes.windows(6).any(|part| part == b"Allow?") => {
+                "bytes Allow?".to_owned()
+            }
+            Repaint::Bytes(_) => "bytes".to_owned(),
             Repaint::End { same } => format!("end {same}"),
         };
         lock(&self.heard).push(part);
@@ -5173,13 +5218,78 @@ async fn a_tap_hears_a_picture_before_the_report_it_brought() {
     paint(&events, BLOCKED_PICTURE).await;
     assert_eq!(
         *lock(&tap.heard),
-        [
-            "start".to_owned(),
-            format!("bytes {}", BLOCKED_PICTURE.len()),
-            "end false".to_owned(),
-            "reported 1".to_owned(),
-        ]
+        ["start", "bytes", "end false", "reported 1"]
     );
+}
+
+/// A permission prompt a restore painted, with its report.
+const PROMPT_PICTURE: &[u8] =
+    b"Allow?\x1b]7501;state=clear\x1b\\\x1b]7501;state=blocked:app=codex\x1b\\";
+
+/// An agent's tap hears the whole screen before the reports it holds,
+/// whether it came before a restore's picture, during it, or after it.
+#[tokio::test(start_paused = true)]
+async fn a_tap_hears_the_whole_screen_whenever_it_comes() {
+    let heard = |heard: &[&str]| {
+        heard
+            .iter()
+            .map(|&part| part.to_owned())
+            .collect::<Vec<_>>()
+    };
+    for when in ["before", "during", "after"] {
+        let manager = SessionManager::new(config());
+        let (id, events, _) = kept_agent(&manager);
+        let tap = Arc::new(PictureTap::default());
+        *lock(&tap.status) = Some(manager.status(id).unwrap());
+        let set = || {
+            manager
+                .set_tap(id, TapKind::Agent, Some(tap.clone()))
+                .unwrap();
+        };
+        if when == "before" {
+            set();
+            settle().await;
+        }
+        let (first, rest) = PROMPT_PICTURE.split_at(2);
+        send(
+            &events,
+            TerminalEvent::Repaint(Repaint::Start { fresh: true }),
+        )
+        .await;
+        send(
+            &events,
+            TerminalEvent::Repaint(Repaint::Bytes(first.to_vec())),
+        )
+        .await;
+        settle().await;
+        if when == "during" {
+            set();
+            settle().await;
+        }
+        send(
+            &events,
+            TerminalEvent::Repaint(Repaint::Bytes(rest.to_vec())),
+        )
+        .await;
+        send(
+            &events,
+            TerminalEvent::Repaint(Repaint::End { same: false }),
+        )
+        .await;
+        settle().await;
+        if when == "after" {
+            set();
+            settle().await;
+        }
+        let expected = match when {
+            // Nothing was on the screen yet: only the picture.
+            "before" => heard(&["start", "bytes", "bytes", "end false", "reported 1"]),
+            // The rest of the picture, which it cannot read without the start.
+            "during" => heard(&["bytes", "start", "bytes Allow?", "end false", "reported 1"]),
+            _ => heard(&["start", "bytes Allow?", "end false", "reported 1"]),
+        };
+        assert_eq!(*lock(&tap.heard), expected, "{when}");
+    }
 }
 
 /// The picture and the tap in either order: the report is heard once.

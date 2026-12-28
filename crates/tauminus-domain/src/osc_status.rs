@@ -344,14 +344,25 @@ impl StatusRecords {
             if report.state == StatusState::Clear || child {
                 return true;
             }
+            // Numbered as these records number it, so a mark taken here
+            // tells its changes apart.
+            let records = Self {
+                taken: self.taken - 1,
+                ..Self::default()
+            };
             self.aside = Some(Box::new(Aside {
-                records: Self::default(),
+                records,
                 since: self.taken,
             }));
         }
+        let expected = self.expected.clone();
         if let Some(aside) = &mut self.aside {
             aside.records.apply(report.clone(), at);
-            aside.records.drain();
+            // The expected program's changes wait in these records; another
+            // one's wait aside until it takes their place.
+            if aside.records.app == expected {
+                aside.records.drain();
+            }
             aside.records.taken = self.taken;
         }
         other
@@ -544,7 +555,8 @@ impl StatusRecords {
 
     /// The expected program is gone: [`Self::forget_until`], then what is
     /// aside takes the records' place, unless another program reported here
-    /// after it.
+    /// after it. Its changes that wait, which nothing showed yet, wait here
+    /// then, in order and bounded as these records bound theirs.
     pub fn hand_over(&mut self, mark: u64) {
         let aside = self.aside.take();
         self.forget_until(mark);
@@ -555,7 +567,16 @@ impl StatusRecords {
         let root = self.root.as_ref().map(|_| self.root_number);
         let newest = children.chain(root).max();
         let newer = self.app != records.app && newest.is_some_and(|number| number > records.taken);
-        if records.effective().is_some() && !newer {
+        if newer {
+            return;
+        }
+        if records.has_pending() {
+            *self = Self {
+                taken: self.taken.max(records.taken),
+                command: self.command,
+                ..records
+            };
+        } else if records.effective().is_some() {
             let at = records.last_at.unwrap_or(HostTime(0));
             self.reset();
             self.replace(records, at);

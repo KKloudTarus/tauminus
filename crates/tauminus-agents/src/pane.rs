@@ -183,8 +183,9 @@ impl PaneScreen {
     /// A picture of the whole screen, as a restore paints it, and the status
     /// changes that came with it. The picture is the screen at its end, so
     /// it is read before any change counts: a prompt it shows is seen
-    /// before a report says the agent works. O(n) for n bytes plus the grid
-    /// work they ask for.
+    /// before a report says the agent works, and one it shows no rule's match
+    /// at all has no prompt, so an earlier one is gone ([`PaneSignal::Redrawn`]).
+    /// O(n) for n bytes plus the grid work they ask for.
     pub fn picture(
         &mut self,
         bytes: &[u8],
@@ -197,7 +198,7 @@ impl PaneScreen {
         self.osc = OscScanner::new();
         self.reported = None;
         self.draw(bytes);
-        out.extend(self.evaluate(now, at, rules));
+        out.extend(self.read(now, at, rules, true));
         self.report(changes, out);
     }
 
@@ -309,6 +310,20 @@ impl PaneScreen {
         at: HostTime,
         rules: Option<&(Arc<RuleSet>, bool)>,
     ) -> Option<PaneSignal> {
+        self.read(now, at, rules, false)
+    }
+
+    /// As [`Self::evaluate`], of a `whole` screen, as a picture the tap took
+    /// all of draws it: no rule matching there also returns
+    /// [`PaneSignal::Redrawn`]. Live output may have drawn only part of the
+    /// screen, and an ambiguous match or no rules say nothing of a prompt.
+    fn read(
+        &mut self,
+        now: Instant,
+        at: HostTime,
+        rules: Option<&(Arc<RuleSet>, bool)>,
+        whole: bool,
+    ) -> Option<PaneSignal> {
         self.dirty = false;
         self.last_evaluated = Some(now);
         if !self.screen.in_sync() {
@@ -323,9 +338,11 @@ impl PaneScreen {
             return redrawn;
         };
         self.screen.tail(MAX_ROWS, &mut self.tail);
-        let Verdict::Matched(rule) = set.evaluate(self.screen.title(), &self.tail) else {
+        let verdict = set.evaluate(self.screen.title(), &self.tail);
+        let Verdict::Matched(rule) = verdict else {
             self.reported = None;
-            return redrawn;
+            let shows_none = whole && matches!(verdict, Verdict::NoMatch);
+            return redrawn.or(shows_none.then_some(PaneSignal::Redrawn));
         };
         let report = rule.report();
         // A timer or typed prompt can change the matched text on every redraw.

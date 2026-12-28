@@ -339,6 +339,11 @@ impl ScreenHistory {
         })
     }
 
+    /// A picture started and has not ended.
+    pub(super) const fn painting(&self) -> bool {
+        self.painting.is_some()
+    }
+
     /// What follows paints what was there before.
     pub(super) fn start_repaint(&mut self, fresh: bool) {
         self.above = None;
@@ -456,6 +461,26 @@ impl ScreenHistory {
 
     pub(super) fn size(&self) -> TerminalSize {
         self.size
+    }
+
+    /// The text before the cursor on its row. O(cols), once the model is
+    /// built.
+    pub(super) fn cursor_line(&mut self) -> String {
+        self.materialize();
+        let Some(emulator) = &self.emulator else {
+            return String::new();
+        };
+        let cursor = emulator.cursor();
+        let Some(line) = emulator.screen().line(cursor.row) else {
+            return String::new();
+        };
+        let cells = line.cells();
+        cells[..cursor.col.min(cells.len())]
+            .iter()
+            // The right half of a wide character.
+            .filter(|cell| cell.width() != 0)
+            .flat_map(avt::Cell::chars)
+            .collect()
     }
 
     /// What the output so far said beyond the screen.

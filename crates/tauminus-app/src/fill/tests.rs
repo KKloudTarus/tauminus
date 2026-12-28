@@ -532,3 +532,39 @@ async fn nothing_is_typed_while_the_host_is_out_of_reach() {
     settle().await;
     assert_eq!(typed.lock().unwrap().as_slice(), ["s3cret", "s3cret"]);
 }
+
+/// A holder's picture replaces the prompt the output ended on, as a reconnect
+/// paints it: what the screen shows decides, and nothing is typed into a
+/// shell. A picture of the prompt lets the fill go on.
+#[tokio::test]
+async fn a_picture_that_replaces_the_prompt_decides_whether_it_is_typed() {
+    use crate::ports::Repaint;
+    let world = world(Some("s3cret")).await;
+    let (id, events, typed) = session(&world.sessions, world.saved(SessionKind::Ssh));
+    let seen = show(&world, id, &events, "[sudo] password for deploy: ").await;
+    let paint = async |screen: &[u8]| {
+        for paint in [
+            Repaint::Start { fresh: true },
+            Repaint::Bytes(screen.to_vec()),
+            Repaint::End { same: false },
+        ] {
+            events.send(TerminalEvent::Repaint(paint)).await.unwrap();
+        }
+        for _ in 0..5 {
+            settle().await;
+        }
+    };
+    paint(b"\x1b[H\x1b[2J$ sudo ls\r\nfile\r\n$ ").await;
+    assert!(matches!(
+        world.fill.offer(id).await,
+        Err(FillError::NoPrompt)
+    ));
+    assert!(matches!(
+        world.fill.type_password(id, seen).await,
+        Err(FillError::NoPrompt)
+    ));
+    paint(b"\x1b[H\x1b[2J$ sudo ls\r\n[sudo] password for deploy: ").await;
+    world.fill.type_password(id, seen).await.unwrap();
+    settle().await;
+    assert_eq!(typed.lock().unwrap().as_slice(), ["s3cret"]);
+}

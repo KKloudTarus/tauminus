@@ -17,6 +17,8 @@
 //! with no `clear`, from a holder that keeps none, leaves them as they are.
 //! The first picture of a terminal from before this run of the app restores
 //! them: what it shows is old news, which no notice tells.
+//! A picture of output the session did not have also drops what the live
+//! scanner had half read: the rest of that sequence was lost.
 
 use std::hash::{BuildHasher as _, BuildHasherDefault, DefaultHasher};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -155,6 +157,12 @@ impl PaneStatus {
     /// The records. Hold the guard only to read or change them.
     pub fn records(&self) -> MutexGuard<'_, StatusRecords> {
         lock(&self.records)
+    }
+
+    /// The output goes on after a picture of what the session missed: a
+    /// sequence it broke off in is not finished by what comes next.
+    pub(crate) fn output_resumed(&self) {
+        *lock(&self.scanner) = OscScanner::new();
     }
 }
 
