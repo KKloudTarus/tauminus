@@ -305,7 +305,7 @@ macro_rules! registered_commands {
             files::transfer_existing_entries,
             files::local_entry,
             files::local_home,
-            files::transfer_sftp_file,
+            files::transfer_sftp_file::<tauri::Wry>,
             files::transfer_resolve,
             files::transfers_status,
             files::recovery::transfer_recovery,

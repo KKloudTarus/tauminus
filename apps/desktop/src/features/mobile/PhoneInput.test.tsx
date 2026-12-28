@@ -482,7 +482,7 @@ it.each(["expanded", "compact"] as const)(
 async function undoKeyboardReplacement(editor: HTMLTextAreaElement) {
   await userEvent.keyboard("x");
   await expect.element(editor).toHaveValue("x");
-  await userEvent.keyboard("{Control>}z{/Control}");
+  await userEvent.keyboard("{ControlOrMeta>}z{/ControlOrMeta}");
   await expect.element(editor).toHaveValue("spoken");
 }
 
@@ -496,7 +496,7 @@ async function commitImeReplacement(editor: HTMLTextAreaElement) {
 
 async function undoImeReplacement(editor: HTMLTextAreaElement) {
   await commitImeReplacement(editor);
-  await userEvent.keyboard("{Control>}z{/Control}");
+  await userEvent.keyboard("{ControlOrMeta>}z{/ControlOrMeta}");
   await expect.element(editor).toHaveValue("spoken");
 }
 
@@ -522,7 +522,7 @@ async function backspaceThenType(editor: HTMLTextAreaElement) {
 
 async function backspaceThenUndoTyping(editor: HTMLTextAreaElement) {
   await backspaceThenType(editor);
-  await userEvent.keyboard("{Control>}z{/Control}");
+  await userEvent.keyboard("{ControlOrMeta>}z{/ControlOrMeta}");
   await expect.element(editor).toHaveValue("");
 }
 
@@ -655,7 +655,7 @@ it.each([
     action: "Redo",
     edit: async (editor: HTMLTextAreaElement) => {
       await undoKeyboardReplacement(editor);
-      await userEvent.keyboard("{Control>}{Shift>}z{/Shift}{/Control}");
+      await userEvent.keyboard("{ControlOrMeta>}{Shift>}z{/Shift}{/ControlOrMeta}");
     },
     value: "x",
     writes: ["x", "\r"],
@@ -664,7 +664,7 @@ it.each([
     action: "native Undo of consecutive Backspaces",
     edit: async (editor: HTMLTextAreaElement) => {
       await backspaceThenUndoTyping(editor);
-      await userEvent.keyboard("{Control>}z{/Control}".repeat("spoken".length));
+      await userEvent.keyboard("{ControlOrMeta>}z{/ControlOrMeta}".repeat("spoken".length));
     },
     value: "spoken",
     writes: ["\u001b[200~spoken\u001b[201~"],
@@ -735,7 +735,7 @@ it.each([
     action: "Redo of an IME commit",
     edit: async (editor: HTMLTextAreaElement) => {
       await undoImeReplacement(editor);
-      await userEvent.keyboard("{Control>}{Shift>}z{/Shift}{/Control}");
+      await userEvent.keyboard("{ControlOrMeta>}{Shift>}z{/Shift}{/ControlOrMeta}");
     },
     value: "typed",
     writes: ["typed", "\r"],
@@ -751,11 +751,11 @@ it.each([
       await replace("x");
       await replace("spoken");
       await replace("y");
-      await userEvent.keyboard("{Control>}z{/Control}");
+      await userEvent.keyboard("{ControlOrMeta>}z{/ControlOrMeta}");
       await expect.element(editor).toHaveValue("spoken");
-      await userEvent.keyboard("{Control>}{Shift>}z{/Shift}{/Control}");
+      await userEvent.keyboard("{ControlOrMeta>}{Shift>}z{/Shift}{/ControlOrMeta}");
       await expect.element(editor).toHaveValue("y");
-      await userEvent.keyboard("{Control>}z{/Control}");
+      await userEvent.keyboard("{ControlOrMeta>}z{/ControlOrMeta}");
     },
     value: "spoken",
     writes: ["spoken", "\r"],
