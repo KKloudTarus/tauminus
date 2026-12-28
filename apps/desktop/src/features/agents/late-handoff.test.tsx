@@ -704,3 +704,146 @@ describe("another place gone to while a notice waits for the first list of agent
     await waitFor(() => expect(made.backend.written).toEqual(["\r"]));
   });
 });
+
+/**
+ * Runs each animation frame asked for from now on right after the task that asked, before any
+ * timer, click or key: the earliest a frame can come. Each notes whether the agent's pane was
+ * drawn by then.
+ */
+function framesAtOnce(app: Workbench): { kind: string | undefined; drawn: boolean }[] {
+  const seen: { kind: string | undefined; drawn: boolean }[] = [];
+  const held = vi.spyOn(window, "requestAnimationFrame").mockImplementation((run) => {
+    queueMicrotask(() => {
+      const tab = app.workspace.activeTab;
+      seen.push({ kind: tab?.kind, drawn: !!tab && paneView(tab.focused) !== null });
+      run(performance.now());
+    });
+    return 0;
+  });
+  onTestFinished(() => held.mockRestore());
+  return seen;
+}
+
+describe("the frame that hands an agent's pane the keyboard", () => {
+  // The frame forgets the question of its pick, also when it said no. A pane drawn after it would
+  // take the keyboard unasked; none is: the store's change draws the pane before the frame.
+  it.each(PICKS)("comes after the pane is drawn, from %s with %s", async (from, where) => {
+    const made = await paneless();
+    const { pick } = await ask(made, from, where);
+    const seen = framesAtOnce(made.app);
+    await pick();
+    await agentTabShown(made.app, made.backend, where);
+    await settle();
+    const agent = seen.filter(({ kind }) => kind === "agent");
+    expect(agent.length).toBeGreaterThan(0);
+    expect(agent).toEqual(agent.map(() => ({ kind: "agent", drawn: true })));
+  });
+});
+
+describe("Start open when the agent's tab shows", () => {
+  // Start gives way to the tab shown and hands the keyboard on with a question of its own.
+  it.each(PICKS.filter(([from]) => from === "a notice"))(
+    "leaves the keyboard on the dev row clicked before the frame, from %s with %s",
+    async (from, where) => {
+      const made = await paneless();
+      const { pick } = await ask(made, from, where);
+      made.app.savedWorkspaces.openStart();
+      await settle();
+      const frames = holdFrames();
+      await pick();
+      await agentTabShown(made.app, made.backend, where);
+      expect(made.app.start.getSnapshot().open).toBe(false);
+      await devRow().click();
+      frames();
+      await settle();
+      await settle();
+      await enterTogglesDev();
+      expect(sentToTerminals(made.backend)).toEqual([]);
+    },
+  );
+
+  it.each(PICKS.filter(([from]) => from === "a notice"))(
+    "control: with nothing done meanwhile, from %s with %s, the agent gets the keyboard",
+    async (from, where) => {
+      const made = await paneless();
+      const { pick, work } = await ask(made, from, where);
+      made.app.savedWorkspaces.openStart();
+      await settle();
+      await pick();
+      await agentTabShown(made.app, made.backend, where);
+      const pane = made.app.workspace.activeTab!.focused;
+      await waitFor(() => expect(paneView(pane)?.contains(document.activeElement)).toBe(true));
+      await settle();
+      await userEvent.keyboard("{Enter}");
+      await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["\r"]));
+      expect(made.backend.written).toEqual(work ? [] : ["\r"]);
+    },
+  );
+});
+
+describe("a click on what does not take the keyboard, while an agent with no pane is opened", () => {
+  // The keyboard stays where it was at the pick, but the click is a choice of the person's too.
+  it.each(PICKS.filter(([, where]) => where === "no pane"))(
+    "opens the agent behind and leaves the keyboard, picked from %s with %s",
+    async (from, where) => {
+      const made = await paneless();
+      const { pick } = await ask(made, from, where);
+      const release = made.backend.hold();
+      await pick();
+      await waitFor(() => expect(made.backend.lists).toBe(1));
+      const shown = made.app.workspace.activeTab!.id;
+      const before = document.activeElement;
+      const place = placeOutside("button");
+      place.element.addEventListener("mousedown", (event) => event.preventDefault());
+      await userEvent.click(place.element);
+      expect(document.activeElement).toBe(before);
+      release();
+      await waitFor(() => expect(made.backend.attached).toEqual(["session-1"]));
+      await settle();
+      await settle();
+      expect(made.app.workspace.activeTab!.id).toBe(shown);
+      expect(made.app.workspace.getSnapshot().tabs.some((tab) => tab.kind === "agent")).toBe(true);
+      expect(document.activeElement).toBe(before);
+      expect(sentToTerminals(made.backend)).toEqual([]);
+    },
+  );
+});
+describe("a pane the app draws by itself while the agent's tab waits for its frame", () => {
+  // As a restore that opens a Home terminal: the person went on since the pick, so it waits too.
+  it("leaves the keyboard on the dev row clicked before the frame", async () => {
+    const made = await paneless();
+    const frames = holdFrames();
+    await codexRow().click();
+    await agentTabShown(made.app, made.backend, "no pane");
+    await devRow().click();
+    made.app.workspace.newTab(HOME_TERMINAL);
+    const drawn = made.app.workspace.activeTab!;
+    await waitFor(() => expect(paneView(drawn.focused)).not.toBeNull());
+    await settle();
+    frames();
+    await settle();
+    await settle();
+    await enterTogglesDev();
+    expect(sentToTerminals(made.backend)).toEqual([]);
+  });
+});
+describe("an agent with no pane picked with Open in its row's menu", () => {
+  // The menu gives the keyboard back to the button that opened it before Open runs: that is the pick.
+  it("control: with nothing done meanwhile, the agent gets the keyboard and the Enter", async () => {
+    const made = await paneless();
+    const more = region().getByRole("button", { name: /^Actions for/u });
+    await more.click();
+    const release = made.backend.hold();
+    await page.getByRole("menuitem", { name: "Open" }).click();
+    await waitFor(() => expect(made.backend.lists).toBe(1));
+    await expect.element(page.getByRole("menu")).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(more.element());
+    release();
+    await waitFor(() => expect(made.backend.attached).toEqual(["session-1"]));
+    const pane = () => paneView(made.app.workspace.activeTab!.focused);
+    await waitFor(() => expect(pane()?.contains(document.activeElement)).toBe(true));
+    await settle();
+    await userEvent.keyboard("{Enter}");
+    await waitFor(() => expect(made.backend.written).toEqual(["\r"]));
+  });
+});
