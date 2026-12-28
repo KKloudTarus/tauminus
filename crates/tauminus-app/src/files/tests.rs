@@ -34,6 +34,37 @@ async fn open(files: &Files) -> u64 {
 }
 
 #[tokio::test]
+async fn a_noninteractive_download_collision_cannot_be_resolved_by_renaming_or_replacing() {
+    let (connector, files) = files();
+    let session = open(&files).await;
+    let remote = sftp(&connector);
+    *remote.download_error.lock().unwrap() = Some(SftpError::Exists("payload.bin".into()));
+    let id = files
+        .download_selected(
+            session,
+            "/source/payload.bin",
+            &Path::new("/tmp/received").into(),
+            false,
+            None,
+        )
+        .unwrap();
+    let failed = until(&files, id, |row| row.status == TransferStatus::Failed).await;
+    for choice in [ConflictChoice::KeepBoth, ConflictChoice::Replace] {
+        assert!(
+            files
+                .resolve_conflict(id, failed.revision, choice, prompter())
+                .await
+                .is_err()
+        );
+    }
+    let jobs = remote.downloads.lock().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert!(!jobs[0].overwrite);
+    assert_eq!(jobs[0].local.named().file_name().unwrap(), "payload.bin");
+    assert_eq!(get(&files, id).destination, failed.destination);
+}
+
+#[tokio::test]
 async fn standalone_browse_observes_its_transport_ending_without_a_request() {
     let (connector, files) = files();
     let (send, recv) = tokio::sync::oneshot::channel();
@@ -1724,6 +1755,26 @@ mod host_to_host {
 
     fn side(connector: &FakeConnector, n: usize) -> Arc<crate::fakes::FakeConnection> {
         Arc::clone(&connector.made.lock().unwrap()[n])
+    }
+
+    #[tokio::test]
+    async fn a_finished_upload_or_copy_shows_what_the_user_has_to_know() {
+        let (connector, files, from, to) = two_hosts(300_000).await;
+        for warning in [None, Some("the original was kept")] {
+            let expected = warning.map(str::to_owned);
+            (*side(&connector, 1).sftp.store.warning.lock().unwrap()).clone_from(&expected);
+            let copy = files
+                .copy(from, "/srv/a.bin", to, "/out", true, "/tmp/state".into())
+                .unwrap();
+            let upload = files
+                .upload(to, Path::new("/tmp/f"), "/srv", true, "/tmp/state".into())
+                .unwrap();
+            for id in [copy, upload] {
+                let row = until(&files, id, |row| row.status.is_finished()).await;
+                assert_eq!(row.status, TransferStatus::Completed);
+                assert_eq!(row.note, expected);
+            }
+        }
     }
 
     #[tokio::test]

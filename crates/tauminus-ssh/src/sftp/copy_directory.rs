@@ -9,6 +9,8 @@ use data_encoding::HEXLOWER;
 use std::time::Duration;
 use tauminus_app::ports::{RemoteCopyDirectory, SftpError};
 
+use crate::connection::Patience;
+
 const HELPER: &str = include_str!("copy_directory.py");
 
 #[cfg(all(test, target_os = "linux"))]
@@ -92,12 +94,130 @@ with tempfile.TemporaryDirectory() as folder:
     assert!(python.wait().unwrap().success());
 }
 
+#[cfg(all(test, unix))]
+#[test]
+fn a_digest_is_only_of_a_regular_file_that_stays_the_same() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    let fixture = r#"import contextlib, hashlib, io, itertools, os, pathlib, sys, tempfile, time
+helper = sys.stdin.read()
+def said(path):
+    sys.argv = ["helper", b"digest-file".hex(), os.fsencode(path).hex()]
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        exec(helper, {})
+    return out.getvalue().splitlines()
+def digest(path):
+    return said(path)[-2]
+with tempfile.TemporaryDirectory() as folder:
+    def found(contents):
+        return "DIGEST " + hashlib.sha256(contents).hexdigest()
+    root = pathlib.Path(folder)
+    old = root / "old"
+    contents = bytes(range(256)) * 10240
+    old.write_bytes(contents)
+    assert digest(old) == found(contents)
+    (root / "empty").write_bytes(b"")
+    assert digest(root / "empty") == found(b"")
+    (root / "link").symlink_to(old)
+    assert not digest(root / "link").startswith("DIGEST")
+    os.mkfifo(root / "pipe")
+    assert digest(root / "pipe") == "CHANGED"
+    assert digest(root) == "CHANGED"
+    read, monotonic = os.read, time.monotonic
+    def during(change):
+        def once(fd, count):
+            os.read = read
+            change()
+            return read(fd, count)
+        os.read = once
+        return digest(old)
+    def edit():
+        with old.open("r+b") as file:
+            file.write(b"same size")
+    os.utime(old, (1, 1))
+    assert during(edit) == "CHANGED"
+    old.write_bytes(contents)
+    assert during(lambda: old.write_bytes(contents[:100])) == "CHANGED"
+    old.write_bytes(contents)
+    assert during(lambda: old.open("ab").write(b"more")) == "CHANGED"
+    old.write_bytes(contents)
+    def replace():
+        old.unlink()
+        old.write_bytes(contents)
+    assert during(replace) == "CHANGED"
+    # The file was opened before it was moved aside. What is read already is
+    # written, and the time of the file set back.
+    old.write_bytes(contents)
+    # The time of a change may be as coarse as the system's clock tick. The
+    # helper starts long after the move.
+    time.sleep(0.05)
+    writer = os.open(old, os.O_RDWR)
+    def once(fd, count):
+        os.read = read
+        chunk = read(fd, count)
+        assert 0 < len(chunk) < len(contents)
+        time_before = os.fstat(writer).st_mtime_ns
+        os.pwrite(writer, b"edit", 0)
+        os.utime(old, ns=(time_before, time_before))
+        assert os.fstat(writer).st_mtime_ns == time_before
+        return chunk
+    os.read = once
+    assert digest(old) == "CHANGED"
+    assert old.read_bytes()[:4] == b"edit"
+    os.close(writer)
+    # A slow disk: each look at the clock is five seconds later.
+    clock = itertools.count(step=5)
+    time.monotonic = lambda: next(clock)
+    old.write_bytes(contents)
+    assert said(old)[:3] == ["reading", "reading", "reading"]
+    assert digest(old) == found(contents)
+"#;
+    let mut python = Command::new("python3")
+        .args(["-c", fixture])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    python
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(HELPER.as_bytes())
+        .unwrap();
+    assert!(python.wait().unwrap().success());
+}
+
+/// The probe for Replace names no source file. The shell must still hand the
+/// script five arguments, or the server looks unable to replace anything.
+#[cfg(all(test, unix))]
+#[test]
+fn an_argument_without_text_still_reaches_the_remote_script() {
+    let script = HEXLOWER.encode(b"import sys; print(sys.argv[1:])");
+    let command = python_command(&script, &["70", "", "6d", ""]);
+    #[expect(clippy::disallowed_methods, reason = "a test on its own thread")]
+    let output = std::process::Command::new("sh")
+        .args(["-c", &command])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        "['70', '', '6d', '']"
+    );
+}
+
 const PROBE: &str = r#"import ctypes, sys
 lib = ctypes.CDLL(None)
 supported = (sys.platform.startswith("linux") and hasattr(lib, "renameat2")) or (sys.platform == "darwin" and hasattr(lib, "renameatx_np"))
 print("__TAUMINUS_DIR_BEGIN__")
 print("OK" if supported else "UNSUPPORTED")
 print("__TAUMINUS_DIR_END__")"#;
+
+/// How long one request to the helper may take, or be silent when it reads a
+/// whole file.
+const HELPER_TIME: Duration = Duration::from_secs(20);
+/// What the helper says while it reads a file.
+const READING: &str = "reading\n";
 
 /// A channel may finish before its exit status or framed reply arrives.
 fn directory_reply(
@@ -171,13 +291,10 @@ impl Sftp {
             let Some(connection) = &self.connection else {
                 return Ok(false);
             };
-            let result = connection
-                .exec_capture(
-                    &python_command(&HEXLOWER.encode(PROBE.as_bytes()), &[]),
-                    Duration::from_secs(5),
-                    2048,
-                )
-                .await?;
+            let command = python_command(&HEXLOWER.encode(PROBE.as_bytes()), &[]);
+            // Boxed, since the cell holds this future several times.
+            let probe = connection.exec_capture(&command, Duration::from_secs(5), 2048);
+            let result = Box::pin(probe).await?;
             Ok(framed_token(&result, "__TAUMINUS_DIR_BEGIN__", "__TAUMINUS_DIR_END__") == Ok("OK"))
         })
         .await
@@ -187,6 +304,16 @@ impl Sftp {
         &self,
         args: &[&str],
         stop: Option<&tokio::sync::watch::Receiver<()>>,
+    ) -> Result<String, SftpError> {
+        self.helper_request(args, stop, Patience::Total(HELPER_TIME))
+            .await
+    }
+
+    async fn helper_request(
+        &self,
+        args: &[&str],
+        stop: Option<&tokio::sync::watch::Receiver<()>>,
+        patience: Patience,
     ) -> Result<String, SftpError> {
         let connection = self.connection.as_ref().ok_or(SftpError::Closed)?;
         let destination = args[1];
@@ -203,7 +330,7 @@ impl Sftp {
                         Some(command.as_str())
                     }
                 },
-                Duration::from_secs(20),
+                patience,
                 32 * 1024,
             )
             .await
@@ -236,7 +363,7 @@ impl Sftp {
                 "No protected staging location on the destination filesystem".into(),
             )),
             "OK" => Ok(reply.into()),
-            _ if reply.starts_with("READY ") => Ok(reply.into()),
+            _ if reply.starts_with("READY ") || reply.starts_with("DIGEST ") => Ok(reply.into()),
             _ if reply
                 .strip_prefix("IO ")
                 .and_then(|n| n.parse::<i32>().ok())
@@ -294,6 +421,32 @@ impl Sftp {
         self.file_move_request("move-file", to, source).await
     }
 
+    /// The SHA-256 of the file at `path`, which the host reads itself: its
+    /// contents do not cross the connection. [`SftpError::Changed`] when the
+    /// file is not a regular one or changes meanwhile.
+    pub(super) async fn digest_on_host(&self, path: &str) -> Result<[u8; 32], SftpError> {
+        let unread = |reason: &str| {
+            tracing::warn!(%path, reason, "the server could not read a file to compare it");
+            SftpError::Server("The server could not read the existing file to check it".into())
+        };
+        let reply = self
+            .helper_request(
+                &["digest-file", path],
+                None,
+                Patience::Silence(HELPER_TIME, READING),
+            )
+            .await
+            .map_err(|error| match error {
+                // Its text is about writing.
+                SftpError::Server(reason) => unread(&reason),
+                error => error,
+            })?;
+        reply
+            .strip_prefix("DIGEST ")
+            .and_then(|digest| HEXLOWER.decode(digest.as_bytes()).ok()?.try_into().ok())
+            .ok_or_else(|| unread("no digest"))
+    }
+
     pub(super) async fn can_replace_in(&self, parent: &str) -> bool {
         if !self.has_directory_helper().await {
             return false;
@@ -301,7 +454,13 @@ impl Sftp {
         let target = tauminus_domain::remote_join(parent, ".tauminus-probe");
         self.file_move_request("probe-file", &target, "")
             .await
-            .unwrap_or(false)
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    ?error,
+                    "could not check whether the server can replace a file"
+                );
+                false
+            })
     }
 
     async fn file_move_request(

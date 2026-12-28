@@ -3,6 +3,8 @@
 
 //! Only the native picker, OS file drop, or an explicit native approval adds
 //! a selection. Browsing a path and reading a journal confer no authority.
+//! The dedicated benchmark feature also admits its two exact fixture paths;
+//! that policy and state are absent from ordinary builds.
 use super::{ChangeSpec, DirectoryWork, checked, invalid, sftp_failed};
 use crate::ipc::{CommandError, ErrorCode};
 use serde::{Deserialize, Serialize};
@@ -11,10 +13,13 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauminus_app::Files;
-use tauminus_app::ports::{DirIdentity, EntryKind, ProjectFs, TransferLocalPath};
+use tauminus_app::ports::{BoxFuture, DirIdentity, EntryKind, ProjectFs, TransferLocalPath};
 use tauminus_domain::project_files::sanitize_display_name;
 use tauminus_pty::TransferDirectory;
 use tauri::{Manager, State};
+
+#[cfg(feature = "bench-mixed-profile")]
+mod benchmark;
 
 const MAX_SELECTIONS: usize = 1024;
 const MAX_PROMPT_PATHS: usize = 16;
@@ -94,6 +99,8 @@ struct Plans {
 }
 
 pub(crate) struct TransferGrants {
+    #[cfg(feature = "bench-mixed-profile")]
+    benchmark: benchmark::FixtureGrants,
     acknowledgement_timeout: std::time::Duration,
     plans: Arc<Mutex<Plans>>,
     // One native question at a time, including when multiple panes are planning.
@@ -103,6 +110,8 @@ pub(crate) struct TransferGrants {
 impl Default for TransferGrants {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "bench-mixed-profile")]
+            benchmark: benchmark::FixtureGrants::default(),
             acknowledgement_timeout: FIRST_APPROVAL_ACK,
             plans: Arc::default(),
             prompt: tokio::sync::Mutex::default(),
@@ -112,6 +121,7 @@ impl Default for TransferGrants {
 
 #[derive(Default)]
 pub(super) struct TransferPlan {
+    benchmark_download: Mutex<Option<(u32, String, Option<String>)>>,
     selections: Mutex<Vec<Arc<Selection>>>,
     receipts: Mutex<std::collections::HashMap<u32, Option<TransferReceipt>>>,
     stages: Mutex<Stages>,
@@ -142,7 +152,119 @@ struct DestinationStage {
 }
 
 impl TransferPlan {
+    fn bind_benchmark(
+        &self,
+        new_plan: bool,
+        benchmark: Option<(Option<u32>, String)>,
+        no_additions: bool,
+        confirmed: bool,
+    ) -> Result<(), CommandError> {
+        let mut scope = self
+            .benchmark_download
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match (scope.as_mut(), benchmark) {
+            (Some(_), None) if confirmed => *scope = None,
+            (None, Some((Some(session), path))) if new_plan => {
+                *scope = Some((session, path, None));
+            }
+            (Some((_, _, destination)), Some((None, path))) if destination.is_none() => {
+                *destination = Some(path);
+            }
+            (None, None) => {}
+            (Some(_), None) if no_additions => {}
+            _ => return Err(unavailable()),
+        }
+        Ok(())
+    }
+
+    fn benchmark_selections(&self) -> Option<Vec<Arc<Selection>>> {
+        let selected = self
+            .selections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.benchmark_download
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+            .then(|| selected.clone())
+    }
+
+    /// `None` keeps the basename and disables the queue's interactive conflict choices.
+    pub(super) fn queue_choice<'a>(
+        &self,
+        name: &'a str,
+        approval: Option<tauminus_app::FileVersion>,
+    ) -> Option<(&'a str, Option<tauminus_app::FileVersion>)> {
+        self.benchmark_download
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none()
+            .then_some((name, approval))
+    }
+
+    pub(super) fn check_existing(
+        &self,
+        id: Option<u32>,
+        folder: &str,
+        names: &[String],
+    ) -> Result<(), CommandError> {
+        let restricted = self
+            .benchmark_download
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, _, destination)) = restricted.as_ref()
+            && (id.is_some()
+                || destination.as_deref() != Some(folder)
+                || names.iter().any(|name| name != "payload.bin"))
+        {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+
     pub(super) fn begin_enqueue(&self, operation: Option<u32>) -> Result<(), CommandError> {
+        if self
+            .benchmark_download
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+        {
+            return Err(unavailable());
+        }
+        self.begin_receipt(operation)
+    }
+
+    pub(super) fn begin_file(
+        &self,
+        spec: &super::SftpCopySpec,
+        operation: Option<u32>,
+    ) -> Result<(), CommandError> {
+        if !self.allows_file(spec) {
+            return Err(unavailable());
+        }
+        self.begin_receipt(operation)
+    }
+
+    fn allows_file(&self, spec: &super::SftpCopySpec) -> bool {
+        let restricted = self
+            .benchmark_download
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((session, source, destination)) = restricted.as_ref()
+            && (spec.from != Some(*session)
+                || spec.to.is_some()
+                || &spec.path != source
+                || destination.as_ref() != Some(&spec.into)
+                || spec.name != "payload.bin"
+                || spec.replace.is_some())
+        {
+            return false;
+        }
+        true
+    }
+
+    fn begin_receipt(&self, operation: Option<u32>) -> Result<(), CommandError> {
         let Some(operation) = operation else {
             return Ok(());
         };
@@ -340,6 +462,53 @@ fn native_selection(path: &str, access: TransferAccess) -> Result<Selection, Com
 }
 
 impl TransferGrants {
+    pub(super) fn observe_benchmark_at(
+        &self,
+        id: u32,
+        login: &tauminus_app::Login,
+        home: &str,
+        generation: u64,
+        live: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let plans = self
+            .plans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if plans.generation == generation {
+            #[cfg(feature = "bench-mixed-profile")]
+            self.benchmark.observe_live(id, login, home, live);
+            #[cfg(not(feature = "bench-mixed-profile"))]
+            let _ = (id, login, home, live);
+        }
+    }
+
+    fn benchmark_approved(
+        &self,
+        id: Option<u32>,
+        access: TransferAccess,
+        paths: &[String],
+    ) -> bool {
+        #[cfg(feature = "bench-mixed-profile")]
+        {
+            self.benchmark.approves(id, access, paths)
+        }
+        #[cfg(not(feature = "bench-mixed-profile"))]
+        {
+            let _ = (self, id, access, paths);
+            false
+        }
+    }
+
+    #[cfg(feature = "bench-mixed-profile")]
+    fn live_benchmark_session(&self, files: &Files) -> Option<u32> {
+        let session = self.benchmark.session()?;
+        if files.sftp(session.into()).is_err() {
+            self.benchmark.clear(Some(session));
+            return None;
+        }
+        Some(session)
+    }
+
     fn generation(&self) -> u64 {
         self.plans
             .lock()
@@ -368,6 +537,8 @@ impl TransferGrants {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         plans.generation = plans.generation.wrapping_add(1);
+        #[cfg(feature = "bench-mixed-profile")]
+        self.benchmark.clear(None);
         let retired = std::mem::take(&mut plans.live);
         plans.picked.clear();
         plans.unclaimed.clear();
@@ -385,6 +556,23 @@ impl TransferGrants {
         retained: Vec<Arc<Selection>>,
         new: Vec<Selection>,
     ) -> Result<u32, CommandError> {
+        self.retain_scoped_selection(generation, plan, retained, new, None, false)
+    }
+
+    fn retain_scoped_selection(
+        &self,
+        generation: u64,
+        plan: Option<u32>,
+        retained: Vec<Arc<Selection>>,
+        new: Vec<Selection>,
+        benchmark: Option<(Option<u32>, String)>,
+        confirmed: bool,
+    ) -> Result<u32, CommandError> {
+        if let Some((Some(session), path)) = &benchmark
+            && !matches!(new.as_slice(), [Selection::Remote { session: selected, name, access: TransferAccess::Read, directory: false }] if selected == session && name == path)
+        {
+            return Err(unavailable());
+        }
         let mut plans = self
             .plans
             .lock()
@@ -421,6 +609,14 @@ impl TransferGrants {
             .selections
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if confirmed
+            && (retained.len() != held.len()
+                || held
+                    .iter()
+                    .any(|one| !retained.iter().any(|known| Arc::ptr_eq(one, known))))
+        {
+            return Err(unavailable());
+        }
         let mut additions = Vec::<Arc<Selection>>::new();
         for selected in retained {
             if !held
@@ -450,6 +646,7 @@ impl TransferGrants {
             ));
         }
         // Validation is complete. Consume picker entries and install the entire batch together.
+        target.bind_benchmark(plan.is_none(), benchmark, additions.is_empty(), confirmed)?;
         plans
             .picked
             .retain(|picked| !additions.iter().any(|entry| Arc::ptr_eq(entry, picked)));
@@ -518,6 +715,8 @@ impl TransferGrants {
     }
 
     pub(super) fn close(&self, session: u32) {
+        #[cfg(feature = "bench-mixed-profile")]
+        self.benchmark.clear(Some(session));
         let mut plans = self
             .plans
             .lock()
@@ -973,16 +1172,140 @@ pub(crate) async fn transfer_authorize<R: tauri::Runtime>(
     if pending.is_empty() {
         return grants.retain_selection(generation, plan, retained, Vec::new());
     }
-    confirm_transfer(app.clone(), &files, id, access, &pending).await?;
+    let benchmark_approved =
+        benchmark_authorized(&grants, &files, id, access, &pending, active.as_deref()).await?;
+    let mut confirmed = false;
+    if !benchmark_approved {
+        if let Some(selected) = active.as_ref().and_then(|plan| plan.benchmark_selections()) {
+            confirm_selections(app.clone(), &files, &selected).await?;
+            retained = selected;
+            confirmed = true;
+        }
+        confirm_transfer(app.clone(), &files, id, access, &pending).await?;
+    }
     if let Some(id) = id {
         files.sftp(id.into())?;
     }
     let mut selected_locations = Vec::new();
+    let benchmark_path = benchmark_approved.then(|| pending[0].clone());
     for path in pending {
         let selected = approved_selection(&files, id, &path, access).await?;
+        if benchmark_approved
+            && matches!(
+                &selected,
+                Selection::Remote {
+                    directory: true,
+                    ..
+                }
+            )
+        {
+            return Err(unavailable());
+        }
         selected_locations.push(selected);
     }
-    grants.retain_selection(generation, plan, retained, selected_locations)
+    #[cfg(feature = "bench-mixed-profile")]
+    if benchmark_approved && grants.live_benchmark_session(&files).is_none() {
+        return Err(unavailable());
+    }
+    grants.retain_scoped_selection(
+        generation,
+        plan,
+        retained,
+        selected_locations,
+        benchmark_path.map(|path| (id, path)),
+        confirmed,
+    )
+}
+
+pub(super) async fn file_plan<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    registry: &TransferGrants,
+    files: &Files,
+    id: u32,
+    spec: &super::SftpCopySpec,
+) -> Result<Arc<TransferPlan>, CommandError> {
+    let generation = registry.generation();
+    let plan = registry.plan(id)?;
+    if !plan.allows_file(spec)
+        && let Some(selected) = plan.benchmark_selections()
+    {
+        let _prompt = registry
+            .prompt
+            .try_lock()
+            .map_err(|_| invalid("Finish the open transfer approval first"))?;
+        confirm_selections(app, files, &selected).await?;
+        registry.retain_scoped_selection(generation, Some(id), selected, Vec::new(), None, true)?;
+    }
+    Ok(plan)
+}
+
+async fn confirm_selections<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    files: &Files,
+    selected: &[Arc<Selection>],
+) -> Result<(), CommandError> {
+    for selected in selected {
+        let (id, path, access) = match &**selected {
+            Selection::Remote {
+                session,
+                name,
+                access,
+                ..
+            } => (Some(*session), name.clone(), *access),
+            Selection::Local { name, access, .. } => (
+                None,
+                name.to_str().ok_or_else(unavailable)?.to_owned(),
+                *access,
+            ),
+        };
+        confirm_transfer(app.clone(), files, id, access, &[path]).await?;
+    }
+    Ok(())
+}
+
+async fn benchmark_authorized(
+    grants: &TransferGrants,
+    files: &Files,
+    id: Option<u32>,
+    access: TransferAccess,
+    pending: &[String],
+    active: Option<&TransferPlan>,
+) -> Result<bool, CommandError> {
+    if !grants.benchmark_approved(id, access, pending) {
+        return Ok(false);
+    }
+    if id.is_none()
+        && !active.is_some_and(|plan| {
+            plan.benchmark_download
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some()
+        })
+    {
+        return Ok(false);
+    }
+    #[cfg(feature = "bench-mixed-profile")]
+    if !grants.live_benchmark_session(files).is_some_and(|session| {
+        active.is_none_or(|plan| {
+            plan.benchmark_download
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(|(source, _, _)| *source == session)
+        })
+    }) {
+        return Ok(false);
+    }
+    if let Some(session) = id {
+        return Ok(matches!(
+            approved_selection(files, Some(session), &pending[0], access).await?,
+            Selection::Remote {
+                directory: false,
+                ..
+            }
+        ));
+    }
+    Ok(true)
 }
 
 /// How the question names a host: as the user did, and always with its
@@ -1026,20 +1349,24 @@ async fn confirm_transfer<R: tauri::Runtime>(
         names.join("\n")
     );
 
-    let approved = tauri::async_runtime::spawn_blocking(move || {
-        use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
-        dialog
-            .dialog()
-            .message(message)
-            .title("Allow transfer access")
-            .buttons(MessageDialogButtons::OkCancelCustom(
-                "Allow".into(),
-                "Cancel".into(),
-            ))
-            .blocking_show()
-    })
-    .await
-    .map_err(invalid)?;
+    let approved = if let Some(consent) = dialog.try_state::<TransferConsent>() {
+        consent.0.approve(message).await
+    } else {
+        tauri::async_runtime::spawn_blocking(move || {
+            use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+            dialog
+                .dialog()
+                .message(message)
+                .title("Allow transfer access")
+                .buttons(MessageDialogButtons::OkCancelCustom(
+                    "Allow".into(),
+                    "Cancel".into(),
+                ))
+                .blocking_show()
+        })
+        .await
+        .map_err(invalid)?
+    };
     if !approved {
         return Err(CommandError::new(
             ErrorCode::Cancelled,
@@ -1048,6 +1375,13 @@ async fn confirm_transfer<R: tauri::Runtime>(
     }
     Ok(())
 }
+
+/// Asks before a new transfer selection is retained.
+pub(crate) trait ApproveTransfer: Send + Sync + 'static {
+    fn approve(&self, question: String) -> BoxFuture<'_, bool>;
+}
+
+pub(crate) struct TransferConsent(pub(crate) Arc<dyn ApproveTransfer>);
 
 async fn approved_selection(
     files: &Files,
@@ -1103,8 +1437,381 @@ async fn approved_selection(
 }
 
 #[cfg(test)]
+fn fixture_login(host: &str, address: &str) -> tauminus_app::Login {
+    use tauminus_domain::{AuthOptions, Endpoint, HostName, Route, SshTarget, UserName};
+    let endpoint = Endpoint::new(
+        UserName::parse("bench").unwrap(),
+        HostName::parse(address).unwrap(),
+        2222,
+    )
+    .unwrap();
+    tauminus_app::Login::new(
+        tauminus_domain::HostId::parse(host).unwrap(),
+        SshTarget::new(endpoint, vec![], Route::Direct, AuthOptions::default()).unwrap(),
+        None,
+        Arc::default(),
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_directory_at_the_benchmark_payload_path_cannot_get_a_file_grant() {
+        let grants = TransferGrants::default();
+        let path = "/fixture/source/payload.bin";
+        assert!(
+            grants
+                .retain_scoped_selection(
+                    grants.generation(),
+                    None,
+                    Vec::new(),
+                    vec![Selection::Remote {
+                        session: 7,
+                        name: path.into(),
+                        access: TransferAccess::Read,
+                        directory: true,
+                    }],
+                    Some((Some(7), path.into())),
+                    false
+                )
+                .is_err()
+        );
+        assert!(grants.plans.lock().unwrap().live.is_empty());
+    }
+
+    #[test]
+    fn benchmark_plans_only_allow_the_bound_download() {
+        let plan = TransferPlan::default();
+        *plan.benchmark_download.lock().unwrap() = Some((
+            7,
+            "/fixture/source/payload.bin".into(),
+            Some("received".into()),
+        ));
+        assert!(plan.begin_enqueue(None).is_err());
+        assert!(plan.queue_choice("payload.bin", None).is_none());
+        assert!(
+            plan.check_existing(None, "received", &["payload.bin".into()])
+                .is_ok()
+        );
+        assert!(
+            plan.check_existing(None, "received", &["secret".into()])
+                .is_err()
+        );
+        assert!(
+            plan.check_existing(Some(7), "received", &["payload.bin".into()])
+                .is_err()
+        );
+        assert!(
+            plan.check_existing(None, "elsewhere", &["payload.bin".into()])
+                .is_err()
+        );
+        let mut spec = super::super::SftpCopySpec {
+            from: Some(7),
+            path: "/fixture/source/payload.bin".into(),
+            to: None,
+            into: "received".into(),
+            name: "payload.bin".into(),
+            replace: None,
+        };
+        assert!(plan.begin_file(&spec, None).is_ok());
+        spec.name = "other".into();
+        assert!(plan.begin_file(&spec, None).is_err());
+        spec.name = "payload.bin".into();
+        spec.from = Some(8);
+        assert!(plan.begin_file(&spec, None).is_err());
+        spec.from = Some(7);
+        spec.path.push_str("/child");
+        assert!(plan.begin_file(&spec, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn explicit_consent_can_upgrade_the_entire_unchanged_benchmark_selection() {
+        let grants = TransferGrants::default();
+        let source = "/fixture/source/payload.bin";
+        let id = grants
+            .retain_scoped_selection(
+                grants.generation(),
+                None,
+                Vec::new(),
+                vec![Selection::Remote {
+                    session: 7,
+                    name: source.into(),
+                    access: TransferAccess::Read,
+                    directory: false,
+                }],
+                Some((Some(7), source.into())),
+                false,
+            )
+            .unwrap();
+        let plan = grants.plan(id).unwrap();
+        let selected = plan.benchmark_selections().unwrap();
+        assert!(
+            grants
+                .retain_scoped_selection(
+                    grants.generation(),
+                    Some(id),
+                    selected.clone(),
+                    vec![Selection::Remote {
+                        session: 8,
+                        name: "/other".into(),
+                        access: TransferAccess::Write,
+                        directory: true,
+                    }],
+                    None,
+                    false
+                )
+                .is_err()
+        );
+        assert!(
+            grants
+                .retain_scoped_selection(
+                    grants.generation(),
+                    Some(id),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    true
+                )
+                .is_err()
+        );
+        assert!(plan.queue_choice("renamed.bin", None).is_none());
+        grants
+            .retain_scoped_selection(
+                grants.generation(),
+                Some(id),
+                selected,
+                vec![Selection::Remote {
+                    session: 8,
+                    name: "/other".into(),
+                    access: TransferAccess::Write,
+                    directory: true,
+                }],
+                None,
+                true,
+            )
+            .unwrap();
+        assert!(plan.benchmark_selections().is_none());
+        assert!(plan.queue_choice("renamed.bin", None).is_some());
+        assert!(
+            plan.begin_file(
+                &super::super::SftpCopySpec {
+                    from: Some(7),
+                    path: source.into(),
+                    to: Some(8),
+                    into: "/other".into(),
+                    name: "renamed.bin".into(),
+                    replace: None,
+                },
+                None
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn changing_a_restricted_copy_requires_consent_for_every_implicit_selection() {
+        struct Decide {
+            allow: bool,
+            questions: Mutex<Vec<String>>,
+        }
+        impl ApproveTransfer for Decide {
+            fn approve(&self, question: String) -> BoxFuture<'_, bool> {
+                self.questions.lock().unwrap().push(question);
+                Box::pin(async { self.allow })
+            }
+        }
+        for allow in [false, true] {
+            let consent = Arc::new(Decide {
+                allow,
+                questions: Mutex::default(),
+            });
+            let (app, _scratch) = crate::ipc_tests::app_with_builder(
+                if allow {
+                    "consented-copy-upgrade"
+                } else {
+                    "refused-copy-upgrade"
+                },
+                |_| {},
+                tauri::test::mock_builder().manage(TransferConsent(consent.clone())),
+            );
+            let home = app.state::<super::super::Home>().0.clone().unwrap();
+            let source = home.join("payload.bin");
+            let destination = home.join("received");
+            std::fs::write(&source, b"fixture").unwrap();
+            std::fs::create_dir_all(&destination).unwrap();
+            let registry = app.state::<TransferGrants>();
+            let id = tauri::async_runtime::block_on(async {
+                registry.selected_plan(&source, &destination)
+            });
+            let plan = registry.plan(id).unwrap();
+            // Exercise the upgrade boundary with real pinned local selections;
+            // registration of the remote fixture is covered separately.
+            *plan.benchmark_download.lock().unwrap() = Some((
+                7,
+                "/fixture/source/payload.bin".into(),
+                Some(destination.display().to_string()),
+            ));
+            let result = crate::ipc_tests::call(
+                &app,
+                "transfer_sftp_file",
+                serde_json::json!({
+                    "spec": {"from": null, "to": null, "path": source, "into": destination, "name": "renamed.bin", "replace": null},
+                    "plan": id, "operation": 1
+                }),
+            );
+            if allow {
+                assert!(result.unwrap().is_number());
+                assert!(plan.benchmark_selections().is_none());
+                tauri::async_runtime::block_on(async {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        while !destination.join("renamed.bin").exists() {
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                });
+                assert_eq!(
+                    std::fs::read(destination.join("renamed.bin")).unwrap(),
+                    b"fixture"
+                );
+                assert_eq!(consent.questions.lock().unwrap().len(), 2);
+            } else {
+                assert_eq!(result.unwrap_err()["code"], "cancelled");
+                assert!(plan.benchmark_selections().is_some());
+                assert!(!destination.join("renamed.bin").exists());
+                assert_eq!(consent.questions.lock().unwrap().len(), 1);
+            }
+        }
+    }
+
+    #[cfg(feature = "bench-mixed-profile")]
+    #[test]
+    fn an_open_from_the_previous_page_cannot_register_the_fixture() {
+        let root = std::env::temp_dir().join("tauminus-mixed-generation-test");
+        let grants = TransferGrants {
+            benchmark: benchmark::FixtureGrants::for_profile(Some(&root)),
+            ..Default::default()
+        };
+        let generation = grants.generation();
+        grants.page_reloaded();
+        let login = fixture_login("mixed-sftp", "127.0.0.1");
+        let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        grants.observe_benchmark_at(7, &login, "/fixture", generation, live.clone());
+        assert!(grants.benchmark.session().is_none());
+        grants.observe_benchmark_at(8, &login, "/fixture", grants.generation(), live.clone());
+        assert_eq!(grants.benchmark.session(), Some(8));
+        let (app, _scratch) = crate::ipc_tests::app("missing-benchmark-browse-session");
+        assert!(
+            grants
+                .live_benchmark_session(&app.state::<Arc<Files>>())
+                .is_none()
+        );
+        assert!(grants.benchmark.session().is_none());
+        grants.observe_benchmark_at(8, &login, "/fixture", grants.generation(), live.clone());
+        live.store(false, std::sync::atomic::Ordering::Release);
+        assert!(grants.benchmark.session().is_none());
+        assert!(!grants.benchmark_approved(
+            None,
+            TransferAccess::Write,
+            &[root.join("home/received").display().to_string()]
+        ));
+    }
+
+    #[cfg(not(feature = "bench-mixed-profile"))]
+    #[tokio::test]
+    async fn an_ordinary_build_always_requires_transfer_consent() {
+        // Exercise a valid benchmark environment without changing the
+        // environment shared by the other tests in this process.
+        if std::env::var("TAUMINUS_TEST_ORDINARY_CONSENT")
+            .ok()
+            .as_deref()
+            != Some("child")
+        {
+            let profile = std::env::temp_dir().join(format!(
+                "tauminus-mixed-consent-test-{}",
+                std::process::id()
+            ));
+            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "files::grants::tests::an_ordinary_build_always_requires_transfer_consent",
+                ])
+                .env("TAUMINUS_TEST_ORDINARY_CONSENT", "child")
+                .env("TAUMINUS_BENCH_PROFILE", profile)
+                .output()
+                .await
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "{stdout}\n{stderr}"
+            );
+            return;
+        }
+        let profile = PathBuf::from(std::env::var_os("TAUMINUS_BENCH_PROFILE").unwrap());
+        assert!(profile.is_absolute());
+        assert!(
+            profile
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("tauminus-mixed-")
+        );
+        tokio::task::spawn_blocking(move || {
+            struct Refuse(std::sync::atomic::AtomicUsize);
+            impl ApproveTransfer for Refuse {
+                fn approve(&self, question: String) -> BoxFuture<'_, bool> {
+                    assert!(question.contains("create, change or delete"));
+                    self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Box::pin(async { false })
+                }
+            }
+            let consent = Arc::new(Refuse(std::sync::atomic::AtomicUsize::new(0)));
+            let (app, _scratch) = crate::ipc_tests::app_with_builder(
+                "ordinary-benchmark-consent",
+                |_| {},
+                tauri::test::mock_builder().manage(TransferConsent(consent.clone())),
+            );
+            let grants = app.state::<TransferGrants>();
+            grants.observe_benchmark_at(
+                7,
+                &fixture_login("mixed-sftp", "127.0.0.1"),
+                "/fixture",
+                grants.generation(),
+                Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            );
+            assert!(!grants.benchmark_approved(
+                Some(7),
+                TransferAccess::Read,
+                &["/fixture/source/payload.bin".into()]
+            ));
+            assert!(!grants.benchmark_approved(
+                None,
+                TransferAccess::Write,
+                &[profile.join("home/received").display().to_string()]
+            ));
+            let error = crate::ipc_tests::call(&app, "transfer_authorize", serde_json::json!({
+            "id": null, "paths": [profile.join("home/received")], "access": "write", "plan": null
+        })).unwrap_err();
+            assert_eq!(error["code"], "cancelled");
+            assert_eq!(consent.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+            assert!(
+                app.state::<TransferGrants>()
+                    .plans
+                    .lock()
+                    .unwrap()
+                    .live
+                    .is_empty()
+            );
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn the_transfer_question_names_a_host_as_the_user_did() {

@@ -207,6 +207,10 @@ pub struct CommandBuilder {
     #[cfg(unix)]
     pub(crate) umask: Option<libc::mode_t>,
     controlling_tty: bool,
+    /// The program to start instead of the one `args` names, and the whole
+    /// command line instead of the one built from `args`.
+    #[cfg(windows)]
+    launch: Option<(OsString, Option<OsString>)>,
 }
 
 impl CommandBuilder {
@@ -220,6 +224,8 @@ impl CommandBuilder {
             #[cfg(unix)]
             umask: None,
             controlling_tty: true,
+            #[cfg(windows)]
+            launch: None,
         }
     }
 
@@ -232,6 +238,8 @@ impl CommandBuilder {
             #[cfg(unix)]
             umask: None,
             controlling_tty: true,
+            #[cfg(windows)]
+            launch: None,
         }
     }
 
@@ -259,6 +267,8 @@ impl CommandBuilder {
             #[cfg(unix)]
             umask: None,
             controlling_tty: true,
+            #[cfg(windows)]
+            launch: None,
         }
     }
 
@@ -372,6 +382,17 @@ impl CommandBuilder {
                     Some((key, value))
                 }
             },
+        )
+    }
+
+    /// Iterate over the whole environment, including what is not Unicode.
+    pub fn iter_full_env_as_os(&self) -> impl Iterator<Item = (&OsStr, &OsStr)> {
+        self.envs.values().map(
+            |EnvEntry {
+                 preferred_key,
+                 value,
+                 ..
+             }| (preferred_key.as_os_str(), value.as_os_str()),
         )
     }
 
@@ -589,9 +610,15 @@ impl CommandBuilder {
                 // user specified path, so this is potentially wrong.
                 for ext in std::env::split_paths(&extensions) {
                     // PATHEXT includes the leading `.`, but `with_extension`
-                    // doesn't want that
-                    let ext = ext.to_str().expect("PATHEXT entries must be utf8");
-                    let path = path.join(&exe).with_extension(&ext[1..]);
+                    // doesn't want that. An empty or broken entry is skipped.
+                    let Some(ext) = ext
+                        .to_str()
+                        .and_then(|ext| ext.strip_prefix('.'))
+                        .filter(|ext| !ext.is_empty())
+                    else {
+                        continue;
+                    };
+                    let path = path.join(&exe).with_extension(ext);
                     if path.exists() {
                         return path.into_os_string();
                     }
@@ -603,10 +630,12 @@ impl CommandBuilder {
     }
 
     pub(crate) fn current_directory(&self) -> Option<Vec<u16>> {
-        let home: Option<&OsStr> = self
-            .get_env("USERPROFILE")
-            .filter(|path| Path::new(path).is_dir());
-        let dir: Option<&OsStr> = self.cwd.as_deref().or(home);
+        // The user's folder is looked at only when no folder is named: it
+        // may be on another machine.
+        let dir: Option<&OsStr> = self.cwd.as_deref().or_else(|| {
+            self.get_env("USERPROFILE")
+                .filter(|path| Path::new(path).is_dir())
+        });
 
         dir.map(|dir| {
             let mut wide = vec![];
@@ -660,15 +689,39 @@ impl CommandBuilder {
             .unwrap_or_else(|_| "%CompSpec%".to_string())
     }
 
-    pub(crate) fn cmdline(&self) -> anyhow::Result<(Vec<u16>, Vec<u16>)> {
-        let mut cmdline = Vec::<u16>::new();
-
-        let exe: OsString = if self.is_default_prog() {
+    /// The program `cmdline` starts for `args`.
+    pub fn resolved_program(&self) -> OsString {
+        if self.is_default_prog() {
             self.get_env("ComSpec")
                 .unwrap_or(OsStr::new("cmd.exe"))
                 .into()
         } else {
             self.search_path(&self.args[0])
+        }
+    }
+
+    /// Starts `program`, the one the caller resolved, and with
+    /// `command_line` as it is when given: for a program that does not split
+    /// its line as the C runtime does.
+    pub fn launch_as(&mut self, program: OsString, command_line: Option<OsString>) {
+        self.launch = Some((program, command_line));
+    }
+
+    pub(crate) fn cmdline(&self) -> anyhow::Result<(Vec<u16>, Vec<u16>)> {
+        if let Some((program, Some(line))) = &self.launch {
+            let wide = |text: &OsStr| -> anyhow::Result<Vec<u16>> {
+                let mut wide: Vec<u16> = text.encode_wide().collect();
+                anyhow::ensure!(!wide.contains(&0), "invalid encoding for {:?}", text);
+                wide.push(0);
+                Ok(wide)
+            };
+            return Ok((wide(program)?, wide(line)?));
+        }
+        let mut cmdline = Vec::<u16>::new();
+
+        let exe: OsString = match &self.launch {
+            Some((program, _)) => program.clone(),
+            None => self.resolved_program(),
         };
 
         Self::append_quoted(&exe, &mut cmdline);

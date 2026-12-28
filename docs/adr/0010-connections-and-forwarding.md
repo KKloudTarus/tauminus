@@ -196,7 +196,34 @@ never counts against the account once per transfer. Two downloads to one local f
 
 On the two-pane SFTP page, Replace authorizes one version of a regular
 file. The transfer moves the original aside and checks its digest before
-publishing. On Windows it copies the original DACL to the staged replacement.
+publishing. Nobody finds a file at the path until then, so on an SSH host the
+Python helper computes that digest there: a download of the original would keep
+the path empty for as long as it takes. The helper reports while it reads. After
+20 seconds without a word, or when the digest is another, the transfer tries to
+put the original back. If something else has taken the path meanwhile, that stays,
+and the original stays beside it as `<name>.tauminus-old-<tag>`, which the error
+names.
+
+On an SSH host the original is never deleted. It stays beside the new file under
+that name, and the finished transfer names it, so every Replace leaves one more
+file for the user to delete. Where that name would be longer than 255 bytes the
+file is called `.tauminus-old-<tag>` only, which a listing without hidden files
+does not show. SFTP deletes by name only: after the digest, a program
+that had the file open can still write to it, and another file can be saved under
+its name. We tried a read lease on Linux, which tells whether someone may write to
+the file, but it ends with the helper and says nothing about the time until the
+deletion.
+
+The next transfer to that path stops and names the original, until it is deleted or
+has another name, when Tauminus ended before the swap was over, when the link was
+lost while the new file was put in place, and when the record of the swap could not
+be removed at the end. The original goes back by itself only if nothing is at its
+place and no record says that the new file was. A copy that overwrites without this
+dialog still deletes the file it replaced. If that fails, it names the file. If the
+record that the new file is in place cannot be saved, it keeps that file, names it,
+and stops the next transfer in the same way.
+
+On Windows the transfer copies the original DACL to the staged replacement.
 If a local restore cannot put the original back, the error reports its path
 under `.tauminus-replace-*/original/<basename>` beside the destination.
 For a remote replacement, the transfer records the target and backup paths

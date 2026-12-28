@@ -97,6 +97,18 @@ impl FileVersion {
         Self::remote_until(session, path, &mut stop).await
     }
 
+    /// The version of a remote file with these attributes and this digest, or
+    /// `None` when it is not a regular file or its size is not reported.
+    #[must_use]
+    pub fn of_remote(attrs: &crate::ports::RemoteMetadata, digest: [u8; 32]) -> Option<Self> {
+        (attrs.kind == crate::ports::EntryKind::File).then_some(Self {
+            size: attrs.len?,
+            modified: attrs.mtime,
+            mode: attrs.mode.map(|mode| mode & 0o7777),
+            digest,
+        })
+    }
+
     async fn remote_until(
         session: &dyn SftpPort,
         path: &str,
@@ -153,12 +165,7 @@ impl FileVersion {
             {
                 return Ok(None);
             }
-            Ok(Some(Self {
-                size,
-                modified: attrs.mtime,
-                mode: attrs.mode.map(|mode| mode & 0o7777),
-                digest: hash.finalize().into(),
-            }))
+            Ok(Self::of_remote(&attrs, hash.finalize().into()))
         };
         let result = tokio::select! { biased; _ = stop.changed() => Err(SftpError::Cancelled), result = read => result, };
         file.close().await;

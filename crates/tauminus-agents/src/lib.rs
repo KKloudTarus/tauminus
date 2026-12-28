@@ -8,7 +8,6 @@
 
 pub mod capability;
 pub mod config_entry;
-pub mod journal;
 pub mod launch;
 pub mod pane;
 pub mod rules;

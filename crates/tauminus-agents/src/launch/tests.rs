@@ -13,15 +13,13 @@ use tauminus_domain::agent_status::{
 use super::*;
 use crate::capability::{Support, matrix};
 
-mod codex;
-
 const AGENT: &str = "0123456789abcdef0123456789abcdef";
 const SESSION: &str = "fedcba9876543210fedcba9876543210";
 
 fn request(cli: AgentCli, args: &[&str]) -> LaunchRequest {
     LaunchRequest {
         cli,
-        mode: AgentMode::Required,
+        mode: AgentMode::Normal,
         args: args.iter().map(|&a| a.to_owned()).collect(),
         agent: LaunchToken::parse(AGENT).unwrap(),
         session: Some(LaunchToken::parse(SESSION).unwrap()),
@@ -33,55 +31,6 @@ fn request(cli: AgentCli, args: &[&str]) -> LaunchRequest {
 
 fn argv(plan: &LaunchPlan) -> Vec<&str> {
     plan.argv.iter().map(String::as_str).collect()
-}
-
-#[test]
-fn each_agent_launches_with_its_supervised_flags_before_the_users_arguments() {
-    let golden: [(AgentCli, &[&str]); 4] = [
-        (
-            AgentCli::ClaudeCode,
-            &[
-                "/bin/claude",
-                "--permission-mode",
-                "default",
-                "--model",
-                "opus",
-            ],
-        ),
-        (
-            AgentCli::Codex,
-            &[
-                "/bin/codex",
-                "--ask-for-approval",
-                "untrusted",
-                "--sandbox",
-                "workspace-write",
-                "--model",
-                "opus",
-            ],
-        ),
-        (
-            AgentCli::GeminiCli,
-            &[
-                "/bin/gemini",
-                "--approval-mode",
-                "default",
-                "--model",
-                "opus",
-            ],
-        ),
-        (AgentCli::OpenCode, &["/bin/opencode", "--model", "opus"]),
-    ];
-    for (cli, expected) in golden {
-        let executable = format!("/bin/{}", cli.command().unwrap());
-        let plan = direct_plan(&executable, &request(cli, &["--model", "opus"])).unwrap();
-        assert_eq!(argv(&plan), expected, "{cli}");
-        assert_eq!(plan.cli, cli);
-        assert_eq!(
-            plan.mode,
-            (!matches!(cli, AgentCli::OpenCode | AgentCli::Custom)).then_some(AgentMode::Required)
-        );
-    }
 }
 
 #[test]
@@ -99,96 +48,46 @@ fn yolo_args_and_plan_use_full_access_flags_for_every_cli() {
     assert_eq!(yolo_args(AgentCli::OpenCode), empty);
     assert_eq!(yolo_args(AgentCli::Custom), empty);
 
-    let golden: [(AgentCli, &str, &[&str], &[&str]); 5] = [
+    let golden: [(AgentCli, &str, &[&str]); 5] = [
         (
             AgentCli::ClaudeCode,
             "/bin/claude",
-            &[
-                "/bin/claude",
-                "--permission-mode",
-                "default",
-                "--model",
-                "opus",
-            ],
-            &[
-                "/bin/claude",
-                "--permission-mode",
-                "bypassPermissions",
-                "--model",
-                "opus",
-            ],
+            &["--permission-mode", "bypassPermissions"],
         ),
         (
             AgentCli::Codex,
             "/bin/codex",
-            &[
-                "/bin/codex",
-                "--ask-for-approval",
-                "untrusted",
-                "--sandbox",
-                "workspace-write",
-                "--model",
-                "opus",
-            ],
-            &[
-                "/bin/codex",
-                "--dangerously-bypass-approvals-and-sandbox",
-                "--model",
-                "opus",
-            ],
+            &["--dangerously-bypass-approvals-and-sandbox"],
         ),
-        (
-            AgentCli::GeminiCli,
-            "/bin/gemini",
-            &[
-                "/bin/gemini",
-                "--approval-mode",
-                "default",
-                "--model",
-                "opus",
-            ],
-            &["/bin/gemini", "--yolo", "--model", "opus"],
-        ),
-        (
-            AgentCli::OpenCode,
-            "/bin/opencode",
-            &["/bin/opencode", "--model", "opus"],
-            &["/bin/opencode", "--model", "opus"],
-        ),
-        (
-            AgentCli::Custom,
-            "/opt/agent/run",
-            &["/opt/agent/run", "--model", "opus"],
-            &["/opt/agent/run", "--model", "opus"],
-        ),
+        (AgentCli::GeminiCli, "/bin/gemini", &["--yolo"]),
+        (AgentCli::OpenCode, "/bin/opencode", &[]),
+        (AgentCli::Custom, "/opt/agent/run", &[]),
     ];
 
-    for (cli, executable, supervised_expected, full_access_expected) in golden {
+    for (cli, executable, full_access) in golden {
         let mut req = request(cli, &["--model", "opus"]);
         if cli == AgentCli::Custom {
             req.executable = Some(executable.to_owned());
         }
 
-        let supervised = direct_plan(executable, &req).unwrap();
-        assert_eq!(
-            supervised.mode,
-            (!matches!(cli, AgentCli::OpenCode | AgentCli::Custom)).then_some(AgentMode::Required),
-            "{cli}"
-        );
-        assert_eq!(argv(&supervised), supervised_expected, "{cli} supervised");
+        let normal = direct_plan(executable, &req).unwrap();
+        assert_eq!(normal.cli, cli);
+        assert_eq!(normal.mode, Some(AgentMode::Normal), "{cli}");
+        assert_eq!(argv(&normal), [executable, "--model", "opus"], "{cli}");
 
         req.mode = AgentMode::Yolo;
         assert_eq!(
             plan(executable, &req),
             Err(LaunchError::UnverifiedElevation)
         );
-        if yolo_args(cli).is_empty() {
+        if full_access.is_empty() {
             assert!(direct_plan(executable, &req).is_err());
             continue;
         }
         let full = direct_plan(executable, &req).unwrap();
         assert_eq!(full.mode, Some(AgentMode::Yolo), "{cli}");
-        assert_eq!(argv(&full), full_access_expected, "{cli} full-access");
+        let expected = [&[executable], full_access, &["--model", "opus"]].concat();
+        assert_eq!(argv(&full), expected, "{cli} full-access");
     }
 }
 
@@ -445,7 +344,7 @@ fn the_matrix_marks_what_each_agent_lacks_with_a_reason() {
 #[test]
 fn the_matrix_follows_the_host_os_for_claude_code_hooks() {
     let posix = capabilities(AgentCli::ClaudeCode, Some(OsFamily::Posix));
-    assert_eq!(posix.status, Source::Hook);
+    assert_eq!(posix.status, Source::Osc7501);
     assert_eq!(posix.pre_tool_hook, Support::Available);
     let windows = capabilities(AgentCli::ClaudeCode, Some(OsFamily::Windows));
     assert_eq!(windows.status, Source::Osc7501);
@@ -456,7 +355,6 @@ fn the_matrix_follows_the_host_os_for_claude_code_hooks() {
     // Before the host's OS is known, the hook is limited to POSIX hosts.
     let unknown = capabilities(AgentCli::ClaudeCode, None);
     assert!(matches!(unknown.pre_tool_hook, Support::Limited(_)));
-    assert!(unknown.status_note.unwrap().contains("POSIX"));
     // The other agents do not depend on the host's OS.
     for cli in AgentCli::ALL
         .into_iter()
@@ -663,18 +561,10 @@ fn a_claude_code_launch_names_its_conversation_with_a_validated_uuid_only() {
     let mut launch = request(AgentCli::ClaudeCode, &["--model", "x"]);
     launch.conversation = Some(id.to_owned());
     let plan = plan("/usr/bin/claude", &launch).unwrap();
-    // After the approval flags and before the user's words.
+    // Before the user's words.
     assert_eq!(
         plan.argv,
-        [
-            "/usr/bin/claude",
-            "--permission-mode",
-            "default",
-            "--session-id",
-            id,
-            "--model",
-            "x"
-        ]
+        ["/usr/bin/claude", "--session-id", id, "--model", "x"]
     );
     // Anything that is not a lower-case hex UUID is refused, whole.
     for bad in [
@@ -734,18 +624,10 @@ fn interactive_normal_uses_the_cli_policy_and_yolo_requires_a_verified_release()
     }
 }
 
-/// YOLO for Codex follows its own verified list: 0.179.0 and 0.180.0 passed
-/// the YOLO fixture and are offered, though the supervised launcher and the helper
-/// still refuse it; a release between the lists or after them is not
-/// (#1040). Each blocker says why.
+/// YOLO for Codex follows its verified list: a release that no fixture checked
+/// is not offered (#1040). Each blocker says why.
 #[test]
 fn yolo_says_why_a_found_tool_is_not_offered() {
-    use tauminus_domain::agent_launch::{SUPERVISED_CODEX_VERSIONS, YOLO_CODEX_VERSIONS};
-    assert!(!SUPERVISED_CODEX_VERSIONS.contains(&"0.179.0"));
-    assert!(!SUPERVISED_CODEX_VERSIONS.contains(&"0.180.0"));
-    for version in SUPERVISED_CODEX_VERSIONS {
-        assert!(YOLO_CODEX_VERSIONS.contains(version), "{version} lost YOLO");
-    }
     let with = |version: Option<&str>| FoundAgent {
         version: version.map(Into::into),
         ..found("/bin/agent")
@@ -876,5 +758,36 @@ async fn valid_version_without_native_authority_cannot_elevate() {
     assert_eq!(
         launcher.plan(&HostRef::Local, "local", &req).await,
         Err(LaunchError::UnverifiedElevation)
+    );
+}
+
+#[tokio::test]
+async fn even_a_verified_local_grant_cannot_enable_yolo_on_a_saved_host() {
+    let agent = FoundAgent {
+        executable: "/vendor/codex".into(),
+        version: Some("0.174.0".into()),
+    };
+    let mut req = request(AgentCli::Codex, &[]);
+    req.mode = AgentMode::Yolo;
+    let inventory = Arc::new(Inventory {
+        granted: Some(agent.clone()),
+        ..Inventory::default()
+    });
+    inventory
+        .found
+        .lock()
+        .unwrap()
+        .insert(AgentCli::Codex, Some(agent));
+    let launcher = Launcher::new(inventory);
+    assert_eq!(
+        launcher.plan(&host(), "web-1", &req).await,
+        Err(LaunchError::NoRevocableMode)
+    );
+    assert_eq!(
+        argv(&launcher.plan(&HostRef::Local, "local", &req).await.unwrap()),
+        [
+            "/vendor/codex",
+            "--dangerously-bypass-approvals-and-sandbox"
+        ]
     );
 }

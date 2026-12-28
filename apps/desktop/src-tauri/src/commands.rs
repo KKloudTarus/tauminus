@@ -202,6 +202,7 @@ pub(crate) async fn local_shells(
             }
         }
         let shells = shells.inner().clone();
+        tauminus_app::search_path::settled().await;
         tauri::async_runtime::spawn_blocking(move || shells.shells())
             .await
             .map_err(|e| CommandError::new(ErrorCode::Internal, e.to_string()))?
@@ -498,7 +499,7 @@ mod bench_path_tests {
     fn leaves_env_empty_without_bench_profile() {
         let mut base = LocalShell::default();
         apply_bench_pty_path_from(&mut base, None, Some("/tmp/tools"));
-        assert!(base.env.is_empty());
+        assert_eq!(base.env.len(), 0);
     }
 
     #[test]

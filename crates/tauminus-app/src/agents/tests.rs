@@ -36,7 +36,7 @@ fn request(on: &HostRef) -> StartRequest {
     StartRequest {
         host: on.clone(),
         cli: AgentCli::ClaudeCode,
-        mode: AgentMode::Required,
+        mode: AgentMode::Normal,
         args: Vec::new(),
         project: Some(project()),
         folder: Some("/srv/web".into()),
