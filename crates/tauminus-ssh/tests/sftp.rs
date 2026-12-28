@@ -1158,6 +1158,15 @@ where
     watcher.abort();
 }
 
+/// What a cut download to `local` has on the disk. Its last write may still
+/// come, so the next run resumes there or a little later.
+fn part_len(setup: &Setup) -> u64 {
+    let part = setup.scratch.path("local.tauminus-part");
+    let len = std::fs::metadata(part).unwrap().len();
+    assert!(len > 0, "nothing arrived");
+    len
+}
+
 #[tokio::test]
 async fn an_interrupted_download_resumes_where_it_stopped() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1172,10 +1181,12 @@ async fn an_interrupted_download_resumes_where_it_stopped() {
     let unfinished = std::fs::metadata(setup.scratch.path("local.tauminus-part")).unwrap();
     assert_eq!(unfinished.permissions().mode() & 0o7177, 0);
     assert!(!setup.scratch.path("local").exists());
+    let kept = unfinished.len();
+    assert!(kept > 0, "nothing arrived");
     let (tx, rx) = progress();
     let moved = setup.sftp.download(&job, tx, never()).await.unwrap();
     let resumed = rx.borrow().resumed_from;
-    assert!(resumed > 0, "resumed from {resumed}");
+    assert!(resumed >= kept, "resumed from {resumed} of {kept}");
     assert_eq!(moved + resumed, size as u64);
     assert_eq!(
         sha256(&setup.scratch.path("local")).await,
@@ -1234,10 +1245,10 @@ async fn the_plan_of_an_interrupted_download_says_resume_and_a_discard_removes_t
         setup.sftp.download(&job, tx, cancel)
     })
     .await;
-    // The progress may be ahead of what reached the disk when the download stopped.
+    let kept = part_len(&setup);
     let plan = setup.sftp.resume_plan(&planned).await.unwrap();
     assert!(
-        matches!(plan, tauminus_domain::Start::Resume { offset } if offset > 0),
+        matches!(plan, tauminus_domain::Start::Resume { offset } if offset >= kept),
         "{plan:?}"
     );
     let mut again = job.clone();
@@ -1410,19 +1421,20 @@ async fn a_discard_by_an_older_owner_leaves_the_part_file_a_newer_run_resumed() 
         setup.sftp.download(&second, tx, cancel)
     })
     .await;
+    let kept = part_len(&setup);
     // The first job's row is cancelled: its part file is no longer its own.
     setup
         .sftp
         .discard(&TransferJob::Download(first.clone()))
         .await
         .unwrap();
-    assert!(setup.scratch.path("local.tauminus-part").exists());
+    assert!(part_len(&setup) >= kept, "cut short by the older owner");
     assert!(setup.scratch.path("local.tauminus-part.info").exists());
     // The second one resumes from there, and the bytes are the source's.
     let (tx, rx) = progress();
     let moved = setup.sftp.download(&second, tx, never()).await.unwrap();
     let resumed = rx.borrow().resumed_from;
-    assert!(resumed > 0, "resumed from {resumed}");
+    assert!(resumed >= kept, "resumed from {resumed} of {kept}");
     assert_eq!(moved + resumed, size as u64);
     assert_eq!(
         sha256(&setup.scratch.path("local")).await,
@@ -2255,11 +2267,12 @@ async fn a_download_cut_off_by_a_dropped_connection_resumes_on_the_next_one() {
     };
     let (result, ()) = tokio::join!(setup.sftp.download(&job, tx, never()), killer);
     assert!(matches!(result, Err(SftpError::Closed)), "{result:?}");
+    let kept = part_len(&setup);
     let (_connection, sftp) = setup.again().await;
     let (tx, rx) = progress();
     let moved = sftp.download(&job, tx, never()).await.unwrap();
     let resumed = rx.borrow().resumed_from;
-    assert!(resumed > 0, "resumed from {resumed}");
+    assert!(resumed >= kept, "resumed from {resumed} of {kept}");
     assert_eq!(moved + resumed, size as u64);
     assert_eq!(
         sha256(&setup.scratch.path("local")).await,
