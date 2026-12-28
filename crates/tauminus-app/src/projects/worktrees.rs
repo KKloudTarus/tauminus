@@ -754,11 +754,12 @@ impl Projects {
         let emptied = ["read-tree", "-m", "-u", held.base, empty];
         match checkout_write(bound, waiting, &emptied, &pins).await {
             Ok(output) if output.code == Some(0) => {}
-            // Git checks every file before it takes the first one.
-            Ok(_) => return Err(TaskWorktreeError::Remove),
-            Err(error) => {
+            // Git can take the files out and then fail to write its index.
+            failed => {
                 refill(bound, waiting, held).await;
-                return Err(TaskWorktreeError::Execution(error));
+                return Err(
+                    failed.map_or_else(TaskWorktreeError::Execution, |_| TaskWorktreeError::Remove)
+                );
             }
         }
         let aside = link_aside(waiting)?;

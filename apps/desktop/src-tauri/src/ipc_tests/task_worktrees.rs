@@ -3146,6 +3146,35 @@ fn agent_worktree_and_branch_stay_when_git_cannot_remove_the_worktree() {
 }
 
 #[test]
+fn agent_worktree_emptied_before_git_fails_gets_its_files_back() {
+    let f = AgentFixture::new("agent-worktree-index-held");
+    let made = f.create("cart");
+    // `read-tree -u` takes the files out before it writes the index: a program that holds
+    // the index open on Windows makes that write fail, and Git ends with 128.
+    f.break_git(|request| {
+        has_words(request, &EMPTYING).then(|| {
+            std::fs::remove_file(folder_of(request).join("tracked.txt")).unwrap();
+            Ok(ExecOutput {
+                code: Some(128),
+                stdout: Vec::new(),
+                stderr: b"fatal: unable to write new index file\n".to_vec(),
+                truncated: false,
+                stopped_at_cap: false,
+                post_pin_error: None,
+            })
+        })
+    });
+
+    let why = f.assert_kept(&made, f.finish(&made));
+    f.mend_git();
+
+    assert!(matches!(why, TaskWorktreeError::Remove), "{why:?}");
+    let path = Path::new(made.tree.path.as_str());
+    assert_eq!(std::fs::read(path.join("tracked.txt")).unwrap(), b"base");
+    assert_eq!(git_text(path, &["status", "--porcelain"]), "");
+}
+
+#[test]
 fn agent_worktree_branch_git_does_not_delete_is_reported() {
     let f = AgentFixture::new("agent-worktree-branch-left");
     let left = |made: &AgentWorktree| {
