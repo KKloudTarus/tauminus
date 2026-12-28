@@ -14,6 +14,14 @@ import { Item, SectionHead } from "./parts.tsx";
 
 const reason = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
+type Action = "install" | "remove";
+
+/** The change in progress, for a row mounted while it runs. */
+const pending = new WeakMap<
+  CommandLineClient,
+  { action: Action; done: Promise<CommandLineView> }
+>();
+
 export function CommandLine({ client }: { client: () => Promise<CommandLineClient> }) {
   const [view, setView] = useState<CommandLineView>();
   const [error, setError] = useState("");
@@ -21,7 +29,13 @@ export function CommandLine({ client }: { client: () => Promise<CommandLineClien
   useEffect(() => {
     let current = true;
     client()
-      .then((c) => c.status())
+      .then(async (c) => {
+        const change = pending.get(c);
+        await change?.done.catch((e: unknown) => {
+          if (current) setError(`Could not ${change.action}: ${reason(e)}`);
+        });
+        return c.status();
+      })
       .then(
         (next) => {
           if (current) setView(next);
@@ -34,12 +48,15 @@ export function CommandLine({ client }: { client: () => Promise<CommandLineClien
       current = false;
     };
   }, [client]);
-  const change = async (action: "install" | "remove") => {
+  const change = async (action: Action) => {
     if (busy) return;
     setBusy(true);
     setError("");
     try {
-      setView(await (await client())[action]());
+      const c = await client();
+      const done = c[action]().finally(() => pending.delete(c));
+      pending.set(c, { action, done });
+      setView(await done);
     } catch (e) {
       setError(`Could not ${action}: ${reason(e)}`);
     } finally {
