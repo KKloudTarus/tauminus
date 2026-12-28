@@ -11,6 +11,7 @@ import "@/app/styles.css";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { cdp, page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
+import { EditorView, lineNumbers } from "@codemirror/view";
 
 import { Workbench } from "@/app/workbench.ts";
 import { Root } from "@/app/Root.tsx";
@@ -2456,6 +2457,8 @@ async function beforeFirstList({ fails, ...options }: SetupOptions & { fails?: b
   const work = await openedWork(made.app);
   await page.getByRole("tab", { name: /^work/u }).click();
   await focusIn(work.pane);
+  // The pick hands the pane the keyboard once more in this frame, which comes late on a busy machine.
+  await new Promise((resolve) => requestAnimationFrame(resolve));
   window.tauminusSentToHost = [];
   return { ...made, listAgents, review, work };
 }
@@ -2690,9 +2693,10 @@ describe("a notice that arrives before the first list of agents", () => {
     button.focus();
     await userEvent.keyboard("{Enter}");
     await expect.element(retry).not.toBeInTheDocument();
-    await userEvent.keyboard("{Tab}");
+    await userEvent.keyboard("{Shift}");
     fail();
     await expect.element(retry).toBeVisible();
+    await userEvent.keyboard("{Tab}");
     expect(app.getState().notificationTarget).toBeDefined();
     await retry.click();
     await waitFor(() => expect(backend.attached).toEqual(["session-1"]));
@@ -2920,12 +2924,319 @@ async function givesWay(
   expect(toasts).toEqual([]);
 }
 
+const searchHosts = () => page.getByRole("searchbox", { name: "Search hosts" });
+
+async function searchHostsShown() {
+  await page.getByRole("button", { name: "More host actions" }).click();
+  await page.getByRole("menuitem", { name: "Search hosts" }).click();
+}
+
+/** "dev" typed in Search hosts, and every host that was asked to connect. */
+async function searchedDev(app: Workbench): Promise<string[]> {
+  const asked: string[] = [];
+  vi.spyOn(app.tabs, "connectHost").mockImplementation((host) => {
+    asked.push(host.label);
+    return { ok: false, reason: "Not in this test" };
+  });
+  await searchHostsShown();
+  await userEvent.type(searchHosts(), "dev");
+  return asked;
+}
+
+/** An agent asked for from there, with "dev" typed in Search hosts before. */
+async function askedFrom(from: "a row" | "a notice" | "Retry") {
+  if (from === "Retry") {
+    const made = await atRetry();
+    const connected = await searchedDev(made.app);
+    // Clicked after the search, as a key typed later would drop it.
+    made.lifecycle.openAgentNotice(made.key);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    vi.spyOn(fakeAgents, "list").mockImplementationOnce(async (onEvent) => {
+      await held;
+      return fakeAgents.list(onEvent);
+    });
+    await made.retry.click();
+    await vi.waitUntil(() => made.retry.query() === null);
+    return { ...made, connected, release };
+  }
+  const made = await paneless();
+  const connected = await searchedDev(made.app);
+  const release = made.backend.hold();
+  if (from === "a row") await codexRow().click();
+  else made.lifecycle.openAgentNotice(made.key);
+  await vi.waitUntil(() => made.backend.lists === 1);
+  return { ...made, connected, release };
+}
+
+const TO_SEARCH = {
+  "a click": () => searchHosts().click(),
+  "Shift+Tab": async () => {
+    for (let step = 0; step < 12 && document.activeElement !== searchHosts().query(); step++) {
+      // oxlint-disable-next-line no-await-in-loop -- one step after the other
+      await userEvent.keyboard("{Shift>}{Tab}{/Shift}");
+    }
+  },
+  "its menu": () => searchHostsShown(),
+  // With no key and no press of the pointer.
+  "a screen reader": async () => {
+    const field = searchHosts().element();
+    if (field instanceof HTMLElement) field.focus();
+  },
+};
+
+describe("another place that takes the keyboard while an agent is looked for", () => {
+  it.each([
+    ["a row", "a click", []],
+    ["a notice", "a click", []],
+    ["Retry", "a click", []],
+    ["Retry", "Shift+Tab", []],
+    // The agent shows behind it.
+    ["a row", "its menu", ["session-1"]],
+    ["a notice", "its menu", ["session-1"]],
+    ["Retry", "its menu", ["session-1"]],
+    ["a row", "a screen reader", ["session-1"]],
+    ["Retry", "a screen reader", ["session-1"]],
+  ] as const)(
+    "leaves Enter to Search hosts, after %s and back there with %s",
+    async (from, way, attached) => {
+      const { app, backend, connected, release } = await askedFrom(from);
+      await TO_SEARCH[way]();
+      await expect.element(searchHosts()).toHaveFocus();
+      window.tauminusSentToHost = [];
+      release();
+      await waitFor(() => expect(app.getState().notificationTarget).toBeUndefined());
+      await waitFor(() => expect(backend.attached).toEqual(attached));
+      await settle();
+      await settle();
+      await expect.element(searchHosts()).toHaveFocus();
+      await userEvent.keyboard("{Enter}");
+      await settle();
+      expect(connected).toEqual(["dev"]);
+      expect([...backend.written, ...window.tauminusSentToHost]).toEqual([]);
+      expect(backend.attached).toEqual(attached);
+    },
+  );
+
+  it.each([
+    ["its row", "no pane", "a click"],
+    ["its row", "no pane", "a screen reader"],
+    ["its row", "a pane", "a click"],
+    ["its row", "a pane", "a screen reader"],
+    ["a notice", "a pane", "a click"],
+    ["a notice", "a pane", "a screen reader"],
+  ] as const)(
+    "leaves Enter to Search hosts, gone to before the next frame, after %s for an agent with %s, with %s",
+    async (from, where, way) => {
+      const { app, backend, key, lifecycle } = await paneless();
+      const work = where === "a pane" ? await openedWork(app) : undefined;
+      const connected = await searchedDev(app);
+      const field = searchHosts().element();
+      const row = (work ? rowButton(/^work\./u) : codexRow()).element();
+      if (!(field instanceof HTMLElement && row instanceof HTMLElement))
+        throw new Error("no field");
+      window.tauminusSentToHost = [];
+      let went = false;
+      // Once the tab of the agent is shown, and before its pane takes the keyboard in the next frame.
+      const stop = app.workspace.subscribe(() => {
+        if (app.workspace.activeTab?.kind !== "agent") return;
+        stop();
+        queueMicrotask(() => {
+          went = true;
+          if (way === "a click")
+            field.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+          // Also where the field had the keyboard: it leaves and comes back.
+          else row.focus();
+          field.focus();
+        });
+      });
+      onTestFinished(stop);
+      if (from === "a notice") lifecycle.openAgentNotice(work?.key ?? key);
+      else {
+        row.focus();
+        row.click();
+      }
+      await waitFor(() => expect(went).toBe(true));
+      await settle();
+      await settle();
+      await expect.element(searchHosts()).toHaveFocus();
+      // The notice showed the tab in the host tree, which empties the search.
+      if (from === "a notice") await userEvent.keyboard("dev");
+      await userEvent.keyboard("{Enter}");
+      await settle();
+      expect(connected).toEqual(["dev"]);
+      expect([...backend.written, ...window.tauminusSentToHost]).toEqual([]);
+      expect(backend.attached).toEqual(work ? [] : ["session-1"]);
+    },
+  );
+
+  it.each(["input", "textarea", "div"])("gives way to a click into a plain %s", async (kind) => {
+    const made = await paneless();
+    const field = document.createElement(kind);
+    if (kind === "div") {
+      field.contentEditable = "true";
+      field.textContent = "Some text";
+    }
+    field.setAttribute("role", "textbox");
+    field.setAttribute("aria-label", "Some other field");
+    // Over the pane, which would get the click.
+    field.style.cssText = "position: fixed; inset: 0 auto auto 0; z-index: 1000";
+    document.body.append(field);
+    onTestFinished(() => field.remove());
+    const release = made.backend.hold();
+    await codexRow().click();
+    await waitFor(() => expect(made.backend.lists).toBe(1));
+    await page.getByRole("textbox", { name: "Some other field" }).click();
+    await givesWay(made, release);
+    expect(document.activeElement).toBe(field);
+  });
+
+  it("leaves the next Enter to a row of the host tree clicked meanwhile", async () => {
+    const made = await paneless();
+    const release = made.backend.hold();
+    await codexRow().click();
+    await waitFor(() => expect(made.backend.lists).toBe(1));
+    window.tauminusSentToHost = [];
+    const row = page.getByRole("treeitem", { name: /^dev/u });
+    await row.click();
+    await givesWay(made, release);
+    await expect.element(row).toHaveFocus();
+    const open = row.element().getAttribute("aria-expanded");
+    await userEvent.keyboard("{Enter}");
+    await waitFor(() => expect(row.element().getAttribute("aria-expanded")).not.toBe(open));
+    expect([...made.backend.written, ...window.tauminusSentToHost]).toEqual([]);
+  });
+
+  it("keeps the field in which a tab is renamed meanwhile", async () => {
+    const made = await paneless();
+    const release = made.backend.hold();
+    await codexRow().click();
+    await waitFor(() => expect(made.backend.lists).toBe(1));
+    await page
+      .getByRole("tablist")
+      .getByRole("button", { name: /^More actions for/u })
+      .click();
+    await page.getByRole("menuitem", { name: "Rename Tab…" }).click();
+    const name = page.getByRole("textbox", { name: "Tab name" });
+    await expect.element(name).toHaveFocus();
+    await givesWay(made, release);
+    await expect.element(name).toHaveFocus();
+  });
+
+  it("drops a notice from before the first list once the person clicked into a field", async () => {
+    const release = holdFirstList();
+    const { app, backend, key, lifecycle, toasts } = await paneless();
+    const shown = app.workspace.activeTab?.id;
+    lifecycle.openAgentNotice(key);
+    await searchHostsShown();
+    await searchHosts().click();
+    release();
+    await waitFor(() => expect(app.getState().notificationTarget).toBeUndefined());
+    await settle();
+    await settle();
+    await expect.element(searchHosts()).toHaveFocus();
+    expect(app.workspace.activeTab?.id).toBe(shown);
+    expect(backend.attached).toEqual([]);
+    expect(toasts).toEqual([]);
+  });
+
+  it("opens the agent picked in Needs input over Search hosts, with the keyboard", async () => {
+    const { app, agents, backend, key } = await paneless();
+    agents.report(key, { activity: "needsInput", inputKind: "permission" });
+    await searchedDev(app);
+    const release = backend.hold();
+    app.agentActivity.setNeedsInputOpen(true);
+    const flyout = page.getByRole("dialog", { name: "Needs input", exact: true });
+    await flyout.getByRole("button", { name: /Codex/u }).click();
+    await waitFor(() => expect(backend.lists).toBe(1));
+    release();
+    await waitFor(() => expect(backend.attached).toEqual(["session-1"]));
+    await expect.element(flyout).not.toBeInTheDocument();
+    await waitFor(() => expect(app.workspace.activeTab?.kind).toBe("agent"));
+    await focusIn(app.workspace.activeTab!.focused);
+  });
+
+  it("still opens the agent when a new field takes the keyboard by itself", async () => {
+    const { app, backend } = await paneless();
+    const release = backend.hold();
+    await codexRow().click();
+    await waitFor(() => expect(backend.lists).toBe(1));
+    const field = document.body.appendChild(document.createElement("input"));
+    onTestFinished(() => field.remove());
+    field.focus();
+    release();
+    await waitFor(() => expect(backend.attached).toEqual(["session-1"]));
+    await waitFor(() => expect(app.workspace.activeTab?.kind).toBe("agent"));
+    await focusIn(app.workspace.activeTab!.focused);
+  });
+
+  it("gives way to a click in a read-only editor", async () => {
+    const made = await paneless();
+    const place = document.body.appendChild(document.createElement("div"));
+    place.style.cssText = "position: fixed; inset: 0 0 auto auto; width: 200px; z-index: 9";
+    const extensions = [EditorView.editable.of(false), lineNumbers()];
+    const editor = new EditorView({ parent: place, doc: "one\ntwo", extensions });
+    onTestFinished(() => {
+      editor.destroy();
+      place.remove();
+    });
+    const release = made.backend.hold();
+    await codexRow().click();
+    await waitFor(() => expect(made.backend.lists).toBe(1));
+    await userEvent.click(place.querySelector(".cm-gutters")!);
+    await givesWay(made, release);
+  });
+
+  it("keeps the keyboard in Search hosts when the shown tab goes by itself", async () => {
+    const { app } = await paneless();
+    await openedWork(app);
+    await searchedDev(app);
+    const shown = app.workspace.activeTab!.id;
+    app.workspace.closeTab(shown);
+    await waitFor(() => expect(app.workspace.activeTab?.id).not.toBe(shown));
+    await waitFor(() => expect(paneView(app.workspace.activeTab!.focused)).not.toBeNull());
+    await settle();
+    await expect.element(searchHosts()).toHaveFocus();
+  });
+
+  it("still opens the agent when a finger scrolls the host tree", async () => {
+    const { backend } = await paneless();
+    const release = backend.hold();
+    await codexRow().click();
+    await waitFor(() => expect(backend.lists).toBe(1));
+    const row = page.getByRole("treeitem", { name: /^dev/u }).element();
+    row.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "touch" }));
+    release();
+    await waitFor(() => expect(backend.attached).toEqual(["session-1"]));
+  });
+
+  it("still opens the agent of a notice when the window comes back to a field", async () => {
+    const { app, backend, key, lifecycle } = await paneless();
+    await searchedDev(app);
+    const release = backend.hold();
+    lifecycle.openAgentNotice(key);
+    await waitFor(() => expect(backend.lists).toBe(1));
+    // As a window does: the same element gets the focus again, from no other.
+    const field = document.activeElement;
+    expect(field).toBe(searchHosts().query());
+    if (field instanceof HTMLElement) {
+      field.blur();
+      field.focus();
+    }
+    release();
+    await waitFor(() => expect(backend.attached).toEqual(["session-1"]));
+    await waitFor(() => expect(app.workspace.activeTab?.kind).toBe("agent"));
+    await focusIn(app.workspace.activeTab!.focused);
+  });
+});
+
 describe("a tab or pane picked while an agent is looked for", () => {
   it.each([
     "a click on a tab",
     "a click in the pane already active",
     "the next-tab key",
     "the next-pane key",
+    "the Tab key",
   ] as const)("gives way to %s", async (pick) => {
     const made = await paneless();
     const { app, backend } = made;
@@ -2942,6 +3253,7 @@ describe("a tab or pane picked while an agent is looked for", () => {
         await userEvent.keyboard("{Alt>}{ArrowRight}{/Alt}");
         expect(app.workspace.activeTab?.focused).toBe(second);
       },
+      "the Tab key": () => userEvent.keyboard("{Tab}"),
     };
     await picks[pick]();
     await givesWay(made, release);
@@ -3569,6 +3881,22 @@ describe("a notice clicked behind the navigation", () => {
       await expect.element(sheet).toBeVisible();
       click(where);
       if (waits) await listedAtLast(app, listAgents, fails);
+      await takesKeys(where);
+      expect(app.getState().navSheet).toBe(false);
+      await expect.element(sheet).not.toBeInTheDocument();
+    },
+  );
+
+  it.each(["no pane", "a pane"] as const)(
+    "puts the sidebar sheet away with the keyboard in its Search hosts, for an agent with %s",
+    async (where) => {
+      const { app, click, takesKeys } = await narrow(540, false);
+      app.windowLayout.setNavSheet(true);
+      const sheet = page.getByRole("dialog", { name: "Sidebar" });
+      await expect.element(sheet).toBeVisible();
+      await searchHostsShown();
+      await expect.element(searchHosts()).toHaveFocus();
+      click(where);
       await takesKeys(where);
       expect(app.getState().navSheet).toBe(false);
       await expect.element(sheet).not.toBeInTheDocument();

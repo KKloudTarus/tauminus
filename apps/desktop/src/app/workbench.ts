@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { composing } from "@/design/focus.ts";
+import { composing, noFieldSince } from "@/design/focus.ts";
 import {
   agentKeyId,
   agentsClient,
@@ -517,12 +517,16 @@ export class Workbench {
     }
   }
 
-  /** `mayFocus` is asked in that frame: something may have opened meanwhile. */
+  /**
+   * Hands the keyboard to the active pane, unless the person goes to a text field before the next
+   * frame. `mayFocus` is asked in that frame too: something may have opened meanwhile.
+   */
   focusActivePane(mayFocus: () => boolean = () => true): void {
     if (!this.#finishing) this.workspace.noteChoice();
+    const noField = noFieldSince();
     // Wait a frame: a split or new tab mounts its view first.
     requestAnimationFrame(() => {
-      if (mayFocus()) this.finishPick(() => this.focusShownPane());
+      if (mayFocus() && noField()) this.finishPick(() => this.focusShownPane());
     });
   }
 

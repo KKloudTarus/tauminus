@@ -27,6 +27,7 @@ import "@/app/styles.css";
 import { type ConfigFeed, DEFAULT_TERMINAL_CONFIG, type TerminalConfig } from "./config.ts";
 import { OutputScheduler } from "./output-scheduler.ts";
 import { TerminalController } from "./controller.ts";
+import { SIZE_APART_MS } from "./input-queue.ts";
 import { MAX_OSC52_PAYLOAD } from "./paste.ts";
 import { TerminalView } from "./TerminalView.tsx";
 
@@ -628,48 +629,67 @@ describe("multi-line paste confirmation and targets", () => {
     await expect.element(screen.getByTestId("paste-dialog")).not.toBeInTheDocument();
   });
 
-  it("discards queued Enter on a broadcast peer when the peer paste confirmation is cancelled", async () => {
-    const sessions = new FakeSessions();
-    const sourceFeed = new Feed({ paste: "always" });
-    const peerFeed = new Feed({ paste: "ask" });
-    const source = new TerminalController(sessions, {
-      spec: hostSpec("h-prod", "prod-db"),
-      config: sourceFeed,
-    });
-    const peer = new TerminalController(sessions, {
-      spec: hostSpec("h-dev", "dev-box"),
-      config: peerFeed,
-    });
-    source.setInputListener((data) => peer.typeShared(data));
-    controllers.push(source, peer);
+  const BRACKETED = "\u001b[200~echo one\recho two\u001b[201~\r";
+  it.each(
+    (["plain", "bracketed"] as const).flatMap((kind) =>
+      (["at once", "a pause"] as const).flatMap((when) =>
+        (["Cancel", "Paste"] as const).map((answer) => [kind, when, answer] as const),
+      ),
+    ),
+  )(
+    "keeps a %s paste and its Enter from a broadcast peer until it is confirmed, typed %s after a resize, on %s",
+    async (kind, when, answer) => {
+      const sessions = new FakeSessions();
+      const source = new TerminalController(sessions, {
+        spec: hostSpec("h-prod", "prod-db"),
+        config: new Feed({ paste: "always" }),
+      });
+      const peer = new TerminalController(sessions, {
+        spec: hostSpec("h-dev", "dev-box"),
+        config: new Feed({ paste: "ask" }),
+      });
+      source.setInputListener((data) => peer.typeShared(data));
+      controllers.push(source, peer);
 
-    const screen = await render(
-      <div style={{ width: 640, height: 320 }}>
-        <TerminalView controller={source} className="h-1/2 w-full" />
-        <TerminalView controller={peer} className="h-1/2 w-full" />
-      </div>,
-    );
-    await vi.waitFor(() => {
-      expect(source.status.kind).toBe("running");
-      expect(peer.status.kind).toBe("running");
-    });
+      const screen = await render(
+        <div style={{ width: 640, height: 320 }}>
+          <TerminalView controller={source} className="h-1/2 w-full" />
+          <TerminalView controller={peer} className="h-1/2 w-full" />
+        </div>,
+      );
+      await vi.waitFor(() => {
+        expect(source.status.kind).toBe("running");
+        expect(peer.status.kind).toBe("running");
+      });
+      const written = (one: TerminalController) => sessions.writes.get(one.sessionId!)?.join("");
+      for (const one of [source, peer]) {
+        if (kind === "bracketed") one.terminal.write("\u001b[?2004h");
+        // oxlint-disable-next-line no-await-in-loop -- both are few
+        await vi.waitFor(() =>
+          expect(one.terminal.modes.bracketedPasteMode).toBe(kind === "bracketed"),
+        );
+      }
+      for (const { terminal } of [source, peer]) terminal.resize(terminal.cols - 1, terminal.rows);
+      if (when === "a pause")
+        await new Promise((resolve) => setTimeout(resolve, SIZE_APART_MS * 3));
 
-    // The source pastes at once; the peer queues its own paste confirmation
-    // and holds the broadcast Enter behind it.
-    source.terminal.paste("echo one\necho two");
-    source.terminal.input("\r");
-    await vi.waitFor(() =>
-      expect(sessions.writes.get(source.sessionId!)).toEqual(["echo one\recho two", "\r"]),
-    );
+      // The source pastes at once; the peer queues its own paste confirmation
+      // and holds the broadcast Enter behind it.
+      source.terminal.paste("echo one\necho two");
+      source.terminal.input("\r");
+      const whole = kind === "bracketed" ? BRACKETED : "echo one\recho two\r";
+      await vi.waitFor(() => expect(written(source)).toBe(whole));
 
-    // Cancel the peer's paste confirmation: neither the paste nor the queued
-    // Enter should be sent to the peer.
-    await expect.element(screen.getByTestId("paste-dialog")).toBeVisible();
-    expect(sessions.writes.get(peer.sessionId!)).toEqual([]);
-    await screen.getByRole("button", { name: "Cancel" }).click();
-    await expect.element(screen.getByTestId("paste-dialog")).not.toBeInTheDocument();
-    expect(sessions.writes.get(peer.sessionId!)).toEqual([]);
-  });
+      await expect.element(screen.getByTestId("paste-dialog")).toBeVisible();
+      expect(written(peer)).toBe("");
+      await screen.getByRole("button", { name: answer, exact: true }).click();
+      await expect.element(screen.getByTestId("paste-dialog")).not.toBeInTheDocument();
+      // Long enough for an Enter that waited for the size.
+      await new Promise((resolve) => setTimeout(resolve, SIZE_APART_MS * 3));
+      expect(written(peer)).toBe(answer === "Paste" ? whole : "");
+      expect(written(source)).toBe(whole);
+    },
+  );
 
   it("prompts for an unbracketed multi-line paste that begins with an escape character", async () => {
     const sessions = new FakeSessions();

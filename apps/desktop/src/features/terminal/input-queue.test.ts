@@ -158,13 +158,48 @@ describe("InputQueue", () => {
       await vi.advanceTimersByTimeAsync(1);
       expect(sent).toEqual([
         ["size 90", 0],
-        ["ab", SIZE_APART_MS],
+        ["a", SIZE_APART_MS],
+        ["b", SIZE_APART_MS],
       ]);
       expect(queue.idle).toBe(true);
       // Long after it nothing waits.
       await vi.advanceTimersByTimeAsync(1000);
       queue.push(text("c"));
       expect(sent.at(-1)).toEqual(["c", SIZE_APART_MS + 1000]);
+    });
+
+    it("sends what waited for it as it came, a paste and its Enter apart", async () => {
+      const { queue, sent, size } = noted();
+      size(90);
+      queue.push(text("one\rtwo"));
+      queue.push(text("\r"));
+      await vi.advanceTimersByTimeAsync(SIZE_APART_MS);
+      // The same after a size that waited itself.
+      queue.push(text("a"));
+      size(80);
+      queue.push(text("b"));
+      queue.push(text("three"));
+      queue.push(text("\r"));
+      await vi.advanceTimersByTimeAsync(SIZE_APART_MS * 3);
+      expect(sent.map(([what]) => what)).toEqual([
+        "size 90",
+        "one\rtwo",
+        "\r",
+        "a",
+        "size 80",
+        "b",
+        "three",
+        "\r",
+      ]);
+      // Also a paste that takes more than one write.
+      await vi.advanceTimersByTimeAsync(1000);
+      size(70);
+      queue.push(text("x".repeat(2 * MAX_CHUNK_BYTES + 1)));
+      queue.push(text("\r"));
+      await vi.advanceTimersByTimeAsync(SIZE_APART_MS * 2);
+      const lengths = sent.slice(-4).map(([what]) => what.length);
+      expect(lengths).toEqual([MAX_CHUNK_BYTES, MAX_CHUNK_BYTES, 1, 1]);
+      expect(sent.at(-1)?.[0]).toBe("\r");
     });
 
     it("holds it back after input that just went out", async () => {

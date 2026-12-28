@@ -90,10 +90,10 @@ function utf8Prefix(text: string, maxBytes: number): { index: number; bytes: num
  * bursts larger than `MAX_CHUNK_BYTES` so every call stays under the backend
  * IPC size limit without breaking UTF-16 surrogate pairs.
  *
- * Adjacent chunks of the same kind merge up to `MAX_CHUNK_BYTES`; text and
- * bytes keep their relative order. The queue is an array with a head index,
- * compacted once the consumed prefix is at least half the array, so `push` and
- * taking a chunk are O(1) amortized.
+ * Adjacent chunks of the same kind merge up to `MAX_CHUNK_BYTES`, except text
+ * that waited for a new size; text and bytes keep their relative order. The
+ * queue is an array with a head index, compacted once the consumed prefix is at
+ * least half the array, so `push` and taking a chunk are O(1) amortized.
  */
 export class InputQueue {
   readonly #sink: InputSink;
@@ -179,8 +179,14 @@ export class InputQueue {
     return !this.#writing && this.#head === this.#pending.length;
   }
 
+  get #waiting(): number {
+    return this.#pending.length - this.#head;
+  }
+
   async #drain(): Promise<void> {
     this.#inFlight = true;
+    /** How many of the chunks in front waited for a size. */
+    let held = 0;
     try {
       while (this.#resize || this.#head < this.#pending.length) {
         const typed = this.#head < this.#pending.length;
@@ -191,12 +197,15 @@ export class InputQueue {
         if (early > 0) {
           // oxlint-disable-next-line no-await-in-loop -- one after the other
           await new Promise((resolve) => setTimeout(resolve, early));
+          held = this.#waiting;
         } else if (resize) {
           // oxlint-disable-next-line no-await-in-loop -- one after the other
           await this.#tellSize();
         } else {
-          const next = this.#takeMerged();
+          const before = this.#waiting;
+          const next = this.#takeMerged(held > 0);
           if (!next) break;
+          held = Math.max(0, held - (before - this.#waiting));
           const late = setInterval(() => {
             if (this.#resize) this.#beside = this.#tellSize();
           }, SIZE_WAIT_MS);
@@ -266,8 +275,10 @@ export class InputQueue {
   /**
    * Removes the leading run of same-kind chunks, bounded by `MAX_CHUNK_BYTES`,
    * and returns it as one chunk. Any overflow remains at the head of the queue.
+   * Text that was `held` for a size does not merge with what came after it: an
+   * agent takes an Enter that comes with a paste for a part of the paste.
    */
-  #takeMerged(): InputChunk | undefined {
+  #takeMerged(held: boolean): InputChunk | undefined {
     const first = this.#pending[this.#head];
     if (!first) {
       return undefined;
@@ -282,7 +293,7 @@ export class InputQueue {
       let remaining = MAX_CHUNK_BYTES;
       while (this.#head < this.#pending.length && remaining > 0) {
         const chunk = this.#pending[this.#head];
-        if (chunk?.kind !== "text") {
+        if (chunk?.kind !== "text" || (held && text)) {
           break;
         }
         const { index, bytes } = utf8Prefix(chunk.data, remaining);

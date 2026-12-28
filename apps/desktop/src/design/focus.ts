@@ -10,18 +10,26 @@ import {
   useState,
 } from "react";
 
-/** Text inputs match :focus-visible even after a pointer press, including through a label. */
+/** Follows the presses and the keyboard. Text inputs match :focus-visible even after one, including through a label. */
 export function useFieldFocus() {
   useEffect(() => {
     const root = document.documentElement;
     const keyboard = () => root.removeAttribute("data-pointer-focus");
     const pointer = () => {
+      presses += 1;
       root.toggleAttribute("data-pointer-focus", true);
       window.addEventListener("keydown", keyboard, { capture: true, once: true });
     };
+    const moved = ({ target, relatedTarget: from }: FocusEvent) => {
+      if (!(target instanceof Element) || target.closest(OVERLAY)) return;
+      outside = new WeakRef(target);
+      if (from instanceof Element && !from.closest(OVERLAY) && isTextField(target)) moves += 1;
+    };
     window.addEventListener("pointerdown", pointer, true);
+    window.addEventListener("focusin", moved, true);
     return () => {
       window.removeEventListener("pointerdown", pointer, true);
+      window.removeEventListener("focusin", moved, true);
       window.removeEventListener("keydown", keyboard, true);
       keyboard();
     };
@@ -47,18 +55,59 @@ const OVERLAY = `dialog, [role="dialog"], [${LAYER_ATTR}]`;
 /** Whether one of those has the keyboard. */
 export const overlayHasFocus = () => !!document.activeElement?.closest(OVERLAY);
 
-const openOverlays = () =>
-  typeof document === "undefined"
-    ? []
-    : Array.from(document.querySelectorAll(OVERLAY)).filter(
-        (one) => !one.matches("dialog:not([open])"),
-      );
+const onPage = (selector: string) =>
+  typeof document === "undefined" ? [] : Array.from(document.querySelectorAll(selector));
 
-/** Answers whether none of those opened after this call. */
+const openOverlays = () => onPage(OVERLAY).filter((one) => !one.matches("dialog:not([open])"));
+
+/** A field that edits text, other than the terminal's own input. */
+export function isTextField(target: EventTarget | null | undefined): boolean {
+  if (!(target instanceof HTMLElement) || target.closest(".xterm")) return false;
+  return (
+    target instanceof HTMLTextAreaElement ||
+    (target instanceof HTMLInputElement &&
+      !["button", "checkbox", "radio"].includes(target.type)) ||
+    target.isContentEditable
+  );
+}
+
+/** Counts the presses of the pointer in this window. */
+let presses = 0;
+
+/** Counts the moves of the keyboard into a text field from another place on the page. */
+let moves = 0;
+
+/** What had the keyboard last, not counting what lies over the page. */
+let outside: WeakRef<Element> | undefined;
+
+/**
+ * Answers whether the person went to no text field after this call. After a press of the pointer any
+ * field with the keyboard counts, as a menu or a button may have moved it there. Without one only an
+ * input that was on the page counts: a screen reader moves the keyboard so. A new input may have
+ * taken it by itself. One that has it now, or gets it back from a dialog or with the window, is no
+ * newer choice, unless the keyboard went elsewhere on the page and came back. Nor is an editor,
+ * which takes it once its file is there.
+ */
+export function noFieldSince(): () => boolean {
+  if (typeof document === "undefined") return () => true;
+  const [pressesThen, movesThen] = [presses, moves];
+  // Weak, as the answer may be kept for long.
+  const inputs = new WeakSet(onPage("input, textarea"));
+  const own = new WeakSet([document.activeElement, outside?.deref()].filter((one) => !!one));
+  return () => {
+    const active = document.activeElement;
+    if (!active || !isTextField(active)) return true;
+    if (presses !== pressesThen) return false;
+    return !inputs.has(active) || (own.has(active) && moves === movesThen);
+  };
+}
+
+/** Answers whether nothing opened over the page after this call, and {@link noFieldSince}. */
 export function noneOpenedSince(): () => boolean {
-  // Weak, as the answer may be kept for long: a dialog that closes meanwhile goes, with what was typed.
+  // Weak too: a dialog that closes meanwhile goes, with what was typed.
   const then = new WeakSet(openOverlays());
-  return () => openOverlays().every((one) => then.has(one));
+  const noField = noFieldSince();
+  return () => openOverlays().every((one) => then.has(one)) && noField();
 }
 
 const DISMISS = "tm-dismiss";

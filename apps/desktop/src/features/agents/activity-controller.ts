@@ -60,7 +60,8 @@ export class AgentActivityController {
 
   /**
    * At the last notice: the workspace's count of picks and the question with the keyboard. Since:
-   * whether no dialog or menu opened, and the person went to no other screen of the phone.
+   * whether no dialog or menu opened, and the person went to no text field and no other screen of
+   * the phone.
    */
   #atNotice: {
     choices: number;
@@ -131,6 +132,11 @@ export class AgentActivityController {
         this.#app.agentSessions?.getSnapshot().error !== undefined) &&
       this.#app.workspace.choices === this.#atNotice.choices
     );
+  }
+
+  /** Whether Retry is there for that notice now, so that keys may be on their way to it. */
+  get offersRetry(): boolean {
+    return this.awaitsRetry && this.#app.agentSessions?.getSnapshot().error !== undefined;
   }
 
   setNeedsInputOpen(open: boolean): void {

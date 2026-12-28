@@ -36,7 +36,7 @@ import {
   Wrench,
 } from "@/design/icons.tsx";
 import { SIDEBAR_ROW } from "@/features/sidebar/sidebar-style.ts";
-import { composing, focusFellBack, layerOpen, useFieldFocus } from "@/design/focus.ts";
+import { composing, focusFellBack, isTextField, layerOpen, useFieldFocus } from "@/design/focus.ts";
 import { AutoInputReport } from "@/features/terminal/AutoInputReport.tsx";
 import { PasteConfirmDialog } from "@/features/terminal/PasteConfirmDialog.tsx";
 import { ToastProvider, useToast } from "@/design/Toast.tsx";
@@ -399,7 +399,9 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
   // prompt and phone bar passes. What a terminal answers by itself raises none of these events.
   useEffect(() => {
     const note = () => shell.workspace.noteChoice();
-    // A press, a click or a scroll counts only on a pane, its input bar or a connection's question.
+    // A press, a click or a scroll counts on a pane, its input bar or a connection's question. A
+    // press or a click counts also in a text field, a row of a tree and an editor, which may be
+    // read-only: the next Enter there is not for the agent.
     // A press on the text of a question takes the keyboard out of its field before the click comes,
     // as when its fingerprint is copied.
     const own = "[data-pane-id], [data-pane-input], [data-connect-question]";
@@ -408,12 +410,22 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
     const noteOnPane = ({ target }: Event) => {
       if (within(target, own)) note();
     };
-    // Keys that lead to the list of agents and its Retry are for the notice that waits for it.
-    const toRetry = ({ key, target, ctrlKey, metaKey }: KeyboardEvent) => {
-      if (!shell.agentActivity.awaitsRetry || within(target, own)) return false;
-      if (ctrlKey || metaKey) return false;
-      return key === "Tab" || (PRESSES.has(key) && within(target, "[data-to-agents]"));
+    const keepsKeyboard = (target: EventTarget | null) =>
+      isTextField(target) || within(target, '[role="treeitem"], .cm-editor');
+    const noteClick = (event: Event) => {
+      if (keepsKeyboard(event.target)) note();
+      else noteOnPane(event);
     };
+    // A finger may be about to scroll, so its press does not count there, only its click.
+    const notePress = (event: PointerEvent) => {
+      if (event.pointerType === "touch") noteOnPane(event);
+      else noteClick(event);
+    };
+    // Keys that lead to the list of agents and its Retry are for the notice that waits for it.
+    // Once Retry was pressed they lead away from it.
+    const toRetry = ({ key, target }: KeyboardEvent) =>
+      shell.agentActivity.offersRetry &&
+      (key === "Tab" || (PRESSES.has(key) && within(target, "[data-to-agents]")));
     let pressed: { code: string; outside: boolean; toRetry: boolean } | undefined;
     const noteKey = (event: KeyboardEvent) => {
       const { code, key, repeat } = event;
@@ -434,14 +446,14 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
     const typed = ["beforeinput", "compositionstart", "paste", "drop"] as const;
     window.addEventListener("keydown", noteKey, true);
     for (const type of typed) window.addEventListener(type, note, true);
-    window.addEventListener("pointerdown", noteOnPane, true);
-    window.addEventListener("click", noteOnPane, true);
+    window.addEventListener("pointerdown", notePress, true);
+    window.addEventListener("click", noteClick, true);
     window.addEventListener("wheel", noteOnPane, { capture: true, passive: true });
     return () => {
       window.removeEventListener("keydown", noteKey, true);
       for (const type of typed) window.removeEventListener(type, note, true);
-      window.removeEventListener("pointerdown", noteOnPane, true);
-      window.removeEventListener("click", noteOnPane, true);
+      window.removeEventListener("pointerdown", notePress, true);
+      window.removeEventListener("click", noteClick, true);
       window.removeEventListener("wheel", noteOnPane, true);
     };
   }, [shell]);

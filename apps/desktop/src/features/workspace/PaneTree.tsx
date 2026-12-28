@@ -25,7 +25,7 @@ import { IconButton } from "@/design/Button.tsx";
 import { cx } from "@/design/cx.ts";
 import { BroadcastIcon, Close, Maximize, Restore } from "@/design/icons.tsx";
 import { type PaneAttention, mostUrgent } from "@/features/terminal/activity.ts";
-import { overlayHasFocus } from "@/design/focus.ts";
+import { isTextField, overlayHasFocus } from "@/design/focus.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
 import { TerminalView } from "@/features/terminal/TerminalView.tsx";
 
@@ -517,8 +517,10 @@ function TerminalPane({
   const takingFocus = useRef(false);
   useEffect(() => {
     if (!focused || pane.current?.contains(document.activeElement)) return;
-    // By itself a pane never takes the keyboard out of an open dialog, flyout or menu.
-    if (overlayHasFocus()) return;
+    // By itself a pane never takes the keyboard out of an open dialog, flyout or menu, nor out of
+    // a text field outside the panes. What opens a pane on purpose hands it the keyboard.
+    const active = document.activeElement;
+    if (overlayHasFocus() || (isTextField(active) && !active?.closest("[data-pane-id]"))) return;
     takingFocus.current = true;
     controller?.focus();
     takingFocus.current = false;
