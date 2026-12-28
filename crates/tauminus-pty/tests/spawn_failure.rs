@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! A program that does not start leaves its command line, which can hold a
-//! task and credentials, out of the error and the log (#1187). A test binary
+//! task and credentials, out of the error and the log (#1187), and the log
+//! names the environment it starts from without its values. A test binary
 //! of its own, since it takes the process's logger.
 
 use std::fmt::Write as _;
@@ -73,5 +74,13 @@ fn a_program_that_does_not_start_leaves_its_command_line_out() {
         for word in PLACEHOLDERS {
             assert!(!text.contains(word), "{text}");
         }
+    }
+    // The environment it starts from, which on Windows comes from the
+    // registry, is logged by name alone: a value can be a token. A failure
+    // names the variable and never prints its value.
+    for (name, value) in std::env::vars() {
+        let long = value.chars().count() >= 8 && !name.eq_ignore_ascii_case(&value);
+        let shown = long && logged.iter().any(|text| text.contains(&value));
+        assert!(!shown, "a log record holds the value of {name}");
     }
 }
