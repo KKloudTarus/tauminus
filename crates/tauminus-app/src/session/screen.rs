@@ -60,11 +60,16 @@ const TEXT_CHARS: usize = 2_000;
 fn words(row: &str) -> Option<String> {
     let mut text = String::new();
     let mut spaces = 0;
+    let mut decorated = false;
     for ch in row.chars() {
-        if ch.is_whitespace() || matches!(ch, '\u{2500}'..='\u{259f}' | '\u{2800}'..='\u{28ff}') {
-            spaces += 1;
+        let decoration = matches!(ch, '\u{2500}'..='\u{259f}' | '\u{2800}'..='\u{28ff}');
+        if decoration || ch.is_whitespace() {
+            // A run of decorations is one space.
+            spaces += usize::from(!(decoration && decorated));
+            decorated = decoration;
             continue;
         }
+        decorated = false;
         if !text.is_empty() {
             text.push_str(&"  "[..spaces.min(2)]);
         }
@@ -1511,6 +1516,18 @@ mod tests {
         ] {
             assert_eq!(rows(5, 2, &format!("{output}\x1b[0m"), asking), text);
             assert_eq!(rows(5, 2, output, asking), text, "{output:?}");
+        }
+    }
+
+    #[test]
+    fn a_run_of_decorations_is_one_space() {
+        for (output, text) in [
+            ("abc\u{2501}\u{2501}\u{2501}xyz", "abc xyz"),
+            ("abc\u{2801}\u{2802}\u{2804}xyz", "abc xyz"),
+            ("abc  xyz", "abc  xyz"),
+            ("abc \u{2500}\u{2500} xyz", "abc  xyz"),
+        ] {
+            assert_eq!(rows(40, 3, output, true), text, "{output:?}");
         }
     }
 }
