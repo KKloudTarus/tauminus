@@ -188,15 +188,15 @@ impl SqliteStateStore {
         let lock = lock(dir)?;
         files::check_regular(dir)?;
         let (mut record, mut earlier) = prepare_record(dir, now_secs, reset, expected)?;
-        if record
+        if let Some(current) = record
             .as_ref()
-            .is_some_and(|record| record.phase == Phase::Renaming)
+            .filter(|record| record.phase == Phase::Renaming)
         {
             // The source may have been restored while an earlier launch was
             // blocked. Recheck an existing phase-1 record before any move,
             // on normal startup as well as an explicit reset. A record just
             // created by this call still carries the user's fresh choice.
-            recheck_phase_one(dir, reset)?;
+            recheck_phase_one(dir, reset, current)?;
         }
         let mut fresh_made = false;
         let mut resumed = false;
@@ -584,7 +584,14 @@ fn needs_quarantine(dir: &Path, reset: bool, record_unusable: bool) -> Result<bo
 }
 
 /// A pending move cannot establish that the current source is still damaged.
-fn recheck_phase_one(dir: &Path, reset: bool) -> Result<(), StateError> {
+fn recheck_phase_one(dir: &Path, reset: bool, record: &Record) -> Result<(), StateError> {
+    if record.frozen
+        && let Err(error) = files::check_sources(dir, record)
+    {
+        // A fresh explicit choice can retarget the changed set. Ordinary
+        // startup must not diagnose it using another database's sidecars.
+        return if reset { Ok(()) } else { Err(error) };
+    }
     if !files::main_path(dir).exists() {
         return Ok(());
     }
@@ -643,6 +650,18 @@ fn recheck_choice(dir: &Path, expected: &StateError) -> Result<(), StateError> {
         Err(error @ (StateError::Quarantine(_) | StateError::TooLarge { .. })) => error,
         Err(error) => return Err(error),
         Ok(Some(record)) if record.phase != Phase::NoticePending => {
+            if record.phase == Phase::Renaming
+                && record.frozen
+                && let Err(current) = files::check_sources(dir, &record)
+            {
+                return if &current == expected {
+                    Ok(())
+                } else {
+                    Err(StateError::Unavailable(
+                        "the recovery condition changed; quit and restart Tauminus to review it before choosing Start empty again".into(),
+                    ))
+                };
+            }
             // Keep the journal of a partial reset, but a restored source
             // that now requires consent must match the displayed refusal.
             if !files::main_path(dir).exists() {

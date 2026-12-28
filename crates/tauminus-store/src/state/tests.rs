@@ -2227,6 +2227,66 @@ fn a_phase_two_restart_keeps_orphaned_sidecars_before_installing_a_database() {
 }
 
 #[test]
+fn an_old_newer_version_choice_cannot_pair_an_owned_wal_with_a_healthy_restoration() {
+    let dir = Dir::new("old-wal-healthy-restoration");
+    seeded(&dir);
+    let original = fs::read(dir.db()).unwrap();
+    let source = raw(&dir);
+    source
+        .execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA user_version=999;",
+        )
+        .unwrap();
+    let wal = fs::read(dir.0.join("state.db-wal")).unwrap();
+    let shm = fs::read(dir.0.join("state.db-shm")).unwrap();
+    drop(source);
+    fs::write(dir.db(), original).unwrap();
+    fs::write(dir.0.join("state.db-wal"), &wal).unwrap();
+    fs::write(dir.0.join("state.db-shm"), shm).unwrap();
+    let refusal = open_err(&dir);
+    assert!(matches!(
+        refusal,
+        StateError::NewerVersion { found: 999, .. }
+    ));
+    files::MOVE_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|from, to| {
+            if from.file_name().unwrap() == "state.db-wal" {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            fs::rename(from, to)
+        }));
+    });
+    let interrupted = SqliteStateStore::start_empty_after(&dir.0, NOW, &refusal);
+    files::MOVE_HOOK.with(|hook| *hook.borrow_mut() = None);
+    assert!(matches!(interrupted, Err(StateError::Unavailable(_))));
+    let restored = Dir::new("independently-healthy-light-workspace");
+    seeded(&restored);
+    raw(&restored)
+        .execute(
+            "INSERT OR REPLACE INTO device_settings (id, value) VALUES ('theme', 'light')",
+            [],
+        )
+        .unwrap();
+    drop(SqliteStateStore::open_at(&restored.0, NOW).unwrap());
+    let healthy = fs::read(restored.db()).unwrap();
+    fs::write(dir.db(), &healthy).unwrap();
+    let journal = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+    let names = dir.names();
+    let retried = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &refusal);
+    assert!(
+        retried.is_err(),
+        "an old choice must not move the healthy restoration"
+    );
+    assert_eq!(dir.names(), names);
+    assert_eq!(fs::read(dir.db()).unwrap(), healthy);
+    assert_eq!(fs::read(dir.0.join("state.db-wal")).unwrap(), wal);
+    assert_eq!(
+        fs::read(dir.0.join("state.db.quarantine")).unwrap(),
+        journal
+    );
+}
+
+#[test]
 fn a_healthy_phase_two_replacement_requires_reopening_instead_of_an_old_reset_choice() {
     let dir = Dir::new("phase-two-healthy-choice");
     seeded(&dir);

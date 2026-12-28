@@ -928,6 +928,12 @@ fn destination(dir: &Path, record: &Record, suffix: &str) -> PathBuf {
 /// is revalidated under the workspace lock.
 pub(super) fn check_pending(dir: &Path, record: &Record) -> Result<(), StateError> {
     check_destinations(dir, record)?;
+    check_sources(dir, record)
+}
+
+/// Establish source membership before SQLite can combine an active DB with
+/// a sidecar left behind by another database's interrupted move.
+pub(super) fn check_sources(dir: &Path, record: &Record) -> Result<(), StateError> {
     for suffix in SUFFIXES {
         let source = dir.join(format!("{DB}{suffix}"));
         if !lexists(&source) {
