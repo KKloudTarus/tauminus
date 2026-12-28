@@ -740,6 +740,41 @@ describe("a terminal that shows a session already running", () => {
     expect(sessions.session.shown).not.toHaveBeenCalled();
   });
 
+  it("keeps an unread recovery record while its exit is still on its way", async () => {
+    const sessions = lostSession(SIZE, true);
+    const controller = adopt(sessions, { renderer: "dom" });
+    controller.setUnseen(true);
+    await render(<TerminalView controller={controller} className="h-[300px] w-[600px]" />);
+    await vi.waitFor(() => expect(controller.sessionId).toBe(ID));
+    expect(controller.unreadRecovery).toBe(true);
+    controller.dispose({ preserveRecovery: true });
+    await controller.closed;
+    expect(sessions.session.close).not.toHaveBeenCalled();
+    expect(sessions.ended).toEqual([]);
+  });
+
+  it.each(["at the start", "while it is shown"])(
+    "confirms the warning of a session on a host that was lost %s",
+    async (lost) => {
+      const words = "This session was lost. Its program still runs (process 4711).";
+      const start = lost === "at the start";
+      const sessions = start ? lostSession(SIZE, false, words) : new LiveSession("older output");
+      const controller = adopt(sessions, {
+        renderer: "dom",
+        spec: { kind: "host", hostId: "web", label: "web", target: null },
+      });
+      await render(<TerminalView controller={controller} className="h-[300px] w-[600px]" />);
+      if (!start) {
+        await painted(controller);
+        await print(controller, sessions, `\r\n${words}\r\n`);
+        sessions.events.onExit(null, true, sessions.at, words);
+      }
+      await vi.waitFor(() => expect(controller.status.kind).toBe("cached"));
+      await vi.waitFor(() => expect(sessions.session.shown).toHaveBeenCalledTimes(1));
+      expect(screen(controller).join("\n")).toContain("4711");
+    },
+  );
+
   it("still closes an ordinary ended session when leaving its layout", async () => {
     const sessions = new LiveSession("finished");
     const begin = sessions.begin;

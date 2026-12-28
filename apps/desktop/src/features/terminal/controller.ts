@@ -4557,7 +4557,11 @@ export class TerminalController {
         (this.#status.kind === "exited" && this.#status.lost === true) ||
         (!this.#session && !this.#ended && this.#adopt !== undefined));
     this.#preserveRecovery = preserveRecovery;
-    const closingSession = this.#session ?? (preserveRecovery ? undefined : this.#ended);
+    // Its end may be on its way still: then the lost session is not in #ended yet.
+    const lost = preserveRecovery && this.#recoveryPending;
+    const closingSession = lost
+      ? undefined
+      : (this.#session ?? (preserveRecovery ? undefined : this.#ended));
     const closing = Promise.all([
       ...(closingSession ? [this.#closeSession(closingSession)] : []),
       ...(options?.preserveRecovery
@@ -5021,7 +5025,9 @@ export class TerminalController {
   /** Keep the screen and close terminal modes and pending work from the old stream. */
   #lost(): void {
     const what = this.#answered ? "session" : "connection";
-    this.terminal.write(`${plainModes(this.terminal)}\r\n\u001b[2m[${what} lost]\u001b[0m\r\n`);
+    // A warning says so itself, and is looked for at the end of the screen.
+    const mark = this.#recoveryPending ? "" : `\r\n\u001b[2m[${what} lost]\u001b[0m\r\n`;
+    this.terminal.write(`${plainModes(this.terminal)}${mark}`);
     this.#clearPasteQueue();
     this.#clipboardBlocked = undefined;
     this.#closeCompletion();
