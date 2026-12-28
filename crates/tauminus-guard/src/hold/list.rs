@@ -1478,12 +1478,12 @@ mod unix_tests {
             Socket,
         }
         type Starts = fn(u32) -> Option<u64>;
+        type Ends = Result<bool, io::ErrorKind>;
         // It was found with the start 100.
         let same: Starts = |_| Some(100);
         let another: Starts = |_| Some(200);
         let later: Starts = |n| Some(if n == 0 { 100 } else { 200 });
         let unknown: Starts = |_| None;
-        type Ends = Result<bool, io::ErrorKind>;
         let refused: Ends = Err(io::ErrorKind::InvalidData);
         let case = |starts: Starts, has: Has, ends: Ends, signals: &str| {
             let what = format!("{:?}, {has:?}", [starts(0), starts(1)]);
