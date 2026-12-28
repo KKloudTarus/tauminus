@@ -289,6 +289,8 @@ struct Shared {
 struct Book {
     agents: HashMap<SessionId, Entry>,
     waits: HashMap<u64, Waiting>,
+    /// Running plain terminals whose ID went out with a message.
+    senders: HashSet<SessionId>,
     /// Numbers nodes and waits in order.
     next: u64,
 }
@@ -498,10 +500,11 @@ impl Book {
     }
 
     /// Every id `caller` can see: kept agents (with their tokens) and plain
-    /// terminals that opened one, plus `caller` itself when it is a plain
-    /// terminal.
+    /// terminals that opened one or sent a message, plus `caller` itself when
+    /// it is a plain terminal.
     fn visible_ids(&self, caller: Option<SessionId>) -> Vec<(String, Option<LaunchToken>)> {
         let mut shells = self.shells();
+        shells.extend(&self.senders);
         if let Some(caller) = caller
             && !self.agents.contains_key(&caller)
         {
@@ -856,10 +859,16 @@ impl AgentCalls {
     pub async fn send(&self, caller: SessionId, id: &str, text: &str) -> Result<Sent, CallError> {
         self.caller(caller)?;
         let (token, text) = {
-            let book = self.lock();
+            let mut book = self.lock();
+            // Under the lock, so that an ended terminal is never kept.
+            self.caller(caller)?;
             let token = book.target(id, caller)?.ok_or_else(|| {
                 CallError::CannotReceive("A plain terminal cannot receive messages.".into())
             })?;
+            // The message carries the sender's ID, which a reply names.
+            if !book.agents.contains_key(&caller) {
+                book.senders.insert(caller);
+            }
             (token, marked(&book.name(caller, Some(caller)), text))
         };
         self.post(&token, text).await
@@ -1049,6 +1058,7 @@ impl AgentCalls {
     pub fn session_ended(&self, session: SessionId, code: Option<u32>, output: Option<String>) {
         let (debt, held) = {
             let mut book = self.lock();
+            book.senders.remove(&session);
             let over = self.exited(&mut book, session, code, output);
             self.prune(&mut book, Some(session));
             over

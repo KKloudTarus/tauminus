@@ -2630,3 +2630,20 @@ async fn a_wait_for_an_agent_that_did_not_start_ends_at_once_with_the_failure() 
     assert_eq!(world.ids(shell).await, Vec::<String>::new());
     assert_eq!(world.links().await, []);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_to_a_shell_that_only_sent_says_it_cannot_receive() {
+    let world = world();
+    let root = world.root(0).await;
+    let shell = world.shell();
+    let sent = world.calls.send(shell, "e0e0e0e0", "hi").await;
+    assert_eq!(sent, Ok(Sent::Delivered));
+    let reply = world.calls.send(root, "a0000000", "hello").await;
+    assert_eq!(reply.unwrap_err().code(), "cannot_receive");
+    // It is no agent, and once it is over its ID is nobody's.
+    assert_eq!(world.ids(root).await, ["e0e0e0e0"]);
+    lock(&world.terminals.live).remove(&shell);
+    world.calls.session_ended(shell, Some(0), None);
+    let reply = world.calls.send(root, "a0000000", "hello").await;
+    assert_eq!(reply.unwrap_err().code(), "not_found");
+}
