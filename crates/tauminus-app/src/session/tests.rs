@@ -5095,7 +5095,10 @@ impl OutputTap for PictureTap {
         let part = match paint {
             Repaint::Start { .. } => "start".to_owned(),
             Repaint::Rows(_) => "rows".to_owned(),
-            Repaint::Bytes(bytes) => format!("bytes {}", bytes.len()),
+            Repaint::Bytes(bytes) if bytes.windows(6).any(|part| part == b"Allow?") => {
+                "bytes Allow?".to_owned()
+            }
+            Repaint::Bytes(_) => "bytes".to_owned(),
             Repaint::End { same } => format!("end {same}"),
         };
         lock(&self.heard).push(part);
@@ -5123,13 +5126,77 @@ async fn a_tap_hears_a_picture_before_the_report_it_brought() {
     paint(&events, BLOCKED_PICTURE).await;
     assert_eq!(
         *lock(&tap.heard),
-        [
-            "start".to_owned(),
-            format!("bytes {}", BLOCKED_PICTURE.len()),
-            "end false".to_owned(),
-            "reported 1".to_owned(),
-        ]
+        ["start", "bytes", "end false", "reported 1"]
     );
+}
+
+/// A permission prompt a restore painted, with its report.
+const PROMPT_PICTURE: &[u8] = b"Allow?\x1b]7501;state=blocked:app=codex\x1b\\";
+
+/// An agent's tap hears the whole screen before the reports it holds,
+/// whether it came before a restore's picture, during it, or after it.
+#[tokio::test(start_paused = true)]
+async fn a_tap_hears_the_whole_screen_whenever_it_comes() {
+    let heard = |heard: &[&str]| {
+        heard
+            .iter()
+            .map(|&part| part.to_owned())
+            .collect::<Vec<_>>()
+    };
+    for when in ["before", "during", "after"] {
+        let manager = SessionManager::new(config());
+        let (id, events, _) = kept_agent(&manager);
+        let tap = Arc::new(PictureTap::default());
+        *lock(&tap.status) = Some(manager.status(id).unwrap());
+        let set = || {
+            manager
+                .set_tap(id, TapKind::Agent, Some(tap.clone()))
+                .unwrap();
+        };
+        if when == "before" {
+            set();
+            settle().await;
+        }
+        let (first, rest) = PROMPT_PICTURE.split_at(2);
+        send(
+            &events,
+            TerminalEvent::Repaint(Repaint::Start { fresh: true }),
+        )
+        .await;
+        send(
+            &events,
+            TerminalEvent::Repaint(Repaint::Bytes(first.to_vec())),
+        )
+        .await;
+        settle().await;
+        if when == "during" {
+            set();
+            settle().await;
+        }
+        send(
+            &events,
+            TerminalEvent::Repaint(Repaint::Bytes(rest.to_vec())),
+        )
+        .await;
+        send(
+            &events,
+            TerminalEvent::Repaint(Repaint::End { same: false }),
+        )
+        .await;
+        settle().await;
+        if when == "after" {
+            set();
+            settle().await;
+        }
+        let expected = match when {
+            // Nothing was on the screen yet: only the picture.
+            "before" => heard(&["start", "bytes", "bytes", "end false", "reported 1"]),
+            // The rest of the picture, which it cannot read without the start.
+            "during" => heard(&["bytes", "start", "bytes Allow?", "end false", "reported 1"]),
+            _ => heard(&["start", "bytes Allow?", "end false", "reported 1"]),
+        };
+        assert_eq!(*lock(&tap.heard), expected, "{when}");
+    }
 }
 
 /// The picture and the tap in either order: the report is heard once.

@@ -939,6 +939,7 @@ impl SessionManager {
             closing: false,
             transfer,
             awaiting_tap: agent && !kept,
+            agent_unpainted: false,
         };
         let close = Close {
             registry: Arc::clone(&self.sessions),
@@ -1761,6 +1762,9 @@ struct Pump {
     /// An agent's session holds its output until its screen model's tap is
     /// in, or [`AGENT_TAP_WAIT`] passed, or the session closed.
     awaiting_tap: bool,
+    /// The agent's tap came while a picture was being painted, so it heard
+    /// only part of it: it gets the whole screen at the picture's end.
+    agent_unpainted: bool,
 }
 
 enum Step {
@@ -1821,6 +1825,12 @@ impl Pump {
                 }
                 () = self.control.agent_tap_set.notified() => {
                     self.awaiting_tap = false;
+                    if lock(&self.control.screen).painting() {
+                        self.agent_unpainted = true;
+                    } else {
+                        self.agent_unpainted = false;
+                        self.show_agent_the_screen();
+                    }
                     self.report_pending();
                     Step::Continue
                 }
@@ -2100,8 +2110,13 @@ impl Pump {
                     observed.reported();
                 }
                 // The picture's end first: a screen model reads the picture
-                // before the reports it brought count.
-                for tap in taps.into_iter().flatten() {
+                // before the reports it brought count. An agent's tap that
+                // came during the picture missed its start, and hears the
+                // whole screen once it is painted.
+                let unpainted = std::mem::take(&mut self.agent_unpainted);
+                let [recording, agent, outputs] = taps;
+                let agent = agent.filter(|_| !unpainted);
+                for tap in [recording, agent, outputs].into_iter().flatten() {
                     tap.repaint(&Repaint::End { same });
                     if notified {
                         tap.reported();
@@ -2110,8 +2125,38 @@ impl Pump {
                 self.drop_gone_view();
                 let watched = self.view.is_some();
                 let snapshot = lock(&self.control.screen).end_repaint(same, watched);
+                if unpainted {
+                    self.show_agent_the_screen();
+                    self.report_pending();
+                }
                 // Without a view the next one asks for the picture itself.
                 let _ = self.show_checkpoint(snapshot);
+            }
+        }
+    }
+
+    /// An agent's tap that was just set hears the whole screen as a
+    /// picture, which carries the changes the records hold, so it reads a
+    /// prompt the screen shows before any report and whether or not a
+    /// restore painted the screen before it came. A screen the session
+    /// cannot give is lost to it. A session that has shown nothing yet has
+    /// nothing to give: its tap reads its first output as it comes.
+    fn show_agent_the_screen(&self) {
+        let blank = self.control.received.load(Ordering::Relaxed) == 0
+            && lock(&self.control.recent).redrawn.is_none();
+        let Some(agent) = lock(&self.control.tap.0).agent.clone().filter(|_| !blank) else {
+            return;
+        };
+        let snapshot = lock(&self.control.screen).snapshot();
+        match snapshot {
+            Ok(snapshot) => {
+                agent.repaint(&Repaint::Start { fresh: true });
+                agent.repaint(&Repaint::Bytes(snapshot.contents.into_bytes()));
+                agent.repaint(&Repaint::End { same: false });
+            }
+            Err(error) => {
+                warn!(id = %self.id, %error, "the agent's tap cannot be given the screen");
+                agent.missed();
             }
         }
     }

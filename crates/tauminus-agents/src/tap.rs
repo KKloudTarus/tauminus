@@ -140,6 +140,7 @@ impl AgentScreens {
             inlet: Mutex::new(Inlet {
                 queue: Some(queue),
                 lost: false,
+                picture_dropped: false,
                 size,
                 owed: Vec::new(),
                 picture: None,
@@ -208,8 +209,12 @@ struct Inlet {
     /// Status changes no queued message carries yet.
     owed: Vec<(usize, StatusChange)>,
     /// The picture being painted, from its start; `None` past
-    /// [`QUEUE_BYTES`], which counts as lost output.
+    /// [`QUEUE_BYTES`].
     picture: Option<Vec<u8>>,
+    /// The picture being painted outgrew [`QUEUE_BYTES`]. Its end decides:
+    /// one that shows something new is lost output, one that shows what the
+    /// pane has is nothing.
+    picture_dropped: bool,
 }
 
 /// Keeps `changes` for later, behind what `owed` holds. As the records do
@@ -299,6 +304,14 @@ impl Drop for PaneTap {
 }
 
 impl PaneTap {
+    /// Marks output lost, with the changes the records hold, and wakes the
+    /// worker, which sends the gap once it has read what is queued before.
+    fn lose(&self, inlet: &mut Inlet) {
+        inlet.lost = true;
+        owe(&mut inlet.owed, unplaced(self.status.records().drain()));
+        self.shared.wake.notify_one();
+    }
+
     /// Queues the message `make` builds, of `bytes` output bytes, carrying
     /// the gap when one is owed, or marks the loss. `make` runs only once
     /// the message has a slot and fits the byte budget, so output that is
@@ -318,9 +331,7 @@ impl PaneTap {
             queue.try_reserve().ok()
         };
         let Some(slot) = slot else {
-            inlet.lost = true;
-            owe(&mut inlet.owed, unplaced(self.status.records().drain()));
-            shared.wake.notify_one();
+            self.lose(inlet);
             return;
         };
         shared.queued.fetch_add(bytes, Ordering::Relaxed);
@@ -355,13 +366,18 @@ impl OutputTap for PaneTap {
     }
 
     /// A picture the screen model takes whole at its end, with the reports
-    /// the records took from it. One that shows nothing new is left out.
+    /// the records took from it. One that shows nothing new is left out,
+    /// whatever its size. One past [`QUEUE_BYTES`] that shows something new
+    /// is lost output at its end, and the worker hears of it then, before
+    /// any more output comes.
     fn repaint(&self, paint: &Repaint) {
         let picture = {
-            let mut inlet = lock(&self.shared.inlet);
+            let mut guard = lock(&self.shared.inlet);
+            let inlet = &mut *guard;
             match paint {
                 Repaint::Start { .. } => {
                     inlet.picture = Some(Vec::new());
+                    inlet.picture_dropped = false;
                     return;
                 }
                 Repaint::Rows(_) => return,
@@ -374,18 +390,38 @@ impl OutputTap for PaneTap {
                         Some(picture) if whole => picture.extend_from_slice(bytes),
                         Some(_) => {
                             inlet.picture = None;
-                            inlet.lost = true;
+                            inlet.picture_dropped = true;
                         }
                         None => {}
                     }
                     return;
                 }
-                Repaint::End { same } => inlet.picture.take().filter(|_| !same),
+                Repaint::End { same } => {
+                    let picture = inlet.picture.take();
+                    let dropped = std::mem::take(&mut inlet.picture_dropped);
+                    if *same {
+                        return;
+                    }
+                    if dropped {
+                        self.lose(inlet);
+                        return;
+                    }
+                    picture
+                }
             }
         };
         if let Some(picture) = picture {
             self.offer(picture.len(), || Message::Picture(picture));
         }
+    }
+
+    /// What the screen shows is unknown: lost output, as at once.
+    fn missed(&self) {
+        let mut guard = lock(&self.shared.inlet);
+        let inlet = &mut *guard;
+        inlet.picture = None;
+        inlet.picture_dropped = false;
+        self.lose(inlet);
     }
 
     /// The changes wait for the queue to empty, behind what was printed

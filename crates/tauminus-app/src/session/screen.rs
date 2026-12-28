@@ -339,6 +339,11 @@ impl ScreenHistory {
         })
     }
 
+    /// A picture started and has not ended.
+    pub(super) const fn painting(&self) -> bool {
+        self.painting.is_some()
+    }
+
     /// What follows paints what was there before.
     pub(super) fn start_repaint(&mut self, fresh: bool) {
         self.above = None;

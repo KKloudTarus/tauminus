@@ -2114,6 +2114,10 @@ pub trait OutputTap: Send + Sync + 'static {
     /// reports and before [`Self::reported`] says so. Called by the pump. It
     /// must never wait.
     fn repaint(&self, _paint: &Repaint) {}
+    /// The tap could not be given the screen it came to: what the screen
+    /// shows is unknown, as after lost output. Called by the pump. It must
+    /// never wait.
+    fn missed(&self) {}
     /// The session ended, or the tap was taken off.
     fn end(&self);
 }

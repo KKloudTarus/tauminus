@@ -124,6 +124,14 @@ impl OutputTap for Session {
         self.tap.resize(size);
     }
 
+    fn repaint(&self, paint: &tauminus_app::ports::Repaint) {
+        self.tap.repaint(paint);
+    }
+
+    fn missed(&self) {
+        self.tap.missed();
+    }
+
     fn end(&self) {
         self.ended.store(true, Ordering::Relaxed);
         self.tap.end();
@@ -939,6 +947,66 @@ async fn a_restored_prompt_is_read_before_the_reports_it_came_with() {
         assert_eq!(sources, [true, false], "the screen first");
         assert_eq!(state.activity(), Activity::NeedsInput);
         assert_eq!(check_user_send(&state), Err(Refusal::NeedsInput));
+    }
+}
+
+/// A restored picture past the queue that shows something new is lost at
+/// its end, before any more output: sending is refused at once. One that
+/// shows what the pane has is nothing, and no gap follows it.
+#[tokio::test(start_paused = true)]
+async fn a_picture_past_the_queue_is_decided_at_its_end() {
+    use tauminus_app::ports::Repaint;
+    use tauminus_domain::agent_gate::{Refusal, check_user_send};
+    use tauminus_domain::agent_status::{AgentState, HostTime, Source};
+
+    for same in [false, true] {
+        let screens = AgentScreens::new(RuleBook::built_in(), Handle::current());
+        let (signals, mut receiver) = mpsc::channel(256);
+        let size = TerminalSize::new(100, 36).unwrap();
+        let tap = session(&screens, &HostRef::Local, "claude-code", size, signals);
+        settle().await;
+        tap.output(b"\x1b]7501;app=claude-code:state=working\x07");
+        settle().await;
+        let mut state = AgentState::launched(HostTime(0));
+        let mut apply = |receiver: &mut mpsc::Receiver<PaneSignal>, gaps: &mut usize| {
+            while let Ok(signal) = receiver.try_recv() {
+                state = match signal {
+                    PaneSignal::Evidence { evidence, .. }
+                    | PaneSignal::Question { evidence, .. }
+                    | PaneSignal::StillWorking(evidence) => state.apply(evidence),
+                    PaneSignal::Gap => {
+                        *gaps += 1;
+                        state.mark_gap(Source::Screen)
+                    }
+                    PaneSignal::ReportsLost => state.mark_gap(Source::Osc7501),
+                    PaneSignal::Redrawn => state.screen_redrawn(),
+                };
+            }
+            state.clone()
+        };
+        let mut gaps = 0;
+        let before = apply(&mut receiver, &mut gaps);
+        assert_eq!(check_user_send(&before), Ok(()));
+        // A picture of a plain screen, in pieces, past the queue's bytes.
+        tap.repaint(&Repaint::Start { fresh: true });
+        let piece = vec![b'x'; 64 * 1024];
+        for _ in 0..(QUEUE_BYTES / piece.len() + 2) {
+            tap.repaint(&Repaint::Bytes(piece.clone()));
+        }
+        tap.repaint(&Repaint::End { same });
+        settle().await;
+        let after = apply(&mut receiver, &mut gaps);
+        if same {
+            assert_eq!(gaps, 0);
+            // More output is read as it comes, with no gap before it.
+            tap.output(b" ");
+            settle().await;
+            apply(&mut receiver, &mut gaps);
+            assert_eq!(gaps, 0);
+        } else {
+            assert_eq!(gaps, 1, "the loss is heard before any more output");
+            assert_eq!(check_user_send(&after), Err(Refusal::Stale));
+        }
     }
 }
 
