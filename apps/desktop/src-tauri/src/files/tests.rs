@@ -115,6 +115,7 @@ fn a_local_file_copies_between_paths_returned_by_native_listings() {
         let grants = app.state::<TransferGrants>();
         let plan = grants.selected_plan(&path, &into);
         let id = transfer_sftp_file(
+            app.handle().clone(),
             app.state(),
             app.state(),
             app.state(),
@@ -666,6 +667,7 @@ fn a_nonempty_readonly_folder_finishes_after_its_child_retries() {
         };
         allow(0o500);
         let file = transfer_sftp_file(
+            app.handle().clone(),
             app.state(),
             app.state(),
             app.state(),
