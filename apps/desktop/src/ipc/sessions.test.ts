@@ -435,7 +435,7 @@ describe("opening a saved host", () => {
     expect(commands.hostConnect).not.toHaveBeenCalled();
   });
 
-  it("cancels an in-flight dial and closes a shell when success beats the cancellation", async () => {
+  it("cancels an in-flight dial and returns a committed shell for its owner to close", async () => {
     const reply = deferred<Reply<string>>();
     commands.hostOpenBegin.mockResolvedValueOnce(ok(11));
     commands.hostConnect.mockReturnValueOnce(reply.promise);
@@ -445,8 +445,11 @@ describe("opening a saved host", () => {
     expect(commands.hostOpenCancel).toHaveBeenCalledWith(11);
     reply.resolve(ok("45"));
 
-    await expect(opened).rejects.toMatchObject({ code: "cancelled" });
-    expect(commands.sessionClose).toHaveBeenCalledWith("45");
+    const session = await opened;
+    expect(session.id).toBe("45");
+    expect(commands.sessionClose).not.toHaveBeenCalled();
+    await session.close();
+    expect(commands.sessionClose).toHaveBeenCalledWith("45", null);
   });
 
   it("stops listening for cancellation after handing over a session", async () => {
@@ -457,6 +460,28 @@ describe("opening a saved host", () => {
     abort.abort();
     expect(commands.hostOpenCancel).not.toHaveBeenCalled();
     expect(commands.sessionClose).not.toHaveBeenCalled();
+  });
+
+  it("hands a late cancelled host handle to checked cleanup so a typed refusal can be retried", async () => {
+    const reply = deferred<Reply<string>>();
+    commands.hostOpenBegin.mockResolvedValueOnce(ok(13));
+    commands.hostConnect.mockReturnValueOnce(reply.promise);
+    commands.sessionClose
+      .mockResolvedValueOnce({
+        status: "error",
+        error: { code: "unavailable", message: "the host kept the warning" },
+      })
+      .mockResolvedValueOnce(ok(null));
+    const { abort, opened } = savedOpen(SAVED);
+    await vi.waitFor(() => expect(commands.hostConnect).toHaveBeenCalledOnce());
+    abort.abort();
+    reply.resolve(ok("late-host"));
+    const session = await opened;
+    expect(session.id).toBe("late-host");
+    expect(commands.sessionClose).not.toHaveBeenCalled();
+    await expect(session.close()).rejects.toMatchObject({ code: "unavailable" });
+    await session.close();
+    expect(commands.sessionClose).toHaveBeenCalledTimes(2);
   });
 
   it("passes the full output byte count through the exit channel", async () => {

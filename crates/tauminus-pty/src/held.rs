@@ -805,8 +805,11 @@ impl HolderDial for SocketDial {
                 .map_err(|error| error.to_string())??;
             let found = all.into_iter().find(|one| one.id == session);
             match found.map(|one| one.state) {
-                Some(KeptState::Orphaned { pid }) => Ok(pid),
-                Some(_) => Ok(None),
+                Some(KeptState::Orphaned { pid: Some(pid) }) => Ok(Some(pid)),
+                Some(KeptState::Ended { .. } | KeptState::Lost { restarted: true }) => Ok(None),
+                Some(_) => {
+                    Err("The helper cannot confirm whether the previous program ended".into())
+                }
                 None if complete => Ok(None),
                 None => Err(
                     "The holder list is incomplete; the previous program warning is kept".into(),
@@ -918,6 +921,30 @@ mod tests {
                 dial.orphan().await.is_err(),
                 "{earlier} earlier rows: an incomplete list cannot establish that PID 4711 is gone"
             );
+            for state in ["lost", "orphaned", "unreachable", "running"] {
+                std::fs::write(
+                    &listing,
+                    format!("{{\"id\":\"{id}\",\"state\":\"{state}\",\"restarted\":false}}\n"),
+                )
+                .unwrap();
+                assert!(
+                    dial.orphan().await.is_err(),
+                    "{state} without evidence of an exit is inconclusive"
+                );
+            }
+            for row in [
+                format!(
+                    "{{\"id\":\"{id}\",\"state\":\"ended\",\"record\":{{\"exit\":{{\"code\":0}}}}}}\n"
+                ),
+                format!("{{\"id\":\"{id}\",\"state\":\"lost\",\"restarted\":true}}\n"),
+            ] {
+                std::fs::write(&listing, row).unwrap();
+                assert_eq!(
+                    dial.orphan().await.unwrap(),
+                    None,
+                    "a confirmed exit or reboot is conclusive"
+                );
+            }
             std::fs::write(&listing, "").unwrap();
             assert_eq!(
                 dial.orphan().await.unwrap(),

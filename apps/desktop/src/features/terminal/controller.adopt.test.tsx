@@ -368,6 +368,55 @@ describe("a terminal that shows a session already running", () => {
     expect(sessions.ended).toEqual([]);
   });
 
+  it("offers each refused cleanup again when a lost host open returns after Close tab", async () => {
+    const sessions = new LiveSession(RECOVERY_WARNING);
+    const remaining = new Set(["late-host", "another-session"]);
+    let refusals = 2;
+    sessions.session.close.mockImplementation(async () => {
+      if (refusals-- > 0)
+        throw new SessionCommandError({
+          code: "unavailable",
+          message: "the host kept the warning",
+        });
+      remaining.delete("late-host");
+    });
+    let finish = () => {};
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    let started = false;
+    sessions.open = async (_spec, _size, events) => {
+      events.onScreenSnapshot?.(SIZE, RECOVERY_WARNING, [], 0);
+      events.onExit(null, true, 0, RECOVERY_WARNING);
+      started = true;
+      await pending;
+      return { ...sessions.session, id: "late-host" };
+    };
+    let retry: (() => Promise<void>) | undefined;
+    const closeFailed = vi.fn<(again: () => Promise<void>) => void>((again) => {
+      retry = again;
+    });
+    const controller = new TerminalController(sessions, {
+      renderer: "dom",
+      spec: { kind: "host", hostId: "web", label: "web", target: null },
+      closeFailed,
+    });
+    controllers.push(controller);
+    await render(<TerminalView controller={controller} className="h-[300px] w-[600px]" />);
+    await vi.waitFor(() => expect(started).toBe(true));
+    controller.dispose();
+    finish();
+    await controller.closed;
+    expect(closeFailed).toHaveBeenCalledTimes(1);
+    expect(remaining.has("late-host")).toBe(true);
+    await retry!();
+    expect(closeFailed).toHaveBeenCalledTimes(2);
+    await retry!();
+    expect(sessions.session.close).toHaveBeenCalledTimes(3);
+    expect(remaining).toEqual(new Set(["another-session"]));
+    expect(sessions.session.shown).not.toHaveBeenCalled();
+  });
+
   it.each(["dom", "webgl"] as const)(
     "keeps the entire recovery checkpoint through a narrow five-column resize (%s)",
     async (renderer) => {
@@ -488,6 +537,35 @@ describe("a terminal that shows a session already running", () => {
       } finally {
         cover.remove();
       }
+    },
+  );
+
+  it.each([
+    { renderer: "dom", host: false },
+    { renderer: "webgl", host: false },
+    { renderer: "dom", host: true },
+    { renderer: "webgl", host: true },
+  ] as const)(
+    "exposes the generated surviving-program warning in the accessible status with $renderer, host $host",
+    async ({ renderer, host }) => {
+      const sessions = new LiveSession("private-terminal-output");
+      const controller = adopt(sessions, {
+        renderer,
+        ...(host
+          ? { spec: { kind: "host", hostId: "web", label: "web", target: null } as const }
+          : {}),
+      });
+      const view = await render(
+        <TerminalView controller={controller} className="h-[300px] w-[600px]" />,
+      );
+      await painted(controller);
+      await expect.poll(() => controller.rendererKind).toBe(renderer);
+      await print(controller, sessions, `\r\n${RECOVERY_WARNING}\r\n`);
+      sessions.events.onExit(null, true, sessions.at, RECOVERY_WARNING);
+      await vi.waitFor(() => expect(sessions.session.shown).toHaveBeenCalledTimes(1));
+      const status = view.getByRole("status").filter({ hasText: RECOVERY_WARNING });
+      await expect.element(status).toBeInTheDocument();
+      expect(status.element().textContent).not.toContain("private-terminal-output");
     },
   );
 

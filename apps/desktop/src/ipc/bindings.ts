@@ -125,7 +125,7 @@ export const commands = {
 	 *  session's first view is 1; `session_attach` numbers the later ones.
 	 */
 	sessionAcknowledge: (id: SessionHandle, view: number, bytes: number) => typedError<null, CommandError>(__TAURI_INVOKE("session_acknowledge", { id, view, bytes })),
-	sessionClose: (id: SessionHandle) => typedError<null, CommandError>(__TAURI_INVOKE("session_close", { id })),
+	sessionClose: (id: SessionHandle, preserveRecovery: boolean | null) => typedError<null, CommandError>(__TAURI_INVOKE("session_close", { id, preserveRecovery })),
 	/**  Whether a local shell has foreground work and which known agent, if any, to mark. */
 	sessionForeground: (id: SessionHandle) => typedError<ForegroundView, CommandError>(__TAURI_INVOKE("session_foreground", { id })),
 	/**  Answers a prompt. Returns false when the prompt is no longer waiting. */

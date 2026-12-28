@@ -1027,6 +1027,10 @@ impl HolderDial for Kept {
         self.dial.orphan()
     }
 
+    fn known_orphan(&self) -> Result<Option<u32>, String> {
+        self.dial.known_orphan()
+    }
+
     fn over(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             if let Some(shells) = self.shells() {

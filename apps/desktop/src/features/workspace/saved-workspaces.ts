@@ -386,7 +386,7 @@ export class SavedWorkspaces {
     let result: OpenedSaved;
     let closed: Promise<void> | undefined;
     try {
-      closed = this.#closeUnusedLaunchTab(held.launched);
+      closed = this.#closeUnusedLaunchTab(held.launched, live);
       // Sessions no tab has were shown when this page came, or come below.
       result = this.#openSaved(loaded, undefined, live, false);
       void this.#app.terminalTools.resumeRecordings();
@@ -441,14 +441,23 @@ export class SavedWorkspaces {
    * pane that was used, stays open. Returns what settles once its session is
    * closed. O(P) for P panes of that tab.
    */
-  #closeUnusedLaunchTab(tabId: string | undefined): Promise<void> | undefined {
+  #closeUnusedLaunchTab(tabId: string | undefined, live: LiveSessions): Promise<void> | undefined {
     const tab = this.#app.workspace.getSnapshot().tabs.find((t) => t.id === tabId);
     if (!tab || tab.root.kind !== "pane") return undefined;
     const terminal = this.#app.workspace.terminal(tab.root.id);
     if (terminal?.used !== false || terminal.spec.kind !== "local") return undefined;
+    if (terminal.creating) {
+      return terminal
+        .waitForOpenOrPrompt()
+        .then(() => (terminal.creating ? undefined : this.#closeUnusedLaunchTab(tabId, live)));
+    }
     // Automatic replacement of the launch tab is not a dismissal of a lost
     // program's warning. Keep that pane accessible until display or explicit close.
-    if (terminal.unreadRecovery || (terminal.status.kind === "exited" && terminal.status.lost))
+    if (
+      terminal.unreadRecovery ||
+      (terminal.status.kind === "exited" && terminal.status.lost) ||
+      live.hasUnreadLoss(terminal.keptSession)
+    )
       return undefined;
     this.#app.workspace.closeTab(tab.id, { preserveRecovery: true });
     return terminal.closed;

@@ -1537,6 +1537,17 @@ fn a_warning_of_a_host_nobody_saw_is_there_at_each_start() {
 /// A list that leaves sessions out does not say that a program ended.
 #[test]
 fn a_partial_list_of_a_host_leaves_its_warning() {
+    an_inconclusive_host_list_keeps_its_warning(r#"{"more":true}"#);
+}
+
+#[test]
+fn an_unreadable_record_on_a_host_keeps_its_known_program_warning() {
+    an_inconclusive_host_list_keeps_its_warning(
+        r#"{"id":"00000000000000000000000000000001","state":"lost","restarted":false}"#,
+    );
+}
+
+fn an_inconclusive_host_list_keeps_its_warning(followup: &str) {
     let Some(host) = Host::start(&[]) else { return };
     runtime().block_on(async {
         let run = host.run();
@@ -1548,11 +1559,11 @@ fn a_partial_list_of_a_host_leaves_its_warning() {
         })
         .await;
 
-        // The first list names the program, and each one after it is cut off.
+        // Discovery names the program; both later checks are inconclusive.
         let partial = host.home.join("partial");
         let script = format!(
             "#!/bin/sh\nif [ \"$1\" = hold-list ]; then\n  \
-             if [ -e {seen} ]; then echo '{{\"more\":true}}'; exit 0; fi\n  \
+             if [ -e {seen} ]; then echo '{followup}'; exit 0; fi\n  \
              : > {seen}\nfi\nexec {helper} \"$@\"\n",
             seen = host.home.join("seen").display(),
             helper = host.helper.display(),
@@ -1562,6 +1573,22 @@ fn a_partial_list_of_a_host_leaves_its_warning() {
         let run = host.run_with(partial.to_str().unwrap());
         let sessions = all_lost(&run, 1).await;
         assert!(host.home.join("seen").exists());
+        let first_page = Page::default();
+        sessions.attach_view(id, first_page.clone()).await.unwrap();
+        let first_words = first_page
+            .0
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .contents
+            .clone();
+        assert!(
+            first_words.contains(&program.0.to_string()),
+            "{first_words}"
+        );
+        assert_eq!(run.files.load().unwrap().len(), 1);
+        assert_ne!(host.sessions(), "");
         // What would clear it comes after the loss is told.
         tokio::time::sleep(Duration::from_secs(1)).await;
         drop((sessions, run));
@@ -1579,6 +1606,15 @@ fn a_partial_list_of_a_host_leaves_its_warning() {
 /// A warning that could not be removed on its host is not told as read.
 #[test]
 fn a_warning_stays_until_its_host_lets_go_of_it() {
+    warning_stays_until_removal(false);
+}
+
+#[test]
+fn a_legacy_helpers_false_success_keeps_both_copies_of_the_warning() {
+    warning_stays_until_removal(true);
+}
+
+fn warning_stays_until_removal(false_success: bool) {
     let Some(host) = Host::start(&[]) else { return };
     runtime().block_on(async {
         let run = host.run();
@@ -1593,10 +1629,11 @@ fn a_warning_stays_until_its_host_lets_go_of_it() {
         let refusing = host.home.join("refusing");
         let refuse = host.home.join("refuse");
         let script = format!(
-            "#!/bin/sh\nif [ \"$1\" = hold-forget ] && [ -e {refuse} ]; then exit 1; fi\n\
+            "#!/bin/sh\nif [ \"$1\" = hold-forget ] && [ -e {refuse} ]; then exit {code}; fi\n\
              exec {helper} \"$@\"\n",
             refuse = refuse.display(),
             helper = host.helper.display(),
+            code = u8::from(!false_success),
         );
         std::fs::write(&refusing, script).unwrap();
         std::fs::set_permissions(&refusing, std::fs::Permissions::from_mode(0o755)).unwrap();

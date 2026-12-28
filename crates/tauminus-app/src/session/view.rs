@@ -218,6 +218,18 @@ impl EndedSessions {
         }
     }
 
+    /// An automatic close found this session, but cannot dismiss its warning.
+    pub(super) fn close_preserving_recovery(&mut self, id: SessionId) -> bool {
+        if self
+            .kept
+            .get(&id)
+            .is_some_and(|ended| ended.record.is_some())
+        {
+            return true;
+        }
+        self.forget(id)
+    }
+
     /// Gives `view` the last screen of `id` and how it ended. A page that
     /// went may have asked before it did. Its channel need not fail, and it
     /// must not count as having seen the end.

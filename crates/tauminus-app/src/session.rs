@@ -1222,22 +1222,59 @@ impl SessionManager {
     /// # Errors
     /// [`SessionError::NotFound`] when no such session is open.
     pub async fn close_and_wait(&self, id: SessionId) -> Result<(), SessionError> {
+        self.close_with_recovery(id, false).await
+    }
+
+    /// Closes an automatically replaced terminal without dismissing an unread
+    /// recovery record, including one transferred while its pump finishes.
+    ///
+    /// # Errors
+    /// [`SessionError::NotFound`] when no such session is open.
+    pub async fn close_preserving_recovery(&self, id: SessionId) -> Result<(), SessionError> {
+        self.close_with_recovery(id, true).await
+    }
+
+    async fn close_with_recovery(
+        &self,
+        id: SessionId,
+        preserve_recovery: bool,
+    ) -> Result<(), SessionError> {
         // Pick running vs ended under the same registry lock that the pump
         // holds while transferring recovery ownership to EndedSessions.
-        let running = lock(&self.sessions).remove(&id).map(|entry| {
-            entry.control.closed.notify_one();
-            (Arc::clone(&entry.control), entry.terminator.upgrade())
-        });
+        let running = {
+            let mut sessions = lock(&self.sessions);
+            if preserve_recovery
+                && sessions.get(&id).is_some_and(|entry| {
+                    entry
+                        .terminator
+                        .upgrade()
+                        .is_some_and(|terminal| terminal.recovery().is_some())
+                })
+            {
+                return Ok(());
+            }
+            sessions.remove(&id).map(|entry| {
+                entry.control.closed.notify_one();
+                (Arc::clone(&entry.control), entry.terminator.upgrade())
+            })
+        };
         let was_running = running.is_some();
         if let Some((control, terminator)) = running {
             let released = tokio::time::timeout(RELEASE_WAIT, control.released()).await;
             if released.is_err() && terminator.is_some_and(|terminal| terminal.recovery().is_some())
             {
+                if preserve_recovery {
+                    return Ok(());
+                }
                 return Err(SessionError::RecoveryRecord("The session is still closing; its recovery warning is kept. Try closing it again".into()));
             }
         }
-        self.dismiss_recovery(id, None).await?;
-        let forgotten = lock(&self.ended).forget(id);
+        let forgotten = if preserve_recovery {
+            lock(&self.ended).close_preserving_recovery(id)
+        } else {
+            self.dismiss_recovery(id, None).await?;
+            lock(&self.ended).forget(id)
+        };
         if was_running || forgotten {
             Ok(())
         } else {

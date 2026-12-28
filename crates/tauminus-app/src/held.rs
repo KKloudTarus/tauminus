@@ -211,6 +211,11 @@ pub trait HolderDial: Send + Sync + 'static {
         Box::pin(std::future::ready(Ok(None)))
     }
 
+    /// The last conclusive discovery result. An error when none was known.
+    fn known_orphan(&self) -> Result<Option<u32>, String> {
+        Err("no conclusive discovery result was kept".into())
+    }
+
     /// Called once the holder was told that the end of its program is known.
     fn over(&self) -> BoxFuture<'_, ()> {
         Box::pin(std::future::ready(()))
@@ -418,7 +423,13 @@ impl Ends {
             return;
         }
         let gone = matches!(why, Stop::Gone);
-        let mut left = if gone { dial.orphan().await } else { Ok(None) };
+        let mut left = if gone {
+            dial.orphan()
+                .await
+                .or_else(|why| dial.known_orphan().map_err(|_| why))
+        } else {
+            Ok(None)
+        };
         if matches!(left, Ok(Some(_))) {
             // Its terminal just closed, and most programs end with that.
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1674,6 +1685,8 @@ mod tests {
                     !record.cleared.load(std::sync::atomic::Ordering::SeqCst),
                     "consuming a loss without a view is not display confirmation"
                 );
+                sessions.close_preserving_recovery(id).await.unwrap();
+                assert!(!record.cleared.load(std::sync::atomic::Ordering::SeqCst));
                 timeout(Duration::from_secs(5), async {
                     while sessions.open_count() != 0 {
                         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -1696,6 +1709,9 @@ mod tests {
                         [id]
                     );
                 }
+                sessions.close_preserving_recovery(id).await.unwrap();
+                assert_eq!(sessions.list().len(), 1);
+                assert!(!record.cleared.load(std::sync::atomic::Ordering::SeqCst));
                 if close {
                     sessions.close_and_wait(id).await.unwrap();
                 } else {

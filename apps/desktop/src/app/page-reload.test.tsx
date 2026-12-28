@@ -53,6 +53,7 @@ class Backend {
   attachError: unknown;
   /** Their holders cannot be reached now. */
   away = false;
+  openGate: Promise<void> | undefined;
 
   /** A session as an earlier page left it. */
   run(part: Partial<LiveSessionView> = {}, spec?: SessionSpec): Running {
@@ -121,7 +122,11 @@ class Backend {
       };
     };
     const client: SessionClient = {
-      open: async (spec, _size, events) => shown(this.run({}, spec), events),
+      open: async (spec, _size, events) => {
+        const session = shown(this.run({}, spec), events);
+        if (this.openGate) await this.openGate;
+        return session;
+      },
       attach: async (id, events) => {
         if (this.attachError) throw this.attachError;
         const one = this.sessions.get(id);
@@ -657,6 +662,60 @@ describe("a page that loads while sessions run", () => {
       host.remove();
     }
   });
+
+  it.each([
+    { first: "exit", late: false },
+    { first: "snapshot", late: false },
+    { first: "exit", late: true },
+    { first: "snapshot", late: true },
+  ] as const)(
+    "keeps a listed unread loss through Restore before its snapshot settles: $first first, late open $late",
+    async ({ first, late }) => {
+      const backend = new Backend();
+      const store = fakeWorkspace();
+      backend.run({ outlives: true });
+      await load(backend, store);
+      await settle();
+      store.relaunch();
+      const app = await load(backend, store, false);
+      const launch = terminals(app).find((one) => one.keptSession === undefined)!;
+      let release = () => {};
+      if (late)
+        backend.openGate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      const host = document.body.appendChild(document.createElement("div"));
+      try {
+        launch.attach(host);
+        await vi.waitFor(() => expect(backend.sessions.size).toBe(2));
+        if (!late) await vi.waitFor(() => expect(launch.sessionId).toBeDefined());
+        const program = [...backend.sessions.values()].at(-1)!;
+        const viewer = program.viewer!;
+        const id = program.view.id;
+        app.savedWorkspaces.openStart();
+        launch.setUnseen(true);
+        const warning = "This session was lost. Its program still runs (process 4711).";
+        program.view.end = { exitCode: null, lost: true };
+        program.warning = warning;
+        program.screen = warning;
+        // Parsing the previous checkpoint is still on its way when loss is reported.
+        viewer.onScreenSnapshot?.(SIZE, "previous screen", [], 0);
+        if (first === "exit") viewer.onExit(null, true, 0);
+        viewer.onScreenSnapshot?.(SIZE, warning, [], 0);
+        if (first === "snapshot") viewer.onExit(null, true, 0);
+        await app.savedWorkspaces.restoreSession();
+        release();
+        await launch.waitForOpenOrPrompt();
+        await settle();
+        expect(backend.sessions.has(id), "automatic Restore is not a dismissal").toBe(true);
+        expect(program.shown).toBe(0);
+        expect(terminals(app).some((one) => one.keptSession === id)).toBe(true);
+      } finally {
+        release();
+        host.remove();
+      }
+    },
+  );
 
   it("shows the running tabs even when a launch opens a new terminal", async () => {
     const backend = new Backend();

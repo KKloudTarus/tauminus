@@ -253,6 +253,11 @@ export interface SessionEvents {
   signal?: AbortSignal;
 }
 
+interface SessionCloseOptions {
+  /** Layout replacement must not acknowledge a durable recovery warning. */
+  preserveRecovery?: boolean;
+}
+
 export interface TerminalSession {
   readonly agentKey?: AgentKeyView;
   readonly conversation?: ConversationSpec;
@@ -299,7 +304,7 @@ export interface TerminalSession {
   acknowledge(bytes: number): Promise<void>;
   /** Confirms that an ended session's checkpoint reached a visible terminal. */
   shown?(): Promise<void>;
-  close(): Promise<void>;
+  close(options?: SessionCloseOptions): Promise<void>;
   /** Local foreground activity and an optional recognized agent identifier. */
   foreground?(): Promise<ForegroundView>;
   /**
@@ -360,7 +365,7 @@ export interface SessionClient {
   /** Has the older of them go on with this app's release while their programs run. */
   keptRenew?(host: string | null): Promise<KeptRenewedView>;
   /** Ends a session no view shows. */
-  end?(id: string): Promise<void>;
+  end?(id: string, options?: SessionCloseOptions): Promise<void>;
   /** The shells a terminal on This computer may start, the default first. */
   localShells?(): Promise<LocalShellView[]>;
 }
@@ -591,7 +596,7 @@ function sessionOf(
     resize: (next) => done(commands.sessionResize(id, next)),
     acknowledge: (bytes) => done(commands.sessionAcknowledge(id, view, bytes)),
     ...(recovery ? { shown: () => done(commands.sessionAcknowledge(id, view, 0)) } : {}),
-    close: () => done(commands.sessionClose(id)),
+    close: (options) => done(commands.sessionClose(id, options?.preserveRecovery ?? null)),
     foreground: () => unwrap(commands.sessionForeground(id)),
     ...(fills
       ? {
@@ -665,13 +670,15 @@ export const tauriSessions: SessionClient = {
     const opened = await unwrap(opening);
     const session = typeof opened === "string" ? { id: opened } : opened;
     if (events.signal?.aborted && (spec.kind === "plain-agent" || spec.kind === "host")) {
-      await commands.sessionClose(session.id).catch(openCleanupFailed);
-      throw openCancelled();
+      // The open committed before cancellation. Its owner needs the handle
+      // for checked cleanup and another attempt when the host refuses.
+      stream.drop();
+      return sessionOf(session, FIRST_VIEW, true);
     }
     try {
       await watchControl(session.id, events, stream);
     } catch (error) {
-      await commands.sessionClose(session.id).catch(openCleanupFailed);
+      await commands.sessionClose(session.id, null).catch(openCleanupFailed);
       throw error;
     }
     const handle = {
@@ -734,7 +741,7 @@ export const tauriSessions: SessionClient = {
   hostTerminals: (host) => commands.hostTerminalsOutlive(host),
   keptReleases: (host) => unwrap(commands.keptReleases(host)),
   keptRenew: (host) => unwrap(commands.keptRenew(host)),
-  end: (id) => done(commands.sessionClose(id)),
+  end: (id, options) => done(commands.sessionClose(id, options?.preserveRecovery ?? null)),
   localShells: () => unwrap(commands.localShells()),
 };
 

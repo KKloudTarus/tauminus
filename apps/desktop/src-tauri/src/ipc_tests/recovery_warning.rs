@@ -105,3 +105,30 @@ fn native_display_and_close_report_cleanup_failure_and_allow_retry() {
     super::call(&app, "session_close", serde_json::json!({"id": id.hex()})).unwrap();
     assert_eq!(sessions.list().len(), 0);
 }
+
+#[test]
+fn automatic_close_keeps_an_unread_warning_until_explicit_dismissal() {
+    let (app, _scratch) = super::app("automatic-recovery-close");
+    let record = Arc::new(Record {
+        present: AtomicBool::new(true),
+        refusals: AtomicU32::new(0),
+    });
+    let kept: Arc<dyn KeptShells> = record.clone();
+    let sessions = app.state::<Arc<SessionManager>>();
+    let id = SessionId::new(4711);
+    tauri::async_runtime::block_on(async {
+        assert!(app.state::<LocalShells>().restore(&kept, None));
+    });
+    super::call(
+        &app,
+        "session_close",
+        serde_json::json!({"id": id.hex(), "preserveRecovery": true}),
+    )
+    .unwrap();
+    assert!(record.present.load(Ordering::SeqCst));
+    assert_eq!(sessions.list().len(), 1);
+    assert!(!sessions.list()[0].seen);
+    super::call(&app, "session_close", serde_json::json!({"id": id.hex()})).unwrap();
+    assert!(!record.present.load(Ordering::SeqCst));
+    assert!(sessions.list().is_empty());
+}

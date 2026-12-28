@@ -3146,6 +3146,9 @@ export class TerminalController {
 
   getStatus = (): TerminalStatus => this.#status;
 
+  /** App-generated recovery words, separate from the terminal's output. */
+  getRecoveryWarning = (): string | undefined => this.#recoveryNotice;
+
   getDesktopControl = () => this.#desktopControl;
   /**
    * The first checkpoint of a session shown again closes no gap, but without
@@ -4488,13 +4491,17 @@ export class TerminalController {
     this.terminal.clear();
   }
 
-  #closeSession(session: Pick<TerminalSession, "id" | "close">): Promise<void> {
+  #closeSession(
+    session: Pick<TerminalSession, "id" | "close">,
+    preserveRecovery = false,
+  ): Promise<void> {
     const previous = this.#closingSessions.get(session.id);
     if (previous) return previous;
     const retry = (): Promise<void> => {
       const attempt = (async () => {
         try {
-          await session.close();
+          if (preserveRecovery) await session.close({ preserveRecovery: true });
+          else await session.close();
         } catch (error) {
           if (isEndedSession(error)) return;
           if (this.#closeFailed) this.#closeFailed(retry);
@@ -4556,14 +4563,16 @@ export class TerminalController {
       (this.#recoveryPending ||
         (this.#status.kind === "exited" && this.#status.lost === true) ||
         (!this.#session && !this.#ended && this.#adopt !== undefined));
-    this.#preserveRecovery = preserveRecovery;
+    this.#preserveRecovery = options?.preserveRecovery === true;
     // Its end may be on its way still: then the lost session is not in #ended yet.
     const lost = preserveRecovery && this.#recoveryPending;
     const closingSession = lost
       ? undefined
       : (this.#session ?? (preserveRecovery ? undefined : this.#ended));
     const closing = Promise.all([
-      ...(closingSession ? [this.#closeSession(closingSession)] : []),
+      ...(closingSession
+        ? [this.#closeSession(closingSession, options?.preserveRecovery === true)]
+        : []),
       ...(options?.preserveRecovery
         ? []
         : this.#keptRecovery.map((one) => this.#closeSession(one))),
@@ -4578,17 +4587,21 @@ export class TerminalController {
       adopt === undefined
         ? undefined
         : Promise.resolve(this.#inflight).then(() =>
-            this.#closeSession({
-              id: adopt,
-              close: async () => {
-                try {
-                  await this.#sessions.end?.(adopt);
-                } catch (error) {
-                  if (this.#unsure) this.#leftRunning?.();
-                  throw error;
-                }
+            this.#closeSession(
+              {
+                id: adopt,
+                close: async (closingOptions) => {
+                  try {
+                    if (closingOptions) await this.#sessions.end?.(adopt, closingOptions);
+                    else await this.#sessions.end?.(adopt);
+                  } catch (error) {
+                    if (this.#unsure) this.#leftRunning?.();
+                    throw error;
+                  }
+                },
               },
-            }),
+              options?.preserveRecovery === true,
+            ),
           );
     this.closed = Promise.all([this.#inflight, closing, ending]).then(() => undefined);
     this.#session = undefined;
@@ -4843,8 +4856,8 @@ export class TerminalController {
         if (!current()) {
           // Stopped or gone while connecting.
           // The pane that took this one's place waits for this close too.
-          if (!this.#preserveRecovery) return this.#closeSession(opened);
-          return undefined;
+          if (this.#preserveRecovery && this.#recoveryPending) return undefined;
+          return this.#closeSession(opened, this.#preserveRecovery);
         }
         this.#opening = false;
         this.#adopt = undefined;

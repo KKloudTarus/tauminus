@@ -56,6 +56,7 @@ export function TerminalView({
   const hostRef = useRef<HTMLDivElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const status = useSyncExternalStore(controller.subscribe, controller.getStatus);
+  const recoveryWarning = useSyncExternalStore(controller.subscribe, controller.getRecoveryWarning);
   const control = useSyncExternalStore(controller.subscribe, controller.getDesktopControl);
   const screenGap = useSyncExternalStore(controller.subscribe, controller.getScreenGap);
   const checkpointUnavailable = useSyncExternalStore(
@@ -121,6 +122,7 @@ export function TerminalView({
       className={`tm-terminal-view relative flex flex-col ${className ?? ""}`}
       style={{ minWidth: 0 }}
     >
+      {recoveryWarning !== undefined && <output className="sr-only">{recoveryWarning}</output>}
       {taskPortConflict && (
         <output className="border-b border-line px-3 py-1.5 text-xs">{taskPortConflict}</output>
       )}
