@@ -701,6 +701,7 @@ pub(super) fn retarget(
     previous: &Record,
     mut earlier: Vec<String>,
 ) -> Result<Record, StateError> {
+    check_legacy_pair(dir, previous)?;
     // Finish only proven interrupted hard links under the existing durable
     // journal. Copies below must not retain an alias of an original inode.
     let mut unlinked = false;
@@ -796,6 +797,29 @@ pub(super) fn retarget(
     };
     write_record(dir, &record)?;
     Ok(record)
+}
+
+fn check_legacy_pair(dir: &Path, previous: &Record) -> Result<(), StateError> {
+    // Legacy journals contain no frozen identity or content proof. When both
+    // originals are already aside, copying only the DB would hide committed WAL
+    // data, while adopting an unlisted WAL could consume someone else's file.
+    let database = target(dir, &previous.stamp, "");
+    let wal = target(dir, &previous.stamp, "-wal");
+    if !previous.frozen
+        && previous.planned.is_empty()
+        && !main_path(dir).exists()
+        && !dir.join(format!("{DB}-wal")).exists()
+        && lexists(&database)
+        && lexists(&wal)
+        && !recorded(previous, &wal)
+    {
+        return Err(StateError::Quarantine(format!(
+            "{} and {} may be one interrupted workspace; their ownership is unknown. Both originals were left unchanged for recovery",
+            short_name(&database),
+            short_name(&wal),
+        )));
+    }
+    Ok(())
 }
 
 fn source_in_group(

@@ -1645,6 +1645,61 @@ fn partial_archive_with_distinct_wals(dir: &Dir) -> (Vec<u8>, Vec<u8>) {
 }
 
 #[test]
+fn a_legacy_interrupted_pair_is_never_presented_without_its_committed_wal() {
+    let dir = Dir::new("legacy-pair-unlisted-wal");
+    partial_archive_with_distinct_wals(&dir);
+    fs::remove_file(preserved(&dir, "-wal")).unwrap();
+    fs::rename(dir.0.join("state.db-wal"), preserved(&dir, "-wal")).unwrap();
+    write_record(&dir, 1, &[]);
+    let original_db = fs::read(preserved(&dir, "")).unwrap();
+    let original_wal = fs::read(preserved(&dir, "-wal")).unwrap();
+    let journal = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+    let refusal = open_err(&dir);
+    match SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &refusal) {
+        Ok(opened) => {
+            let names = opened.notice.unwrap().files;
+            let database = names
+                .iter()
+                .find(|name| {
+                    name.starts_with("state.db.broken-")
+                        && !name.ends_with("-wal")
+                        && !name.ends_with("-shm")
+                })
+                .unwrap();
+            let check = Dir::new("legacy-pair-independent-check");
+            fs::create_dir_all(&check.0).unwrap();
+            fs::copy(dir.0.join(database), check.db()).unwrap();
+            let wal = format!("{database}-wal");
+            if names.contains(&wal) {
+                fs::copy(dir.0.join(wal), check.0.join("state.db-wal")).unwrap();
+            }
+            let conn = Connection::open(check.db()).unwrap();
+            let value: i64 = conn
+                .query_row("SELECT value FROM quarantine_number", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(value, 2, "a listed database must include its committed WAL");
+        }
+        Err(error) => {
+            let reason = error.to_string();
+            assert!(
+                reason.contains(&format!("state.db.broken-{STAMP}")),
+                "{reason}"
+            );
+            assert!(
+                reason.contains(&format!("state.db.broken-{STAMP}-wal")),
+                "{reason}"
+            );
+            assert_eq!(
+                fs::read(dir.0.join("state.db.quarantine")).unwrap(),
+                journal
+            );
+        }
+    }
+    assert_eq!(fs::read(preserved(&dir, "")).unwrap(), original_db);
+    assert_eq!(fs::read(preserved(&dir, "-wal")).unwrap(), original_wal);
+}
+
+#[test]
 fn interrupted_quarantine_moves_keep_the_matching_wal_at_the_original_stamp() {
     for after_last_rename in [false, true] {
         let dir = Dir::new("interrupted-move-wal-proof");
@@ -1747,8 +1802,19 @@ fn a_stale_version_choice_cannot_change_a_missing_database_conflict() {
     for (name, bytes) in &before {
         assert_eq!(&fs::read(dir.0.join(name)).unwrap(), bytes);
     }
-    let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 11, &current).unwrap();
-    assert!(opened.notice.is_some());
+    let ambiguous = SqliteStateStore::start_empty_after(&dir.0, NOW + 11, &current).unwrap_err();
+    let reason = ambiguous.to_string();
+    assert!(
+        reason.contains(&format!("state.db.broken-{STAMP}")),
+        "{reason}"
+    );
+    assert!(
+        reason.contains(&format!("state.db.broken-{STAMP}-wal")),
+        "{reason}"
+    );
+    for (name, bytes) in &before {
+        assert_eq!(&fs::read(dir.0.join(name)).unwrap(), bytes);
+    }
     assert_eq!(
         fs::read(preserved(&dir, "-wal")).unwrap(),
         b"unrelated archived WAL"
@@ -2215,25 +2281,18 @@ fn a_recorded_partial_database_does_not_adopt_an_unrecorded_wal() {
         );
         assert_eq!(fs::read(dir.0.join("state.db.quarantine")).unwrap(), record);
         assert_eq!(fs::read(preserved(&dir, "-wal")).unwrap(), foreign_wal);
-        let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &expected).unwrap();
-        let names = opened.notice.unwrap().files;
-        let databases: Vec<_> = names
-            .iter()
-            .filter(|name| {
-                name.starts_with("state.db.broken-")
-                    && !name.ends_with("-wal")
-                    && !name.ends_with("-shm")
-            })
-            .collect();
-        assert_eq!(databases.len(), 1, "{names:?}");
-        assert_eq!(databases[0], "state.db.broken-20261201T000010Z");
-        let archived = Connection::open(dir.0.join(databases[0])).unwrap();
-        let theme: String = archived
-            .query_row("SELECT value FROM quarantine_theme", [], |row| row.get(0))
-            .unwrap();
-        drop(archived);
-        assert_eq!(theme, "dark");
-        assert!(!names.contains(&format!("state.db.broken-{STAMP}-wal")));
+        let refused = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &expected).unwrap_err();
+        let reason = refused.to_string();
+        assert!(
+            reason.contains(&format!("state.db.broken-{STAMP}")),
+            "{reason}"
+        );
+        assert!(
+            reason.contains(&format!("state.db.broken-{STAMP}-wal")),
+            "{reason}"
+        );
+        assert_eq!(fs::read(dir.0.join("state.db.quarantine")).unwrap(), record);
+        assert!(!dir.db().exists());
         assert_eq!(fs::read(preserved(&dir, "")).unwrap(), original);
         assert_eq!(fs::read(preserved(&dir, "-wal")).unwrap(), foreign_wal);
     }
