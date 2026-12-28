@@ -54,29 +54,6 @@ const PACKED_BYTES: usize =
 /// The most characters `screen_text` gives, line feeds included.
 const TEXT_CHARS: usize = 2_000;
 
-/// The text of `line` with `glyph` written at `col`. A mark joins the glyph
-/// before it, so it replaces none.
-fn with_glyph(line: &avt::Line, col: usize, glyph: &str) -> String {
-    let joins = glyph.starts_with(avt::is_combining);
-    let mut text = String::new();
-    for at in 0..line.len() {
-        if at == col {
-            text.push_str(glyph);
-            if !joins {
-                continue;
-            }
-        }
-        let cell = line.cell_at(at);
-        if cell.width() > 0 {
-            text.extend(cell.chars());
-        }
-    }
-    if col >= line.len() {
-        text.push_str(glyph);
-    }
-    text
-}
-
 /// A screen row as words: box drawing, blocks and braille spinners are spaces,
 /// at most two spaces stay together, and a row with no letter or digit is
 /// nothing.
@@ -389,36 +366,49 @@ impl ScreenHistory {
     /// At most [`TEXT_CHARS`] characters of whole rows, from the bottom.
     pub(super) fn screen_text(&mut self, asking: bool) -> Result<String, SessionError> {
         self.materialize();
-        let emulator = self
+        let mut emulator = self
             .emulator
             .as_ref()
             .filter(|emulator| emulator.checkpoint_available())
             .ok_or(SessionError::ScreenCheckpointUnavailable)?;
-        let lines: Vec<&avt::Line> = emulator.screen().visible_lines().collect();
-        let mut rows: Vec<String> = lines.iter().map(|line| line.text()).collect();
-        let cursor = emulator.cursor();
-        let mut cursor_row = cursor.row;
-        // The glyph held back for the next write is on the screen already.
-        if let Some(line) = lines
-            .get(cursor.row)
-            .filter(|_| !self.last_glyph.is_empty())
-        {
-            let joins = self.last_glyph.starts_with(avt::is_combining);
-            if joins || cursor.col < line.len() {
-                rows[cursor.row] = with_glyph(line, cursor.col, &self.last_glyph);
-            } else {
-                // The row is full: it wraps to the next one.
-                cursor_row += 1;
-                match lines.get(cursor_row) {
-                    Some(next) => rows[cursor_row] = with_glyph(next, 0, &self.last_glyph),
-                    None => rows.push(self.last_glyph.clone()),
-                }
-            }
+        // The glyph held back for the next write is on the screen already. A
+        // copy takes it, under the model's rules for wrapping, scrolling and
+        // widths.
+        let copy;
+        if !self.last_glyph.is_empty() {
+            copy = self.with_last_glyph(emulator)?;
+            emulator = &copy;
         }
+        let mut rows: Vec<String> = emulator
+            .screen()
+            .visible_lines()
+            .map(avt::Line::text)
+            .collect();
+        let cursor_row = emulator.cursor().row;
         if !asking && cursor_row > 0 {
             rows.truncate(cursor_row);
         }
         Ok(last_whole_rows(rows.iter().filter_map(|row| words(row))))
+    }
+
+    /// The screen of `emulator` with the glyph held back written to it, as a
+    /// view writes it after a checkpoint.
+    fn with_last_glyph(&self, emulator: &avt::Terminal) -> Result<avt::Terminal, SessionError> {
+        let (cols, rows) = (usize::from(self.size.cols()), usize::from(self.size.rows()));
+        let mut copy = if fits_dense(self.size.cols(), self.size.rows()) {
+            avt::Terminal::new(cols, rows)
+        } else {
+            avt::Terminal::packed_screen_model(cols, rows, PACKED_BYTES)
+        }
+        .expect("TerminalSize guarantees nonzero dimensions");
+        copy.keep_erased_screen(false);
+        copy.feed(emulator.dump_screen());
+        copy.feed(self.last_glyph.as_str());
+        if copy.checkpoint_available() {
+            Ok(copy)
+        } else {
+            Err(SessionError::ScreenCheckpointUnavailable)
+        }
     }
 
     pub(super) fn snapshot(&mut self) -> Result<ScreenSnapshot, SessionError> {
@@ -1508,5 +1498,19 @@ mod tests {
         replay.feed(pending.as_str());
         assert_eq!(prefix, Vec::<u8>::new());
         assert_eq!(replay.cursor().position(), Some((80, 2)));
+    }
+
+    #[test]
+    fn a_glyph_held_back_reads_as_one_the_terminal_has_taken() {
+        for (output, asking, text) in [
+            ("TOP\r\nabcdeX", true, "abcde\nX"),
+            ("TOP\r\nabcdeX", false, "abcde"),
+            ("ABCDE\x1b[1;2H\u{4ef7}", false, "A\u{4ef7}DE"),
+            // A mark that arrives alone joins what is there.
+            ("cafe\x1b[m\u{301}", true, "cafe\u{301}"),
+        ] {
+            assert_eq!(rows(5, 2, &format!("{output}\x1b[0m"), asking), text);
+            assert_eq!(rows(5, 2, output, asking), text, "{output:?}");
+        }
     }
 }
