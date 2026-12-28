@@ -86,9 +86,10 @@ export const commands = {
 	 *  session that ended. The view before gets nothing more. An id with no
 	 *  session fails as `not_found`, or as `unavailable` while it is not known
 	 *  which of its `kind` run, and never starts one. `kind` is `null` when the
-	 *  tab does not say it.
+	 *  tab does not say it. `project` is the project a local terminal was opened
+	 *  in, as for `session_open`.
 	 */
-	sessionAttach: (id: SessionHandle, kind: "local" | "ssh" | "telnet" | "serial" | "mosh" | null, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { answered: true } | { away: boolean } | { screenSnapshot: string, at: number, size: GridSize, utf8Prefix: number[], above: { rows: string, fresh: boolean, shell: ShellStateView | null } | null }>, onExit: Channel<SessionExit>) => typedError<AttachedSessionView, CommandError>(__TAURI_INVOKE("session_attach", { id, kind, onOutput, onExit })),
+	sessionAttach: (id: SessionHandle, kind: "local" | "ssh" | "telnet" | "serial" | "mosh" | null, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { answered: true } | { away: boolean } | { screenSnapshot: string, at: number, size: GridSize, utf8Prefix: number[], above: { rows: string, fresh: boolean, shell: ShellStateView | null } | null }>, onExit: Channel<SessionExit>, project: string | null) => typedError<AttachedSessionView, CommandError>(__TAURI_INVOKE("session_attach", { id, kind, onOutput, onExit, project })),
 	/**
 	 *  The sessions there are, so a restored workspace can match its tabs to
 	 *  them and find those no tab knows. Fails when that is not known.

@@ -4655,7 +4655,12 @@ export class TerminalController {
     this.#unsure = false;
     try {
       if (this.#sessions.attach)
-        return await this.#sessions.attach(id, events, sessionKind(this.#spec));
+        return await this.#sessions.attach(
+          id,
+          events,
+          sessionKind(this.#spec),
+          this.#spec.kind === "local" ? this.#spec.project : null,
+        );
     } catch (error) {
       if (!(error instanceof SessionCommandError && error.code === "not_found")) {
         this.#unsure = true;
