@@ -3068,35 +3068,40 @@ mod tests {
     #[cfg(windows)]
     impl Drop for Launches {
         /// Nothing here may panic: it runs while the test unwinds.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "a plain test thread, not a runtime worker: blocking stalls nothing"
-        )]
         fn drop(&mut self) {
-            if !std::thread::panicking() {
-                return;
+            if std::thread::panicking() {
+                remove_made(&std::mem::take(&mut *made_now()));
             }
-            let made = std::mem::take(&mut *made_now());
-            if made.is_empty() {
-                return;
-            }
-            let drops = made
-                .iter()
-                .map(|(letter, share)| format!("Drop '{letter}' '{share}'"))
-                .collect::<Vec<_>>()
-                .join("; ");
-            let _ = std::process::Command::new("powershell.exe")
-                .args([
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-Command",
-                    &format!(
-                        "$n = New-Object -ComObject WScript.Network; $d = @($n.EnumNetworkDrives()); \
-                         function Drop($letter, $share) {{ for ($i = 0; $i + 1 -lt $d.Count; $i += 2) {{ if ($d[$i] -eq $letter -and $d[$i + 1] -eq $share) {{ try {{ $n.RemoveNetworkDrive($letter, $true, $false) }} catch {{ }} }} }} }}; {drops}"
-                    ),
-                ])
-                .output();
         }
+    }
+
+    /// Removes by force each of `made` that still maps its share, as a
+    /// failing test does on its way out. Nothing here may panic.
+    #[cfg(windows)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a plain test thread, not a runtime worker: blocking stalls nothing"
+    )]
+    fn remove_made(made: &[(String, String)]) {
+        if made.is_empty() {
+            return;
+        }
+        let drops = made
+            .iter()
+            .map(|(letter, share)| format!("Drop '{letter}' '{share}'"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let _ = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-Command",
+                &format!(
+                    "$n = New-Object -ComObject WScript.Network; $d = @($n.EnumNetworkDrives()); \
+                     function Drop($letter, $share) {{ for ($i = 0; $i + 1 -lt $d.Count; $i += 2) {{ if ($d[$i] -eq $letter -and $d[$i + 1] -eq $share) {{ try {{ $n.RemoveNetworkDrive($letter, $true, $false) }} catch {{ }} }} }} }}; {drops}"
+                ),
+            ])
+            .output();
     }
 
     /// A test that fails removes the mapping it made, and leaves one made
@@ -3104,9 +3109,11 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_failing_test_removes_only_the_mapping_it_made() {
-        // A name for the share no launch maps: between the failure and the
-        // checks, the tests that launch take their turns, and a launch would
-        // use a letter of its share.
+        // A name for the share no launch maps a letter of: between the
+        // failure and the checks, the tests that launch take their turns,
+        // and a launch would use a letter of its share. The one launch
+        // through this name uses a letter mapped already, and in its turn
+        // only.
         let share =
             share_of(&unc(&std::env::temp_dir())).replacen(r"\\localhost\", r"\\127.0.0.1\", 1);
         let letters = std::sync::Mutex::new(Vec::new());
@@ -3140,37 +3147,40 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_letter_a_launch_found_mapped_survives_its_test() {
-        // A name for the share no other test's launch uses: the mapping
-        // outlives this test's turn, when the tests that launch take theirs.
+        // All in one turn, and through a name for the share no launch of
+        // another test uses, so no other test meets this mapping.
         let share =
             share_of(&unc(&std::env::temp_dir())).replacen(r"\\localhost\", r"\\127.0.0.1\", 1);
-        let seen = std::sync::Mutex::new(None);
-        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _launches = one_launcher();
-            // Not with `map`: this mapping is not the test's.
-            let theirs = free_letters()[0].clone();
-            ps(&format!(
-                "(New-Object -ComObject WScript.Network).MapNetworkDrive('{theirs}', '{share}', $false)"
-            ));
-            *seen.lock().unwrap() = Some((theirs.clone(), None));
-            let run = start_waiting_through("lent", "127.0.0.1");
-            let refused =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| owned(&run))).is_err();
-            *seen.lock().unwrap() = Some((theirs, Some((run.drive.clone(), run.made, refused))));
-            panic!("the test fails while its launch runs");
-        }));
         let _launches = one_launcher();
-        let (theirs, run) = seen.lock().unwrap().clone().unwrap();
-        let after = mapped();
-        if after.contains(&(theirs.clone(), share.clone())) {
+        let before = mapped();
+        // Not with `map`: this mapping is not the test's.
+        let theirs = free_letters()[0].clone();
+        ps(&format!(
+            "(New-Object -ComObject WScript.Network).MapNetworkDrive('{theirs}', '{share}', $false)"
+        ));
+        let mut run = start_waiting_through("lent", "127.0.0.1");
+        let lent = run.drive.clone();
+        let refused =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| owned(&run))).is_err();
+        // What a test that fails now removes on its way out.
+        remove_made(&std::mem::take(&mut *made_now()));
+        let failed = mapped();
+        let status = finish(&mut run);
+        let ended = mapped();
+        if ended.contains(&(theirs.clone(), share.clone())) {
             unmap(&theirs, false);
         }
-        assert!(failed.is_err());
-        let (lent, made, refused) = run.unwrap();
         assert_eq!(lent.1, share);
-        assert!(!made && refused);
-        assert!(after.contains(&(theirs, share)), "{after:?}");
-        assert!(after.contains(&lent), "{after:?}");
+        assert!(!run.made && refused);
+        for after in [&failed, &ended] {
+            assert!(
+                after.contains(&(theirs.clone(), share.clone())),
+                "{after:?}"
+            );
+            assert!(after.contains(&lent), "{after:?}");
+        }
+        assert!(status.success());
+        assert_eq!(settled(&before), before);
     }
 
     /// The network drives once they are `expected` again, or as they are
