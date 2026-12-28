@@ -12,6 +12,8 @@ async fn mutate(
     request: ExecRequest,
 ) -> Result<ExecOutput, TaskWorktreeError> {
     let output = bound.run(request).await.map_err(|source| match source {
+        // The connection refused the command, so the host ran nothing.
+        source if source.is_busy() => TaskWorktreeError::HostBusy,
         ExecError::ScopeChanged(_) | ExecError::Spawn(_) => TaskWorktreeError::Execution(source),
         other => interrupted(tree, other),
     })?;
@@ -205,7 +207,13 @@ mod tests {
                 request.argv
             );
             self.calls.lock().unwrap().push(request.argv.clone());
-            Box::pin(async move { Ok(output) })
+            // A busy connection refuses the command: such a reply carries it as its pin error.
+            Box::pin(async move {
+                match output.post_pin_error {
+                    Some(error) if error.is_busy() => Err(error),
+                    _ => Ok(output),
+                }
+            })
         }
     }
 
@@ -302,6 +310,44 @@ mod tests {
         ])
         .await;
         assert!(matches!(error, TaskWorktreeError::Create), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_checkout_the_busy_host_never_ran_takes_back_its_ref() {
+        let busy = ExecOutput {
+            post_pin_error: Some(ExecError::Unreachable(
+                crate::ports::EXEC_CHANNELS_BUSY.into(),
+            )),
+            ..output(None)
+        };
+        let (result, calls) = register_with(vec![
+            ("branch", output(Some(0))),
+            common(),
+            commit(),
+            ("update-ref", output(Some(0))),
+            ("add", busy),
+            ("list", output(Some(0))),
+            ("symbolic-ref", output(Some(1))),
+            ("update-ref", output(Some(0))),
+            ("list", output(Some(0))),
+        ])
+        .await;
+        let error = result.unwrap_err();
+        assert!(matches!(error, TaskWorktreeError::HostBusy), "{error}");
+        let deleted = [
+            "update-ref",
+            "--no-deref",
+            "-d",
+            "refs/heads/task/review",
+            COMMIT,
+        ];
+        assert!(
+            calls[7]
+                .windows(deleted.len())
+                .any(|words| words.iter().map(String::as_str).eq(deleted)),
+            "{:?}",
+            calls[7]
+        );
     }
 
     #[tokio::test]
