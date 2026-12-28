@@ -53,7 +53,7 @@ type Permitted = Box<dyn Fn(Option<&HostId>) -> bool + Send + Sync>;
 /// What the listener has not read yet: one entry for each host, oldest first.
 #[derive(Debug, Default)]
 struct Unread {
-    /// Each with the time its first transfer ended.
+    /// Each with the time its first transfer ended, or see `wait_again`.
     hosts: VecDeque<(Instant, Option<HostId>)>,
     finished: HashMap<Option<HostId>, FinishedTransfers>,
 }
@@ -127,6 +127,23 @@ impl TransferEvents {
         let (_, host) = unread.hosts.pop_front()?;
         let finished = unread.finished.remove(&host)?;
         Some((host, finished))
+    }
+
+    /// What ended at `host` since it was read counts as ended now, after the
+    /// other hosts, so the next notice about it keeps its distance to the one
+    /// just shown. O(hosts).
+    pub fn wait_again(&mut self, host: Option<&HostId>) {
+        let mut unread = self.lock();
+        let Some(at) = unread
+            .hosts
+            .iter()
+            .position(|(_, one)| one.as_ref() == host)
+        else {
+            return;
+        };
+        if let Some((_, host)) = unread.hosts.remove(at) {
+            unread.hosts.push_back((Instant::now(), host));
+        }
     }
 
     /// The next host whose first unread transfer ended `wait` ago, with all

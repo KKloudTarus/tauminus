@@ -40,15 +40,35 @@ function choosesElsewhere(event: Event): boolean {
 }
 
 /**
- * Calls `chosen` once the person types or picks something else: also when
- * another pane is shown after they did something, such as pick a row of the
- * tree. Retry in a list that failed to load is no such choice.
+ * Calls `chosen` once the person types or picks something else: also when a
+ * key or a click of theirs puts the keyboard in a field or a terminal, as Tab
+ * into a search does, or when another pane is shown after they did something,
+ * such as pick a row of the tree. Retry in a list that failed to load is no
+ * such choice.
  */
 export function watchNewerInput(app: Workbench, chosen: () => void): () => void {
   if (typeof window === "undefined") return () => {};
   const shownPane = () => app.workspace.activeTab?.focused;
   let before: string | undefined;
   let acted = false;
+  // Set while a key or a click may move the focus, which it does before the
+  // next task. The app also moves it by itself, such as to a prompt.
+  let cause: "key" | "row" | "press" | undefined;
+  const moves = (event: Event) => {
+    if (event instanceof KeyboardEvent) {
+      if (event.key === "Escape" || MODIFIERS.has(event.key)) return;
+      cause = "key";
+    } else {
+      const row = event.target instanceof Element && event.target.closest('[role="treeitem"]');
+      cause = row ? "row" : "press";
+    }
+    setTimeout(() => (cause = undefined));
+  };
+  const focused = ({ target }: FocusEvent) => {
+    if (!cause || !(target instanceof Element) || !target.closest(EDITABLE)) return;
+    // A press on the window's own parts gives the keyboard back to the terminal.
+    if (cause !== "press" || !target.closest(".xterm")) chosen();
+  };
   const input = (event: Event) => {
     if (choosesElsewhere(event)) chosen();
     else {
@@ -58,12 +78,16 @@ export function watchNewerInput(app: Workbench, chosen: () => void): () => void 
   };
   const events = ["keydown", "beforeinput", "pointerdown"] as const;
   for (const event of events) window.addEventListener(event, input, true);
+  for (const event of ["keydown", "click"]) window.addEventListener(event, moves, true);
+  window.addEventListener("focusin", focused, true);
   const stopWorkspace = app.workspace.subscribe(() => {
     if (!acted || app.savedWorkspaces.openingSaved) return;
     if (before !== undefined && shownPane() !== before) chosen();
   });
   return () => {
     for (const event of events) window.removeEventListener(event, input, true);
+    for (const event of ["keydown", "click"]) window.removeEventListener(event, moves, true);
+    window.removeEventListener("focusin", focused, true);
     stopWorkspace();
   };
 }

@@ -42,7 +42,7 @@ fn permitted<R: Runtime>(app: &AppHandle<R>, setting: &'static str, host: Option
 }
 
 /// Shows a notice about `host`, if the settings allow it once those before it
-/// were shown. Returns whether it was handed to the system.
+/// were shown. Returns whether the system took it.
 async fn event<R: Runtime>(
     app: AppHandle<R>,
     setting: &'static str,
@@ -65,12 +65,12 @@ async fn event<R: Runtime>(
     })
     .await;
     match shown {
-        Ok(None) => return false,
-        Ok(Some(Ok(()))) => {}
+        Ok(Some(Ok(()))) => return true,
+        Ok(None) => {}
         Ok(Some(Err(error))) => tracing::warn!(%error, "could not show activity notification"),
         Err(error) => tracing::warn!(%error, "activity notification task failed"),
     }
-    true
+    false
 }
 
 fn transfer_title(group: FinishedTransfers) -> String {
@@ -94,21 +94,22 @@ pub(crate) fn transfers<R: Runtime>(app: AppHandle<R>) {
         .state::<Arc<Files>>()
         .notice_events(move |host| permitted(&device, "notify.transfer", host));
     tauri::async_runtime::spawn(group_transfers(events, move |host, title| {
-        let shown = event(app.clone(), "notify.transfer", host, title);
-        async {
-            shown.await;
-        }
+        event(app.clone(), "notify.transfer", host, title)
     }));
 }
 
 /// One notice for all transfers of a host that end within [`INTERVAL`] of
-/// the first, or later but before the notice. O(1) per notice.
-async fn group_transfers<F: Future<Output = ()>>(
+/// the first, or later but before the notice. Those that end while `show`
+/// waits its turn are told [`INTERVAL`] after it returned true, since the
+/// host has a notice then. O(hosts with unread transfers) per notice.
+async fn group_transfers<F: Future<Output = bool>>(
     mut events: TransferEvents,
     show: impl Fn(Option<HostId>, String) -> F,
 ) {
     while let Some((host, group)) = events.recv(INTERVAL).await {
-        show(host, transfer_title(group)).await;
+        if show(host.clone(), transfer_title(group)).await {
+            events.wait_again(host.as_ref());
+        }
     }
 }
 
@@ -192,8 +193,8 @@ impl LinkReader {
 
     /// Shows the changes. After a notice the next one waits for [`INTERVAL`]
     /// and then says how the link is by that time, or nothing if the user was
-    /// told that last. `show` returns whether the settings still allowed the
-    /// notice: one they did not holds back no other. A link ends only with
+    /// told that last. `show` returns whether the notice was shown: one the
+    /// settings or the system refused holds back no other. A link ends only with
     /// its saved host, and what was still waiting then concerns nobody.
     async fn report<F: Future<Output = bool>>(mut self, show: impl Fn(bool) -> F) {
         let mut next = Instant::now();
@@ -326,8 +327,7 @@ mod tests {
             transfer_notices(move |host| !(mute.load(Relaxed) && host == Some(&muted_host)));
         let (shown, notices) = channel();
         tokio::spawn(group_transfers(events, move |host, title| {
-            shown.send((host, title)).unwrap();
-            ready(())
+            ready(shown.send((host, title)).is_ok())
         }));
         // The host is deleted right after, and its mute with it.
         ends.send(Some(gone), TransferNotice::Failed);
@@ -485,8 +485,7 @@ mod tests {
         tokio::spawn(reader.report(move |up| ready(shown.send(up).is_ok())));
         let (shown, notices) = channel();
         tokio::spawn(group_transfers(events, move |_, title| {
-            shown.send(title).unwrap();
-            ready(())
+            ready(shown.send(title).is_ok())
         }));
         assert_eq!(after(INTERVAL * 2, &reports).await, NONE);
         assert_eq!(
@@ -516,13 +515,51 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_failure_behind_a_held_notice_is_told_an_interval_after_it() {
+        let (ends, events) = transfer_notices(|_| true);
+        let web = HostId::parse("web").unwrap();
+        let db = HostId::parse("db").unwrap();
+        let (shown, notices) = channel();
+        let start = Instant::now();
+        let held = Duration::from_millis(10_400);
+        tokio::spawn(group_transfers(events, move |host, title| {
+            let shown = shown.clone();
+            async move {
+                // The notice of another host holds the display until then.
+                tokio::time::sleep_until(start + held).await;
+                shown.send((host, title, start.elapsed())).is_ok()
+            }
+        }));
+        ends.send(Some(web.clone()), TransferNotice::Completed);
+        tokio::time::sleep(INTERVAL + Duration::from_millis(10)).await;
+        ends.send(Some(web.clone()), TransferNotice::Failed);
+        ends.send(Some(db.clone()), TransferNotice::Failed);
+        tokio::time::sleep(INTERVAL * 4).await;
+        let told = notices.try_iter().collect::<Vec<_>>();
+        let titles: Vec<_> = told
+            .iter()
+            .map(|(host, title, _)| (host.as_ref(), title.as_str()))
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                (Some(&web), "Transfer completed"),
+                (Some(&db), "Transfer failed"),
+                (Some(&web), "Transfer failed"),
+            ]
+        );
+        // Another host does not wait for it.
+        assert!(told[1].2 < held + Duration::from_millis(100));
+        assert!(told[2].2 >= told[0].2 + INTERVAL);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_failure_just_before_a_late_reader_is_in_the_same_notice() {
         for _ in 0..50 {
             let (ends, events) = transfer_notices(|_| true);
             let (shown, notices) = channel();
             tokio::spawn(group_transfers(events, move |_, title| {
-                shown.send(title).unwrap();
-                ready(())
+                ready(shown.send(title).is_ok())
             }));
             for _ in 0..199 {
                 ends.send(None, TransferNotice::Completed);
@@ -595,6 +632,38 @@ mod tests {
                 ("Host disconnected".to_owned(), body.to_owned())
             );
         }
+    }
+
+    #[test]
+    fn a_drop_the_system_refused_to_show_does_not_hide_the_last_one() {
+        const SOON: Duration = Duration::from_millis(200);
+        let (app, _dir) = crate::ipc_tests::app("activity-notice-refused");
+        super::super::agents::tests::enable_os_notices(&app);
+        let (shown, notices) = channel();
+        let refused = AtomicBool::new(false);
+        app.state::<super::super::Notices>()
+            .set_show(Box::new(move |title, _, _sound| {
+                if !refused.swap(true, Relaxed) {
+                    return Err("busy".to_owned());
+                }
+                shown.send(title).map_err(|error| error.to_string())
+            }));
+        let handle = app.handle().clone();
+        tauri::async_runtime::block_on(async move {
+            let (link, reader) = link_changes(|| true);
+            link.publish(&LinkStatus::Connected);
+            tokio::spawn(reader.report(move |up| {
+                let title = if up { "up" } else { "down" };
+                event(handle.clone(), "notify.connection", None, title.to_owned())
+            }));
+            link.publish(&lost());
+            tokio::time::sleep(SOON).await;
+            link.publish(&LinkStatus::Connected);
+            tokio::time::sleep(SOON).await;
+            link.publish(&lost());
+            tokio::time::sleep(INTERVAL + SOON * 2).await;
+        });
+        assert_eq!(notices.try_iter().collect::<Vec<_>>(), ["up", "down"]);
     }
 
     #[test]

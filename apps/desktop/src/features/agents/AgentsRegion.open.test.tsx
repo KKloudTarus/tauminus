@@ -727,8 +727,14 @@ describe("opening an Agents row", () => {
       return { workspace, sessions, list, answer };
     }
 
-    /** Loads while the sessions cannot be listed, but can be the next time. */
-    async function reload(reason?: "plainAgent" | "notRestorable") {
+    /**
+     * Loads while the sessions cannot be listed, but can be the next time.
+     * `before` runs before the click.
+     */
+    async function reload(
+      reason?: "plainAgent" | "notRestorable",
+      before?: () => Promise<unknown>,
+    ) {
       const { workspace, sessions, list, answer } = await kept(reason);
       list.mockRejectedValueOnce(new Error("Too many lists"));
       const { app, lifecycle } = await setup({ workspace, sessions });
@@ -738,6 +744,7 @@ describe("opening an Agents row", () => {
       const shown = vi.spyOn(app.tabs, "showTab");
       await show(app);
       await waitFor(() => expect(app.agentSessions?.getSnapshot().loaded).toBe(true));
+      await before?.();
       lifecycle.openAgentNotice(key);
       await settle();
       expect(app.getState().notificationTarget).toEqual(key);
@@ -839,6 +846,47 @@ describe("opening an Agents row", () => {
       expect(shown).not.toHaveBeenCalled();
     });
 
+    it.each([
+      ["{Tab}", "More host actions"],
+      ["{Shift>}{Tab}{/Shift}", "This computer"],
+    ])("drops the click once %s from %s puts the keyboard in Search hosts", async (keys, from) => {
+      const search = page.getByRole("searchbox", { name: "Search hosts" });
+      const { app, answer, lifecycle, shown } = await reload("plainAgent", async () => {
+        await page.getByRole("button", { name: "More host actions" }).click();
+        await page.getByRole("menuitem", { name: "Search hosts" }).click();
+        await expect.element(search).toHaveFocus();
+      });
+      const left =
+        keys === "{Tab}"
+          ? page.getByRole("button", { name: from })
+          : page.getByRole("treeitem", { name: new RegExp(from) }).first();
+      const element = left.element();
+      if (!(element instanceof HTMLElement)) throw new Error("not an HTML element");
+      element.focus();
+      expect(app.getState().notificationTarget).toEqual(key);
+      await userEvent.keyboard(keys);
+      await expect.element(search).toHaveFocus();
+      expect(app.getState().notificationTarget).toBeUndefined();
+      expect(lifecycle.doneClicks).toEqual([1]);
+      await attachBehind(app, answer);
+      await userEvent.keyboard("dev");
+      await expect.element(search).toHaveValue("dev");
+      expect(written).toEqual([]);
+      expect(shown).not.toHaveBeenCalled();
+    });
+
+    it("keeps the click while Tab only reaches a button", async () => {
+      const { app, answer, tabId } = await reload("plainAgent");
+      const button = page.getByRole("button", { name: "More host actions" }).element();
+      if (!(button instanceof HTMLElement)) throw new Error("not an HTML element");
+      button.focus();
+      await userEvent.keyboard("{Shift>}{Tab}{/Shift}");
+      expect(document.activeElement).not.toBe(button);
+      expect(app.getState().notificationTarget).toEqual(key);
+      answer.resolve?.(session());
+      await waitFor(() => expect(app.workspace.activeTab?.id).toBe(tabId));
+    });
+
     it("drops the click once the person picks the tab in front", async () => {
       const { app, answer } = await reload("plainAgent");
       await page.getByRole("tab", { selected: true }).first().click();
@@ -846,12 +894,34 @@ describe("opening an Agents row", () => {
       await attachBehind(app, answer);
     });
 
+    it("drops the click once the person picks the row of the tab in front", async () => {
+      const { app, answer } = await reload("plainAgent");
+      app.tree.setOpen(hostKey(null), true);
+      app.tree.setOpen(projectKey("home"), true);
+      const row = () =>
+        document.querySelector(`[role="treeitem"][data-key="t:${app.workspace.activeTab!.id}"]`);
+      await expect.poll(row).toBeVisible();
+      expect(app.getState().notificationTarget).toEqual(key);
+      await userEvent.click(row()!);
+      expect(app.getState().notificationTarget).toBeUndefined();
+      await attachBehind(app, answer);
+    });
+
+    it("drops the click once a press opens the palette, which has a field", async () => {
+      const { app, answer } = await reload("plainAgent");
+      await page.getByRole("button", { name: /Search commands/ }).click();
+      await expect.element(page.getByRole("combobox")).toHaveFocus();
+      expect(app.getState().notificationTarget).toBeUndefined();
+      await attachBehind(app, answer);
+      await expect.element(page.getByRole("combobox")).toHaveFocus();
+    });
+
     it("drops the click once the person did something that shows another tab", async () => {
       const { app, answer } = await reload("plainAgent");
       // A tab that opens by itself is no choice of the person.
       app.workspace.newTab(HOME_TERMINAL);
       expect(app.getState().notificationTarget).toEqual(key);
-      await userEvent.click(document.querySelector("header") ?? document.body);
+      await userEvent.click(document.querySelector("header")!, { position: { x: 2, y: 2 } });
       expect(app.getState().notificationTarget).toEqual(key);
       app.workspace.newTab(HOME_TERMINAL);
       expect(app.getState().notificationTarget).toBeUndefined();
@@ -950,6 +1020,42 @@ describe("opening an Agents row", () => {
         expect(open.mock.calls.some(([spec]) => spec.kind === "plain-agent")).toBe(false);
       },
     );
+
+    it("opens the agent once after a reload during Restore session, and not after the next", async () => {
+      const { workspace, sessions, list, answer } = await kept("plainAgent");
+      workspace.relaunch();
+      const listed = await list();
+      list.mockRejectedValue(new Error("Too many lists"));
+      const first = await setup({ workspace, sessions, restore: false });
+      const page1 = await show(first.app);
+      await waitFor(() => expect(first.app.agentSessions?.getSnapshot().loaded).toBe(true));
+      first.lifecycle.openAgentNotice(key);
+      await page.getByRole("button", { name: "Restore session" }).click();
+      await waitFor(() => expect(first.app.workspace.getSnapshot().tabs.length).toBeGreaterThan(1));
+      await waitFor(() => expect(workspace.saves).toBeGreaterThan(1));
+      // The page reloads while the pane attaches, so the app sends the click again.
+      expect(first.lifecycle.doneClicks).toEqual([]);
+      await page1.unmount();
+      shells.splice(shells.indexOf(first.app), 1);
+      first.app.dispose();
+      expect(first.lifecycle.doneClicks).toEqual([]);
+
+      list.mockResolvedValue(listed);
+      const next = await setup({ workspace, sessions, restore: false });
+      const shown = vi.spyOn(next.app.tabs, "showTab");
+      await show(next.app);
+      next.lifecycle.openAgentNotice(key);
+      answer.resolve?.(session());
+      await waitFor(() => {
+        const pane = next.app.agentActivity.agentPane(key);
+        expect(pane).toBeDefined();
+        expect(next.app.workspace.activeTab?.id).toBe(pane?.tab.id);
+      });
+      await settle();
+      expect(shown).toHaveBeenCalledTimes(1);
+      // Done with, so the page after this one does not get it.
+      expect(next.lifecycle.doneClicks).toEqual([1]);
+    });
 
     it("drops the click of a session that ended meanwhile", async () => {
       const { app, answer, toast, shown } = await reload("plainAgent");
