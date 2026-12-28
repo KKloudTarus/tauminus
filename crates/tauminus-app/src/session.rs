@@ -753,6 +753,7 @@ impl SessionManager {
             closing: false,
             transfer,
             awaiting_tap: agent && !kept,
+            unshown: false,
         };
         let close = Close {
             registry: Arc::clone(&self.sessions),
@@ -1481,7 +1482,15 @@ impl Close {
                 pump.drop_gone_view();
                 let screen = lock(&pump.control.screen).take();
                 let meta = pump.meta.clone();
-                lock(&self.ended).keep(id, screen, pump.delivered, meta, end, pump.view.is_some());
+                let mut ended = lock(&self.ended);
+                ended.keep(id, screen, pump.delivered, meta, end, pump.view.is_some());
+                if end.lost && (pump.unshown || pump.view.is_none()) {
+                    ended.tell_once_shown(id, Arc::clone(&pump.terminator));
+                } else {
+                    pump.terminator.told();
+                }
+            } else {
+                pump.terminator.told();
             }
         }
         // A view that asked as the stream ended is answered as one that asks
@@ -1504,6 +1513,10 @@ impl Close {
 
 /// Moves one session's output from the stream to the view, and into the
 /// screen model whether or not there is one.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is one state of the session, on its own"
+)]
 struct Pump {
     view_requests: mpsc::Receiver<ViewRequest>,
     id: SessionId,
@@ -1533,6 +1546,8 @@ struct Pump {
     /// An agent's session holds its output until its screen model's tap is
     /// in, or [`AGENT_TAP_WAIT`] passed, or the session closed.
     awaiting_tap: bool,
+    /// The last picture that the stream brought did not reach the view.
+    unshown: bool,
 }
 
 enum Step {
@@ -1847,7 +1862,7 @@ impl Pump {
                 let watched = self.view.is_some();
                 let snapshot = lock(&self.control.screen).end_repaint(same, watched);
                 // Without a view the next one asks for the picture itself.
-                let _ = self.show_checkpoint(snapshot);
+                self.unshown = self.show_checkpoint(snapshot).is_err();
             }
         }
     }

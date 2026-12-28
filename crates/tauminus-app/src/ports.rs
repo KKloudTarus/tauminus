@@ -747,6 +747,10 @@ pub trait Terminator: Send + Sync + 'static {
     /// included, for a view that has none of it.
     fn replay(&self) {}
 
+    /// A view was given how a lost session ended, or its tab was closed. Until
+    /// then what tells of it has to stay for the next start of the app.
+    fn told(&self) {}
+
     /// The root the passive observer's probe reads for this session
     /// (ADR 0051): minted by the stream's adapter when the session starts.
     /// `None` for streams whose adapter has no [`ForegroundProbe`], and for

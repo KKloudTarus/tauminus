@@ -8,8 +8,8 @@
 //! more.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 use tauminus_domain::{FlowControl, SessionId, SessionMeta, TerminalSize};
 use tokio::sync::{mpsc, oneshot};
@@ -17,7 +17,7 @@ use tracing::debug;
 
 use super::screen::ScreenHistory;
 use super::{Pump, SessionError, SessionManager, ShellState, lock};
-use crate::ports::OutputSink;
+use crate::ports::{OutputSink, Terminator};
 
 /// The number of the view a session starts with. Later ones count up.
 pub const FIRST_VIEW: u32 = 1;
@@ -114,6 +114,8 @@ struct Ended {
     meta: SessionMeta,
     end: SessionEnd,
     seen: bool,
+    /// Hears once a view was given the last screen, or the user closed it.
+    untold: Option<Arc<dyn Terminator>>,
     /// Orders the sessions by when they ended.
     order: u64,
 }
@@ -163,6 +165,7 @@ impl EndedSessions {
                 meta,
                 end,
                 seen,
+                untold: None,
                 order: self.order,
             },
         );
@@ -183,8 +186,20 @@ impl EndedSessions {
         }
     }
 
+    /// `untold` hears once a view was given how session `id` ended, or that
+    /// is closed.
+    pub(super) fn tell_once_shown(&mut self, id: SessionId, untold: Arc<dyn Terminator>) {
+        if let Some(ended) = self.kept.get_mut(&id) {
+            ended.untold = Some(untold);
+        }
+    }
+
     pub(super) fn forget(&mut self, id: SessionId) -> bool {
-        self.kept.remove(&id).is_some()
+        let ended = self.kept.remove(&id);
+        if let Some(untold) = ended.as_ref().and_then(|ended| ended.untold.as_ref()) {
+            untold.told();
+        }
+        ended.is_some()
     }
 
     /// Gives `view` the last screen of `id` and how it ended. A page that
@@ -196,11 +211,10 @@ impl EndedSessions {
         }
         let ended = self.kept.get_mut(&id).ok_or(SessionError::NotFound(id))?;
         let shell = ended.screen.shell();
-        let drawn = match ended.screen.snapshot_with_above(true) {
-            Ok(snapshot) => view.sink.send_screen(ended.at, snapshot),
-            // Too much for the model to draw. How it ended still counts.
-            Err(_) => true,
-        };
+        let snapshot = ended.screen.snapshot_with_above(true).ok();
+        let whole = snapshot.is_some();
+        // Too much for the model to draw. How it ended still counts.
+        let drawn = snapshot.is_none_or(|screen| view.sink.send_screen(ended.at, screen));
         if !drawn {
             return Err(SessionError::ViewReplaced);
         }
@@ -214,6 +228,9 @@ impl EndedSessions {
             meta: ended.meta.clone(),
         };
         ended.seen = true;
+        if let Some(untold) = ended.untold.take_if(|_| whole) {
+            untold.told();
+        }
         self.trim();
         Ok(attached)
     }

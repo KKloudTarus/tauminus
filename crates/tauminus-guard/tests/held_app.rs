@@ -1652,7 +1652,13 @@ fn what_is_left_stays_while_its_program_may_run_and_nobody_was_told() {
                 }
             };
             assert_eq!(matches!(last, TerminalEvent::Closed), closed, "{what}");
-            drop(held);
+            let terminator = held.stream.terminator;
+            drop((held.stream.events, held.stream.input));
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            // Of a program that goes on the user has to be told first.
+            let before = told.filter(|&told| !told);
+            assert_eq!(*dial.cleared.lock().unwrap(), before, "{what}");
+            terminator.told();
             tokio::time::sleep(Duration::from_millis(500)).await;
         });
         assert_eq!(*dial.cleared.lock().unwrap(), told, "{what}");

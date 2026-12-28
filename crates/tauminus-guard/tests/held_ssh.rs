@@ -1471,6 +1471,16 @@ impl Host {
     }
 }
 
+/// What a helper of the first release answers: it says that a session is lost
+/// also when it cannot tell, and does not know that the user was told.
+const FIRST: &str = r#"case "$1 $2" in
+"hold-forget --told") exit 2 ;;
+"hold-forget "*) shift; exec "$guard" hold-forget --told "$@" ;;
+"hold-list "*) "$guard" "$@" | sed 's/,"lost_is_over":true//; s/"orphaned"/"lost"/' ;;
+*) exec "$guard" "$@" ;;
+esac
+"#;
+
 /// A program that a test left running, also when that fails.
 struct Left(nix::unistd::Pid);
 
@@ -1504,8 +1514,9 @@ esac
 exec "$guard" "$@"
 "#;
     let older = host.other_helper("older", older);
+    let first = host.other_helper("first", FIRST);
     runtime().block_on(async {
-        for (at, helper) in (1..).zip([&host.helper, &older]) {
+        for (at, helper) in (1..).zip([&host.helper, &older, &first]) {
             let what = helper.display().to_string();
             let run = host.run_with(helper.to_str().unwrap());
             let id = SessionId::new(at);
@@ -1516,6 +1527,7 @@ exec "$guard" "$@"
             let end = one.until("nothing more comes").await;
             assert!(matches!(end, Some(TerminalEvent::Lost)), "{what}: {end:?}");
             assert!(one.text.contains("may still run"), "{what}: {}", one.text);
+            one.stream.terminator.told();
             drop(one);
             eventually(&what, || run.files.load().unwrap().is_empty()).await;
             eventually(&what, || !record.exists()).await;
@@ -1541,8 +1553,10 @@ exec "$guard" "$@"
 "#;
     let refuses = host.other_helper("refuses", refuses);
     let twice = host.other_helper("twice", twice);
+    let first = host.other_helper("first", FIRST);
     let cases = [
         (&host.helper, false, Some("may still run")),
+        (&first, false, Some("may still run")),
         (&refuses, true, Some("still runs (process ")),
         (&twice, true, None),
     ];
@@ -1572,6 +1586,21 @@ exec "$guard" "$@"
             assert!(record.exists() && program.runs(), "{what}");
             drop((one, run));
 
+            // Its tab is not opened: the start after that has to say it again.
+            for _ in 0..if at == 1 { 2 } else { 0 } {
+                let run = host.run_with(helper.to_str().unwrap());
+                let sessions = SessionManager::new(SessionConfig::default());
+                run.shells.restore(&sessions, None).await;
+                let lost = || {
+                    let one = sessions.list().into_iter().find(|one| one.id == id);
+                    one.unwrap().end.is_some_and(|end| end.lost)
+                };
+                eventually(&what, lost).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                assert_eq!(run.files.load().unwrap().len(), 1, "{what}");
+                assert!(record.exists(), "{what}");
+            }
+
             let run = host.run_with(helper.to_str().unwrap());
             let sessions = SessionManager::new(SessionConfig::default());
             run.shells.restore(&sessions, None).await;
@@ -1587,6 +1616,87 @@ exec "$guard" "$@"
             eventually(&what, || run.files.load().unwrap().is_empty()).await;
             eventually(&what, || !record.exists()).await;
             assert!(program.runs(), "{what}");
+        }
+    });
+}
+
+/// A helper of the first release ends the holder and says so, though it could
+/// not read what that ran.
+#[test]
+fn a_stop_of_the_first_release_does_not_hide_an_unreadable_record() {
+    let Some(host) = Host::start(&[]) else { return };
+    let place = host.helper(&["hold-list"]);
+    let place: serde_json::Value = serde_json::from_str(place.lines().next().unwrap()).unwrap();
+    let folder = place["folder"].as_str().unwrap();
+    let stop = format!(
+        "[ \"$1\" = hold-stop ] && {{ \"$guard\" \"$@\"; : > '{folder}'/\"$2\".json; exit 0; }}\n"
+    );
+    let first = host.other_helper("first", &(stop + FIRST));
+    runtime().block_on(async {
+        let run = host.run_with(first.to_str().unwrap());
+        let id = SessionId::new(1);
+        let opened = run.open(id, &SessionOptions::default()).await;
+        let mut one = screen(opened.unwrap());
+        one.type_in("echo up\n").await;
+        one.until("up").await;
+        assert_eq!(run.shells.removing(&run.saved.id).await.end().await, 1);
+        let record = Path::new(folder).join(format!("{}.json", id.hex()));
+        assert!(record.exists());
+        std::fs::remove_file(record).unwrap();
+    });
+}
+
+/// The home folder of the host goes away while the app asks what is left of a
+/// session. That says nothing about its program.
+#[test]
+fn a_folder_that_goes_away_meanwhile_does_not_end_a_session() {
+    let Some(host) = Host::start(&[]) else { return };
+    runtime().block_on(async {
+        // How many lists see the folder, and what the tab says then.
+        for (lists, words) in [(1, None), (2, Some("still runs (process "))] {
+            let what = format!("seen {lists} times");
+            let script = format!(
+                r#"[ "$1" = hold-list ] || exec "$guard" "$@"
+for n in $(seq {lists}); do mkdir "$0.$n" 2> /dev/null && exec "$guard" "$@"; done
+"$guard" "$@" | head -n 1 | sed 's/"missing":false/"missing":true/'
+"#
+            );
+            let helper = host.other_helper(&format!("goes-{lists}"), &script);
+            let run = host.run_with(helper.to_str().unwrap());
+            let id = SessionId::new(lists);
+            let opened = run.open(id, &SessionOptions::default()).await;
+            let mut one = screen(opened.unwrap());
+            let (record, program) = host.outlived(&mut one, true).await;
+            let program = Left(program);
+            let end = one.until("nothing more comes").await;
+            assert!(matches!(end, Some(TerminalEvent::Lost)), "{what}: {end:?}");
+            assert_eq!(one.text.contains("still run"), words.is_some(), "{what}");
+            assert!(words.is_none_or(|words| one.text.contains(words)), "{what}");
+            one.stream.terminator.told();
+            drop(one);
+            if words.is_some() {
+                eventually(&what, || run.files.load().unwrap().is_empty()).await;
+                continue;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_eq!(run.files.load().unwrap().len(), 1, "{what}");
+            assert!(record.exists() && program.runs(), "{what}");
+            drop(run);
+
+            // The next start finds it there again, and says what goes on.
+            let run = host.run();
+            let sessions = SessionManager::new(SessionConfig::default());
+            run.shells.restore(&sessions, None).await;
+            let page = Page::default();
+            sessions.attach_view(id, page.clone()).await.unwrap();
+            eventually(&what, || {
+                let shots = page.0.lock().unwrap();
+                let words = "still runs (process ";
+                shots.iter().any(|shot| shot.contents.contains(words))
+                    || String::from_utf8_lossy(&page.1.lock().unwrap()).contains(words)
+            })
+            .await;
+            eventually(&what, || run.files.load().unwrap().is_empty()).await;
         }
     });
 }

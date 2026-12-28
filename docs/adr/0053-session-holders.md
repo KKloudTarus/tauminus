@@ -49,27 +49,40 @@ Without the final marker it rejects the list so a live session cannot look lost.
 
 ### Where it is found
 
-`~/.tauminus/hold`, with a folder for each machine below it on Linux, where home
-folders are shared. A session has three files: a lock the holder keeps for its whole
-life, a socket, and a record. The record says when the program started and how it
-ended. It names both processes by number and start time, so that a number the system
-has given to another process is told apart from them. Where a start cannot be read,
-the process counts as running and is not killed, unless it is a holder that answers
-for the session. It holds no secret and nothing the terminal showed. Terminal
-content is never written to a disk.
+`~/.tauminus/hold`, with a folder for each machine below it on Linux, where home folders
+are shared. A session has three files: a lock the holder keeps for its whole life, a
+socket, and a record. The record says when the program started and how it ended. It
+names both processes by number and start time, so that a number the system has given to
+another process is told apart from them. Where a start cannot be read, the process
+counts as running and is not killed, unless it is a holder whose first connection is
+still open. It holds no secret and nothing the terminal showed. Terminal content is
+never written to a disk.
 
 The folder and its files are for their owner only, and a holder accepts only
 connections of the same user.
 
 Only the record tells of a program that outlived its holder. `hold-forget` keeps it
-while that program may run, until the app has put that in its tab. `hold-stop`
-succeeds once nothing of the session runs. When there was nothing to end it fails
-and says that. Any other failure means that the program may still run, for example
-because the record cannot be read. On this computer the app then opens no other
-shell in its place. On a host it goes on trying to end the session. When the host
-has answered three times in a row that it cannot end the program, the app gives up
-and its next start tells the user. A list that leaves sessions out is no proof that
-one of them is over.
+while that program may run, until the app says that the user was told. The app says so
+once a view was given the words, or the user closed the tab. So a tab that still waits
+behind **Restore session** says it again at the next start. A restored tab in the
+background gets them before anybody looks at it. To wait until it is seen is part of
+#1233, and so are sessions of this computer that were lost while the app was closed.
+
+`hold-stop` succeeds once nothing of the session runs. When there was nothing to end it
+fails and says that. Any other failure means that the program may still run, for example
+because the record cannot be read. It is about the holder that has the session as it
+begins. Another one may take the session's name meanwhile, and even the number. So a
+record that is read later counts only when that holder wrote it, by its number and
+start, or while its first connection is still open. Where nobody can tell, `hold-stop`
+signals nobody else and fails.
+
+When `hold-stop` fails on this computer, the app opens no other shell in its place. On a
+host it goes on trying to end the session. When the host has answered three times in a
+row that it cannot end the program, the app gives up and its next start tells the user.
+A list that leaves sessions out is no proof that one of them is over. Neither is one
+without `lost_is_over` in its first line: the first helpers call a session lost also
+when its record cannot be read or its program is another user's. The app then says that
+the program may still run.
 
 ### Who may connect
 
@@ -160,7 +173,8 @@ The app says that a session is over only when it knows. These are different:
   ended in this run of the app. The next start finds it again.
 - **The same host name leads to another machine, or the home folder is not
   mounted.** The app compares the folder and the socket with its record. The
-  session counts as out of reach.
+  session counts as out of reach. So it does when the folder goes away while the app
+  asks what is left of a session: it keeps its record, or tells what it learned last.
 - **The keychain cannot be read.** The tab says that the session may still run.
 - **A saved host is deleted.** The question before that also counts the kept
   terminals that have no tab. The app connects to the host, deletes it, and only
@@ -242,8 +256,8 @@ The holder is the same program with the same files, in
   both steps: the event is named by it, and only it is ended, so a process that got
   the number meanwhile is never reached. The start to compare is read while the
   holder's socket is open. When nobody listens it comes from the record. Where it
-  cannot be read, the socket must still give the holder's number once the handle is
-  open, or that process is left alone.
+  cannot be read, the first connection must still be open once the handle is, or that
+  process is left alone.
 - Ctrl+C is the byte the key types. Windows cannot signal only what runs in
   front, so Interrupt and Terminate are both Ctrl+C, which the holder writes
   before typed input that is still waiting. A hang-up closes the

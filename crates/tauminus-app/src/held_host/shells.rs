@@ -953,12 +953,8 @@ impl HostHolders {
     /// none, if the host could know: it listened at `socket`.
     async fn end(&self, id: HeldId, socket: Option<&str>) -> Result<(), NotEnded> {
         let list = self.listed().await?;
-        let elsewhere = !list.covers(socket);
-        let more = list.more;
-        let first = list.find(id);
-        if first.is_none() && elsewhere {
-            return Err("the host does not have its folder".to_owned().into());
-        }
+        let (more, sure) = (list.more, list.lost_is_over);
+        let first = list.look_up(id, socket)?;
         if first.as_ref().is_some_and(|one| one.waiting) {
             // What starts its program may still be on its way. If nothing
             // comes it ends by itself.
@@ -974,10 +970,17 @@ impl HostHolders {
                     let waits = || NotEnded::Other("its holder did not end".into());
                     return Err(if holder { waits() } else { NotEnded::Refused });
                 }
+                // The first helpers do not say when they could not read what
+                // the holder ran, and forget that when they are asked to.
+                let unsure = Some(Orphan { pid: None });
+                if !sure && self.listed().await?.orphan(id, socket)? == unsure {
+                    return Err(NotEnded::Refused);
+                }
             }
         }
         self.forget(id, false).await;
-        match self.listed().await?.find(id).map(|one| one.session.state) {
+        let left = self.listed().await?.look_up(id, socket)?;
+        match left.map(|one| one.session.state) {
             Some(KeptState::Here | KeptState::Unreachable | KeptState::Orphaned { .. }) => {
                 Err("it still runs".to_owned().into())
             }

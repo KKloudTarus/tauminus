@@ -544,6 +544,92 @@ async fn the_streams_end_reaches_its_follower_whoever_watches() {
     }
 }
 
+/// What tells of a lost session may go once the user was told.
+#[tokio::test(start_paused = true)]
+async fn a_loss_is_told_once_a_view_was_given_it_or_its_tab_is_closed() {
+    #[derive(Default)]
+    struct Hears(Arc<AtomicUsize>);
+    impl Terminator for Hears {
+        fn terminate(&self) {}
+        fn told(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let h = Harness::new(config());
+    let open = || {
+        let (events, received) = mpsc::channel(8);
+        let told = Arc::new(AtomicUsize::new(0));
+        let stream = TerminalStream {
+            input: mpsc::channel(8).0,
+            events: received,
+            terminator: Box::new(Hears(Arc::clone(&told))),
+        };
+        let slot = h.sessions.reserve().unwrap();
+        let meta = SessionMeta::local();
+        let id = h.sessions.attach_kept(slot, stream, meta, None);
+        (id, events, move || told.load(Ordering::Relaxed))
+    };
+    let view = RecordingSink::default;
+
+    let (id, events, told) = open();
+    events.send(TerminalEvent::Lost).await.unwrap();
+    flushed().await;
+    assert_eq!(told(), 0, "nobody looked");
+    // It was shown to a page that is gone.
+    let refused = RecordingSink::default();
+    refused.closed.store(true, Ordering::Relaxed);
+    h.sessions.attach_view(id, refused).await.unwrap_err();
+    assert_eq!(told(), 0, "nobody got it");
+    h.sessions.attach_view(id, view()).await.unwrap();
+    assert_eq!(told(), 1, "a view got it");
+    h.sessions.attach_view(id, view()).await.unwrap();
+    h.sessions.close(id).unwrap();
+    assert_eq!(told(), 1, "once");
+
+    let (id, events, told) = open();
+    events.send(TerminalEvent::Lost).await.unwrap();
+    flushed().await;
+    h.sessions.close(id).unwrap();
+    assert_eq!(told(), 1, "its tab was closed unread");
+
+    let (id, events, told) = open();
+    h.sessions.attach_view(id, view()).await.unwrap();
+    assert_eq!(told(), 0, "it goes on");
+    events.send(TerminalEvent::Lost).await.unwrap();
+    flushed().await;
+    assert_eq!(told(), 1, "a view was there");
+
+    let (id, events, told) = open();
+    h.sessions.close(id).unwrap();
+    events.send(TerminalEvent::Lost).await.unwrap();
+    flushed().await;
+    assert_eq!(told(), 1, "it was closed before");
+
+    // The model cannot draw the picture with the words, or it can again.
+    let cluster = format!("z{}", "\u{301}".repeat(avt::MAX_COMBINING_MARKS + 1));
+    for (before, after) in [(cluster.as_str(), 0), ("z", 1)] {
+        let (id, events, told) = open();
+        let watching = RecordingSink::default();
+        h.sessions.attach_view(id, watching.clone()).await.unwrap();
+        for event in [
+            TerminalEvent::Output(before.into()),
+            TerminalEvent::Repaint(Repaint::Start { fresh: false }),
+            TerminalEvent::Repaint(Repaint::Bytes(b"may still run".to_vec())),
+            TerminalEvent::Repaint(Repaint::End { same: false }),
+            TerminalEvent::Lost,
+        ] {
+            events.send(event).await.unwrap();
+        }
+        flushed().await;
+        assert_eq!(watching.lost.load(Ordering::Relaxed), 1);
+        assert_eq!(told(), after, "{before}");
+        h.sessions.attach_view(id, view()).await.unwrap();
+        assert_eq!(told(), after, "{before}, a new view");
+        h.sessions.close(id).unwrap();
+        assert_eq!(told(), 1, "{before}, closed");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_late_view_learns_the_title_folder_and_command_marks() {
     let h = Harness::new(config());

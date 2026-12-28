@@ -387,6 +387,8 @@ struct Ends {
     renewals: mpsc::Receiver<Renewal>,
     /// Counts the views that lack the scrollback.
     replays: watch::Receiver<u64>,
+    /// The user was told how the session ended.
+    told: watch::Receiver<bool>,
     /// The session was told that its holder cannot be reached.
     away: bool,
 }
@@ -443,17 +445,21 @@ impl Ends {
         } else {
             TerminalEvent::Lost
         });
-        let told = self.flush(&mut waiting).await;
+        let taken = self.flush(&mut waiting).await;
         // What is left of a program that may go on stays until the user was
         // told of it. If not here, the next start of the app tells.
         let known = if goes_on {
-            told && orphan.is_some()
+            taken && orphan.is_some()
         } else {
-            told || self.ended()
+            taken || self.ended()
         };
         if gone && known {
             // If the app dies before that, its next start tells.
             self.events.closed().await;
+            let mut told = self.told.clone();
+            if goes_on && told.wait_for(|told| *told).await.is_err() {
+                return;
+            }
             dial.clear(goes_on).await;
         }
     }
@@ -505,6 +511,7 @@ fn ends(dial: &Arc<dyn HolderDial>) -> (TerminalStream, Ends) {
     let (release, now) = watch::channel(None);
     let (renew, renewals) = mpsc::channel(1);
     let (replay, replays) = watch::channel(0);
+    let (tell, told) = watch::channel(false);
     let dial = Arc::clone(dial);
     let stream = TerminalStream {
         input,
@@ -516,6 +523,7 @@ fn ends(dial: &Arc<dyn HolderDial>) -> (TerminalStream, Ends) {
             release: now,
             renew,
             replay,
+            tell,
         }),
     };
     let ends = Ends {
@@ -526,6 +534,7 @@ fn ends(dial: &Arc<dyn HolderDial>) -> (TerminalStream, Ends) {
         release,
         renewals,
         replays,
+        told,
         away: false,
     };
     (stream, ends)
@@ -555,6 +564,7 @@ struct HeldTerminator {
     release: watch::Receiver<Option<String>>,
     renew: mpsc::Sender<Renewal>,
     replay: watch::Sender<u64>,
+    tell: watch::Sender<bool>,
 }
 
 impl Terminator for HeldTerminator {
@@ -583,6 +593,10 @@ impl Terminator for HeldTerminator {
 
     fn replay(&self) {
         self.replay.send_modify(|views| *views += 1);
+    }
+
+    fn told(&self) {
+        self.tell.send_replace(true);
     }
 
     fn keeper(&self) -> Option<String> {

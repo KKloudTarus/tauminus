@@ -97,6 +97,17 @@ impl Record {
         self.exit.is_none() && self.lost.is_none()
     }
 
+    /// Whether the holder that wrote this one wrote `other` too. `None` when
+    /// nobody can tell. A holder keeps its number when it becomes another
+    /// release, and `started` changes as its program starts.
+    pub(super) fn is_of_holder_of(&self, other: &Self) -> Option<bool> {
+        let of = |record: &Self| (record.holder, record.holder_start);
+        if of(self) != of(other) || self.boot != other.boot {
+            return Some(false);
+        }
+        (self.holder_start.is_some() || self.started == other.started).then_some(true)
+    }
+
     /// The number of its program, unless that is known to have ended.
     pub(super) fn program(&self) -> Option<u32> {
         self.pid.filter(|_| self.exit.is_none())

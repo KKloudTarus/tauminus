@@ -261,25 +261,23 @@ impl HostDial {
         // Nobody listens there, or the server does not connect to sockets.
         // Only the helper can tell.
         let list = self.holders.listed().await.map_err(down)?;
-        let elsewhere = !list.covers(known.as_deref());
-        let here = list.find(self.id);
+        let here = list.look_up(self.id, known.as_deref()).map_err(down)?;
         let Some(here) = here else {
-            // Another machine has the host's name now, or its home folder is
-            // not there. The session may run where it was.
-            if elsewhere {
-                return Err(down("the host does not have this session's folder".into()));
-            }
             return Err(DialError::Gone);
         };
+        let moved = here.socket.is_some() && here.socket != known;
+        if moved {
+            // Also of one that is gone: what is left of it is asked for next.
+            (*self.socket.lock().unwrap_or_else(PoisonError::into_inner)).clone_from(&here.socket);
+        }
         match here.session.state {
             KeptState::Here | KeptState::Unreachable => {}
             KeptState::Ended { .. } | KeptState::Lost { .. } | KeptState::Orphaned { .. } => {
                 return Err(DialError::Gone);
             }
         }
-        if here.socket.is_some() && here.socket != known {
+        if moved {
             self.joined.store(false, Ordering::Relaxed);
-            (*self.socket.lock().unwrap_or_else(PoisonError::into_inner)).clone_from(&here.socket);
             if let Some(socket) = &here.socket
                 && let Some(stream) = self.direct(socket).await?
             {
@@ -330,7 +328,10 @@ impl HolderDial for HostDial {
     }
 
     fn orphan(&self) -> BoxFuture<'_, Result<Option<Orphan>, String>> {
-        Box::pin(async move { self.holders.listed().await?.orphan(self.id) })
+        Box::pin(async move {
+            let list = self.holders.listed().await?;
+            list.orphan(self.id, self.known().as_deref())
+        })
     }
 }
 
@@ -365,22 +366,38 @@ struct Listing {
     /// Where it looked, and whether that is there. An older helper does not
     /// say.
     place: Option<(String, bool)>,
+    /// Whether no program of a lost session goes on. The first helpers say
+    /// that a session is lost also when they could not tell.
+    lost_is_over: bool,
     all: Vec<Listed>,
     /// It leaves some out.
     more: bool,
 }
 
 impl Listing {
-    /// See [`orphan`].
-    fn orphan(self, id: HeldId) -> Result<Option<Orphan>, String> {
+    /// See [`orphan`]. The session listened at `socket`.
+    fn orphan(self, id: HeldId, socket: Option<&str>) -> Result<Option<Orphan>, String> {
         let more = self.more;
-        match self.find(id).map(|one| one.session.state) {
+        match self.look_up(id, socket)?.map(|one| one.session.state) {
             // It leaves out only sessions without a holder.
             None if more => Ok(Some(Orphan { pid: None })),
             Some(KeptState::Unreachable) => Err("its holder does not answer".into()),
             Some(KeptState::Orphaned { pid }) => Ok(Some(Orphan { pid })),
             _ => Ok(None),
         }
+    }
+
+    /// The session that listened at `socket`, `None` when nothing is left of
+    /// it. An error when the host does not have its folder: another machine
+    /// has the host's name now, or its home folder is not there. Then it may
+    /// run where it was.
+    fn look_up(self, id: HeldId, socket: Option<&str>) -> Result<Option<Listed>, String> {
+        let elsewhere = !self.covers(socket);
+        let found = self.find(id);
+        if found.is_none() && elsewhere {
+            return Err("the host does not have this session's folder".into());
+        }
+        Ok(found)
     }
 
     /// Whether a session that listened at `socket` would be in it.
@@ -406,10 +423,16 @@ struct Listed {
 }
 
 #[derive(Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the fields of the helper's JSON lines"
+)]
 struct Line {
     folder: Option<String>,
     #[serde(default)]
     missing: bool,
+    #[serde(default)]
+    lost_is_over: bool,
     #[serde(default)]
     more: bool,
     id: Option<String>,
@@ -444,7 +467,7 @@ pub fn kept_sessions(text: &str) -> Vec<KeptSession> {
 /// # Errors
 /// The reason, when its holder may still run.
 pub fn orphan(text: &str, id: HeldId) -> Result<Option<Orphan>, String> {
-    listed(text).orphan(id)
+    listed(text).orphan(id, None)
 }
 
 /// Whether `hold-stop` found nothing to stop, from what it printed. It fails
@@ -475,6 +498,7 @@ impl Listing {
         };
         if let Some(folder) = line.folder {
             self.place = Some((folder, line.missing));
+            self.lost_is_over = line.lost_is_over;
             return;
         }
         self.more |= line.more;
@@ -489,6 +513,8 @@ impl Listing {
             "waiting" | "running" | "exited" => KeptState::Here,
             "ended" => KeptState::Ended { code },
             "orphaned" => KeptState::Orphaned { pid },
+            // Its record may be broken, or its program another user's.
+            "lost" if !self.lost_is_over && !line.restarted => KeptState::Orphaned { pid: None },
             "lost" => KeptState::Lost {
                 restarted: line.restarted,
             },
@@ -517,16 +543,50 @@ mod tests {
                 r#"{{"holder":7,"started":1,"boot":"b","version":"0.0.7","full_access":false{pid}}}"#
             );
             let line = format!(r#"{{"id":"{id}","state":"{state}","record":{record}}}"#);
-            orphan(&line, id.parse().unwrap())
+            let first = orphan(&line, id.parse().unwrap());
+            let place = r#"{"folder":"/h","missing":false,"lost_is_over":true}"#;
+            let now = orphan(&format!("{place}\n{line}"), id.parse().unwrap());
+            [first, now]
         };
         let program = |pid| Ok(Some(Orphan { pid }));
-        assert_eq!(of("orphaned", r#","pid":42"#), program(Some(42)));
-        assert_eq!(of("orphaned", ""), program(None));
-        assert_eq!(of("lost", r#","pid":42"#), Ok(None));
+        let both = |one: Result<_, String>| [one.clone(), one];
+        assert_eq!(of("orphaned", r#","pid":42"#), both(program(Some(42))));
+        assert_eq!(of("orphaned", ""), both(program(None)));
+        // The first helpers say this also when they could not tell.
+        assert_eq!(of("lost", r#","pid":42"#), [program(None), Ok(None)]);
+        assert_eq!(of("ended", r#","pid":42"#), both(Ok(None)));
         let missing = |text| orphan(text, id.parse().unwrap());
         assert_eq!(missing(""), Ok(None));
         assert_eq!(missing(r#"{"more":true}"#), program(None));
-        assert!(of("unreachable", r#","pid":42"#).is_err());
+        let unreachable = of("unreachable", r#","pid":42"#);
+        assert!(unreachable.iter().all(Result::is_err));
+    }
+
+    /// The session may run where it was. One that is in the list is there.
+    #[test]
+    fn a_folder_that_is_not_there_says_nothing_of_its_sessions() {
+        let name = "00000000000000000000000000000001";
+        let id = name.parse().unwrap();
+        let row = format!("\n{{\"id\":\"{name}\",\"state\":\"orphaned\",\"record\":null}}");
+        let socket = format!("/h/{name}.sock");
+        for (folder, missing, there) in [
+            ("/h", false, true),
+            ("/h/", false, true),
+            ("/h", true, false),
+            ("/other", false, false),
+        ] {
+            let what = format!("{folder}, {missing}");
+            let place = format!(r#"{{"folder":"{folder}","missing":{missing}}}"#);
+            let without = || listed(&place);
+            let with = || listed(&format!("{place}{row}"));
+            let found = without().look_up(id, Some(&socket));
+            assert_eq!(found.map(|one| one.is_some()).ok(), there.then_some(false));
+            let left = without().orphan(id, Some(&socket));
+            assert_eq!(left.ok(), there.then_some(None), "{what}");
+            assert!(with().look_up(id, Some(&socket)).unwrap().is_some());
+            let left = with().orphan(id, Some(&socket));
+            assert_eq!(left, Ok(Some(Orphan { pid: None })), "{what}");
+        }
     }
 
     #[tokio::test]
@@ -570,6 +630,8 @@ mod tests {
             entry(7, "unreachable", false, ""),
             // A state of a newer release: it may run.
             entry(8, "resting", false, ""),
+            // It says so also when it could not tell.
+            entry(9, "lost", false, r#","pid":42"#),
             r#"{"more":true}"#.to_owned(),
         ]
         .join("\n");
@@ -587,6 +649,7 @@ mod tests {
                 (6, KeptState::Orphaned { pid: Some(42) }),
                 (7, KeptState::Unreachable),
                 (8, KeptState::Unreachable),
+                (9, KeptState::Orphaned { pid: None }),
             ]
         );
         assert_eq!(listed(&text).place, Some(("/h".to_owned(), false)));

@@ -982,6 +982,10 @@ impl Terminator for StopFirst {
     fn kill(&self) {
         self.inner.kill();
     }
+
+    fn told(&self) {
+        self.inner.told();
+    }
 }
 
 /// Keeps the files of a launch held until its session ends (#1144): an
@@ -1010,6 +1014,10 @@ impl Terminator for Holding {
 
     fn kill(&self) {
         self.inner.kill();
+    }
+
+    fn told(&self) {
+        self.inner.told();
     }
 
     fn foreground(&self) -> tauminus_app::ports::Foreground {
