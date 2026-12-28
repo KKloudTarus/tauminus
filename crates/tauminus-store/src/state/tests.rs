@@ -1785,6 +1785,83 @@ fn a_replaced_pending_wal_is_kept_separate_from_the_original_database() {
 }
 
 #[test]
+fn repeated_retargeting_preserves_previously_separated_file_groups() {
+    for blocked in ["state.db-shm", "state.db-wal"] {
+        check_retargeted_groups(blocked);
+    }
+}
+
+fn interrupt_archive(dir: &Dir, record: files::Record, blocked: &'static str) {
+    files::MOVE_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |from, to| {
+            if from.file_name().unwrap() == blocked {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            fs::rename(from, to)
+        }));
+    });
+    let interrupted = files::finish_renames(&dir.0, record);
+    files::MOVE_HOOK.with(|hook| *hook.borrow_mut() = None);
+    assert!(matches!(interrupted, Err(StateError::Unavailable(_))));
+}
+
+fn check_retargeted_groups(blocked: &'static str) {
+    let dir = Dir::new("repeat-retarget-separate-groups");
+    let (original, foreign_wal) = partial_archive_with_distinct_wals(&dir);
+    fs::remove_file(preserved(&dir, "-wal")).unwrap();
+    fs::rename(preserved(&dir, ""), dir.db()).unwrap();
+    let first = files::begin(&dir.0, NOW, vec![]).unwrap();
+    interrupt_archive(&dir, first, blocked);
+    fs::write(dir.db(), &original).unwrap();
+    if blocked == "state.db-shm" {
+        fs::write(dir.0.join("state.db-wal"), &foreign_wal).unwrap();
+    }
+    fs::write(dir.0.join("unrelated-wal-outside-recovery"), &foreign_wal).unwrap();
+    let previous = files::read_record(&dir.0).unwrap().unwrap();
+    let second = files::retarget(&dir.0, NOW + 10, &previous, previous.paths.clone()).unwrap();
+    assert_ne!(second.destinations.get(""), second.destinations.get("-wal"));
+    interrupt_archive(&dir, second, "state.db-wal");
+    fs::write(dir.db(), garbage()).unwrap();
+    let previous = files::read_record(&dir.0).unwrap().unwrap();
+    let third = files::retarget(&dir.0, NOW + 20, &previous, previous.paths.clone()).unwrap();
+    let done = files::finish_renames(&dir.0, third).unwrap();
+    let mut pairs = Vec::new();
+    for name in &done.paths {
+        if !name.contains("state.db.broken-") || name.ends_with("-wal") || name.ends_with("-shm") {
+            continue;
+        }
+        if fs::read(name).unwrap() == garbage() {
+            continue;
+        }
+        let db = Connection::open(name).unwrap();
+        let pair: (i64, String) = db.query_row(
+            "SELECT quarantine_number.value, quarantine_theme.value FROM quarantine_number, quarantine_theme",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        pairs.push(pair);
+    }
+    pairs.sort();
+    assert_eq!(
+        pairs,
+        [(1, "dark".to_owned()), (2, "dark".to_owned())],
+        "separate groups must not acquire each other's WAL during a later retarget: {blocked}"
+    );
+    assert_eq!(fs::read(preserved(&dir, "")).unwrap(), original);
+    assert_eq!(
+        fs::read(dir.0.join("unrelated-wal-outside-recovery")).unwrap(),
+        foreign_wal
+    );
+    if blocked == "state.db-shm" {
+        assert!(
+            done.paths
+                .iter()
+                .filter(|name| name.ends_with("-wal"))
+                .any(|name| fs::read(name).is_ok_and(|bytes| bytes == foreign_wal))
+        );
+    }
+}
+
+#[test]
 fn an_interrupted_quarantine_does_not_adopt_a_later_wal() {
     let dir = Dir::new("late-wal-after-first-move");
     let (_, foreign_wal) = partial_archive_with_distinct_wals(&dir);

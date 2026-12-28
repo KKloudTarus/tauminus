@@ -651,83 +651,73 @@ pub(super) fn retarget(
     if unlinked {
         sync_dir(dir)?;
     }
-    let copy_stamp = free_stamp(dir, now_secs)?;
-    let original = |suffix: &str| {
-        let archived = destination(dir, previous, suffix);
-        let active = dir.join(format!("{DB}{suffix}"));
-        if suffix.is_empty() && recorded(previous, &archived) && archived.exists() {
-            return Some(archived);
-        }
-        let active_matches = previous
-            .planned
-            .get(suffix)
-            .is_some_and(|expected| native_identity(&active).is_ok_and(|found| &found == expected));
-        // Legacy journals predate source identities; retain their resume rule
-        // without applying it to a frozen file set.
-        let legacy_active = !previous.frozen && previous.planned.is_empty() && active.exists();
-        if active_matches || legacy_active {
-            Some(active)
-        } else if archived.exists()
-            && (recorded(previous, &archived)
-                || (suffix.is_empty()
-                    && !previous.frozen
-                    && !main_path(dir).exists()
-                    && previous.planned.is_empty()))
-        {
-            Some(archived)
-        } else {
-            None
-        }
-    };
-    let mut grouped_active = std::collections::BTreeSet::new();
-    // Rebuild only the original, identifiable pair. The matching member may
-    // still be active while its partner has already reached the archive.
-    if original("").is_some() {
-        let old_set: Vec<_> = SUFFIXES
-            .iter()
-            .map(|suffix| destination(dir, previous, suffix))
+    let planned = available_identities(dir);
+    let groups: std::collections::BTreeSet<_> = SUFFIXES
+        .iter()
+        .map(|suffix| {
+            previous
+                .destinations
+                .get(*suffix)
+                .unwrap_or(&previous.stamp)
+                .clone()
+        })
+        .collect();
+    let mut reserved = std::collections::BTreeSet::new();
+    let mut destinations = std::collections::BTreeMap::new();
+    let mut first_stamp = None;
+    // A prior retarget can already contain several independent groups.
+    // Rebuild each group independently; suffix identity alone does not make
+    // a WAL belong to the one database that is still being moved.
+    for group in groups {
+        let sources: Vec<_> = SUFFIXES
+            .into_iter()
+            .filter_map(|suffix| {
+                source_in_group(dir, previous, &planned, &group, suffix)
+                    .map(|source| (suffix, source))
+            })
             .collect();
         earlier.retain(|name| {
-            old_set
-                .iter()
-                .all(|old| Path::new(name).file_name() != old.file_name())
+            SUFFIXES.iter().all(|suffix| {
+                Path::new(name).file_name() != target(dir, &group, suffix).file_name()
+            })
         });
-        for suffix in SUFFIXES {
-            if let Some(source) = original(suffix) {
-                if source == dir.join(format!("{DB}{suffix}")) {
-                    grouped_active.insert(suffix.to_owned());
-                    continue;
-                }
-                let new = target(dir, &copy_stamp, suffix);
-                copy_no_replace(&source, &new).map_err(|error| {
+        if sources.is_empty() {
+            continue;
+        }
+        let stamp = free_stamp_avoiding(dir, now_secs, &reserved)?;
+        reserved.insert(stamp.clone());
+        first_stamp.get_or_insert_with(|| stamp.clone());
+        for (suffix, source) in sources {
+            if source == dir.join(format!("{DB}{suffix}")) {
+                destinations.insert(suffix.to_owned(), stamp.clone());
+            } else {
+                let copy = target(dir, &stamp, suffix);
+                copy_no_replace(&source, &copy).map_err(|error| {
                     tracing::warn!(%error, "cannot preserve a partially moved set");
                     StateError::Unavailable(
                         "the partially moved workspace could not be preserved under one name"
                             .into(),
                     )
                 })?;
-                earlier.push(new.display().to_string());
+                earlier.push(copy.display().to_string());
             }
         }
     }
     sync_dir(dir)?;
-    // Active files whose association is no longer provable are kept under
-    // separate names. In particular an original WAL must never be assigned
-    // to a replacement database, nor a foreign WAL to the original database.
-    let planned = available_identities(dir);
-    let mut destinations = std::collections::BTreeMap::new();
-    let mut reserved = std::collections::BTreeSet::new();
-    reserved.insert(copy_stamp.clone());
+    // Newly identified sources have no proven association with another file.
     for suffix in planned.keys() {
-        if grouped_active.contains(suffix) {
-            destinations.insert(suffix.clone(), copy_stamp.clone());
+        if destinations.contains_key(suffix) {
             continue;
         }
         let stamp = free_stamp_avoiding(dir, now_secs, &reserved)?;
         reserved.insert(stamp.clone());
         destinations.insert(suffix.clone(), stamp);
     }
-    let stamp = copy_stamp;
+    let stamp = if let Some(stamp) = first_stamp.or_else(|| destinations.values().next().cloned()) {
+        stamp
+    } else {
+        free_stamp_avoiding(dir, now_secs, &reserved)?
+    };
     earlier.push(archive_record(dir, now_secs)?);
     let record = Record {
         phase: Phase::Renaming,
@@ -739,6 +729,39 @@ pub(super) fn retarget(
     };
     write_record(dir, &record)?;
     Ok(record)
+}
+
+fn source_in_group(
+    dir: &Path,
+    previous: &Record,
+    planned: &std::collections::BTreeMap<String, String>,
+    group: &str,
+    suffix: &str,
+) -> Option<PathBuf> {
+    let archived = target(dir, group, suffix);
+    let active = dir.join(format!("{DB}{suffix}"));
+    let belongs = previous.destinations.get(suffix).unwrap_or(&previous.stamp) == group;
+    let legacy = !previous.frozen && previous.planned.is_empty();
+    let owned = archived.exists()
+        && (recorded(previous, &archived)
+            || (legacy
+                && suffix.is_empty()
+                && group == previous.stamp
+                && !main_path(dir).exists()));
+    if suffix.is_empty() && owned {
+        return Some(archived);
+    }
+    let matches = previous
+        .planned
+        .get(suffix)
+        .is_some_and(|expected| planned.get(suffix) == Some(expected));
+    if belongs && (matches || (legacy && planned.contains_key(suffix))) {
+        Some(active)
+    } else if owned {
+        Some(archived)
+    } else {
+        None
+    }
 }
 
 /// Make an independent file: opening SQLite on an old DB/WAL pair must not
@@ -924,8 +947,9 @@ pub(super) fn archived_paths(dir: &Path, record: &Record) -> Vec<String> {
             let path = destination(dir, record, suffix);
             let from = dir.join(format!("{DB}{suffix}"));
             let linked = same_file(&from, &path);
+            let proven = record.planned.contains_key(*suffix) && recorded(record, &path);
             let owned = if main_unmoved {
-                linked
+                linked || proven
             } else {
                 (suffix.is_empty() && !record.planned.contains_key(""))
                     || recorded(record, &path)
