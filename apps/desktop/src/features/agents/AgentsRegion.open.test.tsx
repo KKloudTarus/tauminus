@@ -2977,6 +2977,14 @@ const TO_SEARCH = {
       await userEvent.keyboard("{Shift>}{Tab}{/Shift}");
     }
   },
+  // Its press alone does not count, as it may be about to scroll.
+  "a finger": async () => {
+    const field = searchHosts().element();
+    if (!(field instanceof HTMLElement)) return;
+    field.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "touch" }));
+    field.focus();
+    field.click();
+  },
   "its menu": () => searchHostsShown(),
   // With no key and no press of the pointer.
   "a screen reader": async () => {
@@ -2990,6 +2998,7 @@ describe("another place that takes the keyboard while an agent is looked for", (
     ["a row", "a click", []],
     ["a notice", "a click", []],
     ["Retry", "a click", []],
+    ["a row", "a finger", []],
     ["Retry", "Shift+Tab", []],
     // The agent shows behind it.
     ["a row", "its menu", ["session-1"]],
@@ -3140,21 +3149,41 @@ describe("another place that takes the keyboard while an agent is looked for", (
     expect(toasts).toEqual([]);
   });
 
-  it("opens the agent picked in Needs input over Search hosts, with the keyboard", async () => {
-    const { app, agents, backend, key } = await paneless();
-    agents.report(key, { activity: "needsInput", inputKind: "permission" });
-    await searchedDev(app);
-    const release = backend.hold();
-    app.agentActivity.setNeedsInputOpen(true);
-    const flyout = page.getByRole("dialog", { name: "Needs input", exact: true });
-    await flyout.getByRole("button", { name: /Codex/u }).click();
-    await waitFor(() => expect(backend.lists).toBe(1));
-    release();
-    await waitFor(() => expect(backend.attached).toEqual(["session-1"]));
-    await expect.element(flyout).not.toBeInTheDocument();
-    await waitFor(() => expect(app.workspace.activeTab?.kind).toBe("agent"));
-    await focusIn(app.workspace.activeTab!.focused);
-  });
+  // The search gets the keyboard back as the list closes, before the pane is handed it.
+  it.each([
+    ["Needs input", "no pane"],
+    ["Needs input", "a pane"],
+    ["the palette", "no pane"],
+    ["the palette", "a pane"],
+  ] as const)(
+    "opens the agent picked in %s over Search hosts, with the keyboard, for one with %s",
+    async (from, where) => {
+      const { app, agents, backend, key } = await paneless();
+      const work = where === "a pane" ? await openedWork(app) : undefined;
+      if (from === "Needs input")
+        agents.report(work?.key ?? key, { activity: "needsInput", inputKind: "permission" });
+      await searchedDev(app);
+      const release = work ? undefined : backend.hold();
+      const list = page.getByRole("dialog");
+      if (from === "Needs input") {
+        app.agentActivity.setNeedsInputOpen(true);
+        await list.getByRole("button", { name: work ? /work/u : /Codex/u }).click();
+      } else {
+        app.setPaletteOpen(true);
+        await page.getByRole("combobox").fill(work ? "work" : "codex");
+        await page
+          .getByRole("option", { name: work ? /work/u : /^Codex/u })
+          .first()
+          .click();
+      }
+      await vi.waitUntil(() => work || backend.lists === 1);
+      release?.();
+      await waitFor(() => expect(backend.attached).toEqual(work ? [] : ["session-1"]));
+      await expect.element(list).not.toBeInTheDocument();
+      await waitFor(() => expect(app.workspace.activeTab?.kind).toBe("agent"));
+      await focusIn(app.workspace.activeTab!.focused);
+    },
+  );
 
   it("still opens the agent when a new field takes the keyboard by itself", async () => {
     const { app, backend } = await paneless();
