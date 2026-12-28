@@ -331,7 +331,10 @@ impl PaneTap {
             queue.try_reserve().ok()
         };
         let Some(slot) = slot else {
-            self.lose(inlet);
+            // As `lose` does, on the fields apart: the queue is borrowed.
+            inlet.lost = true;
+            owe(&mut inlet.owed, unplaced(self.status.records().drain()));
+            shared.wake.notify_one();
             return;
         };
         shared.queued.fetch_add(bytes, Ordering::Relaxed);

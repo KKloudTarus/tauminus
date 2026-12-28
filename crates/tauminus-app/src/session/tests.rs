@@ -5173,7 +5173,8 @@ async fn a_tap_hears_a_picture_before_the_report_it_brought() {
 }
 
 /// A permission prompt a restore painted, with its report.
-const PROMPT_PICTURE: &[u8] = b"Allow?\x1b]7501;state=blocked:app=codex\x1b\\";
+const PROMPT_PICTURE: &[u8] =
+    b"Allow?\x1b]7501;state=clear\x1b\\\x1b]7501;state=blocked:app=codex\x1b\\";
 
 /// An agent's tap hears the whole screen before the reports it holds,
 /// whether it came before a restore's picture, during it, or after it.

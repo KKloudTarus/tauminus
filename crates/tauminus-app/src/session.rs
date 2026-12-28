@@ -969,8 +969,7 @@ impl SessionManager {
             last_flush: None,
             closing: false,
             transfer,
-            awaiting_tap: agent && !kept,
-            agent_unpainted: false,
+            agent_tap: AgentTap::at_start(agent && !kept),
         };
         let close = Close {
             registry: Arc::clone(&self.sessions),
@@ -1791,12 +1790,27 @@ struct Pump {
     closing: bool,
     /// File transfers, where the session can carry one.
     transfer: Option<transfer::Transfer>,
+    agent_tap: AgentTap,
+}
+
+/// Where an agent's screen model's tap stands, for the pump.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgentTap {
     /// An agent's session holds its output until its screen model's tap is
     /// in, or [`AGENT_TAP_WAIT`] passed, or the session closed.
-    awaiting_tap: bool,
-    /// The agent's tap came while a picture was being painted, so it heard
-    /// only part of it: it gets the whole screen at the picture's end.
-    agent_unpainted: bool,
+    Awaited,
+    /// The tap came while a picture was being painted, so it heard only
+    /// part of it: it gets the whole screen at the picture's end.
+    Unpainted,
+    /// Neither.
+    Ready,
+}
+
+impl AgentTap {
+    /// As a session starts: an agent's new session awaits its tap.
+    const fn at_start(awaited: bool) -> Self {
+        if awaited { Self::Awaited } else { Self::Ready }
+    }
 }
 
 enum Step {
@@ -1850,25 +1864,20 @@ impl Pump {
                 biased;
                 () = self.control.closed.notified(), if !self.closing => {
                     self.closing = true;
-                    self.awaiting_tap = false;
+                    if self.agent_tap == AgentTap::Awaited {
+                        self.agent_tap = AgentTap::Ready;
+                    }
                     self.terminator.terminate();
                     grace.as_mut().reset(Instant::now() + self.closing_wait());
                     Step::Continue
                 }
                 () = self.control.agent_tap_set.notified() => {
-                    self.awaiting_tap = false;
-                    if lock(&self.control.screen).painting() {
-                        self.agent_unpainted = true;
-                    } else {
-                        self.agent_unpainted = false;
-                        self.show_agent_the_screen();
-                    }
-                    self.report_pending();
+                    self.agent_tap_set();
                     Step::Continue
                 }
-                () = &mut tap_wait, if self.awaiting_tap => {
+                () = &mut tap_wait, if self.agent_tap == AgentTap::Awaited => {
                     warn!(id = %self.id, "no screen model tap came; showing the output");
-                    self.awaiting_tap = false;
+                    self.agent_tap = AgentTap::Ready;
                     Step::Continue
                 }
                 () = &mut grace, if self.closing => {
@@ -1920,7 +1929,7 @@ impl Pump {
                 // While paused, events stay in the bounded channel. The adapter's
                 // reader then blocks, and the remote process blocks on its
                 // terminal write.
-                event = self.events.recv(), if self.accepting() && !self.awaiting_tap => {
+                event = self.events.recv(), if self.accepting() && self.agent_tap != AgentTap::Awaited => {
                     let step = self.absorb_burst(event);
                     self.rearm(idle.as_mut());
                     if !matches!(step, Step::Stop(_)) && !self.batcher.is_empty() {
@@ -2150,7 +2159,10 @@ impl Pump {
                 // before the reports it brought count. An agent's tap that
                 // came during the picture missed its start, and hears the
                 // whole screen once it is painted.
-                let unpainted = std::mem::take(&mut self.agent_unpainted);
+                let unpainted = self.agent_tap == AgentTap::Unpainted;
+                if unpainted {
+                    self.agent_tap = AgentTap::Ready;
+                }
                 let [recording, agent, outputs] = taps;
                 let agent = agent.filter(|_| !unpainted);
                 for tap in [recording, agent, outputs].into_iter().flatten() {
@@ -2173,6 +2185,18 @@ impl Pump {
                 let _ = self.show_checkpoint(snapshot);
             }
         }
+    }
+
+    /// An agent's tap was set: it hears the screen, now or at the end of
+    /// the picture being painted, then the changes the records hold.
+    fn agent_tap_set(&mut self) {
+        if lock(&self.control.screen).painting() {
+            self.agent_tap = AgentTap::Unpainted;
+        } else {
+            self.agent_tap = AgentTap::Ready;
+            self.show_agent_the_screen();
+        }
+        self.report_pending();
     }
 
     /// An agent's tap that was just set hears the whole screen as a

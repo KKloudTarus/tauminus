@@ -124,7 +124,7 @@ impl OutputTap for Session {
         self.tap.resize(size);
     }
 
-    fn repaint(&self, paint: &tauminus_app::ports::Repaint) {
+    fn repaint(&self, paint: &Repaint) {
         self.tap.repaint(paint);
     }
 
@@ -982,7 +982,7 @@ async fn a_picture_past_the_queue_is_decided_at_its_end() {
                     PaneSignal::Redrawn => state.screen_redrawn(),
                 };
             }
-            state.clone()
+            state
         };
         let mut gaps = 0;
         let before = apply(&mut receiver, &mut gaps);
