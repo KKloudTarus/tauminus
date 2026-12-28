@@ -2044,11 +2044,13 @@ pub(crate) mod tests {
         let agents: Vec<Opened> = (0..4).map(|_| quiet_agent(&desk)).collect();
         let sessions = Arc::clone(&desk.app.state::<AgentsState>().sessions);
         let manager = Arc::clone(&desk.app.state::<Arc<tauminus_app::SessionManager>>());
+        // The session ends on the app's runtime, in real time; this one's clock
+        // is paused, so the test thread waits for it.
         let gone = |agent: &Opened| {
             let start = std::time::Instant::now();
             while sessions.is_agent(&agent.key) {
                 assert!(start.elapsed() < Duration::from_secs(10), "the row stays");
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::park_timeout(Duration::from_millis(5));
             }
         };
         runtime.block_on(async {
@@ -2075,7 +2077,7 @@ pub(crate) mod tests {
                 .is_some_and(|row| row.attached.is_some())
             {
                 assert!(start.elapsed() < Duration::from_secs(10), "still attached");
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::park_timeout(Duration::from_millis(5));
             }
             assert_eq!(
                 desk.after(10_000).await,
