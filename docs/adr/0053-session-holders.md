@@ -250,12 +250,17 @@ The holder is the same program with the same files, in
   `conpty.dll` and `OpenConsole.exe` are copied beside it from the app's
   resources, checked and kept open the same way. A release with other files has
   another helper, since the helper holds their pins, so it gets a folder of its
-  own. If they cannot be copied, the app's log says so once and the holders run
-  in the system's console host.
+  own. The package decides each time the app starts, and the app keeps its two
+  files open while it runs: if either is missing or changed, the helper goes
+  into a second folder of the build, with no console host beside it, even when
+  an earlier start left a good copy in the first one, and new holders run in the
+  system's console host. Holders that run from that copy keep it. If they
+  cannot be checked or copied, the app's log says so once.
   A junction above that folder is followed. The folder and the build's own
   folder in it must be no link, and every folder from the drive down stays
   where it is until the copy is pinned, so nothing is written elsewhere. When
-  a newer build first starts a terminal, of the other builds' folders only the
+  a newer build first starts a terminal, of the other folders, those of other
+  builds and the build's own other one, only the
   helper, the two console host files and a partial copy, named
   `.tauminus-guard-<random>.partial`, are removed. A file that a holder holds
   stays, and so does a folder with anything else in it.

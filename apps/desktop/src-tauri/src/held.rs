@@ -575,8 +575,11 @@ struct Installed {
 /// holder runs from the copy for as long as its session lives, which on
 /// Windows keeps the file from being replaced: an update of the app writes
 /// its own helper beside it, and the holders of the release before go on.
-/// The console host in `resources` goes beside it, for the same reason. A
-/// holder without it runs in the one built into Windows, and the log says so.
+/// The console host in `resources` goes beside it, for the same reason, when
+/// the package has a good one now; it stays pinned in `resources` too while
+/// the app runs. Otherwise the copy goes into another folder of this build,
+/// with no console host beside it whatever an earlier start left, and its
+/// holders run in the one built into Windows. The log says so.
 ///
 /// Blocks for as long as it takes to read each file twice. One caller at a
 /// time makes the copy: the one pinned refuses to be replaced.
@@ -596,7 +599,17 @@ fn installed_helper(
         return Some(installed.helper.path().to_owned());
     }
     let folder = &real_folder(folder)?;
-    let build = digest.get(..16)?;
+    let fallback = |error: std::io::Error| {
+        tracing::warn!(
+            %error,
+            "terminals kept without the app use the console host built into Windows"
+        );
+    };
+    // The package as it is now decides, and stays so while the app runs: a
+    // copy an earlier start left would outlive a file removed or changed
+    // since. A holder that runs from such a copy keeps it.
+    let shipped = shipped_console_host(resources);
+    let build = build_folder(digest, shipped.is_ok())?;
     let own = folder.join(build);
     let copy = own.join("tauminus-guard.exe");
     std::fs::create_dir_all(&own).ok()?;
@@ -604,13 +617,22 @@ fn installed_helper(
     // to it, and none can until the copy is pinned itself.
     let held = PinnedFolder::pin(&own).ok()?;
     let image = pinned_copy(source, digest, &copy).ok()?;
-    let console_host = console_host_beside(resources, &own).unwrap_or_else(|error| {
-        tracing::warn!(
-            %error,
-            "terminals kept without the app use the console host built into Windows"
-        );
-        Vec::new()
-    });
+    let console_host = match shipped {
+        Ok(mut shipped) => match console_host_beside(resources, &own) {
+            Ok(copies) => {
+                shipped.extend(copies);
+                shipped
+            }
+            Err(error) => {
+                fallback(error);
+                Vec::new()
+            }
+        },
+        Err(error) => {
+            fallback(error);
+            Vec::new()
+        }
+    };
     drop(held);
     let path = image.path().to_owned();
     *pinned = Some(Installed {
@@ -645,6 +667,34 @@ fn pinned_copy(
     to.as_file().sync_all()?;
     to.persist(copy).map_err(|error| error.error)?;
     PinnedImage::verify(copy, digest, LIMIT)
+}
+
+/// The folder of this build's copy below the holders' folder: the start of
+/// its digest, or the next part of it for holders that run in the console
+/// host built into Windows, so that no copy of an earlier package lies beside
+/// them. Both are named as [`forget_other_builds`] knows a build's folder.
+#[cfg(windows)]
+fn build_folder(digest: &str, console_host: bool) -> Option<&str> {
+    digest.get(if console_host { 0..16 } else { 16..32 })
+}
+
+/// Pins each file of the console host in `resources`, the package as it is
+/// now, checked against its pin.
+#[cfg(windows)]
+fn shipped_console_host(
+    resources: &Path,
+) -> std::io::Result<Vec<tauminus_guard::windows_image::PinnedImage>> {
+    use tauminus_domain::console_host;
+    use tauminus_guard::windows_image::PinnedImage;
+    const LIMIT: u64 = tauminus_app::guard_broker::MAX_HELPER_BYTES as u64;
+    console_host::pins()
+        .map(|(digest, name)| {
+            let source = resources.join(console_host::FOLDER).join(name);
+            PinnedImage::verify(&source, digest, LIMIT).map_err(|error| {
+                std::io::Error::new(error.kind(), format!("{}: {error}", source.display()))
+            })
+        })
+        .collect()
 }
 
 /// Puts the shipped console host in `resources` beside the helper in `build`,
@@ -1139,9 +1189,18 @@ mod windows_tests {
             assert!(std::fs::write(&file, b"another").is_err(), "{name}");
             assert!(std::fs::remove_file(&file).is_err(), "{name}");
         }
-        // The next app finds them, without any in its own resources.
+        // Nor the package it was checked against, which the next holder's
+        // choice rests on.
+        for (_, name) in console_host::pins() {
+            let file = resources.join(console_host::FOLDER).join(name);
+            assert!(std::fs::write(&file, b"another").is_err(), "{name}");
+            assert!(std::fs::remove_file(&file).is_err(), "{name}");
+        }
+        // The copies stay when the app goes, and the next app uses them.
         drop(pinned);
-        std::fs::remove_dir_all(root.path().join("resources")).unwrap();
+        for (_, name) in console_host_files() {
+            assert!(build.join(name).is_file(), "{name}");
+        }
         let pinned = std::sync::Mutex::new(None);
         let log = warnings_of(|| {
             installed_helper(&source, &digest, &resources, &folder, &pinned).unwrap();
@@ -1189,8 +1248,99 @@ mod windows_tests {
             });
             assert_eq!(log.matches("built into Windows").count(), 1, "{log}");
             assert!(log.contains(name), "{log}");
-            let build = real_folder(&folder).unwrap().join(&digest[..16]);
+            let build = real_folder(&folder)
+                .unwrap()
+                .join(build_folder(&digest, false).unwrap());
+            assert!(build.join("tauminus-guard.exe").is_file(), "{name}");
             assert!(!build.join(name).exists(), "{name} was placed");
+        }
+    }
+
+    /// A package that lost or changed a file since an earlier start gets new
+    /// holders the host built into Windows, also when that start left a good
+    /// copy beside its helper, and the log says so. A holder that runs from
+    /// that copy keeps it.
+    #[test]
+    fn a_package_broken_since_an_earlier_start_is_not_replaced_by_its_copy() {
+        let pinned_name = |end: &str| {
+            console_host::pins()
+                .map(|(_, name)| name)
+                .find(|name| name.ends_with(end))
+                .unwrap()
+        };
+        let (dll, exe) = (pinned_name("conpty.dll"), pinned_name("OpenConsole.exe"));
+        let cases: [(&str, &[&str], bool); 5] = [
+            ("conpty.dll missing", &[dll], true),
+            ("OpenConsole.exe missing", &[exe], true),
+            ("conpty.dll changed", &[dll], false),
+            ("OpenConsole.exe changed", &[exe], false),
+            ("both gone", &[dll, exe], true),
+        ];
+        for (case, broken, missing) in cases {
+            for cached in [false, true] {
+                let case = format!("{case}, cached: {cached}");
+                let root = tempfile::tempdir().unwrap();
+                let source = root.path().join("tauminus-guard.exe");
+                std::fs::write(&source, b"a helper").unwrap();
+                let digest = tauminus_app::ports::sha256_hex(b"a helper");
+                let resources = resources_in(root.path());
+                let folder = root.path().join("holder");
+                let mut running = Vec::new();
+                let mut earlier = None;
+                if cached {
+                    // An earlier start with the whole package, and a holder
+                    // of it that still runs and holds its console host.
+                    let pinned = std::sync::Mutex::new(None);
+                    let copy = installed_helper(&source, &digest, &resources, &folder, &pinned);
+                    let build = copy.unwrap().parent().unwrap().to_owned();
+                    for (_, name) in console_host_files() {
+                        use std::os::windows::fs::OpenOptionsExt as _;
+                        const FILE_SHARE_READ: u32 = 1;
+                        let file = std::fs::File::options()
+                            .read(true)
+                            .share_mode(FILE_SHARE_READ)
+                            .open(build.join(name));
+                        running.push(file.unwrap());
+                    }
+                    earlier = Some(build);
+                }
+                for name in broken {
+                    let file = resources.join(console_host::FOLDER).join(name);
+                    if missing {
+                        std::fs::remove_file(&file).unwrap();
+                    } else {
+                        std::fs::write(&file, b"another program").unwrap();
+                    }
+                }
+                let pinned = std::sync::Mutex::new(None);
+                let mut copy = None;
+                let log = warnings_of(|| {
+                    for _ in 0..2 {
+                        copy = installed_helper(&source, &digest, &resources, &folder, &pinned);
+                    }
+                });
+                let copy = copy.unwrap_or_else(|| panic!("{case}: no helper"));
+                assert_eq!(
+                    log.matches("built into Windows").count(),
+                    1,
+                    "{case}: {log}"
+                );
+                let named = Path::new(broken[0]).file_name().unwrap().to_str().unwrap();
+                assert!(log.contains(named), "{case}: {log}");
+                // Nothing beside the new holders' helper would host them.
+                let build = copy.parent().unwrap();
+                for (_, name) in console_host_files() {
+                    assert!(!build.join(name).exists(), "{case}: {name} beside {copy:?}");
+                }
+                if let Some(earlier) = earlier {
+                    for (pin, name) in console_host_files() {
+                        let bytes = std::fs::read(earlier.join(name)).unwrap();
+                        let kept = tauminus_app::ports::sha256_hex(&bytes);
+                        assert_eq!(kept, pin, "{case}: the running holder's {name}");
+                    }
+                }
+                drop((pinned, running));
+            }
         }
     }
 
