@@ -197,6 +197,8 @@ struct Shared {
     profile: watch::Sender<Option<Profile>>,
     /// What this run knows of the sessions, as it is on the disk.
     known: Mutex<Vec<HostSession>>,
+    /// Serializes record updates and removals, including their store calls.
+    writing: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     /// The hosts the helper was seen on, once they were read.
     helped: tokio::sync::Mutex<Option<Vec<String>>>,
     /// The sessions that are being ended in the background.
@@ -321,6 +323,7 @@ impl HostShells {
             client,
             profile: watch::Sender::new(None),
             known: Mutex::default(),
+            writing: Mutex::default(),
             helped: tokio::sync::Mutex::default(),
             ending: Mutex::default(),
             kept: Mutex::default(),
@@ -664,22 +667,58 @@ impl HostShells {
         self.0.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn writing(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut writing = self
+            .0
+            .writing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(lock) = writing.get(id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        writing.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        writing.insert(id.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+
     async fn save(&self, record: HostSession) -> Result<(), String> {
+        let writing = self.writing(&record.id).lock_owned().await;
+        self.save_under_lock(record, writing).await
+    }
+
+    /// The caller holds `writing` through the in-memory and store changes.
+    async fn save_under_lock(
+        &self,
+        record: HostSession,
+        writing: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<(), String> {
         {
             let mut known = self.known();
             known.retain(|one| one.id != record.id);
             known.push(record.clone());
         }
         let store = Arc::clone(&self.0.store);
-        let saved = blocking(move || store.save(&record)).await?;
+        let saved = blocking(move || {
+            // Keep the lock until the disk write ends, even if the caller is cancelled.
+            let _writing = writing;
+            store.save(&record)
+        })
+        .await?;
         saved.map_err(|error| format!("the session could not be written down: {error}"))
     }
 
     async fn forget(&self, id: HeldId) {
         let name = id.to_string();
+        let writing = self.writing(&name).lock_owned().await;
         self.known().retain(|one| one.id != name);
         let store = Arc::clone(&self.0.store);
-        if let Ok(Err(error)) = blocking(move || store.remove(&name)).await {
+        if let Ok(Err(error)) = blocking(move || {
+            let _writing = writing;
+            store.remove(&name)
+        })
+        .await
+        {
             warn!(%id, %error, "a session's record stays");
         }
     }
@@ -688,13 +727,14 @@ impl HostShells {
     /// sees to it if this one cannot. False when nothing is known of it.
     async fn mark_ending(&self, id: HeldId) -> bool {
         let name = id.to_string();
+        let writing = self.writing(&name).lock_owned().await;
         let record = self.known().iter().find(|one| one.id == name).cloned();
         let Some(mut record) = record else {
             return false;
         };
         if !record.ending {
             record.ending = true;
-            if let Err(why) = self.save(record).await {
+            if let Err(why) = self.save_under_lock(record, writing).await {
                 warn!(%id, why, "a session is only ended while this app runs");
             }
         }
@@ -705,10 +745,11 @@ impl HostShells {
     /// session again, and its tab says what goes on.
     async fn give_up(&self, id: HeldId) {
         let name = id.to_string();
+        let writing = self.writing(&name).lock_owned().await;
         let record = self.known().iter().find(|one| one.id == name).cloned();
         if let Some(mut record) = record {
             record.ending = false;
-            if let Err(why) = self.save(record).await {
+            if let Err(why) = self.save_under_lock(record, writing).await {
                 warn!(%id, why, "the next start tries to end the session again");
             }
         }
@@ -1115,5 +1156,131 @@ impl HolderDial for Kept {
             shells.end_later(id, &host).await;
             true
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoLinks;
+
+    impl HostLinks for NoLinks {
+        fn link<'a>(
+            &'a self,
+            _: &'a HostId,
+        ) -> BoxFuture<'a, Result<Arc<dyn SshConnection>, String>> {
+            unreachable!()
+        }
+
+        fn helper<'a>(
+            &'a self,
+            _: &'a HostId,
+            _: Option<&'a Arc<dyn SshConnection>>,
+        ) -> BoxFuture<'a, Result<String, NoHelper>> {
+            unreachable!()
+        }
+
+        fn older_helper<'a>(
+            &'a self,
+            _: &'a HostId,
+            _: Option<&'a Arc<dyn SshConnection>>,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<String, NoHelper>> {
+            unreachable!()
+        }
+    }
+
+    #[derive(Default)]
+    struct PausedStore {
+        records: Mutex<Vec<HostSession>>,
+        saving: tokio::sync::Notify,
+        removed: tokio::sync::Notify,
+        proceed: (Mutex<bool>, std::sync::Condvar),
+    }
+
+    impl HostSessionStore for PausedStore {
+        fn load(&self) -> io::Result<Vec<HostSession>> {
+            Ok(self.records.lock().unwrap().clone())
+        }
+
+        fn save(&self, record: &HostSession) -> io::Result<()> {
+            self.saving.notify_one();
+            let (ready, wake) = &self.proceed;
+            let mut ready = ready.lock().unwrap();
+            while !*ready {
+                ready = wake.wait(ready).unwrap();
+            }
+            let mut records = self.records.lock().unwrap();
+            records.retain(|one| one.id != record.id);
+            records.push(record.clone());
+            Ok(())
+        }
+
+        fn remove(&self, id: &str) -> io::Result<()> {
+            self.records.lock().unwrap().retain(|one| one.id != id);
+            self.removed.notify_one();
+            Ok(())
+        }
+
+        fn helped(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn set_helped(&self, _: &[String]) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_removed_while_giving_up_does_not_return() {
+        let store = Arc::new(PausedStore::default());
+        let shells = HostShells::new(
+            Arc::new(NoLinks),
+            store.clone(),
+            Arc::new(|_| unreachable!()),
+            Arc::new(|| Ok([0; 32])),
+            Arc::new(|_| Launch::HISTORY),
+        )
+        .unwrap();
+        let id = HeldId::from_bytes([1; 16]);
+        let host = SavedHost {
+            id: HostId::parse("test").unwrap(),
+            identity: None,
+            login: Endpoint::new(
+                UserName::parse("test").unwrap(),
+                HostName::parse("localhost").unwrap(),
+                22,
+            )
+            .unwrap(),
+        };
+        let mut record = HostSession::new(id, &host, &HeldNote::default());
+        record.ending = true;
+        shells.known().push(record.clone());
+        store.records.lock().unwrap().push(record);
+        let giving_up = tokio::spawn({
+            let shells = shells.clone();
+            async move { shells.give_up(id).await }
+        });
+        store.saving.notified().await;
+        let forgetting = tokio::spawn({
+            let shells = shells.clone();
+            async move { shells.forget(id).await }
+        });
+        // Without serialization, removal completes while the save is paused.
+        // With it, removal waits and runs after the save.
+        let _ = tokio::time::timeout(Duration::from_millis(200), store.removed.notified()).await;
+        *store.proceed.0.lock().unwrap() = true;
+        store.proceed.1.notify_all();
+        giving_up.await.unwrap();
+        forgetting.await.unwrap();
+        assert!(shells.known().is_empty());
+        assert!(
+            store.load().unwrap().is_empty(),
+            "a later restore sees no session"
+        );
+        // A give-up that starts after removal must also leave it absent.
+        shells.give_up(id).await;
+        assert_eq!(store.load().unwrap(), []);
     }
 }
