@@ -17,6 +17,8 @@ import { Root } from "@/app/Root.tsx";
 import { fakeFiles } from "@/ipc/fake-files.ts";
 import { FakeLifecycle } from "@/ipc/fake-lifecycle.ts";
 import { type FilesClient } from "@/ipc/files.ts";
+import { FakeProjectFilesClient } from "@/ipc/fake-project-files.ts";
+import { EditorStore } from "@/features/editor/editor-store.ts";
 import { hostKey, projectKey } from "@/features/hosts/tree-state.ts";
 import { FakeAgents, fakeAgents } from "@/ipc/fake-agents.ts";
 import type { AgentKeyView } from "@/ipc/agents.ts";
@@ -115,10 +117,10 @@ async function setup(options: SetupOptions = {}) {
   return { app, agents, host, projects, lifecycle };
 }
 
-async function show(app: Workbench, width = 1400) {
+async function show(app: Workbench, width = 1400, editor?: EditorStore) {
   return render(
     <div style={{ width, height: 700 }}>
-      <Root shell={app} />
+      <Root shell={app} {...(editor ? { editor } : {})} />
     </div>,
   );
 }
@@ -640,17 +642,19 @@ describe("opening an Agents row", () => {
     const AGENT = "a".repeat(32);
     const SHELL = "b".repeat(32);
 
-    /** What the agent was sent. */
+    /** What was typed in the agent's terminal since `recordAgent`. */
     const written: string[] = [];
     beforeEach(() => void written.splice(0));
+    // The fake session shows no screen, so the keys never get as far as it.
+    const recordAgent = (app: Workbench) => {
+      const { pane } = app.agentActivity.agentPane(key)!;
+      app.workspace.terminal(pane)!.terminal.onData((data) => written.push(data));
+    };
 
     const session = (id = AGENT): TerminalSession => ({
       id,
       ...(id === AGENT ? { agentKey: key } : {}),
-      write: (data) => {
-        if (id === AGENT) written.push(data);
-        return Promise.resolve();
-      },
+      write: () => Promise.resolve(),
       writeBytes: () => Promise.resolve(),
       resize: () => Promise.resolve(),
       acknowledge: () => Promise.resolve(),
@@ -824,6 +828,7 @@ describe("opening an Agents row", () => {
       const front = app.workspace.activeTab?.id;
       answer.resolve?.(session());
       await waitFor(() => expect(app.agentActivity.agentPane(key)).toBeDefined());
+      recordAgent(app);
       await settle();
       expect(app.workspace.activeTab?.id).toBe(front);
     }
@@ -903,9 +908,118 @@ describe("opening an Agents row", () => {
       await expect.poll(row).toBeVisible();
       expect(app.getState().notificationTarget).toEqual(key);
       await userEvent.click(row()!);
-      // The terminal gets the keyboard a frame later.
-      await waitFor(() => expect(app.getState().notificationTarget).toBeUndefined());
+      expect(app.getState().notificationTarget).toBeUndefined();
       await attachBehind(app, answer);
+    });
+
+    it.each(["click on its row", "Enter on its row", "Enter on its tab", "a pane command"])(
+      "leaves the keyboard to the tab in front when the list comes right after %s",
+      async (pick) => {
+        const { app, answer, lifecycle, shown } = await reload("plainAgent");
+        const front = app.workspace.activeTab!;
+        app.tree.setOpen(hostKey(null), true);
+        app.tree.setOpen(projectKey("home"), true);
+        const selector = pick.endsWith("tab")
+          ? `[role="tab"][data-tab-id="${front.id}"]`
+          : `[role="treeitem"][data-key="t:${front.id}"]`;
+        await expect.poll(() => document.querySelector(selector)).toBeVisible();
+        const element = document.querySelector<HTMLElement>(selector)!;
+        element.focus();
+        const typed: string[] = [];
+        app.workspace.terminal(front.focused)!.terminal.onData((data) => typed.push(data));
+        shown.mockClear();
+        if (pick.startsWith("click")) element.click();
+        else if (pick.startsWith("Enter"))
+          element.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+          );
+        else app.commands.run("tab.moveLeft");
+        // Before the frame in which the terminal gets the keyboard.
+        expect(app.getState().notificationTarget).toBeUndefined();
+        expect(lifecycle.doneClicks).toEqual([1]);
+        await attachBehind(app, answer);
+        // On a busy machine that frame can take a while.
+        const shell = app.workspace.terminal(front.focused)!.terminal.element;
+        await waitFor(() => expect(shell?.contains(document.activeElement)).toBe(true));
+        await userEvent.keyboard("dev");
+        expect(typed.join("")).toBe("dev");
+        expect(written).toEqual([]);
+      },
+    );
+
+    it("leaves the keyboard in Find when the person goes there as the agent opens", async () => {
+      const { app, answer, lifecycle, tabId } = await reload("plainAgent");
+      answer.resolve?.(session());
+      await waitFor(() => expect(app.workspace.activeTab?.id).toBe(tabId));
+      await settle();
+      recordAgent(app);
+      expect(app.commands.run("terminal.find").status).toBe("ran");
+      const find = page.getByRole("textbox", { name: "Find", exact: true });
+      await expect.element(find).toBeVisible();
+      const field = find.element();
+      if (!(field instanceof HTMLElement)) throw new Error("not an HTML element");
+      app.workspace.terminal(app.workspace.activeTab!.focused)!.focus();
+      const focusLater = app.focusActivePane.bind(app);
+      const asked = vi.spyOn(app, "focusActivePane").mockImplementation(() => {
+        focusLater();
+        // A press before the next frame.
+        field.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+        field.focus();
+      });
+      lifecycle.openAgentNotice(key);
+      await waitFor(() => expect(lifecycle.doneClicks).toEqual([1, 2]));
+      expect(asked).toHaveBeenCalled();
+      await settle();
+      await expect.element(find).toHaveFocus();
+      await userEvent.keyboard("dev");
+      await expect.element(find).toHaveValue("dev");
+      expect(written).toEqual([]);
+    });
+
+    it("shows the agent in place of the file open over its own tab", async () => {
+      const { workspace, sessions, answer } = await kept("plainAgent");
+      answer.resolve?.(session());
+      const { app, lifecycle } = await setup({ workspace, sessions });
+      const files = new FakeProjectFilesClient();
+      await files.create("home", "notes.txt", "file");
+      await files.write("home", "notes.txt", "work");
+      const editor = new EditorStore();
+      await show(app, 1400, editor);
+      lifecycle.openAgentNotice(key);
+      await waitFor(() => expect(lifecycle.doneClicks).toEqual([1]));
+      const tab = app.workspace.activeTab?.id;
+      expect(app.agentActivity.agentPane(key)?.tab.id).toBe(tab);
+      recordAgent(app);
+      editor.open({
+        projectId: "home",
+        projectName: "Home",
+        host: "This computer",
+        hostId: null,
+        scope: { host: null, root: "/home/me", context: "test" },
+        files: {
+          read: (project, path) => files.read(project, path),
+          readRange: (project, path, offset, length) =>
+            files.readRange(project, path, offset, length),
+          write: (project, _scope, path, body, { expected }) =>
+            files.save(project, path, body, expected),
+        },
+        path: "notes.txt",
+      });
+      // As a file picked in the tree does.
+      app.tabs.setFileBehind("home", false);
+      const text = page.getByRole("textbox", { name: /notes\.txt/ });
+      await expect.element(text).toHaveFocus();
+      lifecycle.openAgentNotice(key);
+      await waitFor(() => expect(lifecycle.doneClicks).toEqual([1, 2]));
+      await waitFor(() =>
+        expect(app.activeController()?.terminal.element?.contains(document.activeElement)).toBe(
+          true,
+        ),
+      );
+      await userEvent.keyboard("dev");
+      expect(written.join("")).toBe("dev");
+      expect(app.workspace.activeTab?.id).toBe(tab);
+      expect(editor.getSnapshot().docs.get("home")).toMatchObject({ dirty: false });
     });
 
     it("drops the click once a press opens the palette, which has a field", async () => {

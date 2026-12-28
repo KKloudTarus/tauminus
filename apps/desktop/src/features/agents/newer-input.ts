@@ -5,10 +5,9 @@
 // newer choice drops the click, and an open menu keeps the keyboard.
 
 import type { Workbench } from "@/app/workbench.ts";
-import { LAYER_ATTR, PRESS_FOCUS_ATTR } from "@/design/focus.ts";
+import { EDITABLE, LAYER_ATTR, PRESS_FOCUS_ATTR } from "@/design/focus.ts";
 
 const MENU = `[${LAYER_ATTR}]:is([role="menu"],[role="listbox"])`;
-const EDITABLE = 'input,textarea,select,[contenteditable]:not([contenteditable="false"])';
 /** What a press chooses: a tab, the terminal it puts the keyboard in, or a key of the phone's. */
 const CHOICE = `[role="tab"],[${PRESS_FOCUS_ATTR}],.tm-phone-keys`;
 const MODIFIERS = new Set(["Alt", "AltGraph", "CapsLock", "Control", "Meta", "Shift"]);
@@ -25,7 +24,7 @@ export function subscribeMenus(listener: () => void): () => void {
   return () => observer.disconnect();
 }
 
-/** Typing anywhere, a choice in a menu, or a press on a tab or a terminal. */
+/** Typing anywhere, a choice in a menu, or a tab or a terminal that is picked. */
 function choosesElsewhere(event: Event): boolean {
   const { target } = event;
   if (!(target instanceof Element)) return false;
@@ -35,16 +34,17 @@ function choosesElsewhere(event: Event): boolean {
   if (target.closest(MENU)) return key !== "Escape";
   return (
     target.closest(EDITABLE) !== null ||
-    (event.type === "pointerdown" && target.closest(CHOICE) !== null)
+    (event.type === "pointerdown" && target.closest(CHOICE) !== null) ||
+    ((key === "Enter" || key === " ") && target.closest('[role="tab"]') !== null)
   );
 }
 
 /**
  * Calls `chosen` once the person types or picks something else: also when a
  * key or a click of theirs puts the keyboard in a field or a terminal, as Tab
- * into a search does, or when another pane is shown after they did something,
- * such as pick a row of the tree. Retry in a list that failed to load is no
- * such choice.
+ * into a search does, or when another pane is shown after they did something.
+ * `TabController.showTab` drops the click by itself, also for the tab in
+ * front. Retry in a list that failed to load is no such choice.
  */
 export function watchNewerInput(app: Workbench, chosen: () => void): () => void {
   if (typeof window === "undefined") return () => {};
@@ -54,12 +54,11 @@ export function watchNewerInput(app: Workbench, chosen: () => void): () => void 
   // Set while a key or a click may move the focus: at once, or in the next
   // frame as `focusActivePane` does. The app also moves it by itself, such as
   // to a prompt.
-  let cause: { readonly by: "key" | "row" | "press" } | undefined;
+  let cause: { readonly by: "key" | "press" } | undefined;
   const moves = (event: Event) => {
     if (event instanceof KeyboardEvent && (event.key === "Escape" || MODIFIERS.has(event.key)))
       return;
-    const inRow = event.target instanceof Element && event.target.closest('[role="treeitem"]');
-    const own = { by: event.type === "keydown" ? "key" : inRow ? "row" : "press" } as const;
+    const own = { by: event.type === "keydown" ? "key" : "press" } as const;
     cause = own;
     // The timer runs after all that waits for this frame.
     requestAnimationFrame(() =>

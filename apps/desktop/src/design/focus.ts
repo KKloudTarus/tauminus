@@ -32,6 +32,32 @@ export function useFieldFocus() {
 export const FOCUSABLE =
   'a[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
 
+/** What takes typed text. A terminal has one of these too. */
+export const EDITABLE = 'input,textarea,select,[contenteditable]:not([contenteditable="false"])';
+
+/**
+ * Follows whether a key or a press moves the keyboard to a field other than a
+ * terminal from now on. The returned call ends that and gives the answer.
+ */
+export function watchFieldFocus(): () => boolean {
+  if (typeof window === "undefined") return () => false;
+  let acted = false;
+  let inField = false;
+  const input = () => (acted = true);
+  const focused = ({ target }: FocusEvent) => {
+    if (acted && target instanceof Element)
+      inField = target.closest(EDITABLE) !== null && target.closest(".xterm") === null;
+  };
+  const events = ["keydown", "pointerdown", "click"] as const;
+  for (const event of events) window.addEventListener(event, input, true);
+  window.addEventListener("focusin", focused, true);
+  return () => {
+    for (const event of events) window.removeEventListener(event, input, true);
+    window.removeEventListener("focusin", focused, true);
+    return inField;
+  };
+}
+
 /** Marks a control that focuses its own input when pressed, such as a terminal. */
 export const PRESS_FOCUS_ATTR = "data-tm-press-focus";
 

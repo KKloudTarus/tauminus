@@ -151,11 +151,12 @@ export class TabController {
   }
 
   /**
-   * Shows a tab the user chose and focuses its pane. A picked project gives
-   * way, also when the tab was active already and the workspace sees no
-   * change.
+   * Shows a tab the user chose and focuses its pane. A picked project and a
+   * clicked notification that still waits give way, also when the tab was
+   * active already and the workspace sees no change.
    */
   showTab(tabId: string): void {
+    this.#app.agentActivity.dropNotification();
     this.#app.workspace.activateTab(tabId);
     if (this.#app.workspace.activeTab?.id !== tabId) return;
     if (this.#state.pickedProject !== undefined) {

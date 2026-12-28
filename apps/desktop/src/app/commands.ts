@@ -164,6 +164,7 @@ export function registerCommands(shell: Workbench): void {
   const refocus =
     (act: () => void): Command["run"] =>
     () => {
+      shell.agentActivity.dropNotification();
       act();
       shell.focusActivePane();
     };

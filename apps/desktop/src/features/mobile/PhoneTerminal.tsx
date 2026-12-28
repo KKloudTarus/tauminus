@@ -200,6 +200,7 @@ export function PhoneTerminalHeader({
   const title = active ? names.get(active.id) || "Terminal" : "Terminal";
   const Icon = icons[active?.kind ?? "terminal"];
   const choose = (tab: Tab, pane?: string) => {
+    shell.agentActivity.dropNotification();
     // Closing the sheet restores its opener. Focus the chosen pane after that cleanup.
     flushSync(() => {
       workspace.activateTab(tab.id);

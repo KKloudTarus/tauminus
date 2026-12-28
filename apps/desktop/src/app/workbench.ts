@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { composing } from "@/design/focus.ts";
+import { composing, watchFieldFocus } from "@/design/focus.ts";
 import {
   agentKeyId,
   agentsClient,
@@ -497,8 +497,12 @@ export class Workbench {
   }
 
   focusActivePane(): void {
-    // Wait a frame: a split or new tab mounts its view first.
-    requestAnimationFrame(() => this.focusShownPane());
+    // Wait a frame: a split or new tab mounts its view first. A field the
+    // person goes to meanwhile, such as Find, keeps the keyboard.
+    const inField = watchFieldFocus();
+    requestAnimationFrame(() => {
+      if (!inField()) this.focusShownPane();
+    });
   }
 
   /**
