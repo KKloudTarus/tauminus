@@ -1137,6 +1137,8 @@ fn an_open_that_is_given_up_leaves_nothing_on_the_host() {
     let Some(host) = Host::start(&[]) else { return };
     runtime().block_on(async {
         let run = host.run();
+        // Establish the fixture's transport before timing session cancellation.
+        HostWay::link(&*run.app).await.unwrap();
         let options = SessionOptions::default();
         let mut given_up = 0;
         for (n, after) in [0, 2, 5, 10, 20, 35, 50, 80, 120, 200, 400]
