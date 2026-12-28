@@ -27,7 +27,7 @@ import {
 import {
   attentionRows,
   cliName,
-  isInProgress,
+  displayStatus,
   questionTime,
   statusLabel,
   type ListedAgent,
@@ -130,7 +130,12 @@ function NeedsInputPopover({ shell, opener }: { shell: Workbench; opener: HTMLEl
     shell.workspace.subscribe,
     shell.workspace.getSnapshot,
   );
-  const running = (snapshot?.rows ?? []).filter((row) => !row.cancelling && isInProgress(row));
+  // Working by the one table, from both sources; a cancel has its own word
+  // on its row in Agents. Neither adds to attention.
+  const running = (snapshot?.rows ?? []).filter(
+    (row) => !row.cancelling && displayStatus(row).group === "working",
+  );
+  const runningFound = runs.filter((run) => displayStatus(run.row).group === "working");
   const describe = (row: ListedAgent) => {
     const session = agentSessionName(row, plainNames);
     const host = labels.host(row.key.hostId);
@@ -230,7 +235,7 @@ function NeedsInputPopover({ shell, opener }: { shell: Workbench; opener: HTMLEl
             </li>
           ))}
         </ul>
-        {running.length > 0 && (
+        {running.length + runningFound.length > 0 && (
           <section aria-label="Running sessions" className="mt-1 border-t border-line p-2">
             <h3 className="font-semibold">Running sessions</h3>
             <ul>
@@ -241,15 +246,35 @@ function NeedsInputPopover({ shell, opener }: { shell: Workbench; opener: HTMLEl
                     <button
                       type="button"
                       data-flyout-row
-                      className="tm-flyout-row text-left"
+                      className="tm-flyout-row gap-2 text-left"
                       onClick={() => open(row)}
                     >
-                      {cliName(row.cli)} · {visibleText(target.session)} · {statusLabel(row)}
-                      {row.stale && " (last known)"} · {visibleText(target.place)}
+                      <span className="min-w-0 flex-1 truncate">
+                        {cliName(row.cli)} · {visibleText(target.session)} · {statusLabel(row)}
+                        {row.stale && " (last known)"} · {visibleText(target.place)}
+                      </span>
+                      <AgentStatusIcon status={{ kind: "row", row }} />
                     </button>
                   </li>
                 );
               })}
+              {runningFound.map((run) => (
+                <li key={run.row.observationId}>
+                  <button
+                    type="button"
+                    data-flyout-row
+                    className="tm-flyout-row gap-2 text-left"
+                    onClick={() => openRun({ kind: "observed", ref: refOf(run.row) })}
+                  >
+                    <span className="min-w-0 flex-1 truncate">
+                      {cliName(run.row.cliId)} · {visibleText(observedRunName(shell, run))} ·{" "}
+                      {statusLabel(run.row)}
+                      {run.row.stale && " (last known)"} · found in terminal
+                    </span>
+                    <AgentStatusIcon status={{ kind: "observed", row: run.row }} />
+                  </button>
+                </li>
+              ))}
             </ul>
           </section>
         )}

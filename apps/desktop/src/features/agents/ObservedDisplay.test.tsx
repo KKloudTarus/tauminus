@@ -563,6 +563,58 @@ it("marks the status of both sources in Needs input as the list does", async () 
   expect(marks(popover.element())).toEqual(expected);
 });
 
+/** Opens Needs input from the status bar and gives its Running sessions. */
+async function runningSessions() {
+  await page.getByRole("button", { name: "Nothing needs attention" }).click();
+  return page
+    .getByRole("dialog", { name: "Needs input" })
+    .getByRole("region", { name: "Running sessions" });
+}
+it("lists the working agents of both sources in Running sessions with their marks", async () => {
+  const shell = await boot();
+  plain(shell);
+  shell.workspace.newTab(HOME_TERMINAL);
+  const typed = shell.workspace.activeTab!;
+  shell.workspace.newTab(HOME_TERMINAL);
+  const front = shell.workspace.activeTab!;
+  const [, found] = await sessions(shell, 3);
+  fakeAgents.report(fakeAgents.rows()[0]!.key, { activity: "working" });
+  source.put(observed({ sessionId: found!, cliId: "codex", activity: "working" }));
+  await expect.element(page.getByRole("button", { name: "Nothing needs attention" })).toBeVisible();
+
+  let running = await runningSessions();
+  const rows = running.getByRole("button");
+  await vi.waitFor(() => expect(rows.elements()).toHaveLength(2));
+  const working = () => running.element().querySelectorAll('[role="img"][aria-label="Working"]');
+  expect(working()).toHaveLength(2);
+  expect(running.element().querySelectorAll(".tm-spinner")).toHaveLength(2);
+  // Neither counts as attention.
+  await expect
+    .element(page.getByRole("heading", { name: "Nothing needs attention" }))
+    .toBeVisible();
+
+  // Reduced motion keeps both marks, still.
+  document.documentElement.setAttribute("data-motion", "reduced");
+  for (const mark of running.element().querySelectorAll(".tm-spinner")) {
+    expect(getComputedStyle(mark.querySelector(".tm-spinner-mark")!).display).toBe("block");
+    expect(getComputedStyle(mark.querySelector(".tm-spinner-arc")!).display).toBe("none");
+  }
+  document.documentElement.removeAttribute("data-motion");
+
+  // Each row opens its own pane.
+  await running.getByRole("button", { name: /found in terminal/ }).click();
+  expect(shell.workspace.activeTab?.id).toBe(typed.id);
+  shell.workspace.activateTab(front.id);
+  running = await runningSessions();
+  const managed = running
+    .getByRole("button")
+    .elements()
+    .find((row) => !/found in terminal/.test(row.textContent ?? ""));
+  await userEvent.click(managed!);
+  expect(shell.workspace.activeTab?.id).not.toBe(front.id);
+  expect(shell.workspace.activeTab?.id).not.toBe(typed.id);
+});
+
 it("shows the kind of a found run's request on a touch row", async () => {
   const shell = await boot();
   shell.workspace.newTab(HOME_TERMINAL);
