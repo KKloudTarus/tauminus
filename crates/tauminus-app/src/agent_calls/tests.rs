@@ -2647,3 +2647,18 @@ async fn a_reply_to_a_shell_that_only_sent_says_it_cannot_receive() {
     let reply = world.calls.send(root, "a0000000", "hello").await;
     assert_eq!(reply.unwrap_err().code(), "not_found");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_limits_file_of_another_shape_or_type_launches_nothing() {
+    for text in ["null\n", "max_depth: !!str 2\n", "max_children: !!str 3\n"] {
+        let world = world();
+        let shell = world.shell();
+        world.limits(text);
+        let start = request("codex", false, "x");
+        let error = world.calls.start(shell, start).await.expect_err(text);
+        assert_eq!(error.code(), "config", "{text:?}");
+        assert!(error.to_string().contains(LIMITS), "{error}");
+        settle().await;
+        assert_eq!(world.launches().len(), 0, "{text:?}");
+    }
+}

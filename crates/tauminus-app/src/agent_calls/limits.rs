@@ -20,17 +20,57 @@ pub struct LimitsError {
 }
 
 /// A YAML mapping of the optional keys `max_depth` and `max_children`. An
-/// empty file is the defaults.
+/// empty or comment-only file is the defaults.
 ///
 /// # Errors
 /// Anything else, with the line when the parser knows it.
 pub fn parse(text: &str) -> Result<Limits, LimitsError> {
+    // Only an empty file is the defaults: `null` and `~` are values.
+    if is_empty(text) {
+        return Ok(Limits::default());
+    }
     yaml_serde::from_str::<File>(text)
         .map(|file| file.0)
         .map_err(|error| LimitsError {
             line: error.location().map(|at| at.line()),
             why: error.to_string(),
         })
+}
+
+/// Whether `text` holds no value: only blank lines, comments and `---`.
+fn is_empty(text: &str) -> bool {
+    text.trim_start_matches('\u{feff}').lines().all(|line| {
+        let line = line.trim();
+        let line = match line.strip_prefix("---") {
+            Some(rest) if rest.is_empty() || rest.starts_with([' ', '\t']) => rest.trim_start(),
+            _ => line,
+        };
+        line.is_empty() || line.starts_with('#')
+    })
+}
+
+/// Reads the value of either key. It asks for whatever is there, so that a
+/// value tagged as something else, as `!!str 2`, is that and not a number.
+struct Count;
+
+impl<'de> de::DeserializeSeed<'de> for Count {
+    type Value = u32;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<u32, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl de::Visitor<'_> for Count {
+    type Value = u32;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a whole number from 0 to 4294967295")
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<u32, E> {
+        u32::try_from(value).map_err(|_| E::invalid_value(de::Unexpected::Unsigned(value), &self))
+    }
 }
 
 /// Reads one key. A key already taken is refused while the parser is still at
@@ -76,15 +116,6 @@ impl<'de> de::Visitor<'de> for LimitsVisitor {
         f.write_str("a mapping of max_depth and max_children")
     }
 
-    // An empty document.
-    fn visit_none<E: de::Error>(self) -> Result<Limits, E> {
-        Ok(Limits::default())
-    }
-
-    fn visit_unit<E: de::Error>(self) -> Result<Limits, E> {
-        Ok(Limits::default())
-    }
-
     fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Limits, A::Error> {
         let (mut depth, mut children) = (None, None);
         while let Some(is_depth) = map.next_key_seed(Key {
@@ -92,7 +123,7 @@ impl<'de> de::Visitor<'de> for LimitsVisitor {
             children_taken: children.is_some(),
         })? {
             let slot = if is_depth { &mut depth } else { &mut children };
-            *slot = Some(map.next_value::<u32>()?);
+            *slot = Some(map.next_value_seed(Count)?);
         }
         Ok(Limits {
             max_depth: depth.unwrap_or(Limits::default().max_depth),
@@ -121,7 +152,14 @@ mod tests {
             max_children: None,
         };
         assert_eq!(Limits::default(), defaults);
-        for text in ["", "\n", "# nothing here\n", "{}", "~\n", "---\n"] {
+        for text in [
+            "",
+            "\n",
+            "# nothing here\n",
+            "\u{feff}# no\n",
+            "{}",
+            "---\n",
+        ] {
             assert_eq!(parse(text), Ok(defaults), "{text:?}");
         }
         assert_eq!(
@@ -161,6 +199,11 @@ mod tests {
             ("0: 3\n", 1, "unknown field"),
             ("- 1\n- 2\n", 1, "mapping"),
             ("two\n", 1, "mapping"),
+            ("~\n", 1, "mapping"),
+            ("null\n", 1, "mapping"),
+            ("# x\n--- ~\n", 2, "mapping"),
+            ("max_depth: !!str 2\n", 1, "max_depth"),
+            ("max_children: !!str 3\n", 1, "max_children"),
         ] {
             let error = parse(text).expect_err(text);
             assert_eq!(error.line, Some(line), "{text:?}: {error}");
