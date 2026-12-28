@@ -2145,27 +2145,35 @@ mod tests {
         folder: &std::path::Path,
         stop: Option<&(String, String)>,
     ) -> std::process::Child {
-        spawn_logged(launch, folder, stop, None)
+        spawn_logged(launch, folder, stop, None, None)
     }
 
     /// [`spawn_stoppable`], with what the launch writes to its standard
-    /// error in `errors`, when given.
+    /// error in `errors`, and the letter it maps in `made`, when given.
     #[cfg(windows)]
     fn spawn_logged(
         launch: &LaunchPlan,
         folder: &std::path::Path,
         stop: Option<&(String, String)>,
         errors: Option<&std::path::Path>,
+        made: Option<&std::path::Path>,
     ) -> std::process::Child {
         let mut command = std::process::Command::new("powershell.exe");
         command
             .args(["-NoLogo", "-NoProfile", "-EncodedCommand", &local_command()])
             .envs(local_env(launch, folder.to_str()).unwrap())
+            .env(
+                format!("{LAUNCH_PREFIX}SCRIPT"),
+                format!(".{}", test_script()),
+            )
             .envs(stop.cloned())
             .env(NO_SCRIPTS.0, NO_SCRIPTS.1)
             .current_dir(folder);
         if let Some(errors) = errors {
             command.stderr(std::fs::File::create(errors).unwrap());
+        }
+        if let Some(made) = made {
+            command.env(MADE_FILE, made);
         }
         let since = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2177,6 +2185,29 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(child.id(), since);
         child
+    }
+
+    /// The variable that names the file the tests' copy of the script
+    /// writes a letter to once it has mapped it ([`test_script`]).
+    #[cfg(windows)]
+    const MADE_FILE: &str = "TAUMINUS_TEST_MADE";
+
+    /// The launch script with one line more: once it has mapped a letter,
+    /// it writes the letter to the file [`MADE_FILE`] names, when given.
+    /// A launch that uses a letter mapped already writes nothing, so the
+    /// file proves that the letter is the launch's.
+    #[cfg(windows)]
+    fn test_script() -> String {
+        let mapped = "$network.MapNetworkDrive($name, $share, $false)\n                            $letter = $name\n";
+        let script = script();
+        assert_eq!(script.matches(mapped).count(), 1);
+        script.replacen(
+            mapped,
+            &format!(
+                "{mapped}                            if ($env:{MADE_FILE}) {{ [IO.File]::WriteAllText($env:{MADE_FILE}, $name) }}\n"
+            ),
+            1,
+        )
     }
 
     /// When each launch the tests started began, in milliseconds since 1970,
@@ -2800,13 +2831,17 @@ mod tests {
     #[test]
     fn a_test_folder_is_new_and_leaves_an_earlier_one_alone() {
         use std::os::windows::fs::OpenOptionsExt as _;
+        // Each made new by this test, so nothing it writes or removes was
+        // anyone else's, under the name a folder of `scratch` would have.
         let earlier = |tag: &str| {
-            let dir =
-                std::env::temp_dir().join(format!("tauminus-plain-{tag}-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            dir
+            let held = tempfile::Builder::new()
+                .prefix(&format!("tauminus-plain-{tag}-"))
+                .tempdir()
+                .unwrap();
+            (crate::ipc_tests::physical(held.path()), held)
         };
-        let (theirs, stale) = (earlier("earlier-file"), earlier("earlier-cd"));
+        let ((theirs, theirs_held), (stale, stale_held)) =
+            (earlier("earlier-file"), earlier("earlier-cd"));
         std::fs::write(theirs.join("sentinel"), b"theirs").unwrap();
         std::fs::write(stale.join("cd.txt"), "Z:\\\r\n").unwrap();
         // Read sharing only: nobody may delete it while it is open.
@@ -2831,8 +2866,8 @@ mod tests {
         drop(one);
         assert!(!gone.exists());
         drop(held);
-        std::fs::remove_dir_all(&theirs).unwrap();
-        std::fs::remove_dir_all(&stale).unwrap();
+        drop((theirs_held, stale_held));
+        assert!(!theirs.exists() && !stale.exists());
     }
 
     #[cfg(windows)]
@@ -3097,6 +3132,47 @@ mod tests {
         assert!(after.contains(&(other, share)), "{after:?}");
     }
 
+    /// A letter mapped to a launch's share before the launch starts, by the
+    /// person or by another process at any moment before it, lends the
+    /// launch its letter and stays: a test that would remove its launch's
+    /// letter by force fails without touching it, and the cleanup of a
+    /// test that fails while the launch runs leaves it.
+    #[cfg(windows)]
+    #[test]
+    fn a_letter_a_launch_found_mapped_survives_its_test() {
+        // A name for the share no other test's launch uses: the mapping
+        // outlives this test's turn, when the tests that launch take theirs.
+        let share =
+            share_of(&unc(&std::env::temp_dir())).replacen(r"\\localhost\", r"\\127.0.0.1\", 1);
+        let seen = std::sync::Mutex::new(None);
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _launches = one_launcher();
+            // Not with `map`: this mapping is not the test's.
+            let theirs = free_letters()[0].clone();
+            ps(&format!(
+                "(New-Object -ComObject WScript.Network).MapNetworkDrive('{theirs}', '{share}', $false)"
+            ));
+            *seen.lock().unwrap() = Some((theirs.clone(), None));
+            let run = start_waiting_through("lent", "127.0.0.1");
+            let refused =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| owned(&run))).is_err();
+            *seen.lock().unwrap() = Some((theirs, Some((run.drive.clone(), run.made, refused))));
+            panic!("the test fails while its launch runs");
+        }));
+        let _launches = one_launcher();
+        let (theirs, run) = seen.lock().unwrap().clone().unwrap();
+        let after = mapped();
+        if after.contains(&(theirs.clone(), share.clone())) {
+            unmap(&theirs, false);
+        }
+        assert!(failed.is_err());
+        let (lent, made, refused) = run.unwrap();
+        assert_eq!(lent.1, share);
+        assert!(!made && refused);
+        assert!(after.contains(&(theirs, share)), "{after:?}");
+        assert!(after.contains(&lent), "{after:?}");
+    }
+
     /// The network drives once they are `expected` again, or as they are
     /// after 10 seconds. Windows can still list a letter for a moment after
     /// its removal returned; one left behind is still there by then.
@@ -3355,6 +3431,9 @@ mod tests {
         dir: Scratch,
         child: std::process::Child,
         drive: (String, String),
+        /// Whether the launch mapped the letter itself, as its copy of the
+        /// script wrote. Else someone else's mapping lent it the letter.
+        made: bool,
         share: String,
         pipe: String,
     }
@@ -3391,9 +3470,18 @@ mod tests {
 
     #[cfg(windows)]
     fn start_waiting(tag: &str) -> Waiting {
-        let before = mapped();
+        start_waiting_through(tag, "localhost")
+    }
+
+    /// [`start_waiting`], with the folder's share named through `server`.
+    #[cfg(windows)]
+    fn start_waiting_through(tag: &str, server: &str) -> Waiting {
         let dir = scratch(tag);
-        let share = unc(&dir.join("work"));
+        let share = std::path::PathBuf::from(unc(&dir.join("work")).to_str().unwrap().replacen(
+            r"\\localhost\",
+            &format!(r"\\{server}\"),
+            1,
+        ));
         let waits = dir.join("waits.cmd");
         std::fs::write(
             &waits,
@@ -3406,6 +3494,7 @@ mod tests {
             &share,
             Some(&variable),
             Some(&dir.join("launcher.err")),
+            Some(&dir.join("made.txt")),
         );
         let mut cd = String::new();
         eventually("the launcher never ran", || {
@@ -3413,7 +3502,11 @@ mod tests {
             !cd.is_empty()
         });
         let drive = (cd[..2].to_ascii_uppercase(), share_of(&share));
-        if !before.contains(&drive) {
+        // Only the launch knows whether it mapped the letter: one mapped
+        // before it, even after anything the test could look at, is lent.
+        let made = std::fs::read_to_string(dir.join("made.txt"))
+            .is_ok_and(|letter| letter.eq_ignore_ascii_case(&drive.0));
+        if made {
             made_now().push(drive.clone());
         }
         assert!(mapped().contains(&drive), "{drive:?}");
@@ -3421,9 +3514,23 @@ mod tests {
             dir,
             child,
             drive,
+            made,
             share: share.to_str().unwrap().to_owned(),
             pipe,
         }
+    }
+
+    /// The letter of a waiting launch that mapped it, for a test that
+    /// removes it by force. A letter the launch found mapped is someone
+    /// else's, and the test fails before it touches it.
+    #[cfg(windows)]
+    fn owned(run: &Waiting) -> (String, String) {
+        assert!(
+            run.made,
+            "the launch used {:?}, which it did not map; only a letter a test's launch mapped is the test's to remove",
+            run.drive
+        );
+        run.drive.clone()
     }
 
     /// Lets a waiting launch's batch launcher end with 0 and waits for the
@@ -3553,7 +3660,7 @@ mod tests {
         let _launches = one_launcher();
         let before = mapped();
         let mut run = start_waiting(tag);
-        let (letter, share) = run.drive.clone();
+        let (letter, share) = owned(&run);
         if replace {
             ps(&format!(
                 "$n = New-Object -ComObject WScript.Network; $n.RemoveNetworkDrive('{letter}', $true, $false); $n.MapNetworkDrive('{letter}', '{share}')"
@@ -3636,7 +3743,7 @@ mod tests {
         assert_eq!(free_letters(), std::slice::from_ref(last));
         // A stop the script does not answer, as over SSH.
         let mut first = start_waiting("one-letter-first");
-        assert_eq!(&first.drive.0, last);
+        assert_eq!(&owned(&first).0, last);
         let script = first.child.id();
         let batch = child_named(script, "cmd.exe");
         kill(script);
@@ -3712,7 +3819,7 @@ mod tests {
         let _launches = one_launcher();
         let before = mapped();
         let mut run = start_waiting(tag);
-        let (letter, share) = run.drive.clone();
+        let (letter, share) = owned(&run);
         let remembered = matches!(replacement, Replacement::Remembered);
         unmap(&letter, false);
         map(&letter, &share, remembered);
@@ -3807,6 +3914,7 @@ exit 0"
         let _launches = one_launcher();
         let before = mapped();
         let mut run = start_waiting("own");
+        owned(&run);
         assert!(free_letters().iter().all(|letter| *letter != run.drive.0));
         assert!(finish(&mut run).success());
         let after = settled(&before);
@@ -3981,7 +4089,7 @@ exit 0"
         let _launches = one_launcher();
         let before = mapped();
         let mut run = start_waiting(tag);
-        let (letter, share) = run.drive.clone();
+        let (letter, share) = owned(&run);
         let below = &run.share[share.len()..];
         let file = format!(r"{letter}{below}\held.txt");
         std::fs::write(&file, b"held").unwrap();
