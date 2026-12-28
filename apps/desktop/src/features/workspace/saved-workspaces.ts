@@ -859,7 +859,7 @@ export class SavedWorkspaces {
     const asking = new Map<TerminalController, () => void>();
     let shownAll = false;
     // The person had a tab for each of these. One they closed stays closed.
-    const named = this.#terminals().map((terminal) => terminal.keptSession);
+    const named = new Set(this.#terminals().map((terminal) => terminal.keptSession));
     const look = async (answered: TerminalController): Promise<void> => {
       // Each pane is a reason to look once.
       asking.get(answered)?.();
@@ -872,7 +872,11 @@ export class SavedWorkspaces {
       for (const id of named) if (id !== undefined) live.forget(id);
       // Known rows can open even when another holder has not answered. Keep
       // this watcher until discovery is complete rather than nesting watchers.
-      if (!this.#heldWorkspace) this.#openBehind(live, false);
+      if (!this.#heldWorkspace) {
+        // A later response can still list a tab opened here and since closed.
+        for (const one of live.unclaimed()) named.add(one.id);
+        this.#openBehind(live, false);
+      }
       if (live.unknown) {
         if (asking.size === 0) this.#sayUnlisted();
         return;

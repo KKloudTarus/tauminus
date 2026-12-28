@@ -270,6 +270,66 @@ describe("a page that loads while sessions run", () => {
     },
   );
 
+  it.each([false, true])(
+    "keeps a newly discovered tab closed when a later lookup completes: %s",
+    async (complete) => {
+      const backend = new Backend();
+      const store = fakeWorkspace();
+      const saved = [backend.run({ outlives: true }), backend.run({ outlives: true })];
+      await load(backend, store);
+      await settle();
+      const known = backend.run({ outlives: true });
+      const page = backend.page.bind(backend);
+      const answers = new Map<string, () => void>();
+      let release: (() => void) | undefined;
+      const delayed = new Promise<void>((resolve) => (release = resolve));
+      const discover = vi
+        .fn<NonNullable<SessionClient["discovery"]>>()
+        .mockResolvedValueOnce({ sessions: [], complete: false })
+        .mockResolvedValueOnce({ sessions: [known.view], complete: false })
+        .mockImplementation(async () => {
+          await delayed;
+          return { sessions: [known.view], complete };
+        });
+      vi.spyOn(backend, "page").mockImplementation(() => {
+        const made = page();
+        const attach = made.client.attach!.bind(made.client);
+        made.client.attach = async (...args) => {
+          if (args[0] !== known.view.id)
+            await new Promise<void>((resolve) => answers.set(args[0], resolve));
+          return attach(...args);
+        };
+        made.client.discovery = discover;
+        return made;
+      });
+      const app = await load(backend, store);
+      await vi.waitFor(() => expect(answers.size).toBe(2));
+      answers.get(saved[0]!.view.id)!();
+      await vi.waitFor(() => expect(known.attaches).toBe(1));
+      answers.get(saved[1]!.view.id)!();
+      await vi.waitFor(() => expect(discover).toHaveBeenCalledTimes(3));
+      const tab = app.workspace
+        .getSnapshot()
+        .tabs.find(
+          (one) =>
+            one.root &&
+            paneIds(one.root).some(
+              (id) => app.workspace.terminal(id)?.keptSession === known.view.id,
+            ),
+        );
+      expect(tab).toBeDefined();
+      const openTemplate = vi.spyOn(app.workspace, "openTemplate");
+      const closing = terminals(app).find((one) => one.keptSession === known.view.id)!;
+      app.workspace.closeTab(tab!.id);
+      await closing.closed;
+      release!();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(openTemplate).not.toHaveBeenCalled();
+      expect(terminals(app).some((one) => one.keptSession === known.view.id)).toBe(false);
+      expect(known.attaches).toBe(1);
+    },
+  );
+
   it("offers Try again through the workspace toast when closing a recovery record fails", async () => {
     const backend = new Backend();
     const held = backend.run({ end: { exitCode: null, lost: true } });
