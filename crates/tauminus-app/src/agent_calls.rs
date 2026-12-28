@@ -18,6 +18,8 @@
 //! The nodes and the waits are under one lock, never held across an await or
 //! a call to an adapter or the launcher. A state is checked and a wait
 //! registered under the same hold, and so are the limits and an insert.
+//! `AgentAdapter::hook` is the one call made under it: taking the held
+//! messages and the change of the turn are one step.
 //!
 //! # One report
 //!
@@ -310,6 +312,8 @@ struct Entry {
     hook_result: Option<(Reason, Option<String>)>,
     /// Stops and ends so far.
     turns: u64,
+    /// Hooks that ended a turn: each one took what was held.
+    stop_hooks: u64,
     linked: bool,
     /// Its result is still wanted: listed and readable.
     kept: bool,
@@ -333,6 +337,7 @@ impl Entry {
             closing: None,
             hook_result: None,
             turns: 0,
+            stop_hooks: 0,
             linked: true,
             kept: true,
         }
@@ -900,48 +905,48 @@ impl AgentCalls {
         reason = "every command is async for its caller"
     )]
     pub async fn hook(&self, session: SessionId, cli: &str, hook: &Hook) -> HookReply {
-        let (adapter, intro, held) = {
-            let book = self.lock();
-            let Some(entry) = book.agents.get(&session).filter(|entry| {
+        let (reply, debt) = {
+            // One hold: a message is queued before this takes the queue, or
+            // its sender sees that the hook has run.
+            let mut book = self.lock();
+            let Some(entry) = book.agents.get_mut(&session).filter(|entry| {
                 entry.node.cli.command() == Some(cli) && !entry.ended() && !entry.exited
             }) else {
                 return HookReply::default();
             };
             // A headless worker takes its held messages in its next run.
-            let held = if entry.node.headless {
-                Vec::new()
+            let held: &[String] = if entry.node.headless {
+                &[]
             } else {
-                entry.node.held.clone()
+                &entry.node.held
             };
-            (Arc::clone(&entry.adapter), entry.intro.clone(), held)
-        };
-        let Ok(reply) = adapter.hook(hook, &intro, &held) else {
-            warn!(cli, "a hook could not be read");
-            return HookReply::default();
-        };
-        if let Some(event) = reply.event.clone() {
-            let debt = {
-                let mut book = self.lock();
-                // A stop whose output carries the held messages delivered them.
-                let delivered = matches!(event, AgentEvent::Stopped(..))
-                    && !reply.stdout.is_empty()
-                    && !held.is_empty();
-                if delivered && let Some(entry) = book.agents.get_mut(&session) {
-                    let sent = held.len().min(entry.node.held.len());
-                    entry.node.held.drain(..sent);
-                }
-                let debt = self.observe(&mut book, session, event);
-                if delivered {
-                    drop(self.apply(&mut book, session, AgentEvent::Working));
-                }
-                self.deliver_task(&mut book, session);
-                debt
+            let offered = held.len();
+            let Ok(reply) = entry.adapter.hook(hook, &entry.intro, held) else {
+                warn!(cli, "a hook could not be read");
+                return HookReply::default();
             };
-            drop(debt);
-        }
+            let Some(event) = reply.event.clone() else {
+                return reply;
+            };
+            let stops = matches!(event, AgentEvent::Stopped(..));
+            if stops {
+                entry.stop_hooks += 1;
+            }
+            // A stop whose output carries the held messages delivered them.
+            let delivered = stops && !reply.stdout.is_empty() && offered > 0;
+            if delivered {
+                entry.node.held.drain(..offered);
+            }
+            let debt = self.observe(&mut book, session, event);
+            if delivered {
+                drop(self.apply(&mut book, session, AgentEvent::Working));
+            }
+            self.deliver_task(&mut book, session);
+            (reply, debt)
+        };
+        drop(debt);
         reply
     }
-
     // What the app tells the tree.
 
     /// Records a New agent launch with calls on, before it spawns.
@@ -1360,10 +1365,11 @@ impl AgentCalls {
         };
         let _order = order.lock().await;
         loop {
-            let turns = {
+            let (turns, stop_hooks) = {
                 let book = self.lock();
                 let entry = book.find(token).filter(|entry| !entry.ended());
-                entry.ok_or(CallError::NotRunning)?.turns
+                let entry = entry.ok_or(CallError::NotRunning)?;
+                (entry.turns, entry.stop_hooks)
             };
             let delivery = adapter.deliver(&text).await;
             let delivery = delivery.map_err(CallError::CannotReceive)?;
@@ -1381,7 +1387,7 @@ impl AgentCalls {
                     return Ok(Sent::Delivered);
                 }
                 Delivery::Hold if entry.ended() => return Err(CallError::NotRunning),
-                Delivery::Hold if same_turn => {
+                Delivery::Hold if same_turn && entry.stop_hooks == stop_hooks => {
                     entry.node.held.push(text);
                     return Ok(Sent::Held);
                 }

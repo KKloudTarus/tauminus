@@ -5180,6 +5180,9 @@ pub trait AgentAdapter: Send + Sync {
     /// `held` are the messages waiting for the end of the turn: a hook that
     /// stops the turn and writes `stdout` has delivered them all.
     ///
+    /// It runs under the call tree's lock: it must not block, and must not
+    /// report through its [`AgentEvents`].
+    ///
     /// # Errors
     /// The hook could not be read.
     fn hook(&self, hook: &Hook, intro: &str, held: &[String]) -> Result<HookReply, String>;

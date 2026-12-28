@@ -137,6 +137,8 @@ struct Adapters {
     task_not_in_args: AtomicBool,
     launch_error: Mutex<Option<String>>,
     hook_held: Mutex<Vec<Vec<String>>>,
+    /// Runs once, inside the next `Stop` hook.
+    during_stop: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 struct Adapter {
@@ -163,6 +165,12 @@ impl AgentAdapter for Adapter {
 
     fn hook(&self, hook: &Hook, intro: &str, held: &[String]) -> Result<HookReply, String> {
         lock(&self.all.hook_held).push(held.to_vec());
+        if hook.event == "Stop" {
+            let during = lock(&self.all.during_stop).take();
+            if let Some(during) = during {
+                during();
+            }
+        }
         let text = |key: &str| hook.payload[key].as_str().map(str::to_owned);
         let mut reply = HookReply::default();
         reply.event = match hook.event.as_str() {
@@ -621,7 +629,33 @@ impl World {
         settle().await;
     }
 
-    /// A headless run prints output and exits with no error.
+    /// Runs `other` on a thread of its own while the next `Stop` hook is
+    /// inside its adapter, and gives it time to get as far as it can. The
+    /// adapter holds nothing after that: the turn is then over.
+    fn during_a_stop<T: Send + 'static>(
+        &self,
+        other: impl Future<Output = T> + Send + 'static,
+    ) -> Arc<Mutex<Option<std::thread::JoinHandle<T>>>> {
+        let running = Arc::new(Mutex::new(None));
+        let started = Arc::clone(&running);
+        let adapters = Arc::clone(&self.adapters);
+        let runtime = tokio::runtime::Handle::current();
+        *lock(&self.adapters.during_stop) = Some(Box::new(move || {
+            let (done, finished) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                let out = runtime.block_on(other);
+                let _ = done.send(());
+                out
+            });
+            // Long enough to finish, when nothing keeps it waiting.
+            let _ = finished.recv_timeout(Duration::from_millis(500));
+            lock(&adapters.replies).clear();
+            *lock(&started) = Some(thread);
+        }));
+        running
+    }
+
+    /// A headless run prints `output` and exits with no error.
     async fn prints(&self, id: &str, output: &str) {
         let session = self.session(id);
         lock(&self.terminals.live).remove(&session);
@@ -2444,4 +2478,65 @@ async fn a_conversation_named_after_the_exit_is_ignored() {
     assert_eq!(sent, Ok(Sent::Delivered));
     settle().await;
     assert_eq!(world.launches()[1].resume, Some(conversation));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_sent_while_the_stop_hook_runs_is_not_left_behind() {
+    let world = world();
+    let shell = world.shell();
+    let id = world.start(shell, "x").await;
+    world.works(&id).await;
+    lock(&world.adapters.replies).push_back(Ok(Delivery::Hold));
+    let (calls, to) = (world.calls.clone(), id.clone());
+    let running = world.during_a_stop(async move { calls.send(shell, &to, "more").await });
+    let reply = world.stops(&id, "done").await;
+    let sent = lock(&running).take().unwrap().join().unwrap();
+    settle().await;
+    let delivered = world.delivered().iter().any(|(_, t)| t.ends_with("more"));
+    match sent {
+        Ok(Sent::Held) => assert!(reply.stdout.ends_with("more"), "left in the queue"),
+        Ok(Sent::Delivered) => assert!(delivered && reply.stdout.is_empty()),
+        Err(error) => panic!("{error:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_stop_hooks_at_once_deliver_a_held_message_once() {
+    let world = world();
+    let shell = world.shell();
+    let id = world.start(shell, "x").await;
+    world.works(&id).await;
+    lock(&world.adapters.replies).push_back(Ok(Delivery::Hold));
+    assert_eq!(world.calls.send(shell, &id, "more").await, Ok(Sent::Held));
+    let (calls, session) = (world.calls.clone(), world.session(&id));
+    let running = world.during_a_stop(async move {
+        let hook = Hook {
+            event: "Stop".into(),
+            payload: json!({}),
+            env: BTreeMap::new(),
+        };
+        calls.hook(session, "codex", &hook).await
+    });
+    let first = world.stops(&id, "done").await;
+    let second = lock(&running).take().unwrap().join().unwrap();
+    assert_eq!(first.stdout, "[tauminus from a0000000]\nmore");
+    assert_eq!(second.stdout, "");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_to_hold_for_a_turn_already_reported_stopped_is_offered_again() {
+    let world = world();
+    let shell = world.shell();
+    let id = world.start(shell, "x").await;
+    world.works(&id).await;
+    let stopped = AgentEvent::Stopped(Reason::Finished, None);
+    world.calls.report(world.session(&id), stopped);
+    world.adapters.deliver_gate.close();
+    lock(&world.adapters.replies).push_back(Ok(Delivery::Hold));
+    let sent = world.sending(shell, &id, "more").await;
+    world.adapters.deliver_gate.holds(1).await;
+    // Its hook comes after, and finds nothing to take.
+    assert_eq!(world.stops(&id, "done").await.stdout, "");
+    world.adapters.deliver_gate.release(2);
+    assert_eq!(sent.await.unwrap(), Ok(Sent::Delivered));
 }
