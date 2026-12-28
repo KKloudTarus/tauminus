@@ -5,6 +5,7 @@
 //! task and credentials, out of the error and the log (#1187). A test binary
 //! of its own, since it takes the process's logger.
 
+use std::fmt::Write as _;
 use std::sync::{Mutex, PoisonError};
 
 use tauminus_app::ports::PtyLauncher as _;
@@ -52,7 +53,7 @@ fn failed(args: Vec<String>) -> String {
     let mut text = format!("{error}\n{error:?}");
     let mut cause = std::error::Error::source(&error);
     while let Some(source) = cause {
-        text.push_str(&format!("\n{source}"));
+        let _ = write!(text, "\n{source}");
         cause = source.source();
     }
     text
