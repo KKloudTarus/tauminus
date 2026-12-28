@@ -23,12 +23,14 @@
 //! the stream's order. Those of output it drops wait in the tap for the next
 //! message, or for the queue to empty.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tauminus_app::pane_status::PaneStatus;
-use tauminus_app::ports::{OutputTap, PaneSignal, Repaint, ScreenCheckpoint, ScreenModel};
+use tauminus_app::ports::{
+    OutputTap, PaneSignal, ReaderHold, Repaint, ScreenCheckpoint, ScreenModel,
+};
 use tauminus_domain::agent_status::HostTime;
 use tauminus_domain::osc_status::{MAX_CHANGES, StatusChange};
 use tauminus_domain::{HostRef, TerminalSize};
@@ -179,6 +181,7 @@ impl AgentScreens {
                 picture: None,
             }),
             wake: Notify::new(),
+            holds: AtomicU8::new(0),
         });
         let worker = Worker {
             pane,
@@ -222,8 +225,10 @@ struct Shared {
     /// Output bytes in the queue; the worker takes off what it reads.
     queued: AtomicUsize,
     inlet: Mutex<Inlet>,
-    /// Tells an idle worker about a loss.
+    /// Tells an idle worker about a loss or the end of a hold.
     wake: Notify,
+    /// The [`ReaderHold`]s that are on.
+    holds: AtomicU8,
 }
 
 /// The sending end and the loss, under one lock. The tap queues and marks
@@ -452,6 +457,15 @@ impl OutputTap for PaneTap {
         }
     }
 
+    fn hold(&self, why: ReaderHold, held: bool) {
+        let holds = &self.shared.holds;
+        if held {
+            holds.fetch_or(why as u8, Ordering::Release);
+        } else if holds.fetch_and(!(why as u8), Ordering::Release) & why as u8 != 0 {
+            self.shared.wake.notify_one();
+        }
+    }
+
     /// Closes the queue: the worker reads what is in it, sends a gap still
     /// owed, and stops.
     fn end(&self) {
@@ -481,12 +495,17 @@ impl Worker {
         let mut out = Vec::new();
         let mut book_open = true;
         loop {
-            let due = self.pane.due(Instant::now());
+            let held = self.shared.holds.load(Ordering::Acquire) != 0;
+            let due = self.pane.due(Instant::now()).filter(|_| !held);
             tokio::select! {
                 // The deadline first, so a flood of output cannot starve
                 // the rules.
                 biased;
                 () = tokio::time::sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {
+                    // Put on since the wait was set.
+                    if self.shared.holds.load(Ordering::Acquire) != 0 {
+                        continue;
+                    }
                     let rules = read(&self.book).rules_for(&self.host, &self.agent);
                     if let Some(signal) = self.pane.evaluate(Instant::now(), now(), rules.as_ref())
                         && self.signals.send(signal).await.is_err()

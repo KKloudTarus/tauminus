@@ -1594,6 +1594,35 @@ async fn a_run_left_at_the_prompt_is_not_read_until_it_is_back() {
     }
 }
 
+/// The reader can be heard before the queued prompt is taken: the prompt
+/// still counts first.
+#[tokio::test(start_paused = true)]
+async fn a_screen_read_behind_a_queued_prompt_counts_for_nothing() {
+    let (world, readers, pane) = read_world().await;
+    readers.says(0, 1, ScreenReport::Working).await;
+    world.probe.set(root(1), ForegroundRead::OtherProcess);
+    let signal = PaneSignal::Evidence {
+        evidence: Evidence::Screen(
+            Stamp {
+                seq: 2,
+                at: HostTime(2),
+            },
+            ScreenReport::NeedsInput(None),
+        ),
+        rule: None,
+    };
+    readers.0.lock().unwrap()[0]
+        .signals
+        .try_send(signal)
+        .unwrap();
+    pane.output(b"\x1b]133;A\x07");
+    wait(10).await;
+    assert_eq!(row(&world).activity, Activity::Working);
+    // No other reader is made before the read answers.
+    pump(&pane);
+    assert_eq!((readers.made(), readers.ended(0)), (1, 1));
+}
+
 /// The driver reads both commands' notices after the second program starts.
 async fn one_command_then_the_next(next: u32, exits: bool) {
     let world = World::new();

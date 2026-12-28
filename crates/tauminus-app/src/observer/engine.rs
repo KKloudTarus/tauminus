@@ -742,8 +742,14 @@ impl Pane {
     /// Whether the run is stale and the shell came back to its prompt since a
     /// read found it: what the terminal shows then is not the run's.
     fn left_behind(&self) -> bool {
+        self.stale_run() && self.unverified_since_prompt()
+    }
+
+    /// Whether the shell came back to its prompt since a read found the bound
+    /// run.
+    fn unverified_since_prompt(&self) -> bool {
         let prompt = self.returned.max(self.prompted);
-        self.stale_run() && prompt.is_some_and(|at| at >= self.verified)
+        self.bound.is_some() && prompt.is_some_and(|at| at >= self.verified)
     }
 
     /// Once nothing more is due, a command remembered during the window
@@ -1127,6 +1133,15 @@ impl RunTracker {
         let cli = pane.cli.as_ref()?;
         let hidden = pane.dropped || pane.left_behind() || pane.reported(cli, pane.command);
         (pane.bound.is_some() && !hidden).then_some((pane.generation, cli))
+    }
+
+    /// Whether the shell came back to its prompt and no read has found the
+    /// bound run in front since: what the terminal shows may be another
+    /// program's, so nothing its screen says counts.
+    pub fn at_prompt(&self, session: SessionId) -> bool {
+        self.panes
+            .get(&session)
+            .is_some_and(Pane::unverified_since_prompt)
     }
 
     /// Whether the pane's run took a status report since the last call. It

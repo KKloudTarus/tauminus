@@ -41,7 +41,8 @@
 //! forgets what the screen said. One that lost output, or got no checkpoint,
 //! is replaced after [`RESTART_AFTER`]. A run shown as a badge, such as a
 //! one-shot command, has no reader, nor has a stale run while the shell's prompt
-//! stands between it and the terminal.
+//! stands between it and the terminal. From a return to the prompt until a read
+//! finds the run again the reader decides nothing and nothing it says counts.
 //!
 //! [`Feed`]: super::feed::Feed
 
@@ -61,7 +62,7 @@ use super::engine::{Action, Evidence, Probe, RunTracker};
 use super::feed::{FeedQueues, Lifecycle, Observed, ScreenSlot};
 use crate::ports::{
     ExitWatch, ExitWatchError, ForegroundProbe, ForegroundRead, PaneSignal, ProcessIdentity,
-    ReadFailure, RunGeneration, ScreenModel, WaitEnd,
+    ReadFailure, ReaderHold, RunGeneration, ScreenModel, WaitEnd,
 };
 
 /// How long after a reader broke off a new one starts, so that a flood of
@@ -375,12 +376,17 @@ impl Driver {
             }
             let want = self.tracker.screen_to_read(session);
             let has = self.readers.get(&session).map(|reader| reader.generation);
+            let at_prompt = self.tracker.at_prompt(session);
             if want.map(|(generation, _)| generation) == has {
+                if let Some(reader) = screen.reader() {
+                    reader.hold(ReaderHold::Prompt, at_prompt);
+                }
                 continue;
             }
             // The old one ends before a new one is asked for.
             self.readers.remove(&session);
-            let Some((generation, cli)) = want else {
+            // At the shell's prompt a new one waits for the read.
+            let Some((generation, cli)) = want.filter(|_| !at_prompt) else {
                 continue;
             };
             self.readers_made += 1;
@@ -403,6 +409,10 @@ impl Driver {
 
     /// What a reader says, if it is still the pane's.
     fn screen_signal(&mut self, (session, number, signal): FromReader) {
+        // What the session path saw before the reader did counts first, such
+        // as the shell back at its prompt.
+        self.catch_up(None);
+        self.follow_screens();
         let Some(reader) = self
             .readers
             .get(&session)
@@ -419,6 +429,12 @@ impl Driver {
                     return;
                 };
                 if generation != reader.generation {
+                    return;
+                }
+                // It takes this for told, so another reads the screen once
+                // the run is found again.
+                if self.tracker.at_prompt(session) {
+                    self.readers.remove(&session);
                     return;
                 }
                 // A pane the hub let go of since takes nothing.

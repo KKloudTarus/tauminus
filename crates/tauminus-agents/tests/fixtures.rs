@@ -27,8 +27,8 @@ use tauminus_app::observer::{
 use tauminus_app::pane_status::PaneStatus;
 use tauminus_app::ports::{
     Candidate, CliId, ForegroundProbe, ForegroundRead, ObserverCapability, OutputTap, PaneSignal,
-    ProbeRoot, ScreenCheckpoint, ScreenModel, TerminalEvent, TerminalInput, TerminalStream,
-    Terminator,
+    ProbeRoot, ReaderHold, ScreenCheckpoint, ScreenModel, TerminalEvent, TerminalInput,
+    TerminalStream, Terminator, Unavailable,
 };
 use tauminus_app::{SessionConfig, SessionManager};
 use tauminus_domain::agent_gate::{Refusal, check};
@@ -907,6 +907,10 @@ impl OutputTap for Counted {
         self.tap.repainted();
     }
 
+    fn hold(&self, why: ReaderHold, held: bool) {
+        self.tap.hold(why, held);
+    }
+
     fn end(&self) {
         self.ended.fetch_add(1, Ordering::Relaxed);
         self.tap.end();
@@ -1263,6 +1267,64 @@ async fn a_one_shot_run_that_prints_a_permission_dialog_makes_no_row() {
         assert_eq!(typed.row(), None);
     }
     assert_eq!(typed.started(), 0);
+}
+
+/// The CLI is stopped and the shell is back at its prompt. What runs next is
+/// not the CLI, also before a read says so: it changes nothing until `fg`.
+#[tokio::test(start_paused = true)]
+async fn what_runs_after_a_stopped_cli_changes_nothing() {
+    let typed = running("gemini-cli", GEMINI_WORKING).await;
+    let before = typed.row().unwrap();
+    assert_eq!(before.activity, Activity::Working);
+    let stopped = ForegroundRead::Unavailable(Unavailable::Suspended);
+    typed.probe.set(ProbeRoot::new(1), stopped.clone());
+    typed.output(b"\x1b]133;D;148\x07").await;
+    wait(20).await;
+    let one_shot = ForegroundRead::OneShot(candidate("gemini-cli"));
+    for read in [one_shot, ForegroundRead::OtherProcess] {
+        typed.probe.set(ProbeRoot::new(1), read);
+        typed.enter().await;
+        typed.shows(GEMINI_ASKS).await;
+        for _ in 0..30 {
+            wait(100).await;
+            let row = typed.row().unwrap();
+            assert_eq!(
+                (row.activity, row.result, row.rule.as_ref()),
+                (Activity::Working, None, before.rule.as_ref())
+            );
+        }
+        assert!(typed.row().unwrap().stale);
+        typed.output(b"\x1b]133;D;0\x07").await;
+        typed.probe.set(ProbeRoot::new(1), stopped.clone());
+        wait(3000).await;
+    }
+    // `fg` brings the run back, and its screen is read again.
+    typed
+        .types(ForegroundRead::Candidate(candidate("gemini-cli")))
+        .await;
+    typed.shows(GEMINI_ASKS).await;
+    wait(3000).await;
+    let row = typed.row().unwrap();
+    assert_eq!((row.stale, row.activity), (false, Activity::NeedsInput));
+}
+
+/// A mark the program wrote itself: a read finds it still in front, and the
+/// three seconds of silence still count from the last match.
+#[tokio::test(start_paused = true)]
+async fn a_shell_mark_from_the_cli_itself_does_not_move_the_silence_deadline() {
+    let typed = running("gemini-cli", GEMINI_WORKING).await;
+    typed.shows("The answer.").await;
+    // The three seconds run out before the read at 150 ms answers.
+    wait(2900).await;
+    typed.output(b"\x1b]133;D;0\x07").await;
+    wait(50).await;
+    assert_eq!(typed.activity(), Some(Activity::Working));
+    wait(300).await;
+    let row = typed.row().unwrap();
+    assert_eq!(
+        (row.stale, row.activity, row.result),
+        (false, Activity::Idle, Some(TurnResult::Unconfirmed))
+    );
 }
 
 #[tokio::test(start_paused = true)]
