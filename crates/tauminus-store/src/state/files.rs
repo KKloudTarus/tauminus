@@ -352,6 +352,23 @@ pub(super) fn any_exists(dir: &Path) -> bool {
         .any(|suffix| dir.join(format!("{DB}{suffix}")).exists())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct ArchiveOrigin {
+    stamp: String,
+    identity: String,
+    proof: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct ArchiveMember {
+    identity: String,
+    proof: String,
+    origin: Option<ArchiveOrigin>,
+}
+
+type ArchiveGroup = [Option<ArchiveMember>; 3];
+type ArchiveGroups = std::collections::BTreeMap<String, ArchiveGroup>;
+
 /// Where a quarantine stands (ADR 0042). The record file holds it, so a
 /// restart in any phase resumes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -370,6 +387,8 @@ pub(super) struct Record {
     pub wal_digest: Option<String>,
     /// Retargeted unrelated members must never share a database basename.
     pub destinations: std::collections::BTreeMap<String, String>,
+    /// All three expected members, including absences, of every pending group.
+    pub groups: ArchiveGroups,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -392,6 +411,7 @@ impl Record {
             "frozen": self.frozen,
             "wal_digest": self.wal_digest,
             "destinations": self.destinations,
+            "groups": self.groups,
         })
         .to_string()
     }
@@ -467,6 +487,7 @@ impl Record {
                 serde_json::Value::as_bool,
             )?,
             destinations,
+            groups: decode_archive_groups(value.get("groups"))?,
         })
     }
 
@@ -661,6 +682,7 @@ pub(super) fn begin(dir: &Path, now_secs: u64, earlier: Vec<String>) -> Result<R
     let stamp = free_stamp(dir, now_secs)?;
     let record = Record {
         phase: Phase::Renaming,
+        groups: [(stamp.clone(), observe_active_group(dir)?)].into(),
         stamp,
         paths: earlier,
         planned: available_identities(dir),
@@ -699,7 +721,7 @@ pub(super) fn retarget(
     dir: &Path,
     now_secs: u64,
     previous: &Record,
-    mut earlier: Vec<String>,
+    earlier: Vec<String>,
 ) -> Result<Record, StateError> {
     check_legacy_pair(dir, previous)?;
     // Finish only proven interrupted hard links under the existing durable
@@ -719,84 +741,158 @@ pub(super) fn retarget(
         sync_dir(dir)?;
     }
     let planned = available_identities(dir);
-    let groups: std::collections::BTreeSet<_> = SUFFIXES
-        .iter()
-        .map(|suffix| {
-            previous
-                .destinations
-                .get(*suffix)
-                .unwrap_or(&previous.stamp)
-                .clone()
-        })
-        .collect();
-    let mut reserved = std::collections::BTreeSet::new();
-    let mut destinations = std::collections::BTreeMap::new();
-    let mut first_stamp = None;
-    // A prior retarget can already contain several independent groups.
-    // Rebuild each group independently; suffix identity alone does not make
-    // a WAL belong to the one database that is still being moved.
+    let mut plan = ArchivePlan {
+        paths: earlier,
+        ..ArchivePlan::default()
+    };
+    let groups: std::collections::BTreeSet<_> = if previous.groups.is_empty() {
+        SUFFIXES
+            .iter()
+            .map(|suffix| {
+                previous
+                    .destinations
+                    .get(*suffix)
+                    .unwrap_or(&previous.stamp)
+                    .clone()
+            })
+            .collect()
+    } else {
+        previous.groups.keys().cloned().collect()
+    };
     for group in groups {
-        let sources: Vec<_> = SUFFIXES
-            .into_iter()
-            .filter_map(|suffix| {
-                source_in_group(dir, previous, &planned, &group, suffix)
-                    .map(|source| (suffix, source))
-            })
-            .collect();
-        earlier.retain(|name| {
-            SUFFIXES.iter().all(|suffix| {
-                Path::new(name).file_name() != target(dir, &group, suffix).file_name()
-            })
-        });
-        if sources.is_empty() {
+        rebuild_archive_group(dir, previous, &planned, &group, now_secs, &mut plan)?;
+    }
+    for suffix in planned.keys() {
+        if plan.destinations.contains_key(suffix) {
             continue;
         }
-        let stamp = free_stamp_avoiding(dir, now_secs, &reserved)?;
-        reserved.insert(stamp.clone());
-        first_stamp.get_or_insert_with(|| stamp.clone());
-        for (suffix, source) in sources {
-            if source == dir.join(format!("{DB}{suffix}")) {
-                destinations.insert(suffix.to_owned(), stamp.clone());
-            } else {
-                let copy = target(dir, &stamp, suffix);
-                copy_no_replace(&source, &copy).map_err(|error| {
-                    tracing::warn!(%error, "cannot preserve a partially moved set");
-                    StateError::Unavailable(
-                        "the partially moved workspace could not be preserved under one name"
-                            .into(),
-                    )
-                })?;
-                earlier.push(copy.display().to_string());
-            }
-        }
+        let stamp = reserve_archive_group(dir, now_secs, &mut plan)?;
+        let index = suffix_index(suffix);
+        let mut members = [None, None, None];
+        members[index] = Some(observe_archive_member(
+            &dir.join(format!("{DB}{suffix}")),
+            index,
+        )?);
+        plan.groups.insert(stamp.clone(), members);
+        plan.destinations.insert(suffix.clone(), stamp);
+    }
+    if plan.groups.len() > MAX_RECORD_PATHS {
+        return Err(StateError::Unavailable(
+            "the pending recovery has too many independent groups; the previous journal was kept"
+                .into(),
+        ));
     }
     sync_dir(dir)?;
-    // Newly identified sources have no proven association with another file.
-    for suffix in planned.keys() {
-        if destinations.contains_key(suffix) {
-            continue;
-        }
-        let stamp = free_stamp_avoiding(dir, now_secs, &reserved)?;
-        reserved.insert(stamp.clone());
-        destinations.insert(suffix.clone(), stamp);
-    }
-    let stamp = if let Some(stamp) = first_stamp.or_else(|| destinations.values().next().cloned()) {
-        stamp
-    } else {
-        free_stamp_avoiding(dir, now_secs, &reserved)?
+    let stamp = match plan.first {
+        Some(stamp) => stamp,
+        None => free_stamp(dir, now_secs)?,
     };
-    earlier.push(archive_record(dir, now_secs)?);
+    plan.groups
+        .entry(stamp.clone())
+        .or_insert([None, None, None]);
+    plan.paths.push(archive_record(dir, now_secs)?);
     let record = Record {
         phase: Phase::Renaming,
         stamp,
-        paths: earlier,
+        paths: plan.paths,
         planned,
         wal_digest: wal_digest(dir)?,
         frozen: true,
-        destinations,
+        destinations: plan.destinations,
+        groups: plan.groups,
     };
     write_record(dir, &record)?;
     Ok(record)
+}
+
+#[derive(Debug, Default)]
+struct ArchivePlan {
+    paths: Vec<String>,
+    reserved: std::collections::BTreeSet<String>,
+    destinations: std::collections::BTreeMap<String, String>,
+    groups: ArchiveGroups,
+    first: Option<String>,
+}
+
+fn reserve_archive_group(
+    dir: &Path,
+    now_secs: u64,
+    plan: &mut ArchivePlan,
+) -> Result<String, StateError> {
+    let stamp = free_stamp_avoiding(dir, now_secs, &plan.reserved)?;
+    plan.reserved.insert(stamp.clone());
+    plan.first.get_or_insert_with(|| stamp.clone());
+    Ok(stamp)
+}
+
+fn rebuild_archive_group(
+    dir: &Path,
+    previous: &Record,
+    planned: &std::collections::BTreeMap<String, String>,
+    group: &str,
+    now_secs: u64,
+    plan: &mut ArchivePlan,
+) -> Result<(), StateError> {
+    let mut sources = Vec::new();
+    for suffix in SUFFIXES {
+        if let Some(source) = verified_group_source(dir, previous, planned, group, suffix)? {
+            sources.push((suffix, source));
+        }
+    }
+    plan.paths.retain(|name| {
+        SUFFIXES
+            .iter()
+            .all(|suffix| Path::new(name).file_name() != target(dir, group, suffix).file_name())
+    });
+    if sources.is_empty() {
+        return Ok(());
+    }
+    let stamp = reserve_archive_group(dir, now_secs, plan)?;
+    let mut members = [None, None, None];
+    for (suffix, source) in sources {
+        let index = suffix_index(suffix);
+        let before = observe_archive_member(&source, index)?;
+        if source == dir.join(format!("{DB}{suffix}")) {
+            plan.destinations.insert(suffix.to_owned(), stamp.clone());
+            members[index] = Some(before);
+        } else {
+            let copy = target(dir, &stamp, suffix);
+            copy_no_replace(&source, &copy).map_err(|_| {
+                StateError::Unavailable(
+                    "the partially moved workspace could not be copied under an independent name"
+                        .into(),
+                )
+            })?;
+            let mut copied = observe_archive_member(&copy, index)?;
+            if copied.proof != before.proof
+                || !archive_member_matches(&source, &before, index)
+                || previous
+                    .groups
+                    .get(group)
+                    .and_then(|members| members[index].as_ref())
+                    .is_some_and(|expected| expected.proof != copied.proof)
+            {
+                return Err(StateError::Unavailable("an original changed while its recovery copy was made; the previous journal was kept".into()));
+            }
+            let name = short_name(&source);
+            let original_stamp = name
+                .strip_prefix("state.db.broken-")
+                .and_then(|name| name.strip_suffix(suffix))
+                .filter(|stamp| valid_stamp(stamp))
+                .ok_or_else(|| {
+                    StateError::Unavailable("a recovery source has no valid archive name".into())
+                })?;
+            copied.origin = Some(ArchiveOrigin {
+                stamp: original_stamp.to_owned(),
+                identity: before.identity,
+                proof: before.proof,
+            });
+            members[index] = Some(copied);
+            plan.paths.push(copy.display().to_string());
+        }
+    }
+    plan.groups.insert(stamp, members);
+    Ok(())
 }
 
 fn check_legacy_pair(dir: &Path, previous: &Record) -> Result<(), StateError> {
@@ -820,6 +916,50 @@ fn check_legacy_pair(dir: &Path, previous: &Record) -> Result<(), StateError> {
         )));
     }
     Ok(())
+}
+
+fn verified_group_source(
+    dir: &Path,
+    previous: &Record,
+    planned: &std::collections::BTreeMap<String, String>,
+    group: &str,
+    suffix: &str,
+) -> Result<Option<PathBuf>, StateError> {
+    let index = suffix_index(suffix);
+    let Some(members) = previous.groups.get(group) else {
+        return Ok(source_in_group(dir, previous, planned, group, suffix));
+    };
+    let Some(expected) = &members[index] else {
+        return Ok(None);
+    };
+    let archived = target(dir, group, suffix);
+    if archive_member_matches(&archived, expected, index) {
+        return Ok(Some(archived));
+    }
+    if let Some(origin) = &expected.origin {
+        let original = target(dir, &origin.stamp, suffix);
+        let proof = ArchiveMember {
+            identity: origin.identity.clone(),
+            proof: origin.proof.clone(),
+            origin: None,
+        };
+        if archive_member_matches(&original, &proof, index) {
+            return Ok(Some(original));
+        }
+    }
+    let active = dir.join(format!("{DB}{suffix}"));
+    if previous.destinations.get(suffix).unwrap_or(&previous.stamp) == group
+        && archive_member_matches(&active, expected, index)
+    {
+        return Ok(Some(active));
+    }
+    if lexists(&archived) || expected.origin.is_some() {
+        return Err(StateError::Quarantine(format!(
+            "{} no longer matches its recorded original; the journal and all candidate originals were kept for recovery",
+            short_name(&archived)
+        )));
+    }
+    Ok(None)
 }
 
 fn source_in_group(
@@ -948,6 +1088,7 @@ pub(super) fn finish_renames(dir: &Path, mut record: Record) -> Result<Record, S
             }
         }
     }
+    check_archive_groups(dir, &record)?;
     // Persist actual ownership while still in phase 1. If this flush fails
     // and the source is later restored, these moved files remain attributable
     // to the old attempt instead of being confused with foreign destinations.
@@ -973,6 +1114,16 @@ pub(super) fn check_pending(dir: &Path, record: &Record) -> Result<(), StateErro
     check_sources(dir, record)
 }
 
+/// The refusal for an active database that has a WAL which may belong to
+/// another one. Without a WAL the database can be diagnosed on its own, so a
+/// healthy restoration is still recognized.
+pub(super) fn check_diagnosable(dir: &Path, record: &Record) -> Result<(), StateError> {
+    if record.frozen && lexists(&dir.join(format!("{DB}-wal"))) {
+        return check_sources(dir, record);
+    }
+    Ok(())
+}
+
 /// Establish source membership before SQLite can combine an active DB with
 /// a sidecar left behind by another database's interrupted move.
 pub(super) fn check_sources(dir: &Path, record: &Record) -> Result<(), StateError> {
@@ -987,7 +1138,15 @@ pub(super) fn check_sources(dir: &Path, record: &Record) -> Result<(), StateErro
                 short_name(&source)
             ))
         })?;
-        if !matches_wal_digest(&source, suffix, record) {
+        // Bytes written over the database in place keep its identity, and the
+        // old WAL would then supply its own pages to the new contents.
+        let same_database = !suffix.is_empty()
+            || record
+                .groups
+                .get(record.destinations.get("").unwrap_or(&record.stamp))
+                .and_then(|members| members[0].as_ref())
+                .is_none_or(|member| archive_member_matches(&source, member, 0));
+        if !same_database || !matches_wal_digest(&source, suffix, record) {
             return Err(StateError::Quarantine(format!(
                 "{} changed before it could be preserved",
                 short_name(&source)
@@ -1014,6 +1173,7 @@ pub(super) fn check_sources(dir: &Path, record: &Record) -> Result<(), StateErro
 
 /// Refuse a conflicting member before moving any part of a SQLite file set.
 pub(super) fn check_destinations(dir: &Path, record: &Record) -> Result<(), StateError> {
+    check_archive_groups(dir, record)?;
     let main_unmoved = main_path(dir).exists();
     for suffix in SUFFIXES {
         let from = dir.join(format!("{DB}{suffix}"));
@@ -1072,6 +1232,18 @@ pub(super) fn archived_paths(dir: &Path, record: &Record) -> Vec<String> {
 }
 
 fn recorded(record: &Record, path: &Path) -> bool {
+    for (stamp, members) in &record.groups {
+        for (index, suffix) in SUFFIXES.iter().enumerate() {
+            if path
+                .file_name()
+                .is_some_and(|name| name == format!("{DB}.broken-{stamp}{suffix}").as_str())
+            {
+                return members[index]
+                    .as_ref()
+                    .is_some_and(|member| archive_member_matches(path, member, index));
+            }
+        }
+    }
     for suffix in SUFFIXES {
         let destination = format!(
             "{DB}.broken-{}{suffix}",
@@ -1222,6 +1394,139 @@ pub(super) fn recovery_generation(dir: &Path) -> Result<String, StateError> {
         let _ = write!(generation, "{byte:02x}");
     }
     Ok(generation)
+}
+
+fn suffix_index(suffix: &str) -> usize {
+    SUFFIXES
+        .iter()
+        .position(|candidate| *candidate == suffix)
+        .expect("known SQLite suffix")
+}
+
+fn archive_proof(path: &Path, index: usize) -> std::io::Result<String> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let max = COPY_BUDGETS[index].1;
+    if metadata.len() > max {
+        return Ok(format!("oversize:{}", metadata.len()));
+    }
+    content_digest_bounded(path, max)
+}
+
+fn observe_archive_member(path: &Path, index: usize) -> Result<ArchiveMember, StateError> {
+    let failure = || {
+        StateError::Unavailable(format!(
+            "{} could not be verified for recovery",
+            short_name(path)
+        ))
+    };
+    let identity = native_identity(path).map_err(|_| failure())?;
+    let proof = archive_proof(path, index).map_err(|_| failure())?;
+    if native_identity(path).ok().as_ref() != Some(&identity) {
+        return Err(failure());
+    }
+    Ok(ArchiveMember {
+        identity,
+        proof,
+        origin: None,
+    })
+}
+
+fn archive_member_matches(path: &Path, member: &ArchiveMember, index: usize) -> bool {
+    native_identity(path).is_ok_and(|identity| identity == member.identity)
+        && archive_proof(path, index).is_ok_and(|proof| proof == member.proof)
+        && native_identity(path).is_ok_and(|identity| identity == member.identity)
+}
+
+fn observe_active_group(dir: &Path) -> Result<ArchiveGroup, StateError> {
+    let mut members = [None, None, None];
+    for (index, suffix) in SUFFIXES.iter().enumerate() {
+        let path = dir.join(format!("{DB}{suffix}"));
+        if lexists(&path) {
+            members[index] = Some(observe_archive_member(&path, index)?);
+        }
+    }
+    Ok(members)
+}
+
+fn decode_archive_groups(value: Option<&serde_json::Value>) -> Option<ArchiveGroups> {
+    let groups: ArchiveGroups =
+        serde_json::from_value(value.cloned().unwrap_or_else(|| serde_json::json!({}))).ok()?;
+    if groups.len() > MAX_RECORD_PATHS
+        || groups.iter().any(|(stamp, members)| {
+            !valid_stamp(stamp)
+                || members.iter().enumerate().any(|(index, member)| {
+                    member.as_ref().is_some_and(|member| {
+                        !valid_archive_identity(&member.identity, &member.proof, index)
+                            || member.origin.as_ref().is_some_and(|origin| {
+                                !valid_stamp(&origin.stamp)
+                                    || !valid_archive_identity(
+                                        &origin.identity,
+                                        &origin.proof,
+                                        index,
+                                    )
+                            })
+                    })
+                })
+        })
+    {
+        return None;
+    }
+    Some(groups)
+}
+
+fn valid_archive_identity(identity: &str, proof: &str, index: usize) -> bool {
+    !identity.is_empty()
+        && identity.len() <= 128
+        && ((proof.len() == 64 && proof.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            || proof.strip_prefix("oversize:").is_some_and(|size| {
+                size.parse::<u64>()
+                    .is_ok_and(|size| size > COPY_BUDGETS[index].1)
+            }))
+}
+
+/// Complete names are checked for every group, including copied-only groups
+/// and the deliberately absent partners of DB-only or WAL-only groups.
+pub(super) fn check_archive_groups(dir: &Path, record: &Record) -> Result<(), StateError> {
+    for (stamp, members) in &record.groups {
+        for (index, suffix) in SUFFIXES.iter().enumerate() {
+            let archived = target(dir, stamp, suffix);
+            match &members[index] {
+                None if lexists(&archived) => {
+                    return Err(StateError::Quarantine(format!(
+                        "{} appeared beside another preserved file and must be kept separate",
+                        short_name(&archived)
+                    )));
+                }
+                Some(member) => {
+                    if archive_member_matches(&archived, member, index) {
+                        continue;
+                    }
+                    let active = dir.join(format!("{DB}{suffix}"));
+                    let unmoved = record.phase == Phase::Renaming
+                        && record.destinations.get(*suffix).unwrap_or(&record.stamp) == stamp
+                        && !lexists(&archived)
+                        && lexists(&active);
+                    if unmoved && !archive_member_matches(&active, member, index) {
+                        return Err(StateError::Quarantine(format!(
+                            "{} changed before it could be preserved",
+                            short_name(&active)
+                        )));
+                    }
+                    if !unmoved {
+                        return Err(StateError::Quarantine(format!(
+                            "{} no longer matches its recorded recovery group; all originals were kept",
+                            short_name(&archived)
+                        )));
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 fn available_identities(dir: &Path) -> std::collections::BTreeMap<String, String> {

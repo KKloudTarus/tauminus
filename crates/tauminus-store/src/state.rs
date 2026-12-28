@@ -268,7 +268,11 @@ impl SqliteStateStore {
                         recheck_choice(dir, expected)?;
                     }
                     carry_forward(dir, &current, &mut earlier);
-                    if current.phase == Phase::Renaming {
+                    // A file that joined an archive after the moves also has
+                    // to be separated before the archive is listed.
+                    if current.phase == Phase::Renaming
+                        || files::check_archive_groups(dir, &current).is_err()
+                    {
                         record = Some(files::retarget(
                             dir,
                             now_secs,
@@ -650,9 +654,7 @@ fn check_observed_choice(
 
 /// A pending move cannot establish that the current source is still damaged.
 fn recheck_phase_one(dir: &Path, reset: bool, record: &Record) -> Result<(), StateError> {
-    if record.frozen
-        && let Err(error) = files::check_sources(dir, record)
-    {
+    if let Err(error) = files::check_diagnosable(dir, record) {
         // A fresh explicit choice can retarget the changed set. Ordinary
         // startup must not diagnose it using another database's sidecars.
         return if reset { Ok(()) } else { Err(error) };
@@ -716,8 +718,7 @@ fn recheck_choice(dir: &Path, expected: &StateError) -> Result<(), StateError> {
         Err(error) => return Err(error),
         Ok(Some(record)) if record.phase != Phase::NoticePending => {
             if record.phase == Phase::Renaming
-                && record.frozen
-                && let Err(current) = files::check_sources(dir, &record)
+                && let Err(current) = files::check_diagnosable(dir, &record)
             {
                 return if &current == expected {
                     Ok(())
@@ -788,6 +789,11 @@ fn recheck_choice(dir: &Path, expected: &StateError) -> Result<(), StateError> {
 /// whether this call created the fresh database.
 fn advance(dir: &Path, mut record: Record) -> Result<(Record, bool), StateError> {
     let mut made = false;
+    // Once the fresh database is in place only the notice is left to record.
+    // Reading an archive may change it by then, which must not block a start.
+    if record.phase == Phase::Renaming || !files::main_path(dir).exists() {
+        files::check_archive_groups(dir, &record)?;
+    }
     if record.phase == Phase::Renaming {
         record = files::finish_renames(dir, record)?;
     }
