@@ -1680,10 +1680,11 @@ async fn branch_users(
     )
     .await?;
     let line = format!("branch refs/heads/{branch}");
+    // On Windows and macOS `task/Cart` is the same loose ref file as `task/cart`.
     Ok(list
         .stdout
         .split(|byte| *byte == 0)
-        .filter(|record| *record == line.as_bytes())
+        .filter(|record| record.eq_ignore_ascii_case(line.as_bytes()))
         .count())
 }
 

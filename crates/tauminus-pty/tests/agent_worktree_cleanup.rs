@@ -504,6 +504,34 @@ async fn a_branch_checked_out_in_another_worktree_is_kept() {
 }
 
 #[tokio::test]
+async fn a_branch_checked_out_under_another_case_is_kept() {
+    let f = fixture(|_| {}).await;
+    let made = f
+        .projects
+        .create_agent_worktree(&f.folder, Some("cart"), "1a2b3c4d")
+        .await
+        .unwrap();
+    let other = f.scratch.join("other");
+    let other_path = other.to_str().unwrap();
+    git(&f.repo, &["worktree", "add", "--detach", other_path]).await;
+    // On Windows `task/Cart` is the same ref file as `task/cart`.
+    git(&other, &["symbolic-ref", "HEAD", "refs/heads/task/Cart"]).await;
+
+    let end = f.projects.finish_agent_worktree(&made).await;
+
+    let AgentWorktreeEnd::Kept { why, .. } = end else {
+        panic!("{end:?}");
+    };
+    assert!(matches!(why, TaskWorktreeError::BranchInUse), "{why}");
+    let branch = ["rev-parse", "--verify", "refs/heads/task/cart"];
+    assert_eq!(git(&f.repo, &branch).await, made.base);
+    if cfg!(windows) {
+        let head = ["rev-parse", "--verify", "HEAD"];
+        assert_eq!(git(&other, &head).await, made.base);
+    }
+}
+
+#[tokio::test]
 async fn a_branch_switched_to_just_before_its_deletion_is_kept() {
     let armed = Arc::new(AtomicBool::new(false));
     let repo = Arc::new(Mutex::new(PathBuf::new()));
