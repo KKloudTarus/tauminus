@@ -20,6 +20,7 @@ import type { HostLinkClient, LinkView } from "@/ipc/host-links.ts";
 import type { AttachedState, ScreenAbove, ShellMarkView, ShellStateView } from "@/ipc/sessions.ts";
 
 import { isLive } from "../workspace/close-tab.ts";
+import { HOME_TERMINAL, Workspace } from "../workspace/workspace.ts";
 import { type AutomaticAdmission, AutomaticInput } from "./auto-input.ts";
 import { DEFAULT_TERMINAL_CONFIG, fixedFeed } from "./config.ts";
 import { TerminalController } from "./controller.ts";
@@ -450,20 +451,98 @@ describe("a terminal that shows a session already running", () => {
     await vi.waitFor(() => expect(sessions.session.shown).toHaveBeenCalledTimes(1));
   });
 
-  it("caps automatic display cleanup retries and allows another attempt after revealing the pane", async () => {
+  it.each(["close", "move"])(
+    "waits while Find covers the recovery warning and confirms after %s",
+    async (change) => {
+      const sessions = lostSession();
+      const controller = adopt(sessions, { renderer: "dom" });
+      const cover = document.createElement("dialog");
+      cover.open = true;
+      document.body.append(cover);
+      try {
+        await render(<TerminalView controller={controller} className="h-[300px] w-[460px]" />);
+        await vi.waitFor(() => expect(controller.status.kind).toBe("exited"));
+        controller.find.open("");
+        await vi.waitFor(() => expect(document.querySelector(".tm-find")).not.toBeNull());
+        const bar = document.querySelector<HTMLElement>(".tm-find")!;
+        cover.remove();
+        await frames();
+        await frames();
+        expect(sessions.session.shown).not.toHaveBeenCalled();
+        if (change === "close") controller.find.close();
+        else bar.style.transform = "translateY(310px)";
+        await vi.waitFor(() => expect(sessions.session.shown).toHaveBeenCalledTimes(1));
+      } finally {
+        cover.remove();
+      }
+    },
+  );
+
+  it("caps automatic display cleanup retries through resizing and allows another attempt after revealing the pane", async () => {
     const sessions = lostSession();
-    sessions.session.shown.mockRejectedValue(new Error("cleanup stays unavailable"));
+    const attemptsAt: number[] = [];
+    sessions.session.shown.mockImplementation(async () => {
+      attemptsAt.push(performance.now());
+      throw new Error("cleanup stays unavailable");
+    });
     const controller = adopt(sessions, { renderer: "dom" });
-    await render(<TerminalView controller={controller} className="h-[300px] w-[600px]" />);
+    await render(
+      <div data-display-retry style={{ width: 600, height: 300 }}>
+        <TerminalView controller={controller} className="h-full w-full" />
+      </div>,
+    );
     await vi.waitFor(() => expect(sessions.session.shown).toHaveBeenCalled());
-    await new Promise((resolve) => setTimeout(resolve, 1500));
-    expect(sessions.session.shown.mock.calls.length).toBeLessThanOrEqual(3);
+    const host = document.querySelector<HTMLElement>("[data-display-retry]")!;
+    for (let width = 601; width <= 620; width++) {
+      host.style.width = `${width}px`;
+      // oxlint-disable-next-line no-await-in-loop -- Each resize needs its own observer and paint turn.
+      await frames();
+    }
+    await vi.waitFor(() => expect(sessions.session.shown).toHaveBeenCalledTimes(3));
+    expect(sessions.session.shown).toHaveBeenCalledTimes(3);
+    expect(attemptsAt[1]! - attemptsAt[0]!).toBeGreaterThanOrEqual(100);
+    expect(attemptsAt[2]! - attemptsAt[1]!).toBeGreaterThanOrEqual(500);
     const attempts = sessions.session.shown.mock.calls.length;
     sessions.session.shown.mockResolvedValue(undefined);
     controller.setUnseen(true);
     controller.setUnseen(false);
     await vi.waitFor(() => expect(sessions.session.shown).toHaveBeenCalledTimes(attempts + 1));
     expect(sessions.session.close).not.toHaveBeenCalled();
+  });
+
+  it("keeps the old PID after a replacement shell automatically closes the last pane", async () => {
+    const sessions = lostSession();
+    const open = sessions.open.bind(sessions);
+    const closeReplacement = vi.fn<TerminalSession["close"]>(async () => {});
+    vi.spyOn(sessions, "open").mockImplementation(async (...args) => ({
+      ...(await open(...args)),
+      close: closeReplacement,
+    }));
+    const controller = adopt(sessions, {
+      renderer: "dom",
+      spec: { kind: "local", project: "home" },
+    });
+    const workspace = new Workspace(() => controller);
+    workspace.newTab(HOME_TERMINAL);
+    controller.setUnseen(true);
+    await render(<TerminalView controller={controller} className="h-[300px] w-[600px]" />);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("exited"));
+    controller.startNewShell();
+    await vi.waitFor(() => expect(sessions.opened).toHaveLength(1));
+    sessions.events.onExit(0, false, 0);
+    await vi.waitFor(() => expect(workspace.getSnapshot().tabs).toHaveLength(0));
+    await controller.closed;
+    expect(closeReplacement).toHaveBeenCalledTimes(1);
+    expect(sessions.session.close).not.toHaveBeenCalled();
+    expect(sessions.session.shown).not.toHaveBeenCalled();
+    const restored = adopt(sessions, { renderer: "dom" });
+    await render(<TerminalView controller={restored} className="h-[300px] w-[600px]" />);
+    await vi.waitFor(() => expect(sessions.session.shown).toHaveBeenCalledTimes(1));
+    expect(screen(restored).join("")).toContain("4711");
+    restored.dispose();
+    await restored.closed;
+    expect(sessions.session.close).toHaveBeenCalledTimes(1);
+    workspace.dispose();
   });
 
   it("can clear ordinary lost output with history above the visible screen", async () => {

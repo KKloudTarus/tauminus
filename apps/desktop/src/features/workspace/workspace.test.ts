@@ -449,6 +449,24 @@ describe("Workspace panes", () => {
     expect(terminals.get(pane)?.disposed).toBe(1);
   });
 
+  it.each([false, true])(
+    "preserves unread recovery during automatic removal, last pane %s",
+    async (last) => {
+      const { workspace, terminals } = setup();
+      workspace.newTab(HOME_TERMINAL);
+      if (!last) workspace.split("row");
+      const pane = workspace.activeTab!.focused;
+      const terminal = terminals.get(pane)!;
+      terminal.exit(0);
+      await Promise.resolve();
+      expect(terminal.disposed).toBe(1);
+      expect(terminal.preservedRecovery).toBe(true);
+      expect(workspace.getSnapshot().tabs).toHaveLength(last ? 0 : 1);
+      const remaining = workspace.activeTab ? paneIds(workspace.activeTab.root) : [];
+      expect(remaining).not.toContain(pane);
+    },
+  );
+
   it.each([1, null])(
     "keeps a pane whose shell exits with %s, so the message stays readable",
     async (code) => {

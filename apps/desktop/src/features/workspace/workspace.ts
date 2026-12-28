@@ -472,7 +472,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
    * was opened from becomes active if it is in the same group, else the
    * last tab of the group; a group left empty leaves no tab active. O(t).
    */
-  closeTab(tabId: string): void {
+  closeTab(tabId: string, options?: { preserveRecovery?: boolean }): void {
     const { tabs, activeTabId } = this.#snapshot;
     const tab = this.#byId.get(tabId);
     if (!tab) {
@@ -485,7 +485,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
       activeTabId === tabId ? (opener ?? group[group.length - 1])?.id : activeTabId;
     this.#update({ tabs: remaining, activeTabId: nextActive });
     for (const paneId of paneIds(tab.root)) {
-      this.#disposePane(paneId);
+      this.#disposePane(paneId, options?.preserveRecovery);
     }
     // The layout changed before its terminals went: whoever keeps state for
     // them reads it again now that they are gone.
@@ -635,13 +635,13 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
    * Closes a pane, the focused one by default. Closing the last pane closes
    * its tab.
    */
-  closePane(paneId?: PaneId): void {
+  closePane(paneId?: PaneId, options?: { preserveRecovery?: boolean }): void {
     const tab = paneId ? this.#tabOf(paneId) : this.#byId.get(this.#snapshot.activeTabId ?? "");
     const target = paneId ?? tab?.focused;
     if (!tab || !target) return;
     const root = closePane(tab.root, target);
     if (!root) {
-      this.closeTab(tab.id);
+      this.closeTab(tab.id, options);
       return;
     }
     const remaining = paneIds(root);
@@ -651,7 +651,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
         ? (paneReceivingSpace(tab.root, target) ?? remaining[0] ?? tab.focused)
         : tab.focused;
     this.#replaceTab({ ...tab, root, focused });
-    this.#disposePane(target);
+    this.#disposePane(target, options?.preserveRecovery);
   }
 
   /** Keeps surviving terminal panes reachable after their saved host's project is gone. */
@@ -910,7 +910,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
       const status = terminal.getStatus();
       if (status.kind === "exited" && status.code === 0 && !terminal.keepAfterExit) {
         // Close after the current notification finishes.
-        queueMicrotask(() => this.closePane(paneId));
+        queueMicrotask(() => this.closePane(paneId, { preserveRecovery: true }));
       }
     });
     this.#terminals.set(paneId, { terminal, spec, unsubscribe });

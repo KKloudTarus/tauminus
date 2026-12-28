@@ -4219,7 +4219,10 @@ export class TerminalController {
   setUnseen(unseen: boolean): void {
     if (unseen === this.#unseen) return;
     this.#unseen = unseen;
-    if (unseen) this.#cancelShown();
+    if (unseen) {
+      this.#resetShownRetries();
+      this.#cancelShown();
+    }
     this.#syncFind();
   }
 
@@ -4236,38 +4239,78 @@ export class TerminalController {
   #shownRetry: ReturnType<typeof setTimeout> | undefined;
   #shownEpoch = 0;
   #shownFailures = 0;
+  #shownRetryAt = 0;
+  #shownVisibility = 0;
   #recoveryPending = false;
   #recoveryText: string | undefined;
   #recoveryResizing = false;
   #recoveryGrid: GridSize | undefined;
   #keptRecovery: TerminalSession[] = [];
   #closingSessions = new Map<string, Promise<void>>();
-  #coveringDialogs: MutationObserver | undefined;
+  #coveringControls: MutationObserver | undefined;
+  #coveringSizes: ResizeObserver | undefined;
 
-  #watchCoveringDialogs(): void {
+  #watchCoveringControls(): void {
     const document = this.#host?.ownerDocument;
-    if (!document || this.#coveringDialogs) return;
-    const dialog = 'dialog, [role="dialog"], [role="alertdialog"]';
-    const containsDialog = (node: Node): boolean =>
-      node instanceof Element && (node.matches(dialog) || node.querySelector(dialog) !== null);
-    this.#coveringDialogs = new MutationObserver((records) => {
+    if (!document || this.#coveringControls) return;
+    const controls = 'dialog, [role="dialog"], [role="alertdialog"], [data-block-obstacle]';
+    const containsControl = (node: Node): boolean =>
+      node instanceof Element && (node.matches(controls) || node.querySelector(controls) !== null);
+    const recheck = () => {
+      if (this.#host && !screenIsVisible(this.#host)) this.#resetShownRetries();
+      this.#cancelShown();
+      this.#confirmShown();
+    };
+    const watchSizes = () => {
+      this.#coveringSizes?.disconnect();
+      for (const control of document.querySelectorAll(controls))
+        this.#coveringSizes?.observe(control);
+    };
+    this.#coveringSizes = new ResizeObserver(recheck);
+    this.#coveringControls = new MutationObserver((records) => {
       if (
-        !records.some((record) =>
-          record.type === "attributes"
-            ? record.target instanceof Element && record.target.matches(dialog)
-            : [...record.addedNodes, ...record.removedNodes].some(containsDialog),
+        !records.some(
+          (record) =>
+            (record.target instanceof Element && record.target.closest(controls) !== null) ||
+            [...record.addedNodes, ...record.removedNodes].some(containsControl),
         )
       )
         return;
-      this.#cancelShown();
-      this.#confirmShown();
+      watchSizes();
+      recheck();
     });
-    this.#coveringDialogs.observe(document.body, {
+    this.#coveringControls.observe(document.body, {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ["open", "aria-modal", "hidden"],
+      attributeFilter: [
+        "open",
+        "aria-modal",
+        "hidden",
+        "class",
+        "style",
+        "data-dodge",
+        "data-dodge-controls",
+      ],
     });
+    watchSizes();
+    for (const event of ["pointerover", "pointerout", "transitionend", "scroll"])
+      document.addEventListener(event, this.#confirmShown, true);
+  }
+
+  #unwatchCoveringControls(): void {
+    this.#coveringControls?.disconnect();
+    this.#coveringControls = undefined;
+    this.#coveringSizes?.disconnect();
+    this.#coveringSizes = undefined;
+    for (const event of ["pointerover", "pointerout", "transitionend", "scroll"])
+      this.#host?.ownerDocument.removeEventListener(event, this.#confirmShown, true);
+  }
+
+  #resetShownRetries(): void {
+    this.#shownVisibility += 1;
+    this.#shownFailures = 0;
+    this.#shownRetryAt = 0;
   }
 
   #cancelShown(): void {
@@ -4275,11 +4318,14 @@ export class TerminalController {
     if (this.#shownFrame !== undefined) cancelAnimationFrame(this.#shownFrame);
     this.#shownFrame = undefined;
     clearTimeout(this.#shownRetry);
+    this.#shownRetry = undefined;
   }
 
   #visibilityChanged = (): void => {
-    if (this.#host?.ownerDocument.visibilityState !== "visible") this.#cancelShown();
-    else this.#confirmShown();
+    if (this.#host?.ownerDocument.visibilityState !== "visible") {
+      this.#resetShownRetries();
+      this.#cancelShown();
+    } else this.#confirmShown();
   };
 
   #canConfirmShown(session: TerminalSession): boolean {
@@ -4310,8 +4356,20 @@ export class TerminalController {
     const session = this.#ended;
     const confirm = session?.shown?.bind(session);
     if (!session || !confirm || this.#shownEnd === session) return;
-    this.#watchCoveringDialogs();
-    if (this.#shownFrame !== undefined || !this.#canConfirmShown(session)) return;
+    this.#watchCoveringControls();
+    if (
+      this.#shownFrame !== undefined ||
+      !this.#canConfirmShown(session) ||
+      this.#shownFailures >= 3
+    )
+      return;
+    const remaining = this.#shownRetryAt - performance.now();
+    clearTimeout(this.#shownRetry);
+    this.#shownRetry = undefined;
+    if (remaining > 0) {
+      this.#shownRetry = setTimeout(this.#confirmShown, remaining);
+      return;
+    }
     const epoch = this.#shownEpoch;
     this.#shownFrame = requestAnimationFrame(() => {
       if (epoch !== this.#shownEpoch) return;
@@ -4331,21 +4389,28 @@ export class TerminalController {
           return;
         }
         this.#shownEnd = session;
+        const visibility = this.#shownVisibility;
         void Promise.resolve()
           .then(() => confirm())
           .then(() => {
             if (this.#disposed || this.#ended !== session) return;
             this.#shownFailures = 0;
             this.#recoveryPending = false;
-            this.#coveringDialogs?.disconnect();
-            this.#coveringDialogs = undefined;
+            this.#unwatchCoveringControls();
           })
           .catch((error: unknown) => {
             if (this.#disposed || this.#ended !== session || isEndedSession(error)) return;
             this.#shownEnd = undefined;
             clearTimeout(this.#shownRetry);
+            if (visibility !== this.#shownVisibility) {
+              this.#confirmShown();
+              return;
+            }
             const delay = [ACK_RETRY_MS, 500][this.#shownFailures++];
-            if (delay !== undefined) this.#shownRetry = setTimeout(this.#confirmShown, delay);
+            if (delay !== undefined) {
+              this.#shownRetryAt = performance.now() + delay;
+              this.#shownRetry = setTimeout(this.#confirmShown, delay);
+            }
           });
       });
     });
@@ -4363,10 +4428,10 @@ export class TerminalController {
 
   /** Removes the terminal from its host. The session keeps running. */
   detach(): void {
+    this.#resetShownRetries();
     this.#host?.ownerDocument.removeEventListener("visibilitychange", this.#visibilityChanged);
     this.#cancelShown();
-    this.#coveringDialogs?.disconnect();
-    this.#coveringDialogs = undefined;
+    this.#unwatchCoveringControls();
     this.find.setAttached(false);
     this.#observer?.disconnect();
     this.#observer = undefined;
@@ -4523,9 +4588,8 @@ export class TerminalController {
 
   #open(): void {
     this.#cancelShown();
-    this.#coveringDialogs?.disconnect();
-    this.#coveringDialogs = undefined;
-    this.#shownFailures = 0;
+    this.#unwatchCoveringControls();
+    this.#resetShownRetries();
     const abort = new AbortController();
     this.#openingAbort = abort;
     // The screen it left makes way for the next session.

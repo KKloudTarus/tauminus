@@ -34,6 +34,19 @@ export function screenIsVisible(host: HTMLElement): boolean {
   if (bounds.width <= 0 || bounds.height <= 0) return false;
   const view = host.ownerDocument.defaultView;
   if (!view) return false;
+  for (const control of host.ownerDocument.querySelectorAll<HTMLElement>("[data-block-obstacle]")) {
+    if (control.contains(screen) || !control.getClientRects().length) continue;
+    const style = view.getComputedStyle(control);
+    if (style.visibility !== "visible" || Number(style.opacity) === 0) continue;
+    const cover = control.getBoundingClientRect();
+    if (
+      cover.left < bounds.right - 0.5 &&
+      cover.right > bounds.left + 0.5 &&
+      cover.top < bounds.bottom - 0.5 &&
+      cover.bottom > bounds.top + 0.5
+    )
+      return false;
+  }
   let left = 0;
   let top = 0;
   let right = view.innerWidth;
