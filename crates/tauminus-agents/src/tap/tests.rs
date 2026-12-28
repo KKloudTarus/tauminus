@@ -985,6 +985,7 @@ async fn a_picture_past_the_queue_is_decided_at_its_end() {
                     }
                     PaneSignal::ReportsLost => state.mark_gap(Source::Osc7501),
                     PaneSignal::Redrawn => state.screen_redrawn(),
+                    PaneSignal::Restore(_) => state,
                 };
             }
             state
@@ -1136,6 +1137,7 @@ async fn a_whole_picture_without_the_prompt_retires_it() {
                 PaneSignal::Gap => state.mark_gap(Source::Screen),
                 PaneSignal::ReportsLost => state.mark_gap(Source::Osc7501),
                 PaneSignal::Redrawn => state.screen_redrawn(),
+                PaneSignal::Restore(_) => state,
             };
         }
         assert!(check(&state).is_err(), "{how}: automatic input");
