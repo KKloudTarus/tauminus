@@ -23,6 +23,8 @@ pub(crate) enum Step {
     MovedFile,
     /// The approved content fingerprint is ready; capture has not started.
     BeforeApprovedMove,
+    /// The helper confirmed an operation; its SFTP marker is still present.
+    BeforeMarkerCleanup,
 }
 
 static HOOKS: Mutex<Option<HashMap<(Step, String), Hook>>> = Mutex::new(None);
@@ -47,6 +49,13 @@ pub fn after_file_moved(path: &str, hook: impl FnMut() + Send + 'static) -> Hook
 #[must_use = "the hook is removed when the guard is dropped"]
 pub fn before_approved_move(path: &str, hook: impl FnMut() + Send + 'static) -> HookGuard {
     register(Step::BeforeApprovedMove, path, hook)
+}
+
+/// Runs after a probe or move is confirmed and before removing its marker.
+/// `path` is the destination name passed to the helper.
+#[must_use = "the hook is removed when the guard is dropped"]
+pub fn before_file_marker_cleanup(path: &str, hook: impl FnMut() + Send + 'static) -> HookGuard {
+    register(Step::BeforeMarkerCleanup, path, hook)
 }
 
 fn register(step: Step, path: &str, hook: impl FnMut() + Send + 'static) -> HookGuard {

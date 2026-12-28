@@ -274,6 +274,7 @@ def clear_abandoned_moves(parent, requests, current=None):
     # The caller verifies the fresh SFTP namespace marker before getting here.
     if not isinstance(requests, list) or len(requests) > 8:
         raise OSError(errno.EINVAL, "invalid marker receipts")
+    cleared = []
     for request in requests:
         if not isinstance(request, list) or len(request) != 2:
             raise OSError(errno.EINVAL, "invalid marker receipt")
@@ -301,11 +302,13 @@ def clear_abandoned_moves(parent, requests, current=None):
                 named = os.stat(name, dir_fd=parent, follow_symlinks=False)
                 if expected.startswith(content) and identity(named) == identity(info):
                     os.unlink(name, dir_fd=parent)
+                    cleared.append(name.decode("ascii"))
             except FileNotFoundError:
                 # The previous client may finish its own cleanup concurrently.
                 pass
         finally:
             os.close(fd)
+    return cleared
 
 
 def run():
@@ -319,7 +322,7 @@ def run():
             work, receipt = args
             return discard_empty(stack, work, receipt.decode("ascii"))
         target = open_directory(stack, parent)
-        if action in (b"move-file", b"probe-file"):
+        if action in (b"move-file", b"probe-file", b"clean-file-markers"):
             source, marker, nonce, *proof = args
             previous = []
             if len(proof) == 2:
@@ -329,7 +332,7 @@ def run():
                     return "CHANGED"
             if proof == [b""]:
                 proof = []
-            if len(proof) > 1 or (proof and action != b"move-file") or (previous and not proof):
+            if len(proof) > 1 or (proof and action != b"move-file") or (previous and not proof and action != b"clean-file-markers"):
                 return "CHANGED"
             names = (source, marker) if action == b"move-file" else (marker,)
             if any(item in (b"", b".", b"..") or b"/" in item for item in names):
@@ -347,6 +350,8 @@ def run():
             expected_marker = MOVE_MAGIC + nonce if marker.startswith(MOVE_PREFIX) else nonce
             if not stat.S_ISREG(os.fstat(fd).st_mode) or os.read(fd, len(expected_marker) + 1) != expected_marker:
                 return "CHANGED"
+            if action == b"clean-file-markers":
+                return "CLEARED " + ",".join(clear_abandoned_moves(target, previous, marker))
             if previous:
                 clear_abandoned_moves(target, previous, marker)
             rename, flags = native

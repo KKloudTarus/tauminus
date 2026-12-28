@@ -7,270 +7,11 @@ use super::{
 };
 use data_encoding::HEXLOWER;
 use std::time::Duration;
-use tauminus_app::ports::{RemoteCopyDirectory, SftpError};
+use tauminus_app::ports::{RemoteCopyDirectory, SftpError, SftpMoveMarkers};
 
 use crate::connection::Patience;
 
 const HELPER: &str = include_str!("copy_directory.py");
-
-struct MoveMarkers {
-    host: String,
-    login: String,
-    target: String,
-    requests: Vec<[String; 2]>,
-}
-
-/// Serialize receipt updates before capture. Publication and restore never
-/// acquire this local lock, so another request cannot extend their name gap.
-async fn move_marker_lease(path: &std::path::Path) -> Result<std::fs::File, SftpError> {
-    let mut name = path.as_os_str().to_owned();
-    name.push(".lock");
-    let path = std::path::PathBuf::from(name);
-    tokio::task::spawn_blocking(move || {
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) if !meta.is_file() => {
-                return Err(std::io::Error::other("invalid marker receipt lock"));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let file = options.open(path)?;
-        file.lock()?;
-        Ok(file)
-    })
-    .await
-    .map_err(std::io::Error::other)?
-    .map_err(SftpError::from)
-}
-
-impl MoveMarkers {
-    fn decode(bytes: &[u8]) -> Option<Self> {
-        let mut lines = std::str::from_utf8(bytes).ok()?.lines();
-        if lines.next()? != "tauminus-move-markers 1" {
-            return None;
-        }
-        let decode = |text: &str| String::from_utf8(HEXLOWER.decode(text.as_bytes()).ok()?).ok();
-        let host = decode(lines.next()?)?;
-        let login = decode(lines.next()?)?;
-        let target = decode(lines.next()?)?;
-        let requests = lines
-            .map(|line| {
-                let (marker, nonce) = line.split_once(' ')?;
-                Some([marker.to_owned(), nonce.to_owned()])
-            })
-            .collect::<Option<Vec<_>>>()?;
-        if requests.len() > 8 {
-            return None;
-        }
-        Some(Self {
-            host,
-            login,
-            target,
-            requests,
-        })
-    }
-}
-
-/// Save ownership before SFTP can create even a partial marker. A retry may
-/// clean only these requests, after proving its current remote namespace.
-async fn remember_move_marker(
-    path: &std::path::Path,
-    scope: (&str, &str, &str),
-    marker: &str,
-    nonce: &str,
-) -> Result<String, SftpError> {
-    use tokio::io::AsyncWriteExt as _;
-    let invalid = || {
-        SftpError::Server(format!(
-            "The marker receipt at {} does not match this replacement; it was kept",
-            path.display()
-        ))
-    };
-    let mut history = match tokio::fs::symlink_metadata(path).await {
-        Ok(meta) => {
-            if !meta.is_file() || meta.len() > 16 * 1024 {
-                return Err(invalid());
-            }
-            let saved = MoveMarkers::decode(&tokio::fs::read(path).await?).ok_or_else(invalid)?;
-            if (
-                saved.host.as_str(),
-                saved.login.as_str(),
-                saved.target.as_str(),
-            ) != scope
-                || saved.requests.len() >= 8
-                || saved.requests.iter().any(|entry| {
-                    !entry[0]
-                        .strip_prefix(".tauminus-move-v2-")
-                        .is_some_and(|tag| {
-                            tag.len() == 32 && tag.bytes().all(|b| b.is_ascii_hexdigit())
-                        })
-                        || entry[1].len() != 32
-                        || !entry[1].bytes().all(|b| b.is_ascii_hexdigit())
-                })
-            {
-                return Err(invalid());
-            }
-            saved
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => MoveMarkers {
-            host: scope.0.to_owned(),
-            login: scope.1.to_owned(),
-            target: scope.2.to_owned(),
-            requests: Vec::new(),
-        },
-        Err(error) => return Err(error.into()),
-    };
-    let previous = history
-        .requests
-        .iter()
-        .map(|entry| format!("{} {}", entry[0], entry[1]))
-        .collect::<Vec<_>>()
-        .join("\n");
-    history.requests.push([marker.to_owned(), nonce.to_owned()]);
-    let mut text = format!(
-        "tauminus-move-markers 1\n{}\n{}\n{}\n",
-        HEXLOWER.encode(history.host.as_bytes()),
-        HEXLOWER.encode(history.login.as_bytes()),
-        HEXLOWER.encode(history.target.as_bytes())
-    );
-    for [marker, nonce] in &history.requests {
-        text.push_str(marker);
-        text.push(' ');
-        text.push_str(nonce);
-        text.push('\n');
-    }
-    let bytes = text.into_bytes();
-    let mut next = path.as_os_str().to_owned();
-    next.push(".next");
-    let next = std::path::PathBuf::from(next);
-    match tokio::fs::remove_file(&next).await {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    let mut options = tokio::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options.open(&next).await?;
-    file.write_all(&bytes).await?;
-    file.sync_all().await?;
-    drop(file);
-    tokio::fs::rename(&next, path).await?;
-    let parent = path.parent().ok_or(SftpError::Changed)?.to_owned();
-    tokio::task::spawn_blocking(move || tauminus_pty::transfer_recovery::sync_directory(&parent))
-        .await
-        .map_err(std::io::Error::other)??;
-    Ok(previous)
-}
-
-#[cfg(test)]
-#[tokio::test]
-async fn marker_receipt_locks_serialize_only_the_same_folder() {
-    use rand::RngExt as _;
-    let folder = std::env::temp_dir().join(format!(
-        "tauminus-marker-locks-{:032x}",
-        rand::rng().random::<u128>()
-    ));
-    tokio::fs::create_dir(&folder).await.unwrap();
-    let path = folder.join("first.move-markers");
-    let held = move_marker_lease(&path).await.unwrap();
-    let other = tokio::time::timeout(
-        Duration::from_secs(2),
-        move_marker_lease(&folder.join("other.move-markers")),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    drop(other);
-    let mut waiting = tokio::spawn(async move { move_marker_lease(&path).await });
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), &mut waiting)
-            .await
-            .is_err()
-    );
-    drop(held);
-    let next = tokio::time::timeout(Duration::from_secs(2), waiting)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    drop(next);
-    tokio::fs::remove_dir_all(folder).await.unwrap();
-}
-
-#[cfg(test)]
-#[tokio::test]
-async fn marker_receipts_survive_retry_and_refuse_a_different_login() {
-    use rand::RngExt as _;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt as _;
-    let folder = std::env::temp_dir().join(format!(
-        "tauminus-marker-receipts-{:032x}",
-        rand::rng().random::<u128>()
-    ));
-    tokio::fs::create_dir(&folder).await.unwrap();
-    let path = folder.join("replacement.markers");
-    let first = format!(".tauminus-move-v2-{}", "a".repeat(32));
-    let second = format!(".tauminus-move-v2-{}", "b".repeat(32));
-    let scope = ("host", "login", "/folder/target");
-    assert_eq!(
-        remember_move_marker(&path, scope, &first, &"c".repeat(32))
-            .await
-            .unwrap(),
-        ""
-    );
-    let previous = remember_move_marker(&path, scope, &second, &"d".repeat(32))
-        .await
-        .unwrap();
-    let previous: Vec<[String; 2]> = previous
-        .lines()
-        .map(|line| {
-            let (marker, nonce) = line.split_once(' ').unwrap();
-            [marker.to_owned(), nonce.to_owned()]
-        })
-        .collect();
-    assert_eq!(previous, [[first, "c".repeat(32)]]);
-    #[cfg(unix)]
-    assert_eq!(
-        tokio::fs::metadata(&path)
-            .await
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
-    let saved = tokio::fs::read(&path).await.unwrap();
-    assert!(
-        remember_move_marker(
-            &path,
-            ("host", "other-login", "/folder/target"),
-            &second,
-            &"e".repeat(32)
-        )
-        .await
-        .is_err()
-    );
-    assert_eq!(tokio::fs::read(&path).await.unwrap(), saved);
-    assert!(
-        remember_move_marker(
-            &path,
-            ("other-host", "login", "/folder/target"),
-            &second,
-            &"e".repeat(32)
-        )
-        .await
-        .is_err()
-    );
-    assert_eq!(tokio::fs::read(&path).await.unwrap(), saved);
-    tokio::fs::remove_dir_all(folder).await.unwrap();
-}
 
 #[cfg(all(test, unix))]
 #[test]
@@ -970,6 +711,11 @@ impl Sftp {
             "NO_STAGE" => Err(SftpError::Server(
                 "No protected staging location on the destination filesystem".into(),
             )),
+            _ if args.first() == Some(&"clean-file-markers")
+                && (reply == "CLEARED" || reply.starts_with("CLEARED ")) =>
+            {
+                Ok(reply.into())
+            }
             "OK" => Ok(reply.into()),
             _ if reply.starts_with("READY ")
                 || reply.starts_with("DIGEST ")
@@ -1007,8 +753,13 @@ impl Sftp {
 
     /// Both names are beside a fresh SFTP marker. The helper verifies that
     /// marker through its pinned parent before calling the OS no-replace move.
-    pub(super) async fn move_exclusive(&self, from: &str, to: &str) -> Result<(), SftpError> {
-        if self.try_move_exclusive(from, to).await? {
+    pub(super) async fn move_exclusive(
+        &self,
+        from: &str,
+        to: &str,
+        markers: &SftpMoveMarkers,
+    ) -> Result<(), SftpError> {
+        if self.try_move_exclusive(from, to, markers).await? {
             Ok(())
         } else {
             Err(SftpError::Server(
@@ -1017,7 +768,12 @@ impl Sftp {
         }
     }
 
-    pub(super) async fn try_move_exclusive(&self, from: &str, to: &str) -> Result<bool, SftpError> {
+    pub(super) async fn try_move_exclusive(
+        &self,
+        from: &str,
+        to: &str,
+        markers: &SftpMoveMarkers,
+    ) -> Result<bool, SftpError> {
         if !self.has_directory_helper().await {
             return if self.transfer_transport_closed() {
                 Err(SftpError::Closed)
@@ -1031,7 +787,8 @@ impl Sftp {
         {
             return Err(SftpError::Changed);
         }
-        self.file_move_request("move-file", to, source, None).await
+        self.run_file_move("move-file", to, source, None, markers, None)
+            .await
     }
 
     /// Capture only the inode and metadata fingerprinted while still named.
@@ -1040,7 +797,7 @@ impl Sftp {
         from: &str,
         to: &str,
         proof: &str,
-        history: (&std::path::Path, &str, &str),
+        markers: &SftpMoveMarkers,
     ) -> Result<(), SftpError> {
         let source = from.rsplit('/').next().ok_or(SftpError::Changed)?;
         if !from.starts_with('/')
@@ -1050,8 +807,9 @@ impl Sftp {
         }
         #[cfg(feature = "testing")]
         crate::testing::reached(crate::testing::Step::BeforeApprovedMove, from);
+        self.clear_owned_move_markers(to, markers).await?;
         if self
-            .run_file_move("move-file", to, source, Some(proof), Some(history))
+            .run_file_move("move-file", to, source, Some(proof), markers, None)
             .await?
         {
             Ok(())
@@ -1106,12 +864,12 @@ impl Sftp {
         Ok((digest, proof.to_owned()))
     }
 
-    pub(super) async fn can_replace_in(&self, parent: &str) -> bool {
+    pub(super) async fn can_replace_in(&self, parent: &str, markers: &SftpMoveMarkers) -> bool {
         if !self.has_directory_helper().await {
             return false;
         }
         let target = tauminus_domain::remote_join(parent, ".tauminus-probe");
-        self.file_move_request("probe-file", &target, "", None)
+        self.run_file_move("probe-file", &target, "", None, markers, None)
             .await
             .unwrap_or_else(|error| {
                 tracing::warn!(
@@ -1122,14 +880,20 @@ impl Sftp {
             })
     }
 
-    async fn file_move_request(
+    async fn clear_owned_move_markers(
         &self,
-        action: &str,
         to: &str,
-        source: &str,
-        proof: Option<&str>,
-    ) -> Result<bool, SftpError> {
-        self.run_file_move(action, to, source, proof, None).await
+        markers: &SftpMoveMarkers,
+    ) -> Result<(), SftpError> {
+        let parent = tauminus_domain::remote_parent(to).ok_or(SftpError::Changed)?;
+        let abandoned = super::move_markers::Store::new(markers, parent)
+            .abandoned()
+            .await?;
+        for batch in abandoned.chunks(8) {
+            self.run_file_move("clean-file-markers", to, "", None, markers, Some(batch))
+                .await?;
+        }
+        Ok(())
     }
 
     /// The helper pins the parent before asking SFTP for its namespace proof.
@@ -1140,7 +904,8 @@ impl Sftp {
         to: &str,
         source: &str,
         proof: Option<&str>,
-        history: Option<(&std::path::Path, &str, &str)>,
+        markers: &SftpMoveMarkers,
+        abandoned: Option<&[super::move_markers::Receipt]>,
     ) -> Result<bool, SftpError> {
         use rand::RngExt;
         use tauminus_domain::{remote_join, remote_parent};
@@ -1152,24 +917,20 @@ impl Sftp {
         let marker_name = format!(".tauminus-move-v2-{:032x}", rand::rng().random::<u128>());
         let marker = remote_join(parent, &marker_name);
         let nonce = format!("{:032x}", rand::rng().random::<u128>());
-        let _lease = if let Some((path, _, _)) = history {
-            Some(move_marker_lease(path).await?)
-        } else {
-            None
-        };
-        let previous = if let Some((path, host, login)) = history {
-            remember_move_marker(path, (host, login, parent), &marker_name, &nonce).await?
-        } else {
-            String::new()
-        };
+        let owned = super::move_markers::Store::new(markers, parent)
+            .remember(&marker_name, &nonce)
+            .await?;
+        let previous = abandoned
+            .unwrap_or_default()
+            .iter()
+            .map(|receipt| receipt.request.join(" "))
+            .collect::<Vec<_>>()
+            .join("\n");
         let mut args = vec![action, to, source, &marker_name, &nonce];
-        if let Some(proof) = proof {
-            args.push(proof);
+        if proof.is_some() || abandoned.is_some() {
+            args.push(proof.unwrap_or(""));
         }
-        if history.is_some() {
-            if proof.is_none() {
-                args.push("");
-            }
+        if abandoned.is_some() {
             args.push(&previous);
         }
         let encoded: Vec<_> = args
@@ -1204,6 +965,10 @@ impl Sftp {
                     &remote_join(parent, source),
                 );
             }
+            #[cfg(feature = "testing")]
+            if matches!(result.as_deref(), Ok("OK")) {
+                crate::testing::reached(crate::testing::Step::BeforeMarkerCleanup, to);
+            }
             Ok((result, guard))
         };
         let removed = std::sync::atomic::AtomicBool::new(false);
@@ -1218,13 +983,24 @@ impl Sftp {
         )
         .await?;
         guard.disarm();
-        if result.is_ok()
-            && removed.load(std::sync::atomic::Ordering::Relaxed)
-            && let Some((path, _, _)) = history
-        {
-            let _ = tokio::fs::remove_file(path).await;
+        if result.is_ok() && removed.load(std::sync::atomic::Ordering::Relaxed) {
+            owned.retire().await;
         }
-        match result?.as_str() {
+        let reply = result?;
+        if let Some(names) = reply.strip_prefix("CLEARED") {
+            let names = names.trim_start();
+            // These names were observed and removed through the fresh namespace.
+            // Missing names deliberately keep their receipts for late OPENs.
+            if let Some(receipts) = abandoned {
+                for receipt in receipts {
+                    if names.split(',').any(|name| name == receipt.request[0]) {
+                        receipt.retire_observed().await;
+                    }
+                }
+            }
+            return Ok(true);
+        }
+        match reply.as_str() {
             "OK" => Ok(true),
             "UNSUPPORTED" => Ok(false),
             _ => Err(SftpError::Changed),

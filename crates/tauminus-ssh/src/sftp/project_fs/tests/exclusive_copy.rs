@@ -137,7 +137,20 @@ async fn sample(
     session.raw.lstat(STAGE).await.unwrap();
     let measured_rtt = probe.elapsed();
     let start = Instant::now();
-    let result = publish_new(&session, STAGE, TARGET, &receipt, Some(&cancelled), None).await;
+    let result = publish_new(
+        &session,
+        STAGE,
+        TARGET,
+        &receipt,
+        Some(&cancelled),
+        None,
+        &tauminus_app::ports::SftpMoveMarkers {
+            state: receipt.parent().unwrap().to_path_buf(),
+            host: "fixture".into(),
+            login: "fixture".into(),
+        },
+    )
+    .await;
     let elapsed = start.elapsed();
     let counts = Sample {
         measured_rtt,
@@ -329,6 +342,11 @@ async fn measure_openssh_exclusive_copy() {
                 &scratch.join("receipt"),
                 None,
                 None,
+                &tauminus_app::ports::SftpMoveMarkers {
+                    state: scratch.clone(),
+                    host: "fixture".into(),
+                    login: "fixture".into(),
+                },
             )
             .await
             .unwrap();

@@ -1290,7 +1290,12 @@ impl UploadDestination<'_> {
         finish_upload(sftp, handle, existing, local).await?;
         if interactive {
             if job.overwrite {
-                sftp.move_exclusive(part, &job.remote).await?;
+                sftp.move_exclusive(
+                    part,
+                    &job.remote,
+                    &tauminus_app::ports::SftpMoveMarkers::for_upload(job),
+                )
+                .await?;
             } else {
                 publish_new(
                     sftp,
@@ -1299,6 +1304,7 @@ impl UploadDestination<'_> {
                     part_record,
                     Some(cancel),
                     stage_read,
+                    &tauminus_app::ports::SftpMoveMarkers::for_upload(job),
                 )
                 .await?;
             }
@@ -1335,12 +1341,13 @@ async fn publish_free_copy(
     target: &str,
     stop: Option<&watch::Receiver<()>>,
     reader: &mut Option<(String, OpenGuard)>,
+    markers: &tauminus_app::ports::SftpMoveMarkers,
 ) -> Result<bool, SftpError> {
     let cancelled = || stop.is_some_and(|s| s.has_changed().unwrap_or(true));
     if cancelled() {
         return Err(SftpError::Cancelled);
     }
-    match sftp.try_move_exclusive(part, target).await {
+    match sftp.try_move_exclusive(part, target, markers).await {
         Ok(true) => return Ok(false),
         Ok(false) => {}
         Err(e @ SftpError::Exists(_)) => return Err(e),
@@ -1466,6 +1473,7 @@ pub(super) async fn publish_new(
     part_record: &Path,
     stop: Option<&watch::Receiver<()>>,
     mut reader: Option<(String, OpenGuard)>,
+    markers: &tauminus_app::ports::SftpMoveMarkers,
 ) -> Result<(), SftpError> {
     remove_if_file(part_record).await?;
     let result = async {
@@ -1484,7 +1492,7 @@ pub(super) async fn publish_new(
                 ))),
             }
         }
-        publish_free_copy(sftp, part, target, stop, &mut reader).await
+        publish_free_copy(sftp, part, target, stop, &mut reader, markers).await
     }.await;
     if let Some((handle, guard)) = reader {
         match sftp.raw.close(handle.as_str()).await {
@@ -2019,7 +2027,7 @@ fn record_name(host: &str, remote: &str) -> String {
 /// The record of a host-to-host copy to `remote`: a name of its own, so a
 /// copy and an upload to one target keep separate records and each finds
 /// its own part file to resume or discard.
-fn copy_record_name(host: &str, remote: &str) -> String {
+pub(super) fn copy_record_name(host: &str, remote: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::new()
         .chain_update(b"copy")

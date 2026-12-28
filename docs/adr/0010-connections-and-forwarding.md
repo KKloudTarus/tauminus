@@ -213,11 +213,14 @@ next connection can reconcile both names.
 The helper reports while hashing. After 20 seconds without a word the comparison
 stops without moving the original. The move has a separate deadline, and marker
 cleanup has a bounded grace period that cannot change a confirmed move into a
-failure. Approved capture saves a marker receipt locally before creating even a
-partial remote nonce. After verifying the current SFTP namespace, the next
-Replace in that folder may clean only those recorded requests; probes and unrelated files are
-never cleanup authority. Receipt updates use a local lock before capture;
-publication and restore do not acquire it.
+failure. Every probe, capture, publication and restore saves its own immutable
+marker receipt locally before creating even a partial remote nonce. Each
+request holds only its own receipt lock. Before capture, the next Replace in
+that folder skips live requests without waiting and verifies a fresh SFTP
+namespace before cleaning recorded abandoned markers. Missing markers retain
+their receipts in case a cancelled SFTP OPEN finishes later. Probes and unrelated
+files are never cleanup authority. Publication and restore do not enumerate
+receipts or acquire a shared directory lock.
 
 On an SSH host the original is never deleted. It stays beside the new file under
 that name, and the finished transfer names it, so every Replace leaves one more

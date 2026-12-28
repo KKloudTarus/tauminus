@@ -601,25 +601,12 @@ impl Writer {
         let Some(proof) = proof else {
             return self.move_file(&self.job.to, name).await;
         };
-        let endpoint = format!(
-            "{}:{}{}",
-            self.job.to_host.len(),
-            self.job.to_host,
-            self.job.to_login
-        );
-        let history = with_suffix(
-            &self
-                .job
-                .state
-                .join(copy_record_name(&endpoint, folder_of(&self.job.to))),
-            ".move-markers",
-        );
         self.sftp
             .move_approved(
                 &self.job.to,
                 name,
                 proof,
-                (&history, &self.job.to_host, &self.job.to_login),
+                &tauminus_app::ports::SftpMoveMarkers::for_copy(&self.job),
             )
             .await
     }
@@ -647,7 +634,14 @@ impl Writer {
 
     async fn move_file(&self, from: &str, to: &str) -> Result<(), SftpError> {
         if self.interactive {
-            return self.sftp.move_exclusive(from, to).await;
+            return self
+                .sftp
+                .move_exclusive(
+                    from,
+                    to,
+                    &tauminus_app::ports::SftpMoveMarkers::for_copy(&self.job),
+                )
+                .await;
         }
         match self.sftp.raw.rename(from, to).await {
             Ok(_) => Ok(()),
@@ -751,11 +745,19 @@ impl Writer {
                 &self.part_record,
                 stop,
                 source,
+                &tauminus_app::ports::SftpMoveMarkers::for_copy(&self.job),
             )
             .await;
         }
         if self.interactive {
-            return self.sftp.move_exclusive(part, &self.job.to).await;
+            return self
+                .sftp
+                .move_exclusive(
+                    part,
+                    &self.job.to,
+                    &tauminus_app::ports::SftpMoveMarkers::for_copy(&self.job),
+                )
+                .await;
         }
         if let Err(error) = self.sftp.raw.rename(part, self.job.to.as_str()).await {
             // The target is in the way only when it can be seen there. Any
@@ -1408,9 +1410,13 @@ pub(super) async fn reconcile_swap(
         // The original is aside and the target is empty: put it back.
         (false, true) => {
             if interactive || swap.exclusive {
-                sftp.move_exclusive(&swap.aside, &swap.target)
-                    .await
-                    .map_err(|error| restore_error(error, &swap.aside, &swap.target))?;
+                sftp.move_exclusive(
+                    &swap.aside,
+                    &swap.target,
+                    &tauminus_app::ports::SftpMoveMarkers::for_copy(job),
+                )
+                .await
+                .map_err(|error| restore_error(error, &swap.aside, &swap.target))?;
                 done().await;
                 return Ok(());
             }
