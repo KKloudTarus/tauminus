@@ -54,6 +54,20 @@ const PACKED_BYTES: usize =
 /// The most characters `screen_text` gives, line feeds included.
 const TEXT_CHARS: usize = 2_000;
 
+/// The text of `line` as `avt::Line::text` gives it, read a cell at a time:
+/// that keeps no full-width copy of a packed row.
+fn row_text(line: &avt::Line) -> String {
+    let mut text = String::new();
+    for col in 0..line.len() {
+        let cell = line.cell_at(col);
+        // The second half of a wide glyph.
+        if cell.width() > 0 {
+            text.extend(cell.chars());
+        }
+    }
+    text
+}
+
 /// A screen row as words: box drawing, blocks and braille spinners are spaces,
 /// at most two spaces stay together, and a row with no letter or digit is
 /// nothing.
@@ -384,15 +398,18 @@ impl ScreenHistory {
             copy = self.with_last_glyph(emulator)?;
             emulator = &copy;
         }
-        let mut rows: Vec<String> = emulator
+        let cursor_row = emulator.cursor().row;
+        let shown = if !asking && cursor_row > 0 {
+            cursor_row
+        } else {
+            usize::MAX
+        };
+        let rows: Vec<String> = emulator
             .screen()
             .visible_lines()
-            .map(avt::Line::text)
+            .take(shown)
+            .map(row_text)
             .collect();
-        let cursor_row = emulator.cursor().row;
-        if !asking && cursor_row > 0 {
-            rows.truncate(cursor_row);
-        }
         Ok(last_whole_rows(rows.iter().filter_map(|row| words(row))))
     }
 
