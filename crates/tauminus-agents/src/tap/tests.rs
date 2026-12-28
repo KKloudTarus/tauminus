@@ -124,6 +124,14 @@ impl OutputTap for Session {
         self.tap.resize(size);
     }
 
+    fn repaint(&self, paint: &Repaint) {
+        self.tap.repaint(paint);
+    }
+
+    fn missed(&self) {
+        self.tap.missed();
+    }
+
     fn end(&self) {
         self.ended.store(true, Ordering::Relaxed);
         self.tap.end();
@@ -942,6 +950,66 @@ async fn a_restored_prompt_is_read_before_the_reports_it_came_with() {
     }
 }
 
+/// A restored picture past the queue that shows something new is lost at
+/// its end, before any more output: sending is refused at once. One that
+/// shows what the pane has is nothing, and no gap follows it.
+#[tokio::test(start_paused = true)]
+async fn a_picture_past_the_queue_is_decided_at_its_end() {
+    use tauminus_app::ports::Repaint;
+    use tauminus_domain::agent_gate::{Refusal, check_user_send};
+    use tauminus_domain::agent_status::{AgentState, HostTime, Source};
+
+    for same in [false, true] {
+        let screens = AgentScreens::new(RuleBook::built_in(), Handle::current());
+        let (signals, mut receiver) = mpsc::channel(256);
+        let size = TerminalSize::new(100, 36).unwrap();
+        let tap = session(&screens, &HostRef::Local, "claude-code", size, signals);
+        settle().await;
+        tap.output(b"\x1b]7501;app=claude-code:state=working\x07");
+        settle().await;
+        let mut state = AgentState::launched(HostTime(0));
+        let mut apply = |receiver: &mut mpsc::Receiver<PaneSignal>, gaps: &mut usize| {
+            while let Ok(signal) = receiver.try_recv() {
+                state = match signal {
+                    PaneSignal::Evidence { evidence, .. }
+                    | PaneSignal::Question { evidence, .. }
+                    | PaneSignal::StillWorking(evidence) => state.apply(evidence),
+                    PaneSignal::Gap => {
+                        *gaps += 1;
+                        state.mark_gap(Source::Screen)
+                    }
+                    PaneSignal::ReportsLost => state.mark_gap(Source::Osc7501),
+                    PaneSignal::Redrawn => state.screen_redrawn(),
+                };
+            }
+            state
+        };
+        let mut gaps = 0;
+        let before = apply(&mut receiver, &mut gaps);
+        assert_eq!(check_user_send(&before), Ok(()));
+        // A picture of a plain screen, in pieces, past the queue's bytes.
+        tap.repaint(&Repaint::Start { fresh: true });
+        let piece = vec![b'x'; 64 * 1024];
+        for _ in 0..(QUEUE_BYTES / piece.len() + 2) {
+            tap.repaint(&Repaint::Bytes(piece.clone()));
+        }
+        tap.repaint(&Repaint::End { same });
+        settle().await;
+        let after = apply(&mut receiver, &mut gaps);
+        if same {
+            assert_eq!(gaps, 0);
+            // More output is read as it comes, with no gap before it.
+            tap.output(b" ");
+            settle().await;
+            apply(&mut receiver, &mut gaps);
+            assert_eq!(gaps, 0);
+        } else {
+            assert_eq!(gaps, 1, "the loss is heard before any more output");
+            assert_eq!(check_user_send(&after), Err(Refusal::Stale));
+        }
+    }
+}
+
 /// After lost output, the first read of a whole redraw that shows no prompt
 /// ends the screen's gap; one that shows a rule's match is its evidence.
 #[tokio::test(start_paused = true)]
@@ -1002,4 +1070,75 @@ async fn screen_text_in_a_batch_stays_where_it_was_printed() {
         drain(&mut receiver),
         ["osc:Idle", "busy:Working", "osc:Clear", "osc:Idle"]
     );
+}
+
+/// A whole picture that replaces a permission prompt with a screen showing
+/// none retires the prompt: the program's `working` then counts for Send
+/// text, never for automatic input. A picture that still shows the prompt, a
+/// picture the tap could not take whole, and live output that matches no rule
+/// open neither gate (#1181 rules 2 and 3).
+#[tokio::test(start_paused = true)]
+async fn a_whole_picture_without_the_prompt_retires_it() {
+    use tauminus_app::ports::Repaint;
+    use tauminus_domain::agent_gate::{check, check_user_send};
+    use tauminus_domain::agent_status::{Activity, AgentState, HostTime, Source};
+
+    let asked = b"\x1b]7501;app=demo:state=blocked:kind=permission\x07Allow?";
+    let reports = b"\x1b]7501;state=clear\x07\x1b]7501;app=demo:state=working\x07";
+    let approved = b"\x1b[H\x1b[2JApproved\r\nRunning task".to_vec();
+    let still = b"\x1b[H\x1b[2JApproved?\r\nAllow?".to_vec();
+    let huge = [&approved[..], &vec![b' '; QUEUE_BYTES][..]].concat();
+    for (how, screen, opens) in [
+        ("picture", &approved, true),
+        ("picture with the prompt", &still, false),
+        ("picture too big to take", &huge, false),
+        ("live output", &approved, false),
+    ] {
+        let screens = screens();
+        let (signals, mut receiver) = mpsc::channel(64);
+        let status = Arc::<PaneStatus>::default();
+        let tap = screens.watch(
+            &HostRef::Local,
+            "demo",
+            size(),
+            signals,
+            Arc::clone(&status),
+        );
+        settle().await;
+        status.output(asked);
+        tap.output(asked);
+        settle().await;
+        if how == "live output" {
+            let bytes = [&screen[..], &reports[..]].concat();
+            status.output(&bytes);
+            tap.output(&bytes);
+        } else {
+            tap.repaint(&Repaint::Start { fresh: true });
+            tap.repaint(&Repaint::Bytes(screen.clone()));
+            // As the session does: the records take the picture's reports
+            // before its end.
+            status.output(reports);
+            tap.repaint(&Repaint::End { same: false });
+            tap.reported();
+        }
+        settle().await;
+        let mut state = AgentState::launched(HostTime(0));
+        while let Ok(signal) = receiver.try_recv() {
+            state = match signal {
+                PaneSignal::Evidence { evidence, .. }
+                | PaneSignal::Question { evidence, .. }
+                | PaneSignal::StillWorking(evidence) => state.apply(evidence),
+                PaneSignal::Gap => state.mark_gap(Source::Screen),
+                PaneSignal::ReportsLost => state.mark_gap(Source::Osc7501),
+                PaneSignal::Redrawn => state.screen_redrawn(),
+            };
+        }
+        assert!(check(&state).is_err(), "{how}: automatic input");
+        if opens {
+            assert_eq!(state.activity(), Activity::Working, "{how}");
+            assert_eq!(check_user_send(&state), Ok(()), "{how}");
+        } else {
+            assert!(check_user_send(&state).is_err(), "{how}: {state:?}");
+        }
+    }
 }

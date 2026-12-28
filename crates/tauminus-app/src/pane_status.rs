@@ -15,6 +15,8 @@
 //! with them, after a root `clear`. That picture replaces these records: it
 //! is read apart from them, and only a difference becomes a change. A picture
 //! with no `clear`, from a holder that keeps none, leaves them as they are.
+//! A picture of output the session did not have also drops what the live
+//! scanner had half read: the rest of that sequence was lost.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -118,6 +120,12 @@ impl PaneStatus {
     /// The records. Hold the guard only to read or change them.
     pub fn records(&self) -> MutexGuard<'_, StatusRecords> {
         lock(&self.records)
+    }
+
+    /// The output goes on after a picture of what the session missed: a
+    /// sequence it broke off in is not finished by what comes next.
+    pub(crate) fn output_resumed(&self) {
+        *lock(&self.scanner) = OscScanner::new();
     }
 }
 

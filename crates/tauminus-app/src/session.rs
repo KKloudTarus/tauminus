@@ -363,6 +363,9 @@ struct Recent {
     /// How many bytes had come when the screen last changed by other than
     /// them: a resize or a holder's picture.
     redrawn: Option<u64>,
+    /// How many bytes had come when a holder's picture last showed a screen
+    /// the output did not draw, and the text before the cursor on its row.
+    pictured: Option<(u64, Vec<u8>)>,
 }
 
 impl Recent {
@@ -391,6 +394,9 @@ impl Recent {
 
     fn moved_on(&self, received: u64, seen: u64) -> bool {
         const MARK: &[u8] = b"\x1b]133;A";
+        if self.pictured_since(seen) {
+            return true;
+        }
         let Some(gap) = received.checked_sub(seen).filter(|gap| *gap > 0) else {
             return false;
         };
@@ -416,7 +422,8 @@ impl Recent {
     /// position passes where the echo so far leaves the cursor, and nowhere
     /// else: not another row but by wrapping, not after a scroll. Once output
     /// is lost to the ring or the screen was redrawn, the cursor is known
-    /// only from a position in what is kept ([`EchoCursor::anchored`]).
+    /// only from a position in what is kept ([`EchoCursor::anchored`]). After a
+    /// holder's picture of another screen nothing passes.
     fn still_completing(
         &self,
         received: u64,
@@ -425,7 +432,7 @@ impl Recent {
         size: TerminalSize,
     ) -> bool {
         let gap = received.saturating_sub(seen);
-        if gap > self.buf.len() as u64 {
+        if gap > self.buf.len() as u64 || self.pictured_since(seen) {
             return false;
         }
         let gap = usize::try_from(gap).unwrap_or(self.buf.len());
@@ -473,6 +480,30 @@ impl Recent {
             }
         }
         true
+    }
+
+    /// Whether a picture replaced the screen after the view parsed `seen`
+    /// bytes. A picture adds none, so one that came just before the view
+    /// asked counts too.
+    fn pictured_since(&self, seen: u64) -> bool {
+        self.pictured.as_ref().is_some_and(|&(at, _)| at >= seen)
+    }
+
+    /// The last `n` bytes, from which the line the screen ends on is read.
+    /// After a picture that is its cursor's row, then the output since.
+    /// O(n).
+    fn prompt_tail(&self, received: u64, n: usize) -> Vec<u8> {
+        let Some((at, line)) = &self.pictured else {
+            return self.last(n);
+        };
+        match usize::try_from(received.saturating_sub(*at)) {
+            Ok(since) if since < n && since <= self.buf.len() => {
+                let mut out = line.clone();
+                out.extend_from_slice(&self.last(since));
+                out.split_off(out.len().saturating_sub(n))
+            }
+            _ => self.last(n),
+        }
     }
 
     /// The last `n` bytes, oldest first. O(n).
@@ -938,7 +969,7 @@ impl SessionManager {
             last_flush: None,
             closing: false,
             transfer,
-            awaiting_tap: agent && !kept,
+            agent_tap: AgentTap::at_start(agent && !kept),
         };
         let close = Close {
             registry: Arc::clone(&self.sessions),
@@ -1172,19 +1203,19 @@ impl SessionManager {
     }
 
     /// The last [`PROMPT_TAIL`] bytes of output, and how many came in all.
-    /// O(`PROMPT_TAIL`).
+    /// After a holder's picture they begin with the row its cursor is on, as
+    /// the line the output ends on is the screen's. O(`PROMPT_TAIL`).
     pub fn tail(&self, id: SessionId) -> Result<(Vec<u8>, u64), SessionError> {
         let control = self.control(id)?;
         let recent = lock(&control.recent);
-        Ok((
-            recent.last(PROMPT_TAIL),
-            control.received.load(Ordering::Relaxed),
-        ))
+        let received = control.received.load(Ordering::Relaxed);
+        Ok((recent.prompt_tail(received, PROMPT_TAIL), received))
     }
 
     /// Whether the output after its first `seen` bytes holds a line feed
-    /// or a prompt mark (OSC 133;A), or more of it came than is kept: the
-    /// line the view had when it parsed `seen` bytes may be gone.
+    /// or a prompt mark (OSC 133;A), or more of it came than is kept, or a
+    /// holder's picture replaced the screen: the line the view had when it
+    /// parsed `seen` bytes may be gone.
     /// O(`RECENT_OUTPUT`).
     pub fn moved_on(&self, id: SessionId, seen: u64) -> Result<bool, SessionError> {
         let control = self.control(id)?;
@@ -1225,11 +1256,12 @@ impl SessionManager {
             if seen.is_some_and(|seen| !recent.still_completing(received, seen, echo, size)) {
                 return Err(Refusal::PromptMoved);
             }
-            outputs.push(recent);
+            outputs.push((recent, received));
         }
+        // The line the screen shows now, a picture's too.
         if outputs
             .iter()
-            .any(|recent| at_secret_prompt(&recent.last(PROMPT_TAIL)))
+            .any(|(recent, received)| at_secret_prompt(&recent.prompt_tail(*received, PROMPT_TAIL)))
         {
             return Err(Refusal::SecretPrompt);
         }
@@ -1758,9 +1790,27 @@ struct Pump {
     closing: bool,
     /// File transfers, where the session can carry one.
     transfer: Option<transfer::Transfer>,
+    agent_tap: AgentTap,
+}
+
+/// Where an agent's screen model's tap stands, for the pump.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgentTap {
     /// An agent's session holds its output until its screen model's tap is
     /// in, or [`AGENT_TAP_WAIT`] passed, or the session closed.
-    awaiting_tap: bool,
+    Awaited,
+    /// The tap came while a picture was being painted, so it heard only
+    /// part of it: it gets the whole screen at the picture's end.
+    Unpainted,
+    /// Neither.
+    Ready,
+}
+
+impl AgentTap {
+    /// As a session starts: an agent's new session awaits its tap.
+    const fn at_start(awaited: bool) -> Self {
+        if awaited { Self::Awaited } else { Self::Ready }
+    }
 }
 
 enum Step {
@@ -1814,19 +1864,20 @@ impl Pump {
                 biased;
                 () = self.control.closed.notified(), if !self.closing => {
                     self.closing = true;
-                    self.awaiting_tap = false;
+                    if self.agent_tap == AgentTap::Awaited {
+                        self.agent_tap = AgentTap::Ready;
+                    }
                     self.terminator.terminate();
                     grace.as_mut().reset(Instant::now() + self.closing_wait());
                     Step::Continue
                 }
                 () = self.control.agent_tap_set.notified() => {
-                    self.awaiting_tap = false;
-                    self.report_pending();
+                    self.agent_tap_set();
                     Step::Continue
                 }
-                () = &mut tap_wait, if self.awaiting_tap => {
+                () = &mut tap_wait, if self.agent_tap == AgentTap::Awaited => {
                     warn!(id = %self.id, "no screen model tap came; showing the output");
-                    self.awaiting_tap = false;
+                    self.agent_tap = AgentTap::Ready;
                     Step::Continue
                 }
                 () = &mut grace, if self.closing => {
@@ -1878,7 +1929,7 @@ impl Pump {
                 // While paused, events stay in the bounded channel. The adapter's
                 // reader then blocks, and the remote process blocks on its
                 // terminal write.
-                event = self.events.recv(), if self.accepting() && !self.awaiting_tap => {
+                event = self.events.recv(), if self.accepting() && self.agent_tap != AgentTap::Awaited => {
                     let step = self.absorb_burst(event);
                     self.rearm(idle.as_mut());
                     if !matches!(step, Step::Stop(_)) && !self.batcher.is_empty() {
@@ -2090,6 +2141,11 @@ impl Pump {
                 // takes the records' place.
                 self.flush();
                 self.redrawn();
+                // A report cut off where output was lost is never finished;
+                // with all of it here a split one still joins.
+                if !same {
+                    self.control.status.output_resumed();
+                }
                 // A registering agent either finds the changes pending or
                 // is in this snapshot. Call the taps outside both locks.
                 let (taps, notified) = {
@@ -2100,8 +2156,16 @@ impl Pump {
                     observed.reported();
                 }
                 // The picture's end first: a screen model reads the picture
-                // before the reports it brought count.
-                for tap in taps.into_iter().flatten() {
+                // before the reports it brought count. An agent's tap that
+                // came during the picture missed its start, and hears the
+                // whole screen once it is painted.
+                let unpainted = self.agent_tap == AgentTap::Unpainted;
+                if unpainted {
+                    self.agent_tap = AgentTap::Ready;
+                }
+                let [recording, agent, outputs] = taps;
+                let agent = agent.filter(|_| !unpainted);
+                for tap in [recording, agent, outputs].into_iter().flatten() {
                     tap.repaint(&Repaint::End { same });
                     if notified {
                         tap.reported();
@@ -2110,8 +2174,53 @@ impl Pump {
                 self.drop_gone_view();
                 let watched = self.view.is_some();
                 let snapshot = lock(&self.control.screen).end_repaint(same, watched);
+                if !same {
+                    self.pictured();
+                }
+                if unpainted {
+                    self.show_agent_the_screen();
+                    self.report_pending();
+                }
                 // Without a view the next one asks for the picture itself.
                 let _ = self.show_checkpoint(snapshot);
+            }
+        }
+    }
+
+    /// An agent's tap was set: it hears the screen, now or at the end of
+    /// the picture being painted, then the changes the records hold.
+    fn agent_tap_set(&mut self) {
+        if lock(&self.control.screen).painting() {
+            self.agent_tap = AgentTap::Unpainted;
+        } else {
+            self.agent_tap = AgentTap::Ready;
+            self.show_agent_the_screen();
+        }
+        self.report_pending();
+    }
+
+    /// An agent's tap that was just set hears the whole screen as a
+    /// picture, which carries the changes the records hold, so it reads a
+    /// prompt the screen shows before any report and whether or not a
+    /// restore painted the screen before it came. A screen the session
+    /// cannot give is lost to it. A session that has shown nothing yet has
+    /// nothing to give: its tap reads its first output as it comes.
+    fn show_agent_the_screen(&self) {
+        let blank = self.control.received.load(Ordering::Relaxed) == 0
+            && lock(&self.control.recent).redrawn.is_none();
+        let Some(agent) = lock(&self.control.tap.0).agent.clone().filter(|_| !blank) else {
+            return;
+        };
+        let snapshot = lock(&self.control.screen).snapshot();
+        match snapshot {
+            Ok(snapshot) => {
+                agent.repaint(&Repaint::Start { fresh: true });
+                agent.repaint(&Repaint::Bytes(snapshot.contents.into_bytes()));
+                agent.repaint(&Repaint::End { same: false });
+            }
+            Err(error) => {
+                warn!(id = %self.id, %error, "the agent's tap cannot be given the screen");
+                agent.missed();
             }
         }
     }
@@ -2135,6 +2244,15 @@ impl Pump {
     fn redrawn(&self) {
         let mut recent = lock(&self.control.recent);
         recent.redrawn = Some(self.control.received.load(Ordering::Relaxed));
+    }
+
+    /// A picture showed a screen the output did not draw: what was decided on
+    /// the line before it holds no more, and its cursor's row is the line.
+    fn pictured(&self) {
+        let line = lock(&self.control.screen).cursor_line();
+        let mut recent = lock(&self.control.recent);
+        let at = self.control.received.load(Ordering::Relaxed);
+        recent.pictured = Some((at, line.into_bytes()));
     }
 
     fn absorb_output(&mut self, chunk: Vec<u8>) {

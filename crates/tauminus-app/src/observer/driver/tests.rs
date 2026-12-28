@@ -1569,3 +1569,38 @@ async fn an_exit_with_no_done_gives_no_result() {
         }
     }
 }
+
+/// A confirmed Codex says `done` and its terminal closes, in one burst or a
+/// while later: the result is published once, before the run goes (#1181
+/// rules 6 and 8).
+#[tokio::test(start_paused = true)]
+async fn a_done_just_before_the_stream_ends_is_published_before_the_removal() {
+    for mark in [false, true] {
+        for delay in [0, 100] {
+            let world = World::new();
+            let pane = world.attach(1);
+            wait(3000).await;
+            starts(&world, &pane, 1, "codex", CODEX);
+            wait(3000).await;
+            pane.output(b"\x1b]7501;state=working:app=codex\x07");
+            wait(10).await;
+            assert_eq!(world.activity(1), Some(Activity::Working));
+            let mut changes = world.hub.subscribe();
+            let done: &[u8] = if mark { b"\x1b]133;D;0\x07" } else { b"" };
+            pane.output(&[DONE, done].concat());
+            if delay > 0 {
+                wait(delay).await;
+            }
+            world.end(1);
+            wait(3000).await;
+            assert_eq!(
+                endings(&mut changes),
+                [
+                    Published::Row(Some(TurnResult::Completed)),
+                    Published::Removed
+                ],
+                "mark: {mark}, delay: {delay}"
+            );
+        }
+    }
+}
