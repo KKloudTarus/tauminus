@@ -1265,7 +1265,8 @@ const REPORTER: &str = "TAUMINUS_HOLD_REPORTER";
 /// What a holder answers to the status query.
 const ANSWER: &[u8] =
     b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\";
-const RECORD: &str = "\x1b]7501;state=working:app=fixture\x1b\\";
+/// A listed product's: a holder keeps no other program's records (#1184).
+const RECORD: &str = "\x1b]7501;state=working:app=codex\x1b\\";
 
 /// The console host files the app ships, as their pins name them.
 fn shipped_console_host() -> (PathBuf, Vec<String>) {
