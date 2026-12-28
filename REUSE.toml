@@ -61,7 +61,11 @@ SPDX-License-Identifier = "GPL-3.0-or-later"
 # Screen rules and their engine, from herdr; crates/tauminus-agents/rules/UPSTREAM.md
 # names the commit and the changes.
 [[annotations]]
-path = ["crates/tauminus-agents/rules/*.toml", "crates/tauminus-agents/src/manifest.rs"]
+path = [
+  "crates/tauminus-agents/rules/*.toml",
+  "crates/tauminus-agents/src/manifest.rs",
+  "crates/tauminus-agents/src/manifest/tests.rs",
+]
 precedence = "closest"
 SPDX-FileCopyrightText = ["Herdr contributors", "2026 Tauminus contributors"]
 SPDX-License-Identifier = "Apache-2.0"
