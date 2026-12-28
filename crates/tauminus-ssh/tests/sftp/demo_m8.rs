@@ -112,18 +112,14 @@ async fn copied_page_opens_in_preview_and_the_forward_outlives_it() {
     preview.stop(Duration::from_secs(5)).await;
     // On macOS a program that another test is starting has a copy of the
     // listening socket until it runs, so the port may stay open that long.
-    let refused = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            match TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await {
-                Ok(_) => tokio::time::sleep(Duration::from_millis(10)).await,
-                Err(error) => return error.kind(),
-            }
+    // Nothing connects to find out: another test may have the port by then.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    });
-    assert_eq!(
-        refused.await.expect("the preview's port closes"),
-        std::io::ErrorKind::ConnectionRefused
-    );
+    })
+    .await
+    .expect("the preview's port closes");
     assert_page(forward.port()).await;
     server.await.unwrap();
 }
