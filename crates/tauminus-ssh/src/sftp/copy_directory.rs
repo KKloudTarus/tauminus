@@ -15,6 +15,42 @@ const HELPER: &str = include_str!("copy_directory.py");
 
 #[cfg(all(test, unix))]
 #[test]
+fn an_unreadable_original_can_be_restored_by_identity_without_reading_contents() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    let fixture = r#"import os,sys,json,tempfile,pathlib,subprocess
+helper_text=sys.stdin.read()
+with tempfile.TemporaryDirectory() as directory:
+ root=pathlib.Path(directory);helper=root/"helper.py";helper.write_text(helper_text)
+ old=root/"original";old.write_bytes(b"original")
+ info=old.stat();proof=json.dumps(["%x:%x"%(info.st_dev,info.st_ino),info.st_mode,info.st_size,info.st_mtime_ns,info.st_ctime_ns],separators=(",",":")).encode().hex()
+ old.chmod(0);nonce="a"*32;(root/"marker").write_text(nonce)
+ args=["restore-file",str(root/"target"),"original","marker",nonce,proof]
+ try:
+  r=subprocess.run([sys.executable,str(helper),*[a.encode().hex() for a in args]],input=b"1",stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+  print(r.stdout.decode(),flush=True);print(r.stderr.decode(),flush=True)
+  assert b"\nOK\n" in r.stdout, "restore needs rename authority, not content-read permission"
+  assert not old.exists() and (root/"target").stat().st_ino==info.st_ino
+ finally:
+  for candidate in (old,root/"target"):
+   if candidate.exists():candidate.chmod(0o600)
+"#;
+    let mut python = Command::new("python3")
+        .args(["-c", fixture])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    python
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(HELPER.as_bytes())
+        .unwrap();
+    assert!(python.wait().unwrap().success());
+}
+
+#[cfg(all(test, unix))]
+#[test]
 fn unreadable_markers_are_kept_and_a_fingerprint_symlink_is_a_conflict() {
     use std::io::Write as _;
     use std::process::{Command, Stdio};

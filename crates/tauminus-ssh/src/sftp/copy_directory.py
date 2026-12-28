@@ -411,19 +411,27 @@ def run():
             if action == b"restore-file" and (not proof or not original_matches(target, source, proof[0])):
                 return "ORIGINAL_CHANGED"
             captured = None
+            restored_identity = None
             if proof and action in (b"move-file", b"restore-file"):
                 try:
                     expected = json.loads(bytes.fromhex(proof[0].decode("ascii")))
                 except (ValueError, UnicodeError):
                     return "CHANGED"
                 try:
-                    captured = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=target)
-                    stack.callback(os.close, captured)
-                    before = os.fstat(captured)
-                    valid = (identity(before) == expected[0]) if action == b"restore-file" else (list(file_version(before)) == expected)
-                    if (not stat.S_ISREG(before.st_mode) or not valid or
-                            file_version(os.stat(source, dir_fd=target, follow_symlinks=False)) != file_version(before)):
-                        return "ORIGINAL_CHANGED" if action == b"restore-file" else "CHANGED"
+                    if action == b"restore-file":
+                        # Directory rename authority is sufficient. The retained
+                        # original can be unreadable or written through a live handle.
+                        before = os.stat(source, dir_fd=target, follow_symlinks=False)
+                        if not stat.S_ISREG(before.st_mode) or identity(before) != expected[0]:
+                            return "ORIGINAL_CHANGED"
+                        restored_identity = identity(before)
+                    else:
+                        captured = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=target)
+                        stack.callback(os.close, captured)
+                        before = os.fstat(captured)
+                        if (not stat.S_ISREG(before.st_mode) or list(file_version(before)) != expected or
+                                file_version(os.stat(source, dir_fd=target, follow_symlinks=False)) != file_version(before)):
+                            return "CHANGED"
                 except OSError as error:
                     # No rename has been dispatched: a missing/replaced name is
                     # an ordinary conflict. Post-rename failures remain uncertain.
@@ -437,13 +445,20 @@ def run():
                 if code == errno.ENOENT:
                     return "CHANGED"
                 raise OSError(code, "unable to move file exclusively")
+            if restored_identity is not None:
+                try:
+                    named = os.stat(name, dir_fd=target, follow_symlinks=False)
+                    if not stat.S_ISREG(named.st_mode) or identity(named) != restored_identity:
+                        raise OSError(errno.ESTALE, "restored original changed; recovery required")
+                except OSError as error:
+                    raise OSError(errno.ESTALE, "restore was not confirmed; recovery required") from error
             if captured is not None:
                 # Rename changes ctime. Compare the captured handle to its new
                 # name and keep all other approved metadata unchanged.
                 try:
                     after = os.fstat(captured)
                     named = os.stat(name, dir_fd=target, follow_symlinks=False)
-                    stable = identity(after) == identity(before) if action == b"restore-file" else file_version(after)[:-1] == file_version(before)[:-1]
+                    stable = file_version(after)[:-1] == file_version(before)[:-1]
                     if (file_version(after) != file_version(named) or not stable):
                         raise OSError(errno.ESTALE, "captured file changed; recovery required")
                 except OSError as error:

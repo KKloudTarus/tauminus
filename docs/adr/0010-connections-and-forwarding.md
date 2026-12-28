@@ -205,6 +205,10 @@ captured native identity independently of the incoming file's metadata. Publicat
 checks that identity at the retained name before and after its rename; recovery
 and restore check it again. A substituted original keeps the journal and reports
 both the problem and retained name instead of adopting or restoring that file.
+Version 8 journals require a client that understands the original-identity field.
+An older client refuses the journal without moving files and may not identify the
+retained original in its startup view. Finish recovery with a version-8-capable
+client before downgrading, or return to that client to recover afterward.
 These checks permit later writes through the same original inode. Publication and
 restore read no file contents, scan no directory and acquire no remote directory
 lock.
@@ -222,8 +226,12 @@ cleanup has a bounded grace period that cannot change a confirmed move into a
 failure. Every probe, capture, publication and restore saves its own immutable
 marker receipt locally before creating even a partial remote nonce. Each
 request holds only its own receipt lock, including during background marker
-cleanup after cancellation. The receipt and every containing directory entry are
-synced before the remote marker can be created. Before capture, the next Replace in
+cleanup after cancellation. The receipt and newly created containing directory entries are synced through
+the pre-existing state storage boundary before the remote marker can be created.
+Unchanged ancestors above that boundary need no read/list permission.
+Directory-entry fsync is provided by the shared recovery helper on Unix. That
+helper is a no-op on Windows; power-loss durability of newly created directory
+entries has not been verified there. Before capture, the next Replace in
 that folder skips live requests without waiting and verifies a fresh SFTP
 namespace before cleaning recorded abandoned markers. Missing markers retain
 their receipts in case a cancelled SFTP OPEN finishes later. Each Replace sends
