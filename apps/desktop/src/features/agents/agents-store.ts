@@ -29,6 +29,7 @@ import {
   groupRows,
   needsInputCount,
 } from "./agents-list.ts";
+import { attentionCount, type ObservedRun } from "./live-runs.ts";
 
 /** The Agents share on a device that saved none. */
 export const AGENTS_DEFAULT = 35;
@@ -47,9 +48,13 @@ export interface AgentsSnapshot {
 }
 
 /** An empty count is confirmed only after the initial subscription has supplied rows. */
-export function reportedInputLabel(snapshot: AgentsSnapshot | undefined): string {
+export function reportedInputLabel(
+  snapshot: AgentsSnapshot | undefined,
+  observed: readonly ObservedRun[],
+): string {
   if (!snapshot || snapshot.error !== undefined) return "Input status unavailable";
-  return snapshot.loaded ? inputCountLabel(snapshot.needsInput) : "Checking for input…";
+  if (!snapshot.loaded) return "Checking for input…";
+  return inputCountLabel(attentionCount(snapshot.rows, observed));
 }
 
 /** The region's own chrome: the divider share and whether the region is collapsed. Memory only. */

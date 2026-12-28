@@ -58,7 +58,7 @@ import {
   waitingForInput,
 } from "./agents-list.ts";
 import { AgentStatusIcon } from "./AgentStatusIcon.tsx";
-import { type ObservedRun, type RunTarget, observedGroup } from "./live-runs.ts";
+import { type ObservedRun, type RunTarget, attentionCount, observedGroup } from "./live-runs.ts";
 import { activateRun } from "./run-activation.ts";
 import { ObservedAgentRow } from "./ObservedAgentRow.tsx";
 import { RegionHead } from "@/features/sidebar/RegionHead.tsx";
@@ -103,6 +103,24 @@ export function keyShare(share: number, key: string): number | undefined {
 export function dragShare(y: number, height: number): number {
   if (height <= 0) return AGENTS_DEFAULT;
   return clampShare(((height - y) / height) * 100);
+}
+
+const noSubscribe = () => () => {};
+
+/**
+ * The number every surface shows: managed and observed agents that need
+ * attention. O(n) for n agents.
+ */
+export function useAttentionCount(shell: Workbench): number {
+  const rows = useSyncExternalStore(
+    shell.agentSessions?.subscribe ?? noSubscribe,
+    () => shell.agentSessions?.getSnapshot().rows,
+  );
+  const { runs } = useSyncExternalStore(
+    shell.observedRuns.subscribe,
+    shell.observedRuns.getSnapshot,
+  );
+  return attentionCount(rows ?? [], runs);
 }
 
 /** A short relative form of `changedMs` against `now`, or `""` without one. O(1). */
@@ -687,7 +705,7 @@ export function AgentsList({
 export function AgentsRegion({ store, shell }: { store: AgentsStore; shell: Workbench }) {
   const chrome = useSyncExternalStore(store.subscribeChrome, store.getChrome);
   const { byHost } = chrome;
-  const waiting = useSyncExternalStore(store.subscribe, () => store.getSnapshot().needsInput);
+  const waiting = useAttentionCount(shell);
   // The count shows once the list has loaded; before that it would say 0 for a while.
   const managedCount = useSyncExternalStore(store.subscribe, () => {
     const snapshot = store.getSnapshot();

@@ -408,3 +408,50 @@ it("still lists observed runs when the managed list could not load", async () =>
   await expect.element(agents().getByRole("alert")).toHaveTextContent("boomRetry");
   await expect.element(observedRows()).toHaveLength(1);
 });
+
+/** The footer's Needs input button, by its whole name. */
+const footer = (name: string) => page.getByRole("button", { name, exact: true });
+
+it("counts a found run that waits once in Needs input, and only focuses it", async () => {
+  const shell = await boot();
+  shell.workspace.newTab(HOME_TERMINAL);
+  shell.workspace.newTab(HOME_TERMINAL);
+  const [behind] = await sessions(shell, 2);
+  const front = shell.workspace.activeTab!.id;
+  await expect.element(footer("Nothing needs input")).toBeVisible();
+
+  source.put(observed({ sessionId: behind!, activity: "needsInput", inputKind: "permission" }));
+  await expect.element(footer("1 needs input")).toBeVisible();
+  await expect
+    .element(agents().getByRole("img", { name: "1 needs input", exact: true }))
+    .toBeInTheDocument();
+  await footer("1 needs input").click();
+  const popover = page.getByRole("dialog", { name: "Needs input" });
+  await expect.element(popover.getByRole("heading", { name: "Needs input 1" })).toBeVisible();
+  const entry = popover.getByRole("button", { name: /Claude Code/ });
+  await expect.element(entry).toHaveLength(1);
+  expect(entry.element().textContent).toContain("Needs input: permission · found in terminal");
+  // Its one action: focus its pane, and no menu.
+  entry.element().focus();
+  await userEvent.keyboard("{Shift>}{F10}{/Shift}");
+  expect(page.getByRole("menu").elements()).toHaveLength(0);
+  await entry.click();
+  await expect.element(popover).not.toBeInTheDocument();
+  expect(shell.workspace.activeTab?.id).not.toBe(front);
+
+  // Stale or gone, it counts no more.
+  source.put(observed({ sessionId: behind!, activity: "needsInput", stale: true, revision: 2 }));
+  await expect.element(footer("Nothing needs input")).toBeVisible();
+  source.put(observed({ sessionId: behind!, activity: "needsInput", revision: 3 }));
+  await expect.element(footer("1 needs input")).toBeVisible();
+  source.remove(`o${behind}`);
+  await expect.element(footer("Nothing needs input")).toBeVisible();
+  await footer("Nothing needs input").click();
+  await expect
+    .element(
+      page
+        .getByRole("dialog", { name: "Needs input" })
+        .getByRole("button", { name: /Claude Code/ }),
+    )
+    .toHaveLength(0);
+});

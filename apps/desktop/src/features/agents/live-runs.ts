@@ -15,7 +15,7 @@
 import type { ObservedAgentView } from "@/ipc/observed-agents.ts";
 import type { AgentKeyView } from "@/ipc/agents.ts";
 import type { PaneId } from "@/features/workspace/layout.ts";
-import { type AgentGroupId, groupOf } from "./agents-list.ts";
+import { type AgentGroupId, type ListedAgent, groupOf, waitingForInput } from "./agents-list.ts";
 
 /** What the selector needs to know of one pane, in tab order then pane order. */
 export interface PaneBinding {
@@ -122,6 +122,21 @@ export function resolveObserved(
  */
 export function needsAttention(row: Pick<ObservedAgentView, "activity" | "stale">): boolean {
   return row.activity === "needsInput" && !row.stale;
+}
+
+/**
+ * The one number every surface shows: the agents that wait for input,
+ * started from the app or found in a terminal, each once. A managed pane
+ * holds no observed run, so the two never overlap. O(n).
+ */
+export function attentionCount(
+  managed: readonly ListedAgent[],
+  observed: readonly ObservedRun[],
+): number {
+  return (
+    managed.filter(waitingForInput).length +
+    observed.filter((run) => needsAttention(run.row)).length
+  );
 }
 
 /**
