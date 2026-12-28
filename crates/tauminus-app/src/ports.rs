@@ -4154,6 +4154,16 @@ pub trait BoundHostExec: Send + Sync + 'static {
         Box::pin(async { Ok(false) })
     }
 
+    /// Takes a Git lock by making the file `path`, as Git does: `false` when it exists.
+    fn create_lock_file<'a>(&'a self, _path: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
+        Box::pin(async { Err(ExecError::Unresolved("Git locks unavailable".into())) })
+    }
+
+    /// Gives back a lock that `create_lock_file` took.
+    fn remove_lock_file<'a>(&'a self, _path: &'a str) -> BoxFuture<'a, Result<(), ExecError>> {
+        Box::pin(async { Err(ExecError::Unresolved("Git locks unavailable".into())) })
+    }
+
     fn run_cancellable(
         &self,
         request: ExecRequest,

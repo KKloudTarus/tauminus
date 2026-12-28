@@ -128,6 +128,8 @@ impl HostFolders for AnyFolder {
 type Hook = Arc<dyn Fn(&ExecRequest) + Send + Sync>;
 
 const EMPTIED: &str = "remove-emptied-checkout";
+/// The hook's name for the host taking Git's index lock.
+const LOCKED: &str = "create-lock-file";
 
 /// This computer, with `hook` called as each request is about to run: a writer that acts
 /// at the moment Git is dispatched.
@@ -231,6 +233,15 @@ impl BoundHostExec for WatchedBound {
         // No Git request: the hook is told in the form of one.
         (self.hook)(&ExecRequest::new(vec![EMPTIED.into(), folder.into()]));
         self.inner.remove_emptied_checkout(folder, identity, aside)
+    }
+
+    fn create_lock_file<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
+        (self.hook)(&ExecRequest::new(vec![LOCKED.into(), path.into()]));
+        self.inner.create_lock_file(path)
+    }
+
+    fn remove_lock_file<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), ExecError>> {
+        self.inner.remove_lock_file(path)
     }
 
     fn settle_checkout_link<'a>(
@@ -337,12 +348,19 @@ fn has(request: &ExecRequest, word: &str) -> bool {
     request.argv.iter().any(|arg| arg == word)
 }
 
+/// The first step of deleting a task branch: `update-ref -d` once, `branch -m` now.
+fn deletes(request: &ExecRequest) -> bool {
+    let words = |words: &[&str]| words.iter().all(|word| has(request, word));
+    words(&["update-ref", "-d"]) || words(&["branch", "-m"])
+}
+
 struct Fixture {
     _scratch: tempfile::TempDir,
     scratch: PathBuf,
     repo: PathBuf,
     folder: HostPath,
     projects: Projects,
+    project: ProjectId,
 }
 
 /// Whether `repo` still has a worktree at `path`. Git prints forward slashes on Windows too.
@@ -386,7 +404,7 @@ async fn fixture_of(format: &str, hook: impl Fn(&ExecRequest) + Send + Sync + 's
     .await
     .unwrap();
     let folder = HostPath::parse(family(), repo.to_str().unwrap()).unwrap();
-    projects
+    let added = projects
         .add(
             HostRef::Local,
             repo.to_str().unwrap(),
@@ -401,6 +419,7 @@ async fn fixture_of(format: &str, hook: impl Fn(&ExecRequest) + Send + Sync + 's
         repo,
         folder,
         projects,
+        project: added.project.id,
     }
 }
 
@@ -538,8 +557,7 @@ async fn a_branch_switched_to_just_before_its_deletion_is_kept() {
     let hook = {
         let (armed, repo) = (Arc::clone(&armed), Arc::clone(&repo));
         move |request: &ExecRequest| {
-            let delete = has(request, "branch") || has(request, "update-ref");
-            if delete && has(request, "-d") && armed.swap(false, Ordering::SeqCst) {
+            if deletes(request) && armed.swap(false, Ordering::SeqCst) {
                 let repo = repo.lock().unwrap().clone();
                 git_sync(&repo, &["switch", "-q", "task/switch"]);
             }
@@ -775,10 +793,7 @@ async fn a_branch_moved_back_just_before_its_deletion_is_kept() {
     let hook = {
         let (armed, repo) = (Arc::clone(&armed), Arc::clone(&repo));
         move |request: &ExecRequest| {
-            if has(request, "update-ref")
-                && has(request, "-d")
-                && armed.swap(false, Ordering::SeqCst)
-            {
+            if deletes(request) && armed.swap(false, Ordering::SeqCst) {
                 let repo = repo.lock().unwrap().clone();
                 git_sync(&repo, &["branch", "-f", "task/back", "HEAD~1"]);
             }
@@ -925,4 +940,276 @@ async fn the_host_removes_only_an_emptied_checkout_and_no_file() {
     std::fs::remove_dir(&folder).unwrap();
     host.settle_checkout_link(path, kept, true).await.unwrap();
     assert!(whole() && !aside.exists());
+}
+
+/// Git without the test's identity: the answer, for a command that may fail.
+fn git_status(dir: &Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// The fixture with two more commits, so `HEAD~2` exists.
+async fn fixture_with_history(hook: impl Fn(&ExecRequest) + Send + Sync + 'static) -> Fixture {
+    let f = fixture(hook).await;
+    for message in ["second", "third"] {
+        git(&f.repo, &["commit", "-qm", message, "--allow-empty"]).await;
+    }
+    f
+}
+
+#[tokio::test]
+async fn a_change_staged_after_the_files_are_taken_out_keeps_the_checkout() {
+    // 1: waiting for the request that takes the files out, 2: for the one after it.
+    let state = Arc::new(AtomicUsize::new(0));
+    let folder = Arc::new(Mutex::new(PathBuf::new()));
+    let hook = {
+        let (state, folder) = (Arc::clone(&state), Arc::clone(&folder));
+        move |request: &ExecRequest| {
+            if has(request, "read-tree") && has(request, "-u") {
+                if state
+                    .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    *folder.lock().unwrap() = folder_of(request);
+                }
+            } else if state
+                .compare_exchange(2, 3, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                // A change staged, and its working copy gone again.
+                let checkout = folder.lock().unwrap().clone();
+                std::fs::write(checkout.join("file.txt"), "edit\n").unwrap();
+                git_sync(&checkout, &["add", "file.txt"]);
+                std::fs::remove_file(checkout.join("file.txt")).unwrap();
+            }
+        }
+    };
+    let f = fixture(hook).await;
+    let made = f
+        .projects
+        .create_agent_worktree(&f.folder, Some("staged"), "1a2b3c4d")
+        .await
+        .unwrap();
+    let checkout = PathBuf::from(made.tree.path.as_str());
+    state.store(1, Ordering::SeqCst);
+
+    let end = f.projects.finish_agent_worktree(&made).await;
+
+    assert_eq!(state.load(Ordering::SeqCst), 3, "the change was not staged");
+    let AgentWorktreeEnd::Kept { path, branch, why } = end else {
+        panic!("{end:?}");
+    };
+    assert_eq!(
+        (path, branch.as_str()),
+        (made.tree.path.clone(), "task/staged")
+    );
+    assert!(matches!(why, TaskWorktreeError::Dirty), "{why}");
+    assert_eq!(git(&checkout, &["show", ":file.txt"]).await, "edit");
+    // The lock taken for the removal is given back.
+    git(&checkout, &["add", "--all"]).await;
+}
+
+#[tokio::test]
+async fn nothing_can_be_staged_while_the_checkout_is_removed() {
+    let armed = Arc::new(AtomicBool::new(false));
+    let refused = Arc::new(Mutex::new(String::new()));
+    let hook = {
+        let (armed, refused) = (Arc::clone(&armed), Arc::clone(&refused));
+        move |request: &ExecRequest| {
+            if has(request, EMPTIED) && armed.swap(false, Ordering::SeqCst) {
+                let checkout = PathBuf::from(&request.argv[1]);
+                std::fs::write(checkout.join("late.txt"), "late\n").unwrap();
+                let add = git_status(&checkout, &["add", "late.txt"]);
+                std::fs::remove_file(checkout.join("late.txt")).unwrap();
+                *refused.lock().unwrap() = if add.status.success() {
+                    "staged".into()
+                } else {
+                    String::from_utf8_lossy(&add.stderr).into_owned()
+                };
+            }
+        }
+    };
+    let f = fixture(hook).await;
+    let made = f
+        .projects
+        .create_agent_worktree(&f.folder, Some("held"), "1a2b3c4d")
+        .await
+        .unwrap();
+    armed.store(true, Ordering::SeqCst);
+
+    let end = f.projects.finish_agent_worktree(&made).await;
+
+    let refused = refused.lock().unwrap().clone();
+    assert!(refused.contains("index.lock"), "{refused}");
+    assert!(matches!(end, AgentWorktreeEnd::Removed), "{end:?}");
+}
+
+#[tokio::test]
+async fn a_branch_moved_before_its_checkout_is_made_stops_both_callers() {
+    let armed = Arc::new(Mutex::new(None::<(PathBuf, String)>));
+    let hook = {
+        let armed = Arc::clone(&armed);
+        move |request: &ExecRequest| {
+            if has(request, "worktree")
+                && has(request, "add")
+                && let Some((repo, branch)) = armed.lock().unwrap().take()
+            {
+                git_sync(&repo, &["branch", "-f", &branch, "HEAD~2"]);
+            }
+        }
+    };
+    let f = fixture_with_history(hook).await;
+    let older = git(&f.repo, &["rev-parse", "HEAD~2"]).await;
+    for name in ["agent", "task"] {
+        let branch = format!("task/{name}");
+        *armed.lock().unwrap() = Some((f.repo.clone(), branch.clone()));
+        let made = if name == "agent" {
+            f.projects
+                .create_agent_worktree(&f.folder, Some(name), "1a2b3c4d")
+                .await
+                .map(|made| made.tree)
+        } else {
+            f.projects
+                .create_task_worktree(&f.project, f.folder.as_str(), name)
+                .await
+        };
+
+        let Err(TaskWorktreeError::Interrupted {
+            branch: reported,
+            path,
+            ..
+        }) = made
+        else {
+            panic!("{name}: {made:?}");
+        };
+        assert_eq!(reported, branch);
+        // Both stay where Git made them, at the commit the branch moved to.
+        let checkout = PathBuf::from(path);
+        assert_eq!(git(&checkout, &["rev-parse", "HEAD"]).await, older);
+        assert!(registered(&f.repo, &checkout).await, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_branch_bisected_just_before_its_deletion_is_kept() {
+    let armed = Arc::new(Mutex::new(None::<PathBuf>));
+    let hook = {
+        let armed = Arc::clone(&armed);
+        move |request: &ExecRequest| {
+            if deletes(request)
+                && let Some(repo) = armed.lock().unwrap().take()
+            {
+                git_sync(&repo, &["switch", "-q", "task/triage"]);
+                git_sync(&repo, &["bisect", "start", "HEAD", "HEAD~2"]);
+            }
+        }
+    };
+    let f = fixture_with_history(hook).await;
+    let made = f
+        .projects
+        .create_agent_worktree(&f.folder, Some("triage"), "1a2b3c4d")
+        .await
+        .unwrap();
+    *armed.lock().unwrap() = Some(f.repo.clone());
+
+    let end = f.projects.finish_agent_worktree(&made).await;
+
+    let AgentWorktreeEnd::BranchLeft { branch, .. } = end else {
+        panic!("{end:?}");
+    };
+    assert_eq!(branch, "task/triage");
+    git(&f.repo, &["bisect", "reset"]).await;
+    let head = git(&f.repo, &["symbolic-ref", "HEAD"]).await;
+    assert_eq!(head, "refs/heads/task/triage");
+    assert_eq!(git(&f.repo, &["rev-parse", "HEAD"]).await, made.base);
+}
+
+#[tokio::test]
+async fn a_branch_switched_to_whose_name_cannot_come_back_keeps_its_commit() {
+    // 1: waiting for the deletion, 2: for the request after it.
+    let state = Arc::new(AtomicUsize::new(0));
+    let repo = Arc::new(Mutex::new(PathBuf::new()));
+    let hook = {
+        let (state, repo) = (Arc::clone(&state), Arc::clone(&repo));
+        move |request: &ExecRequest| {
+            let repo = repo.lock().unwrap().clone();
+            if deletes(request)
+                && state
+                    .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                git_sync(&repo, &["switch", "-q", "task/taken"]);
+            } else if state
+                .compare_exchange(2, 3, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                // Held by another Git command from now on.
+                let refs = repo.join(".git/refs/heads/task");
+                std::fs::create_dir_all(&refs).unwrap();
+                std::fs::write(refs.join("taken.lock"), "").unwrap();
+            }
+        }
+    };
+    let f = fixture(hook).await;
+    let made = f
+        .projects
+        .create_agent_worktree(&f.folder, Some("taken"), "1a2b3c4d")
+        .await
+        .unwrap();
+    repo.lock().unwrap().clone_from(&f.repo);
+    state.store(1, Ordering::SeqCst);
+
+    let end = f.projects.finish_agent_worktree(&made).await;
+
+    assert_eq!(state.load(Ordering::SeqCst), 3);
+    std::fs::remove_file(f.repo.join(".git/refs/heads/task/taken.lock")).unwrap();
+    // The main checkout is whole, at its commit, on the branch under the name reported.
+    assert_eq!(
+        git(&f.repo, &["rev-parse", "--verify", "HEAD"]).await,
+        made.base
+    );
+    assert_eq!(git(&f.repo, &["status", "--porcelain"]).await, "");
+    let AgentWorktreeEnd::BranchLeft { branch, error } = end else {
+        panic!("{end:?}");
+    };
+    assert!(branch.starts_with("tauminus-removing/taken-"), "{branch}");
+    assert!(error.to_string().contains(&branch), "{error}");
+    let head = git(&f.repo, &["symbolic-ref", "HEAD"]).await;
+    assert_eq!(head, format!("refs/heads/{branch}"));
+}
+
+#[tokio::test]
+async fn a_new_task_of_the_same_name_inherits_no_branch_config() {
+    let f = fixture(|_| {}).await;
+    let first = f
+        .projects
+        .create_agent_worktree(&f.folder, Some("cart"), "1a2b3c4d")
+        .await
+        .unwrap();
+    git(&f.repo, &["config", "branch.task/cart.remote", "."]).await;
+    git(
+        &f.repo,
+        &["config", "branch.task/cart.merge", "refs/heads/main"],
+    )
+    .await;
+
+    let end = f.projects.finish_agent_worktree(&first).await;
+    assert!(matches!(end, AgentWorktreeEnd::Removed), "{end:?}");
+    let second = f
+        .projects
+        .create_agent_worktree(&f.folder, Some("cart"), "1a2b3c4d")
+        .await
+        .unwrap();
+
+    let config = git_status(
+        &f.repo,
+        &["config", "--get-regexp", "^branch\\.task/cart\\."],
+    );
+    assert_eq!(String::from_utf8_lossy(&config.stdout), "");
+    let checkout = PathBuf::from(second.tree.path.as_str());
+    let upstream = git_status(&checkout, &["rev-parse", "--abbrev-ref", "@{upstream}"]);
+    assert!(!upstream.status.success());
 }

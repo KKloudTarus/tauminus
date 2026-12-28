@@ -47,7 +47,8 @@ pub enum AgentWorktreeEnd {
         branch: String,
         why: TaskWorktreeError,
     },
-    /// The checkout is gone, and Git did not confirm that the branch is.
+    /// The checkout is gone, and Git did not confirm that the branch is. `branch` is the name
+    /// it is left under, which `error` names too when it is not the task's own.
     BranchLeft {
         branch: String,
         error: TaskWorktreeError,
@@ -328,6 +329,10 @@ pub enum TaskWorktreeError {
     Remove,
     #[error("Git could not delete the task branch. Inspect it in Git.")]
     BranchDelete,
+    #[error(
+        "Git could not give the task branch its name back. Its commit is kept on branch {name}; rename it in Git."
+    )]
+    BranchRenamed { name: String },
     #[error("Another worktree has the task branch checked out. Inspect it in Git.")]
     BranchInUse,
     #[error(
@@ -591,7 +596,10 @@ impl Projects {
         let branch = worktree.tree.branch.clone();
         match self.remove_agent_checkout(worktree).await {
             Ok(Ok(())) => AgentWorktreeEnd::Removed,
-            Ok(Err(error)) => AgentWorktreeEnd::BranchLeft { branch, error },
+            Ok(Err(left)) => {
+                let (branch, error) = *left;
+                AgentWorktreeEnd::BranchLeft { branch, error }
+            }
             Err(why) => AgentWorktreeEnd::Kept {
                 path: worktree.tree.path.clone(),
                 branch,
@@ -601,11 +609,11 @@ impl Projects {
     }
 
     /// The outer error left the branch in place. The inner one is from deleting it, after
-    /// the checkout was removed.
+    /// the checkout was removed, with the name the branch is left under.
     async fn remove_agent_checkout(
         &self,
         worktree: &AgentWorktree,
-    ) -> Result<Result<(), TaskWorktreeError>, TaskWorktreeError> {
+    ) -> Result<Result<(), Box<(String, TaskWorktreeError)>>, TaskWorktreeError> {
         let AgentWorktree {
             project: id,
             tree,
@@ -763,10 +771,18 @@ impl Projects {
             }
         }
         let aside = link_aside(waiting)?;
+        // Git's own lock on the checkout's index, held until Git drops the checkout's record
+        // with it: a write that came before it shows in the index, and none can come after.
+        let lock = git_path(&held.repository.git_dir, "index.lock")?;
+        if let Err(error) = hold_empty_index(bound, waiting, &lock, &pins).await {
+            refill(bound, waiting, held).await;
+            return Err(error);
+        }
         let removed = bound
             .remove_emptied_checkout(waiting.as_str(), held.checkout_id, aside.as_str())
             .await;
         if !matches!(removed, Ok(true)) {
+            let _ = bound.remove_lock_file(lock.as_str()).await;
             refill(bound, waiting, held).await;
             return Err(match removed {
                 Ok(_) => TaskWorktreeError::Dirty,
@@ -801,6 +817,9 @@ impl Projects {
                 bound.path_absent(held.repository.git_dir.as_str()).await,
                 Ok(true)
             );
+        if restore {
+            let _ = bound.remove_lock_file(lock.as_str()).await;
+        }
         let settled = bound
             .settle_checkout_link(waiting.as_str(), aside.as_str(), restore)
             .await;
@@ -1665,6 +1684,8 @@ async fn move_checkout(
 }
 
 /// How many worktrees have `branch` checked out: the full list, from the common directory.
+/// On Windows and macOS `task/Cart` is the same loose ref file as `task/cart`, and Git's own
+/// checks compare names exactly, so this one does not.
 async fn branch_users(
     bound: &dyn BoundHostExec,
     common: &HostPath,
@@ -1680,7 +1701,6 @@ async fn branch_users(
     )
     .await?;
     let line = format!("branch refs/heads/{branch}");
-    // On Windows and macOS `task/Cart` is the same loose ref file as `task/cart`.
     Ok(list
         .stdout
         .split(|byte| *byte == 0)
@@ -1688,43 +1708,99 @@ async fn branch_users(
         .count())
 }
 
-/// Deletes the task branch only while it is a plain ref at `commit` that no worktree has
-/// checked out. `update-ref -d` checks the commit in one step with the deletion, but not the
-/// worktrees: they are read before and again after, and a branch that one took meanwhile is
-/// made again. It all runs in the pinned common directory, never through `root/.git`, which
-/// can be replaced after the pins.
+/// A branch name that only this deletion knows, with a random part.
+fn private_branch(branch: &str) -> String {
+    use std::hash::{BuildHasher as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |time| time.as_nanos()),
+    );
+    let name = branch.strip_prefix("task/").unwrap_or(branch);
+    format!("tauminus-removing/{name}-{:016x}", hasher.finish())
+}
+
+/// Deletes the task branch only while it is at `commit` and nothing uses it, and leaves Git to
+/// guard that. `branch -m` gives it a name that only this deletion knows; Git refuses that
+/// while a rebase or bisect uses the branch, while its ref is locked or when it is a symbolic
+/// ref, and moves the HEAD of a worktree that switched to it along. Only then is the commit
+/// read, and `branch -D` refuses a branch that a worktree has checked out; either doubt gives
+/// the branch its name back. `branch -D` also drops the branch's config, so a new task of that
+/// name inherits none. It all runs in the pinned common directory, never through `root/.git`,
+/// which can be replaced after the pins. The error comes with the name the branch is left
+/// under.
 async fn delete_task_branch(
     bound: &dyn BoundHostExec,
     common: &HostPath,
     branch: &str,
     commit: &str,
     pins: &[PathPin],
-) -> Result<(), TaskWorktreeError> {
-    let reference = format!("refs/heads/{branch}");
-    if branch_users(bound, common, branch, pins).await? != 0 {
-        return Err(TaskWorktreeError::BranchInUse);
+) -> Result<(), Box<(String, TaskWorktreeError)>> {
+    let left = |error| Box::new((branch.to_owned(), error));
+    if branch_users(bound, common, branch, pins)
+        .await
+        .map_err(left)?
+        != 0
+    {
+        return Err(left(TaskWorktreeError::BranchInUse));
     }
-    if symbolic_branch(bound, common, &reference, pins).await? {
-        return Err(TaskWorktreeError::BranchDelete);
-    }
-    let delete = ["update-ref", "--no-deref", "-d", &reference, commit];
-    let deleted = match checkout_write(bound, common, &delete, pins).await {
-        Ok(output) if output.code == Some(0) && output.post_pin_error.is_none() => Ok(()),
-        // Git refused: the ref is where it was, or where someone else moved it.
+    let private = private_branch(branch);
+    match checkout_write(bound, common, &["branch", "-m", branch, &private], pins).await {
+        Ok(output) if output.code == Some(0) && output.post_pin_error.is_none() => {}
+        // Git refused: nothing changed.
         Ok(output) if output.code.is_some_and(|code| code != 0) => {
-            return Err(TaskWorktreeError::BranchDelete);
+            return Err(left(TaskWorktreeError::BranchDelete));
         }
-        Ok(_) => Err(TaskWorktreeError::BranchDelete),
-        Err(error) => Err(TaskWorktreeError::Execution(error)),
+        _ => {
+            let why = TaskWorktreeError::BranchDelete;
+            return Err(Box::new(
+                restore_name(bound, common, (branch, &private), pins, why).await,
+            ));
+        }
+    }
+    let spec = format!("refs/heads/{private}^{{commit}}");
+    let read = pinned_read(bound, common, &["rev-parse", "--verify", &spec], 256, pins).await;
+    if !matches!(&read, Ok(output) if object_id(&output.stdout) == Some(commit)) {
+        let why = read.map_or_else(|error| error, |_| TaskWorktreeError::Committed);
+        return Err(Box::new(
+            restore_name(bound, common, (branch, &private), pins, why).await,
+        ));
+    }
+    let why = match checkout_write(bound, common, &["branch", "-D", &private], pins).await {
+        Ok(output) if output.code == Some(0) && output.post_pin_error.is_none() => return Ok(()),
+        // Git refused: a worktree has it checked out.
+        Ok(output) if output.code.is_some_and(|code| code != 0) => TaskWorktreeError::BranchInUse,
+        _ => TaskWorktreeError::BranchDelete,
     };
-    match branch_users(bound, common, branch, pins).await {
-        Ok(0) => deleted,
-        users => {
-            // Expecting no ref, so this never writes over one.
-            let remake = ["update-ref", "--no-deref", &reference, commit, ""];
-            let _ = checkout_write(bound, common, &remake, pins).await;
-            Err(users.err().unwrap_or(TaskWorktreeError::BranchInUse))
-        }
+    Err(Box::new(
+        restore_name(bound, common, (branch, &private), pins, why).await,
+    ))
+}
+
+/// Gives the branch that `delete_task_branch` may have renamed to `private` its name back, and
+/// names where it is left: under `private` while that still exists.
+async fn restore_name(
+    bound: &dyn BoundHostExec,
+    common: &HostPath,
+    (branch, private): (&str, &str),
+    pins: &[PathPin],
+    why: TaskWorktreeError,
+) -> (String, TaskWorktreeError) {
+    let back = checkout_write(bound, common, &["branch", "-m", private, branch], pins).await;
+    if matches!(&back, Ok(output) if output.code == Some(0)) {
+        return (branch.to_owned(), why);
+    }
+    let spec = format!("refs/heads/{private}");
+    let gone = matches!(
+        checkout_write(bound, common, &["rev-parse", "--verify", "--quiet", &spec], pins).await,
+        Ok(output) if output.code == Some(1) && output.stdout.is_empty()
+    );
+    if gone {
+        (branch.to_owned(), why)
+    } else {
+        let name = private.to_owned();
+        (name.clone(), TaskWorktreeError::BranchRenamed { name })
     }
 }
 
@@ -1746,6 +1822,29 @@ fn empty_tree(commit: &str) -> &'static str {
     } else {
         EMPTY_TREE_SHA256
     }
+}
+
+/// Takes Git's lock `lock` on the index of the checkout at `place`, and keeps it only while
+/// the index is empty, as `read-tree` left it.
+async fn hold_empty_index(
+    bound: &dyn BoundHostExec,
+    place: &HostPath,
+    lock: &HostPath,
+    pins: &[PathPin],
+) -> Result<(), TaskWorktreeError> {
+    // Taken by a Git command that is writing the index, or that died doing so.
+    if !matches!(bound.create_lock_file(lock.as_str()).await, Ok(true)) {
+        return Err(TaskWorktreeError::Check);
+    }
+    let index = pinned_read(bound, place, &["ls-files", "--stage", "-z"], 4096, pins).await;
+    let held = match index {
+        Ok(output) if output.stdout.is_empty() => return Ok(()),
+        // Staged after Git emptied the checkout.
+        Ok(_) => TaskWorktreeError::Dirty,
+        Err(error) => error,
+    };
+    let _ = bound.remove_lock_file(lock.as_str()).await;
+    Err(held)
 }
 
 /// Puts the tracked files of the checkout at `place` back: the missing ones, and never over a

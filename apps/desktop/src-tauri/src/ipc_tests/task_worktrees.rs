@@ -2548,6 +2548,14 @@ impl BoundHostExec for FaultyCheckout {
         self.inner.settle_checkout_link(folder, aside, restore)
     }
 
+    fn create_lock_file<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
+        self.inner.create_lock_file(path)
+    }
+
+    fn remove_lock_file<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), ExecError>> {
+        self.inner.remove_lock_file(path)
+    }
+
     fn dir_identity<'a>(
         &'a self,
         path: &'a str,
@@ -2944,7 +2952,7 @@ fn agent_worktree_without_work_is_removed_with_its_branch() {
     let held = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = Arc::clone(&held);
     f.break_git(move |request| {
-        if has_words(request, &["worktree", "remove"]) || has_words(request, &["update-ref"]) {
+        if has_words(request, &["worktree", "remove"]) || has_words(request, &["branch", "-D"]) {
             let file = std::fs::OpenOptions::new().write(true).open(&lock).unwrap();
             seen.lock().unwrap().push(file.try_lock().is_err());
         }
@@ -3199,7 +3207,7 @@ fn agent_worktree_branch_git_does_not_delete_is_reported() {
 
     let lost = f.create("lost");
     f.break_git(|request| {
-        has_words(request, &["update-ref"]).then(|| Err(ExecError::Unresolved("lost".into())))
+        has_words(request, &["branch", "-m"]).then(|| Err(ExecError::Unresolved("lost".into())))
     });
     left(&lost);
     f.mend_git();
@@ -3342,7 +3350,8 @@ fn agent_worktree_takes_its_commit_only_from_the_callers_own_repository() {
     std::fs::create_dir(&folder).unwrap();
     let (inside, source) = (folder.clone(), clone.clone());
     f.break_git(move |request| {
-        if has_words(request, &["HEAD^{commit}"]) {
+        // The read of the caller's commit, not the look at the new checkout.
+        if has_words(request, &["--verify", "HEAD^{commit}"]) {
             git_now(
                 &source,
                 &["clone", "--quiet", ".", inside.to_str().unwrap()],
@@ -3457,7 +3466,7 @@ fn agent_worktree_never_writes_through_a_symbolic_task_branch() {
     let made = f.create("late");
     let root = f.root.clone();
     f.break_git(move |request| {
-        if has_words(request, &["update-ref"]) {
+        if has_words(request, &["branch", "-m"]) {
             symbolic(&root, "late", "refs/heads/main");
         }
         None

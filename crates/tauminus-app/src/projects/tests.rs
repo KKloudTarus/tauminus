@@ -1818,6 +1818,14 @@ impl crate::ports::BoundHostExec for WorktreeGit {
         Box::pin(async { Ok(()) })
     }
 
+    fn create_lock_file<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn remove_lock_file<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(), ExecError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn git_config_pin<'a>(
         &'a self,
         path: &'a str,
@@ -1854,6 +1862,10 @@ impl crate::ports::BoundHostExec for WorktreeGit {
                      /srv/api/.git/config\n{admin}/config.worktree\n"
                 ),
             )
+        } else if has("HEAD^{commit}") && has("--symbolic-full-name") {
+            // A checkout just made, at the commit its branch was made at.
+            let name = folder.strip_prefix("/srv/api-task-").unwrap_or("");
+            ok(0, &format!("{COMMIT}\nrefs/heads/task/{name}\n"))
         } else if has("--symbolic-full-name") {
             ok(
                 0,

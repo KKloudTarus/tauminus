@@ -234,6 +234,34 @@ impl BoundHostExec for LocalBoundExec {
         })
     }
 
+    fn create_lock_file<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
+        let path = PathBuf::from(path);
+        Box::pin(async move {
+            let made = tokio::task::spawn_blocking(move || {
+                std::fs::File::options()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+            });
+            match made.await {
+                Ok(Ok(_)) => Ok(true),
+                Ok(Err(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                Ok(Err(error)) => Err(not_removed(error)),
+                Err(error) => Err(ExecError::ScopeChanged(error.to_string())),
+            }
+        })
+    }
+
+    fn remove_lock_file<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), ExecError>> {
+        let path = PathBuf::from(path);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || std::fs::remove_file(path))
+                .await
+                .map_err(|error| ExecError::ScopeChanged(error.to_string()))?
+                .map_err(not_removed)
+        })
+    }
+
     fn run_git_branch_merge(
         &self,
         request: ExecRequest,
