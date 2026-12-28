@@ -74,6 +74,9 @@ and this project adheres to
 
 ### Fixed
 
+- On Windows, a program that fails to start no longer puts its command line,
+  which can hold a password or a token, in the log and the error
+  ([#1187](https://github.com/KKloudTarus/tauminus/issues/1187)).
 - On macOS Tauminus opened from Finder, the Dock or Launchpad finds the agent
   CLIs, shells and tools that a terminal finds
   ([ADR 0054](docs/adr/0054-path-from-the-login-shell.md),
