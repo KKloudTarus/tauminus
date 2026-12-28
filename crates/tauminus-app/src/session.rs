@@ -871,7 +871,7 @@ impl SessionManager {
             .as_ref()
             .and_then(|feed| feed.attach(id, &meta, terminator.probe_root()));
         let control = Arc::new(SessionControl {
-            status: status_of(observed.as_deref()),
+            status: status_of(observed.as_deref(), kept),
             observed,
             screen: Mutex::new(screen::ScreenHistory::new(size)),
             desktop: Mutex::new(DesktopControl {
@@ -1653,8 +1653,12 @@ fn new_id() -> SessionId {
 
 /// The observed pane's records, which its feed fills, else records of the
 /// session's own.
-fn status_of(observed: Option<&crate::observer::feed::PaneFeed>) -> Arc<PaneStatus> {
-    observed.map_or_else(Arc::default, |feed| Arc::clone(feed.status()))
+/// `kept`: a session from before this run of the app, which its first
+/// picture restores.
+fn status_of(observed: Option<&crate::observer::feed::PaneFeed>, kept: bool) -> Arc<PaneStatus> {
+    let status = observed.map_or_else(Arc::default, |feed| Arc::clone(feed.status()));
+    status.await_restore(kept);
+    status
 }
 
 /// Where the status query of a session is answered: a local terminal, which
@@ -2017,6 +2021,7 @@ impl Pump {
             match next {
                 Some(TerminalEvent::Output(chunk)) => {
                     left = left.saturating_sub(chunk.len());
+                    self.control.status.live_output();
                     self.absorb_output(chunk);
                 }
                 Some(TerminalEvent::Exited { code }) => {

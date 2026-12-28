@@ -302,6 +302,8 @@ struct Found {
     input: Option<InputKind>,
     request: u64,
     stale: bool,
+    /// The request and serial a restore showed ([`ObservedRun::restored`]).
+    restored: Option<(u64, u64)>,
 }
 
 impl From<&ObservedRun> for Found {
@@ -313,6 +315,7 @@ impl From<&ObservedRun> for Found {
             input: row.status.input_kind,
             request: row.request,
             stale: row.status.stale,
+            restored: row.restored,
         }
     }
 }
@@ -407,10 +410,17 @@ impl ObservedWatcher {
         if let Some(old) = last.filter(|old| old.session != row.session) {
             s.gate.remove(&NoticeKey::Observed(old.session));
         }
-        // A run can be found with a result: it starts at what the CLI said.
-        let finished = last.map_or(current.serial != 0, |l| l.serial != current.serial);
-        let asks =
-            current.activity.needs_input() && last.is_none_or(|l| l.request != current.request);
+        // A run can be found with a result: it starts at what the CLI said,
+        // or at what the restore of its terminal showed, which is old news.
+        let (request, serial) = last
+            .map(|l| (l.request, l.serial))
+            .or(current.restored)
+            .unwrap_or((0, 0));
+        let news = current.restored != Some((current.request, current.serial));
+        let finished = news && serial != current.serial;
+        let asks = news
+            && current.activity.needs_input()
+            && ((last.is_none() && current.restored.is_none()) || request != current.request);
         let kind = if asks {
             Some(Notice::NeedsInput)
         } else if finished && !current.activity.is_working() {
@@ -733,7 +743,9 @@ pub(crate) mod tests {
     use tauminus_app::observer::fake::{FakeProducer, identity, status};
     use tauminus_app::ports::{PaneSignal, RunGeneration};
     use tauminus_domain::agent_launch::AgentCli;
-    use tauminus_domain::agent_status::{Evidence, ExitCause, HostTime, ProcessReport, Stamp};
+    use tauminus_domain::agent_status::{
+        Evidence, ExitCause, HostTime, ProcessReport, Stamp, TurnResult,
+    };
     use tauminus_domain::osc_status::{StatusReport, StatusState};
     use tauminus_domain::settings::Scope;
 
@@ -1170,6 +1182,56 @@ pub(crate) mod tests {
         fn run(&self, id: ObservationId) -> NoticeTarget {
             let row = observed_run(self.app.handle(), id).unwrap();
             NoticeTarget::Observed(ObservedRunView::from(&row))
+        }
+
+        /// The managed agent's terminal from before this run is restored
+        /// showing `state`.
+        fn restore(&self, agent: &Opened, seq: u64, state: StatusState) {
+            let sessions = &self.app.state::<AgentsState>().sessions;
+            sessions
+                .pane(agent.session, &PaneSignal::Restore(true))
+                .unwrap();
+            report(&self.app, agent, seq, state);
+            sessions
+                .pane(agent.session, &PaneSignal::Restore(false))
+                .unwrap();
+        }
+
+        /// The terminal of the observed Codex in `session` is restored
+        /// showing `state`, and `then` is said in the same batch, after it.
+        fn run_restores(
+            &self,
+            session: u64,
+            generation: RunGeneration,
+            state: StatusState,
+            then: Option<StatusState>,
+        ) {
+            let pid = u32::try_from(session).unwrap();
+            let report = |seq, state| {
+                let report = StatusReport {
+                    state,
+                    question: None,
+                    app: Some("codex".to_owned()),
+                    id: None,
+                };
+                let stamp = Stamp {
+                    seq,
+                    at: HostTime(seq),
+                };
+                (report, stamp)
+            };
+            self.producer.hub.batch(|b| {
+                let id = SessionId::new(session.into());
+                let (restored, stamp) = report(1, state);
+                b.status_report(id, generation, identity(pid), &restored, stamp)
+                    .unwrap();
+                b.restored(id, generation, identity(pid)).unwrap();
+                if let Some(state) = then {
+                    let (later, stamp) = report(2, state);
+                    b.status_report(id, generation, identity(pid), &later, stamp)
+                        .unwrap();
+                }
+            });
         }
     }
 
@@ -1893,8 +1955,63 @@ pub(crate) mod tests {
         });
     }
 
-    /// A run first read with a result, as a held session's painted `done`
-    /// after a restart, is told once. Runs read after lost changes are not.
+    /// What the restore of a terminal from before this run of the app shows
+    /// is old news: an open question, a Failed and a Done show, the results
+    /// not opened yet, and nobody is told. A change after it is told.
+    #[test]
+    fn what_the_restore_of_a_terminal_shows_is_told_to_nobody() {
+        let (mut desk, runtime) = desk("notice-restored");
+        let asks = StatusState::Blocked(Some(InputKind::Permission));
+        let agents: Vec<Opened> = (0..3).map(|_| quiet_agent(&desk)).collect();
+        runtime.block_on(async {
+            let ends = [asks, StatusState::Error, StatusState::Done];
+            let mut runs = Vec::new();
+            for (n, (agent, end)) in agents.iter().zip(ends).enumerate() {
+                desk.restore(agent, 1, end);
+                let session = u64::try_from(n).unwrap() + 1;
+                let (id, generation) = desk.find(session);
+                desk.run_restores(session, generation, end, None);
+                runs.push((session, id, generation));
+            }
+            // A question asked in the batch right after the restore is news.
+            let (later, generation) = desk.find(4);
+            desk.run_restores(4, generation, StatusState::Done, Some(asks));
+            assert_eq!(
+                desk.after(10_000).await,
+                [(desk.run(later), Notice::NeedsInput)]
+            );
+            let sessions = &desk.app.state::<AgentsState>().sessions;
+            for (agent, (_, id, _)) in agents.iter().zip(&runs).skip(1) {
+                assert!(sessions.row(&agent.key).unwrap().unseen, "not opened yet");
+                assert!(observed_run(desk.app.handle(), *id).unwrap().unseen());
+            }
+            let done = sessions.row(&agents[2].key).unwrap();
+            assert_eq!(done.state.result(), Some(TurnResult::Completed), "Done");
+
+            // What happens after the restore is told.
+            desk.say(&agents[2], 2, asks);
+            let (session, id, generation) = runs[2];
+            desk.run_says(session, generation, 3, asks);
+            let mut told = desk.after(1).await;
+            told.sort_by_key(|(target, _)| matches!(target, NoticeTarget::Observed(_)));
+            assert_eq!(
+                told,
+                [
+                    (agent_target(&agents[2]), Notice::NeedsInput),
+                    (desk.run(id), Notice::NeedsInput)
+                ]
+            );
+            desk.say(&agents[0], 2, StatusState::Working);
+            desk.say(&agents[0], 3, StatusState::Done);
+            assert_eq!(
+                desk.after(1_501).await,
+                [(agent_target(&agents[0]), Notice::Completed)]
+            );
+        });
+    }
+
+    /// A run first read with a result, in a terminal of this run of the app,
+    /// is told once. Runs read after lost changes are not.
     #[test]
     fn a_result_a_run_is_found_with_is_told_once() {
         let (mut desk, runtime) = desk("notice-found-result");

@@ -15,8 +15,11 @@
 //! with them, after a root `clear`. That picture replaces these records: it
 //! is read apart from them, and only a difference becomes a change. A picture
 //! with no `clear`, from a holder that keeps none, leaves them as they are.
+//! The first picture of a terminal from before this run of the app restores
+//! them: what it shows is old news, which no notice tells.
 
 use std::hash::{BuildHasher as _, BuildHasherDefault, DefaultHasher};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -32,6 +35,11 @@ pub struct PaneStatus {
     records: Mutex<StatusRecords>,
     /// The holder's records in the picture being painted.
     painted: Mutex<Option<Painted>>,
+    /// The last picture to end restored a terminal from before this run.
+    restored: AtomicBool,
+    /// No picture and no output came yet of a terminal from before this run:
+    /// its first picture restores it.
+    awaiting_restore: AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -107,13 +115,41 @@ impl PaneStatus {
         }
     }
 
-    /// The picture is whole: its records replace these. Returns whether a
-    /// change now waits that did not before.
+    /// The picture is whole: its records replace these. The first picture of
+    /// a terminal from before this run of the app restores them: what it
+    /// shows is old news. Returns whether a change now waits that did not
+    /// before.
     pub(crate) fn repaint_end(&self) -> bool {
+        let restore = self.awaiting_restore.swap(false, Ordering::Relaxed);
+        self.restored.store(restore, Ordering::Relaxed);
         let Some(painted) = lock(&self.painted).take().filter(|one| one.cleared) else {
             return false;
         };
-        lock(&self.records).replace(painted.records, now())
+        let mut records = lock(&self.records);
+        if restore {
+            records.restore(painted.records, now())
+        } else {
+            records.replace(painted.records, now())
+        }
+    }
+
+    /// `kept`: the session is from before this run of the app, so its first
+    /// picture, before any output, restores it.
+    pub(crate) fn await_restore(&self, kept: bool) {
+        self.awaiting_restore.store(kept, Ordering::Relaxed);
+    }
+
+    /// The session printed: a picture after this is no restore, and the
+    /// screen is no longer only the restored one.
+    pub(crate) fn live_output(&self) {
+        self.awaiting_restore.store(false, Ordering::Relaxed);
+        self.restored.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether the screen is what the last picture restored ([`Self::repaint_end`]).
+    /// Read by the pump's taps as it ends.
+    pub fn restored(&self) -> bool {
+        self.restored.load(Ordering::Relaxed)
     }
 
     /// The records. Hold the guard only to read or change them.

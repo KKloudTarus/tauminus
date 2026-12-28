@@ -248,6 +248,10 @@ pub struct Observation {
     /// Counts the requests the run reported, so two of one kind read apart.
     /// No view carries it.
     pub request: u64,
+    /// The request and result serial the run showed when the restore of its
+    /// terminal from before this run of the app ended: old news, which no
+    /// notice tells. No view carries it.
+    pub restored: Option<(u64, u64)>,
     pub revision: u64,
 }
 
@@ -455,6 +459,8 @@ struct Run {
     state: Option<AgentState>,
     /// See [`Observation::request`].
     request: u64,
+    /// See [`Observation::restored`].
+    restored: Option<(u64, u64)>,
     /// Stands for the last question asked; the feed keeps no text of it.
     question: Option<AgentQuestion>,
 }
@@ -734,6 +740,7 @@ impl Batch<'_> {
                     seen: 0,
                     state: None,
                     request: 0,
+                    restored: None,
                     question: None,
                 });
                 state.runs.insert(id, session);
@@ -842,6 +849,31 @@ impl Batch<'_> {
         run.status = status;
         self.touched.insert(run.id);
         Ok(true)
+    }
+
+    /// What the run shows now came with the restore of its terminal from
+    /// before this run of the app ([`Observation::restored`]).
+    ///
+    /// # Errors
+    /// [`Rejected`] as for [`Batch::status_report`].
+    pub fn restored(
+        &mut self,
+        session: SessionId,
+        generation: RunGeneration,
+        process: ProcessIdentity,
+    ) -> Result<(), Rejected> {
+        let state = &mut *self.state;
+        let pane = current(&mut state.panes, &state.managed, session, generation)?;
+        let run = pane.run.as_mut().ok_or(Rejected::NoRun)?;
+        if run.process != process {
+            return Err(Rejected::IdentityChanged);
+        }
+        let shown = Some((run.request, run.status.result_serial));
+        if run.restored != shown {
+            run.restored = shown;
+            self.touched.insert(run.id);
+        }
+        Ok(())
     }
 
     /// This device showed the result numbered `serial` of run `id`. Only the
@@ -1129,6 +1161,7 @@ fn publish(
                         && old.status == run.status
                         && old.seen_serial == run.seen
                         && old.request == run.request
+                        && old.restored == run.restored
                 });
                 if !unchanged {
                     upserts.push(Observation {
@@ -1138,6 +1171,7 @@ fn publish(
                         status: run.status.clone(),
                         seen_serial: run.seen,
                         request: run.request,
+                        restored: run.restored,
                         revision: old.map_or(1, |old| old.revision + 1),
                     });
                 }

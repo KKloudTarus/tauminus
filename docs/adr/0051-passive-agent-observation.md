@@ -642,7 +642,10 @@ takes only the serial on show: an older or a later one changes nothing. Both
 are part of what makes a row differ from the one published, so a change of the
 mark alone reaches the view. Both stay with the run through a rebind. Seen
 marks live in memory only, so after a restart of the app a held terminal's
-painted `done` is a new result, told once.
+painted `done` shows as Done, not opened yet. What the first picture of a
+terminal from before this run shows is old news, and no notice tells it: a
+result, an open question or one asked by the screen it paints. Only a change
+after that picture is told.
 
 A run reads as a managed agent does: one table of spec 9.2 gives its word, and
 it counts in the attention count. It also notifies as one (spec 17): Needs

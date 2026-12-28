@@ -62,7 +62,7 @@ mod kept;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher as _;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
@@ -461,6 +461,9 @@ struct Book {
     attention: HashMap<SessionKey, AttentionObservation>,
     by_agent: HashMap<LaunchToken, SessionKey>,
     by_stream: HashMap<SessionId, SessionKey>,
+    /// Streams between [`PaneSignal::Restore`] marks: what they show is old
+    /// news, published with no notice.
+    restoring: HashSet<SessionId>,
     prompt_tickets: HashMap<SessionId, PromptTicket>,
     next_ticket: u64,
     /// The newest input epoch the view told or a write carried, per
@@ -526,6 +529,7 @@ impl Book {
         record.state = record.state.mark_stale();
         self.prompt_tickets.remove(&session);
         self.by_stream.remove(&session);
+        self.restoring.remove(&session);
         Some(key)
     }
 
@@ -545,7 +549,12 @@ impl Book {
                 request: record.request,
                 ..AttentionObservation::from(&row)
             };
-            let edge = current.edge(self.attention.get(key), &row);
+            let restoring = record
+                .attached
+                .is_some_and(|stream| self.restoring.contains(&stream));
+            let edge = current
+                .edge(self.attention.get(key), &row)
+                .filter(|_| !restoring);
             // A stale row is told nothing, so the next fresh one is compared
             // with what was said before it.
             if !row.state.is_stale() {
@@ -661,6 +670,7 @@ impl AgentSessions {
         if let Some(id) = record.attached {
             book.prompt_tickets.remove(&id);
             book.by_stream.remove(&id);
+            book.restoring.remove(&id);
         }
         book.attention.remove(key);
         let _ = self.changes.send(AgentChange::Removed(key.clone()));
@@ -683,6 +693,14 @@ impl AgentSessions {
         let key = book
             .current_stream_key(session)
             .ok_or(AgentError::NotFound)?;
+        if let PaneSignal::Restore(on) = signal {
+            if *on {
+                book.restoring.insert(session);
+            } else {
+                book.restoring.remove(&session);
+            }
+            return Ok(());
+        }
         if let Some(record) = book.records.get_mut(&key) {
             if let PaneSignal::StillWorking(evidence) = signal {
                 // It can open the send gate; the row is published only if it
@@ -717,7 +735,7 @@ impl AgentSessions {
                 PaneSignal::ReportsLost => record.state.mark_gap(Source::Osc7501),
                 PaneSignal::Redrawn => record.state.screen_redrawn(),
                 // Taken above.
-                PaneSignal::StillWorking(_) => record.state,
+                PaneSignal::StillWorking(_) | PaneSignal::Restore(_) => record.state,
             };
             if record
                 .question

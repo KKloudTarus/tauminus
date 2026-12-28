@@ -90,6 +90,7 @@ async fn assert_resized_worktree_refusal(stream: &[u8], version: &str) {
                     state = state.apply(evidence);
                 }
                 PaneSignal::StillWorking(evidence) => state = state.apply(evidence),
+                PaneSignal::Restore(_) => {}
                 PaneSignal::Gap | PaneSignal::ReportsLost | PaneSignal::Redrawn => {
                     panic!("lost the recorded redraw at {cols} x {rows}")
                 }
@@ -188,6 +189,7 @@ fn drain(receiver: &mut mpsc::Receiver<PaneSignal>) -> Vec<String> {
             PaneSignal::ReportsLost => "lost".to_owned(),
             PaneSignal::Redrawn => "redrawn".to_owned(),
             PaneSignal::StillWorking(_) => "still working".to_owned(),
+            PaneSignal::Restore(on) => format!("restore {on}"),
             PaneSignal::Evidence {
                 evidence: Evidence::Screen(_, report),
                 rule: Some(rule),
@@ -824,6 +826,7 @@ async fn repeated_reports_do_not_count_against_the_bound() {
                     PaneSignal::Gap => state.mark_gap(Source::Screen),
                     PaneSignal::ReportsLost => state.mark_gap(Source::Osc7501),
                     PaneSignal::Redrawn => state.screen_redrawn(),
+                    PaneSignal::Restore(_) => state,
                 };
             }
             assert!(
@@ -871,6 +874,7 @@ async fn a_working_report_does_not_open_sending_over_a_prompt_the_tap_lost() {
                 PaneSignal::Gap => state.mark_gap(Source::Screen),
                 PaneSignal::ReportsLost => state.mark_gap(Source::Osc7501),
                 PaneSignal::Redrawn => state.screen_redrawn(),
+                PaneSignal::Restore(_) => state,
             };
         }
         let refusal = if full {
@@ -929,6 +933,7 @@ async fn a_restored_prompt_is_read_before_the_reports_it_came_with() {
                 PaneSignal::Gap => state.mark_gap(Source::Screen),
                 PaneSignal::ReportsLost => state.mark_gap(Source::Osc7501),
                 PaneSignal::Redrawn => state.screen_redrawn(),
+                PaneSignal::Restore(_) => state,
             };
         }
         if same {

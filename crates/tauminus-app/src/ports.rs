@@ -2216,6 +2216,10 @@ pub enum PaneSignal {
     /// The program said `working` again. It changes nothing that shows; its
     /// evidence answers a question a hook still holds.
     StillWorking(Evidence),
+    /// `true`: the signals up to `Restore(false)` are what the restore of a
+    /// terminal from before this run of the app showed. They change the row
+    /// and are old news, which no notice tells.
+    Restore(bool),
 }
 
 /// The screen rule that matched, and the set it came from.

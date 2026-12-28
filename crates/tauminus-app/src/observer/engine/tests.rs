@@ -2704,3 +2704,41 @@ fn another_products_report_waits_for_the_read_that_names_it() {
     assert_eq!(sim.watches[&sid(1)].1, identity(CODEX));
     assert_eq!(activity(&sim), Some(Activity::NeedsInput));
 }
+
+/// A change of a restore leaves on the run what it showed; a later one keeps
+/// that and moves on.
+#[test]
+fn a_restored_report_marks_what_the_run_showed() {
+    use tauminus_domain::osc_status::{StatusChange, StatusReport, StatusState};
+    let (front, world) = front();
+    let mut sim = Sim::new(world);
+    *front.borrow_mut() = agent("codex", CODEX);
+    sim.attach(local(1), true);
+    Reports::keep(&mut sim, 1);
+    sim.run(3000);
+    let say = |sim: &mut Sim, state, restored| {
+        let change = StatusChange::Report {
+            report: StatusReport {
+                state,
+                question: None,
+                app: Some("codex".into()),
+                id: None,
+            },
+            at: tauminus_domain::agent_status::HostTime(1),
+            restored,
+        };
+        let tracker = &mut sim.tracker;
+        sim.hub
+            .batch(|batch| tracker.apply_report(batch, sid(1), change));
+        let row = sim.hub.snapshot().rows.remove(0);
+        (row.restored, row.request, row.status.result_serial)
+    };
+    assert_eq!(
+        say(&mut sim, StatusState::Blocked(None), true),
+        (Some((1, 0)), 1, 0)
+    );
+    assert_eq!(
+        say(&mut sim, StatusState::Done, false),
+        (Some((1, 0)), 1, 1)
+    );
+}

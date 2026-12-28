@@ -2007,7 +2007,7 @@ mod streams {
             };
             records.apply(report, HostTime(100));
             for change in records.drain() {
-                let StatusChange::Report { report, at } = change else {
+                let StatusChange::Report { report, at, .. } = change else {
                     panic!("{change:?}");
                 };
                 seq += 1;

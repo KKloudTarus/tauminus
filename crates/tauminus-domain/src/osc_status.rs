@@ -120,8 +120,14 @@ pub struct StatusReport {
 pub enum StatusChange {
     /// The state shown from `at` on, as a report of the root record. Its
     /// `app` is the records' program. A `working` shown again, after a repaint
-    /// or a child, has no time: `at` is zero.
-    Report { report: StatusReport, at: HostTime },
+    /// or a child, has no time: `at` is zero. `restored`: the picture that
+    /// restored a terminal from before this run of the app showed it
+    /// ([`StatusRecords::restore`]).
+    Report {
+        report: StatusReport,
+        at: HostTime,
+        restored: bool,
+    },
     /// Changes before the next one were dropped.
     Gap,
     /// The program said `working` while the records showed it already.
@@ -189,10 +195,12 @@ pub struct StatusRecords {
     seen: bool,
     /// Where in its batch the report being taken ends.
     offset: usize,
-    /// Offset, change, time and report number.
-    changes: Vec<(usize, StatusReport, HostTime, u64)>,
+    /// Offset, change, time, report number and whether a restore made it.
+    changes: Vec<(usize, StatusReport, HostTime, u64, bool)>,
     /// The latest change past [`MAX_CHANGES`].
-    latest: Option<(usize, StatusReport, HostTime, u64)>,
+    latest: Option<(usize, StatusReport, HostTime, u64, bool)>,
+    /// The change being made is a restore's.
+    restoring: bool,
     /// What may be the next program's while one is expected: a picture's
     /// records, or another program's reports. Nothing shows or counts it.
     aside: Option<Box<Aside>>,
@@ -305,7 +313,7 @@ impl StatusRecords {
         if self.root == root {
             if state == StatusState::Working && self.waiting.is_empty() {
                 let pending = self.latest.as_mut().or_else(|| self.changes.last_mut());
-                if let Some((_, _, time, number)) = pending {
+                if let Some((_, _, time, number, _)) = pending {
                     (*time, *number) = (at, self.taken);
                     self.last_at = Some(at);
                 } else {
@@ -391,7 +399,7 @@ impl StatusRecords {
         if last.is_some_and(|(_, last, ..)| *last == report) {
             return false;
         }
-        let change = (self.offset, report, at, self.taken);
+        let change = (self.offset, report, at, self.taken, self.restoring);
         if self.changes.len() < MAX_CHANGES {
             self.changes.push(change);
         } else {
@@ -430,7 +438,14 @@ impl StatusRecords {
     /// As [`Self::drain`], each change with the offset given to
     /// [`Self::apply_at`] for the report that made it, else zero.
     pub fn drain_at(&mut self) -> Vec<(usize, StatusChange)> {
-        let report = |(offset, report, at, _)| (offset, StatusChange::Report { report, at });
+        let report = |(offset, report, at, _, restored)| {
+            let change = StatusChange::Report {
+                report,
+                at,
+                restored,
+            };
+            (offset, change)
+        };
         let mut out: Vec<_> = self.changes.drain(..).map(report).collect();
         if let Some(latest) = self.latest.take() {
             out.extend([(latest.0, StatusChange::Gap), report(latest)]);
@@ -495,6 +510,16 @@ impl StatusRecords {
         self.show(at)
     }
 
+    /// As [`Self::replace`], for the picture that restores a terminal from
+    /// before this run of the app: the change it makes is old news, which
+    /// shows and is told to nobody.
+    pub fn restore(&mut self, painted: Self, at: HostTime) -> bool {
+        self.restoring = true;
+        let waits = self.replace(painted, at);
+        self.restoring = false;
+        waits
+    }
+
     /// A change to what the records show now.
     fn show(&mut self, at: HostTime) -> bool {
         if let Some(child) = self.waiting.first() {
@@ -551,8 +576,8 @@ impl StatusRecords {
             return self.reset();
         }
         self.expected = None;
-        self.changes.retain(|&(.., number)| number > mark);
-        self.latest = self.latest.take().filter(|&(.., number)| number > mark);
+        self.changes.retain(|&(.., number, _)| number > mark);
+        self.latest = self.latest.take().filter(|&(.., number, _)| number > mark);
         // What waits can end at a child that just went.
         let last = self.latest.as_ref().or_else(|| self.changes.last());
         let ends_at = last.map(|(_, report, ..)| (report.state, report.question.clone()));

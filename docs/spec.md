@@ -1223,6 +1223,8 @@ Triggers cannot request YOLO or inherit local launch grants.
   - No notification for the pane the user is looking at on that device.
   - Drop a notification if the user saw the session before it went out.
   - No notification when the user cancelled or stopped the agent.
+  - None for what a terminal kept from before a restart of the app showed
+    then; only for what changes after.
 - Mute per session or host; sound; OS notifications; quiet mode.
 - Patterns and regexes highlight output. A trigger runs only the action it was
   set up for; running a command from output must be turned on explicitly.

@@ -5105,6 +5105,32 @@ async fn a_tap_set_as_the_stream_ends_hears_what_waited() {
     );
 }
 
+/// Only the first picture of a terminal from before this run restores it,
+/// and only before any output: what a later one shows is news.
+#[tokio::test(start_paused = true)]
+async fn only_the_first_picture_of_a_kept_terminal_restores_it() {
+    const DONE_PICTURE: &[u8] = b"\x1b]7501;state=clear\x1b\\\x1b]7501;state=done:app=codex\x1b\\";
+    let restored = |manager: &SessionManager, id| {
+        let status = manager.status(id).unwrap();
+        let changes = status.records().drain();
+        changes
+            .into_iter()
+            .map(|change| matches!(change, StatusChange::Report { restored: true, .. }))
+            .collect::<Vec<_>>()
+    };
+    let manager = SessionManager::new(config());
+    let (id, events, _) = kept_agent(&manager);
+    paint(&events, BLOCKED_PICTURE).await;
+    assert_eq!(restored(&manager, id), [true]);
+    paint(&events, DONE_PICTURE).await;
+    assert_eq!(restored(&manager, id), [false]);
+
+    let (id, events, _) = kept_agent(&manager);
+    send(&events, TerminalEvent::Output(b"$ ".to_vec())).await;
+    paint(&events, BLOCKED_PICTURE).await;
+    assert_eq!(restored(&manager, id), [false]);
+}
+
 /// What a tap hears of a picture, in order.
 #[derive(Default)]
 struct PictureTap {
