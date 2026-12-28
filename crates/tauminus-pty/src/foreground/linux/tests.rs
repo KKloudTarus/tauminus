@@ -209,9 +209,10 @@ fn a_zombie_is_gone_and_a_name_of_any_bytes_is_read() {
     let home = tempfile::tempdir().unwrap();
     let program = home.path().join(std::ffi::OsStr::from_bytes(b"agent\xff"));
     // Not `fs::copy`: a child another test forks meanwhile would hold the file
-    // open for writing, and then it cannot run (`ETXTBSY`).
+    // open for writing, and then it cannot run (`ETXTBSY`). Only the mode is
+    // kept: in a user namespace the owner of `/bin/sleep` may not be kept.
     let copied = Command::new("cp")
-        .arg("-p")
+        .arg("--preserve=mode")
         .arg("/bin/sleep")
         .arg(&program)
         .status();
