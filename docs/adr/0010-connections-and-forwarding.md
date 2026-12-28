@@ -230,10 +230,12 @@ failure. Every probe, capture, publication and restore saves its own immutable
 marker receipt locally once the helper asks for the marker, and before creating
 even a partial remote nonce. A command the server refuses leaves no receipt. Each
 request holds only its own receipt lock, including during background marker
-cleanup after cancellation. The receipt and newly created containing directory
-entries are synced through the pre-existing state storage boundary before the
-remote marker can be created.
-Unchanged ancestors above that boundary need no read/list permission.
+cleanup after cancellation. Before the remote marker can be created, the receipt
+is synced, then every folder from its own up to the state folder, then each
+folder above that in which this user can create entries. That a folder exists
+does not prove that its entry was synced: an earlier setup may have made it and
+failed. The first ancestor in which the user cannot create ends the walk and
+needs no list permission.
 Directory-entry fsync is provided by the shared recovery helper on Unix. That
 helper is a no-op on Windows; power-loss durability of newly created directory
 entries has not been verified there. Before it compares the original or writes
@@ -245,19 +247,25 @@ the number of commands, local enumeration time and disk usage grow with the
 retained receipts. A refused cleanup stops the Replace with the original in place
 and no journal. Probes and unrelated files are never cleanup authority.
 
-A failed local setup removes its receipt before any marker OPEN. Later attempts
-sync through the transfer's state storage again rather than treating a scope
-left by the failed setup as a durable boundary. A complete v2 nonce with matching
+A failed local setup removes its receipt before any marker OPEN, and later
+attempts sync the same folders again. A complete v2 nonce with matching
 ownership is also eligible at mode `0400`, since a server creation mask can
 remove the requested write bit. A partial read-only nonce is not eligible.
 
-Before a completed free-name stage can be published, its writable resume record
-becomes an immutable publication receipt. Confirmed failures before publication
-queue that receipt for cleanup; cancellation removes the stage, and a confirmed
-disconnect remains a disconnect so reconnection can clean it before a fresh
-attempt. If publication is uncertain, the stage remains non-writable and both
-names are reported. A retry cannot resume writes through a staging name that
-may already alias the public file.
+Before a completed stage is given a free name, its writable resume record is
+moved to `<record>.publication` with one rename that replaces nothing, so a crash
+leaves either the record or the whole receipt. Its folder is synced where that is
+possible. Every publication then ends in one of three outcomes:
+
+- Not published, also when the connection closed before the exclusive create was
+  sent: the receipt goes to the cleanup queue, and Retry and Discard both work
+  once access returns. Where the queue cannot be written, the receipt itself is
+  marked for cleanup.
+- Published: the transfer succeeds. A staging name or a local record that could
+  not be removed is a warning, and the next transfer to that target removes it.
+- Not confirmed: the stage and its receipt are kept and both names are reported.
+  Retry and Discard change nothing until the staging name is gone, since it may
+  be another name of the public file.
 
 On an SSH host the original is never deleted. It stays beside the new file as
 `<name>.tauminus-old-<tag>`, and the finished transfer names it, so every Replace

@@ -263,7 +263,12 @@ pub(in crate::sftp) async fn open_write(
     reconcile_swap(&sftp, job, interactive).await?;
     let record = job.state.join(copy_record_name(&job.to_host, &job.to));
     super::publication::check_pending(&sftp, &record, &job.to).await?;
-    super::discard_stage_directory(&sftp, &record, &job.to).await?;
+    // A stage that cannot be removed yet waits in the queue, as for an upload.
+    match super::discard_stage_directory(&sftp, &record, &job.to).await {
+        Err(SftpError::Closed) => return Err(SftpError::Closed),
+        Err(error) => tracing::warn!(?error, "an earlier copy stage remains pending cleanup"),
+        Ok(()) => {}
+    }
     // `lstat`: a link at the target is replaced by the file, never written
     // through. Only a confirmed absence is an absent target.
     let existing = target_state(
@@ -655,6 +660,12 @@ impl Writer {
                 self.clear_swap().await;
                 error
             }
+            // It names both paths. The stage stays too: an abort must not
+            // remove it, nor a stop hide this.
+            Err(back @ SftpError::PublicationIncomplete(_)) => {
+                self.ended.store(true, Ordering::Relaxed);
+                back
+            }
             Err(back) => {
                 if matches!(back, SftpError::Closed) || matches!(error, SftpError::Closed) {
                     return SftpError::Closed;
@@ -775,7 +786,7 @@ impl Writer {
         if self.interactive && !self.job.overwrite {
             // No abort or retry may re-create a writable receipt for this path.
             self.ended.store(true, Ordering::Relaxed);
-            return super::publish_new(
+            let warning = super::publish_new(
                 &self.sftp,
                 part,
                 &self.job.to,
@@ -784,7 +795,11 @@ impl Writer {
                 source,
                 &tauminus_app::ports::SftpMoveMarkers::for_copy(&self.job),
             )
-            .await;
+            .await?;
+            if let Some(warning) = warning {
+                let _ = self.note.set(warning);
+            }
+            return Ok(());
         }
         if self.interactive {
             if let Some((original, proof)) = original.zip(self.origin_proof()) {
@@ -1495,7 +1510,8 @@ async fn verify_retained_original(
             proof,
             &tauminus_app::ports::SftpMoveMarkers::for_copy(job),
         )
-        .await?;
+        .await
+        .map_err(|error| restore_error(error, &swap.aside, &swap.target))?;
     }
     Ok(())
 }

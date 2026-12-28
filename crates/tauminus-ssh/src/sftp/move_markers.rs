@@ -68,15 +68,7 @@ impl Store {
                 return Err(std::io::Error::other("invalid marker ownership"));
             }
             let directory = std::path::absolute(directory)?;
-            // A scope or marker root left by failed setup is not a durable
-            // boundary. Recheck through the caller's state storage, while
-            // leaving unchanged ancestors above that boundary unopened.
             let state = std::path::absolute(state)?;
-            let boundary = state
-                .ancestors()
-                .find(|path| path.is_dir())
-                .ok_or(std::io::ErrorKind::NotFound)?
-                .to_owned();
             std::fs::create_dir_all(&directory)?;
             let path = directory.join(&request[0]);
             let mut options = std::fs::OpenOptions::new();
@@ -97,7 +89,8 @@ impl Store {
                 file.sync_all()?;
                 sync_receipt_directories(
                     &directory,
-                    &boundary,
+                    &state,
+                    may_create_in,
                     tauminus_pty::transfer_recovery::sync_directory,
                 )
             })();
@@ -158,20 +151,36 @@ impl Store {
     }
 }
 
-// Persist the receipt and all newly created containing entries through the
-// existing durable boundary. Ancestors above that boundary are unchanged.
+/// Syncs every folder that may hold an entry this app made and never synced:
+/// those of the receipt up to the state folder, and above it each one this user
+/// can create in. That a folder exists proves nothing, since a failed setup or
+/// another transfer may have made it. An ancestor this user cannot change holds
+/// no such entry and is not opened, so it needs no permission to be listed.
 fn sync_receipt_directories(
     directory: &Path,
-    boundary: &Path,
+    state: &Path,
+    may_create_in: impl Fn(&Path) -> bool,
     mut sync: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    for ancestor in directory.ancestors() {
-        sync(ancestor)?;
-        if ancestor == boundary {
-            return Ok(());
+    for folder in directory.ancestors() {
+        if !folder.starts_with(state) && !may_create_in(folder) {
+            break;
         }
+        sync(folder)?;
     }
-    Err(std::io::ErrorKind::InvalidInput.into())
+    Ok(())
+}
+
+#[cfg(unix)]
+fn may_create_in(folder: &Path) -> bool {
+    use nix::unistd::{AccessFlags, access};
+    access(folder, AccessFlags::W_OK | AccessFlags::X_OK).is_ok()
+}
+
+/// Folders are not synced here, see `sync_directory`.
+#[cfg(not(unix))]
+fn may_create_in(_: &Path) -> bool {
+    false
 }
 
 impl Abandoned {
@@ -360,11 +369,13 @@ mod tests {
     }
 
     #[test]
-    fn directory_sync_reaches_each_new_entry_and_stops_at_the_existing_boundary() {
-        let boundary = std::env::temp_dir().join("durable-state-boundary");
-        let directory = boundary.join("new-state/markers/scope");
+    fn directory_sync_reaches_each_entry_of_ours_and_stops_where_we_cannot_create() {
+        let boundary = std::env::temp_dir().join("own-folder");
+        let state = boundary.join("new-state");
+        let directory = state.join("markers/scope");
         let mut synced = Vec::new();
-        sync_receipt_directories(&directory, &boundary, |path| {
+        let ours = |path: &Path| path == boundary;
+        sync_receipt_directories(&directory, &state, ours, |path| {
             synced.push(path.to_owned());
             Ok(())
         })
@@ -374,7 +385,7 @@ mod tests {
             [
                 directory,
                 boundary.join("new-state/markers"),
-                boundary.join("new-state"),
+                state,
                 boundary
             ]
         );
@@ -385,13 +396,19 @@ mod tests {
         let base = std::env::temp_dir();
         let directory = base.join("state/markers/scope");
         let mut reached_parent = false;
-        let result = sync_receipt_directories(&directory, &base, |path| {
-            if path == base {
-                reached_parent = true;
-                return Err(std::io::ErrorKind::PermissionDenied.into());
-            }
-            Ok(())
-        });
+        let state = base.join("state");
+        let result = sync_receipt_directories(
+            &directory,
+            &state,
+            |_| true,
+            |path| {
+                if path == base {
+                    reached_parent = true;
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+                Ok(())
+            },
+        );
         assert!(reached_parent);
         assert_eq!(
             result.unwrap_err().kind(),

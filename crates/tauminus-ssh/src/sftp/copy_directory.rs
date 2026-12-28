@@ -1256,9 +1256,17 @@ impl Sftp {
         capture: &crate::connection::ExecCapture,
     ) -> Result<String, MoveError> {
         self.helper_reply(args, capture).map_err(|error| {
-            // Once `move-file` has renamed, it reports any failure as `IO`.
+            // A capture checks the file again after its rename, and reports
+            // what it finds then as `IO`. A move without a proof ends with the
+            // rename, so any error it reports is from before.
+            let captures = args.len() > 5;
             match directory_reply(capture, || false) {
-                Ok("DENIED" | "DISK_FULL") if args[0] == "move-file" => MoveError::NotMoved(error),
+                Ok("EXISTS" | "CHANGED" | "DENIED" | "DISK_FULL") if args[0] == "move-file" => {
+                    MoveError::NotMoved(error)
+                }
+                Ok(reply) if args[0] == "move-file" && !captures && reply.starts_with("IO ") => {
+                    MoveError::NotMoved(error)
+                }
                 _ => MoveError::Other(error),
             }
         })

@@ -28,6 +28,12 @@ pub(crate) enum Step {
     BeforeMarkerOpen,
     AfterMarkerOpen,
     BeforeFileMoveCapability,
+    /// The stage is complete; its resume record is still in place.
+    BeforePublication,
+    /// No move happened; the stage is about to be opened to be copied.
+    BeforeFreeCopy,
+    /// The outcome is known; no local or remote cleanup has started.
+    AfterPublication,
 }
 
 static HOOKS: Mutex<Option<HashMap<(Step, String), Hook>>> = Mutex::new(None);
@@ -77,6 +83,24 @@ pub fn after_file_marker_open(parent: &str, hook: impl FnMut() + Send + 'static)
 #[must_use = "the hook is removed when the guard is dropped"]
 pub fn before_file_move_capability(target: &str, hook: impl FnMut() + Send + 'static) -> HookGuard {
     register(Step::BeforeFileMoveCapability, target, hook)
+}
+
+/// Runs before a completed stage is given the free name `target`.
+#[must_use = "the hook is removed when the guard is dropped"]
+pub fn before_publication(target: &str, hook: impl FnMut() + Send + 'static) -> HookGuard {
+    register(Step::BeforePublication, target, hook)
+}
+
+/// Runs before a stage that was not moved to `target` is copied there.
+#[must_use = "the hook is removed when the guard is dropped"]
+pub fn before_free_copy(target: &str, hook: impl FnMut() + Send + 'static) -> HookGuard {
+    register(Step::BeforeFreeCopy, target, hook)
+}
+
+/// Runs once the publication at `target` ended, before anything is cleaned.
+#[must_use = "the hook is removed when the guard is dropped"]
+pub fn after_publication(target: &str, hook: impl FnMut() + Send + 'static) -> HookGuard {
+    register(Step::AfterPublication, target, hook)
 }
 
 fn register(step: Step, path: &str, hook: impl FnMut() + Send + 'static) -> HookGuard {

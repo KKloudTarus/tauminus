@@ -12,6 +12,24 @@ use tokio::time::Instant;
 const STAGE: &str = "/project/exclusive-copy-final.tauminus-part-0123456789abcdef";
 pub(super) const TARGET: &str = "/project/exclusive-copy-final";
 
+/// The record of a completed stage, private whatever the umask is.
+fn stage_record(
+    scratch: &std::path::Path,
+    stage: &str,
+    size: usize,
+    uid: u32,
+) -> std::path::PathBuf {
+    use std::io::Write as _;
+    let path = scratch.join("receipt.part");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let name = data_encoding::HEXLOWER.encode(stage.as_bytes());
+    write!(options.open(&path).unwrap(), "{name}\n{size}\n{uid}\n").unwrap();
+    path
+}
+
 async fn frame(input: &mut (impl AsyncRead + Unpin)) -> std::io::Result<Vec<u8>> {
     let len = input.read_u32().await?;
     assert!((1..=1024 * 1024).contains(&len));
@@ -134,16 +152,7 @@ async fn sample(
         rand::random::<u64>()
     ));
     std::fs::create_dir(&scratch).unwrap();
-    let receipt = scratch.join("receipt.part");
-    std::fs::write(
-        &receipt,
-        format!(
-            "{}\n{}\n{uid}\n",
-            data_encoding::HEXLOWER.encode(STAGE.as_bytes()),
-            bytes.len()
-        ),
-    )
-    .unwrap();
+    let receipt = stage_record(&scratch, STAGE, bytes.len(), uid);
     let probe = Instant::now();
     session.raw.lstat(STAGE).await.unwrap();
     let measured_rtt = probe.elapsed();
@@ -173,7 +182,7 @@ async fn sample(
     };
     assert!(!receipt.exists());
     if cancel || partial {
-        let immutable = scratch.join("receipt.publishing/0123456789abcdef");
+        let immutable = scratch.join("receipt.publication");
         assert!(immutable.is_file());
         assert!(
             matches!(result, Err(SftpError::PublicationIncomplete(ref note))
@@ -185,7 +194,7 @@ async fn sample(
         assert_ne!(visible, Vec::<u8>::new());
         assert_eq!(visible, bytes[..visible.len()]);
     } else {
-        result.unwrap();
+        assert_eq!(result.unwrap(), None);
         assert_eq!(contents(&session, TARGET).await, bytes);
         assert!(session.raw.lstat(STAGE).await.is_err());
     }
@@ -326,7 +335,10 @@ async fn measure_openssh_exclusive_copy() {
                 rand::random::<u64>()
             ));
             std::fs::create_dir(&scratch).unwrap();
-            std::fs::write(scratch.join("stage"), &data).unwrap();
+            let stage = "final.tauminus-part-0123456789abcdef";
+            std::fs::write(scratch.join(stage), &data).unwrap();
+            let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&scratch).unwrap());
+            let receipt = stage_record(&scratch, stage, size, uid);
             let mut allowed = String::from("open,close,read,write,lstat,fstat,fsetstat,remove");
             if extension {
                 allowed.push_str(",copy-data");
@@ -345,14 +357,14 @@ async fn measure_openssh_exclusive_copy() {
             assert!(!session.hardlink);
             assert_eq!((session.read_len, session.write_len), (CHUNK, CHUNK));
             let probe = Instant::now();
-            session.raw.lstat("stage").await.unwrap();
+            session.raw.lstat(stage).await.unwrap();
             let measured = probe.elapsed();
             let start = Instant::now();
             publish_new(
                 &session,
-                "stage",
+                stage,
                 "final",
-                &scratch.join("receipt"),
+                &receipt,
                 None,
                 None,
                 &tauminus_app::ports::SftpMoveMarkers {
@@ -365,7 +377,7 @@ async fn measure_openssh_exclusive_copy() {
             .unwrap();
             let elapsed = start.elapsed();
             assert_eq!(std::fs::read(scratch.join("final")).unwrap(), data);
-            assert!(!scratch.join("stage").exists());
+            assert!(!scratch.join(stage).exists());
             println!(
                 "OpenSSH bytes={size} block={CHUNK} reply_delay_ms=50 copy_data={extension} probe_rtt_us={} peak={} elapsed_ms={}",
                 measured.as_micros(),
@@ -374,8 +386,7 @@ async fn measure_openssh_exclusive_copy() {
             );
             drop(session);
             child.kill().await.unwrap();
-            std::fs::remove_file(scratch.join("final")).unwrap();
-            std::fs::remove_dir(scratch).unwrap();
+            std::fs::remove_dir_all(scratch).unwrap();
         }
     }
 }
