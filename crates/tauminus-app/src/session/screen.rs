@@ -364,6 +364,11 @@ impl ScreenHistory {
         })
     }
 
+    /// Whether a picture is being painted and is not whole yet.
+    pub(super) fn painting(&self) -> bool {
+        self.painting.is_some()
+    }
+
     /// What follows paints what was there before.
     pub(super) fn start_repaint(&mut self, fresh: bool) {
         self.above = None;

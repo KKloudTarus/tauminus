@@ -27,7 +27,7 @@ use tauminus_app::observer::{
 use tauminus_app::pane_status::PaneStatus;
 use tauminus_app::ports::{
     Candidate, CliId, ForegroundProbe, ForegroundRead, ObserverCapability, OutputTap, PaneSignal,
-    ProbeRoot, ReaderHold, ScreenCheckpoint, ScreenModel, TerminalEvent, TerminalInput,
+    ProbeRoot, ReaderHold, Repaint, ScreenCheckpoint, ScreenModel, TerminalEvent, TerminalInput,
     TerminalStream, Terminator, Unavailable,
 };
 use tauminus_app::{SessionConfig, SessionManager};
@@ -1019,6 +1019,18 @@ impl Typed {
             .unwrap();
     }
 
+    /// A part of a picture the terminal's holder paints.
+    async fn paints(&self, paint: Repaint) {
+        self.events
+            .send(TerminalEvent::Repaint(paint))
+            .await
+            .unwrap();
+    }
+
+    async fn draws(&self, text: &str) {
+        self.paints(Repaint::Bytes(text.as_bytes().to_vec())).await;
+    }
+
     /// Clears the screen and draws `text`.
     async fn shows(&self, text: &str) {
         self.output(format!("\x1b[2J\x1b[H{text}").as_bytes()).await;
@@ -1355,6 +1367,71 @@ async fn a_release_of_nothing_does_not_move_the_silence_deadline() {
         );
         assert_eq!(typed.started(), started, "{released} {clear:?}");
     }
+}
+
+/// A terminal's holder draws the screen anew for longer than the silence had
+/// left. Nothing is decided on the old screen or on half a picture.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_decided_while_the_screen_is_drawn_anew() {
+    for fresh in [false, true] {
+        let typed = running("gemini-cli", GEMINI_WORKING).await;
+        typed.shows("The answer.").await;
+        wait(2800).await;
+        typed.paints(Repaint::Start { fresh }).await;
+        typed.draws("\x1b[?1049h\x1b[2J\x1b[HThe answer.").await;
+        wait(600).await;
+        assert_eq!(typed.row().unwrap().result_serial, 0, "{fresh}");
+        typed.draws(&format!("\r\n{GEMINI_ASKS}")).await;
+        typed.paints(Repaint::End { same: false }).await;
+        for _ in 0..50 {
+            wait(100).await;
+            assert_eq!(typed.row().unwrap().result_serial, 0, "{fresh}");
+        }
+        assert_eq!(typed.activity(), Some(Activity::NeedsInput), "{fresh}");
+    }
+}
+
+/// A run found in the middle of a picture is read once the picture is whole.
+#[tokio::test(start_paused = true)]
+async fn a_reader_asked_for_during_a_picture_waits_for_its_end() {
+    let typed = Typed::open(TerminalSize::new(80, 24).unwrap()).await;
+    typed
+        .types(ForegroundRead::Candidate(candidate("gemini-cli")))
+        .await;
+    typed.output(b"\x1b[?2004h\x1b[?1049h").await;
+    typed.paints(Repaint::Start { fresh: false }).await;
+    typed
+        .draws(&format!("\x1b[?1049h\x1b[2J\x1b[H{GEMINI_WORKING}"))
+        .await;
+    wait(1500).await;
+    assert_eq!(typed.activity(), Some(Activity::Unknown));
+    assert_eq!(typed.started(), 0);
+    typed.draws(&format!("\x1b[2J\x1b[H{GEMINI_ASKS}")).await;
+    typed.paints(Repaint::End { same: false }).await;
+    wait(500).await;
+    assert_eq!(typed.activity(), Some(Activity::NeedsInput));
+    assert_eq!(typed.started(), 1);
+}
+
+/// The same picture again is no new screen: the reader stays, and its three
+/// seconds of silence still count from the last match.
+#[tokio::test(start_paused = true)]
+async fn an_unchanged_picture_does_not_move_the_silence_deadline() {
+    let typed = running("gemini-cli", GEMINI_WORKING).await;
+    typed.shows("The answer.").await;
+    wait(2000).await;
+    typed.paints(Repaint::Start { fresh: true }).await;
+    typed.draws("\x1b[?1049h\x1b[2J\x1b[HThe answer.").await;
+    typed.paints(Repaint::End { same: true }).await;
+    wait(900).await;
+    assert_eq!(typed.activity(), Some(Activity::Working));
+    wait(300).await;
+    let row = typed.row().unwrap();
+    assert_eq!(
+        (row.activity, row.result),
+        (Activity::Idle, Some(TurnResult::Unconfirmed))
+    );
+    assert_eq!(typed.started(), 1);
 }
 
 #[tokio::test(start_paused = true)]

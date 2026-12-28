@@ -22,8 +22,8 @@ use tracing::{debug, warn};
 
 use crate::pane_status::PaneStatus;
 use crate::ports::{
-    Foreground, InputDelivery, LaunchError, OutputSink, OutputTap, Repaint, Secret, TerminalEvent,
-    TerminalInput, TerminalStream, Terminator, TransferAnswer, TransferHost,
+    Foreground, InputDelivery, LaunchError, OutputSink, OutputTap, ReaderHold, Repaint, Secret,
+    TerminalEvent, TerminalInput, TerminalStream, Terminator, TransferAnswer, TransferHost,
 };
 
 /// Limits and timings for terminal sessions.
@@ -1951,6 +1951,10 @@ impl Pump {
         let Some(observed) = self.control.observed.clone() else {
             return Step::Continue;
         };
+        // Half a picture is no screen: the request waits for its end.
+        if lock(&self.control.screen).painting() {
+            return Step::Continue;
+        }
         let Some((number, make)) = observed.screen().take_wanted() else {
             return Step::Continue;
         };
@@ -2137,6 +2141,9 @@ impl Pump {
                 // The view waits for the whole picture.
                 self.desktop_gapped = true;
                 lock(&self.control.screen).start_repaint(fresh);
+                if let Some(reader) = self.control.screen_reader() {
+                    reader.hold(ReaderHold::Repaint, true);
+                }
             }
             Repaint::Rows(bytes) => {
                 let mut screen = lock(&self.control.screen);
@@ -2171,14 +2178,22 @@ impl Pump {
                         tap.reported();
                     }
                 }
+                // The same picture again leaves the reader where it was; for
+                // another one it stays held until it is replaced.
                 if let Some(reader) = self.control.screen_reader() {
-                    reader.repainted();
+                    if same {
+                        reader.hold(ReaderHold::Repaint, false);
+                    } else {
+                        reader.repainted();
+                    }
                 }
                 self.drop_gone_view();
                 let watched = self.view.is_some();
                 let snapshot = lock(&self.control.screen).end_repaint(same, watched);
                 // Without a view the next one asks for the picture itself.
                 let _ = self.show_checkpoint(snapshot);
+                // A reader asked for meanwhile starts from the whole picture.
+                self.start_reader();
             }
         }
     }

@@ -2107,6 +2107,8 @@ pub enum ReaderHold {
     /// The shell came back to its prompt and no read has found the run in
     /// front since.
     Prompt = 1,
+    /// A holder is painting the screen anew, and the picture is not whole.
+    Repaint = 2,
 }
 
 /// Hears a session's output as the view gets it, and its size changes; for
@@ -2117,9 +2119,10 @@ pub trait OutputTap: Send + Sync + 'static {
     /// OSC 7501 changes from a repaint or pending at agent registration.
     /// Called by the pump, between batches. It must never wait.
     fn reported(&self) {}
-    /// A holder drew the screen anew. Told to a screen reader alone, which is
-    /// no tap and so does not hear [`Self::repaint`]. Called on the pump: it
-    /// must never wait.
+    /// A holder drew another screen than the one here. Told to a screen reader
+    /// alone, which is no tap and so does not hear [`Self::repaint`]; its
+    /// [`ReaderHold::Repaint`] stays on. Called on the pump: it must never
+    /// wait.
     fn repainted(&self) {}
     /// A screen reader decides nothing while one of its holds is on: it goes
     /// on drawing what it hears, and its waits keep their start. Told to a
