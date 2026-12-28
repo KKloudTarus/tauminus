@@ -12,6 +12,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use tauminus_domain::TerminalSize;
@@ -385,9 +386,19 @@ struct Ends {
     replays: watch::Receiver<u64>,
     /// The session was told that its holder cannot be reached.
     away: bool,
+    /// The pictures taken so far, as [`Terminator::pictures`] tells them.
+    pictures: Arc<AtomicU64>,
 }
 
 impl Ends {
+    /// Puts `paint` in line for the session, counting a picture as it comes.
+    fn repaint(&self, waiting: &mut VecDeque<TerminalEvent>, paint: Repaint) {
+        if matches!(paint, Repaint::Start { .. }) {
+            self.pictures.fetch_add(1, Ordering::SeqCst);
+        }
+        waiting.push_back(TerminalEvent::Repaint(paint));
+    }
+
     /// The user ended the session.
     fn ended(&self) -> bool {
         *self.ending.borrow()
@@ -425,14 +436,13 @@ impl Ends {
         }
         if let Some(pid) = orphan.filter(|_| !self.ended()) {
             let words = format!("\x1b[0m\r\n{}\r\n", orphan_words(Some(pid)));
-            waiting.extend(
-                [
-                    Repaint::Start { fresh: false },
-                    Repaint::Bytes(words.into_bytes()),
-                    Repaint::End { same: false },
-                ]
-                .map(TerminalEvent::Repaint),
-            );
+            for paint in [
+                Repaint::Start { fresh: false },
+                Repaint::Bytes(words.into_bytes()),
+                Repaint::End { same: false },
+            ] {
+                self.repaint(&mut waiting, paint);
+            }
         }
         waiting.push_back(if self.ended() {
             TerminalEvent::Closed
@@ -494,6 +504,7 @@ fn ends(dial: &Arc<dyn HolderDial>) -> (TerminalStream, Ends) {
     let (release, now) = watch::channel(None);
     let (renew, renewals) = mpsc::channel(1);
     let (replay, replays) = watch::channel(0);
+    let pictures = Arc::<AtomicU64>::default();
     let dial = Arc::clone(dial);
     let stream = TerminalStream {
         input,
@@ -505,6 +516,7 @@ fn ends(dial: &Arc<dyn HolderDial>) -> (TerminalStream, Ends) {
             release: now,
             renew,
             replay,
+            pictures: Arc::clone(&pictures),
         }),
     };
     let ends = Ends {
@@ -516,6 +528,7 @@ fn ends(dial: &Arc<dyn HolderDial>) -> (TerminalStream, Ends) {
         renewals,
         replays,
         away: false,
+        pictures,
     };
     (stream, ends)
 }
@@ -544,6 +557,7 @@ struct HeldTerminator {
     release: watch::Receiver<Option<String>>,
     renew: mpsc::Sender<Renewal>,
     replay: watch::Sender<u64>,
+    pictures: Arc<AtomicU64>,
 }
 
 impl Terminator for HeldTerminator {
@@ -572,6 +586,10 @@ impl Terminator for HeldTerminator {
 
     fn replay(&self) {
         self.replay.send_modify(|views| *views += 1);
+    }
+
+    fn pictures(&self) -> u64 {
+        self.pictures.load(Ordering::SeqCst)
     }
 
     fn keeper(&self) -> Option<String> {
@@ -899,10 +917,15 @@ impl Driver {
         };
         self.painting = match attached.resume {
             Resume::Exact => {
-                if self.painting.as_ref().is_some_and(|last| last.fresh) {
-                    // The rest of that picture is not coming.
-                    self.repaint(Repaint::Start { fresh: true });
-                    self.repaint(Repaint::End { same: true });
+                // The rest of that picture is not coming.
+                match self.painting.as_ref().map(|last| last.fresh) {
+                    Some(true) => {
+                        self.repaint(Repaint::Start { fresh: true });
+                        self.repaint(Repaint::End { same: true });
+                    }
+                    // Its rows are shown already; writes wait for its end.
+                    Some(false) => self.repaint(Repaint::End { same: false }),
+                    None => {}
                 }
                 // A session just started has nothing before it.
                 let heard = *self.heard.get_or_insert(0);
@@ -948,7 +971,7 @@ impl Driver {
     }
 
     fn repaint(&mut self, paint: Repaint) {
-        self.waiting.push_back(TerminalEvent::Repaint(paint));
+        self.ends.repaint(&mut self.waiting, paint);
     }
 
     fn resized(&mut self, size: TerminalSize) {
@@ -1560,5 +1583,80 @@ mod tests {
                 .is_ok()
         );
         assert!(!ends.ended());
+    }
+
+    fn driver(resume: Resume) -> (Driver, TerminalStream) {
+        let dial: Arc<dyn HolderDial> = Arc::new(Nowhere);
+        let (stream, ends) = ends(&dial);
+        let (near, _) = tokio::io::duplex(64);
+        let (reader, writer) = tokio::io::split(Box::new(near) as Box<dyn Duplex>);
+        let link = Link {
+            reader,
+            writer,
+            frames: Decoder::default(),
+            buffer: vec![0; 64],
+            out: Vec::new(),
+            out_at: 0,
+            deaf: false,
+            details: None,
+            renews: false,
+            release: String::new(),
+        };
+        let session = HeldSession {
+            id: HeldId::from_bytes([1; 16]),
+            secret: Secret::from_bytes([2; 32]),
+            size: None,
+            client: [3; 16],
+            profile: None,
+        };
+        let driver = Driver::new(dial, session, ends, link, &attached(resume), None);
+        (driver, stream)
+    }
+
+    fn attached(resume: Resume) -> Attached {
+        Attached {
+            resume,
+            control: true,
+            size: TerminalSize::new(80, 24).unwrap(),
+            pid: 1,
+            input: 0,
+            failure: None,
+        }
+    }
+
+    fn pictures(driver: &Driver) -> Vec<Repaint> {
+        let events = driver.waiting.iter();
+        let paints = events.filter_map(|event| match event {
+            TerminalEvent::Repaint(paint @ (Repaint::Start { .. } | Repaint::End { .. })) => {
+                Some(paint.clone())
+            }
+            _ => None,
+        });
+        paints.collect()
+    }
+
+    /// A picture counts from when it comes, before the session has it, so a
+    /// write is not decided on the screen it replaces. One that a lost link
+    /// cut off ends when the holder goes on where it was: writes do not wait
+    /// for it for ever.
+    #[tokio::test]
+    async fn a_picture_counts_as_it_comes_and_one_cut_off_ends_when_the_link_is_back() {
+        for (fresh, resume) in [(true, Resume::Fresh), (false, Resume::CatchUp)] {
+            let (mut driver, stream) = driver(resume);
+            assert_eq!(pictures(&driver), [Repaint::Start { fresh }]);
+            assert_eq!(stream.terminator.pictures(), 1, "fresh {fresh}");
+            driver.begin(&attached(Resume::Exact));
+            let ended = if fresh {
+                vec![
+                    Repaint::Start { fresh },
+                    Repaint::Start { fresh },
+                    Repaint::End { same: true },
+                ]
+            } else {
+                vec![Repaint::Start { fresh }, Repaint::End { same: false }]
+            };
+            assert_eq!(pictures(&driver), ended, "fresh {fresh}");
+            assert_eq!(stream.terminator.pictures(), ended.len() as u64 - 1);
+        }
     }
 }

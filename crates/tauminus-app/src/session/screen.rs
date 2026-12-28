@@ -137,6 +137,8 @@ pub(super) struct ScreenHistory {
     /// output.
     above: Option<Vec<u8>>,
     painting: Option<Painting>,
+    /// The pictures started so far.
+    pictures: u64,
     /// Something was shown that a later view has not seen.
     begun: bool,
     live: Option<broadcast::Sender<ScreenFrame>>,
@@ -170,6 +172,7 @@ impl ScreenHistory {
             last_glyph: String::new(),
             above: None,
             painting: None,
+            pictures: 0,
             begun: false,
             live: None,
         }
@@ -344,9 +347,15 @@ impl ScreenHistory {
         self.painting.is_some()
     }
 
+    /// How many pictures started.
+    pub(super) const fn pictures(&self) -> u64 {
+        self.pictures
+    }
+
     /// What follows paints what was there before.
     pub(super) fn start_repaint(&mut self, fresh: bool) {
         self.above = None;
+        self.pictures += 1;
         self.painting = Some(Painting {
             fresh,
             rows: Vec::new(),

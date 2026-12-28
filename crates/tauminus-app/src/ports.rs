@@ -747,6 +747,12 @@ pub trait Terminator: Send + Sync + 'static {
     /// included, for a view that has none of it.
     fn replay(&self) {}
 
+    /// How many pictures ([`Repaint::Start`]) the stream has taken from its
+    /// keeper so far, whether or not the session has had them yet.
+    fn pictures(&self) -> u64 {
+        0
+    }
+
     /// The root the passive observer's probe reads for this session
     /// (ADR 0051): minted by the stream's adapter when the session starts.
     /// `None` for streams whose adapter has no [`ForegroundProbe`], and for

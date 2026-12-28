@@ -212,6 +212,22 @@ fn gate_stream_of(
     mpsc::Sender<TerminalEvent>,
     mpsc::Receiver<crate::ports::TerminalInput>,
 ) {
+    struct Nothing;
+    impl Terminator for Nothing {
+        fn terminate(&self) {}
+    }
+    gate_stream_ended_by(world, meta, Box::new(Nothing))
+}
+
+fn gate_stream_ended_by(
+    world: &World,
+    meta: SessionMeta,
+    terminator: Box<dyn Terminator>,
+) -> (
+    SessionId,
+    mpsc::Sender<TerminalEvent>,
+    mpsc::Receiver<crate::ports::TerminalInput>,
+) {
     struct Quiet;
     impl OutputSink for Quiet {
         fn send_output(&self, _: u64, _batch: Vec<u8>) -> Result<(), SinkClosed> {
@@ -219,16 +235,12 @@ fn gate_stream_of(
         }
         fn send_exit(&self, _code: Option<u32>) {}
     }
-    struct Nothing;
-    impl Terminator for Nothing {
-        fn terminate(&self) {}
-    }
     let (input, drain) = mpsc::channel(8);
     let (keep, events) = mpsc::channel(8);
     let stream = TerminalStream {
         input,
         events,
-        terminator: Box::new(Nothing),
+        terminator,
     };
     let id = world
         .sessions
@@ -1246,6 +1258,286 @@ async fn a_picture_that_replaces_the_prompt_refuses_a_queued_write_as_output_doe
         }
     }
 }
+
+/// Lets a guarded write out or not, at a writer that cannot block or at one
+/// that can.
+fn decide(message: crate::ports::TerminalInput, blocking: bool) -> bool {
+    if blocking {
+        let (_, delivery) = message.split_delivery();
+        delivery
+            .unwrap()
+            .poll_start::<()>(|| std::task::Poll::Ready(()), |()| true)
+            == std::task::Poll::Ready(Some(()))
+    } else {
+        message.at_writer().is_some()
+    }
+}
+
+/// A picture of `screen` that the session paints and that has not ended.
+async fn start_painting(
+    world: &World,
+    id: SessionId,
+    output: &mpsc::Sender<TerminalEvent>,
+    screen: &[u8],
+) {
+    use crate::ports::Repaint;
+    let mark = b"\x1b]7501;state=clear\x1b\\\x1b]7501;state=idle:app=sh\x1b\\";
+    for paint in [
+        Repaint::Start { fresh: true },
+        Repaint::Bytes([screen, &mark[..]].concat()),
+    ] {
+        output.send(TerminalEvent::Repaint(paint)).await.unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !world.sessions.picture_pending(id).unwrap() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the session paints the picture");
+}
+
+/// Ends the picture being painted, once the session has its end.
+async fn end_painting(
+    world: &World,
+    id: SessionId,
+    output: &mpsc::Sender<TerminalEvent>,
+    same: bool,
+) {
+    use crate::ports::Repaint;
+    output
+        .send(TerminalEvent::Repaint(Repaint::End { same }))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while world.sessions.picture_pending(id).unwrap() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the picture ended");
+}
+
+/// A completion queued at `$ ec` and let out while a picture of a secret
+/// prompt or of a new prompt is painted on the pane it was decided at or on
+/// the pane it goes to: refused, at both kinds of writer. After the picture's
+/// end it is checked as output is (#1181).
+#[tokio::test]
+async fn a_queued_write_is_refused_while_a_picture_is_painted_and_checked_after_it() {
+    let password = b"\x1b[H\x1b[2Jlogin: ops\r\nPassword: ";
+    let prompt = b"\x1b[H\x1b[2Jnew$ ";
+    for (on_source, pictured_on_source, screen) in [
+        (true, true, &password[..]),
+        (true, true, &prompt[..]),
+        (false, true, &password[..]),
+        (false, true, &prompt[..]),
+        (false, false, &password[..]),
+        (false, false, &prompt[..]),
+    ] {
+        for blocking in [false, true] {
+            for ended in [false, true] {
+                let world = world();
+                let (source, output, mut source_input) = gate_stream_with_input(&world, false);
+                let (peer, peer_output, mut peer_input) = gate_stream_with_input(&world, false);
+                output
+                    .send(TerminalEvent::Output(b"$ ec".to_vec()))
+                    .await
+                    .unwrap();
+                shown(&world, source, b"$ ec").await;
+                let seen = world.sessions.received(source).unwrap();
+                let (target, input) = if on_source {
+                    (source, &mut source_input)
+                } else {
+                    (peer, &mut peer_input)
+                };
+                let (shows, shown_on) = if pictured_on_source {
+                    (&output, source)
+                } else {
+                    (&peer_output, peer)
+                };
+                let writing = world.agents.write_input(
+                    target,
+                    "ho ".into(),
+                    None,
+                    vec![guard(source, 0, Some(seen))],
+                );
+                tokio::pin!(writing);
+                let message = tokio::select! {
+                    biased;
+                    result = &mut writing => panic!("returned before handoff: {result:?}"),
+                    message = input.recv() => message.unwrap(),
+                };
+                start_painting(&world, shown_on, shows, screen).await;
+                if ended {
+                    end_painting(&world, shown_on, shows, false).await;
+                }
+                let sent = decide(message, blocking);
+                let result = writing
+                    .await
+                    .unwrap()
+                    .map_err(|refused| refused.skip.refusal);
+                let case = format!(
+                    "{} to {}, at {}, blocking {blocking}, ended {ended}",
+                    String::from_utf8_lossy(screen),
+                    if on_source { "the source" } else { "the peer" },
+                    if pictured_on_source {
+                        "the source"
+                    } else {
+                        "the peer"
+                    },
+                );
+                if !ended {
+                    assert_eq!((result, sent), (Err(Refusal::PromptMoved), false), "{case}");
+                } else if pictured_on_source || screen == password {
+                    assert!(result.is_err() && !sent, "{case}: {result:?}");
+                } else {
+                    // A new prompt on a pane decided at no line of: as output.
+                    assert_eq!((result, sent), (Ok(()), true), "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// A holder's stream tells how many pictures it took, before it hands them
+/// on as the session asks for them.
+struct Pictures(Arc<std::sync::atomic::AtomicU64>);
+
+impl Terminator for Pictures {
+    fn terminate(&self) {}
+    fn pictures(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// The holder's link took a picture, which waits for the session: a write
+/// decided then is refused for the pane it goes to and for the pane it was
+/// decided at, at both kinds of writer. Once the session painted it, the same
+/// prompt again, a write goes out.
+#[tokio::test]
+async fn a_picture_on_its_way_to_the_session_refuses_a_write_until_it_is_painted() {
+    use crate::ports::Repaint;
+    for (on_source, pictured_on_source) in [(true, true), (false, true), (false, false)] {
+        for blocking in [false, true] {
+            let world = world();
+            let counted = |world: &World| {
+                let taken = Arc::<std::sync::atomic::AtomicU64>::default();
+                let meta = SessionMeta::of(SessionKind::Ssh);
+                let pictures = Box::new(Pictures(Arc::clone(&taken)));
+                let (id, output, input) = gate_stream_ended_by(world, meta, pictures);
+                (id, output, input, taken)
+            };
+            let (source, output, mut source_input, source_taken) = counted(&world);
+            let (peer, peer_output, mut peer_input, peer_taken) = counted(&world);
+            output
+                .send(TerminalEvent::Output(b"$ ec".to_vec()))
+                .await
+                .unwrap();
+            shown(&world, source, b"$ ec").await;
+            let seen = world.sessions.received(source).unwrap();
+            let (target, input) = if on_source {
+                (source, &mut source_input)
+            } else {
+                (peer, &mut peer_input)
+            };
+            let (shows, shown_on, taken) = if pictured_on_source {
+                (&output, source, &source_taken)
+            } else {
+                (&peer_output, peer, &peer_taken)
+            };
+            let guards = vec![guard(source, 0, Some(seen))];
+            let case = format!(
+                "to the source {on_source}, at the source {pictured_on_source}, blocking {blocking}"
+            );
+            let write = async |input: &mut mpsc::Receiver<crate::ports::TerminalInput>| {
+                let writing = world
+                    .agents
+                    .write_input(target, "ho ".into(), None, guards.clone());
+                tokio::pin!(writing);
+                let message = tokio::select! {
+                    biased;
+                    result = &mut writing => panic!("returned before handoff: {result:?}"),
+                    message = input.recv() => message.unwrap(),
+                };
+                let sent = decide(message, blocking);
+                let result = writing
+                    .await
+                    .unwrap()
+                    .map_err(|refused| refused.skip.refusal);
+                (result, sent)
+            };
+            // Two came, the first cut off by the second.
+            taken.fetch_add(2, Ordering::SeqCst);
+            assert_eq!(
+                write(input).await,
+                (Err(Refusal::PromptMoved), false),
+                "{case}"
+            );
+            shows
+                .send(TerminalEvent::Repaint(Repaint::Start { fresh: true }))
+                .await
+                .unwrap();
+            let screen = if pictured_on_source {
+                &b"$ ec"[..]
+            } else {
+                b""
+            };
+            start_painting(&world, shown_on, shows, screen).await;
+            assert_eq!(
+                write(input).await,
+                (Err(Refusal::PromptMoved), false),
+                "{case}"
+            );
+            end_painting(&world, shown_on, shows, true).await;
+            assert_eq!(write(input).await, (Ok(()), true), "{case}: after its end");
+        }
+    }
+}
+
+/// Two panes are painted at once: until both pictures end, a write decided at
+/// one of them for the other is refused.
+#[tokio::test]
+async fn a_write_waits_for_the_end_of_every_picture_of_its_panes() {
+    let world = world();
+    let (source, output, _source_input) = gate_stream_with_input(&world, false);
+    let (peer, peer_output, mut peer_input) = gate_stream_with_input(&world, false);
+    output
+        .send(TerminalEvent::Output(b"$ ec".to_vec()))
+        .await
+        .unwrap();
+    shown(&world, source, b"$ ec").await;
+    let seen = world.sessions.received(source).unwrap();
+    let guards = vec![guard(source, 0, Some(seen))];
+    start_painting(&world, source, &output, b"$ ec").await;
+    start_painting(&world, peer, &peer_output, b"$ ").await;
+    for ((id, output), ended) in [((source, &output), false), ((peer, &peer_output), true)] {
+        let writing = world
+            .agents
+            .write_input(peer, "ho ".into(), None, guards.clone());
+        tokio::pin!(writing);
+        let message = tokio::select! {
+            biased;
+            result = &mut writing => panic!("returned before handoff: {result:?}"),
+            message = peer_input.recv() => message.unwrap(),
+        };
+        end_painting(&world, id, output, true).await;
+        let sent = decide(message, false);
+        let result = writing
+            .await
+            .unwrap()
+            .map_err(|refused| refused.skip.refusal);
+        if ended {
+            assert_eq!((result, sent), (Ok(()), true), "both ended");
+        } else {
+            assert_eq!(
+                (result, sent),
+                (Err(Refusal::PromptMoved), false),
+                "one ended"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn output_that_asks_for_no_secret_lets_the_write_out() {
     assert_eq!(

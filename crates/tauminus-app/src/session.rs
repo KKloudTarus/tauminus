@@ -220,6 +220,18 @@ struct SessionEntry {
     terminator: Weak<dyn Terminator>,
 }
 
+impl SessionEntry {
+    /// Whether a holder's picture has come and its end is not painted on
+    /// `screen`, this session's, yet: on its way to the pump or being painted.
+    fn picture_pending(&self, screen: &screen::ScreenHistory) -> bool {
+        screen.painting()
+            || self
+                .terminator
+                .upgrade()
+                .is_some_and(|terminator| terminator.pictures() > screen.pictures())
+    }
+}
+
 /// A managed desktop send may wait for the agent gate after it reserves space.
 pub(crate) struct DesktopInputPermit {
     permit: mpsc::OwnedPermit<TerminalInput>,
@@ -1223,6 +1235,15 @@ impl SessionManager {
         Ok(recent.moved_on(control.received.load(Ordering::Relaxed), seen))
     }
 
+    /// Whether a holder's picture of the session came and is not painted to
+    /// its end yet: the line the output ends on is not the one it shows.
+    pub fn picture_pending(&self, id: SessionId) -> Result<bool, SessionError> {
+        let sessions = lock(&self.sessions);
+        let entry = sessions.get(&id).ok_or(SessionError::NotFound(id))?;
+        let screen = lock(&entry.control.screen);
+        Ok(entry.picture_pending(&screen))
+    }
+
     /// Hold every participating pane's output at one point through the
     /// nonblocking first write. A source prompt can reach the pump before
     /// the renderer tells us its input epoch changed.
@@ -1246,7 +1267,15 @@ impl SessionManager {
         for (id, seen) in panes {
             let entry = sessions.get(&id).ok_or(Refusal::Retargeted)?;
             // Before the ring's lock, which the pump takes first.
-            let size = lock(&entry.control.screen).size();
+            let (size, painted) = {
+                let screen = lock(&entry.control.screen);
+                (screen.size(), entry.picture_pending(&screen))
+            };
+            // Its last line is the one before the picture until the picture
+            // ends, and the line it shows is recorded with that end.
+            if painted {
+                return Err(Refusal::PromptMoved);
+            }
             let recent = lock(&entry.control.recent);
             if recent.transferring {
                 return Err(Refusal::Transferring);
@@ -2173,10 +2202,16 @@ impl Pump {
                 }
                 self.drop_gone_view();
                 let watched = self.view.is_some();
-                let snapshot = lock(&self.control.screen).end_repaint(same, watched);
-                if !same {
-                    self.pictured();
-                }
+                let snapshot = {
+                    let mut screen = lock(&self.control.screen);
+                    let snapshot = screen.end_repaint(same, watched);
+                    // Under the same lock: a write that finds the picture
+                    // over finds the line it shows.
+                    if !same {
+                        self.pictured(&mut screen);
+                    }
+                    snapshot
+                };
                 if unpainted {
                     self.show_agent_the_screen();
                     self.report_pending();
@@ -2248,8 +2283,8 @@ impl Pump {
 
     /// A picture showed a screen the output did not draw: what was decided on
     /// the line before it holds no more, and its cursor's row is the line.
-    fn pictured(&self) {
-        let line = lock(&self.control.screen).cursor_line();
+    fn pictured(&self, screen: &mut screen::ScreenHistory) {
+        let line = screen.cursor_line();
         let mut recent = lock(&self.control.recent);
         let at = self.control.received.load(Ordering::Relaxed);
         recent.pictured = Some((at, line.into_bytes()));
