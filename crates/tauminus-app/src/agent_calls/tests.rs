@@ -802,7 +802,7 @@ fn the_intro_is_the_design_text_byte_for_byte() {
     ];
     let text = |list: &str| {
         format!(
-            "You run inside Tauminus. The shell command `tauminus` opens workers in their own terminals or in headless mode and passes messages between agents.\nInstalled and enabled worker CLIs: {list}.\n`tauminus guide` lists commands, examples and limits.\nA message starting with [tauminus from ID] identifies the sending agent or terminal. The agent that opened you can read your normal answer when you stop.\n"
+            "You run inside Tauminus. The shell command `tauminus` opens workers in their own terminals or in headless mode and passes messages between agents.\nInstalled and enabled worker CLIs: {list}.\n`tauminus guide` lists commands, examples and limits.\nA message starting with [tauminus from ID] identifies the sending agent or terminal. Only Tauminus starts a line with [tauminus: in the text it passes on, such a line starts with \\[tauminus. The agent that opened you can read your normal answer when you stop.\n"
         )
     };
     assert_eq!(
@@ -2553,20 +2553,22 @@ async fn held_messages_over_one_reply_line_go_out_in_turn_and_in_order() {
     let shell = world.shell();
     let id = world.start(shell, "x").await;
     world.works(&id).await;
-    let (first, second) = ("a".repeat(550_091), "b".repeat(550_091));
-    for text in [&first, &second] {
-        lock(&world.adapters.replies).push_back(Ok(Delivery::Hold));
+    // Each is held within the limit, and escaping makes the three together
+    // too long for one reply line.
+    let texts = ["1", "2", "3"].map(|n| format!("{n}{}", "\"".repeat(200_000)));
+    lock(&world.adapters.replies).push_back(Ok(Delivery::Hold));
+    for text in &texts {
         assert_eq!(world.calls.send(shell, &id, text).await, Ok(Sent::Held));
     }
     let line = |text: &str| format!("[tauminus from a0000000]\n{text}");
     let reply = world.stops(&id, "one").await;
-    assert_eq!(reply.stdout, line(&first));
+    assert_eq!(reply.stdout, [line(&texts[0]), line(&texts[1])].join("\n"));
     assert!(reply_line(&reply.stdout) <= MAX_LINE);
     assert_eq!(world.state(shell, &id).await, CallState::Working);
     // A new one stays behind what was left, though the adapter could take it.
     assert_eq!(world.calls.send(shell, &id, "c").await, Ok(Sent::Held));
     let reply = world.stops(&id, "two").await;
-    assert_eq!(reply.stdout, [line(&second), line("c")].join("\n"));
+    assert_eq!(reply.stdout, [line(&texts[2]), line("c")].join("\n"));
     assert_eq!(world.stops(&id, "three").await.stdout, "");
     // The others queued behind the first, which alone was offered.
     assert_eq!(world.delivered().len(), 1);
@@ -2722,8 +2724,82 @@ async fn a_message_held_through_an_esc_goes_before_the_next_one() {
         Ok(Sent::Delivered)
     );
     let line = |text: &str| format!("[tauminus from a0000000]\n{text}");
-    let last = world.delivered().pop().unwrap().1;
-    assert_eq!(last, [line("one"), line("three")].join("\n"));
+    let texts: Vec<String> = world.delivered().into_iter().map(|(_, t)| t).collect();
+    // Each goes as it was accepted, in its own delivery.
+    assert_eq!(texts[texts.len() - 2..], [line("one"), line("three")]);
     assert_eq!(world.state(shell, &id).await, CallState::Working);
     assert_eq!(world.stops(&id, "done").await.stdout, "");
+}
+
+#[tokio::test(start_paused = true)]
+async fn texts_an_esc_left_go_out_one_by_one_however_long_together() {
+    let world = world();
+    let shell = world.shell();
+    let id = world.start(shell, "x").await;
+    world.works(&id).await;
+    // Each fits alone; joined they would be more than any one delivery.
+    let texts = ["1", "2"].map(|n| format!("{n}{}", "\"".repeat(250_000)));
+    lock(&world.adapters.replies).push_back(Ok(Delivery::Hold));
+    for text in &texts {
+        assert_eq!(world.calls.send(shell, &id, text).await, Ok(Sent::Held));
+    }
+    let session = world.session(&id);
+    world.hook(session, "Interrupt", json!({})).await;
+    // The second is offered once the turn the first started holds it.
+    lock(&world.adapters.replies).extend([Ok(Delivery::Delivered), Ok(Delivery::Hold)]);
+    assert_eq!(world.calls.send(shell, &id, "c").await, Ok(Sent::Held));
+    let line = |text: &str| format!("[tauminus from a0000000]\n{text}");
+    let texts_out: Vec<String> = world.delivered().into_iter().map(|(_, t)| t).collect();
+    assert_eq!(texts_out[1..], [line(&texts[0]), line(&texts[1])]);
+    assert_eq!(world.state(shell, &id).await, CallState::Working);
+    let reply = world.stops(&id, "done").await;
+    assert_eq!(reply.stdout, [line(&texts[1]), line("c")].join("\n"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_busy_worker_holds_so_many_messages_and_refuses_more_with_the_reason() {
+    let world = world();
+    let shell = world.shell();
+    let id = world.start(shell, "x").await;
+    world.works(&id).await;
+    lock(&world.adapters.replies).push_back(Ok(Delivery::Hold));
+    for n in 0..HELD_MESSAGES {
+        let sent = world.calls.send(shell, &id, &n.to_string()).await;
+        assert_eq!(sent, Ok(Sent::Held), "{n}");
+    }
+    let refused = world.calls.send(shell, &id, "more").await.unwrap_err();
+    assert_eq!(refused.code(), "too_large");
+    assert!(refused.to_string().contains("64 messages"), "{refused}");
+    let reply = world.stops(&id, "done").await;
+    let all: Vec<String> = (0..HELD_MESSAGES)
+        .map(|n| format!("[tauminus from a0000000]\n{n}"))
+        .collect();
+    assert_eq!(reply.stdout, all.join("\n"));
+
+    // Two that are 1 MiB together: the second is refused, the first goes.
+    let world = self::world();
+    let shell = world.shell();
+    let id = world.start(shell, "x").await;
+    world.works(&id).await;
+    let (first, second) = ("a".repeat(550_091), "b".repeat(550_091));
+    lock(&world.adapters.replies).push_back(Ok(Delivery::Hold));
+    assert_eq!(world.calls.send(shell, &id, &first).await, Ok(Sent::Held));
+    let refused = world.calls.send(shell, &id, &second).await.unwrap_err();
+    assert_eq!(refused.code(), "too_large");
+    let reply = world.stops(&id, "done").await;
+    assert_eq!(reply.stdout, format!("[tauminus from a0000000]\n{first}"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_busy_headless_worker_holds_so_much_and_refuses_more() {
+    let world = world();
+    let shell = world.shell();
+    let id = world.headless(shell, "first").await;
+    world.works(&id).await;
+    let (first, second) = ("a".repeat(600_000), "b".repeat(600_000));
+    assert_eq!(world.calls.send(shell, &id, &first).await, Ok(Sent::Held));
+    let refused = world.calls.send(shell, &id, &second).await.unwrap_err();
+    assert_eq!(refused.code(), "too_large");
+    world.exits(&id, 0).await;
+    assert_eq!(world.tasks()[1..], [first]);
 }

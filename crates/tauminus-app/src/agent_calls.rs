@@ -71,6 +71,10 @@ const REPLY_FIELDS: usize = 18;
 /// The room left for what an adapter prints around the held messages.
 const ADAPTER_ROOM: usize = 4 * 1024;
 
+/// The most messages a busy worker holds for the end of its turn: as many as
+/// a terminal's input queue (`tauminus-pty`) takes.
+const HELD_MESSAGES: usize = 64;
+
 /// Reported when a headless worker has no conversation reference to resume.
 const NO_CONVERSATION: &str = "This CLI cannot go on with its conversation.";
 
@@ -194,6 +198,10 @@ pub enum CallError {
     CannotReceive(String),
     #[error("This message is too long to hold until the turn ends.")]
     TooLarge,
+    #[error(
+        "This agent already holds {HELD_MESSAGES} messages or 1 MiB until its turn ends. Send again once it stops."
+    )]
+    HeldFull,
     #[error("This agent is not running.")]
     NotRunning,
     #[error("{0}")]
@@ -216,7 +224,7 @@ impl CallError {
             Self::Limit(TreeLimit::Children { .. }) => "children",
             Self::NoAnswer => "no_answer",
             Self::CannotReceive(_) => "cannot_receive",
-            Self::TooLarge => "too_large",
+            Self::TooLarge | Self::HeldFull => "too_large",
             Self::NotRunning => "not_running",
             Self::Invalid(_) => "invalid",
             Self::Failed(_) => "failed",
@@ -1375,8 +1383,7 @@ impl AgentCalls {
             if !entry.node.headless {
                 Some((Arc::clone(&entry.adapter), Arc::clone(&entry.order)))
             } else if !between_runs(entry) {
-                entry.node.held.push(text);
-                return Ok(Sent::Held);
+                return queue(entry, text);
             } else if entry.node.conversation.is_none() {
                 return Err(CallError::CannotReceive(NO_CONVERSATION.into()));
             } else {
@@ -1409,28 +1416,33 @@ impl AgentCalls {
                 let earlier = std::mem::take(&mut entry.node.held);
                 (entry.turns, entry.stop_hooks, earlier)
             };
-            let all: Vec<&str> = earlier.iter().map(String::as_str).collect();
-            let all = [&all[..], &[text.as_str()]].concat().join("\n");
-            let delivery = adapter.deliver(&all).await;
+            // Each as it was accepted: together they can be more than one
+            // delivery carries.
+            let (mut sent, mut delivery) = (0, Ok(Delivery::Delivered));
+            for one in earlier.iter().chain([&text]) {
+                delivery = adapter.deliver(one).await;
+                if !matches!(delivery, Ok(Delivery::Delivered)) {
+                    break;
+                }
+                sent += 1;
+            }
             let mut book = self.lock();
-            if !matches!(delivery, Ok(Delivery::Delivered))
-                && let Some(entry) = book.find_mut(token)
-            {
-                entry.node.held.splice(..0, earlier);
+            let Some(entry) = book.find_mut(token) else {
+                return Err(CallError::NotRunning);
+            };
+            let same_turn = entry.turns == turns;
+            // What did not go keeps its place, before anything newer.
+            entry.node.held.splice(..0, earlier.into_iter().skip(sent));
+            if sent > 0 && same_turn && entry.node.state == CallState::Idle {
+                let session = entry.node.session;
+                drop(self.apply(&mut book, session, AgentEvent::Working));
             }
             let delivery = delivery.map_err(CallError::CannotReceive)?;
             let Some(entry) = book.find_mut(token) else {
                 return Err(CallError::NotRunning);
             };
-            let same_turn = entry.turns == turns;
             match delivery {
-                Delivery::Delivered => {
-                    if same_turn && entry.node.state == CallState::Idle {
-                        let session = entry.node.session;
-                        drop(self.apply(&mut book, session, AgentEvent::Working));
-                    }
-                    return Ok(Sent::Delivered);
-                }
+                Delivery::Delivered => return Ok(Sent::Delivered),
                 Delivery::Hold if entry.ended() => return Err(CallError::NotRunning),
                 Delivery::Hold if same_turn && entry.stop_hooks == stop_hooks => {
                     return hold(entry, text);
@@ -1752,6 +1764,18 @@ fn hold(entry: &mut Entry, text: String) -> Result<Sent, CallError> {
     let printed = serde_json::to_string(&text).map_or(usize::MAX, |json| json_len(&json));
     if printed.saturating_add(ADAPTER_ROOM) > MAX_LINE {
         return Err(CallError::TooLarge);
+    }
+    queue(entry, text)
+}
+
+/// Queues `text` for the end of the turn, unless the worker holds as many
+/// messages, or as much as one request carries, already.
+fn queue(entry: &mut Entry, text: String) -> Result<Sent, CallError> {
+    let held = &entry.node.held;
+    // Joined by LFs, as a headless run takes them.
+    let bytes: usize = held.iter().chain([&text]).map(|one| one.len() + 1).sum();
+    if held.len() >= HELD_MESSAGES || bytes > MAX_LINE + 1 {
+        return Err(CallError::HeldFull);
     }
     entry.node.held.push(text);
     Ok(Sent::Held)
