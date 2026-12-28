@@ -24,8 +24,7 @@ and this project adheres to
 - An agent CLI typed into a local terminal on macOS now gets a row in the agent
   list, as on Windows and Linux, and it goes when the CLI ends. One that first
   asks for a sign-in or a setup has no row until it is past that, at most the
-  mark on its tab. Pi, Oh My Pi from npm and Hermes from Homebrew lose the mark
-  their tab had by name
+  mark on its tab. Pi and Oh My Pi from npm lose the mark their tab had by name
   ([#1052](https://github.com/KKloudTarus/tauminus/issues/1052),
   [#1175](https://github.com/KKloudTarus/tauminus/issues/1175)).
 

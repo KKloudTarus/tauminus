@@ -800,6 +800,8 @@ static CATALOG: [Profile; 18] = [
     // `%LOCALAPPDATA%\hermes\bin\hermes.exe`, in Hermes's own folder (seen
     // installing 1.0.8 on Windows 11, 2026-12-23).
     // The npm package `hermes-agent` is someone else's wrapper, not listed.
+    // Homebrew formula `hermes-agent`, from the same repository with a
+    // version of its own (0.22.4 beside 1.1.1, 2026-12-28).
     detected(
         AgentProduct::HermesAgent,
         "hermes",
@@ -809,7 +811,10 @@ static CATALOG: [Profile; 18] = [
             python("bin/hermes"),
             native("AppData/Local/hermes/bin/hermes.exe"),
         ]),
-        &[vendor(Fact::Known(Channel::SelfUpdate))],
+        &[
+            vendor(Fact::Known(Channel::SelfUpdate)),
+            formula("hermes-agent"),
+        ],
         ALL_THREE,
         badge("hermes"),
     ),
@@ -1065,7 +1070,8 @@ static CATALOG: [Profile; 18] = [
     ),
     // https://aider.chat/docs/install.html: PyPI `aider-chat` through
     // aider-install, uv, pipx or pip, and install scripts for macOS, Linux
-    // and Windows; `aider --upgrade` reinstalls from PyPI.
+    // and Windows; `aider --upgrade` reinstalls from PyPI. Homebrew formula
+    // `aider`.
     detected(
         AgentProduct::Aider,
         "aider",
@@ -1084,6 +1090,7 @@ static CATALOG: [Profile; 18] = [
                 channel: Fact::Known(Channel::PyPi),
             },
             vendor(Fact::Known(Channel::PyPi)),
+            formula("aider"),
         ],
         ALL_THREE,
         NO_KEYS,

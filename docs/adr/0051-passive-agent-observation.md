@@ -559,7 +559,11 @@ macOS runs the Linux rules (`foreground/group.rs`) over its own calls
 A program in a Homebrew keg or cask is its product when the catalog names
 that formula or cask, the prefix is one Homebrew uses and the file is the
 product's command (`agent_inventory::homebrew_program`): the inventory's
-rule, read for a running program on macOS and Linux alike.
+rule, read for a running program on macOS and Linux alike. It holds for a
+script of that name that Python runs too, as the `aider` and `hermes-agent`
+formulas have in their kegs. The command of the `cursor-cli` cask is a shell
+script that execs the Node beside it, so Cursor CLI is told by the script that
+Node runs, at its own path in the cask (`agent_inventory::homebrew_file`).
 
 Installed another way than with Homebrew, the same products are found on macOS as
 on Linux (#1175). Oh My Pi, Goose and Kiro CLI are told by a file they keep open
@@ -572,9 +576,8 @@ release's `index.js` on the Node beside it, and Linux does not tell the program
 of its process.
 
 Not found on macOS: Pi, which retitles itself, and Oh My Pi's npm package, which
-runs under Bun, both as on Linux; and three from Homebrew, which run a script in
-their keg or cask with an interpreter: the `cursor-cli` cask and the `aider` and
-`hermes-agent` formulas. None of the three was measured.
+runs under Bun, both as on Linux. The `aider` and `hermes-agent` formulas and the
+`cursor-cli` cask were measured on macOS alone, not with Homebrew on Linux.
 
 A one-shot command counts behind options too (#1154): the options a slot
 lists as taking a value are skipped with it, and one not listed is read with

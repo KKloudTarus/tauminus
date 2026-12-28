@@ -657,6 +657,15 @@ fn a_program_in_its_own_keg_or_cask_is_its_product() {
             "/home/linuxbrew/.linuxbrew/Cellar/opencode/1.19.6/bin/opencode",
             AgentProduct::OpenCode,
         ),
+        // A console script, and the shell script before one (#1175).
+        (
+            "/opt/homebrew/Cellar/aider/0.86.2_2/libexec/bin/aider",
+            AgentProduct::Aider,
+        ),
+        (
+            "/opt/homebrew/Cellar/hermes-agent/0.22.4_1/bin/hermes",
+            AgentProduct::HermesAgent,
+        ),
     ] {
         assert_eq!(homebrew_program(path), Some(product), "{path}");
     }
@@ -670,9 +679,78 @@ fn a_program_in_its_own_keg_or_cask_is_its_product() {
         "/opt/homebrew/Caskroom/claude-code@other/2.1.358/claude",
         // Another formula's keg, whatever lies inside it.
         "/opt/homebrew/Cellar/other/1.0/x/uv/tools/aider-chat/bin/aider",
+        "/opt/homebrew/Cellar/aider/0.86.2_2/libexec/bin/litellm",
+        "/opt/homebrew/Cellar/hermes-agent/0.22.4_1/libexec/bin/hermes-acp",
         "",
     ] {
         assert_eq!(homebrew_program(path), None, "{path}");
+    }
+}
+
+/// One file of a product's own keg or cask, by its whole path below the
+/// version folder.
+#[test]
+fn a_file_of_a_keg_or_cask_is_named_from_its_version_folder() {
+    let script = "dist-package/index.js";
+    let is = |product, path: &str| homebrew_file(product, path, script);
+    let cursor = AgentProduct::CursorCli;
+    let cask = "Caskroom/cursor-cli/2026.12.23-045d656";
+    for prefix in ["/opt/homebrew", "/usr/local"] {
+        assert!(is(cursor, &format!("{prefix}/{cask}/{script}")), "{prefix}");
+    }
+    for path in [
+        format!("/opt/homebrew/{cask}/index.js"),
+        format!("/opt/homebrew/{cask}/x/{script}"),
+        format!("/opt/homebrew/{cask}"),
+        format!("/Users/me/{cask}/{script}"),
+        format!("/opt/homebrew/Caskroom/other/1.0/{script}"),
+        format!("/opt/homebrew/Cellar/cursor-cli/1.0/{script}"),
+    ] {
+        assert!(!is(cursor, &path), "{path}");
+    }
+    assert!(!is(
+        AgentProduct::Aider,
+        &format!("/opt/homebrew/{cask}/{script}")
+    ));
+    // A formula of a tap goes by its last component.
+    assert!(homebrew_file(
+        AgentProduct::OhMyPi,
+        "/opt/homebrew/Cellar/omp/3.1.0/bin/omp",
+        "bin/omp"
+    ));
+}
+
+/// The `aider` formula links its command to a Python console script, whose name
+/// alone would prove nothing; its keg does. A keg's revision (`_2`) is no
+/// release of the product, so the version stays unknown (#1175).
+#[test]
+fn a_formula_of_a_python_product_names_it_by_its_keg() {
+    let aider = link(
+        "aider",
+        "/opt/homebrew/bin/aider",
+        "/opt/homebrew/Cellar/aider/0.86.2_2/libexec/bin/aider",
+        EntryKind::Python,
+    );
+    let hermes = link(
+        "hermes",
+        "/opt/homebrew/bin/hermes",
+        "/opt/homebrew/Cellar/hermes-agent/0.22.4_1/bin/hermes",
+        EntryKind::Native,
+    );
+    for (found, product, formula) in [
+        (aider, AgentProduct::Aider, "aider"),
+        (hermes, AgentProduct::HermesAgent, "hermes-agent"),
+    ] {
+        let installs = resolve(&[found], &[], OsFamily::Posix);
+        assert_eq!(
+            installs[0].identity,
+            confirmed(product, Evidence::InstallPath)
+        );
+        assert_eq!(
+            installs[0].source,
+            Fact::Known(InstallSource::HomebrewFormula(formula))
+        );
+        assert_eq!(installs[0].version, None);
     }
 }
 

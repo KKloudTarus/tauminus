@@ -1130,6 +1130,122 @@ fn cursors_own_node_running_its_release_is_its_product() {
     assert_eq!(read(&probe, &lease), ForegroundRead::OtherProcess);
 }
 
+/// Homebrew's cask starts Cursor CLI the same way, from a folder of its own.
+/// The same script elsewhere, another script there and another cask's are
+/// other processes (#1175).
+#[test]
+fn cursors_cask_running_its_script_on_node_is_its_product() {
+    let fake = Fake::new();
+    let (probe, lease) = probe(&fake);
+    let cask = "/opt/homebrew/Caskroom/cursor-cli/2026.12.23-045d656/dist-package";
+    let node = format!("{cask}/node");
+    let run = |script: &str, after: &str| {
+        fake.links
+            .lock()
+            .unwrap()
+            .insert(script.to_owned(), script.to_owned());
+        let line = format!(
+            "/opt/homebrew/bin/cursor-agent --disable-sigusr1 --use-system-ca {script}{after}"
+        );
+        fake.job(300, SHELL, 300, &node, &line);
+        fake.front(300);
+        read(&probe, &lease)
+    };
+    let own = format!("{cask}/index.js");
+    assert_eq!(run(&own, ""), candidate("cursor", 300));
+    assert_eq!(run(&own, " --resume x"), candidate("cursor", 300));
+    for after in [" --help", " --version", " login", " worker-server"] {
+        assert_eq!(run(&own, after), one_shot("cursor", 300), "{after}");
+    }
+    for script in [
+        format!("{cask}/1326.index.js"),
+        format!("{cask}/lib/index.js"),
+        "/opt/homebrew/Caskroom/other/1.0/dist-package/index.js".to_owned(),
+        "/opt/homebrew/Cellar/cursor-cli/1.0/dist-package/index.js".to_owned(),
+        "/Users/me/Caskroom/cursor-cli/1.0/dist-package/index.js".to_owned(),
+        "/Users/me/dist-package/index.js".to_owned(),
+    ] {
+        assert_eq!(run(&script, ""), ForegroundRead::OtherProcess, "{script}");
+    }
+    // Node with options alone has no script.
+    fake.job(300, SHELL, 300, &node, "node --use-system-ca");
+    assert_eq!(read(&probe, &lease), ForegroundRead::OtherProcess);
+}
+
+/// The `aider` and `hermes-agent` formulas run a console script in their keg
+/// with the Python of another one (#1175). The keg holds the scripts of the
+/// packages they need too, and `hermes-acp`, which is no session.
+#[test]
+fn python_running_a_kegs_own_command_is_its_product() {
+    const PYTHON: &str = "/opt/homebrew/Cellar/python@3.14/3.14.11/Frameworks/Python.framework/Versions/3.14/Resources/Python.app/Contents/MacOS/Python";
+    let fake = Fake::new();
+    let (probe, lease) = probe(&fake);
+    let run = |python: &str, script: &str, real: &str, after: &str| {
+        fake.links
+            .lock()
+            .unwrap()
+            .insert(script.to_owned(), real.to_owned());
+        fake.job(300, SHELL, 300, python, &format!("python {script}{after}"));
+        fake.front(300);
+        read(&probe, &lease)
+    };
+    let aider = "/opt/homebrew/Cellar/aider/0.86.2_2/libexec/bin";
+    let hermes = "/opt/homebrew/Cellar/hermes-agent/0.22.4_1/libexec/bin";
+    let linux = "/home/linuxbrew/.linuxbrew/Cellar/aider/0.86.2_2/libexec/bin";
+    for (python, script, real, id, one) in [
+        // Typed: the kernel gives Python the link in Homebrew's `bin`.
+        (
+            PYTHON,
+            "/opt/homebrew/bin/aider",
+            format!("{aider}/aider"),
+            "aider",
+            " --message hello",
+        ),
+        // Its `bin/hermes` is a shell script that runs this one.
+        (
+            PYTHON,
+            "/opt/homebrew/Cellar/hermes-agent/0.22.4_1/libexec/bin/hermes",
+            format!("{hermes}/hermes"),
+            "hermes",
+            " gateway",
+        ),
+        (
+            "/home/linuxbrew/.linuxbrew/Cellar/python@3.12/3.12.16/bin/python3.12",
+            "/home/linuxbrew/.linuxbrew/bin/aider",
+            format!("{linux}/aider"),
+            "aider",
+            " --version",
+        ),
+    ] {
+        assert_eq!(run(python, script, &real, ""), candidate(id, 300), "{real}");
+        assert_eq!(
+            run(python, script, &real, one),
+            one_shot(id, 300),
+            "{real}{one}"
+        );
+    }
+    for other in [
+        format!("{aider}/litellm"),
+        format!("{aider}/hermes"),
+        format!("{hermes}/hermes-acp"),
+        format!("{hermes}/hermes-agent"),
+        "/opt/homebrew/Cellar/other/1.0/libexec/bin/aider".to_owned(),
+        "/Users/me/Cellar/aider/0.86.2_2/libexec/bin/aider".to_owned(),
+    ] {
+        assert_eq!(
+            run(PYTHON, &other, &other, ""),
+            ForegroundRead::OtherProcess,
+            "{other}"
+        );
+    }
+    // Another program given the script, as an editor has.
+    let script = format!("{aider}/aider");
+    assert_eq!(
+        run("/usr/bin/vim", &script, &script, ""),
+        ForegroundRead::OtherProcess
+    );
+}
+
 /// Aider runs as the system's Python with its tool environment's script,
 /// typed through a link in `~/.local/bin` (#1130). Homebrew's Python on macOS
 /// runs on as the app inside its framework (#1175).
