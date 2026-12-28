@@ -474,13 +474,13 @@ export const commands = {
 	 */
 	stateNotice: () => typedError<
 /**  The file was set aside and an empty one is in use. */
-{ kind: "setAside"; folder: string; files: string[] } | 
+{ kind: "setAside"; folder: string; files: string[]; generation: string } | 
 /**  The file could not be opened, so this run saves no device state. */
 { kind: "unavailable"; folder: string; reason: string; canStartEmpty: boolean } | 
 /**  The user started empty; the next start opens the new file. */
 { kind: "restartNeeded" } | null, CommandError>(__TAURI_INVOKE("state_notice")),
 	/**  Stops reporting the file that was set aside. The file stays. */
-	stateNoticeDismiss: () => typedError<null, CommandError>(__TAURI_INVOKE("state_notice_dismiss")),
+	stateNoticeDismiss: (generation: string) => typedError<null, CommandError>(__TAURI_INVOKE("state_notice_dismiss", { generation })),
 	/**
 	 *  Sets the unusable file aside and makes an empty one, on the user's
 	 *  choice. The next start opens it: everything built over the store at
@@ -4316,7 +4316,7 @@ export type StartupView = {
 
 export type StateNoticeView = 
 /**  The file was set aside and an empty one is in use. */
-{ kind: "setAside"; folder: string; files: string[] } | 
+{ kind: "setAside"; folder: string; files: string[]; generation: string } | 
 /**  The file could not be opened, so this run saves no device state. */
 { kind: "unavailable"; folder: string; reason: string; canStartEmpty: boolean } | 
 /**  The user started empty; the next start opens the new file. */

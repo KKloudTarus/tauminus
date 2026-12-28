@@ -781,8 +781,16 @@ impl StateStore for MemoryStateStore {
         self.run(|s| Ok(s.notice.clone()))
     }
 
-    fn dismiss_notice(&self) -> BoxFuture<'_, Result<(), StateError>> {
-        self.run(|s| {
+    fn dismiss_notice(&self, generation: String) -> BoxFuture<'_, Result<(), StateError>> {
+        self.run(move |s| {
+            if s.notice
+                .as_ref()
+                .is_some_and(|notice| notice.generation != generation)
+            {
+                return Err(StateError::Unavailable(
+                    "the workspace notice changed; read it again".into(),
+                ));
+            }
             s.notice = None;
             Ok(())
         })
@@ -805,13 +813,17 @@ mod tests {
     #[tokio::test]
     async fn a_pending_notice_stays_until_it_is_dismissed() {
         let notice = QuarantineNotice {
+            generation: "memory-notice-1".into(),
             folder: "/data".into(),
             files: vec!["state.db.broken-20261201T000000Z".into()],
         };
         let store = MemoryStateStore::with_notice(notice.clone());
         assert_eq!(store.pending_notice().await.unwrap(), Some(notice.clone()));
         assert_eq!(store.pending_notice().await.unwrap(), Some(notice));
-        store.dismiss_notice().await.unwrap();
+        store
+            .dismiss_notice("memory-notice-1".into())
+            .await
+            .unwrap();
         assert_eq!(store.pending_notice().await.unwrap(), None);
     }
 }

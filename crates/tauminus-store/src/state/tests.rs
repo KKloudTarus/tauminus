@@ -18,6 +18,64 @@ use super::files::{self, Cause};
 use super::schema;
 use super::{SqliteStateStore, StateOpened};
 
+#[test]
+fn stale_notice_generation_preserves_an_in_place_replacement_after_restart() {
+    let dir = Dir::new("notice-replaced-generation");
+    fs::create_dir_all(&dir.0).unwrap();
+    fs::write(dir.db(), garbage()).unwrap();
+    let first = SqliteStateStore::open_at(&dir.0, NOW).unwrap();
+    let journal = dir.0.join("state.db.quarantine");
+    let first_record = fs::read(&journal).unwrap();
+    drop(first);
+    fs::remove_file(&journal).unwrap();
+    fs::write(dir.db(), b"another damaged workspace").unwrap();
+    let second = SqliteStateStore::open_at(&dir.0, NOW + 100).unwrap();
+    let second_record = fs::read(&journal).unwrap();
+    drop(second);
+    fs::write(&journal, first_record).unwrap();
+    let opened = SqliteStateStore::open_at(&dir.0, NOW + 101).unwrap();
+    let shown = futures_block(opened.store.pending_notice())
+        .unwrap()
+        .unwrap();
+    fs::write(&journal, &second_record).unwrap();
+    assert!(futures_block(opened.store.dismiss_notice(shown.generation)).is_err());
+    assert_eq!(fs::read(&journal).unwrap(), second_record);
+    drop(opened);
+    let reopened = SqliteStateStore::open_at(&dir.0, NOW + 102).unwrap();
+    let unseen = futures_block(reopened.store.pending_notice())
+        .unwrap()
+        .unwrap();
+    assert_eq!(fs::read(&journal).unwrap(), second_record);
+    futures_block(reopened.store.dismiss_notice(unseen.generation)).unwrap();
+    assert!(!journal.exists());
+}
+
+#[test]
+fn a_dismissal_is_bound_to_record_identity_and_phase() {
+    for change_phase in [false, true] {
+        let dir = Dir::new("notice-identity-phase");
+        fs::create_dir_all(&dir.0).unwrap();
+        fs::write(dir.db(), garbage()).unwrap();
+        let opened = SqliteStateStore::open_at(&dir.0, NOW).unwrap();
+        let shown = futures_block(opened.store.pending_notice())
+            .unwrap()
+            .unwrap();
+        let journal = dir.0.join("state.db.quarantine");
+        let bytes = fs::read(&journal).unwrap();
+        let replacement = if change_phase {
+            let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            value["phase"] = serde_json::json!(2);
+            serde_json::to_vec(&value).unwrap()
+        } else {
+            fs::rename(&journal, dir.0.join("record-kept-for-identity")).unwrap();
+            bytes
+        };
+        fs::write(&journal, &replacement).unwrap();
+        assert!(futures_block(opened.store.dismiss_notice(shown.generation)).is_err());
+        assert_eq!(fs::read(journal).unwrap(), replacement);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn an_unlink_failure_after_linking_retains_the_original_recovery_record() {
@@ -539,7 +597,15 @@ fn a_corrupt_file_is_renamed_with_its_sidecars_and_the_notice_is_reported_until_
         futures_block(again.store.pending_notice()).unwrap(),
         Some(notice)
     );
-    futures_block(again.store.dismiss_notice()).unwrap();
+    futures_block(
+        again.store.dismiss_notice(
+            futures_block(again.store.pending_notice())
+                .unwrap()
+                .unwrap()
+                .generation,
+        ),
+    )
+    .unwrap();
     assert!(!dir.0.join("state.db.quarantine").exists());
     drop(again);
     let last = open(&dir);
@@ -991,7 +1057,15 @@ fn a_restart_before_the_notice_is_dismissed_returns_it_with_the_files_untouched(
         );
     }
     let opened = open(&dir);
-    futures_block(opened.store.dismiss_notice()).unwrap();
+    futures_block(
+        opened.store.dismiss_notice(
+            futures_block(opened.store.pending_notice())
+                .unwrap()
+                .unwrap()
+                .generation,
+        ),
+    )
+    .unwrap();
     drop(opened);
     assert!(open(&dir).notice.is_none());
     assert!(
@@ -3298,11 +3372,12 @@ fn a_failed_flush_when_dismissing_is_reported() {
     let dir = Dir::new("flush-dismiss");
     fs::create_dir_all(&dir.0).unwrap();
     write_record(&dir, 3, &[]);
+    let generation = files::pending_notice(&dir.0).unwrap().unwrap().generation;
     fail_flush_number(1);
-    let error = files::done(&dir.0).unwrap_err();
+    let error = files::done(&dir.0, &generation).unwrap_err();
     clear_flush_hook();
     assert!(matches!(error, StateError::Unavailable(_)));
-    files::done(&dir.0).unwrap();
+    files::done(&dir.0, &generation).unwrap();
 }
 
 // Review round four.

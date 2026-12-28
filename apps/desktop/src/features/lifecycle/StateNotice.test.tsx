@@ -15,6 +15,7 @@ import { StateNotice } from "./StateNotice.tsx";
 const FOLDER = "C:\\Users\\me\\AppData\\Roaming\\tauminus";
 const SET_ASIDE: Extract<StateNoticeView, { kind: "setAside" }> = {
   kind: "setAside",
+  generation: "displayed-notice",
   folder: FOLDER,
   files: ["state.db.broken-20261225", "state.db.broken-20261225-wal"],
 };
@@ -189,4 +190,26 @@ it("keeps a pending notice retry open until its result can be shown", async () =
   await expect.element(dialog()).toBeVisible();
   fail(new Error("still not readable"));
   await expect.element(dialog().getByRole("alert")).toHaveTextContent("still not readable");
+});
+
+it("reads a changed notice before allowing its generation to be dismissed", async () => {
+  const newer = { ...SET_ASIDE, generation: "unseen-notice", files: ["state.db.broken-newer"] };
+  const client = fakeStateNotice(newer);
+  vi.spyOn(client, "read").mockResolvedValueOnce(SET_ASIDE);
+  const dismiss = vi.spyOn(client, "dismiss");
+  await render(<StateNotice client={client} onQuit={() => {}} />);
+  await dialog().getByRole("button", { name: "Don't show again" }).click();
+  await expect
+    .element(dialog().getByRole("alert"))
+    .toHaveTextContent("The workspace notice changed");
+  expect(dismiss).toHaveBeenCalledExactlyOnceWith(SET_ASIDE.generation);
+  expect(await client.read()).toEqual(newer);
+  await dialog().getByRole("button", { name: "Read current notice" }).click();
+  await expect
+    .element(dialog().getByRole("list", { name: "Files kept" }))
+    .toHaveTextContent(newer.files.join(""));
+  expect(dismiss).toHaveBeenCalledTimes(1);
+  await dialog().getByRole("button", { name: "Don't show again" }).click();
+  expect(dismiss).toHaveBeenLastCalledWith(newer.generation);
+  await expect.element(dialog()).not.toBeInTheDocument();
 });

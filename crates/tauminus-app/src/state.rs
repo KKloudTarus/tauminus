@@ -226,6 +226,8 @@ pub struct RecentRecord {
 /// names. The notice stays pending, at each window, until it is dismissed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuarantineNotice {
+    /// Opaque identity of the exact record shown, including its contents.
+    pub generation: String,
     pub folder: String,
     pub files: Vec<String>,
 }
@@ -372,7 +374,7 @@ pub trait StateStore: Send + Sync + 'static {
     fn pending_notice(&self) -> BoxFuture<'_, Result<Option<QuarantineNotice>, StateError>>;
     /// Clears the notice and ends the quarantine record. Does nothing when
     /// none is pending.
-    fn dismiss_notice(&self) -> BoxFuture<'_, Result<(), StateError>>;
+    fn dismiss_notice(&self, generation: String) -> BoxFuture<'_, Result<(), StateError>>;
 }
 
 // Checks shared by every implementation, so a fake and an adapter refuse the

@@ -457,7 +457,7 @@ impl Record {
     }
 
     /// The notice the record stands for: the folder and the preserved names.
-    pub(super) fn notice(&self, dir: &Path) -> QuarantineNotice {
+    pub(super) fn notice(&self, dir: &Path, generation: String) -> QuarantineNotice {
         // The record is read back from disk, so only names that exist in the
         // folder are shown; a name with a path in it reduces to its last part.
         let files = self
@@ -468,6 +468,7 @@ impl Record {
             .map(|n| n.to_string_lossy().into_owned())
             .collect();
         QuarantineNotice {
+            generation,
             folder: dir.display().to_string(),
             files,
         }
@@ -479,6 +480,20 @@ impl Record {
 /// # Errors
 /// The record cannot be read or is not one. The store stays closed.
 pub(super) fn read_record(dir: &Path) -> Result<Option<Record>, StateError> {
+    Ok(read_record_generation(dir)?.map(|(record, _)| record))
+}
+
+pub(super) fn pending_notice(dir: &Path) -> Result<Option<QuarantineNotice>, StateError> {
+    Ok(read_record_generation(dir)?
+        .filter(|(record, _)| record.phase == Phase::NoticePending)
+        .map(|(record, generation)| record.notice(dir, generation)))
+}
+
+fn read_record_generation(dir: &Path) -> Result<Option<(Record, String)>, StateError> {
+    use sha2::{Digest as _, Sha256};
+    use std::fmt::Write as _;
+    use std::io::Read as _;
+
     let path = dir.join(RECORD);
     if let Ok(meta) = fs::symlink_metadata(&path)
         && meta.len() > MAX_RECORD_BYTES
@@ -489,7 +504,21 @@ pub(super) fn read_record(dir: &Path) -> Result<Option<Record>, StateError> {
             max: MAX_RECORD_BYTES,
         });
     }
-    let text = match fs::read_to_string(&path) {
+    let identity = match native_identity(&path) {
+        Ok(identity) => identity,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(StateError::Unavailable(format!(
+                "the quarantine record cannot be identified: {error}"
+            )));
+        }
+    };
+    let text = match (|| -> std::io::Result<String> {
+        let file = fs::File::open(&path)?;
+        let mut text = String::new();
+        file.take(MAX_RECORD_BYTES + 1).read_to_string(&mut text)?;
+        Ok(text)
+    })() {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) if e.kind() != std::io::ErrorKind::InvalidData => {
@@ -508,12 +537,34 @@ pub(super) fn read_record(dir: &Path) -> Result<Option<Record>, StateError> {
             )));
         }
     };
-    Record::decode(&text).map(Some).ok_or_else(|| {
-        tracing::warn!(path = %path.display(), "quarantine record does not parse");
-        StateError::Quarantine(format!(
-            "the quarantine record {RECORD} is not readable; starting empty moves it aside"
-        ))
-    })
+    if text.len() as u64 > MAX_RECORD_BYTES {
+        return Err(StateError::TooLarge {
+            file: RECORD.into(),
+            bytes: text.len() as u64,
+            max: MAX_RECORD_BYTES,
+        });
+    }
+    if native_identity(&path).ok().as_ref() != Some(&identity) {
+        return Err(StateError::Unavailable(
+            "the quarantine record changed while it was read".into(),
+        ));
+    }
+    let mut digest = Sha256::new();
+    digest.update(identity.as_bytes());
+    digest.update([0]);
+    digest.update(text.as_bytes());
+    let mut generation = String::with_capacity(64);
+    for byte in digest.finalize() {
+        let _ = write!(generation, "{byte:02x}");
+    }
+    Record::decode(&text)
+        .map(|record| Some((record, generation)))
+        .ok_or_else(|| {
+            tracing::warn!(path = %path.display(), "quarantine record does not parse");
+            StateError::Quarantine(format!(
+                "the quarantine record {RECORD} is not readable; starting empty moves it aside"
+            ))
+        })
 }
 
 /// Keeps a copy of the record that start-empty is about to replace, as
@@ -1026,7 +1077,15 @@ pub(super) fn notice_pending(dir: &Path, mut record: Record) -> Result<Record, S
 /// removal is eventually durable. If the flush fails the error is reported;
 /// after a power loss the record may come back in phase 3, which shows the
 /// notice once more and is dismissed again. Nothing is lost either way.
-pub(super) fn done(dir: &Path) -> Result<(), StateError> {
+pub(super) fn done(dir: &Path, generation: &str) -> Result<(), StateError> {
+    let Some((record, current)) = read_record_generation(dir)? else {
+        return Ok(());
+    };
+    if record.phase != Phase::NoticePending || current != generation {
+        return Err(StateError::Unavailable(
+            "the workspace notice changed; read it again before dismissing it".into(),
+        ));
+    }
     match fs::remove_file(dir.join(RECORD)) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

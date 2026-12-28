@@ -281,7 +281,10 @@ impl SqliteStateStore {
                 _ => return Err(failure.into_error()),
             },
         };
-        let notice = record.as_ref().map(|r| r.notice(dir));
+        let notice = match record {
+            Some(_) => files::pending_notice(dir)?,
+            None => None,
+        };
         Ok(StateOpened {
             store: Self::spawn(dir.to_path_buf(), conn, lock),
             notice,
@@ -2002,15 +2005,11 @@ impl StateStore for SqliteStateStore {
 
     fn pending_notice(&self) -> BoxFuture<'_, Result<Option<QuarantineNotice>, StateError>> {
         let dir = self.dir.clone();
-        self.run(move |_| {
-            Ok(files::read_record(&dir)?
-                .filter(|r| r.phase == Phase::NoticePending)
-                .map(|r| r.notice(&dir)))
-        })
+        self.run(move |_| files::pending_notice(&dir))
     }
 
-    fn dismiss_notice(&self) -> BoxFuture<'_, Result<(), StateError>> {
+    fn dismiss_notice(&self, generation: String) -> BoxFuture<'_, Result<(), StateError>> {
         let dir = self.dir.clone();
-        self.run(move |_| files::done(&dir))
+        self.run(move |_| files::done(&dir, &generation))
     }
 }

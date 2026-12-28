@@ -189,13 +189,66 @@ fn a_damaged_state_file_is_reported_with_its_folder_until_it_is_dismissed() {
     );
     assert_eq!(notice(&app), shown, "reading it does not dismiss it");
 
-    call(&app, "state_notice_dismiss", json!({})).unwrap();
+    call(
+        &app,
+        "state_notice_dismiss",
+        json!({"generation": shown["generation"]}),
+    )
+    .unwrap();
     assert_eq!(notice(&app), Value::Null);
     assert!(
         !config.join("state.db.quarantine").exists(),
         "no later start reports it again"
     );
     assert!(config.join(kept).exists(), "dismissing deletes nothing");
+}
+
+#[test]
+fn dismissing_an_old_notice_preserves_a_different_genuine_notice() {
+    let mut unseen_record = Vec::new();
+    let (app, scratch) = app_with_config("state-notice-replaced-before-dismiss", |config| {
+        seed(config, "state.db", DAMAGED);
+        drop(
+            SqliteStateStore::open_at(config, 1_000_000_000)
+                .unwrap()
+                .store,
+        );
+        let first_record = std::fs::read(config.join("state.db.quarantine")).unwrap();
+        std::fs::remove_file(config.join("state.db.quarantine")).unwrap();
+        seed(config, "state.db", "another damaged workspace");
+        drop(
+            SqliteStateStore::open_at(config, 2_000_000_000)
+                .unwrap()
+                .store,
+        );
+        unseen_record = std::fs::read(config.join("state.db.quarantine")).unwrap();
+        std::fs::write(config.join("state.db.quarantine"), first_record).unwrap();
+    });
+    let config = config_of(&scratch);
+    let displayed = notice(&app);
+    assert_eq!(displayed["kind"], "setAside");
+    // Replacing contents in place also keeps the native file identity.
+    std::fs::write(config.join("state.db.quarantine"), &unseen_record).unwrap();
+    let refused = call(
+        &app,
+        "state_notice_dismiss",
+        json!({"generation": displayed["generation"]}),
+    );
+    assert!(
+        refused.is_err(),
+        "an old click must not dismiss an unseen record"
+    );
+    assert_eq!(
+        std::fs::read(config.join("state.db.quarantine")).unwrap(),
+        unseen_record
+    );
+    // The full desktop mock owns background consumers of StateDb. Actual
+    // close/reopen durability is checked by the real store regression;
+    // this IPC case checks that the new generation can still be displayed.
+    let pending = notice(&app);
+    assert_eq!(pending["kind"], "setAside");
+    assert_ne!(pending["files"], displayed["files"]);
+    assert_ne!(pending["generation"], displayed["generation"]);
 }
 
 #[test]
@@ -223,7 +276,12 @@ fn a_file_that_cannot_be_set_aside_says_why_and_starts_empty_only_when_asked() {
         DAMAGED,
         "nothing moves before the user chooses"
     );
-    let refused = call(&app, "state_notice_dismiss", json!({})).unwrap_err();
+    let refused = call(
+        &app,
+        "state_notice_dismiss",
+        json!({"generation": "no-notice"}),
+    )
+    .unwrap_err();
     assert_eq!(refused["code"], "store_failed");
 
     call(&app, "state_start_empty", json!({})).unwrap();

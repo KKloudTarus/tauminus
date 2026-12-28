@@ -8,8 +8,11 @@ export function fakeStateNotice(notice: StateNoticeView | null = null): StateNot
   let current = notice;
   return {
     read: async () => current,
-    dismiss: async () => {
-      if (current?.kind === "setAside") current = null;
+    dismiss: async (generation) => {
+      if (current?.kind === "setAside") {
+        if (current.generation !== generation) throw new Error("The workspace notice changed");
+        current = null;
+      }
     },
     startEmpty: async () => {
       if (current?.kind === "unavailable" && current.canStartEmpty) {

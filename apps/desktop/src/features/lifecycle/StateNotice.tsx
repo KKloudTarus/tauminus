@@ -100,13 +100,18 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
               Try again
             </Button>
           )}
+          {error && notice?.kind === "setAside" && (
+            <Button busy={busy} onClick={() => void act(async () => {})}>
+              Read current notice
+            </Button>
+          )}
           {notice?.kind === "setAside" && (
             <Button
               ref={primary}
               variant="primary"
               busy={busy}
               data-autofocus
-              onClick={() => void act(() => client.dismiss())}
+              onClick={() => void act(() => client.dismiss(notice.generation))}
             >
               Don't show again
             </Button>

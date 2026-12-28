@@ -59,7 +59,11 @@ fn needs_a_choice(error: &StateError) -> bool {
 )]
 pub(crate) enum StateNoticeView {
     /// The file was set aside and an empty one is in use.
-    SetAside { folder: String, files: Vec<String> },
+    SetAside {
+        folder: String,
+        files: Vec<String>,
+        generation: String,
+    },
     /// The file could not be opened, so this run saves no device state.
     Unavailable {
         folder: String,
@@ -86,6 +90,7 @@ pub(crate) async fn state_notice(
         Ok(store) => {
             let notice = store.pending_notice().await.map_err(store_failed)?;
             return Ok(notice.map(|n| StateNoticeView::SetAside {
+                generation: n.generation,
                 folder: n.folder,
                 files: n.files,
             }));
@@ -105,9 +110,12 @@ pub(crate) async fn state_notice(
 /// Stops reporting the file that was set aside. The file stays.
 #[tauri::command]
 #[specta::specta]
-pub(crate) async fn state_notice_dismiss(db: State<'_, StateDb>) -> Result<(), CommandError> {
+pub(crate) async fn state_notice_dismiss(
+    db: State<'_, StateDb>,
+    generation: String,
+) -> Result<(), CommandError> {
     let store = db.store.as_ref().map_err(store_failed)?;
-    store.dismiss_notice().await.map_err(store_failed)
+    store.dismiss_notice(generation).await.map_err(store_failed)
 }
 
 /// Sets the unusable file aside and makes an empty one, on the user's
