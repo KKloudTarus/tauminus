@@ -51,23 +51,27 @@ export function watchNewerInput(app: Workbench, chosen: () => void): () => void 
   const shownPane = () => app.workspace.activeTab?.focused;
   let before: string | undefined;
   let acted = false;
-  // Set while a key or a click may move the focus, which it does before the
-  // next task. The app also moves it by itself, such as to a prompt.
-  let cause: "key" | "row" | "press" | undefined;
+  // Set while a key or a click may move the focus: at once, or in the next
+  // frame as `focusActivePane` does. The app also moves it by itself, such as
+  // to a prompt.
+  let cause: { readonly by: "key" | "row" | "press" } | undefined;
   const moves = (event: Event) => {
-    if (event instanceof KeyboardEvent) {
-      if (event.key === "Escape" || MODIFIERS.has(event.key)) return;
-      cause = "key";
-    } else {
-      const row = event.target instanceof Element && event.target.closest('[role="treeitem"]');
-      cause = row ? "row" : "press";
-    }
-    setTimeout(() => (cause = undefined));
+    if (event instanceof KeyboardEvent && (event.key === "Escape" || MODIFIERS.has(event.key)))
+      return;
+    const inRow = event.target instanceof Element && event.target.closest('[role="treeitem"]');
+    const own = { by: event.type === "keydown" ? "key" : inRow ? "row" : "press" } as const;
+    cause = own;
+    // The timer runs after all that waits for this frame.
+    requestAnimationFrame(() =>
+      setTimeout(() => {
+        if (cause === own) cause = undefined;
+      }),
+    );
   };
   const focused = ({ target }: FocusEvent) => {
     if (!cause || !(target instanceof Element) || !target.closest(EDITABLE)) return;
     // A press on the window's own parts gives the keyboard back to the terminal.
-    if (cause !== "press" || !target.closest(".xterm")) chosen();
+    if (cause.by !== "press" || !target.closest(".xterm")) chosen();
   };
   const input = (event: Event) => {
     if (choosesElsewhere(event)) chosen();

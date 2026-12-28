@@ -903,7 +903,8 @@ describe("opening an Agents row", () => {
       await expect.poll(row).toBeVisible();
       expect(app.getState().notificationTarget).toEqual(key);
       await userEvent.click(row()!);
-      expect(app.getState().notificationTarget).toBeUndefined();
+      // The terminal gets the keyboard a frame later.
+      await waitFor(() => expect(app.getState().notificationTarget).toBeUndefined());
       await attachBehind(app, answer);
     });
 
@@ -922,6 +923,7 @@ describe("opening an Agents row", () => {
       app.workspace.newTab(HOME_TERMINAL);
       expect(app.getState().notificationTarget).toEqual(key);
       await userEvent.click(document.querySelector("header")!, { position: { x: 2, y: 2 } });
+      await settle();
       expect(app.getState().notificationTarget).toEqual(key);
       app.workspace.newTab(HOME_TERMINAL);
       expect(app.getState().notificationTarget).toBeUndefined();
