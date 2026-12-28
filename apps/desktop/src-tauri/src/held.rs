@@ -575,11 +575,8 @@ struct Installed {
 /// holder runs from the copy for as long as its session lives, which on
 /// Windows keeps the file from being replaced: an update of the app writes
 /// its own helper beside it, and the holders of the release before go on.
-/// The console host in `resources` goes beside it, for the same reason, when
-/// the package has a good one now; it stays pinned in `resources` too while
-/// the app runs. Otherwise the copy goes into another folder of this build,
-/// with no console host beside it whatever an earlier start left, and its
-/// holders run in the one built into Windows. The log says so.
+/// The console host in `resources` goes beside it when the package has a good
+/// one, pinned there while the app runs; otherwise into a folder with none.
 ///
 /// Blocks for as long as it takes to read each file twice. One caller at a
 /// time makes the copy: the one pinned refuses to be replaced.
@@ -605,9 +602,8 @@ fn installed_helper(
             "terminals kept without the app use the console host built into Windows"
         );
     };
-    // The package as it is now decides, and stays so while the app runs: a
-    // copy an earlier start left would outlive a file removed or changed
-    // since. A holder that runs from such a copy keeps it.
+    // The package now decides, not a copy an earlier start left, which can
+    // outlive a file removed or changed since. Holders running from it keep it.
     let shipped = shipped_console_host(resources);
     let build = build_folder(digest, shipped.is_ok())?;
     let own = folder.join(build);
@@ -682,10 +678,9 @@ mod console_host {
     }
 }
 
-/// The folder of this build's copy below the holders' folder: the start of
-/// its digest, or the next part of it for holders that run in the console
-/// host built into Windows, so that no copy of an earlier package lies beside
-/// them. Both are named as [`forget_other_builds`] knows a build's folder.
+/// This build's folder below the holders' folder: the start of its digest, or
+/// the next part of it for holders with no console host beside them. Both are
+/// named as [`forget_other_builds`] knows a build's folder.
 #[cfg(windows)]
 fn build_folder(digest: &str, console_host: bool) -> Option<&str> {
     digest.get(if console_host { 0..16 } else { 16..32 })
@@ -1266,9 +1261,7 @@ mod windows_tests {
     }
 
     /// A package that lost or changed a file since an earlier start gets new
-    /// holders the host built into Windows, also when that start left a good
-    /// copy beside its helper, and the log says so. A holder that runs from
-    /// that copy keeps it.
+    /// holders with no host beside them, also over a good copy that start left.
     #[test]
     fn a_package_broken_since_an_earlier_start_is_not_replaced_by_its_copy() {
         let pinned_name = |end: &str| {

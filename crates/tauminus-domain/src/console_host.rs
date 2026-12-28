@@ -2,11 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The console host Tauminus ships for Windows (#1181): the pins of its files
-//! and the one check of what a caller found for them, for the app's own
-//! terminals and for a holder's (ADR 0053). It opens and reads nothing: each
-//! caller has the pins compiled in, opens the files where it keeps them, reads
-//! at most [`MAX_BYTES`] of each through a handle it holds until the host has
-//! started, and gives here what it found.
+//! and the check of what a caller read, at most [`MAX_BYTES`] of each, through
+//! a handle it holds until the host starts. It opens and reads nothing.
 
 use std::fmt;
 use std::path::{Path, PathBuf};

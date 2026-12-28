@@ -1635,10 +1635,8 @@ mod tests {
         paints.collect()
     }
 
-    /// A picture counts from when it comes, before the session has it, so a
-    /// write is not decided on the screen it replaces. One that a lost link
-    /// cut off ends when the holder goes on where it was: writes do not wait
-    /// for it for ever.
+    /// A picture counts from when it comes, before the session has it. One cut
+    /// off by a lost link ends when the holder goes on where it was.
     #[tokio::test]
     async fn a_picture_counts_as_it_comes_and_one_cut_off_ends_when_the_link_is_back() {
         for (fresh, resume) in [(true, Resume::Fresh), (false, Resume::CatchUp)] {

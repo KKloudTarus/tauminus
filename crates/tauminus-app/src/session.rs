@@ -221,8 +221,7 @@ struct SessionEntry {
 }
 
 impl SessionEntry {
-    /// Whether a holder's picture has come and its end is not painted on
-    /// `screen`, this session's, yet: on its way to the pump or being painted.
+    /// [`SessionManager::picture_pending`], against this session's `screen`.
     fn picture_pending(&self, screen: &screen::ScreenHistory) -> bool {
         screen.painting()
             || self

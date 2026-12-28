@@ -1318,10 +1318,8 @@ async fn end_painting(
     .expect("the picture ended");
 }
 
-/// A completion queued at `$ ec` and let out while a picture of a secret
-/// prompt or of a new prompt is painted on the pane it was decided at or on
-/// the pane it goes to: refused, at both kinds of writer. After the picture's
-/// end it is checked as output is (#1181).
+/// A completion queued at `$ ec`, with a secret or a new prompt pictured on the
+/// pane it goes to or the one it was decided at, at both kinds of writer.
 #[tokio::test]
 async fn a_queued_write_is_refused_while_a_picture_is_painted_and_checked_after_it() {
     let password = b"\x1b[H\x1b[2Jlogin: ops\r\nPassword: ";
@@ -1410,10 +1408,8 @@ impl Terminator for Pictures {
     }
 }
 
-/// The holder's link took a picture, which waits for the session: a write
-/// decided then is refused for the pane it goes to and for the pane it was
-/// decided at, at both kinds of writer. Once the session painted it, the same
-/// prompt again, a write goes out.
+/// At the target, the source and a peer, at both kinds of writer. A picture of
+/// the same prompt lets the write out once it is painted.
 #[tokio::test]
 async fn a_picture_on_its_way_to_the_session_refuses_a_write_until_it_is_painted() {
     use crate::ports::Repaint;
@@ -1494,8 +1490,7 @@ async fn a_picture_on_its_way_to_the_session_refuses_a_write_until_it_is_painted
     }
 }
 
-/// Two panes are painted at once: until both pictures end, a write decided at
-/// one of them for the other is refused.
+/// The source and the target are painted at once.
 #[tokio::test]
 async fn a_write_waits_for_the_end_of_every_picture_of_its_panes() {
     let world = world();

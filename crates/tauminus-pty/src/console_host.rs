@@ -49,11 +49,9 @@ fn checked(
         .inspect_err(|error| warn!(%error, "terminals use the console host built into Windows"))
 }
 
-/// Opens each pinned file, denying writes and deletion, reads at most
-/// [`MAX_BYTES`] of it through that handle and checks what it read. A relative
-/// path or a network share is refused, as are files that do not resolve to
-/// their names in one folder. The path returned is where the library's handle
-/// is, without links.
+/// Opens each pinned file, denying writes and deletion, and checks at most
+/// [`MAX_BYTES`] of it, read through that handle. Refuses a relative path, a
+/// network share, and files that do not resolve to their names in one folder.
 fn hold_pinned(folder: &Path, manifest: &str) -> io::Result<(PathBuf, Vec<File>)> {
     let mut held = Vec::new();
     let mut found = Vec::new();
