@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use specta::Type;
 use tauminus_app::state::StateError;
-use tauminus_store::state::SqliteStateStore;
+use tauminus_store::state::{SqliteStateStore, StateRecoveryChoice};
 use tauri::State;
 use tokio::sync::Mutex;
 
@@ -22,7 +22,7 @@ use crate::settings::StateDb;
 pub(crate) struct StateRecovery {
     folder: PathBuf,
     can_start_empty: bool,
-    refusal: Option<StateError>,
+    choice: Option<StateRecoveryChoice>,
     /// The user started empty in this run. The lock is held while the files
     /// move, so a second click waits and then finds nothing left to do.
     started: Mutex<bool>,
@@ -30,10 +30,19 @@ pub(crate) struct StateRecovery {
 
 impl StateRecovery {
     pub(crate) fn new(folder: &Path, error: Option<&StateError>) -> Self {
+        let choice = error
+            .filter(|error| needs_a_choice(error))
+            .and_then(|error| {
+                SqliteStateStore::recovery_choice(folder, error)
+                    .map_err(|error| {
+                        tracing::warn!(%error, "cannot observe the workspace recovery choice");
+                    })
+                    .ok()
+            });
         Self {
             folder: folder.to_owned(),
-            can_start_empty: error.is_some_and(needs_a_choice),
-            refusal: error.cloned(),
+            can_start_empty: choice.is_some(),
+            choice,
             started: Mutex::new(false),
         }
     }
@@ -138,7 +147,7 @@ pub(crate) async fn state_start_empty(
         return Ok(());
     }
     let folder = recovery.folder.clone();
-    let refusal = recovery.refusal.clone().ok_or_else(|| {
+    let choice = recovery.choice.clone().ok_or_else(|| {
         CommandError::new(
             ErrorCode::NotAllowed,
             "there is no recovery choice to apply",
@@ -149,7 +158,7 @@ pub(crate) async fn state_start_empty(
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
         // Dropped at once: the next start opens the file.
-        SqliteStateStore::start_empty_after(&folder, now, &refusal).map(drop)
+        SqliteStateStore::start_empty_for_choice(&folder, now, &choice).map(drop)
     })
     .await
     .map_err(store_failed)?

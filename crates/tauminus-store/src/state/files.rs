@@ -1131,6 +1131,10 @@ fn wal_digest(dir: &Path) -> Result<Option<String>, StateError> {
 }
 
 fn content_digest(path: &Path) -> std::io::Result<String> {
+    content_digest_bounded(path, MAX_COPY_WAL_BYTES)
+}
+
+fn content_digest_bounded(path: &Path, max: u64) -> std::io::Result<String> {
     use sha2::{Digest as _, Sha256};
     use std::fmt::Write as _;
     use std::io::Read as _;
@@ -1138,7 +1142,7 @@ fn content_digest(path: &Path) -> std::io::Result<String> {
     let mut file = fs::File::open(path)?;
     let before = file.metadata()?;
     let size = before.len();
-    if size > MAX_COPY_WAL_BYTES {
+    if size > max {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
     let mut digest = Sha256::new();
@@ -1165,6 +1169,59 @@ fn content_digest(path: &Path) -> std::io::Result<String> {
         let _ = write!(text, "{byte:02x}");
     }
     Ok(text)
+}
+
+/// Bind a displayed recovery choice to all current source files and the raw
+/// journal, including a malformed journal whose error text may be unchanged.
+pub(super) fn recovery_generation(dir: &Path) -> Result<String, StateError> {
+    use sha2::{Digest as _, Sha256};
+    use std::fmt::Write as _;
+    let mut digest = Sha256::new();
+    for (name, max) in [
+        (DB, MAX_COPY_DB_BYTES),
+        ("state.db-wal", MAX_COPY_WAL_BYTES),
+        ("state.db-shm", MAX_COPY_SHM_BYTES),
+        (RECORD, MAX_RECORD_BYTES),
+    ] {
+        digest.update(name.as_bytes());
+        digest.update([0]);
+        let path = dir.join(name);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                digest.update(b"absent");
+                continue;
+            }
+            Err(error) => {
+                return Err(StateError::Unavailable(format!(
+                    "{name} cannot be observed for recovery: {error}"
+                )));
+            }
+        };
+        let identity = native_identity(&path).map_err(|_| {
+            StateError::Unavailable(format!("{name} cannot be identified for recovery"))
+        })?;
+        digest.update(identity.as_bytes());
+        digest.update(metadata.len().to_le_bytes());
+        let modified = metadata.modified().map_err(|_| {
+            StateError::Unavailable(format!("{name} cannot be observed for recovery"))
+        })?;
+        digest.update(format!("{modified:?}").as_bytes());
+        // Oversized sources remain unread, as in diagnosis. Their identity,
+        // length and modification time still bind the displayed choice.
+        if metadata.len() <= max {
+            let contents = content_digest_bounded(&path, max).map_err(|_| {
+                StateError::Unavailable(format!("{name} changed or could not be read for recovery"))
+            })?;
+            digest.update(contents.as_bytes());
+        }
+        digest.update([0]);
+    }
+    let mut generation = String::with_capacity(64);
+    for byte in digest.finalize() {
+        let _ = write!(generation, "{byte:02x}");
+    }
+    Ok(generation)
 }
 
 fn available_identities(dir: &Path) -> std::collections::BTreeMap<String, String> {

@@ -115,6 +115,13 @@ pub struct StateOpened {
     pub notice: Option<QuarantineNotice>,
 }
 
+/// The exact source set and journal observed for a recovery prompt under lock.
+#[derive(Debug, Clone)]
+pub struct StateRecoveryChoice {
+    refusal: StateError,
+    generation: String,
+}
+
 /// The SQLite state store. Dropping it closes the connection after the
 /// queued jobs have run, then releases the lock.
 #[derive(Debug)]
@@ -150,7 +157,7 @@ impl SqliteStateStore {
     /// # Errors
     /// As [`open`](Self::open).
     pub fn open_at(dir: &Path, now_secs: u64) -> Result<StateOpened, StateError> {
-        Self::open_with(dir, now_secs, false, None)
+        Self::open_with(dir, now_secs, false, None, None)
     }
 
     /// Starts empty on the user's choice after a refusal: quarantines the
@@ -160,7 +167,7 @@ impl SqliteStateStore {
     /// As [`open`](Self::open), or [`StateError::Unavailable`] when the
     /// workspace can be opened again and should be used after a restart.
     pub fn start_empty(dir: &Path, now_secs: u64) -> Result<StateOpened, StateError> {
-        Self::open_with(dir, now_secs, true, None)
+        Self::open_with(dir, now_secs, true, None, None)
     }
 
     /// Starts empty only for the refusal the user was shown. A changed
@@ -175,7 +182,43 @@ impl SqliteStateStore {
         now_secs: u64,
         expected: &StateError,
     ) -> Result<StateOpened, StateError> {
-        Self::open_with(dir, now_secs, true, Some(expected))
+        Self::open_with(dir, now_secs, true, Some(expected), None)
+    }
+
+    /// Observes the files for a recovery prompt while holding the workspace lock.
+    ///
+    /// # Errors
+    /// The refusal changed, the lock is busy, or a source cannot be observed.
+    pub fn recovery_choice(
+        dir: &Path,
+        refusal: &StateError,
+    ) -> Result<StateRecoveryChoice, StateError> {
+        create_dir_private(dir)?;
+        let _lock = lock(dir)?;
+        files::check_regular(dir)?;
+        recheck_choice(dir, refusal)?;
+        Ok(StateRecoveryChoice {
+            refusal: refusal.clone(),
+            generation: files::recovery_generation(dir)?,
+        })
+    }
+
+    /// Applies only the exact recovery choice that was previously observed.
+    ///
+    /// # Errors
+    /// As [`start_empty_after`](Self::start_empty_after), or a changed source set.
+    pub fn start_empty_for_choice(
+        dir: &Path,
+        now_secs: u64,
+        choice: &StateRecoveryChoice,
+    ) -> Result<StateOpened, StateError> {
+        Self::open_with(
+            dir,
+            now_secs,
+            true,
+            Some(&choice.refusal),
+            Some(&choice.generation),
+        )
     }
 
     fn open_with(
@@ -183,10 +226,12 @@ impl SqliteStateStore {
         now_secs: u64,
         reset: bool,
         expected: Option<&StateError>,
+        generation: Option<&str>,
     ) -> Result<StateOpened, StateError> {
         create_dir_private(dir)?;
         let lock = lock(dir)?;
         files::check_regular(dir)?;
+        check_observed_choice(dir, generation, expected)?;
         let (mut record, mut earlier) = prepare_record(dir, now_secs, reset, expected)?;
         if let Some(current) = record
             .as_ref()
@@ -581,6 +626,26 @@ fn needs_quarantine(dir: &Path, reset: bool, record_unusable: bool) -> Result<bo
         Err(StateError::NewerVersion { .. } | StateError::TooLarge { .. }) if reset => Ok(true),
         Err(error) => Err(error),
     }
+}
+
+fn check_observed_choice(
+    dir: &Path,
+    expected: Option<&str>,
+    refusal: Option<&StateError>,
+) -> Result<(), StateError> {
+    if let Some(expected) = expected
+        && files::recovery_generation(dir)? != expected
+    {
+        // Preserve a useful read-only diagnosis, such as a restored healthy
+        // workspace. Even an identical refusal cannot authorize changed files.
+        if let Some(refusal) = refusal {
+            recheck_choice(dir, refusal)?;
+        }
+        return Err(StateError::Unavailable(
+            "the workspace files changed; quit and restart Tauminus to review them before choosing Start empty again".into()
+        ));
+    }
+    Ok(())
 }
 
 /// A pending move cannot establish that the current source is still damaged.

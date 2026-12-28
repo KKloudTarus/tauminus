@@ -28,6 +28,47 @@ fn notice(app: &App<MockRuntime>) -> Value {
 }
 
 #[test]
+fn an_old_start_empty_choice_cannot_archive_a_different_source_with_the_same_error() {
+    let (app, scratch) = app_with_config("state-notice-same-error-new-source", |config| {
+        seed(config, "state.db", &"x".repeat(4096));
+        seed(config, "state.db.quarantine", "malformed recovery journal");
+    });
+    let config = config_of(&scratch);
+    let displayed = notice(&app);
+    assert_eq!(displayed["canStartEmpty"], true, "{displayed}");
+    let journal = std::fs::read(config.join("state.db.quarantine")).unwrap();
+    let third = b"a different damaged workspace with fifty bytes!!!!!";
+    std::fs::write(config.join("state.db"), third).unwrap();
+    let refused = call(&app, "state_start_empty", json!({}));
+    assert!(
+        refused.is_err(),
+        "the old displayed choice must not authorize a different file: {refused:?}"
+    );
+    assert_eq!(std::fs::read(config.join("state.db")).unwrap(), third);
+    assert_eq!(
+        std::fs::read(config.join("state.db.quarantine")).unwrap(),
+        journal
+    );
+    // A fresh observation under the same folder's lock can authorize this source.
+    // Avoid replacing Tauri managed state: it can retain background references.
+    let current = SqliteStateStore::open(&config).unwrap_err();
+    let choice = SqliteStateStore::recovery_choice(&config, &current).unwrap();
+    drop(SqliteStateStore::start_empty_for_choice(&config, 1_796_083_210, &choice).unwrap());
+    assert!(
+        std::fs::read_dir(&config)
+            .unwrap()
+            .map(Result::unwrap)
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("state.db.broken-")
+                    && std::fs::read(entry.path()).is_ok_and(|bytes| bytes == third)
+            })
+    );
+}
+
+#[test]
 fn a_healthy_start_has_no_state_notice() {
     let (app, _scratch) = app_with_config("state-notice-none", |_| {});
     assert_eq!(notice(&app), Value::Null);
