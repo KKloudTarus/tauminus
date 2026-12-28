@@ -284,7 +284,7 @@ impl HostDial {
                 *self.program.lock().unwrap_or_else(PoisonError::into_inner) =
                     Some(KnownProgram::Running(pid));
             }
-            KeptState::Ended { .. } | KeptState::Lost { restarted: true } => {
+            KeptState::Ended { .. } | KeptState::Lost { .. } => {
                 *self.program.lock().unwrap_or_else(PoisonError::into_inner) =
                     Some(KnownProgram::Over);
             }
@@ -363,7 +363,7 @@ impl HolderDial for HostDial {
             let whole = there.covers(self.known().as_deref());
             let found = match there.find(self.id).map(|one| one.session.state) {
                 Some(KeptState::Orphaned { pid: Some(pid) }) => Ok(Some(pid)),
-                Some(KeptState::Ended { .. } | KeptState::Lost { restarted: true }) => Ok(None),
+                Some(KeptState::Ended { .. } | KeptState::Lost { .. }) => Ok(None),
                 Some(_) => Err("the host cannot confirm whether the previous program ended".into()),
                 None if !whole => Err("the host's list may leave this session out".into()),
                 None => Ok(None),
@@ -513,6 +513,7 @@ impl Listing {
         else {
             return;
         };
+        let readable = line.record.is_some();
         let pid = line.record.as_ref().and_then(|record| record.pid);
         let exit = line.record.and_then(|record| record.exit);
         let code = exit.and_then(|exit| exit.code).map(i32::cast_unsigned);
@@ -520,6 +521,8 @@ impl Listing {
             "waiting" | "running" | "exited" => KeptState::Here,
             "ended" => KeptState::Ended { code },
             "orphaned" => KeptState::Orphaned { pid },
+            // The helper could not read what it ran, so that may still run.
+            "lost" if !readable && !line.restarted => KeptState::Orphaned { pid: None },
             "lost" => KeptState::Lost {
                 restarted: line.restarted,
             },
@@ -649,12 +652,16 @@ mod tests {
                 r#"{{"id":"{id}","state":"ended","record":{{"exit":{{"code":0}}}}}}"#
             )),
         ));
-        replies.push((
-            "hold-list",
-            whole(&format!(
-                r#"{{"id":"{id}","state":"lost","restarted":true}}"#
-            )),
-        ));
+        for row in [
+            r#""restarted":true"#,
+            // The helper read what the holder ran, and found it gone.
+            r#""restarted":false,"record":{"pid":4711}"#,
+        ] {
+            replies.push((
+                "hold-list",
+                whole(&format!(r#"{{"id":"{id}","state":"lost",{row}}}"#)),
+            ));
+        }
         let dial = scripted(replies).dial(id, None);
         assert_eq!(dial.orphan().await.unwrap(), Some(4711));
         for _ in 0..4 {
@@ -663,8 +670,9 @@ mod tests {
                 "the previous PID is still meaningful"
             );
         }
-        assert_eq!(dial.orphan().await.unwrap(), None);
-        assert_eq!(dial.orphan().await.unwrap(), None);
+        for _ in 0..3 {
+            assert_eq!(dial.orphan().await.unwrap(), None);
+        }
     }
 
     #[tokio::test]

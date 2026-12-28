@@ -806,7 +806,7 @@ impl HolderDial for SocketDial {
             let found = all.into_iter().find(|one| one.id == session);
             match found.map(|one| one.state) {
                 Some(KeptState::Orphaned { pid: Some(pid) }) => Ok(Some(pid)),
-                Some(KeptState::Ended { .. } | KeptState::Lost { restarted: true }) => Ok(None),
+                Some(KeptState::Ended { .. } | KeptState::Lost { .. }) => Ok(None),
                 Some(_) => {
                     Err("The helper cannot confirm whether the previous program ended".into())
                 }
@@ -937,12 +937,15 @@ mod tests {
                     "{{\"id\":\"{id}\",\"state\":\"ended\",\"record\":{{\"exit\":{{\"code\":0}}}}}}\n"
                 ),
                 format!("{{\"id\":\"{id}\",\"state\":\"lost\",\"restarted\":true}}\n"),
+                format!(
+                    "{{\"id\":\"{id}\",\"state\":\"lost\",\"restarted\":false,\"record\":{{\"pid\":4711}}}}\n"
+                ),
             ] {
                 std::fs::write(&listing, row).unwrap();
                 assert_eq!(
                     dial.orphan().await.unwrap(),
                     None,
-                    "a confirmed exit or reboot is conclusive"
+                    "a confirmed exit, reboot or loss is conclusive"
                 );
             }
             std::fs::write(&listing, "").unwrap();
