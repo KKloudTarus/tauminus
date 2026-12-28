@@ -380,7 +380,7 @@ describe("a terminal that shows a session already running", () => {
         });
       remaining.delete("late-host");
     });
-    let finish = () => {};
+    let finish!: () => void;
     const pending = new Promise<void>((resolve) => {
       finish = resolve;
     });

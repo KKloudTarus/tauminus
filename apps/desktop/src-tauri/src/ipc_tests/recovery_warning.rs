@@ -130,5 +130,5 @@ fn automatic_close_keeps_an_unread_warning_until_explicit_dismissal() {
     assert!(!sessions.list()[0].seen);
     super::call(&app, "session_close", serde_json::json!({"id": id.hex()})).unwrap();
     assert!(!record.present.load(Ordering::SeqCst));
-    assert!(sessions.list().is_empty());
+    assert_eq!(sessions.list().len(), 0);
 }

@@ -679,16 +679,16 @@ describe("a page that loads while sessions run", () => {
       store.relaunch();
       const app = await load(backend, store, false);
       const launch = terminals(app).find((one) => one.keptSession === undefined)!;
-      let release = () => {};
-      if (late)
-        backend.openGate = new Promise<void>((resolve) => {
-          release = resolve;
-        });
+      let release!: () => void;
+      const promise = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      if (late) backend.openGate = promise;
       const host = document.body.appendChild(document.createElement("div"));
       try {
         launch.attach(host);
         await vi.waitFor(() => expect(backend.sessions.size).toBe(2));
-        if (!late) await vi.waitFor(() => expect(launch.sessionId).toBeDefined());
+        await vi.waitFor(() => expect(launch.sessionId === undefined).toBe(late));
         const program = [...backend.sessions.values()].at(-1)!;
         const viewer = program.viewer!;
         const id = program.view.id;
