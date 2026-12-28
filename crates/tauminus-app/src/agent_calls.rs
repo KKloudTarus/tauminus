@@ -1684,22 +1684,44 @@ impl AgentCalls {
         let adapter = Arc::clone(&entry.adapter);
         let order = Arc::clone(&entry.order);
         let calls = self.clone();
+        let mut stop_hooks = entry.stop_hooks;
         tokio::spawn(async move {
             let _order = order.lock().await;
-            match adapter.deliver(&task).await {
-                Ok(Delivery::Delivered) => {}
-                Ok(Delivery::Hold) => {
-                    let held = {
-                        let mut book = calls.lock();
-                        let run = book.agents.get_mut(&session);
-                        run.filter(|entry| !entry.exited)
-                            .map(|entry| hold(entry, task))
-                    };
-                    if let Some(Err(error)) = held {
-                        calls.fail_launch(session, error.to_string());
+            loop {
+                let delivery = adapter.deliver(&task).await;
+                let mut book = calls.lock();
+                let run = book.agents.get_mut(&session);
+                let Some(entry) = run.filter(|entry| !entry.exited) else {
+                    return;
+                };
+                match delivery {
+                    Ok(Delivery::Delivered) => {
+                        // A turn the user typed ended meanwhile.
+                        if entry.node.state == CallState::Idle {
+                            let debt = calls.apply(&mut book, session, AgentEvent::Working);
+                            drop(book);
+                            drop(debt);
+                        }
+                        return;
+                    }
+                    // The hook that would have taken it has run: offer it again.
+                    Ok(Delivery::Hold) if entry.stop_hooks != stop_hooks => {
+                        stop_hooks = entry.stop_hooks;
+                    }
+                    Ok(Delivery::Hold) => {
+                        let held = hold(entry, task);
+                        drop(book);
+                        if let Err(error) = held {
+                            calls.fail_launch(session, error.to_string());
+                        }
+                        return;
+                    }
+                    Err(cause) => {
+                        drop(book);
+                        calls.fail_launch(session, cause);
+                        return;
                     }
                 }
-                Err(cause) => calls.fail_launch(session, cause),
             }
         });
     }

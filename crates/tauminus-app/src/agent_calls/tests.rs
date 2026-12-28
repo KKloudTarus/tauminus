@@ -2803,3 +2803,27 @@ async fn a_busy_headless_worker_holds_so_much_and_refuses_more() {
     world.exits(&id, 0).await;
     assert_eq!(world.tasks()[1..], [first]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_first_task_held_after_its_turn_ended_is_offered_again() {
+    let world = world();
+    let shell = world.shell();
+    world
+        .adapters
+        .task_not_in_args
+        .store(true, Ordering::SeqCst);
+    world.adapters.deliver_gate.close();
+    lock(&world.adapters.replies).push_back(Ok(Delivery::Hold));
+    let id = world.start(shell, "Say BLUE").await;
+    world.works(&id).await;
+    world.adapters.deliver_gate.holds(1).await;
+    // A turn the user typed ends before the delivery of the task answers.
+    assert_eq!(world.stops(&id, "typed").await.stdout, "");
+    world.adapters.deliver_gate.release(2);
+    settle().await;
+    let task = "[tauminus from a0000000]\nSay BLUE";
+    let offered = world.delivered().into_iter().filter(|(_, t)| t == task);
+    assert_eq!(offered.count(), 2);
+    assert_eq!(world.state(shell, &id).await, CallState::Working);
+    assert_eq!(world.stops(&id, "BLUE").await.stdout, "");
+}
