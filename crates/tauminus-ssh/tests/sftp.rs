@@ -875,13 +875,13 @@ async fn interactive_upload_publishes_only_over_the_approved_remote_version() {
             "unexpected pending receipt: {}",
             path.display()
         );
-        assert!(
-            path.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .ends_with(".move-requests")
-        );
-        assert_eq!(std::fs::read_dir(path).unwrap().count(), 0);
+        assert_eq!(path.file_name().unwrap(), "sftp-move-requests");
+        for folder in std::fs::read_dir(path).unwrap() {
+            assert_eq!(
+                std::fs::read_dir(folder.unwrap().path()).unwrap().count(),
+                0
+            );
+        }
     }
 }
 
@@ -4356,6 +4356,99 @@ mod host_to_host {
         assert!(matches!(result, Err(SftpError::Exists(_))), "{result:?}");
         assert_eq!(std::fs::read(&replace.remote).unwrap(), b"edited!!");
         assert_eq!(aside_files(&b.scratch.0), Vec::<std::path::PathBuf>::new());
+    }
+
+    #[tokio::test]
+    async fn nine_pre_capture_conflicts_leave_no_receipts_for_later_replacements() {
+        let Some(b) = setup().await else { return };
+        let mut replace = upload(&b, "incoming", "target");
+        replace.destination_login = Some("test-login".into());
+        std::fs::write(&replace.local, b"replacement").unwrap();
+        let assert_no_receipts = || {
+            for folder in std::fs::read_dir(replace.state.join("sftp-move-requests")).unwrap() {
+                assert_eq!(
+                    std::fs::read_dir(folder.unwrap().path()).unwrap().count(),
+                    0
+                );
+            }
+        };
+        for _ in 0..9 {
+            std::fs::write(&replace.remote, b"original").unwrap();
+            let approval = tauminus_app::FileVersion::remote(b.sftp.as_ref(), &replace.remote)
+                .await
+                .unwrap();
+            let hook = {
+                let target = replace.remote.clone();
+                tauminus_ssh::testing::before_approved_move(&replace.remote, move || {
+                    Since::Edited.happens_to(Path::new(&target));
+                })
+            };
+            let result = b
+                .sftp
+                .upload_interactive(&replace, progress().0, never(), approval)
+                .await;
+            drop(hook);
+            assert!(matches!(result, Err(SftpError::Exists(_))), "{result:?}");
+            assert_no_receipts();
+        }
+        for name in ["target", "another-target"] {
+            let mut next = replace.clone();
+            next.remote = b.scratch.path(name).to_string_lossy().into_owned();
+            std::fs::write(&next.remote, b"original").unwrap();
+            let approval = tauminus_app::FileVersion::remote(b.sftp.as_ref(), &next.remote)
+                .await
+                .unwrap();
+            b.sftp
+                .upload_interactive(&next, progress().0, never(), approval)
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(&next.remote).unwrap(), b"replacement");
+            assert_no_receipts();
+        }
+    }
+
+    #[tokio::test]
+    async fn renaming_the_approved_target_before_capture_is_a_clean_conflict() {
+        let Some(b) = setup().await else { return };
+        let mut replace = upload(&b, "incoming", "target");
+        replace.destination_login = Some("test-login".into());
+        std::fs::write(&replace.local, b"replacement").unwrap();
+        std::fs::write(&replace.remote, b"original").unwrap();
+        let approval = tauminus_app::FileVersion::remote(b.sftp.as_ref(), &replace.remote)
+            .await
+            .unwrap();
+        let saved = b.scratch.path("editor-saved");
+        let hook = {
+            let (target, saved) = (replace.remote.clone(), saved.clone());
+            tauminus_ssh::testing::before_approved_move(&replace.remote, move || {
+                std::fs::rename(&target, &saved).unwrap();
+            })
+        };
+        let result = b
+            .sftp
+            .upload_interactive(&replace, progress().0, never(), approval)
+            .await;
+        drop(hook);
+        assert!(matches!(result, Err(SftpError::Exists(_))), "{result:?}");
+        assert_eq!(std::fs::read(saved).unwrap(), b"original");
+        assert!(!Path::new(&replace.remote).exists());
+        assert_eq!(aside_files(&b.scratch.0), Vec::<std::path::PathBuf>::new());
+        for entry in std::fs::read_dir(&replace.state).unwrap() {
+            let path = entry.unwrap().path();
+            assert!(
+                path.is_dir(),
+                "unexpected pending journal: {}",
+                path.display()
+            );
+        }
+        assert_eq!(
+            std::fs::read_dir(&b.scratch.0)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().contains(".part"))
+                .count(),
+            0
+        );
     }
 
     #[tokio::test]

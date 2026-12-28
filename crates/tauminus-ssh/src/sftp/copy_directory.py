@@ -239,7 +239,12 @@ def file_version(info):
     return (identity(info), info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 def digest(stack, parent, name, fingerprint=False):
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent)
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            return "CHANGED"
+        raise
     stack.callback(os.close, fd)
     before = os.fstat(fd)
     if not stat.S_ISREG(before.st_mode):
@@ -289,7 +294,7 @@ def clear_abandoned_moves(parent, requests, current=None):
         try:
             fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent)
         except OSError as error:
-            if error.errno in (errno.ENOENT, errno.ELOOP):
+            if error.errno in (errno.ENOENT, errno.ELOOP, errno.EACCES, errno.EPERM):
                 continue
             raise
         try:
@@ -375,12 +380,19 @@ def run():
                     expected = json.loads(bytes.fromhex(proof[0].decode("ascii")))
                 except (ValueError, UnicodeError):
                     return "CHANGED"
-                captured = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=target)
-                stack.callback(os.close, captured)
-                before = os.fstat(captured)
-                if (not stat.S_ISREG(before.st_mode) or list(file_version(before)) != expected or
-                        file_version(os.stat(source, dir_fd=target, follow_symlinks=False)) != file_version(before)):
-                    return "CHANGED"
+                try:
+                    captured = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=target)
+                    stack.callback(os.close, captured)
+                    before = os.fstat(captured)
+                    if (not stat.S_ISREG(before.st_mode) or list(file_version(before)) != expected or
+                            file_version(os.stat(source, dir_fd=target, follow_symlinks=False)) != file_version(before)):
+                        return "CHANGED"
+                except OSError as error:
+                    # No rename has been dispatched: a missing/replaced name is
+                    # an ordinary conflict. Post-rename failures remain uncertain.
+                    if error.errno in (errno.ENOENT, errno.ELOOP):
+                        return "CHANGED"
+                    raise
             if rename(target, source, target, name, flags):
                 code = ctypes.get_errno()
                 if code in (errno.EEXIST, errno.ENOTEMPTY):

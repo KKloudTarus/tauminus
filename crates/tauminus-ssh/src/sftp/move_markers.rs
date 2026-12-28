@@ -16,6 +16,12 @@ pub(super) struct Store {
 }
 
 #[derive(Debug)]
+pub(super) struct Abandoned {
+    entries: Option<std::fs::ReadDir>,
+    scope: [String; 3],
+}
+
+#[derive(Debug)]
 pub(super) struct Receipt {
     path: PathBuf,
     _lease: File,
@@ -31,7 +37,10 @@ impl Store {
         let endpoint = format!("{}:{}{}", context.host.len(), context.host, context.login);
         let name = super::transfer::copy_record_name(&endpoint, parent);
         Self {
-            directory: context.state.join(format!("{name}.move-requests")),
+            directory: context
+                .state
+                .join("sftp-move-requests")
+                .join(format!("{name}.move-requests")),
             scope: [context.host.clone(), context.login.clone(), parent.into()],
         }
     }
@@ -70,6 +79,9 @@ impl Store {
             tauminus_pty::transfer_recovery::sync_directory(&directory)?;
             if let Some(parent) = directory.parent() {
                 tauminus_pty::transfer_recovery::sync_directory(parent)?;
+                if let Some(state) = parent.parent() {
+                    tauminus_pty::transfer_recovery::sync_directory(state)?;
+                }
             }
             Ok(Receipt {
                 path,
@@ -85,18 +97,34 @@ impl Store {
     /// Only locally recorded, inactive requests from this exact host, login
     /// and folder are candidates. Missing remote markers keep their receipts:
     /// an OPEN cancelled before its reply may still create a marker later.
-    pub(super) async fn abandoned(&self) -> Result<Vec<Receipt>, SftpError> {
+    pub(super) async fn abandoned(&self) -> Result<Abandoned, SftpError> {
         let directory = self.directory.clone();
+        let entries = tokio::task::spawn_blocking(move || match std::fs::read_dir(directory) {
+            Ok(entries) => Ok(Some(entries)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        Ok(Abandoned {
+            entries,
+            scope: self.scope.clone(),
+        })
+    }
+}
+
+impl Abandoned {
+    /// Keep at most eight receipt leases open, and advance past absent remote
+    /// markers rather than repeatedly reconsidering the first batch.
+    pub(super) async fn next_batch(&mut self) -> Result<Vec<Receipt>, SftpError> {
+        let Some(mut entries) = self.entries.take() else {
+            return Ok(Vec::new());
+        };
         let scope = self.scope.clone();
-        tokio::task::spawn_blocking(move || {
+        let (entries, receipts) = tokio::task::spawn_blocking(move || {
             use std::io::{Read as _, Seek as _};
-            let entries = match std::fs::read_dir(&directory) {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-                Err(error) => return Err(error),
-            };
             let mut receipts = Vec::new();
-            for entry in entries {
+            for entry in entries.by_ref() {
                 let entry = entry?;
                 let name = entry.file_name();
                 let Some(name) = name.to_str() else { continue };
@@ -144,12 +172,16 @@ impl Store {
                     _lease: file,
                     request: [name.into(), nonce.into()],
                 });
+                if receipts.len() == 8 {
+                    break;
+                }
             }
-            Ok(receipts)
+            Ok::<_, std::io::Error>((entries, receipts))
         })
         .await
-        .map_err(std::io::Error::other)?
-        .map_err(SftpError::from)
+        .map_err(std::io::Error::other)??;
+        self.entries = Some(entries);
+        Ok(receipts)
     }
 }
 
@@ -171,6 +203,69 @@ impl Receipt {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn abandoned_receipts_do_not_exhaust_descriptors() {
+        use rand::RngExt as _;
+        if std::env::var_os("TAUMINUS_RECEIPT_FD_CHILD").is_none() {
+            let status = std::process::Command::new("sh")
+                .args(["-c", "ulimit -n 128; exec \"$@\"", "receipt-test"])
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sftp::move_markers::tests::abandoned_receipts_do_not_exhaust_descriptors",
+                    "--nocapture",
+                ])
+                .env("TAUMINUS_RECEIPT_FD_CHILD", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let context = SftpMoveMarkers {
+            state: std::env::temp_dir().join(format!(
+                "tauminus-receipts-{:032x}",
+                rand::rng().random::<u128>()
+            )),
+            host: "host".into(),
+            login: "login".into(),
+        };
+        let store = Store::new(&context, "/folder");
+        assert_eq!(
+            store.directory.parent(),
+            Some(context.state.join("sftp-move-requests").as_path())
+        );
+        for index in 0..160 {
+            drop(
+                store
+                    .remember(
+                        &format!(".tauminus-move-v2-{index:032x}"),
+                        &format!("{:032x}", index + 1),
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        let mut abandoned = store.abandoned().await.unwrap();
+        let mut count = 0;
+        loop {
+            let batch = abandoned.next_batch().await.unwrap();
+            assert!(batch.len() <= 8);
+            if batch.is_empty() {
+                break;
+            }
+            count += batch.len();
+            // Keep every receipt on disk to model absent, potentially late markers.
+            drop(batch);
+        }
+        assert_eq!(
+            count, 160,
+            "later requests must not be starved by early absent markers"
+        );
+        drop(abandoned);
+        std::fs::remove_dir_all(context.state).unwrap();
+    }
+
     #[tokio::test]
     async fn live_requests_are_skipped_and_abandoned_receipts_keep_their_scope() {
         use rand::RngExt as _;
@@ -189,7 +284,16 @@ mod tests {
             .remember(marker, "fedcba9876543210fedcba9876543210")
             .await
             .unwrap();
-        assert!(store.abandoned().await.unwrap().is_empty());
+        assert!(
+            store
+                .abandoned()
+                .await
+                .unwrap()
+                .next_batch()
+                .await
+                .unwrap()
+                .is_empty()
+        );
         let other = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             store.remember(
@@ -216,6 +320,9 @@ mod tests {
                 .abandoned()
                 .await
                 .unwrap()
+                .next_batch()
+                .await
+                .unwrap()
                 .is_empty()
         );
         assert!(
@@ -223,14 +330,35 @@ mod tests {
                 .abandoned()
                 .await
                 .unwrap()
+                .next_batch()
+                .await
+                .unwrap()
                 .is_empty()
         );
-        let mut abandoned = store.abandoned().await.unwrap();
+        let mut abandoned = store.abandoned().await.unwrap().next_batch().await.unwrap();
         assert_eq!(abandoned.len(), 1);
         assert_eq!(abandoned[0].request[0], marker);
-        assert!(store.abandoned().await.unwrap().is_empty());
+        assert!(
+            store
+                .abandoned()
+                .await
+                .unwrap()
+                .next_batch()
+                .await
+                .unwrap()
+                .is_empty()
+        );
         abandoned.pop().unwrap().retire().await;
-        assert!(store.abandoned().await.unwrap().is_empty());
+        assert!(
+            store
+                .abandoned()
+                .await
+                .unwrap()
+                .next_batch()
+                .await
+                .unwrap()
+                .is_empty()
+        );
         std::fs::remove_dir_all(state).unwrap();
     }
 }

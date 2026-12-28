@@ -15,6 +15,56 @@ const HELPER: &str = include_str!("copy_directory.py");
 
 #[cfg(all(test, unix))]
 #[test]
+fn unreadable_markers_are_kept_and_a_fingerprint_symlink_is_a_conflict() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    let fixture = r#"import errno, os, pathlib, sys, tempfile
+from contextlib import ExitStack
+from unittest.mock import patch
+scope = {}
+exec(sys.stdin.read().replace("\r\n", "\n").rsplit("\ntry:\n    result = run()", 1)[0], scope)
+with tempfile.TemporaryDirectory() as folder:
+    root = pathlib.Path(folder)
+    blocked = ".tauminus-move-v2-" + "a" * 32
+    following = ".tauminus-move-v2-" + "b" * 32
+    for name in (blocked, following):
+        (root / name).write_bytes(scope["MOVE_MAGIC"] + b"c" * 32)
+        (root / name).chmod(0o600)
+    parent = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    original_open = os.open
+    def open_candidate(name, *args, **kwargs):
+        if os.fsdecode(name) == blocked:
+            raise PermissionError(errno.EACCES, "marker is unreadable")
+        return original_open(name, *args, **kwargs)
+    try:
+        with patch("os.open", side_effect=open_candidate):
+            cleared = scope["clear_abandoned_moves"](parent, [[name, "c" * 32] for name in (blocked, following)])
+        assert cleared == [following]
+        assert (root / blocked).exists() and not (root / following).exists()
+        (root / "kept").write_bytes(b"original")
+        (root / "target").symlink_to("kept")
+        with ExitStack() as stack:
+            assert scope["digest"](stack, parent, b"target", True) == "CHANGED"
+        assert (root / "target").is_symlink() and (root / "kept").read_bytes() == b"original"
+    finally:
+        os.close(parent)
+"#;
+    let mut python = Command::new("python3")
+        .args(["-c", fixture])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    python
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(HELPER.as_bytes())
+        .unwrap();
+    assert!(python.wait().unwrap().success());
+}
+
+#[cfg(all(test, unix))]
+#[test]
 fn move_marker_cleanup_tolerates_removal_by_the_previous_client() {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
@@ -886,11 +936,15 @@ impl Sftp {
         markers: &SftpMoveMarkers,
     ) -> Result<(), SftpError> {
         let parent = tauminus_domain::remote_parent(to).ok_or(SftpError::Changed)?;
-        let abandoned = super::move_markers::Store::new(markers, parent)
+        let mut abandoned = super::move_markers::Store::new(markers, parent)
             .abandoned()
             .await?;
-        for batch in abandoned.chunks(8) {
-            self.run_file_move("clean-file-markers", to, "", None, markers, Some(batch))
+        loop {
+            let batch = abandoned.next_batch().await?;
+            if batch.is_empty() {
+                break;
+            }
+            self.run_file_move("clean-file-markers", to, "", None, markers, Some(&batch))
                 .await?;
         }
         Ok(())
@@ -983,7 +1037,7 @@ impl Sftp {
         )
         .await?;
         guard.disarm();
-        if result.is_ok() && removed.load(std::sync::atomic::Ordering::Relaxed) {
+        if removed.load(std::sync::atomic::Ordering::Relaxed) {
             owned.retire().await;
         }
         let reply = result?;
