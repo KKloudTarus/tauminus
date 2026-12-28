@@ -568,3 +568,47 @@ async fn a_picture_that_replaces_the_prompt_decides_whether_it_is_typed() {
     settle().await;
     assert_eq!(typed.lock().unwrap().as_slice(), ["s3cret"]);
 }
+
+/// Until a holder's picture ends, the prompt the output ended on may be gone:
+/// nothing is offered or typed. A picture of the same screen lets it go on.
+#[tokio::test]
+async fn nothing_is_typed_while_a_picture_is_painted() {
+    use crate::ports::Repaint;
+    let world = world(Some("s3cret")).await;
+    let (id, events, typed) = session(&world.sessions, world.saved(SessionKind::Ssh));
+    let prompt = "[sudo] password for deploy: ";
+    let seen = show(&world, id, &events, prompt).await;
+    for paint in [
+        Repaint::Start { fresh: true },
+        Repaint::Bytes(format!("\x1b[H\x1b[2J{prompt}").into_bytes()),
+    ] {
+        events.send(TerminalEvent::Repaint(paint)).await.unwrap();
+    }
+    while !world.sessions.picture_pending(id).unwrap() {
+        tokio::task::yield_now().await;
+    }
+    assert!(matches!(
+        world.fill.offer(id).await,
+        Err(FillError::NoPrompt)
+    ));
+    assert!(matches!(
+        world.fill.type_password(id, seen).await,
+        Err(FillError::NoPrompt)
+    ));
+    let end = Repaint::End { same: true };
+    events.send(TerminalEvent::Repaint(end)).await.unwrap();
+    while world.sessions.picture_pending(id).unwrap() {
+        tokio::task::yield_now().await;
+    }
+    world.fill.type_password(id, seen).await.unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let got = typed.lock().unwrap().clone();
+            if !got.is_empty() {
+                break got;
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    assert_eq!(got.await.unwrap(), ["s3cret"]);
+}

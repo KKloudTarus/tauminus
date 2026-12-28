@@ -88,6 +88,9 @@ and this project adheres to
   the pane it goes to and in the pane it was decided at, until the prompt the
   picture shows is known
   ([#1181](https://github.com/KKloudTarus/tauminus/issues/1181)).
+- No vault password is offered or typed while a kept terminal is being painted
+  again: the prompt it was asked for may be gone
+  ([#1181](https://github.com/KKloudTarus/tauminus/issues/1181)).
 - On macOS Tauminus opened from Finder, the Dock or Launchpad finds the agent
   CLIs, shells and tools that a terminal finds
   ([ADR 0054](docs/adr/0054-path-from-the-login-shell.md),
