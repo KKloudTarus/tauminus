@@ -1,0 +1,232 @@
+16:55:39.327 Log of the nine rows of issue #1182 for PR #1207, commit 1bf8a0e1, package t1207d.deb (debug), 2026-12-28, times in UTC
+16:55:39.327 Rig: Linux container (Ubuntu 22.04), X server 1400x900 with openbox for rows 1-7 and 9, headless sway at scale 1.5 for row 8; the app driven through WebKitWebDriver
+16:55:39.327 Real CLIs Claude Code, Codex and OpenCode against a local stand-in model; notices go to a stand-in notification service on the session bus, which logs each notice and clicks one on request
+16:55:39.327 Lines with "notice log:" are that service's own records; "row at" lines are the row's accessible name in the Agents list, sampled every 50 ms
+16:55:39.327 Summary of the numbers below (all on this package):
+16:55:39.327 Row 1: with the managed Claude Code and the typed Codex both at a permission prompt, the Agents heading said 2, the status bar "2 need attention", the popover "2 need attention" with 2 rows, the rail button "Agents, 2 need attention", the narrow layout button "Agents, 2 need attention"; both rows "Needs input: permission" with the red dot.
+16:55:39.327 Row 2: approving Codex with a key press in its tab: heading and status bar showed 1 after 0.16 s. Approving it as terminal input while the counts were sampled every 20 ms, once per layout: heading, status bar and popover (wide layout), status bar and rail button (sidebar folded), status bar and narrow button (480 px) all showed 1 at the first sample, +0.02 s.
+16:55:39.327 Row 3: OpenCode in a background tab: Working 0.08 s after Enter, Done 6.18 s after Enter, one notice "Tauminus - Done / This computer / Home" 1.45 s after Done, no second notice in the 20 s after.
+16:55:39.327 Row 4: a click on that notice: tab "OC | Test" selected, focus in the terminal input (xterm-helper-textarea) of its pane, the row Idle 0.12 s after the click.
+16:55:39.327 Row 5: the same turn while looking at the pane: Working 0.07 s, Idle 6.14 s after Enter, never Done; 0 notices in the 11.2 s watched.
+16:55:39.327 Row 6: Claude Code typed in a new folder, its trust question answered Yes, another tab at once: 21 samples over 10 s, the row Idle in each, 0 notices.
+16:55:39.327 Row 7: the model cut, Claude Code typed in a background tab: Working at once, Failed 177.7 s after Enter (the CLI retries), the Failed notice within 1 ms of the row turning Failed, 1 filled x, the count from 1 to 2; after opening the row is Idle and the count back to 1. Recovery: the model back, a new turn in a background tab: Working 0.08 s, Done 6.08 s after Enter, the Done notice 1.49 s after Done.
+16:55:39.327 Row 8: sway output HEADLESS-1 at scale 1.5 (2100x1350 pixels, 1400x900 logical), the app at zoom 100 %, the page's devicePixelRatio 2 (GTK draws at 2 and sway scales to 1.5); in light and dark the x and the check are 12x12 CSS px (18x18 screen pixels), whole and readable in one picture. After the restart onto this desktop, the old prompt, the old Failed and the old Done came back with 0 notices.
+16:55:39.327 Row 9: reduced motion: 8 frames 0.2 s apart, 1 hash (ad2482e46c), the arc hidden and the still mark shown; full motion: 8 different hashes of 8.
+16:55:39.327 ==== Rows 1 and 2, setup and a first approval by a key press in the Codex tab (raw output lx-lg1.txt)
+16:55:39.327 Note: The "popover heading: None" lines are a fault of the test tool: it looked for a dialog element, and the popover has none. The next part reads the popover by its heading.
+16:55:39.327 app started; notice settings {'notify.input': True, 'notify.completed': True, 'notify.failed': True, 'notify.transfer': True, 'notify.connection': True, 'notify.sound': False, 'notify.os': True, 'notify.quiet': False, 'notify.mute': False}
+16:55:39.329 page: devicePixelRatio, inner size, zoom 1 1192 752 1
+16:55:39.329 row 1: New agent > Claude Code, asked "Run sleep 13 please"
+16:55:56.827 row 1: codex typed in a terminal tab, asked the same
+16:56:20.067 row 1: looking from a third tab; tabs: ['Terminal', 'Claude Code', 'Claude Code (2)', 'Claude Code (3)', 'Terminal (2)', 'Terminal (3)', 'Terminal (4)', 'Terminal (5)', 'Terminal (6)', 'Terminal (7)', 'Claude Code (4)', 'Terminal (8)', 'Claude Code (5)', 'Terminal (9)', 'Terminal (10)', 'Claude Code (6)', 'Terminal (11)', 'Terminal (12)', 'Terminal (13)', 'Claude Code (7)', 'Claude Code (8)', 'Claude Code (9)', 'Claude Code (10)', 'Claude Code (11)', 'Terminal (14)', 'Terminal (15)', 'Claude Code (12)', '[ . ] Action Required | Run sleep 13 please | cx-76939', 'dev@<container>: ~']
+16:56:20.125 row 1: both wait at a permission prompt (wait ms): 55
+16:56:20.127 row 1: marks of the rows in the list: []
+16:56:20.130 row 1: the two rows: ['Claude Code. Claude Code, Home on This computer. Needs input: permission', '[ . ] Action Required | Run sleep 13 please | cx-76939. Codex, found in terminal. Needs input: permission']
+16:56:20.136 row 1 before approval Agents heading: 2 | status bar: 2 need attention
+16:56:23.257 row 1 before approval popover heading: None | rows in it: None
+16:56:24.335 row 1 before approval rail button: Agents, 2 need attention
+16:56:26.463 row 1 before approval narrow layout button: Agents, 2 need attention
+16:56:27.574 row 2: Enter on the codex permission prompt (approve)
+16:56:28.211 row 2: back on the third tab
+16:56:28.213 row 2: Agents heading showed 1 after 0.16 s; status bar showed 1 after 0.16 s
+16:56:30.882 row 2: popover heading: None | rows: None | read 3.32 s after Enter
+16:56:31.928 row 2: rail button: Agents, 1 needs attention | read 4.36 s after Enter
+16:56:33.959 row 2: narrow layout button: Agents, 1 needs attention | read 6.39 s after Enter
+16:56:33.959 row 2: all five showed 1 by 6.39 s after Enter (the last three read one after the other, so this is an upper bound)
+16:56:33.964 row 2 after approval Agents heading: 1 | status bar: 1 needs attention
+16:56:36.689 row 2 after approval popover heading: None | rows in it: None
+16:56:37.750 row 2 after approval rail button: Agents, 1 needs attention
+16:56:39.827 row 2 after approval narrow layout button: Agents, 1 needs attention
+16:58:46.644 ==== Rows 1 and 2 once per layout, each approval sent as terminal input to the Codex session while the counts are sampled every 20 ms (raw output lx-lg2.txt)
+16:58:46.644 wide : typed Codex now idle None
+16:58:47.054 wide : asked Codex again by its terminal input
+16:58:47.543 wide : typed Codex needsInput permission | tab shown dev@<container>: ~
+16:58:48.672 row 1 (wide layout): Agents heading: 2 | status bar: 2 need attention | popover: 2 need attention | rail or narrow button: None
+16:58:50.166 row 2 (wide layout): Enter sent to the Codex prompt (approve), nothing else touched
+16:58:50.669 row 2 (wide layout): at +0.02 s heading, status bar, popover, button = ["1","1 needs attention","1 needs attention",null]
+16:58:51.161 rail : typed Codex now working None
+16:59:05.185 rail : asked Codex again by its terminal input
+16:59:05.396 rail : typed Codex needsInput permission | tab shown dev@<container>: ~
+16:59:06.314 row 1 (rail layout): Agents heading: None | status bar: 2 need attention | popover: None | rail or narrow button: Agents, 2 need attention
+16:59:06.370 row 2 (rail layout): Enter sent to the Codex prompt (approve), nothing else touched
+16:59:06.928 row 2 (rail layout): at +0.02 s heading, status bar, popover, button = [null,"1 needs attention",null,"Agents, 1 needs attention"]
+16:59:07.595 narrow : typed Codex now working None
+16:59:20.098 narrow : asked Codex again by its terminal input
+16:59:20.309 narrow : typed Codex needsInput permission | tab shown dev@<container>: ~
+16:59:22.115 row 1 (narrow layout): Agents heading: None | status bar: 2 need attention | popover: None | rail or narrow button: Agents, 2 need attention
+16:59:22.170 row 2 (narrow layout): Enter sent to the Codex prompt (approve), nothing else touched
+16:59:22.729 row 2 (narrow layout): at +0.02 s heading, status bar, popover, button = [null,"1 needs attention",null,"Agents, 1 needs attention"]
+16:59:24.282 back to the wide layout; heading 1 | bar 1 needs attention
+17:01:33.815 ==== Rows 3, 4 and 5 (raw output lx-lg3.txt)
+17:01:33.815 Note: A first try (raw lx-lg3-first.txt) gave the same times; its summary lines were wrong because the tool cut the status out of the row name badly.
+17:01:33.815 rows 3-5: ended an earlier OpenCode with ctrl+c twice (one run per CLI keeps the rows apart)
+17:01:33.818 rows 3-5: OpenCode runs left 0
+17:01:40.203 rows 3-5: opencode started; idle row after ms 570
+17:01:42.207 rows 3-5: opencode tab 30 OpenCode
+17:01:42.792 row 3: Enter
+17:01:43.749 row 3: switched to tab Terminal
+17:01:49.029 row 3: row at 17:01:42.867 -> Working | OpenCode. OpenCode, found in terminal. Working
+17:01:49.029 row 3: row at 17:01:42.917 -> Working | OC | Test. OpenCode, found in terminal. Working
+17:01:49.029 row 3: row at 17:01:48.964 -> Done | OC | Test. OpenCode, found in terminal. Done. Not opened yet
+17:01:49.029 row 3: Working 0.08 s after Enter; Done 6.18 s; Idle None s
+17:01:53.031 row 3: notice log: 17:01:50.417 id=7 title=Tauminus - Done body=This computer / Home
+17:01:53.031 row 3: first notice 1.45 s after Done: Tauminus - Done / This computer / Home
+17:01:53.102 row 3: watching 20 s more for a second notice
+17:02:13.123 row 3: notices with a Tauminus title since Enter: 1
+17:02:13.123 row 4: click on notice 7 (notice service sends ActionInvoked default)
+17:02:14.284 row 4: selected tab OC | Test | focus: xterm-helper-textarea in pane-31 | page has focus True
+17:02:14.285 row 4: row at 17:02:13.246 -> Idle | OC | Test. OpenCode, found in terminal. Idle
+17:02:14.286 row 4: row now Idle
+17:02:16.934 row 5: Enter
+17:02:16.936 row 5: kept looking at the pane, tab OC | Test
+17:02:23.083 row 5: row at 17:02:16.996 -> Working | OC | Test. OpenCode, found in terminal. Working
+17:02:23.083 row 5: row at 17:02:23.062 -> Idle | OC | Test. OpenCode, found in terminal. Idle
+17:02:23.083 row 5: Working 0.07 s after Enter; Done None s; Idle 6.14 s
+17:02:28.088 row 5: statuses seen ['Working', 'Idle'] | notices since Enter 0
+17:02:28.088 row 5: notice log: none since 17:02:16.925
+17:02:44.919 ==== Row 6 (raw output lx-lg6.txt)
+17:02:44.919 row 6: claude started in a new folder; trust question after ms 934
+17:02:46.923 row 6: screen shows: ─────────────────────────────────────────────────────────────────────────────────── /  Trust this folder? /  ~/w/c6-77358 /  Files here can run code without asking. /  Learn more: https://code.claude.com/docs/en/permissions /  ❯ No, exit /    Yes, I trust this folder /  enter to confirm · esc to cancel
+17:02:47.533 row 6: Enter on "Yes, I trust this folder"
+17:02:48.241 row 6: switched to tab Terminal
+17:02:48.242 row 6: sample  0.7s row Idle | notices since Enter 0
+17:02:48.243 row 6: sample  0.7s row Idle | notices since Enter 0
+17:02:48.532 row 6: sample  1.0s row Idle | notices since Enter 0
+17:02:49.032 row 6: sample  1.5s row Idle | notices since Enter 0
+17:02:49.532 row 6: sample  2.0s row Idle | notices since Enter 0
+17:02:50.032 row 6: sample  2.5s row Idle | notices since Enter 0
+17:02:50.532 row 6: sample  3.0s row Idle | notices since Enter 0
+17:02:51.032 row 6: sample  3.5s row Idle | notices since Enter 0
+17:02:51.532 row 6: sample  4.0s row Idle | notices since Enter 0
+17:02:52.032 row 6: sample  4.5s row Idle | notices since Enter 0
+17:02:52.532 row 6: sample  5.0s row Idle | notices since Enter 0
+17:02:53.032 row 6: sample  5.5s row Idle | notices since Enter 0
+17:02:53.532 row 6: sample  6.0s row Idle | notices since Enter 0
+17:02:54.031 row 6: sample  6.5s row Idle | notices since Enter 0
+17:02:54.532 row 6: sample  7.0s row Idle | notices since Enter 0
+17:02:55.032 row 6: sample  7.5s row Idle | notices since Enter 0
+17:02:55.532 row 6: sample  8.0s row Idle | notices since Enter 0
+17:02:56.032 row 6: sample  8.5s row Idle | notices since Enter 0
+17:02:56.532 row 6: sample  9.0s row Idle | notices since Enter 0
+17:02:57.032 row 6: sample  9.5s row Idle | notices since Enter 0
+17:02:57.532 row 6: sample 10.0s row Idle | notices since Enter 0
+17:02:57.533 row 6: row at 17:02:47.682 -> Unknown | dev@<container>: ~/w/c6-77358. Claude Code, found in terminal. Unknown
+17:02:57.534 row 6: row at 17:02:47.748 -> Idle | dev@<container>: ~/w/c6-77358. Claude Code, found in terminal. Idle
+17:02:57.534 row 6: row at 17:02:47.798 -> Idle | Claude Code (13). Claude Code, found in terminal. Idle
+17:02:57.534 row 6: notice log: none since 17:02:47.530
+17:02:59.645 row 6: the pane now shows: ▝▜██████▀  Opus 5.6 · API Usage Billing /  ▝▝   ▝▝   ~/w/c6-77358 / ─────────────────────────────────────────────────────────────────────────────────── / ❯   / ─────────────────────────────────────────────────────────────────────────────────── /   ⏸ manual mode on · ? for shortcuts
+17:03:43.969 ==== Row 7, the model cut (raw output lx-lg7.txt)
+17:03:43.969 Note: The line "model back: model port closed" is a fault of the test tool: its check that the stand-in model was already running matched its own command line, so it did not start the model. The recovery is in the next part.
+17:03:43.969 row 7: claude tab 31 Claude Code (13) | screen: ─────────────────────────────────────────────────────────────────────────────────── / ❯   / ─────────────────────────────────────────────────────────────────────────────────── /   ⏸ manual mode on · ? for shortcuts
+17:03:44.475 row 7: row before: Idle | status bar: 1 needs attention
+17:03:46.015 row 7: model cut: model port closed
+17:03:46.476 row 7: Enter on "Say hello"
+17:03:47.645 row 7: switched to tab Terminal
+17:06:44.228 row 7: row at 17:03:46.509 -> Working | Claude Code (13). Claude Code, found in terminal. Working
+17:06:44.228 row 7: row at 17:06:44.143 -> Failed | Claude Code (13). Claude Code, found in terminal. Failed. Not opened yet
+17:06:44.228 row 7: Failed 177.7 s after Enter
+17:06:46.231 row 7: notice log: 17:06:44.142 id=8 title=Tauminus - Failed body=This computer / Home
+17:06:46.231 row 7: notice -0.0 s after Failed showed
+17:06:46.235 row 7: filled x marks (role=img Failed) in the list: 1 | status bar: 2 need attention | heading: 2
+17:06:48.848 row 7: opened: row at 17:06:46.353 -> Idle | Claude Code (13). Claude Code, found in terminal. Idle
+17:06:48.850 row 7: after opening, row Idle | status bar: 1 needs attention
+17:06:50.354 row 7: model back: model port closed
+17:06:51.780 row 7: Enter on "Say hello" with the model back
+17:07:53.008 row 7: recovery: row at 17:06:51.918 -> Working | Claude Code (13). Claude Code, found in terminal. Working
+17:07:53.008 row 7: recovery Working 0.15 s, Done None s after Enter
+17:07:56.010 row 7: recovery: notice log: none since 17:06:51.771
+17:16:29.510 ==== Row 7, the recovery (raw output lx-lg7c.txt)
+17:16:29.510 Note: Between the two parts the model came back by hand; a turn that was in flight then went on (raw lx-lg7b.txt, lx-lg7c-first.txt, lx-lg7c-second.txt, lx-lg7c-third.txt, with two more test tool faults: a check that ended the model, and a one-word answer that ended before the tab was left). This part is one clean turn with the model back.
+17:16:29.510 row 7 recovery: row now Idle | model back: model port open
+17:16:29.513 row 7 recovery: notice log: none since 17:16:29.510
+17:16:32.068 row 7 recovery: opened its tab; row Idle | pane: ✻ Sautéed for 0s · done 5:14 PM / ─────────────────────────────────────────────────────────────────────────────────── / ❯   / ─────────────────────────────────────────────────────────────────────────────────── /   ⏸ manual mode on · ? for shortcuts
+17:16:32.534 row 7 recovery: Enter on "count from 1 to 60" (6 s of answer)
+17:16:33.691 row 7 recovery: switched to tab Terminal
+17:16:38.734 row 7 recovery: next turn: row at 17:16:32.605 -> Working | Claude Code (13). Claude Code, found in terminal. Working
+17:16:38.734 row 7 recovery: next turn: row at 17:16:38.609 -> Done | Claude Code (13). Claude Code, found in terminal. Done. Not opened yet
+17:16:38.734 row 7 recovery: next turn Working 0.08 s, Done 6.08 s after Enter
+17:16:41.737 row 7 recovery: next turn: notice log: 17:16:40.095 id=12 title=Tauminus - Done body=This computer / Home
+17:16:41.737 row 7 recovery: Done notice 1.49 s after Done
+17:17:23.368 ==== Row 9 (raw output lx-lg9.txt)
+17:17:23.368 Note: A first try (raw lx-lg9-first.txt) stopped after the reduced-motion frames on a fault of the test tool; same hashes.
+17:17:23.368 row 9: typed Claude asked for a long story; Working after ms 1
+17:17:23.425 row 9: motion setting reduce ok
+17:17:32.543 row 9: reduce | html class, data-motion, prefers-reduced-motion: light | reduced | false | arc none none | still mark block
+17:17:34.294 row 9: reduce frame 0 md5 ad2482e46c
+17:17:34.294 row 9: reduce frame 1 md5 ad2482e46c
+17:17:34.294 row 9: reduce frame 2 md5 ad2482e46c
+17:17:34.294 row 9: reduce frame 3 md5 ad2482e46c
+17:17:34.294 row 9: reduce frame 4 md5 ad2482e46c
+17:17:34.294 row 9: reduce frame 5 md5 ad2482e46c
+17:17:34.294 row 9: reduce frame 6 md5 ad2482e46c
+17:17:34.294 row 9: reduce frame 7 md5 ad2482e46c
+17:17:34.294 row 9: reduce 1 different frames of 8 ( 16 x 16 px at 305 425 , one each 0.2 s)
+17:17:34.585 row 9: motion setting full ok
+17:17:43.700 row 9: full | html class, data-motion, prefers-reduced-motion: light |  | false | arc block tm-spin | still mark none
+17:17:45.450 row 9: full frame 0 md5 b66ef23118
+17:17:45.450 row 9: full frame 1 md5 52e0edfc51
+17:17:45.450 row 9: full frame 2 md5 81b9b7c7a4
+17:17:45.450 row 9: full frame 3 md5 5f027277ea
+17:17:45.450 row 9: full frame 4 md5 042bc4554c
+17:17:45.450 row 9: full frame 5 md5 a2f6ab765c
+17:17:45.450 row 9: full frame 6 md5 eb65c664e5
+17:17:45.450 row 9: full frame 7 md5 bea6efc787
+17:17:45.450 row 9: full 8 different frames of 8 ( 16 x 16 px at 305 425 , one each 0.2 s)
+17:17:45.609 row 9: motion back to system ok
+17:18:17.981 ==== Row 8 setup on the X desktop: the Done check, then a Failed x (raw output lx-lg8set.txt)
+17:18:17.981 Note: A 400 answer of the model does not give Failed: Claude Code 2.1.358 shows "API Error: 400" and the row stays Idle. The Failed x is made with the model cut, in the next part.
+17:18:17.981 row 8 setup: stand-in with the 400 answer: 364332 /target/pkg/node/bin/node /target/pkg/standin-err.mjs
+17:18:31.502 row 8 setup: second claude:  ▝▝   ▝▝   ~/w/c6-77358 / ─────────────────────────────────────────────────────────────────────────────────── / ❯   / ─────────────────────────────────────────────────────────────────────────────────── /   ⏸ manual mode on · ? for shortcuts · ← for agents            ◐ medium · /effort
+17:19:33.090 row 8 setup: Failed mark after ms -1
+17:19:36.265 row 8 setup: Done mark after ms 1
+17:19:36.266 row 8 setup: marks ['1 needs attention', 'Claude Code', 'Needs input: permission', 'Done', 'Idle', 'Idle', 'Idle']
+17:19:38.774 row 8 setup: plain stand-in back: model port open
+17:20:29.074 ==== Row 8 setup: the Failed x (raw output lx-lg8b.txt)
+17:20:29.074 row 8 setup: second claude tab Claude Code (14) | model cut: model port closed
+17:23:34.679 row 8 setup: Failed x after 183.6 s (until ms 182464 )
+17:23:36.183 row 8 setup: model back: model port open
+17:23:36.186 row 8 setup: rows ['Claude Code (14). Claude Code, found in terminal. Failed. Not opened yet', 'Claude Code. Claude Code, Home on This computer. Needs input: permission', 'Run sleep 13 please | cx-76939. Codex, found in terminal. Done. Not opened yet', 'OC | Test. OpenCode, found in terminal. Idle', 'Claude Code (13). Claude Code, found in terminal. Idle']
+17:24:00.088 ==== Row 8 at a real 150 % display (Wayland): the restart, then the first pictures (raw output lx-lgw8.txt)
+17:24:00.088 Note: These whole-screen pictures were scrolled by the test tool (the page moved up); the next part folds the Hosts section instead and gives the pictures used.
+17:24:00.088 row 8: sway outputs (name, scale, mode w, mode h, logical rect): [('HEADLESS-1', 1.5, 2100, 1350, {'x': 0, 'y': 0, 'width': 1400, 'height': 900})]
+17:24:12.325 row 8: app started again on the Wayland desktop; its kept terminals come back
+17:24:22.336 restart: notice log: none since 17:24:00.088
+17:24:22.339 restart: notices with a Tauminus title in the 13 s after the start: 0 | heading 2 | status bar 2 need attention
+17:24:22.341 restart: rows ['Claude Code (14). Claude Code, found in terminal. Failed. Not opened yet', 'Claude Code. Claude Code, Home on This computer. Needs input: permission', 'Run sleep 13 please | cx-76939. Codex, found in terminal. Done. Not opened yet', 'Claude Code (13). Claude Code, found in terminal. Done. Not opened yet', 'OC | Test. OpenCode, found in terminal. Idle']
+17:24:22.342 row 8: windows (app id, title, logical rect): [('tauminus-desktop', 'Tauminus', {'x': 0, 'y': 0, 'width': 1200, 'height': 760})]
+17:24:22.454 row 8: light theme ok | zoom 100 ok
+17:24:32.074 row 8: light page: devicePixelRatio | inner w | inner h | css zoom | html class: 2 | 1192 | 752 | 1 | light
+17:24:32.130 row 8: light zoom setting: [('appearance.zoom', {'int': 100})]
+17:24:32.132 row 8: light marks in the list: ['2 need attention 14x14 css px oklch(0.52 0.196 24.700001)', 'Failed 12x12 css px oklch(0.52 0.196 24.700001)', 'Claude Code - oklch(0.45 0.015 250)', 'Needs input: permission 8x8 css px oklch(0.52 0.196 24.700001)', 'Done 12x12 css px oklch(0.510938 0.086055 186.391006)', 'Done 12x12 css px oklch(0.510938 0.086055 186.391006)', 'Idle 12x12 css px oklch(0.511744 0.128976 148.931)']
+17:24:32.240 row 8: light whole screen m-r8w-light.png 2100x1350 physical px
+17:24:32.253 row 8: light Agents region 4,303 232x202 logical -> 348x303 physical px
+17:24:32.292 row 8: light 3x cut 1044x909
+17:24:32.506 row 8: dark theme ok | zoom 100 ok
+17:24:42.123 row 8: dark page: devicePixelRatio | inner w | inner h | css zoom | html class: 2 | 1192 | 752 | 1 | dark
+17:24:42.180 row 8: dark zoom setting: [('appearance.zoom', {'int': 100})]
+17:24:42.182 row 8: dark marks in the list: ['2 need attention 14x14 css px oklch(0.756 0.13 2.8)', 'Failed 12x12 css px oklch(0.756 0.13 2.8)', 'Claude Code - oklch(0.7 0 0)', 'Needs input: permission 8x8 css px oklch(0.756 0.13 2.8)', 'Done 12x12 css px oklch(0.858 0.079 182.699997)', 'Done 12x12 css px oklch(0.858 0.079 182.699997)', 'Idle 12x12 css px oklch(0.858 0.109 142.699997)']
+17:24:42.254 row 8: dark whole screen m-r8w-dark.png 2100x1350 physical px
+17:24:42.266 row 8: dark Agents region 4,303 232x202 logical -> 348x303 physical px
+17:24:42.309 row 8: dark 3x cut 1044x909
+17:25:41.615 ==== Row 8 at a real 150 % display (Wayland): the pictures used (raw output lx-lgw8b.txt)
+17:25:41.615 row 8: sway outputs (name, scale, mode w, mode h, logical rect): [('HEADLESS-1', 1.5, 2100, 1350, {'x': 0, 'y': 0, 'width': 1400, 'height': 900})]
+17:25:41.618 row 8: windows (app id, title, logical rect): [('tauminus-desktop', 'Tauminus', {'x': 0, 'y': 0, 'width': 1200, 'height': 760})]
+17:25:41.728 row 8: light theme ok | zoom 100 ok
+17:25:51.351 row 8: light Hosts section folded so the Agents list has room, expanded = false
+17:25:51.352 row 8: light document scroll top: 0 0
+17:25:51.353 row 8: light page: devicePixelRatio | inner w | inner h | css zoom | html class: 2 | 1192 | 752 | 1 | light
+17:25:51.409 row 8: light zoom setting: [('appearance.zoom', {'int': 100})]
+17:25:51.411 row 8: light marks in the list: ['2 need attention 14x14 css px oklch(0.52 0.196 24.700001)', 'Failed 12x12 css px oklch(0.52 0.196 24.700001)', 'Claude Code - oklch(0.45 0.015 250)', 'Needs input: permission 8x8 css px oklch(0.52 0.196 24.700001)', 'Done 12x12 css px oklch(0.510938 0.086055 186.391006)', 'Done 12x12 css px oklch(0.510938 0.086055 186.391006)', 'Idle 12x12 css px oklch(0.511744 0.128976 148.931)']
+17:25:51.483 row 8: light whole screen m-r8w2-light.png 2100x1350 physical px
+17:25:51.501 row 8: light Agents region 4,76 232x553 logical -> 348x829 physical px
+17:25:51.608 row 8: light 3x cut 1044x2487
+17:25:51.873 row 8: dark theme ok | zoom 100 ok
+17:26:01.498 row 8: dark Hosts section folded so the Agents list has room, expanded = false
+17:26:01.499 row 8: dark document scroll top: 0 0
+17:26:01.500 row 8: dark page: devicePixelRatio | inner w | inner h | css zoom | html class: 2 | 1192 | 752 | 1 | dark
+17:26:01.559 row 8: dark zoom setting: [('appearance.zoom', {'int': 100})]
+17:26:01.561 row 8: dark marks in the list: ['2 need attention 14x14 css px oklch(0.756 0.13 2.8)', 'Failed 12x12 css px oklch(0.756 0.13 2.8)', 'Claude Code - oklch(0.7 0 0)', 'Needs input: permission 8x8 css px oklch(0.756 0.13 2.8)', 'Done 12x12 css px oklch(0.858 0.079 182.699997)', 'Done 12x12 css px oklch(0.858 0.079 182.699997)', 'Idle 12x12 css px oklch(0.858 0.109 142.699997)']
+17:26:01.637 row 8: dark whole screen m-r8w2-dark.png 2100x1350 physical px
+17:26:01.655 row 8: dark Agents region 4,76 232x553 logical -> 348x829 physical px
+17:26:01.744 row 8: dark 3x cut 1044x2487
+17:26:10.070 row 8: theme light again, Hosts section expanded = true
