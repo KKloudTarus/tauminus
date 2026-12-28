@@ -152,6 +152,16 @@ rewrite, so an older device never erases a value that a newer one saved.
   A transient move or unlink failure is unavailable, including a locked WAL.
   Retrying resumes the same record and timestamp; it never archives that
   record and separates a WAL from the database whose committed pages it holds.
+  The record holds the identity and a content digest of every file in each
+  archive group, and which of the three names are expected to be absent. A
+  file over its read budget is held by identity and size. Each recovery step
+  checks these before it moves or lists anything, so a file that replaced a
+  member, or appeared beside one, is kept separate or stops the recovery. A
+  record from an older build has none of this. When it leaves a database and a
+  WAL aside and names neither, the store cannot tell whether they belong
+  together: it changes nothing and names both files.
+  Start empty applies only to the files and record that were present when the
+  choice was offered, and a dismissal only to the notice that was shown.
   Acceptance includes a restart immediately after the final rename, one after
   the fresh database is created, and one before the notice is dismissed. Nothing
   is deleted.

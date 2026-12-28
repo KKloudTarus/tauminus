@@ -899,18 +899,20 @@ fn check_legacy_pair(dir: &Path, previous: &Record) -> Result<(), StateError> {
     // Legacy journals contain no frozen identity or content proof. When both
     // originals are already aside, copying only the DB would hide committed WAL
     // data, while adopting an unlisted WAL could consume someone else's file.
+    // A journal that names the database but not the WAL was written after the
+    // moves, so there the WAL is known to be foreign and is kept separate.
     let database = target(dir, &previous.stamp, "");
     let wal = target(dir, &previous.stamp, "-wal");
     if !previous.frozen
         && previous.planned.is_empty()
-        && !main_path(dir).exists()
         && !dir.join(format!("{DB}-wal")).exists()
         && lexists(&database)
         && lexists(&wal)
+        && !recorded(previous, &database)
         && !recorded(previous, &wal)
     {
         return Err(StateError::Quarantine(format!(
-            "{} and {} may be one interrupted workspace; their ownership is unknown. Both originals were left unchanged for recovery",
+            "{} and {} may be one interrupted workspace; their ownership is unknown. Both were left unchanged; move them together to another folder, then restart Tauminus",
             short_name(&database),
             short_name(&wal),
         )));

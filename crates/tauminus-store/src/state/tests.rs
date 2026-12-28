@@ -1700,6 +1700,47 @@ fn a_legacy_interrupted_pair_is_never_presented_without_its_committed_wal() {
 }
 
 #[test]
+fn a_legacy_pair_is_named_when_a_damaged_database_has_returned() {
+    let dir = Dir::new("legacy-pair-returned-database");
+    partial_archive_with_distinct_wals(&dir);
+    fs::remove_file(preserved(&dir, "-wal")).unwrap();
+    fs::rename(dir.0.join("state.db-wal"), preserved(&dir, "-wal")).unwrap();
+    fs::write(dir.db(), garbage()).unwrap();
+    write_record(&dir, 1, &[]);
+    let refusal = open_err(&dir);
+    let names = dir.names();
+    let before: Vec<_> = names
+        .iter()
+        .map(|name| fs::read(dir.0.join(name)).unwrap())
+        .collect();
+    let reason = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &refusal)
+        .unwrap_err()
+        .to_string();
+    for suffix in ["", "-wal"] {
+        assert!(
+            reason.contains(&format!("state.db.broken-{STAMP}{suffix} ")),
+            "{reason}"
+        );
+    }
+    assert_eq!(dir.names(), names);
+    for (name, bytes) in names.iter().zip(before) {
+        assert_eq!(fs::read(dir.0.join(name)).unwrap(), bytes);
+    }
+    // The way out the message gives: keep the pair together elsewhere.
+    let kept = Dir::new("legacy-pair-kept");
+    fs::create_dir_all(&kept.0).unwrap();
+    fs::rename(preserved(&dir, ""), kept.db()).unwrap();
+    fs::rename(preserved(&dir, "-wal"), kept.0.join("state.db-wal")).unwrap();
+    assert!(
+        SqliteStateStore::open_at(&dir.0, NOW + 20)
+            .unwrap()
+            .notice
+            .is_some()
+    );
+    assert_eq!(number_and_theme(kept.db()), (2, "dark".to_owned()));
+}
+
+#[test]
 fn interrupted_quarantine_moves_keep_the_matching_wal_at_the_original_stamp() {
     for after_last_rename in [false, true] {
         let dir = Dir::new("interrupted-move-wal-proof");
@@ -1802,19 +1843,8 @@ fn a_stale_version_choice_cannot_change_a_missing_database_conflict() {
     for (name, bytes) in &before {
         assert_eq!(&fs::read(dir.0.join(name)).unwrap(), bytes);
     }
-    let ambiguous = SqliteStateStore::start_empty_after(&dir.0, NOW + 11, &current).unwrap_err();
-    let reason = ambiguous.to_string();
-    assert!(
-        reason.contains(&format!("state.db.broken-{STAMP}")),
-        "{reason}"
-    );
-    assert!(
-        reason.contains(&format!("state.db.broken-{STAMP}-wal")),
-        "{reason}"
-    );
-    for (name, bytes) in &before {
-        assert_eq!(&fs::read(dir.0.join(name)).unwrap(), bytes);
-    }
+    let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 11, &current).unwrap();
+    assert!(opened.notice.is_some());
     assert_eq!(
         fs::read(preserved(&dir, "-wal")).unwrap(),
         b"unrelated archived WAL"
@@ -2509,6 +2539,28 @@ fn a_recorded_partial_database_does_not_adopt_an_unrecorded_wal() {
         );
         assert_eq!(fs::read(dir.0.join("state.db.quarantine")).unwrap(), record);
         assert_eq!(fs::read(preserved(&dir, "-wal")).unwrap(), foreign_wal);
+        if recorded {
+            // The journal names the database only, so the WAL is not its own.
+            let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &expected).unwrap();
+            let names = opened.notice.unwrap().files;
+            let databases: Vec<_> = names
+                .iter()
+                .filter(|name| {
+                    name.starts_with("state.db.broken-")
+                        && !name.ends_with("-wal")
+                        && !name.ends_with("-shm")
+                })
+                .collect();
+            assert_eq!(databases, ["state.db.broken-20261201T000010Z"], "{names:?}");
+            assert_eq!(
+                number_and_theme(dir.0.join(databases[0])),
+                (1, "dark".to_owned())
+            );
+            assert!(!names.contains(&format!("state.db.broken-{STAMP}-wal")));
+            assert_eq!(fs::read(preserved(&dir, "")).unwrap(), original);
+            assert_eq!(fs::read(preserved(&dir, "-wal")).unwrap(), foreign_wal);
+            continue;
+        }
         let refused = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &expected).unwrap_err();
         let reason = refused.to_string();
         assert!(
