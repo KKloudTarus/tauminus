@@ -199,6 +199,24 @@ describe("InputQueue", () => {
       expect(sent[2]![1] - sent[1]![1]).toBeGreaterThanOrEqual(SIZE_APART_MS);
     });
 
+    it("does not wait until all input is out", async () => {
+      const { queue, sent, size } = noted();
+      queue.push(text("a"));
+      queue.push({
+        kind: "automatic",
+        write: async () => {
+          sent.push(["b", 0]);
+          return true;
+        },
+        finish: () => {},
+      });
+      size(90);
+      await vi.advanceTimersByTimeAsync(SIZE_APART_MS * 2);
+      expect(sent.map(([what]) => what)).toEqual(["a", "size 90", "b"]);
+      // Nothing runs on that could send a size beside later input.
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
     it("keeps it when input is dropped, and not once the pane is closed", async () => {
       const { queue, sent, size, onError } = noted();
       queue.push(text("a"));
