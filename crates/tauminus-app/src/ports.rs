@@ -1307,6 +1307,9 @@ pub trait OutputSink: Send + Sync + 'static {
 pub trait StreamFollower: Send + Sync + 'static {
     /// `lost`: the connection went; what ran may still run on its host.
     fn ended(&self, lost: bool);
+    /// The program exited by itself with a status that is not 0, before
+    /// [`Self::ended`]: no close was asked for and no connection was lost.
+    fn failed(&self, _code: u32) {}
 }
 
 /// A future the adapter returns from an object-safe trait. SSH connects and

@@ -69,7 +69,9 @@ use std::time::Duration;
 
 use tauminus_domain::agent_gate::{self, Refusal};
 use tauminus_domain::agent_launch::{AgentCli, AgentMode, LaunchToken};
-use tauminus_domain::agent_status::{AgentState, Evidence, HostTime, Source};
+use tauminus_domain::agent_status::{
+    AgentState, Evidence, ExitCause, HostTime, ProcessReport, Source, Stamp,
+};
 use tauminus_domain::notify_gate::{Notice, result_notice};
 use tauminus_domain::{AgentRef, HostRef, ProjectId, SessionId, SessionKey, TerminalSize};
 use thiserror::Error;
@@ -1442,6 +1444,32 @@ impl AgentSessions {
         self.stream_closed(session, false);
     }
 
+    /// The agent's process in stream `session` exited by itself, as its
+    /// terminal reported: the turn it ended gets its result, and the row is
+    /// told once, before the end removes it.
+    pub fn stream_exited(&self, session: SessionId, cause: ExitCause) {
+        let mut book = self.book();
+        let Some(key) = book.current_stream_key(session) else {
+            return;
+        };
+        let Some(record) = book.records.get_mut(&key) else {
+            return;
+        };
+        // The process's last report: nothing of it comes after.
+        let stamp = Stamp {
+            seq: u64::MAX,
+            at: (self.clock)(),
+        };
+        let state = record
+            .state
+            .apply(Evidence::Process(stamp, ProcessReport::Exited(cause)));
+        if state == record.state {
+            return;
+        }
+        record.accept_evidence(state);
+        self.publish(&mut book, &key);
+    }
+
     /// The connection of stream `session` was lost. The record stays, detached
     /// and stale with its last known state: its process may still run on the
     /// host, and a lost connection never makes a session disappear or look
@@ -1544,6 +1572,15 @@ impl StreamHandle {
 }
 
 impl crate::ports::StreamFollower for StreamEnd {
+    fn failed(&self, code: u32) {
+        if let (Some(sessions), Some(session)) =
+            (self.sessions.upgrade(), self.handle.session.get())
+        {
+            let code = i32::try_from(code).unwrap_or(i32::MAX);
+            sessions.stream_exited(*session, ExitCause::Exited { code });
+        }
+    }
+
     fn ended(&self, lost: bool) {
         // The flags first: a stream that is registered after this point
         // reads them, and one registered before is found below.

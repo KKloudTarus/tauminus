@@ -1721,6 +1721,13 @@ impl Close {
         let id = pump.id;
         // Whoever follows the stream hears of its end even when no view does.
         if let Some(follower) = &self.follower {
+            // Only a failure nobody asked for: not a close, not a lost link.
+            if let Some(code) = end
+                .code
+                .filter(|&code| code != 0 && !end.lost && !pump.closing)
+            {
+                follower.failed(code);
+            }
             follower.ended(end.lost);
         }
         // Taken out first: `end` may take a while to write its last lines.

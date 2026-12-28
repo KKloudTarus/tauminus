@@ -206,7 +206,9 @@ pub(crate) fn watch<R: Runtime>(app: AppHandle<R>) {
 #[derive(Default)]
 struct Watcher {
     known: HashMap<SessionKey, Observation>,
-    timers: HashMap<SessionKey, tokio::task::JoinHandle<()>>,
+    /// Each pending notice, and whether it is a Failed, which outlives the
+    /// row: an agent that died is removed right after its failure is told.
+    timers: HashMap<SessionKey, (tokio::task::JoinHandle<()>, bool)>,
 }
 
 impl Watcher {
@@ -220,7 +222,7 @@ impl Watcher {
         let notices = app.state::<AgentNotices>();
         match event {
             ListEvent::Rows(rows) => {
-                for (_, timer) in self.timers.drain() {
+                for (_, (timer, _)) in self.timers.drain() {
                     timer.abort();
                 }
                 let snapshot: HashMap<_, _> = rows
@@ -240,8 +242,13 @@ impl Watcher {
             }
             ListEvent::Change(AgentChange::Removed(key)) => {
                 self.known.remove(&key);
-                if let Some(t) = self.timers.remove(&key) {
-                    t.abort();
+                // The failure of the run that ended goes out still; its
+                // delivery forgets the session.
+                if let Some((timer, failed)) = self.timers.remove(&key) {
+                    if failed && !timer.is_finished() {
+                        return;
+                    }
+                    timer.abort();
                 }
                 notices.lock().gate.remove(&NoticeKey::Managed(key));
             }
@@ -275,18 +282,23 @@ impl Watcher {
                 let Some(due) = s.gate.report(now, &notice, kind) else {
                     return;
                 };
-                if let Some(t) = self.timers.remove(&row.key) {
+                if let Some((t, _)) = self.timers.remove(&row.key) {
                     t.abort();
                 }
                 let handle = app.clone();
                 let key = row.key.clone();
                 let project = row.project.clone();
+                let failed = kind == Notice::Failed;
+                let last = failed.then(|| row.as_ref().clone());
                 self.timers.insert(
                     row.key.clone(),
-                    tokio::spawn(async move {
-                        tokio::time::sleep(due.saturating_sub(now)).await;
-                        deliver(handle, key, project, current, show).await;
-                    }),
+                    (
+                        tokio::spawn(async move {
+                            tokio::time::sleep(due.saturating_sub(now)).await;
+                            deliver(handle, key, project, last, current, show).await;
+                        }),
+                        failed,
+                    ),
                 );
             }
         }
@@ -473,15 +485,20 @@ fn enabled(
     matches!(book.get(id, host), Ok((Value::Bool(true), _)))
 }
 
+/// `last`: the row a Failed was decided on, which is told even when the
+/// agent was removed meanwhile, and only then.
 async fn deliver<R: Runtime>(
     app: AppHandle<R>,
     key: SessionKey,
     project_id: Option<ProjectId>,
+    last: Option<AgentRow>,
     witness: Observation,
     show: impl FnOnce(&AppHandle<R>, &AgentNotification) + Send + 'static,
 ) {
     if let Err(error) = tokio::task::spawn_blocking(move || {
-        let Some(row) = app.state::<AgentsState>().sessions.row(&key) else {
+        let live = app.state::<AgentsState>().sessions.row(&key);
+        let removed = live.is_none();
+        let Some(row) = live.or(last) else {
             return;
         };
         if row.project != project_id || Observation::from(&row) != witness {
@@ -505,6 +522,10 @@ async fn deliver<R: Runtime>(
                     && tauminus_app::notify::permitted(book, kind.setting(), saved_host)
             },
         );
+        // The removal left the session to this delivery.
+        if removed {
+            notices.lock().gate.remove(&NoticeKey::Managed(key.clone()));
+        }
         let Some(kind) = kind else {
             return;
         };
@@ -741,7 +762,7 @@ pub(crate) mod tests {
     use tauminus_app::agents::AgentList;
     use tauminus_app::observer::ObservationStream;
     use tauminus_app::observer::fake::{FakeProducer, identity, status};
-    use tauminus_app::ports::{PaneSignal, RunGeneration};
+    use tauminus_app::ports::{PaneSignal, RunGeneration, TerminalEvent};
     use tauminus_domain::agent_launch::AgentCli;
     use tauminus_domain::agent_status::{
         Evidence, ExitCause, HostTime, ProcessReport, Stamp, TurnResult,
@@ -813,6 +834,7 @@ pub(crate) mod tests {
                 app.handle().clone(),
                 key.clone(),
                 None,
+                None,
                 witness,
                 move |_, notice| {
                     shown.send(notice.kind).unwrap();
@@ -845,6 +867,7 @@ pub(crate) mod tests {
                 app,
                 key,
                 row.project,
+                None,
                 witness,
                 move |_, notice| {
                     tx.send(notice.kind).unwrap();
@@ -947,7 +970,8 @@ pub(crate) mod tests {
             let delivery = watcher
                 .timers
                 .remove(&key)
-                .expect("input schedules a delivery decision");
+                .expect("input schedules a delivery decision")
+                .0;
             tauri::async_runtime::block_on(async {
                 tokio::time::timeout(timeout, delivery)
                     .await
@@ -2008,6 +2032,59 @@ pub(crate) mod tests {
                 [(agent_target(&agents[0]), Notice::Completed)]
             );
         });
+    }
+
+    /// An agent whose process fails on its own while it works in the
+    /// background is told Failed once, at once, though its row goes right
+    /// after; an exit with 0, one the user asked for or a lost connection
+    /// tells nothing. Through the session's own end, not a report.
+    #[test]
+    fn an_agent_that_exits_with_a_failure_is_told_failed_once() {
+        let (mut desk, runtime) = desk("notice-exit-failed");
+        let agents: Vec<Opened> = (0..4).map(|_| quiet_agent(&desk)).collect();
+        let sessions = Arc::clone(&desk.app.state::<AgentsState>().sessions);
+        let manager = Arc::clone(&desk.app.state::<Arc<tauminus_app::SessionManager>>());
+        let gone = |agent: &Opened| {
+            let start = std::time::Instant::now();
+            while sessions.is_agent(&agent.key) {
+                assert!(start.elapsed() < Duration::from_secs(10), "the row stays");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        runtime.block_on(async {
+            for agent in &agents {
+                desk.say(agent, 1, StatusState::Working);
+            }
+            assert_eq!(desk.after(1).await, []);
+            let end = |agent: &Opened, event| agent.output.try_send(event).unwrap();
+            end(&agents[0], TerminalEvent::Exited { code: Some(1) });
+            gone(&agents[0]);
+            assert_eq!(
+                desk.after(1).await,
+                [(agent_target(&agents[0]), Notice::Failed)]
+            );
+            end(&agents[1], TerminalEvent::Exited { code: Some(0) });
+            gone(&agents[1]);
+            manager.close(agents[2].session).unwrap();
+            end(&agents[2], TerminalEvent::Exited { code: Some(1) });
+            gone(&agents[2]);
+            end(&agents[3], TerminalEvent::Lost);
+            let start = std::time::Instant::now();
+            while sessions
+                .row(&agents[3].key)
+                .is_some_and(|row| row.attached.is_some())
+            {
+                assert!(start.elapsed() < Duration::from_secs(10), "still attached");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(
+                desk.after(10_000).await,
+                [],
+                "one notice, and only for exit 1"
+            );
+        });
+        // A click on the notice after the removal finds no agent to focus.
+        assert!(!sessions.is_agent(&agents[0].key));
     }
 
     /// A run first read with a result, in a terminal of this run of the app,
