@@ -1434,6 +1434,80 @@ async fn an_unchanged_picture_does_not_move_the_silence_deadline() {
     assert_eq!(typed.started(), 1);
 }
 
+/// The activity, the result serial and the request count of the row.
+fn asked(typed: &Typed) -> (Activity, u64, u64) {
+    let row = typed.hub.snapshot().rows[0].clone();
+    (row.status.activity, row.status.result_serial, row.request)
+}
+
+/// A question the screen shows is one request, also once its holder painted
+/// it again and another reader read it; the same question asked again after
+/// an answer is a new one.
+#[tokio::test(start_paused = true)]
+async fn a_question_read_from_the_screen_is_one_request() {
+    for same in [true, false] {
+        let typed = running("gemini-cli", GEMINI_WORKING).await;
+        typed.shows(GEMINI_ASKS).await;
+        wait(300).await;
+        assert_eq!(asked(&typed), (Activity::NeedsInput, 0, 1), "{same}");
+        typed.paints(Repaint::Start { fresh: true }).await;
+        typed
+            .draws(&format!("\x1b[?1049h\x1b[2J\x1b[H{GEMINI_ASKS}"))
+            .await;
+        wait(600).await;
+        typed.paints(Repaint::End { same }).await;
+        for step in 0..50 {
+            wait(100).await;
+            assert_eq!(asked(&typed), (Activity::NeedsInput, 0, 1), "{same} {step}");
+        }
+        assert_eq!(typed.started(), if same { 1 } else { 2 });
+        typed.enter().await;
+        typed.shows(GEMINI_WORKING).await;
+        wait(30).await;
+        typed.shows(GEMINI_ASKS).await;
+        wait(500).await;
+        assert_eq!(asked(&typed), (Activity::NeedsInput, 0, 2), "{same}");
+    }
+}
+
+/// A stopped CLI and a shell back at its prompt, marked by a primary `A`
+/// alone: a dialog printed 20 ms later, by a background job with no Enter or
+/// by a one-shot run of another process, changes nothing.
+#[tokio::test(start_paused = true)]
+async fn a_dialog_printed_after_a_stopped_cli_changes_nothing() {
+    let one_shot = ForegroundRead::OneShot(Candidate {
+        cli: CliId::new("gemini-cli").unwrap(),
+        process: identity(PID + 1),
+    });
+    for enter in [false, true] {
+        let typed = running("gemini-cli", GEMINI_WORKING).await;
+        let before = typed.row().unwrap();
+        assert_eq!(before.activity, Activity::Working);
+        typed.probe.set(
+            ProbeRoot::new(1),
+            ForegroundRead::Unavailable(Unavailable::Suspended),
+        );
+        typed.output(b"\x1b[?1049l\x1b]133;A\x07$ ").await;
+        if enter {
+            wait(500).await;
+            typed.probe.set(ProbeRoot::new(1), one_shot.clone());
+            typed.enter().await;
+            typed.output(b"\x1b]133;C\x07").await;
+        }
+        wait(20).await;
+        typed.output(GEMINI_ASKS.as_bytes()).await;
+        for step in 0..50 {
+            wait(100).await;
+            let row = typed.row().unwrap();
+            assert_eq!(
+                (row.activity, row.result, row.rule.as_ref()),
+                (Activity::Working, None, before.rule.as_ref()),
+                "{enter} {step}"
+            );
+        }
+    }
+}
+
 /// Turning a CLI's rules off in the middle of a turn ends no turn.
 #[tokio::test(start_paused = true)]
 async fn rules_turned_off_during_a_turn_leave_no_result() {
