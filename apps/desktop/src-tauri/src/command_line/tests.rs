@@ -578,3 +578,53 @@ fn a_path_value_install_made_goes_with_remove_and_an_empty_one_stays() {
     command.remove().unwrap();
     assert_eq!(path_text(&memory), "C:\\mine");
 }
+
+#[test]
+fn a_record_is_replaced_whole_and_never_written_in_place() {
+    let Setup {
+        folder: _folder,
+        command,
+        helper,
+        ..
+    } = setup();
+    command.install().unwrap();
+    let before = fs::read_to_string(command.record()).unwrap();
+    // A second name of the record's file sees a write in place.
+    let other = command.copy.with_file_name("record-link");
+    fs::hard_link(command.record(), &other).unwrap();
+    *helper.lock().unwrap() = Some("build two");
+    command.refresh().unwrap();
+    assert_eq!(fs::read_to_string(&other).unwrap(), before);
+    assert_eq!(
+        fs::read_to_string(command.record()).unwrap(),
+        record_made(b"build two", &command)
+    );
+    let mut names: Vec<_> = fs::read_dir(command.copy.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["record-link", NAME, &format!("{NAME}.sha256")]);
+}
+
+#[test]
+fn a_status_read_waits_for_a_change_in_progress() {
+    let Setup {
+        folder: _folder,
+        command,
+        ..
+    } = setup();
+    let command = Arc::new(command);
+    let changing = command.changing.lock().unwrap();
+    let (done, read) = std::sync::mpsc::channel();
+    let reader = Arc::clone(&command);
+    let thread = std::thread::spawn(move || {
+        let _ = done.send(reader.status());
+    });
+    let wait = std::time::Duration::from_millis(300);
+    assert!(read.recv_timeout(wait).is_err());
+    drop(changing);
+    let status = read.recv_timeout(std::time::Duration::from_secs(10));
+    assert!(!status.unwrap().unwrap().installed);
+    thread.join().unwrap();
+}

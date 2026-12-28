@@ -207,6 +207,12 @@ impl CommandLine {
         })
     }
 
+    /// What Settings shows: never the middle of a change, as at start.
+    fn status(&self) -> Result<CommandLineView, String> {
+        let _one = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        self.view()
+    }
+
     fn helper_path(&self) -> Result<PathBuf, String> {
         (self.helper)().ok_or_else(|| "This build of Tauminus has no helper to install.".to_owned())
     }
@@ -215,11 +221,23 @@ impl CommandLine {
         format!("{} could not be written: {error}.", self.copy.display())
     }
 
-    /// Writes over a record that is Tauminus's.
+    /// Replaces a record that is Tauminus's with a whole new file, so that a
+    /// stop in the middle leaves the one before.
     fn write_record(&self, record: &Record) -> Result<(), String> {
         let path = self.record();
-        fs::write(&path, record.text())
-            .map_err(|error| format!("{} could not be written: {error}.", path.display()))
+        let failed =
+            |error: io::Error| format!("{} could not be written: {error}.", path.display());
+        let folder = path
+            .parent()
+            .ok_or_else(|| failed(io::ErrorKind::InvalidInput.into()))?;
+        let mut new = tempfile::Builder::new()
+            .prefix("tauminus.record-")
+            .tempfile_in(folder)
+            .map_err(failed)?;
+        new.write_all(record.text().as_bytes()).map_err(failed)?;
+        new.as_file().sync_all().map_err(failed)?;
+        new.persist(&path).map_err(|error| failed(error.error))?;
+        Ok(())
     }
 
     /// Records a first copy, in a new file or in a record Tauminus wrote.
@@ -578,7 +596,7 @@ async fn change(
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn command_line_status(state: State<'_>) -> Result<CommandLineView, CommandError> {
-    change(Arc::clone(&state), CommandLine::view).await
+    change(Arc::clone(&state), CommandLine::status).await
 }
 
 #[tauri::command]
