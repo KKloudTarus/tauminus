@@ -1429,7 +1429,8 @@ helper went away with [ADR 0052](0052-remove-tmux-and-herdr.md).
   0.0.8 installs beside earlier releases on a host. No release has shipped
   0.0.7. An earlier build of it still knows the withdrawn modes, and nothing
   starts them.
-- The Windows helper has `version` and the `tauminus` command, which the desktop
-  starts from a checked copy. It keeps no terminals until #1143.
+- The Windows helper has `version`, the `hold` modes
+  ([ADR 0053](0053-session-holders.md#on-windows)) and the `tauminus` command.
+  The desktop starts a holder and the command each from a checked copy.
 - `~/.local/state/tauminus/agents` on a host is no longer read or written.
   Tauminus does not delete it.
