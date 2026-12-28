@@ -20,7 +20,7 @@ import { fakeAgents } from "@/ipc/fake-agents.ts";
 import type { AgentKeyView } from "@/ipc/agents.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
 import type { LiveSessionView } from "@/ipc/index.ts";
-import type { SessionClient } from "@/ipc/sessions.ts";
+import { type SessionClient, SessionCommandError } from "@/ipc/sessions.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
@@ -961,4 +961,40 @@ describe("an agent shown on the phone's Terminal", () => {
       expect(agent).toEqual(agent.map(() => ({ kind: "agent", drawn: true })));
     },
   );
+});
+describe("a terminal turned inert behind its repair field while a notice waits", () => {
+  // The keyboard falls to the page with nothing done: the person is still at the notice.
+  it("gives the agent the keyboard", async () => {
+    const made = await paneless();
+    let fail!: () => void;
+    const open = vi.spyOn(made.backend.client, "open").mockImplementation(
+      () =>
+        new Promise((_, reject) => {
+          fail = () =>
+            reject(new SessionCommandError({ code: "folder_unavailable", message: "No folder" }));
+        }),
+    );
+    onTestFinished(() => open.mockRestore());
+    made.app.workspace.newTab(HOME_TERMINAL);
+    made.app.focusActivePane();
+    const opening = made.app.workspace.activeTab!.focused;
+    await waitFor(() => expect(paneView(opening)?.contains(document.activeElement)).toBe(true));
+    const release = made.backend.hold();
+    made.lifecycle.openAgentNotice(made.key);
+    await waitFor(() => expect(made.backend.lists).toBe(1));
+    fail();
+    await waitFor(() =>
+      expect(made.app.workspace.terminal(opening)?.getStatus()).toMatchObject({
+        projectFolder: true,
+      }),
+    );
+    await waitFor(() => expect(document.activeElement).toBe(document.body));
+    release();
+    await waitFor(() => expect(made.backend.attached).toEqual(["session-1"]));
+    const pane = () => paneView(made.app.workspace.activeTab!.focused);
+    await waitFor(() => expect(pane()?.contains(document.activeElement)).toBe(true));
+    await settle();
+    await userEvent.keyboard("{Enter}");
+    await waitFor(() => expect(made.backend.written).toEqual(["\r"]));
+  });
 });

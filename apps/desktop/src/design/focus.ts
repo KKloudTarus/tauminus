@@ -145,15 +145,13 @@ export function stillAtPick(): () => boolean {
   const then = new WeakSet(openOverlays());
   const active = document.activeElement;
   const pick = active === null ? undefined : new WeakRef(active);
-  const opener = active?.closest(OVERLAY) ? outside : undefined;
   return () => {
     if (inputs !== inputsThen || !openOverlays().every((one) => then.has(one))) return false;
     const now = document.activeElement;
     const there = pick?.deref();
     if (now === there) return true;
     if (handed && handed.at > at && handed.element.deref() === now) return true;
-    if (!gone(there)) return false;
-    return focusFellBack() || now === opener?.deref();
+    return gone(there) && focusFellBack();
   };
 }
 
