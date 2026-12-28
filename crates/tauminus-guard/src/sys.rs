@@ -49,26 +49,31 @@ pub(crate) fn peer_pid(stream: &UnixStream) -> io::Result<i32> {
 }
 
 /// When `pid` started, as it is noted while it runs, to know it again: a
-/// number is used for another process later.
+/// number is used for another process later. It is what the system says, or
+/// nothing: a time that is only near would fit another process too.
 pub(crate) fn noted_start(pid: u32) -> Option<u64> {
-    if cfg!(target_os = "linux") {
-        return start_ticks(pid);
-    }
-    let _ = pid;
-    now_seconds()
+    started(pid)
 }
 
-/// Whether [`is_noted`] knows a process by its start alone. Elsewhere another
-/// that got its number within a minute passes too.
-pub(crate) const EXACT_STARTS: bool = cfg!(target_os = "linux");
+/// Whether a noted start is always the one that the system says. Off Linux,
+/// earlier releases noted the clock's time instead.
+fn always_exact() -> bool {
+    #[cfg(test)]
+    if tests::NEAR.get() {
+        return false;
+    }
+    cfg!(target_os = "linux")
+}
 
 /// Whether the process of which the system says that it started at `started` is
-/// the one whose start was noted.
-pub(crate) fn is_noted(started: u64, noted: u64) -> bool {
-    if EXACT_STARTS {
-        return started == noted;
+/// the one whose start was noted, as the system said it if `exact`. `None` when
+/// nobody can tell: the noted time is only near, and another process may have
+/// got the number within that minute.
+pub(crate) fn is_noted(started: u64, noted: u64, exact: bool) -> Option<bool> {
+    if exact || always_exact() {
+        return Some(started == noted);
     }
-    started_near(started, noted)
+    (!started_near(started, noted)).then_some(false)
 }
 
 /// When the process that has the number `pid` now started, `None` when nobody
@@ -85,10 +90,10 @@ pub(crate) fn started(pid: u32) -> Option<u64> {
     start_seconds(pid).or_else(|| start_seconds(pid))
 }
 
-/// Whether a process that started at `started` is the one that was noted soon
-/// after its start. The system keeps the clock's time of the start, in whole
-/// seconds, so it stays the same when the clock is set. One that seems to be
-/// older got the number after the clock was set back.
+/// Whether a process that started at `started` may be the one that was noted
+/// soon after its start. The system keeps the clock's time of the start, in
+/// whole seconds, so it stays the same when the clock is set. One that seems to
+/// be older got the number after the clock was set back.
 fn started_near(started: u64, noted: u64) -> bool {
     (noted.saturating_sub(60)..=noted + 1).contains(&started)
 }
@@ -99,11 +104,6 @@ fn start_ticks(pid: u32) -> Option<u64> {
     // The name before the third field may hold any character.
     let rest = stat.rsplit_once(") ")?.1;
     rest.split(' ').nth(19)?.trim().parse().ok()
-}
-
-fn now_seconds() -> Option<u64> {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    now.ok().map(|now| now.as_secs())
 }
 
 /// The clock's time when the process started. There is no safe call for it.
@@ -250,15 +250,27 @@ pub(crate) mod tests {
         /// Whether nobody can tell this thread when a process started, as
         /// when the system starts no `ps`.
         pub(crate) static BLIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Whether a start that an earlier release noted is only near, as on
+        /// macOS, also where this test runs on Linux.
+        pub(crate) static NEAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     #[test]
     fn a_process_is_known_by_its_start() {
         let me = std::process::id();
         let (now, noted) = (started(me).unwrap(), noted_start(me).unwrap());
-        assert!(is_noted(now, noted));
-        // A tick, or on macOS more than what `ps` rounds away.
-        assert!(!is_noted(now, 1));
+        assert_eq!(is_noted(now, noted, true), Some(true));
+        for other in [now - 1, now + 1, 1] {
+            assert_eq!(is_noted(now, other, true), Some(false));
+        }
+        // What an earlier release noted there fits others too.
+        NEAR.set(true);
+        assert_eq!(is_noted(now, noted, true), Some(true));
+        for near in [now, now + 1, now + 59] {
+            assert_eq!(is_noted(now, near, false), None);
+        }
+        assert_eq!(is_noted(now, 1, false), Some(false));
+        NEAR.set(false);
         assert!(started_near(1_000_000, 1_000_000));
         assert!(started_near(1_000_001, 1_000_000));
         // One that got the number later, also when the clock was set back.

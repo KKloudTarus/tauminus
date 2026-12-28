@@ -20,6 +20,7 @@ fn record() -> Record {
         pid: Some(2),
         holder_start: None,
         pid_start: None,
+        exact_starts: true,
         started: 3,
         boot: boot(),
         version: "0.0.7".into(),

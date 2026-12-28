@@ -236,17 +236,19 @@ struct Process {
 
 impl Process {
     /// The one that has the number now, unless it is known to be another than
-    /// the one whose start was noted. Nobody can tell when that failed either.
-    fn noted(number: u32, start: Option<u64>) -> Option<Self> {
+    /// the one whose start was noted. Its start is known only if it is surely
+    /// that one: nobody can tell when the noted start is missing, or only near.
+    fn noted(number: u32, start: Option<u64>, exact: bool) -> Option<Self> {
         let pid = i32::try_from(number).ok()?;
         if pid <= 1 || !exists(pid) {
             return None;
         }
-        let starts = sys::started(number).zip(start);
-        let started = starts.map(|(started, _)| started);
-        starts
-            .is_none_or(|(started, noted)| sys::is_noted(started, noted))
-            .then_some(Self { pid, started })
+        let started = sys::started(number);
+        let same = started
+            .zip(start)
+            .and_then(|(started, noted)| sys::is_noted(started, noted, exact));
+        let started = started.filter(|_| same == Some(true));
+        (same != Some(false)).then_some(Self { pid, started })
     }
 
     /// The one that listens for a session, and the connection to it.
@@ -267,7 +269,7 @@ impl Process {
             return Some(false);
         }
         let (started, noted) = self.started.zip(record.holder_start)?;
-        Some(sys::is_noted(started, noted))
+        sys::is_noted(started, noted, record.exact_starts)
     }
 }
 
@@ -331,12 +333,7 @@ impl<'a> Original<'a> {
     fn wrote(&self, record: &Record) -> Option<bool> {
         let last = self.last.borrow();
         let as_before = last.as_ref().and_then(|last| last.is_of_holder_of(record));
-        // A start that is only near proves nothing by itself: another holder
-        // may have the number since.
-        let by_start = || {
-            let wrote = self.holder.as_ref()?.wrote(record, self.boot);
-            wrote.filter(|wrote| !wrote || sys::EXACT_STARTS)
-        };
+        let by_start = || self.holder.as_ref()?.wrote(record, self.boot);
         as_before
             .or_else(by_start)
             .or_else(|| self.answers().then_some(true))
@@ -390,7 +387,7 @@ fn runs(record: &Record) -> bool {
 /// That process. A holder runs as the owner of its files, so it is none of
 /// another user's.
 fn recorded(record: &Record) -> Option<Process> {
-    let holder = Process::noted(record.holder, record.holder_start)?;
+    let holder = Process::noted(record.holder, record.holder_start, record.exact_starts)?;
     alive(holder.pid).then_some(holder)
 }
 
@@ -404,7 +401,8 @@ fn stays(record: &Record, boot: &str) -> bool {
 fn left_program(record: &Record, boot: &str) -> Option<Process> {
     let number = record.program()?;
     let there = place::same_boot(&record.boot, boot);
-    let program = there.then(|| Process::noted(number, record.pid_start))??;
+    let noted = || Process::noted(number, record.pid_start, record.exact_starts);
+    let program = there.then(noted)??;
     let told = OUTLIVES || program.started.is_some();
     (told && leads(program.pid)).then_some(program)
 }
@@ -634,7 +632,8 @@ pub(crate) fn drop_record(folder: &Path, id: HeldId, told: bool) -> io::Result<(
 /// Ends a session without its secret, as its owner can. A holder that does
 /// not react is killed, and then what its program left running. `false` when
 /// nothing of it ran. Fails unless nothing does afterwards, also where nobody
-/// can tell.
+/// can tell. With [`TimedOut`](io::ErrorKind::TimedOut) it is still on its way,
+/// and any other error says that this cannot end it.
 pub(crate) fn stop(folder: &Path, id: HeldId) -> io::Result<bool> {
     check(folder)?;
     let boot = place::boot();
@@ -691,6 +690,11 @@ fn end_holder(original: Original<'_>) -> io::Result<(bool, Option<Record>)> {
     Ok((true, original.last_word()?))
 }
 
+fn unknown_holder() -> io::Error {
+    let reason = "nobody can tell which process its holder is";
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
 fn unreadable() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "its record is unreadable")
 }
@@ -723,7 +727,8 @@ fn end(
             Some(false) => return Ok(true),
             None if answers() => {}
             // It may be the holder, just closing.
-            None => return within(time, gone),
+            None if within(time, gone)? => return Ok(true),
+            None => return Err(unknown_holder()),
         }
         match nix::sys::signal::kill(Pid::from_raw(pid), signal) {
             Ok(()) | Err(nix::Error::ESRCH) => {}
@@ -752,10 +757,11 @@ fn end(
     let Some(target) = confirmed(target, holder.started, answers) else {
         // With a start to compare, that one is gone. Without, it may be the
         // holder, just closing.
-        return within(time, || {
+        let gone = within(time, || {
             look();
             Ok(holder.started.is_some() || !alive(holder.pid))
-        });
+        })?;
+        return gone.then_some(true).ok_or_else(unknown_holder);
     };
     let gone = || {
         look();
@@ -876,8 +882,9 @@ fn end_left(left: impl Fn() -> Option<Process>) -> io::Result<()> {
     if within(Duration::from_secs(1), over)? || left().is_none() {
         return Ok(());
     }
-    let reason = "its program did not end";
-    Err(io::Error::new(io::ErrorKind::TimedOut, reason))
+    // It is another user's, or nobody can tell which process it is.
+    let reason = "its program cannot be ended";
+    Err(io::Error::new(io::ErrorKind::PermissionDenied, reason))
 }
 
 /// Whether `done` became true in `time`.
@@ -997,9 +1004,8 @@ mod tests {
         let found = |started| Some(Process { pid: 7, started });
         original.holder = found(Some(1000));
         for connected in [true, false] {
-            // Its start alone tells only where the system says that exactly.
-            let known = connected || sys::EXACT_STARTS;
-            assert_eq!(its(&original, 7, Some(1000)), known.then_some(true));
+            // Its start tells, since the system said it.
+            assert_eq!(its(&original, 7, Some(1000)), Some(true));
             // Another holder took the session's name.
             assert_eq!(its(&original, 8, Some(1000)), Some(false));
             // And it has the same number by now.
@@ -1477,7 +1483,9 @@ mod unix_tests {
         let another: Starts = |_| Some(200);
         let later: Starts = |n| Some(if n == 0 { 100 } else { 200 });
         let unknown: Starts = |_| None;
-        let case = |starts: Starts, has: Has, gone: bool, signals: &str| {
+        type Ends = Result<bool, io::ErrorKind>;
+        let refused: Ends = Err(io::ErrorKind::InvalidData);
+        let case = |starts: Starts, has: Has, ends: Ends, signals: &str| {
             let what = format!("{:?}, {has:?}", [starts(0), starts(1)]);
             let mut child = Command::new("/bin/sh")
                 .args([
@@ -1510,32 +1518,32 @@ mod unix_tests {
                     // Time to note a signal.
                     pause(500);
                 }
-                (ended.unwrap(), left)
+                (ended.map_err(|error| error.kind()), left)
             });
             let mut got = String::new();
             said.read_to_string(&mut got).unwrap();
             let got = got.replace('\n', " ") + if left { "" } else { "KILL" };
-            assert_eq!((ended, got.trim_end()), (gone, signals), "{what}");
-            if gone && left && has == Has::Nothing {
+            assert_eq!((ended, got.trim_end()), (ends, signals), "{what}");
+            if ends.is_ok() && left && has == Has::Nothing {
                 let most = usize::from(signals == "TERM");
                 assert_eq!(looks.get(), most, "{what}: the wait ends at once");
             }
         };
         std::thread::scope(|scope| {
-            for (starts, has, gone, signals) in [
-                (same, Has::Nothing, true, "TERM KILL"),
-                (same, Has::Lock, true, "TERM KILL"),
-                (same, Has::Successor, true, "TERM KILL"),
-                (another, Has::Nothing, true, ""),
-                (another, Has::Lock, true, ""),
-                (later, Has::Nothing, true, "TERM"),
-                (later, Has::Lock, true, "TERM"),
-                (unknown, Has::Nothing, false, ""),
-                (unknown, Has::Lock, false, ""),
-                (unknown, Has::Successor, false, ""),
-                (unknown, Has::Socket, true, "TERM KILL"),
+            for (starts, has, ends, signals) in [
+                (same, Has::Nothing, Ok(true), "TERM KILL"),
+                (same, Has::Lock, Ok(true), "TERM KILL"),
+                (same, Has::Successor, Ok(true), "TERM KILL"),
+                (another, Has::Nothing, Ok(true), ""),
+                (another, Has::Lock, Ok(true), ""),
+                (later, Has::Nothing, Ok(true), "TERM"),
+                (later, Has::Lock, Ok(true), "TERM"),
+                (unknown, Has::Nothing, refused, ""),
+                (unknown, Has::Lock, refused, ""),
+                (unknown, Has::Successor, refused, ""),
+                (unknown, Has::Socket, Ok(true), "TERM KILL"),
             ] {
-                scope.spawn(move || case(starts, has, gone, signals));
+                scope.spawn(move || case(starts, has, ends, signals));
             }
         });
     }
@@ -1662,7 +1670,7 @@ mod unix_tests {
                     started: None,
                     next: None,
                     last: false,
-                    ends: Err(io::ErrorKind::TimedOut),
+                    ends: Err(io::ErrorKind::InvalidData),
                 },
                 Successor {
                     what: "the same number half a minute later, nothing written",
@@ -1817,9 +1825,9 @@ mod unix_tests {
         (record.holder, record.holder_start) = (holder.id(), Some(1));
         beside(holder, || {
             let lock = files.try_lock().unwrap();
-            assert_eq!(noted(record.clone()), io::ErrorKind::TimedOut);
+            assert_eq!(noted(record.clone()), io::ErrorKind::InvalidData);
             drop(lock);
-            assert_eq!(noted(record.clone()), io::ErrorKind::TimedOut);
+            assert_eq!(noted(record.clone()), io::ErrorKind::InvalidData);
             assert!(alive(i32::try_from(record.holder).unwrap()));
         });
         // The first process is most often another user's.
@@ -1829,7 +1837,7 @@ mod unix_tests {
 
         // So with a program. The list does not say which process it may be.
         (record.pid, record.pid_start) = (Some(program.id()), Some(1));
-        assert_eq!(noted(record), io::ErrorKind::TimedOut);
+        assert_eq!(noted(record), io::ErrorKind::PermissionDenied);
         assert!(leads(program.0));
         let id = id.to_string();
         let (listed, _) = entries(&folder).unwrap();
@@ -1837,6 +1845,58 @@ mod unix_tests {
         assert_eq!(listed.state, State::Orphaned);
         assert_eq!(listed.record.unwrap().pid, None);
         sys::tests::BLIND.set(false);
+    }
+
+    /// An earlier release noted the clock's time on macOS. Another process may
+    /// have got the number within that minute, so such a start names nobody.
+    /// One that the system said still does, also when nobody answers.
+    #[test]
+    fn a_stop_does_not_take_a_near_start_for_the_same_process() {
+        sys::tests::NEAR.set(true);
+        for exact in [false, true] {
+            for later in if exact { 0..1 } else { 0..2 } {
+                let what = format!("exact: {exact}, noted {later} later");
+                let dir = TestDir::new();
+                let folder = dir.path().join("hold");
+                sys::create_private_dir(&folder).unwrap();
+                let start = |pid| sys::started(pid).map(|start| start + later);
+                let listed = || entries(&folder).unwrap().0.pop();
+
+                // The holder that is noted is gone, and this one has its number.
+                let id = HeldId::from_bytes([1; 16]);
+                let files = dead(&folder, id);
+                let holder = sleeps();
+                let mut record = Record::of_this_process();
+                record.exact_starts = exact;
+                (record.holder, record.holder_start) = (holder.id(), start(holder.id()));
+                files.note_record(&record).unwrap();
+                let pid = i32::try_from(holder.id()).unwrap();
+                let (stopped, state, runs) = beside(holder, || {
+                    let state = listed().unwrap().state;
+                    let stopped = stop(&folder, id).map_err(|error| error.kind());
+                    (stopped, state, alive(pid))
+                });
+                let ends = |refused| if exact { Ok(true) } else { Err(refused) };
+                assert_eq!(state, State::Unreachable, "{what}");
+                assert_eq!(stopped, ends(io::ErrorKind::InvalidData), "{what}");
+                assert_eq!(runs, !exact, "{what}");
+
+                // The same with the program that a dead holder left.
+                let program = Leader::new();
+                let mut record = Record::of_this_process();
+                record.exact_starts = exact;
+                (record.pid, record.pid_start) = (Some(program.id()), start(program.id()));
+                files.note_record(&record).unwrap();
+                let left = listed().unwrap();
+                assert_eq!(left.state, State::Orphaned, "{what}");
+                let named = left.record.unwrap().pid;
+                assert_eq!(named, exact.then(|| program.id()), "{what}");
+                let stopped = stop(&folder, id).map_err(|error| error.kind());
+                assert_eq!(stopped, ends(io::ErrorKind::PermissionDenied), "{what}");
+                assert_eq!(leads(program.0), !exact, "{what}");
+            }
+        }
+        sys::tests::NEAR.set(false);
     }
 
     /// A script that leads a session, as the program of a holder does, and
@@ -2014,7 +2074,7 @@ mod unix_tests {
                 dated: false,
                 forgets: Some(false),
             });
-            assert_eq!(stopped.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert_eq!(stopped.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
             assert_eq!(run, [true, true]);
             let listed = listed.expect("it is not forgotten");
             assert_eq!(listed.state, State::Orphaned);
@@ -2085,7 +2145,7 @@ mod unix_tests {
         assert!(end_left(|| None).is_ok());
         assert!(end_left(replaced).is_ok());
         let refused = end_left(|| known(None)).unwrap_err();
-        assert_eq!(refused.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
         assert!(leads(program.0), "it was not known to be the program");
         assert!(end_left(|| known(Some(1))).is_ok());
         assert!(!leads(program.0));

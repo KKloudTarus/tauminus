@@ -348,6 +348,7 @@ fn prepare() -> Result<Prepared, String> {
         pid: None,
         holder_start: sys::noted_start(std::process::id()),
         pid_start: None,
+        exact_starts: true,
         started: place::now_ms(),
         boot: place::boot(),
         version: env!("CARGO_PKG_VERSION").into(),

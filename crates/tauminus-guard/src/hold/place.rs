@@ -72,6 +72,10 @@ pub(super) struct Record {
     pub(super) holder_start: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) pid_start: Option<u64>,
+    /// Whether the system said those two. Earlier releases noted the clock's
+    /// time on macOS, which fits other processes too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) exact_starts: bool,
     /// Milliseconds since 1970.
     pub(super) started: u64,
     /// Which start of the machine this belongs to.
@@ -123,6 +127,7 @@ impl Record {
             pid: None,
             holder_start: Some(0),
             pid_start: None,
+            exact_starts: true,
             started: 1,
             boot: boot(),
             version: "1".into(),
@@ -631,6 +636,7 @@ mod tests {
             pid: None,
             holder_start: None,
             pid_start: None,
+            exact_starts: true,
             started: 1,
             boot: boot(),
             version: "1".into(),

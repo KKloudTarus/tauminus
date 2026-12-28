@@ -74,13 +74,14 @@ pub(crate) fn noted_start(pid: u32) -> Option<u64> {
     started(pid)
 }
 
-/// Whether [`is_noted`] knows a process by its start alone.
-pub(crate) const EXACT_STARTS: bool = true;
-
 /// Whether the process of which the system says that it started at `started` is
-/// the one whose start was noted.
-pub(crate) fn is_noted(started: u64, noted: u64) -> bool {
-    started == noted
+/// the one whose start was noted. Here that always tells.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the same call as on Unix, where nobody may be able to tell"
+)]
+pub(crate) fn is_noted(started: u64, noted: u64, _exact: bool) -> Option<bool> {
+    Some(started == noted)
 }
 
 /// When the process that has the number `pid` now started, `None` when nobody
@@ -244,7 +245,7 @@ mod tests {
     fn this_process_is_known_by_its_start() {
         let pid = std::process::id();
         let (now, noted) = (started(pid).unwrap(), noted_start(pid).unwrap());
-        assert!(is_noted(now, noted));
-        assert!(!is_noted(now, noted + 1));
+        assert_eq!(is_noted(now, noted, false), Some(true));
+        assert_eq!(is_noted(now, noted + 1, false), Some(false));
     }
 }

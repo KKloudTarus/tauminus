@@ -88,7 +88,7 @@ use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use tauminus_domain::hold::{HeldId, NOTHING_RUNS, TOLD};
+use tauminus_domain::hold::{HeldId, NOTHING_RUNS, STILL_ENDING, TOLD};
 
 use crate::say;
 
@@ -192,12 +192,20 @@ impl Task {
                 within(folder, &|folder| list::drop_record(&folder, id, told))
             }
             Self::Stop(folder, id) => within(folder, &|folder| {
-                if list::stop(&folder, id)? {
-                    return Ok(());
+                // Whoever asked can tell these from a stop that is refused.
+                match list::stop(&folder, id) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => {
+                        say(io::stdout(), format_args!("{NOTHING_RUNS}"));
+                        Err(io::Error::new(io::ErrorKind::NotFound, "no holder runs"))
+                    }
+                    Err(error) => {
+                        if error.kind() == io::ErrorKind::TimedOut {
+                            say(io::stdout(), format_args!("{STILL_ENDING}"));
+                        }
+                        Err(error)
+                    }
                 }
-                // Whoever asked can tell this from a stop that failed.
-                say(io::stdout(), format_args!("{NOTHING_RUNS}"));
-                Err(io::Error::new(io::ErrorKind::NotFound, "no holder runs"))
             }),
             Self::Connect(folder, id) => within(folder, &|folder| list::connect(&folder, id)),
         }
