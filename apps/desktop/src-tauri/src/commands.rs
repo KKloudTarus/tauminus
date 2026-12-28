@@ -498,7 +498,7 @@ mod bench_path_tests {
     fn leaves_env_empty_without_bench_profile() {
         let mut base = LocalShell::default();
         apply_bench_pty_path_from(&mut base, None, Some("/tmp/tools"));
-        assert!(base.env.is_empty());
+        assert_eq!(base.env.len(), 0);
     }
 
     #[test]

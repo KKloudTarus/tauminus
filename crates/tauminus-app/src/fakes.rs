@@ -258,6 +258,7 @@ pub(crate) struct FakeSftp {
     pub(crate) running: AtomicUsize,
     pub(crate) most_at_once: AtomicUsize,
     pub(crate) downloads: Mutex<Vec<crate::ports::Download>>,
+    pub(crate) download_error: Mutex<Option<crate::ports::SftpError>>,
     pub(crate) uploads: Mutex<Vec<crate::ports::Upload>>,
     /// Transfers that fail as a dropped connection would, before one works.
     pub(crate) drops: AtomicUsize,
@@ -997,7 +998,14 @@ impl crate::ports::SftpPort for FakeSftp {
         cancel: watch::Receiver<()>,
     ) -> BoxFuture<'a, Result<u64, crate::ports::SftpError>> {
         self.downloads.lock().unwrap().push(job.clone());
-        Box::pin(self.transfer(job.remote.clone(), job.resume, progress, cancel))
+        let error = self.download_error.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(error) = error {
+                return Err(error);
+            }
+            self.transfer(job.remote.clone(), job.resume, progress, cancel)
+                .await
+        })
     }
     fn download_interactive<'a>(
         &'a self,
