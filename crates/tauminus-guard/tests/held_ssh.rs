@@ -1418,3 +1418,160 @@ fn a_session_without_its_key_is_shown_and_not_forgotten() {
         assert!(host.sessions().contains("running"));
     });
 }
+
+/// A program that goes on once its holder is killed, and its process.
+async fn outliving(host: &Host, run: &Run, id: SessionId) -> nix::unistd::Pid {
+    let options = SessionOptions::default();
+    let mut screen = screen(run.open(id, &options).await.unwrap());
+    // Without job control, which needs the terminal that goes.
+    let script = "exec sh -c 'trap \"\" HUP; echo \"pid=$$.\"; \
+                  while :; do sleep 0.1; done 2>/dev/null'\n";
+    screen.type_in(script).await;
+    let pid = loop {
+        let said = screen.text.rsplit_once("pid=").and_then(|(_, rest)| {
+            let (pid, _) = rest.split_once('.')?;
+            pid.parse::<i32>().ok()
+        });
+        if let Some(pid) = said {
+            break pid;
+        }
+        let event = tokio::time::timeout(SOON, screen.stream.events.recv()).await;
+        match event.expect("the program says its number") {
+            Some(TerminalEvent::Output(bytes)) => {
+                screen.text.push_str(&String::from_utf8_lossy(&bytes));
+            }
+            Some(_) => {}
+            None => panic!("the session ended: {:?}", screen.text),
+        }
+    };
+    drop(screen);
+    let name = HeldId::from_bytes(id.get().to_be_bytes()).to_string();
+    let all = host.sessions();
+    let mut lines = all
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap());
+    let line = lines.find(|line| line["id"] == name).unwrap();
+    let holder = i32::try_from(line["record"]["holder"].as_i64().unwrap()).unwrap();
+    let holder = nix::unistd::Pid::from_raw(holder);
+    nix::sys::signal::kill(holder, nix::sys::signal::Signal::SIGKILL).unwrap();
+    nix::unistd::Pid::from_raw(pid)
+}
+
+struct Killed(nix::unistd::Pid);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = nix::sys::signal::kill(self.0, nix::sys::signal::Signal::SIGKILL);
+    }
+}
+
+/// Every session of `run`, once each is known to be lost.
+async fn all_lost(run: &Run, count: usize) -> SessionManager {
+    let sessions = SessionManager::new(SessionConfig::default());
+    run.shells.restore(&sessions, None).await;
+    eventually("the loss", || {
+        let all = sessions.list();
+        all.len() == count && all.iter().all(|one| one.end.is_some_and(|end| end.lost))
+    })
+    .await;
+    assert!(sessions.list().iter().all(|one| !one.seen));
+    sessions
+}
+
+/// A tab in the background gets its view before anybody looks at it. Only a
+/// page that says the words were on screen, or a closed tab, ends the warning.
+#[test]
+fn a_warning_of_a_host_nobody_saw_is_there_at_each_start() {
+    let Some(host) = Host::start(&[]) else { return };
+    runtime().block_on(async {
+        let run = host.run();
+        let (shown, closed) = (SessionId::new(1), SessionId::new(2));
+        let programs = [
+            Killed(outliving(&host, &run, shown).await),
+            Killed(outliving(&host, &run, closed).await),
+        ];
+        drop(run);
+        eventually("both programs without a holder", || {
+            host.sessions().matches("\"orphaned\"").count() == 2
+        })
+        .await;
+
+        let run = host.run();
+        let sessions = all_lost(&run, 2).await;
+        drop((sessions, run));
+
+        let run = host.run();
+        let sessions = all_lost(&run, 2).await;
+        for (id, program) in [shown, closed].into_iter().zip(&programs) {
+            let page = Page::default();
+            let attached = sessions.attach_view(id, page.clone()).await.unwrap();
+            assert!(attached.recovery);
+            let screens = page.0.lock().unwrap();
+            let words = &screens.last().unwrap().contents;
+            assert!(words.contains(&program.0.to_string()), "{words}");
+        }
+        drop((sessions, run));
+
+        let run = host.run();
+        let sessions = all_lost(&run, 2).await;
+        let attached = sessions.attach_view(shown, Page::default()).await.unwrap();
+        sessions
+            .confirm_display(shown, attached.view)
+            .await
+            .unwrap();
+        eventually("the end of the warning that was read", || {
+            run.files.load().unwrap().len() == 1
+        })
+        .await;
+        sessions.close_and_wait(closed).await.unwrap();
+        eventually("the end of the warning that was closed", || {
+            run.files.load().unwrap().is_empty() && host.sessions().is_empty()
+        })
+        .await;
+        for program in &programs {
+            nix::sys::signal::kill(program.0, None).unwrap();
+        }
+    });
+}
+
+/// A list that leaves sessions out does not say that a program ended.
+#[test]
+fn a_partial_list_of_a_host_leaves_its_warning() {
+    let Some(host) = Host::start(&[]) else { return };
+    runtime().block_on(async {
+        let run = host.run();
+        let id = SessionId::new(1);
+        let program = Killed(outliving(&host, &run, id).await);
+        drop(run);
+        eventually("a program without a holder", || {
+            host.sessions().contains("\"orphaned\"")
+        })
+        .await;
+
+        // The first list names the program, and each one after it is cut off.
+        let partial = host.home.join("partial");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = hold-list ]; then\n  \
+             if [ -e {seen} ]; then echo '{{\"more\":true}}'; exit 0; fi\n  \
+             : > {seen}\nfi\nexec {helper} \"$@\"\n",
+            seen = host.home.join("seen").display(),
+            helper = host.helper.display(),
+        );
+        std::fs::write(&partial, script).unwrap();
+        std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run = host.run_with(partial.to_str().unwrap());
+        let sessions = all_lost(&run, 1).await;
+        assert!(host.home.join("seen").exists());
+        // What would clear it comes after the loss is told.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop((sessions, run));
+
+        let run = host.run();
+        let sessions = all_lost(&run, 1).await;
+        let page = Page::default();
+        sessions.attach_view(id, page.clone()).await.unwrap();
+        let screens = page.0.lock().unwrap();
+        let words = &screens.last().unwrap().contents;
+        assert!(words.contains(&program.0.to_string()), "{words}");
+    });
+}

@@ -312,10 +312,12 @@ impl HolderDial for HostDial {
     fn orphan(&self) -> BoxFuture<'_, Result<Option<u32>, String>> {
         Box::pin(async move {
             let there = self.holders.listed().await?;
-            Ok(match there.find(self.id).map(|one| one.session.state) {
-                Some(KeptState::Orphaned { pid }) => pid,
-                _ => None,
-            })
+            let whole = there.covers(self.known().as_deref());
+            match there.find(self.id).map(|one| one.session.state) {
+                Some(KeptState::Orphaned { pid }) => Ok(pid),
+                None if !whole => Err("the host's list may leave this session out".into()),
+                _ => Ok(None),
+            }
         })
     }
 }
