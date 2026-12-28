@@ -227,7 +227,7 @@ export interface SessionEvents {
    * Called once when the session ends. `lost` says the connection went
    * away first: the remote shell may still be there to connect to again.
    */
-  onExit(exitCode: number | null, lost?: boolean, outputBytes?: number): void;
+  onExit(exitCode: number | null, lost?: boolean, outputBytes?: number, recovery?: string): void;
   /** This desktop's host-verified right to write and resize this session. */
   onGrid?: (size: GridSize) => void;
   onScreenGap?: () => void;
@@ -448,6 +448,7 @@ async function withHostOpen<T>(
 interface SessionStream {
   readonly channels: readonly [Channel<OutputFrame>, Channel<SessionExit>];
   readonly ended: () => boolean;
+  confirmRecovery(session: TerminalSession, view: number): void;
   /** Hands on what was held, in order, and everything after it at once. */
   release(): void;
   /** Hands on nothing, now or later. */
@@ -469,9 +470,19 @@ function sessionStream(events: SessionEvents, benchmark: boolean, held = false):
   let checkpoints = 0;
   /** An exit that came before a checkpoint sent ahead of it. */
   let owed: SessionExit | undefined;
+  let recovery = false;
+  let confirmRecovery: (() => void) | undefined;
   const report = (event: SessionExit) => {
     owed = checkpoints < event.checkpoints ? event : undefined;
-    if (!owed) events.onExit(event.exitCode, event.lost, event.outputBytes);
+    if (!owed) {
+      if (typeof event.recovery === "string" && event.recovery.length > 0) {
+        recovery = true;
+        confirmRecovery?.();
+        events.onExit(event.exitCode, event.lost, event.outputBytes, event.recovery);
+      } else {
+        events.onExit(event.exitCode, event.lost, event.outputBytes);
+      }
+    }
   };
   let index = 0;
   const show = (frame: OutputFrame) => {
@@ -502,6 +513,12 @@ function sessionStream(events: SessionEvents, benchmark: boolean, held = false):
   return {
     channels: [output, exit],
     ended: () => ended,
+    confirmRecovery: (session, view) => {
+      confirmRecovery = () => {
+        session.shown = () => done(commands.sessionAcknowledge(session.id, view, 0));
+      };
+      if (recovery) confirmRecovery();
+    },
     release: () => {
       const kept = waiting ?? [];
       waiting = undefined;
@@ -657,11 +674,13 @@ export const tauriSessions: SessionClient = {
       await commands.sessionClose(session.id).catch(openCleanupFailed);
       throw error;
     }
-    return {
+    const handle = {
       // A local PTY has no saved host login to offer.
       ...sessionOf(session, FIRST_VIEW, spec.kind !== "local"),
       ...(benchmark ? { benchmarkChannel: stream.channels[0].id } : {}),
     };
+    stream.confirmRecovery(handle, FIRST_VIEW);
+    return handle;
   },
   async attach(id, events, kind) {
     const stream = sessionStream(events, false, true);
@@ -687,7 +706,7 @@ export const tauriSessions: SessionClient = {
     // tab that shows it may end it.
     await watchControl(id, events, stream);
     const { agent } = attached;
-    return sessionOf(
+    const handle = sessionOf(
       {
         id,
         ...(agent ? { agentKey: agent.key } : {}),
@@ -699,6 +718,8 @@ export const tauriSessions: SessionClient = {
       attached.kind !== "local",
       attached.recovery,
     );
+    stream.confirmRecovery(handle, attached.view);
+    return handle;
   },
   async list() {
     const listed = await unwrap(commands.sessionList());

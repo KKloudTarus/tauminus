@@ -7,6 +7,7 @@ import "@/app/styles.css";
 import { Workbench } from "@/app/workbench.ts";
 import { closeImpact } from "@/features/workspace/close-tab.ts";
 import { paneIds } from "@/features/workspace/layout.ts";
+import { HOME_PROJECT, HOME_TERMINAL } from "@/features/workspace/workspace.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { FakeLifecycle } from "@/ipc/fake-lifecycle.ts";
 import { fakeRecordings } from "@/ipc/fake-recordings.ts";
@@ -327,6 +328,69 @@ describe("a page that loads while sessions run", () => {
       expect(openTemplate).not.toHaveBeenCalled();
       expect(terminals(app).some((one) => one.keptSession === known.view.id)).toBe(false);
       expect(known.attaches).toBe(1);
+    },
+  );
+
+  it.each([false, true].flatMap((complete) => [false, true].map((fresh) => ({ complete, fresh }))))(
+    "keeps a tab closed across pending discovery (complete=$complete, fresh=$fresh)",
+    async ({ complete, fresh }) => {
+      const backend = new Backend();
+      const store = fakeWorkspace();
+      const saved = backend.run({ outlives: true });
+      await load(backend, store);
+      await settle();
+      const manual = fresh ? undefined : backend.run({ outlives: true });
+      const unrelated = backend.run({ outlives: true });
+      const page = backend.page.bind(backend);
+      let answer: (() => void) | undefined;
+      let release: (() => void) | undefined;
+      const delayed = new Promise<void>((resolve) => (release = resolve));
+      const discover = vi
+        .fn<NonNullable<SessionClient["discovery"]>>()
+        .mockResolvedValueOnce({ sessions: [], complete: false })
+        .mockImplementation(async () => {
+          const sessions = [...backend.sessions.values()].map((one) => one.view);
+          await delayed;
+          return { sessions, complete };
+        });
+      vi.spyOn(backend, "page").mockImplementation(() => {
+        const made = page();
+        const attach = made.client.attach!.bind(made.client);
+        made.client.attach = async (...args) => {
+          if (args[0] === saved.view.id) await new Promise<void>((resolve) => (answer = resolve));
+          return attach(...args);
+        };
+        made.client.discovery = discover;
+        return made;
+      });
+      const app = await load(backend, store);
+      await vi.waitFor(() => expect(answer).toBeDefined());
+      app.workspace.openTemplate(
+        {
+          kind: "pane",
+          spec: { kind: "local", project: HOME_PROJECT },
+          ...(manual ? { session: manual.view.id } : {}),
+        },
+        HOME_TERMINAL,
+      );
+      const tab = app.workspace.activeTab!;
+      const closing = terminals(app).at(-1)!;
+      const host = document.body.appendChild(document.createElement("div"));
+      closing.attach(host);
+      await vi.waitFor(() => expect(closing.sessionId).toBeDefined());
+      const closedId = closing.sessionId!;
+      answer!();
+      await vi.waitFor(() => expect(discover).toHaveBeenCalledTimes(2));
+      app.workspace.closeTab(tab.id);
+      await closing.closed;
+      const openTemplate = vi.spyOn(app.workspace, "openTemplate");
+      release!();
+      await vi.waitFor(() => expect(unrelated.attaches).toBe(1));
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(openTemplate).toHaveBeenCalledTimes(1);
+      expect(terminals(app).some((one) => one.keptSession === closedId)).toBe(false);
+      expect(backend.started).toBe(3);
+      host.remove();
     },
   );
 

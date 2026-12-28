@@ -478,6 +478,62 @@ describe("a terminal that shows a session already running", () => {
     },
   );
 
+  it.each(["menu", "tooltip", "controls"])(
+    "confirms only occupied warning cells are clear of %s",
+    async (kind) => {
+      const sessions = lostSession(SIZE, false, "Program still runs (process 4711).");
+      const controller = adopt(sessions, { renderer: "dom" });
+      controller.setUnseen(true);
+      await render(<TerminalView controller={controller} className="h-[300px] w-[600px]" />);
+      await vi.waitFor(() => expect(controller.status.kind).toBe("exited"));
+      await painted(controller);
+      const bounds = document.querySelector(".xterm-screen")!.getBoundingClientRect();
+      const cover = document.createElement("div");
+      if (kind === "controls") cover.setAttribute("data-block-obstacle", "");
+      else cover.setAttribute("role", kind);
+      Object.assign(cover.style, {
+        position: "fixed",
+        left: `${bounds.left}px`,
+        top: `${bounds.top}px`,
+        width: `${bounds.width}px`,
+        height: `${bounds.height}px`,
+        background: "black",
+        zIndex: "10000",
+      });
+      document.body.append(cover);
+      try {
+        controller.setUnseen(false);
+        await frames();
+        await frames();
+        expect(sessions.session.shown).not.toHaveBeenCalled();
+        // The overlay remains inside the terminal, over blank cells only.
+        cover.style.left = `${bounds.right - 40}px`;
+        cover.style.width = "35px";
+        await vi.waitFor(() => expect(sessions.session.shown).toHaveBeenCalledTimes(1));
+        await frames();
+        expect(sessions.session.shown).toHaveBeenCalledTimes(1);
+      } finally {
+        cover.remove();
+      }
+    },
+  );
+
+  it("confirms a newly lost holder's warning without treating older scrollback as unread warning text", async () => {
+    const sessions = new LiveSession("older output\r\n".repeat(80));
+    const controller = adopt(sessions, { renderer: "dom" });
+    controller.setUnseen(true);
+    await render(<TerminalView controller={controller} className="h-[300px] w-[600px]" />);
+    await painted(controller);
+    await print(controller, sessions, `\r\n${RECOVERY_WARNING}\r\n`);
+    sessions.events.onExit(null, true, sessions.at, RECOVERY_WARNING);
+    await vi.waitFor(() => expect(controller.status.kind).toBe("exited"));
+    expect(sessions.session.shown).not.toHaveBeenCalled();
+    controller.setUnseen(false);
+    await vi.waitFor(() => expect(sessions.session.shown).toHaveBeenCalledTimes(1));
+    expect(screen(controller).join("\n")).toContain("4711");
+    expect(screen(controller).join("\n")).toContain("older output");
+  });
+
   it("caps automatic display cleanup retries through resizing and allows another attempt after revealing the pane", async () => {
     const sessions = lostSession();
     const attemptsAt: number[] = [];

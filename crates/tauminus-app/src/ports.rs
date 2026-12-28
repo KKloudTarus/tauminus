@@ -701,6 +701,16 @@ impl ForegroundAgent {
     }
 }
 
+/// Durable evidence that an ended session still needs to show or dismiss.
+pub trait SessionRecovery: Send + Sync + 'static {
+    /// Plain warning text, separate from any older terminal output.
+    fn warning(&self) -> Option<&str> {
+        None
+    }
+    /// Remove the record only once its durable removal is confirmed.
+    fn dismiss(&self, id: tauminus_domain::SessionId) -> BoxFuture<'_, Result<(), String>>;
+}
+
 /// Ends a terminal stream from outside its input queue.
 ///
 /// Termination cannot wait behind queued input: when the remote process stops
@@ -708,6 +718,11 @@ impl ForegroundAgent {
 /// on the process or channel directly, and both methods must be idempotent and
 /// safe to call after the stream has ended.
 pub trait Terminator: Send + Sync + 'static {
+    /// A holder lost while this stream was connected can leave a live orphan.
+    /// Consuming its stream is not evidence that anybody read its warning.
+    fn recovery(&self) -> Option<Arc<dyn SessionRecovery>> {
+        None
+    }
     /// Asks the remote side to end, as closing a terminal window does.
     fn terminate(&self);
 
@@ -1285,6 +1300,10 @@ pub trait OutputSink: Send + Sync + 'static {
     /// The connection was lost; the view may connect again.
     fn send_lost(&self) {
         self.send_exit(None);
+    }
+    /// The connected holder left a durable orphan warning in this view.
+    fn send_recovery_lost(&self, _warning: &str) {
+        self.send_lost();
     }
     /// Apply only after parsing preceding bytes, before the following bytes.
     fn send_grid(&self, _size: TerminalSize) {}

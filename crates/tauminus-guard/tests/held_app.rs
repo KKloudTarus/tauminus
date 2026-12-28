@@ -1364,6 +1364,115 @@ fn a_program_that_outlives_its_holder_is_told_with_its_process() {
     nix::sys::signal::kill(program, nix::sys::signal::Signal::SIGKILL).unwrap();
 }
 
+#[test]
+fn a_connected_holder_lost_behind_restore_keeps_the_exact_pid_across_unopened_restarts() {
+    use nix::sys::signal::{Signal::SIGKILL, kill};
+    use nix::unistd::Pid;
+
+    struct Survivor(Pid, Option<String>);
+    fn birth(pid: Pid) -> Option<String> {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()?
+            .rsplit_once(") ")?
+            .1
+            .split_whitespace()
+            .nth(19)
+            .map(str::to_owned)
+    }
+    impl Drop for Survivor {
+        fn drop(&mut self) {
+            if !cfg!(target_os = "linux") || self.1.is_some() && birth(self.0) == self.1 {
+                let _ = kill(self.0, SIGKILL);
+            }
+        }
+    }
+
+    for close in [false, true] {
+        let home = Home::new();
+        let first = App::start(&home);
+        let (id, view) =
+            first.open("trap '' HUP; echo \"pid=$$.\"; while :; do sleep 0.1; done 2>/dev/null");
+        let pid = eventually("the surviving program PID", || {
+            let text = view.0.lock().unwrap().text.clone();
+            text.split_once("pid=")?
+                .1
+                .split_once('.')?
+                .0
+                .parse::<i32>()
+                .ok()
+        });
+        let pid = Pid::from_raw(pid);
+        let _survivor = Survivor(pid, birth(pid));
+        drop((first, view));
+
+        // Startup connects the saved session but its tab waits behind Restore.
+        let second = App::start(&home);
+        assert_eq!(second.restore(), [id]);
+        let (foreground, foreground_view) = second.open("echo foreground; read answer");
+        foreground_view.wait("foreground");
+        home.signal(id, SIGKILL);
+        eventually("the loss in the unopened session", || {
+            second
+                .sessions
+                .list()
+                .into_iter()
+                .find(|one| one.id == id)?
+                .end
+                .filter(|end| end.lost)
+        });
+        let record = home.folder().join(format!("{}.json", id.hex()));
+        assert!(
+            record.exists(),
+            "consuming the loss must not dismiss the warning"
+        );
+        assert!(kill(pid, None).is_ok(), "the exact program still runs");
+        second
+            .runtime
+            .block_on(second.sessions.close_and_wait(foreground))
+            .unwrap();
+        drop((second, foreground_view));
+
+        for _ in 0..2 {
+            let unopened = App::start(&home);
+            unopened.restore();
+            let summary = unopened
+                .sessions
+                .list()
+                .into_iter()
+                .find(|one| one.id == id)
+                .unwrap();
+            assert!(summary.end.unwrap().lost);
+            assert!(!summary.seen);
+            assert!(record.exists());
+            assert!(unopened.kept().contains(&(
+                id,
+                KeptState::Orphaned {
+                    pid: Some(pid.as_raw().cast_unsigned())
+                }
+            )));
+            assert!(kill(pid, None).is_ok());
+        }
+
+        let last = App::start(&home);
+        last.restore();
+        if close {
+            last.runtime
+                .block_on(last.sessions.close_and_wait(id))
+                .unwrap();
+        } else {
+            let warning = last.show(id);
+            warning.wait(&format!("still runs (process {pid})"));
+        }
+        eventually("confirmed warning dismissal", || {
+            (!record.exists()).then_some(())
+        });
+        assert!(
+            kill(pid, None).is_ok(),
+            "dismissal does not stop the surviving program"
+        );
+    }
+}
+
 /// The holder dies in front of the user.
 #[test]
 fn a_program_that_goes_on_is_told_while_the_app_runs() {

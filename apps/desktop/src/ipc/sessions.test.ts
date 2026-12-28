@@ -231,6 +231,29 @@ describe("a session that runs already", () => {
     expect(commands.sessionAcknowledge).toHaveBeenLastCalledWith(ID, attached.view, 0);
   });
 
+  it("adds display confirmation when a connected holder leaves a durable warning", async () => {
+    let exit: Parameters<typeof wireCommands.sessionAttach>[3] | undefined;
+    commands.sessionAttach.mockImplementationOnce(async (_id, _kind, _output, ended) => {
+      exit = ended;
+      return { status: "ok", data: attached };
+    });
+    const { events } = listener();
+    const report = vi.spyOn(events, "onExit");
+    const session = await tauriSessions.attach!(ID, events, "local");
+    expect(session).not.toHaveProperty("shown");
+    exit!.onmessage({
+      exitCode: null,
+      lost: true,
+      recovery: "Program still runs (process 4711).",
+      outputBytes: 0,
+      checkpoints: 0,
+    });
+    expect(report).toHaveBeenCalledWith(null, true, 0, "Program still runs (process 4711).");
+    expect(session).toHaveProperty("shown", expect.any(Function));
+    await session.shown!();
+    expect(commands.sessionAcknowledge).toHaveBeenLastCalledWith(ID, attached.view, 0);
+  });
+
   it("names the agent it runs", async () => {
     const key = { hostId: "web", instance: "i", runtimeId: "r" };
     commands.sessionAttach.mockResolvedValueOnce({

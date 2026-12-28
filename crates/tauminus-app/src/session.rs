@@ -1222,16 +1222,27 @@ impl SessionManager {
     /// # Errors
     /// [`SessionError::NotFound`] when no such session is open.
     pub async fn close_and_wait(&self, id: SessionId) -> Result<(), SessionError> {
+        // Pick running vs ended under the same registry lock that the pump
+        // holds while transferring recovery ownership to EndedSessions.
+        let running = lock(&self.sessions).remove(&id).map(|entry| {
+            entry.control.closed.notify_one();
+            (Arc::clone(&entry.control), entry.terminator.upgrade())
+        });
+        let was_running = running.is_some();
+        if let Some((control, terminator)) = running {
+            let released = tokio::time::timeout(RELEASE_WAIT, control.released()).await;
+            if released.is_err() && terminator.is_some_and(|terminal| terminal.recovery().is_some())
+            {
+                return Err(SessionError::RecoveryRecord("The session is still closing; its recovery warning is kept. Try closing it again".into()));
+            }
+        }
         self.dismiss_recovery(id, None).await?;
-        let running = lock(&self.sessions)
-            .get(&id)
-            .map(|entry| Arc::clone(&entry.control));
-        self.close(id)?;
-        let Some(control) = running else {
-            return Ok(());
-        };
-        let _ = tokio::time::timeout(RELEASE_WAIT, control.released()).await;
-        Ok(())
+        let forgotten = lock(&self.ended).forget(id);
+        if was_running || forgotten {
+            Ok(())
+        } else {
+            Err(SessionError::NotFound(id))
+        }
     }
 
     pub fn meta(&self, id: SessionId) -> Result<SessionMeta, SessionError> {
@@ -1479,16 +1490,35 @@ impl Close {
         if let Some(feed) = &self.feed {
             feed.ended(id, pump.meta.kind);
         }
+        let recovery = pump.terminator.recovery();
         {
             let mut sessions = lock(&self.registry);
             // Absent: it was closed, and nobody may ask for it again.
-            if sessions.remove(&id).is_some() {
+            if sessions.remove(&id).is_some() || recovery.is_some() {
+                // An explicit close can remove the live entry before the loss
+                // arrives. Its waiter still needs the checked recovery receipt.
                 // A page that went as the stream ended saw nothing of it.
                 pump.drop_gone_view();
                 let screen = lock(&pump.control.screen).take();
                 let meta = pump.meta.clone();
-                lock(&self.ended).keep(id, screen, pump.delivered, meta, end, pump.view.is_some());
+                let mut ended = lock(&self.ended);
+                ended.keep(
+                    id,
+                    screen,
+                    pump.delivered,
+                    meta,
+                    end,
+                    pump.view.is_some() && recovery.is_none(),
+                );
+                if let Some(cleanup) = recovery.clone() {
+                    ended.retain_recovery(id, cleanup, pump.view.as_ref().map(|view| view.number));
+                }
             }
+        }
+        if let Some(warning) = recovery.as_ref().and_then(|cleanup| cleanup.warning())
+            && let Some(view) = &pump.view
+        {
+            view.sink.send_recovery_lost(warning);
         }
         // A view that asked as the stream ended is answered as one that asks
         // after.
@@ -2104,7 +2134,9 @@ impl Pump {
     /// The stream ended: the view gets the rest of the output and how.
     fn finish(&mut self, end: SessionEnd) -> Step {
         self.flush_output();
-        if let Some(view) = &self.view {
+        if self.terminator.recovery().is_none()
+            && let Some(view) = &self.view
+        {
             end.report(&*view.sink);
         }
         Step::Stop(end)

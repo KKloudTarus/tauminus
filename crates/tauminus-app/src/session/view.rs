@@ -17,7 +17,7 @@ use tracing::debug;
 
 use super::screen::ScreenHistory;
 use super::{Pump, SessionError, SessionManager, ShellState, lock};
-use crate::ports::{KeptShells, OutputSink};
+use crate::ports::{KeptShells, OutputSink, SessionRecovery};
 
 /// The number of the view a session starts with. Later ones count up.
 pub const FIRST_VIEW: u32 = 1;
@@ -123,9 +123,22 @@ struct Ended {
 
 #[derive(Clone)]
 struct RecoveryRecord {
-    kept: Arc<dyn KeptShells>,
+    cleanup: Arc<dyn SessionRecovery>,
     runtime: tokio::runtime::Handle,
     delivered: Option<(u32, u64)>,
+}
+
+struct KeptRecovery(Arc<dyn KeptShells>);
+
+impl SessionRecovery for KeptRecovery {
+    fn dismiss(&self, id: SessionId) -> crate::ports::BoxFuture<'_, Result<(), String>> {
+        let kept = Arc::clone(&self.0);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || kept.forget_confirmed(id))
+                .await
+                .map_err(|error| error.to_string())?
+        })
+    }
 }
 
 /// Keeps all unseen exits and the latest seen ones until closed.
@@ -223,7 +236,15 @@ impl EndedSessions {
         if !drawn {
             return Err(SessionError::ViewReplaced);
         }
-        ended.end.report(&*view.sink);
+        if let Some(warning) = ended
+            .record
+            .as_ref()
+            .and_then(|record| record.cleanup.warning())
+        {
+            view.sink.send_recovery_lost(warning);
+        } else {
+            ended.end.report(&*view.sink);
+        }
         let number = if let Some(record) = &mut ended.record {
             self.next_recovery_view = self
                 .next_recovery_view
@@ -248,6 +269,23 @@ impl EndedSessions {
         Ok(attached)
     }
 
+    pub(super) fn retain_recovery(
+        &mut self,
+        id: SessionId,
+        cleanup: Arc<dyn SessionRecovery>,
+        view: Option<u32>,
+    ) {
+        self.next_recovery_view = self.next_recovery_view.max(view.unwrap_or(FIRST_VIEW));
+        if let Some(ended) = self.kept.get_mut(&id) {
+            ended.seen = false;
+            ended.record = Some(RecoveryRecord {
+                cleanup,
+                runtime: tokio::runtime::Handle::current(),
+                delivered: view.map(|view| (view, self.page)),
+            });
+        }
+    }
+
     pub(super) fn acknowledges(&self, id: SessionId) -> bool {
         self.kept.contains_key(&id)
     }
@@ -263,7 +301,7 @@ impl EndedSessions {
             && ended
                 .record
                 .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(&current.kept, &record.kept))
+                .is_some_and(|current| Arc::ptr_eq(&current.cleanup, &record.cleanup))
         {
             ended.record = None;
             ended.seen |= shown;
@@ -275,8 +313,13 @@ impl EndedSessions {
 }
 
 fn release_record(id: SessionId, record: Option<RecoveryRecord>) {
-    if let Some(RecoveryRecord { kept, runtime, .. }) = record {
-        runtime.spawn_blocking(move || kept.forget(id));
+    if let Some(RecoveryRecord {
+        cleanup, runtime, ..
+    }) = record
+    {
+        runtime.spawn(async move {
+            let _ = cleanup.dismiss(id).await;
+        });
     }
 }
 
@@ -297,12 +340,10 @@ impl SessionManager {
     ) -> Result<(), SessionError> {
         let record = lock(&self.ended).recovery(id, view);
         if let Some(record) = record {
-            let kept = Arc::clone(&record.kept);
             record
-                .runtime
-                .spawn_blocking(move || kept.forget_confirmed(id))
+                .cleanup
+                .dismiss(id)
                 .await
-                .map_err(|error| SessionError::RecoveryRecord(error.to_string()))?
                 .map_err(SessionError::RecoveryRecord)?;
             lock(&self.ended).dismissed(id, &record, view.is_some());
         }
@@ -325,7 +366,7 @@ impl SessionManager {
         ended.keep(id, screen, 0, meta, end, false);
         ended.kept.get_mut(&id).expect("just inserted").record =
             record.map(|kept| RecoveryRecord {
-                kept,
+                cleanup: Arc::new(KeptRecovery(kept)),
                 runtime: tokio::runtime::Handle::current(),
                 delivered: None,
             });

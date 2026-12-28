@@ -753,6 +753,24 @@ export class SavedWorkspaces {
 
   /** The sessions that run without a pane of this page. */
   async #liveSessions(): Promise<LiveSessions> {
+    // A reply may have captured a session before its tab closed. Remember
+    // every pane that claimed an ID during this lookup, including panes
+    // opened manually or by Restore session while the reply was pending.
+    const claimed = new Set<string>();
+    const watching = new Map<TerminalController, () => void>();
+    const watch = () => {
+      for (const terminal of this.#terminals()) {
+        if (watching.has(terminal)) continue;
+        const remember = () => {
+          const id = terminal.keptSession;
+          if (id !== undefined) claimed.add(id);
+        };
+        remember();
+        watching.set(terminal, terminal.subscribe(remember));
+      }
+    };
+    watch();
+    const stopWatching = this.#app.workspace.subscribe(watch);
     let list: readonly LiveSessionView[] | undefined = [];
     let complete = true;
     try {
@@ -765,8 +783,12 @@ export class SavedWorkspaces {
       // The tabs still ask for their own sessions by id.
       console.warn("could not list the running sessions", error);
       list = undefined;
+    } finally {
+      stopWatching();
+      for (const stop of watching.values()) stop();
     }
     const live = new LiveSessions(list, complete);
+    for (const id of claimed) live.forget(id);
     this.#forgetShown(live);
     return live;
   }

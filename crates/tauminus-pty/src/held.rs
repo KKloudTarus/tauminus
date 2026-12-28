@@ -782,6 +782,20 @@ impl HolderDial for SocketDial {
         })
     }
 
+    fn clear_confirmed(&self) -> BoxFuture<'_, Result<(), String>> {
+        let (holders, id) = (self.holders.clone(), self.id);
+        Box::pin(async move {
+            let removed = tokio::task::spawn_blocking(move || holders.forget(id))
+                .await
+                .map_err(|error| error.to_string())?;
+            if removed {
+                Ok(())
+            } else {
+                Err("The session warning could not be dismissed; its record is still kept".into())
+            }
+        })
+    }
+
     fn orphan(&self) -> BoxFuture<'_, Result<Option<u32>, String>> {
         let (holders, id) = (self.holders.clone(), self.id);
         Box::pin(async move {

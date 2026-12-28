@@ -15,7 +15,12 @@ import { type IDisposable, type IMarker, type ITheme, Terminal } from "@xterm/xt
 import { SerializeAddon } from "@xterm/addon-serialize";
 
 import { snapshot } from "@/features/recording/snapshot.ts";
-import { screenIsVisible, screenText, screenTextIsVisible } from "./visible-screen.ts";
+import {
+  RECOVERY_OBSTACLES,
+  screenIsVisible,
+  screenText,
+  screenTextIsVisible,
+} from "./visible-screen.ts";
 import type { RecordingView } from "@/ipc/recordings.ts";
 import { describePort } from "@/ipc/serial.ts";
 import { sessionHost } from "@/features/workspace/session-place.ts";
@@ -4243,6 +4248,7 @@ export class TerminalController {
   #shownVisibility = 0;
   #recoveryPending = false;
   #recoveryText: string | undefined;
+  #recoveryNotice: string | undefined;
   #recoveryResizing = false;
   #recoveryGrid: GridSize | undefined;
   #keptRecovery: TerminalSession[] = [];
@@ -4253,11 +4259,21 @@ export class TerminalController {
   #watchCoveringControls(): void {
     const document = this.#host?.ownerDocument;
     if (!document || this.#coveringControls) return;
-    const controls = 'dialog, [role="dialog"], [role="alertdialog"], [data-block-obstacle]';
+    const controls = RECOVERY_OBSTACLES;
     const containsControl = (node: Node): boolean =>
       node instanceof Element && (node.matches(controls) || node.querySelector(controls) !== null);
     const recheck = () => {
-      if (this.#host && !screenIsVisible(this.#host)) this.#resetShownRetries();
+      if (
+        this.#host &&
+        !screenIsVisible(
+          this.#host,
+          this.terminal.buffer.active,
+          this.terminal.cols,
+          this.terminal.rows,
+          this.#recoveryNotice ?? this.#recoveryText,
+        )
+      )
+        this.#resetShownRetries();
       this.#cancelShown();
       this.#confirmShown();
     };
@@ -4286,6 +4302,7 @@ export class TerminalController {
       attributeFilter: [
         "open",
         "aria-modal",
+        "role",
         "hidden",
         "class",
         "style",
@@ -4343,11 +4360,18 @@ export class TerminalController {
     )
       return false;
     return (
-      screenIsVisible(host) &&
-      screenTextIsVisible(this.terminal.buffer.active, this.terminal.rows) &&
-      (this.#recoveryText === undefined ||
-        screenText(this.terminal.buffer.active).replace(/\s/g, "") ===
-          this.#recoveryText.replace(/\s/g, ""))
+      screenIsVisible(
+        host,
+        this.terminal.buffer.active,
+        this.terminal.cols,
+        this.terminal.rows,
+        this.#recoveryNotice ?? this.#recoveryText,
+      ) &&
+      screenTextIsVisible(
+        this.terminal.buffer.active,
+        this.terminal.rows,
+        this.#recoveryNotice ?? this.#recoveryText,
+      )
     );
   }
 
@@ -4600,6 +4624,7 @@ export class TerminalController {
     }
     this.#recoveryPending = false;
     this.#recoveryText = undefined;
+    this.#recoveryNotice = undefined;
     this.#recoveryResizing = false;
     this.#recoveryGrid = undefined;
     this.#ended = undefined;
@@ -4742,9 +4767,13 @@ export class TerminalController {
             this.#write(data);
           }
         },
-        onExit: (code, lost, outputBytes) => {
+        onExit: (code, lost, outputBytes, recovery) => {
           if (ended || !current()) return;
           ended = true;
+          if (recovery) {
+            this.#recoveryPending = true;
+            this.#recoveryNotice = recovery;
+          }
           this.#ended = this.#session;
           this.#session = undefined;
           this.#foreground?.reset();
