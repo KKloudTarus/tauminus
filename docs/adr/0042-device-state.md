@@ -167,8 +167,22 @@ rewrite, so an older device never erases a value that a newer one saved.
   an earlier quarantine. An unexpected adjacent file is left untouched;
   only verified members are copied under an independent basename before
   the archive is listed. The active workspace is not part of that copy.
-  Reading and closing an archive may checkpoint its WAL, so a standalone
-  database with the same identity does not block the current workspace.
+  One group verifier makes the membership decision for moves, rebuilds,
+  phase handoffs and displayed notices. It resolves every member before an
+  attempt creates a copy, then rechecks each source while copying it. Phase 2
+  carries earlier groups with their identities and proofs, even when another
+  damaged database requires a new quarantine.
+  Reading and closing an archive may checkpoint its WAL. The existing
+  same-identity exception applies when a group previously had a WAL, both
+  sidecars are absent and the database content changed. This is not proof of
+  a checkpoint against an arbitrary same-identity write; older journals do
+  not contain a separate checkpointed-image digest. An unchanged database
+  cannot use that exception when its WAL disappears. A saved, verified origin
+  supplies the complete pair under another basename, or recovery reports the
+  missing committed data. A changed standalone database from a group that
+  never had sidecars is refused. Restoring an originally standalone archive
+  from a backup may give it a new native identity: an exact bounded digest
+  match is accepted only when recorded and actual sidecars are both absent.
   If a recorded copy and its original have both been moved away, a fresh
   Start empty choice can preserve the remaining files separately and restore
   saving. It does not follow or modify either file at its new location.
@@ -177,6 +191,26 @@ rewrite, so an older device never erases a value that a newer one saved.
   together: it changes nothing and names both files. When a legacy partial
   move can resume, identities, content digests and absences are recorded for
   both the already archived and still active members before another move.
+  An old journal with multiple plausible database/WAL pairings cannot select
+  one by arrival order. It stops with all candidate names and changes no
+  file. A file whose bytes lack a WAL header is not a competing WAL; it stays
+  separate. A journal that names only an archived database cannot authorize a
+  later active WAL to join that database. When it names a WAL that is still
+  active and not yet archived, its still-active SHM remains with that group.
+  A fresh, observed Start empty choice retains the earlier salvage behavior
+  for a frozen pending sidecar replaced at the active name: the verified
+  database is preserved independently and the replacement gets a separate
+  group. This does not let ordinary startup drop a missing committed WAL or
+  adopt a replacement beside a listed database.
+  Notices retain at most 64 displayed paths. Rotation removes the oldest
+  complete group's metadata and paths together and keeps the newest group;
+  it never removes archived files from disk. A recovery therefore still
+  works after 64 undismissed single-file quarantines.
+  An attempt owns each recovery copy until a journal rename publishes it.
+  If publication fails, only unchanged copies made by that attempt are
+  removed. Originals, foreign members and copies already referenced by the
+  published journal are kept, including when a subsequent directory sync
+  fails. Repeated failures cannot accumulate unpublished copies.
   Start empty applies only to the files and record that were present when the
   choice was offered, and a dismissal only to the notice that was shown.
   Acceptance includes a restart immediately after the final rename, one after
@@ -185,7 +219,9 @@ rewrite, so an older device never erases a value that a newer one saved.
 - The notice says the workspace could not be read, that a fresh one was
   created, and where the preserved files are (the folder and the
   `state.db.broken-<time>` names). It is shown at each window until the user
-  dismisses it, and not again after.
+  dismisses it, and not again after. A failed command scrolls its alert into
+  the visible dialog body while focus remains inside the dialog. Dismissal
+  remains blocked while a command runs.
 - A JSON document that does not parse, or has a newer version, is reported and
   never overwritten ([ADR 0005](0005-saved-hosts.md)).
 
