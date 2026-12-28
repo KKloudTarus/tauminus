@@ -1089,6 +1089,9 @@ pub(crate) mod tests {
         assert_eq!(agent_body("workers\nwest", "Build"), "workers west / Build");
     }
 
+    /// A notice shown, and the project it names.
+    type Told = (NoticeTarget, Notice, Option<ProjectId>);
+
     /// Both watchers over one app, on a paused clock the test drives.
     struct Desk {
         app: tauri::App<tauri::test::MockRuntime>,
@@ -1097,7 +1100,7 @@ pub(crate) mod tests {
         stream: ObservationStream,
         managed: Watcher,
         observed: ObservedWatcher,
-        shown: Arc<Mutex<Vec<(NoticeTarget, Notice)>>>,
+        shown: Arc<Mutex<Vec<Told>>>,
         _scratch: crate::ipc_tests::Scratch,
     }
 
@@ -1146,10 +1149,11 @@ pub(crate) mod tests {
         {
             let shown = Arc::clone(&self.shown);
             move |_, notice| {
-                shown
-                    .lock()
-                    .unwrap()
-                    .push((notice.target.clone(), notice.kind));
+                shown.lock().unwrap().push((
+                    notice.target.clone(),
+                    notice.kind,
+                    notice.project.clone(),
+                ));
             }
         }
 
@@ -1169,6 +1173,14 @@ pub(crate) mod tests {
 
         /// What was shown up to `ms` milliseconds from now, since last asked.
         async fn after(&mut self, ms: u64) -> Vec<(NoticeTarget, Notice)> {
+            let told = self.told(ms).await;
+            told.into_iter()
+                .map(|(target, kind, _)| (target, kind))
+                .collect()
+        }
+
+        /// As [fter](Self::after), with the project each notice names.
+        async fn told(&mut self, ms: u64) -> Vec<Told> {
             self.pump().await;
             tokio::time::sleep(Duration::from_millis(ms)).await;
             std::mem::take(&mut *self.shown.lock().unwrap())
@@ -1979,6 +1991,111 @@ pub(crate) mod tests {
         });
     }
 
+    /// Kept terminals from before this run, shown again by the page in their
+    /// tabs' projects. Each pump runs on the app's runtime: the attach asks it.
+    fn kept_terminals(
+        desk: &Desk,
+        projects: &[(u64, &str)],
+    ) -> Vec<(
+        tokio::sync::mpsc::Sender<TerminalEvent>,
+        tokio::sync::mpsc::Receiver<tauminus_app::ports::TerminalInput>,
+    )> {
+        use tauminus_app::ports::{TerminalStream, Terminator};
+
+        struct Shell;
+        impl Terminator for Shell {
+            fn terminate(&self) {}
+        }
+
+        let sessions = Arc::clone(&desk.app.state::<Arc<tauminus_app::SessionManager>>());
+        projects
+            .iter()
+            .map(|&(session, project)| {
+                let id = SessionId::new(session.into());
+                let (input, receiver) = tokio::sync::mpsc::channel(1);
+                let (sender, events) = tokio::sync::mpsc::channel(1);
+                tauri::async_runtime::block_on(async {
+                    sessions.attach_kept(
+                        sessions.reserve_as(id).unwrap(),
+                        TerminalStream {
+                            input,
+                            events,
+                            terminator: Box::new(Shell),
+                        },
+                        tauminus_domain::SessionMeta::local(),
+                        None,
+                    )
+                });
+                assert_eq!(sessions.project(id), None, "kept with no project");
+                let attached = crate::ipc_tests::call(
+                    &desk.app,
+                    "session_attach",
+                    serde_json::json!({
+                        "id": id.hex(), "project": project,
+                        "onOutput": "__CHANNEL__:1", "onExit": "__CHANNEL__:2",
+                    }),
+                );
+                assert!(attached.is_ok(), "{attached:?}");
+                (sender, receiver)
+            })
+            .collect()
+    }
+
+    /// Two kept terminals of one project shown again after a restart share
+    /// its cooldown: two fresh Done a second apart, or two questions 200 ms
+    /// apart, give one notice naming the project. Another project's gives its
+    /// own, and five seconds on the first project is told again (#1182).
+    #[test]
+    fn kept_terminals_shown_again_keep_their_projects_cooldown() {
+        let (mut desk, runtime) = desk("notice-restored-project");
+        let home = ProjectId::parse("home").unwrap();
+        let other = ProjectId::parse("other").unwrap();
+        let _terminals = kept_terminals(&desk, &[(1, "home"), (2, "home"), (3, "other")]);
+        runtime.block_on(async {
+            let runs = [1, 2, 3].map(|session| {
+                let (id, generation) = desk.find(session);
+                desk.run_restores(session, generation, StatusState::Done, None);
+                (session, id, generation)
+            });
+            assert_eq!(desk.told(10_000).await, [], "the restore is old news");
+            let [(one, first, g1), (two, second, g2), (three, third, g3)] = runs;
+            for (session, generation) in [(one, g1), (two, g2), (three, g3)] {
+                desk.run_says(session, generation, 2, StatusState::Working);
+            }
+            assert_eq!(desk.told(1).await, []);
+            desk.run_says(one, g1, 3, StatusState::Done);
+            assert_eq!(desk.told(1_000).await, []);
+            desk.run_says(two, g2, 3, StatusState::Done);
+            desk.run_says(three, g3, 3, StatusState::Done);
+            assert_eq!(
+                desk.told(6_000).await,
+                [
+                    (desk.run(first), Notice::Completed, Some(home.clone())),
+                    (desk.run(third), Notice::Completed, Some(other.clone())),
+                ],
+                "one Done for each project"
+            );
+
+            // Questions 200 ms apart, once the sessions' cooldowns are over.
+            let asks = StatusState::Blocked(Some(InputKind::Permission));
+            desk.run_says(one, g1, 4, asks);
+            assert_eq!(
+                desk.told(200).await,
+                [(desk.run(first), Notice::NeedsInput, Some(home.clone()))]
+            );
+            desk.run_says(two, g2, 4, asks);
+            assert_eq!(desk.told(4_799).await, [], "the project is quiet");
+            // Five seconds after the notice the project is told again.
+            desk.run_says(two, g2, 5, StatusState::Working);
+            assert_eq!(desk.told(2).await, []);
+            desk.run_says(two, g2, 6, asks);
+            assert_eq!(
+                desk.told(1).await,
+                [(desk.run(second), Notice::NeedsInput, Some(home))]
+            );
+        });
+    }
+
     /// What the restore of a terminal from before this run of the app shows
     /// is old news: an open question, a Failed and a Done show, the results
     /// not opened yet, and nobody is told. A change after it is told.
@@ -2034,14 +2151,61 @@ pub(crate) mod tests {
         });
     }
 
+    /// A kept terminal that comes back after the watchers' first snapshot,
+    /// still at the permission prompt it had, is back in the list waiting and
+    /// counted, and nobody is told. Working and a new prompt are told once
+    /// (#1182, spec A17).
+    #[test]
+    fn a_terminal_back_after_the_snapshot_is_told_only_its_new_prompt() {
+        let (mut desk, runtime) = desk("notice-restored-prompt");
+        let asks = StatusState::Blocked(Some(InputKind::Permission));
+        let agent = quiet_agent(&desk);
+        runtime.block_on(async {
+            // The watchers start before the terminal is back.
+            let hub = desk.app.state::<ObservedAgents>().observations();
+            assert_eq!(hub.snapshot().rows, [] as [ObservedRun; 0]);
+            desk.observed.reload(desk.app.handle(), &hub);
+            assert_eq!(desk.after(1).await, []);
+
+            desk.restore(&agent, 1, asks);
+            let (id, generation) = desk.find(1);
+            desk.run_restores(1, generation, asks, None);
+            assert_eq!(desk.after(10_000).await, [], "the old prompt is old news");
+            let row = desk.app.state::<AgentsState>().sessions.row(&agent.key);
+            let row = row.unwrap();
+            assert!(row.state.activity().needs_input(), "waiting, so counted");
+            assert_eq!(row.state.input_kind(), Some(InputKind::Permission));
+            let run = observed_run(desk.app.handle(), id).unwrap();
+            assert!(run.status.activity.needs_input(), "waiting, so counted");
+            assert_eq!(run.status.input_kind, Some(InputKind::Permission));
+
+            desk.say(&agent, 2, StatusState::Working);
+            desk.run_says(1, generation, 2, StatusState::Working);
+            assert_eq!(desk.after(1).await, []);
+            desk.say(&agent, 3, asks);
+            desk.run_says(1, generation, 3, asks);
+            let mut told = desk.after(1).await;
+            told.sort_by_key(|(target, _)| matches!(target, NoticeTarget::Observed(_)));
+            assert_eq!(
+                told,
+                [
+                    (agent_target(&agent), Notice::NeedsInput),
+                    (desk.run(id), Notice::NeedsInput)
+                ]
+            );
+            assert_eq!(desk.after(10_000).await, [], "once");
+        });
+    }
+
     /// An agent whose process fails on its own while it works in the
     /// background is told Failed once, at once, though its row goes right
     /// after; an exit with 0, one the user asked for or a lost connection
-    /// tells nothing. Through the session's own end, not a report.
+    /// tells nothing. Through the session's own end, not a report. A click on
+    /// the notice after the removal focuses nothing.
     #[test]
     fn an_agent_that_exits_with_a_failure_is_told_failed_once() {
         let (mut desk, runtime) = desk("notice-exit-failed");
-        let agents: Vec<Opened> = (0..4).map(|_| quiet_agent(&desk)).collect();
+        let agents: Vec<Opened> = (0..5).map(|_| quiet_agent(&desk)).collect();
         let sessions = Arc::clone(&desk.app.state::<AgentsState>().sessions);
         let manager = Arc::clone(&desk.app.state::<Arc<tauminus_app::SessionManager>>());
         // The session ends on the app's runtime, in real time; this one's clock
@@ -2072,6 +2236,19 @@ pub(crate) mod tests {
                 [(agent_target(&agents[0]), Notice::Failed)]
             );
             end(
+                &agents[4],
+                TerminalEvent::Exited {
+                    code: Some(7),
+                    signal: None,
+                },
+            );
+            gone(&agents[4]);
+            assert_eq!(
+                desk.after(1).await,
+                [(agent_target(&agents[4]), Notice::Failed)],
+                "any status but 0"
+            );
+            end(
                 &agents[1],
                 TerminalEvent::Exited {
                     code: Some(0),
@@ -2100,11 +2277,34 @@ pub(crate) mod tests {
             assert_eq!(
                 desk.after(10_000).await,
                 [],
-                "one notice, and only for exit 1"
+                "one notice each, and only for exit 1 and 7"
             );
         });
-        // A click on the notice after the removal finds no agent to focus.
-        assert!(!sessions.is_agent(&agents[0].key));
+        // A click on the notice after the removal finds no agent to focus; one
+        // on the agent whose connection was lost still finds it.
+        let state = desk.app.state::<crate::lifecycle::LifecycleState>();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        state.set_channel(tauri::ipc::Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(json) = body
+                && let Ok(event) = serde_json::from_str::<crate::lifecycle::LifecycleEvent>(&json)
+            {
+                sink.lock().unwrap().push(event);
+            }
+            Ok(())
+        }));
+        let click = |agent: &Opened| {
+            activate_session(desk.app.handle(), AgentKeyView::from(&agent.key));
+            std::mem::take(&mut *seen.lock().unwrap())
+        };
+        assert_eq!(click(&agents[0]), [], "exit 1, removed");
+        assert_eq!(click(&agents[4]), [], "exit 7, removed");
+        assert_eq!(
+            click(&agents[3]),
+            [crate::lifecycle::LifecycleEvent::AgentNoticeOpened {
+                key: AgentKeyView::from(&agents[3].key)
+            }]
+        );
     }
 
     /// An agent killed by a signal nobody sent through the app is told Failed

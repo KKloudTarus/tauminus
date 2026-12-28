@@ -573,6 +573,7 @@ async function runningSessions() {
 it("lists the working agents of both sources in Running sessions with their marks", async () => {
   const shell = await boot();
   plain(shell);
+  const agentTab = shell.workspace.getSnapshot().tabs[0]!;
   shell.workspace.newTab(HOME_TERMINAL);
   const typed = shell.workspace.activeTab!;
   shell.workspace.newTab(HOME_TERMINAL);
@@ -611,8 +612,7 @@ it("lists the working agents of both sources in Running sessions with their mark
     .elements()
     .find((row) => !/found in terminal/.test(row.textContent ?? ""));
   await userEvent.click(managed!);
-  expect(shell.workspace.activeTab?.id).not.toBe(front.id);
-  expect(shell.workspace.activeTab?.id).not.toBe(typed.id);
+  expect(shell.workspace.activeTab?.id).toBe(agentTab.id);
 });
 
 it("shows the kind of a found run's request on a touch row", async () => {
