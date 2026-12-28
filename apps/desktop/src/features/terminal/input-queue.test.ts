@@ -83,6 +83,12 @@ function hasLoneSurrogate(value: string): boolean {
 const text = (data: string) => ({ kind: "text", data }) as const;
 const bytes = (...values: number[]) => ({ kind: "bytes", data: new Uint8Array(values) }) as const;
 
+/** The page is busy for longer than the time apart, as a long task makes it. */
+function busy() {
+  const end = performance.now() + SIZE_APART_MS + 15;
+  while (performance.now() < end);
+}
+
 /** A queue that notes what goes out, and when. */
 function noted() {
   const start = performance.now();
@@ -335,6 +341,46 @@ describe("InputQueue", () => {
       expect(onError.mock.calls).toEqual([[failure]]);
       expect(sent.map(([what]) => what)).toEqual(["a"]);
     });
+
+    it("sends a paste and its Enter apart after a size sent beside slow input", async () => {
+      const { queue, sent, size } = noted();
+      queue.push({
+        kind: "automatic",
+        write: () => new Promise((resolve) => setTimeout(resolve, SIZE_WAIT_MS + 50, true)),
+        finish: () => {},
+      });
+      size(90);
+      await vi.advanceTimersByTimeAsync(100);
+      queue.push(text("one\rtwo"));
+      queue.push(text("\r"));
+      // The size went out beside, longer ago than the time apart once the slow input is done.
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(sent).toEqual([
+        ["size 90", SIZE_WAIT_MS],
+        ["one\rtwo", SIZE_WAIT_MS + 50],
+        ["\r", SIZE_WAIT_MS + 50],
+      ]);
+      expect(queue.idle).toBe(true);
+    });
+  });
+
+  it("sends a paste and its Enter apart that waited for a size, though the page was busy as it went out", async () => {
+    const { queue, sent } = noted();
+    const resize = vi.fn<() => Promise<void>>(
+      () =>
+        new Promise((resolve) =>
+          setTimeout(() => {
+            resolve();
+            queueMicrotask(busy);
+          }, 5),
+        ),
+    );
+    queue.size(resize);
+    queue.push(text("one\rtwo"));
+    queue.push(text("\r"));
+    await vi.waitFor(() => expect(queue.idle).toBe(true));
+    expect(resize).toHaveBeenCalledOnce();
+    expect(sent.map(([what]) => what)).toEqual(["one\rtwo", "\r"]);
   });
 
   it("keeps one write in flight and merges what arrives meanwhile", async () => {

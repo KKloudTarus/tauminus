@@ -201,6 +201,8 @@ export class InputQueue {
         } else if (resize) {
           // oxlint-disable-next-line no-await-in-loop -- one after the other
           await this.#tellSize();
+          // What came meanwhile waited for it, also when the time apart is over by now.
+          held = this.#waiting;
         } else {
           const before = this.#waiting;
           const next = this.#takeMerged(held > 0);
@@ -223,6 +225,7 @@ export class InputQueue {
             // oxlint-disable-next-line no-await-in-loop -- one after the other
             await this.#beside;
             this.#beside = undefined;
+            held = this.#waiting;
           }
         }
       }
