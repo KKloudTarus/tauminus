@@ -494,8 +494,20 @@ impl Worker {
         }
         let mut out = Vec::new();
         let mut book_open = true;
+        let mut was_held = false;
         loop {
             let held = self.shared.holds.load(Ordering::Acquire) != 0;
+            if std::mem::replace(&mut was_held, held) && !held {
+                // What is queued at the end of a hold is drawn before a wait
+                // the hold outlasted counts.
+                while let Ok(message) = self.messages.try_recv() {
+                    self.apply(message, &mut out);
+                }
+                self.claim_loss(&mut out);
+                if !self.send(&mut out).await {
+                    return;
+                }
+            }
             let due = self.pane.due(Instant::now()).filter(|_| !held);
             tokio::select! {
                 // The deadline first, so a flood of output cannot starve

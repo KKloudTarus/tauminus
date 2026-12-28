@@ -1550,6 +1550,42 @@ async fn a_dialog_printed_after_a_stopped_cli_changes_nothing_without_marks() {
     assert_eq!((row.stale, row.activity), (false, Activity::NeedsInput));
 }
 
+/// Output still queued when a picture ends is drawn before the silence it
+/// came in counts: a match in it keeps the turn going.
+#[tokio::test(start_paused = true)]
+async fn output_queued_at_the_end_of_a_picture_is_read_before_the_silence() {
+    for split in [false, true] {
+        let typed = running("gemini-cli", GEMINI_WORKING).await;
+        typed.shows("The answer.").await;
+        wait(2000).await;
+        typed.paints(Repaint::Start { fresh: true }).await;
+        typed.draws("\x1b[?1049h\x1b[2J\x1b[HThe answer.").await;
+        wait(1500).await;
+        assert_eq!(typed.row().unwrap().result_serial, 0, "{split}");
+        // No timer from here to the end: the pump takes it all in one turn.
+        typed.output(b"\x1b[2J\x1b[H").await;
+        if split {
+            let size = TerminalSize::new(80, 24).unwrap();
+            typed
+                .events
+                .send(TerminalEvent::Resized(size))
+                .await
+                .unwrap();
+        }
+        typed.output(GEMINI_WORKING.as_bytes()).await;
+        typed.paints(Repaint::End { same: true }).await;
+        for step in 0..50 {
+            wait(100).await;
+            let row = typed.row().unwrap();
+            assert_eq!(
+                (row.activity, row.result, row.result_serial),
+                (Activity::Working, None, 0),
+                "{split} {step}"
+            );
+        }
+    }
+}
+
 /// Turning a CLI's rules off in the middle of a turn ends no turn.
 #[tokio::test(start_paused = true)]
 async fn rules_turned_off_during_a_turn_leave_no_result() {

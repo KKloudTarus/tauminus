@@ -2125,8 +2125,9 @@ pub trait OutputTap: Send + Sync + 'static {
     /// wait.
     fn repainted(&self) {}
     /// A screen reader decides nothing while one of its holds is on: it goes
-    /// on drawing what it hears, and its waits keep their start. Told to a
-    /// screen reader alone. It must never wait.
+    /// on drawing what it hears, and its waits keep their start. At the end
+    /// of the last one it draws what is queued before any wait counts. Told
+    /// to a screen reader alone. It must never wait.
     fn hold(&self, _why: ReaderHold, _held: bool) {}
     /// A picture of a screen the app did not have, every part from `Start`
     /// to `End` in order. `End` comes once the records took the picture's
