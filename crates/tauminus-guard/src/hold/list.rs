@@ -1734,12 +1734,13 @@ mod unix_tests {
         files.note_record(&of(first.id(), None)).unwrap();
         let _lock = files.try_lock().unwrap().unwrap();
         let another = files.stopping().unwrap().unwrap();
+        let (mut first, mut next) = (first, next);
         std::thread::scope(|scope| {
             let second = scope.spawn(|| stop(&folder, id));
             pause(300);
             assert!(!second.is_finished());
-            assert!(exists(first.id().cast_signed()), "it waits");
-            let mut first = first;
+            // One that was ended has its number until someone asks.
+            assert_eq!(first.try_wait().unwrap(), None, "it waits");
             first.kill().unwrap();
             first.wait().unwrap();
             files
@@ -1748,6 +1749,7 @@ mod unix_tests {
             drop(another);
             let _ = second.join().unwrap();
         });
+        assert_eq!(next.try_wait().unwrap(), None, "the later holder");
         assert!(leads(program.0));
         beside(next, || ());
         assert!(leads(program.0));
