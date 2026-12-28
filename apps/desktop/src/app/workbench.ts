@@ -517,19 +517,17 @@ export class Workbench {
     }
   }
 
-  /** What a late handoff asks, from the call that shows its pane to the frame after. */
+  /** The question of the late handoff that runs, until its frame. */
   #late: (() => boolean) | undefined;
 
-  /** Whether a pane shown now may take the keyboard: no late handoff runs, or it may move it. */
+  /** Whether a pane shown now may take the keyboard. */
   mayTakeKeyboard(): boolean {
     return this.#late?.() ?? true;
   }
 
   /**
    * Hands the keyboard to the active pane in the next frame, unless the person goes to a text field
-   * before it, or a late handoff runs that may not move it. A late handoff passes `mayFocus`, the
-   * question of its pick: it is asked in that frame, by a pane drawn meanwhile, and by what is
-   * called as a part of that handoff.
+   * before it. `mayFocus` is asked again in that frame, and by a pane drawn meanwhile.
    */
   focusActivePane(mayFocus?: () => boolean): void {
     if (!this.#finishing) this.workspace.noteChoice();

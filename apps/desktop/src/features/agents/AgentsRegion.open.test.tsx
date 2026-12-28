@@ -2518,7 +2518,6 @@ describe("a notice that arrives before the first list of agents", () => {
       await page.getByRole("button", { name: "Checking for input…" }).click();
       await waitFor(() => expect(shownFlyout()?.contains(document.activeElement)).toBe(true));
       await listedAtLast(app, listAgents, fails);
-      // Nothing is shown behind it: showing a tab is a handoff too.
       expect(app.workspace.activeTab?.id).toBe(work.tabId);
       expect(shownFlyout()?.contains(document.activeElement)).toBe(true);
       await userEvent.keyboard("{ArrowDown}{Enter}");
@@ -4195,7 +4194,6 @@ describe("a dialog opened while an agent is looked for", () => {
     await keepsFocus(shownFlyout, release);
     expect(backend.attached).toEqual(["session-1"]);
     expect(tabs()).toHaveLength(before + 1);
-    // The new tab stays behind the flyout: showing it is a handoff too.
     expect(app.workspace.activeTab?.kind).not.toBe("agent");
     await expect.element(flyout()).toBeVisible();
   });
@@ -4235,7 +4233,6 @@ describe("a dialog opened while an agent is looked for", () => {
       await rowButton(/^Claude Code\./u).click({ button: "right" });
       window.tauminusSentToHost = [];
       await keepsFocus(openMenu, release);
-      // Nothing is shown behind it: showing a tab is a handoff too.
       expect(app.workspace.activeTab?.kind).not.toBe("agent");
       await userEvent.keyboard("{ArrowDown}");
       expect(openMenu()?.contains(document.activeElement)).toBe(true);

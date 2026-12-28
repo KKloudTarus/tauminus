@@ -517,9 +517,8 @@ function TerminalPane({
   const takingFocus = useRef(false);
   useEffect(() => {
     if (!focused || pane.current?.contains(document.activeElement)) return;
-    // By itself a pane never takes the keyboard out of an open dialog, flyout or menu, nor out of
-    // a text field outside the panes. What opens a pane on purpose hands it the keyboard. A late
-    // one, as an agent's, takes it only while the person is still where they picked it.
+    // By itself a pane never takes the keyboard from a layer or a text field outside the panes.
+    // What opens a pane on purpose hands it the keyboard; a late handoff asks first.
     const active = document.activeElement;
     if (overlayHasFocus() || (isTextField(active) && !active?.closest("[data-pane-id]"))) return;
     if (shell && !shell.mayTakeKeyboard()) return;

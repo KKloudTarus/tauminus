@@ -135,11 +135,8 @@ const gone = (element: Element | undefined) =>
   (element instanceof HTMLElement && (!element.checkVisibility() || !!element.closest("[inert]")));
 
 /**
- * The one question of every late handoff, which shows a tab or moves the keyboard: answers whether
- * the person is still where they were at this call, the pick. They typed, pressed and clicked
- * nothing since, also where the keyboard was, and nothing opened over the page. The element with
- * the keyboard is the one of the pick, or where the app handed it since. Or that element left the
- * page: the keyboard fell back to the page, or went back where the layer of the pick got it from.
+ * Whether the person is still at the pick: no input or new layer since, and the keyboard where it
+ * was or where the app handed it. A pick whose element left the page still counts after a fallback.
  */
 export function stillAtPick(): () => boolean {
   if (typeof document === "undefined") return () => true;

@@ -1,13 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// An agent is asked for, and the person goes on before it is shown: the next
-// Enter belongs to the place they went to, never to the agent, which may be
-// waiting for a permission. Each case says where the person went, how, and
-// when: before the list of sessions came, once the agent's tab was shown but
-// before the next frame, or after it. With nothing done in between the agent
-// gets the keyboard. The shell, the tree and the editor are the real ones; the
-// host and the agents are fakes.
+// An agent asked for, and the person goes on before it shows: the next Enter goes where they went,
+// never to the agent, which may wait for a permission. Host and agents are fakes, the rest is real.
 
 import "@/app/styles.css";
 
@@ -152,9 +147,8 @@ async function homeNotes(): Promise<{ editor: EditorStore }> {
 }
 
 /**
- * A page with a saved host `dev`, a project `shop` beside Home, and a Codex
- * session "session-1" that no pane shows, in Home or in `shop`. With `notes`
- * Home's `notes.txt` is open in the editor.
+ * A page with host `dev`, project `shop` and a Codex session "session-1" no pane shows, in Home or
+ * in `shop`. With `notes`, Home's `notes.txt` is open in the editor.
  */
 async function paneless({
   agentIn = "Home",
@@ -303,7 +297,6 @@ const PICKS = [
 ] as const satisfies readonly (readonly [From, Where])[];
 
 describe("the host row dev, clicked while an agent is opened", () => {
-  // Review 6529525184, first High: after the tab changed, before the frame.
   it.each(PICKS)(
     "takes the next Enter when clicked after the tab changed, before the frame, from %s with %s",
     async (from, where) => {
@@ -419,7 +412,6 @@ const selected = (view: EditorView) =>
   view.state.sliceDoc(view.state.selection.main.from, view.state.selection.main.to);
 
 describe("Find in Home's editor, gone back to while an agent is opened", () => {
-  // Review 6529525184, second High: Find in Home, the agent's row in shop or in Home.
   it.each(["shop", "Home"] as const)(
     "keeps Find and the next Enter, reached without a click, for an agent in %s",
     async (agentIn) => {
@@ -706,9 +698,8 @@ describe("another place gone to while a notice waits for the first list of agent
 });
 
 /**
- * Runs each animation frame asked for from now on right after the task that asked, before any
- * timer, click or key: the earliest a frame can come. Each notes whether the agent's pane was
- * drawn by then.
+ * Runs each frame asked for from now on once the task that asked ends, the earliest it can come,
+ * and notes whether the agent's pane was drawn by then.
  */
 function framesAtOnce(app: Workbench): { kind: string | undefined; drawn: boolean }[] {
   const seen: { kind: string | undefined; drawn: boolean }[] = [];
@@ -808,6 +799,7 @@ describe("a click on what does not take the keyboard, while an agent with no pan
     },
   );
 });
+
 describe("a pane the app draws by itself while the agent's tab waits for its frame", () => {
   // As a restore that opens a Home terminal: the person went on since the pick, so it waits too.
   it("leaves the keyboard on the dev row clicked before the frame", async () => {
@@ -827,6 +819,7 @@ describe("a pane the app draws by itself while the agent's tab waits for its fra
     expect(sentToTerminals(made.backend)).toEqual([]);
   });
 });
+
 describe("an agent with no pane picked with Open in its row's menu", () => {
   // The menu gives the keyboard back to the button that opened it before Open runs: that is the pick.
   it("control: with nothing done meanwhile, the agent gets the keyboard and the Enter", async () => {
