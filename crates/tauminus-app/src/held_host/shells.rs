@@ -1504,7 +1504,8 @@ mod tests {
                 drop(shells);
                 host.0.missing.store(false, Ordering::SeqCst);
                 let restored = self::shells(Arc::new(host.clone()), &store);
-                restored.end_later(id, &saved.id).await;
+                let sessions = SessionManager::new(crate::SessionConfig::default());
+                assert!(restored.restore(&sessions, None).await);
                 tokio::time::timeout(Duration::from_secs(30), async {
                     while store.ending().is_some() {
                         tokio::time::sleep(Duration::from_millis(100)).await;
