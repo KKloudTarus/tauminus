@@ -634,8 +634,9 @@ and the set in force stays.
 
 Both run on a timer, not on new output.
 
-- **Idle** needs the same rule to match for 0.3 s: a redraw can show an idle
-  screen for a moment. Working and Needs input count at once.
+- **Idle** needs the same rule of the same loaded set to match for 0.3 s: a
+  redraw can show an idle screen for a moment. A new version or override
+  starts the wait over. Working and Needs input count at once.
 - **Silence**, for a CLI typed by hand only: 3 s in which no rule matches, on a
   screen that is whole, while the CLI does not report itself with OSC 7501,
   mean Idle. Outside a turn that is plain Idle; inside one, the turn ends

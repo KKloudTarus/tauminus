@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::ops::{Deref, DerefMut};
+use std::sync::LazyLock;
 
 use tauminus_app::pane_status::PaneStatus;
 use tauminus_domain::agent_status::{AgentState, InputKind, Source};
@@ -72,8 +73,11 @@ region = "bottom_non_empty_lines(2)"
 line_regex = ['^>']
 "#;
 
+/// Loaded once, as a rule book hands the same set to every evaluation.
 fn rules() -> (Arc<RuleSet>, bool) {
-    (Arc::new(RuleSet::parse(SET).unwrap()), false)
+    static LOADED: LazyLock<Arc<RuleSet>> =
+        LazyLock::new(|| Arc::new(RuleSet::parse(SET).unwrap()));
+    (Arc::clone(&LOADED), false)
 }
 
 /// The session's scanner reads `bytes`, and then the pane its changes and
@@ -636,6 +640,31 @@ fn idle_needs_the_same_rule_for_300_ms() {
         says("ready", ScreenReport::Idle)
     );
     assert_eq!(pane.due(start), None);
+}
+
+/// The wait is for one rule of one loaded set: a newer version, or an
+/// override of the same version, starts its own under the same rule name.
+#[test]
+fn a_new_rule_set_starts_the_idle_wait_over() {
+    for (version, overridden) in [("8", false), ("7", true)] {
+        let changed = SET
+            .replace("\"7\"", &format!("\"{version}\""))
+            .replace("['^>']", "['^> *$']");
+        let next = (Arc::new(RuleSet::parse(&changed).unwrap()), overridden);
+        let mut pane = pane();
+        let start = Instant::now();
+        feed(&mut pane, b"> ");
+        assert_eq!(at_ms(&mut pane, start, 0), None);
+        for ms in [220, 300, 519] {
+            let found = pane.evaluate(start + MS(ms), AT, Some(&next));
+            assert_eq!(named(found), None, "{version} {ms}");
+        }
+        assert_eq!(
+            named(pane.evaluate(start + MS(520), AT, Some(&next))),
+            says("ready", ScreenReport::Idle),
+            "{version}"
+        );
+    }
 }
 
 #[test]

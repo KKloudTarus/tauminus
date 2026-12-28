@@ -86,9 +86,9 @@ pub struct PaneScreen {
     /// `Some(false)` once rules have run here, `Some(true)` once their word
     /// was taken back.
     withdrawn: Option<bool>,
-    /// The Idle rule that matches, and since when, while it waits out
-    /// [`IDLE_AFTER`].
-    idle: Option<(Box<str>, Instant)>,
+    /// The Idle rule that matches, the set it is of and since when, while it
+    /// waits out [`IDLE_AFTER`].
+    idle: Option<(Arc<RuleSet>, Box<str>, Instant)>,
     /// A CLI typed by hand: no rule matching for long means Idle.
     typed_by_hand: bool,
     /// Since when no rule has matched, on a CLI typed by hand.
@@ -348,7 +348,7 @@ impl PaneScreen {
             self.last_evaluated
                 .map_or(now, |last| last + EVALUATE_EVERY)
         });
-        let idle = self.idle.as_ref().map(|&(_, since)| since + IDLE_AFTER);
+        let idle = self.idle.as_ref().map(|&(.., since)| since + IDLE_AFTER);
         // Told once: the next match starts the wait over.
         let told = self.reported.as_ref().is_some_and(|last| last.silence);
         let silent = self
@@ -362,8 +362,8 @@ impl PaneScreen {
     /// the title and the progress report. Returns evidence when the outcome
     /// differs from the one last reported:
     ///
-    /// - Working and Needs input at once, Idle once the same rule has matched
-    ///   for [`IDLE_AFTER`];
+    /// - Working and Needs input at once, Idle once the same rule of the same
+    ///   set has matched for [`IDLE_AFTER`];
     /// - for a CLI typed by hand, Idle after [`SILENCE_AFTER`] in which no
     ///   rule matched.
     ///
@@ -415,11 +415,12 @@ impl PaneScreen {
             return None;
         }
         if report == ScreenReport::Idle {
+            // Another set's rule of the same name starts its own wait.
             let since = idle
-                .filter(|(name, _)| **name == *rule.name())
-                .map_or(now, |(_, since)| since);
+                .filter(|(held, name, _)| Arc::ptr_eq(held, set) && **name == *rule.name())
+                .map_or(now, |(.., since)| since);
             if now < since + IDLE_AFTER {
-                self.idle = Some((rule.name().into(), since));
+                self.idle = Some((Arc::clone(set), rule.name().into(), since));
                 return None;
             }
         }
