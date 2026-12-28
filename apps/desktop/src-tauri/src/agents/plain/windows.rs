@@ -2191,6 +2191,11 @@ mod tests {
     /// writes a letter to once it has mapped it ([`test_script`]).
     #[cfg(windows)]
     const MADE_FILE: &str = "TAUMINUS_TEST_MADE";
+    /// What the test copy of the script adds to [`MADE_FILE`] once its
+    /// cleanup is over: its letter, removed or left, is no longer the
+    /// launch's, so a failing test does not remove it.
+    #[cfg(windows)]
+    const ENDED: &str = " ended";
 
     /// The launch script with one line more: once it has mapped a letter,
     /// it writes the letter to the file [`MADE_FILE`] names, when given.
@@ -2199,15 +2204,25 @@ mod tests {
     #[cfg(windows)]
     fn test_script() -> String {
         let mapped = "$network.MapNetworkDrive($name, $share, $false)\n                            $letter = $name\n";
+        let ended = "    exit $code\n} catch {";
         let script = script();
         assert_eq!(script.matches(mapped).count(), 1);
-        script.replacen(
-            mapped,
-            &format!(
-                "{mapped}                            if ($env:{MADE_FILE}) {{ [IO.File]::WriteAllText($env:{MADE_FILE}, $name) }}\n"
-            ),
-            1,
-        )
+        assert_eq!(script.matches(ended).count(), 1);
+        script
+            .replacen(
+                mapped,
+                &format!(
+                    "{mapped}                            if ($env:{MADE_FILE}) {{ [IO.File]::WriteAllText($env:{MADE_FILE}, $name) }}\n"
+                ),
+                1,
+            )
+            .replacen(
+                ended,
+                &format!(
+                    "    if ($env:{MADE_FILE}) {{ [IO.File]::AppendAllText($env:{MADE_FILE}, '{ENDED}') }}\n{ended}"
+                ),
+                1,
+            )
     }
 
     /// When each launch the tests started began, in milliseconds since 1970,
@@ -3144,6 +3159,44 @@ mod tests {
         assert_eq!(settled(&before), before);
     }
 
+    /// A launch that ended went through its own cleanup: the same letter
+    /// mapped again to the same share after it, by another program, is not
+    /// the test's, and the cleanup of a test that then fails leaves it.
+    #[cfg(windows)]
+    #[test]
+    fn a_letter_mapped_again_after_its_launch_ended_survives_a_failing_test() {
+        // In one turn, through the name no other test's launch maps.
+        let _launches = one_launcher();
+        let before = mapped();
+        let mut run = start_waiting_through("again", "127.0.0.1");
+        let (letter, share) = owned(&run);
+        assert!(finish(&mut run).success(), "{}", what_happened(&run));
+        assert_eq!(settled(&before), before, "the launch removed its letter");
+        ps(&format!(
+            "(New-Object -ComObject WScript.Network).MapNetworkDrive('{letter}', '{share}', $false)"
+        ));
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _run = run;
+            panic!("the test fails after its launch ended");
+        }))
+        .is_err();
+        // What `Launches` does as the test unwinds.
+        remove_made(&std::mem::take(&mut *made_now()));
+        let after = mapped();
+        let again = after
+            .iter()
+            .any(|(l, s)| l == &letter && s.eq_ignore_ascii_case(&share));
+        if again {
+            unmap(&letter, false);
+        }
+        assert!(failed);
+        assert!(
+            again,
+            "the cleanup removed {letter} mapped again: {after:?}"
+        );
+        assert_eq!(settled(&before), before);
+    }
+
     /// A letter mapped to a launch's share before the launch starts, by the
     /// person or by another process at any moment before it, lends the
     /// launch its letter and stays: a test that would remove its launch's
@@ -3469,6 +3522,13 @@ mod tests {
             let script = self.child.id();
             let _ = self.child.kill();
             let _ = self.child.wait();
+            // A launch that went through its own cleanup took its letter or
+            // left it: what the letter maps now proves nothing of the test's.
+            if std::fs::read_to_string(self.dir.join("made.txt"))
+                .is_ok_and(|made| made.ends_with(ENDED))
+            {
+                forget(&self.drive.0);
+            }
             let _ = std::process::Command::new("powershell.exe")
                 .args([
                     "-NoLogo",
@@ -3583,6 +3643,14 @@ mod tests {
         ps(&format!(
             "(New-Object -ComObject WScript.Network).RemoveNetworkDrive('{letter}', $true, ${remembered})"
         ));
+        forget(letter);
+    }
+
+    /// The turn no longer owns `letter`: whatever maps it from now on is
+    /// someone else's, even to the same share.
+    #[cfg(windows)]
+    fn forget(letter: &str) {
+        made_now().retain(|(made, _)| !made.eq_ignore_ascii_case(letter));
     }
 
     /// The letters no drive uses, from `Z:` down, as a launch takes them.
