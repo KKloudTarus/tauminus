@@ -458,6 +458,26 @@ impl ScreenHistory {
         self.size
     }
 
+    /// The text before the cursor on its row. O(cols), once the model is
+    /// built.
+    pub(super) fn cursor_line(&mut self) -> String {
+        self.materialize();
+        let Some(emulator) = &self.emulator else {
+            return String::new();
+        };
+        let cursor = emulator.cursor();
+        let Some(line) = emulator.screen().line(cursor.row) else {
+            return String::new();
+        };
+        let cells = line.cells();
+        cells[..cursor.col.min(cells.len())]
+            .iter()
+            // The right half of a wide character.
+            .filter(|cell| cell.width() != 0)
+            .flat_map(avt::Cell::chars)
+            .collect()
+    }
+
     /// What the output so far said beyond the screen.
     pub(super) fn shell(&mut self) -> ShellState {
         self.materialize();

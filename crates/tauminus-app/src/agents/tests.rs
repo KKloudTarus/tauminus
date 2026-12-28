@@ -1123,6 +1123,129 @@ async fn a_source_prompt_that_moves_on_before_the_writer_is_ready_refuses_the_wr
     assert_eq!(moved, (Err(Refusal::PromptMoved), false));
 }
 
+/// A holder's picture that replaces a pane's screen, as a reconnect paints
+/// it. Waits until the session took it.
+async fn paint_screen(
+    world: &World,
+    id: SessionId,
+    output: &mpsc::Sender<TerminalEvent>,
+    screen: &[u8],
+) {
+    use crate::ports::Repaint;
+    // A record only to see that the picture was taken.
+    let mark = b"\x1b]7501;state=clear\x1b\\\x1b]7501;state=idle:app=sh\x1b\\";
+    for paint in [
+        Repaint::Start { fresh: true },
+        Repaint::Bytes([screen, &mark[..]].concat()),
+        Repaint::End { same: false },
+    ] {
+        output.send(TerminalEvent::Repaint(paint)).await.unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while world
+            .sessions
+            .status(id)
+            .unwrap()
+            .records()
+            .effective()
+            .is_none()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the picture reached the session");
+}
+
+/// A completion queued at `$ ec`, and the screen that pane shows replaced by
+/// a picture of a secret prompt or of a new prompt before the writer takes it:
+/// refused as the same text arriving as output is, for a write to the pane
+/// itself and to a broadcast peer, at both kinds of writer, and for a secret
+/// prompt pictured on the peer (#1181).
+#[tokio::test]
+async fn a_picture_that_replaces_the_prompt_refuses_a_queued_write_as_output_does() {
+    let password = b"\x1b[H\x1b[2Jlogin: ops\r\nPassword: ";
+    let prompt = b"\x1b[H\x1b[2J$ ";
+    for (on_source, pictured_on_source, screen) in [
+        (true, true, &password[..]),
+        (true, true, &prompt[..]),
+        (false, true, &password[..]),
+        (false, true, &prompt[..]),
+        (false, false, &password[..]),
+    ] {
+        for blocking in [false, true] {
+            let mut outcomes = Vec::new();
+            for pictured in [false, true] {
+                let world = world();
+                let (source, output, mut source_input) = gate_stream_with_input(&world, false);
+                let (peer, peer_output, mut peer_input) = gate_stream_with_input(&world, false);
+                output
+                    .send(TerminalEvent::Output(b"$ ec".to_vec()))
+                    .await
+                    .unwrap();
+                shown(&world, source, b"$ ec").await;
+                let seen = world.sessions.received(source).unwrap();
+                let (target, input) = if on_source {
+                    (source, &mut source_input)
+                } else {
+                    (peer, &mut peer_input)
+                };
+                let (shows, shown_on) = if pictured_on_source {
+                    (&output, source)
+                } else {
+                    (&peer_output, peer)
+                };
+                let writing = world.agents.write_input(
+                    target,
+                    "ho ".into(),
+                    None,
+                    vec![guard(source, 0, Some(seen))],
+                );
+                tokio::pin!(writing);
+                let message = tokio::select! {
+                    biased;
+                    result = &mut writing => panic!("returned before handoff: {result:?}"),
+                    message = input.recv() => message.unwrap(),
+                };
+                if pictured {
+                    paint_screen(&world, shown_on, shows, screen).await;
+                } else {
+                    shows
+                        .send(TerminalEvent::Output(screen.to_vec()))
+                        .await
+                        .unwrap();
+                    shown(&world, shown_on, &screen[screen.len() - 2..]).await;
+                }
+                let sent = if blocking {
+                    let (_, delivery) = message.split_delivery();
+                    delivery
+                        .unwrap()
+                        .poll_start::<()>(|| std::task::Poll::Ready(()), |()| true)
+                        == std::task::Poll::Ready(Some(()))
+                } else {
+                    message.at_writer().is_some()
+                };
+                let result = writing
+                    .await
+                    .unwrap()
+                    .map_err(|refused| refused.skip.refusal);
+                outcomes.push((result, sent));
+            }
+            let case = format!(
+                "{} to {}, at {}, blocking {blocking}",
+                String::from_utf8_lossy(screen),
+                if on_source { "the source" } else { "the peer" },
+                if pictured_on_source {
+                    "the source"
+                } else {
+                    "the peer"
+                },
+            );
+            assert!(outcomes[0].0.is_err(), "{case}: output");
+            assert_eq!(outcomes[1], outcomes[0], "{case}: a picture");
+        }
+    }
+}
 #[tokio::test]
 async fn output_that_asks_for_no_secret_lets_the_write_out() {
     assert_eq!(
