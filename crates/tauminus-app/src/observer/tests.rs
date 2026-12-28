@@ -2008,7 +2008,7 @@ fn a_report_only_run_counts_each_request() {
     followed(&p.hub, 1, g, &blocked, 4).unwrap();
     assert_eq!(request(), 2, "asked again after working");
     let asks = StatusReport {
-        question: Some(tauminus_domain::osc_status::AgentQuestion {
+        question: Some(AgentQuestion {
             text: "Run ls?".to_owned(),
             keys: Vec::new(),
         }),
