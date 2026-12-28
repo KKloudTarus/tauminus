@@ -2059,16 +2059,34 @@ pub(crate) mod tests {
             }
             assert_eq!(desk.after(1).await, []);
             let end = |agent: &Opened, event| agent.output.try_send(event).unwrap();
-            end(&agents[0], TerminalEvent::Exited { code: Some(1) });
+            end(
+                &agents[0],
+                TerminalEvent::Exited {
+                    code: Some(1),
+                    signal: None,
+                },
+            );
             gone(&agents[0]);
             assert_eq!(
                 desk.after(1).await,
                 [(agent_target(&agents[0]), Notice::Failed)]
             );
-            end(&agents[1], TerminalEvent::Exited { code: Some(0) });
+            end(
+                &agents[1],
+                TerminalEvent::Exited {
+                    code: Some(0),
+                    signal: None,
+                },
+            );
             gone(&agents[1]);
             manager.close(agents[2].session).unwrap();
-            end(&agents[2], TerminalEvent::Exited { code: Some(1) });
+            end(
+                &agents[2],
+                TerminalEvent::Exited {
+                    code: Some(1),
+                    signal: None,
+                },
+            );
             gone(&agents[2]);
             end(&agents[3], TerminalEvent::Lost);
             let start = std::time::Instant::now();
@@ -2087,6 +2105,82 @@ pub(crate) mod tests {
         });
         // A click on the notice after the removal finds no agent to focus.
         assert!(!sessions.is_agent(&agents[0].key));
+    }
+
+    /// An agent killed by a signal nobody sent through the app is told Failed
+    /// once, at once, when it was working; one that was doing nothing, or
+    /// whose Done was seen, is told nothing, killed or exited with 1. Nor is
+    /// one the user closed. Through the session's own end, as the holder
+    /// says it.
+    #[test]
+    fn an_agent_killed_by_a_signal_is_told_failed_only_when_it_worked() {
+        let (mut desk, runtime) = desk("notice-exit-signal");
+        let agents: Vec<Opened> = (0..6).map(|_| quiet_agent(&desk)).collect();
+        let sessions = Arc::clone(&desk.app.state::<AgentsState>().sessions);
+        let manager = Arc::clone(&desk.app.state::<Arc<tauminus_app::SessionManager>>());
+        let gone = |agent: &Opened| {
+            let start = std::time::Instant::now();
+            while sessions.is_agent(&agent.key) {
+                assert!(start.elapsed() < Duration::from_secs(10), "the row stays");
+                std::thread::park_timeout(Duration::from_millis(5));
+            }
+        };
+        let killed = TerminalEvent::Exited {
+            code: None,
+            signal: Some(9),
+        };
+        let failed = TerminalEvent::Exited {
+            code: Some(1),
+            signal: None,
+        };
+        runtime.block_on(async {
+            let end = |agent: &Opened, event: &TerminalEvent| {
+                agent.output.try_send(event.clone()).unwrap();
+                gone(agent);
+            };
+            desk.say(&agents[0], 1, StatusState::Working);
+            assert_eq!(desk.after(1).await, []);
+            end(&agents[0], &killed);
+            assert_eq!(
+                desk.after(1).await,
+                [(agent_target(&agents[0]), Notice::Failed)]
+            );
+
+            // Doing nothing: no turn ran.
+            desk.say(&agents[1], 1, StatusState::Idle);
+            desk.say(&agents[2], 1, StatusState::Idle);
+            // Done, and seen.
+            for agent in &agents[3..5] {
+                desk.say(agent, 1, StatusState::Working);
+                desk.pump().await;
+                desk.say(agent, 2, StatusState::Done);
+            }
+            let mut done = desk.after(1_501).await;
+            done.sort_by_key(|(target, _)| format!("{target:?}"));
+            let mut told = [&agents[3], &agents[4]].map(|a| (agent_target(a), Notice::Completed));
+            told.sort_by_key(|(target, _)| format!("{target:?}"));
+            assert_eq!(done, told);
+            for agent in &agents[3..5] {
+                crate::agents::agent_seen(
+                    desk.app.state(),
+                    desk.app.state(),
+                    AgentKeyView::from(&agent.key),
+                    None,
+                    Some("1".into()),
+                )
+                .unwrap();
+            }
+            // Closed by the user: the app's own signal ends it.
+            desk.say(&agents[5], 1, StatusState::Working);
+            assert_eq!(desk.after(10_000).await, []);
+            end(&agents[1], &killed);
+            end(&agents[2], &failed);
+            end(&agents[3], &killed);
+            end(&agents[4], &failed);
+            manager.close(agents[5].session).unwrap();
+            end(&agents[5], &killed);
+            assert_eq!(desk.after(10_000).await, [], "only the working one");
+        });
     }
 
     /// A run first read with a result, in a terminal of this run of the app,

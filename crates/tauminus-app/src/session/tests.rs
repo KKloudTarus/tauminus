@@ -274,7 +274,10 @@ async fn a_project_belongs_only_to_a_live_terminal() {
     assert_eq!(h.sessions.project(id).as_ref(), Some(&project));
     remote
         .events
-        .send(TerminalEvent::Exited { code: Some(0) })
+        .send(TerminalEvent::Exited {
+            code: Some(0),
+            signal: None,
+        })
         .await
         .unwrap();
     settle().await;
@@ -368,7 +371,10 @@ async fn output_order_is_preserved_across_batches() {
     }
     remote
         .events
-        .send(TerminalEvent::Exited { code: Some(0) })
+        .send(TerminalEvent::Exited {
+            code: Some(0),
+            signal: None,
+        })
         .await
         .unwrap();
     settle().await;
@@ -383,7 +389,10 @@ async fn exit_flushes_pending_output_then_reports_code() {
     output(&remote, b"e").await;
     remote
         .events
-        .send(TerminalEvent::Exited { code: Some(3) })
+        .send(TerminalEvent::Exited {
+            code: Some(3),
+            signal: None,
+        })
         .await
         .unwrap();
     settle().await;
@@ -1622,7 +1631,10 @@ async fn closing_a_paused_session_terminates_it() {
         .unwrap();
     remote
         .events
-        .send(TerminalEvent::Exited { code: None })
+        .send(TerminalEvent::Exited {
+            code: None,
+            signal: None,
+        })
         .await
         .unwrap();
     settle().await;
@@ -1660,7 +1672,10 @@ async fn close_terminates_and_still_delivers_the_exit() {
 
     remote
         .events
-        .send(TerminalEvent::Exited { code: None })
+        .send(TerminalEvent::Exited {
+            code: None,
+            signal: None,
+        })
         .await
         .unwrap();
     settle().await;
@@ -1711,7 +1726,10 @@ async fn closing_while_behind_discards_output_instead_of_flooding_the_view() {
     }
     remote
         .events
-        .send(TerminalEvent::Exited { code: None })
+        .send(TerminalEvent::Exited {
+            code: None,
+            signal: None,
+        })
         .await
         .unwrap();
     settle().await;
@@ -1809,7 +1827,10 @@ async fn a_tap_hears_what_the_view_gets_and_the_end() {
     remote.expect_inputs(&[TerminalInput::Resize(size)]).await;
     remote
         .events
-        .send(TerminalEvent::Exited { code: Some(0) })
+        .send(TerminalEvent::Exited {
+            code: Some(0),
+            signal: None,
+        })
         .await
         .unwrap();
     settle().await;
@@ -3757,7 +3778,10 @@ mod live_sz {
                 }
             }
             let _ = events_tx
-                .send(TerminalEvent::Exited { code: Some(0) })
+                .send(TerminalEvent::Exited {
+                    code: Some(0),
+                    signal: None,
+                })
                 .await;
         });
         tokio::spawn(async move {
@@ -3888,7 +3912,12 @@ async fn only_the_last_close_waits_longer_than_the_grace_for_a_kept_session() {
     let began = Instant::now();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(5)).await;
-        let _ = slow.send(TerminalEvent::Exited { code: Some(0) }).await;
+        let _ = slow
+            .send(TerminalEvent::Exited {
+                code: Some(0),
+                signal: None,
+            })
+            .await;
     });
     h.sessions.close_outliving(&[id]).await;
     near(began, 5);
@@ -4153,7 +4182,10 @@ async fn foreground_reads_what_runs_in_the_shell_until_the_session_ends() {
         Foreground::Agent(crate::ports::ForegroundAgent::ClaudeCode)
     );
     events_tx
-        .send(TerminalEvent::Exited { code: Some(0) })
+        .send(TerminalEvent::Exited {
+            code: Some(0),
+            signal: None,
+        })
         .await
         .unwrap();
     drop(events_tx);

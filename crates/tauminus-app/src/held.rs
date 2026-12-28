@@ -994,7 +994,9 @@ impl Driver {
     /// Reports the end, and lets the holder go once the session has it.
     async fn finish(&mut self, exit: Exit) {
         let code = exit.code.map(i32::cast_unsigned);
-        self.waiting.push_back(TerminalEvent::Exited { code });
+        let signal = exit.signal;
+        self.waiting
+            .push_back(TerminalEvent::Exited { code, signal });
         if !self.ends.flush(&mut self.waiting).await && !self.ends.ended() {
             return;
         }

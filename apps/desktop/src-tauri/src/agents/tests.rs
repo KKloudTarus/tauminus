@@ -773,7 +773,10 @@ pub(super) mod runtime {
         assert!(!removed(&events.lock().unwrap()));
         agent
             .output
-            .try_send(TerminalEvent::Exited { code: Some(0) })
+            .try_send(TerminalEvent::Exited {
+                code: Some(0),
+                signal: None,
+            })
             .unwrap();
         wait_for(&events, |seen| removed(seen));
     }

@@ -142,7 +142,10 @@ fn a_reloaded_page_finds_its_session_attaches_and_goes_on() {
     )
     .unwrap();
     assert!(writer.blocking_recv().is_some());
-    let end = TerminalEvent::Exited { code: Some(7) };
+    let end = TerminalEvent::Exited {
+        code: Some(7),
+        signal: None,
+    };
     output.blocking_send(end).unwrap();
     let ended = json!({"exitCode": 7, "lost": false, "outputBytes": 0, "checkpoints": 1});
     assert_eq!(next(&messages), (71, Err(ended.clone())));

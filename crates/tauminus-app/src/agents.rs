@@ -1572,12 +1572,11 @@ impl StreamHandle {
 }
 
 impl crate::ports::StreamFollower for StreamEnd {
-    fn failed(&self, code: u32) {
+    fn failed(&self, cause: ExitCause) {
         if let (Some(sessions), Some(session)) =
             (self.sessions.upgrade(), self.handle.session.get())
         {
-            let code = i32::try_from(code).unwrap_or(i32::MAX);
-            sessions.stream_exited(*session, ExitCause::Exited { code });
+            sessions.stream_exited(*session, cause);
         }
     }
 

@@ -162,7 +162,7 @@ async fn a_shell_over_telnet_sees_the_window_size_echoes_and_ends() {
     let ended = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             match stream.events.recv().await {
-                Some(TerminalEvent::Exited { code }) => return code,
+                Some(TerminalEvent::Exited { code, .. }) => return code,
                 Some(TerminalEvent::Closed) => return None,
                 Some(TerminalEvent::Lost) => panic!("the shell ended; nothing was lost"),
                 Some(

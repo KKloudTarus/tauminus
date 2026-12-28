@@ -1436,6 +1436,28 @@ impl SessionManager {
         let _ = tokio::time::timeout(RELEASE_WAIT, ended).await;
     }
 
+    /// Ends the sessions opened from saved host `host`, and waits as
+    /// [`close_and_wait`](Self::close_and_wait) does. Before the host's
+    /// holders are told to end what they keep there, so that each session
+    /// knows its end was asked for. They stay listed until their tabs close.
+    pub async fn close_opened_from(&self, host: &tauminus_domain::HostId) {
+        let ending: Vec<_> = {
+            let sessions = lock(&self.sessions);
+            let from = |entry: &&SessionEntry| entry.meta.opened_from.as_ref() == Some(host);
+            let controls = sessions.values().filter(from);
+            controls.map(|entry| Arc::clone(&entry.control)).collect()
+        };
+        for control in &ending {
+            control.closed.notify_one();
+        }
+        let ended = async {
+            for control in &ending {
+                control.released().await;
+            }
+        };
+        let _ = tokio::time::timeout(RELEASE_WAIT, ended).await;
+    }
+
     /// Ends the session and waits up to [`RELEASE_WAIT`] for its pump to finish.
     ///
     /// # Errors
@@ -1722,11 +1744,8 @@ impl Close {
         // Whoever follows the stream hears of its end even when no view does.
         if let Some(follower) = &self.follower {
             // Only a failure nobody asked for: not a close, not a lost link.
-            if let Some(code) = end
-                .code
-                .filter(|&code| code != 0 && !end.lost && !pump.closing)
-            {
-                follower.failed(code);
+            if let Some(cause) = end.failure().filter(|_| !pump.closing) {
+                follower.failed(cause);
             }
             follower.ended(end.lost);
         }
@@ -2082,13 +2101,17 @@ impl Pump {
                     self.control.status.live_output();
                     self.absorb_output(chunk);
                 }
-                Some(TerminalEvent::Exited { code }) => {
-                    return self.finish(SessionEnd { code, lost: false });
+                Some(TerminalEvent::Exited { code, signal }) => {
+                    return self.finish(SessionEnd {
+                        code,
+                        signal,
+                        lost: false,
+                    });
                 }
                 Some(TerminalEvent::Lost) => {
                     return self.finish(SessionEnd {
-                        code: None,
                         lost: true,
+                        ..SessionEnd::default()
                     });
                 }
                 // In order with the output: the screen before it goes first.

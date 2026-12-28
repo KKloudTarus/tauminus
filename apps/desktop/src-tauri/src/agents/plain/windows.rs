@@ -2456,7 +2456,7 @@ mod tests {
                         let answer = TerminalInput::Data(b"\x1b[1;1R".to_vec());
                         stream.input.send(answer).await.unwrap();
                     }
-                    TerminalEvent::Exited { code } => {
+                    TerminalEvent::Exited { code, .. } => {
                         assert_eq!(code, Some(0));
                         return;
                     }
@@ -2661,7 +2661,7 @@ mod tests {
         let (mut stream, _) = opened.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(15), async {
             while let Some(event) = stream.events.recv().await {
-                if let TerminalEvent::Exited { code } = event {
+                if let TerminalEvent::Exited { code, .. } = event {
                     assert_eq!(code, Some(0));
                     return;
                 }

@@ -722,7 +722,7 @@ async fn pager_control_reads_stdout_despite_startup_diagnostics() {
     loop {
         match stream.events.recv().await.unwrap() {
             TerminalEvent::Output(chunk) => bytes.extend(chunk),
-            TerminalEvent::Exited { code: Some(0) } => break,
+            TerminalEvent::Exited { code: Some(0), .. } => break,
             other => panic!("unexpected event {other:?}"),
         }
     }

@@ -619,6 +619,9 @@ pub enum TerminalEvent {
     /// exit report (an SSH channel) sends this only for a report the server made.
     Exited {
         code: Option<u32>,
+        /// The signal that ended the program, where the stream knows its
+        /// number (a held session's holder says it). `None` says nothing.
+        signal: Option<i32>,
     },
     /// The stream ended with no exit report from the remote side: this side closed the
     /// channel, or the server closed it without an exit status or signal. The program may
@@ -1307,9 +1310,10 @@ pub trait OutputSink: Send + Sync + 'static {
 pub trait StreamFollower: Send + Sync + 'static {
     /// `lost`: the connection went; what ran may still run on its host.
     fn ended(&self, lost: bool);
-    /// The program exited by itself with a status that is not 0, before
-    /// [`Self::ended`]: no close was asked for and no connection was lost.
-    fn failed(&self, _code: u32) {}
+    /// The program ended by itself with a status that is not 0 or by a
+    /// signal, before [`Self::ended`]: no close was asked for and no
+    /// connection was lost.
+    fn failed(&self, _cause: tauminus_domain::agent_status::ExitCause) {}
 }
 
 /// A future the adapter returns from an object-safe trait. SSH connects and
@@ -1773,7 +1777,7 @@ impl ExecChannelStream {
             while let Some(event) = events.recv().await {
                 let event = match event {
                     TerminalEvent::Output(bytes) => ExecEvent::Stdout(bytes),
-                    TerminalEvent::Exited { code } => ExecEvent::Exited { code },
+                    TerminalEvent::Exited { code, .. } => ExecEvent::Exited { code },
                     TerminalEvent::Closed => break,
                     TerminalEvent::Lost => ExecEvent::Lost,
                     TerminalEvent::Resized(_)

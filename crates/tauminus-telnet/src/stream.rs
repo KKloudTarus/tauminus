@@ -239,7 +239,10 @@ async fn run(
     let end = if lost {
         TerminalEvent::Lost
     } else {
-        TerminalEvent::Exited { code: None }
+        TerminalEvent::Exited {
+            code: None,
+            signal: None,
+        }
     };
     let _ = events.send(end).await;
 }
