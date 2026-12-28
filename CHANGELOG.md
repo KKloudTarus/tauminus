@@ -10,8 +10,8 @@ and this project adheres to
 
 ### Added
 
-- The `tauminus` command for agents. Install it on your `PATH` in **Settings ?+'
-  Agents & sessions ?+' Command line**; every terminal on this computer is told how
+- The `tauminus` command for agents. Install it on your `PATH` in **Settings →
+  Agents & sessions → Command line**; every terminal on this computer is told how
   to reach Tauminus with it. A `tauminus` file or link that Tauminus did not
   make, where Install would put its own, is refused and never replaced
   ([#1187](https://github.com/KKloudTarus/tauminus/issues/1187)).
@@ -75,7 +75,9 @@ and this project adheres to
 ### Fixed
 
 - On Windows, a program that fails to start no longer puts its command line,
-  which can hold a password or a token, in the log and the error
+  which can hold a password or a token, in the log and the error, and the most
+  detailed log names the environment a terminal starts with but no longer
+  holds its values
   ([#1187](https://github.com/KKloudTarus/tauminus/issues/1187)).
 - On macOS Tauminus opened from Finder, the Dock or Launchpad finds the agent
   CLIs, shells and tools that a terminal finds
