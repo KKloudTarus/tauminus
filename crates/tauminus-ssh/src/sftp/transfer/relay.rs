@@ -595,6 +595,35 @@ impl Writer {
         )
     }
 
+    /// Capture shares the folder's marker history before any public name is
+    /// removed. A different account gets its own ownership and lock namespace.
+    async fn capture_original(&self, name: &str, proof: Option<&str>) -> Result<(), SftpError> {
+        let Some(proof) = proof else {
+            return self.move_file(&self.job.to, name).await;
+        };
+        let endpoint = format!(
+            "{}:{}{}",
+            self.job.to_host.len(),
+            self.job.to_host,
+            self.job.to_login
+        );
+        let history = with_suffix(
+            &self
+                .job
+                .state
+                .join(copy_record_name(&endpoint, folder_of(&self.job.to))),
+            ".move-markers",
+        );
+        self.sftp
+            .move_approved(
+                &self.job.to,
+                name,
+                proof,
+                (&history, &self.job.to_host, &self.job.to_login),
+            )
+            .await
+    }
+
     /// Puts the file moved aside back with a rename that fails if
     /// something is at the target. Returns `error`, or one that names the
     /// file when it could not be put back.
@@ -921,22 +950,7 @@ impl RemoteWrite for Writer {
                     },
                 )
                 .await?;
-                let captured = if let Some(proof) = proof {
-                    self.sftp
-                        .move_approved(
-                            &self.job.to,
-                            &name,
-                            &proof,
-                            (
-                                &with_suffix(&self.swap_path(), ".markers"),
-                                &self.job.to_host,
-                                &self.job.to_login,
-                            ),
-                        )
-                        .await
-                } else {
-                    self.move_file(&self.job.to, &name).await
-                };
+                let captured = self.capture_original(&name, proof.as_deref()).await;
                 match captured {
                     Ok(()) => {
                         judged_by = self.judge_aside(&name).await?;

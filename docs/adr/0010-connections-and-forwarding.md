@@ -195,14 +195,29 @@ cancelled stops the retries of the whole session, so a dead password
 never counts against the account once per transfer. Two downloads to one local file never run together.
 
 On the two-pane SFTP page, Replace authorizes one version of a regular
-file. The transfer moves the original aside and checks its digest before
-publishing. Nobody finds a file at the path until then, so on an SSH host the
-Python helper computes that digest there: a download of the original would keep
-the path empty for as long as it takes. The helper reports while it reads. After
-20 seconds without a word, or when the digest is another, the transfer tries to
-put the original back. If something else has taken the path meanwhile, that stays,
-and the original stays beside it as `<name>.tauminus-old-<tag>`, which the error
-names.
+file. For [#1220](https://github.com/KKloudTarus/tauminus/issues/1220), compare
+its contents before moving it, while programs can still open its public name.
+The Python helper hashes an open, no-follow descriptor on the host and checks
+that its version still matches the name. Capture rechecks the resulting native
+identity and version immediately before the no-replace rename, and checks the
+captured identity and metadata afterwards. Publication and restore read no file
+contents, scan no directory and acquire no remote directory lock.
+
+The final content check happens before capture. A program can write to the
+original after that check, including through a handle it already held; such
+writes remain in the retained original and may not prevent publication. Replace
+does not make the original immutable. A changed version detected before capture
+is a conflict. An uncertain result after a rename keeps the swap journal so the
+next connection can reconcile both names.
+
+The helper reports while hashing. After 20 seconds without a word the comparison
+stops without moving the original. The move has a separate deadline, and marker
+cleanup has a bounded grace period that cannot change a confirmed move into a
+failure. Approved capture saves a marker receipt locally before creating even a
+partial remote nonce. After verifying the current SFTP namespace, the next
+Replace in that folder may clean only those recorded requests; probes and unrelated files are
+never cleanup authority. Receipt updates use a local lock before capture;
+publication and restore do not acquire it.
 
 On an SSH host the original is never deleted. It stays beside the new file under
 that name, and the finished transfer names it, so every Replace leaves one more

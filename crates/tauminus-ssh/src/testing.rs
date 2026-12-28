@@ -21,6 +21,8 @@ pub(crate) enum Step {
     EndSwap,
     /// An exclusive move finished, before its SFTP namespace marker is removed.
     MovedFile,
+    /// The approved content fingerprint is ready; capture has not started.
+    BeforeApprovedMove,
 }
 
 static HOOKS: Mutex<Option<HashMap<(Step, String), Hook>>> = Mutex::new(None);
@@ -39,6 +41,12 @@ pub fn before_swap_ends(path: &str, hook: impl FnMut() + Send + 'static) -> Hook
 #[must_use = "the hook is removed when the guard is dropped"]
 pub fn after_file_moved(path: &str, hook: impl FnMut() + Send + 'static) -> HookGuard {
     register(Step::MovedFile, path, hook)
+}
+
+/// Runs after comparing the approved bytes and before the checked native move.
+#[must_use = "the hook is removed when the guard is dropped"]
+pub fn before_approved_move(path: &str, hook: impl FnMut() + Send + 'static) -> HookGuard {
+    register(Step::BeforeApprovedMove, path, hook)
 }
 
 fn register(step: Step, path: &str, hook: impl FnMut() + Send + 'static) -> HookGuard {

@@ -866,7 +866,21 @@ async fn interactive_upload_publishes_only_over_the_approved_remote_version() {
         .await
         .unwrap();
     assert_eq!(std::fs::read(&job.remote).unwrap(), b"incoming content");
-    assert_eq!(std::fs::read_dir(&job.state).unwrap().count(), 0);
+    // The shared folder lock remains for cross-process serialization; all
+    // pending transfer, swap and marker receipts have been removed.
+    let remaining: Vec<_> = std::fs::read_dir(&job.state)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(remaining.len(), 1);
+    assert!(
+        remaining[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(".move-markers.lock")
+    );
+    assert_eq!(std::fs::metadata(&remaining[0]).unwrap().len(), 0);
 }
 
 /// While Replace looks at the original, nobody finds a file at its path. That
@@ -4280,7 +4294,183 @@ mod host_to_host {
     }
 
     #[tokio::test]
+    async fn an_approved_replace_rejects_a_changed_receipt_before_capture() {
+        let Some(b) = setup().await else { return };
+        let mut replace = upload(&b, "incoming", "target");
+        replace.destination_login = Some("test-login".into());
+        std::fs::write(&replace.local, b"replacement").unwrap();
+        std::fs::write(&replace.remote, b"original").unwrap();
+        let approval = tauminus_app::FileVersion::remote(b.sftp.as_ref(), &replace.remote)
+            .await
+            .unwrap();
+        let edited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook = {
+            let (edited, target) = (Arc::clone(&edited), replace.remote.clone());
+            tauminus_ssh::testing::before_approved_move(&replace.remote, move || {
+                Since::Edited.happens_to(Path::new(&target));
+                edited.store(true, Ordering::SeqCst);
+            })
+        };
+        let result = b
+            .sftp
+            .upload_interactive(&replace, progress().0, never(), approval)
+            .await;
+        drop(hook);
+        assert!(
+            edited.load(Ordering::SeqCst),
+            "the approved inode was edited before capture"
+        );
+        assert!(matches!(result, Err(SftpError::Exists(_))), "{result:?}");
+        assert_eq!(std::fs::read(&replace.remote).unwrap(), b"edited!!");
+        assert_eq!(aside_files(&b.scratch.0), Vec::<std::path::PathBuf>::new());
+    }
+
+    #[tokio::test]
+    async fn an_approved_replace_keeps_writes_after_its_final_content_check() {
+        let Some(b) = setup().await else { return };
+        let mut replace = upload(&b, "incoming", "target");
+        replace.destination_login = Some("test-login".into());
+        std::fs::write(&replace.local, b"replacement").unwrap();
+        std::fs::write(&replace.remote, b"original").unwrap();
+        let approval = tauminus_app::FileVersion::remote(b.sftp.as_ref(), &replace.remote)
+            .await
+            .unwrap();
+        let edited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook = {
+            let (edited, folder) = (Arc::clone(&edited), b.scratch.0.clone());
+            tauminus_ssh::testing::after_file_moved(&replace.remote, move || {
+                let aside = aside_files(&folder);
+                assert_eq!(aside.len(), 1);
+                Since::Edited.happens_to(&aside[0]);
+                edited.store(true, Ordering::SeqCst);
+            })
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(60),
+            b.sftp
+                .upload_interactive(&replace, progress().0, never(), approval),
+        )
+        .await
+        .expect("the replacement completes its comparison");
+        drop(hook);
+        assert!(
+            edited.load(Ordering::SeqCst),
+            "the captured file was edited"
+        );
+        result.expect("writes after the final comparison stay in the retained original");
+        assert_eq!(std::fs::read(&replace.remote).unwrap(), b"replacement");
+        let kept = aside_files(&b.scratch.0);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), b"edited!!");
+    }
+
+    #[tokio::test]
+    async fn an_approved_replace_needs_no_directory_lock_after_capture() {
+        use std::io::BufRead as _;
+        use std::process::{Child, Command, Stdio};
+        struct HeldLock(Option<Child>);
+        impl Drop for HeldLock {
+            fn drop(&mut self) {
+                if let Some(child) = self.0.as_mut() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        let Some(b) = setup().await else { return };
+        let mut replace = upload(&b, "incoming", "target");
+        replace.destination_login = Some("test-login".into());
+        std::fs::write(&replace.local, b"replacement").unwrap();
+        std::fs::write(&replace.remote, b"original").unwrap();
+        let approval = tauminus_app::FileVersion::remote(b.sftp.as_ref(), &replace.remote)
+            .await
+            .unwrap();
+        let held = Arc::new(std::sync::Mutex::new(HeldLock(None)));
+        let hook = {
+            let (held, folder) = (Arc::clone(&held), b.scratch.0.clone());
+            tauminus_ssh::testing::after_file_moved(&replace.remote, move || {
+                let mut child = Command::new("python3").args(["-c",
+                    "import fcntl,os,sys,time; fd=os.open(sys.argv[1],os.O_RDONLY|os.O_DIRECTORY); fcntl.flock(fd,fcntl.LOCK_EX); print('locked',flush=True); time.sleep(60)"
+                ]).arg(&folder).stdout(Stdio::piped()).spawn().unwrap();
+                let output = child.stdout.take().unwrap();
+                held.lock().unwrap().0 = Some(child);
+                let mut ready = String::new();
+                std::io::BufReader::new(output)
+                    .read_line(&mut ready)
+                    .unwrap();
+                assert_eq!(ready.trim(), "locked");
+            })
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            b.sftp
+                .upload_interactive(&replace, progress().0, never(), approval),
+        )
+        .await;
+        drop(hook);
+        assert!(
+            held.lock().unwrap().0.is_some(),
+            "the folder was locked after capture"
+        );
+        drop(held);
+        result
+            .expect("another request's directory lock cannot block publication")
+            .expect("the checked native publication succeeds");
+        assert_eq!(std::fs::read(&replace.remote).unwrap(), b"replacement");
+        let kept = aside_files(&b.scratch.0);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), b"original");
+    }
+
+    #[tokio::test]
     async fn an_approved_replace_survives_disconnect_after_capturing_the_original() {
+        approved_capture_after_disconnect(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_new_target_in_the_same_folder_retires_a_known_abandoned_marker() {
+        approved_capture_after_disconnect(true).await;
+    }
+
+    async fn replace_another_file_after_cut(
+        b: &Setup,
+        sftp: &dyn SftpPort,
+        replace: &Upload,
+        original: &Path,
+    ) {
+        let mut other = upload(b, "other-incoming", "other-target");
+        other.destination_login = replace.destination_login.clone();
+        std::fs::write(&other.local, b"another replacement").unwrap();
+        std::fs::write(&other.remote, b"other original").unwrap();
+        let other_approval = tauminus_app::FileVersion::remote(sftp, &other.remote)
+            .await
+            .unwrap();
+        sftp.upload_interactive(&other, progress().0, never(), other_approval)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(&other.remote).unwrap(),
+            b"another replacement"
+        );
+        assert!(
+            !Path::new(&replace.remote).exists(),
+            "the unrelated interrupted swap stays recoverable"
+        );
+        assert_eq!(std::fs::read(original).unwrap(), b"original");
+        assert_eq!(left_in(&replace.state, ".swap").len(), 1);
+        assert!(
+            std::fs::read_dir(&b.scratch.0).unwrap().all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".tauminus-move-v2-")
+            }),
+            "Replace of a different file clears the known abandoned marker"
+        );
+    }
+
+    async fn approved_capture_after_disconnect(replace_other: bool) {
         let Some(b) = setup().await else { return };
         let mut replace = upload(&b, "incoming", "target");
         replace.destination_login = Some("test-login".into());
@@ -4331,13 +4521,25 @@ mod host_to_host {
             "the interrupted request left a namespace marker"
         );
         let (_connection, sftp) = b.again().await;
+        if replace_other {
+            replace_another_file_after_cut(&b, sftp.as_ref(), &replace, &aside[0]).await;
+        }
         sftp.upload_interactive(&replace, progress().0, never(), approval)
             .await
             .expect("reconnection settles the capture before publishing");
         assert_eq!(std::fs::read(&replace.remote).unwrap(), b"replacement");
         let kept = aside_files(&b.scratch.0);
-        assert_eq!(kept.len(), 1);
-        assert_eq!(std::fs::read(&kept[0]).unwrap(), b"original");
+        let mut actual: Vec<Vec<u8>> = kept
+            .iter()
+            .map(|path| std::fs::read(path).unwrap())
+            .collect();
+        actual.sort();
+        let mut expected = vec![b"original".to_vec()];
+        if replace_other {
+            expected.push(b"other original".to_vec());
+        }
+        expected.sort();
+        assert_eq!(actual, expected);
         assert_eq!(
             left_in(&replace.state, ".swap"),
             Vec::<std::path::PathBuf>::new()

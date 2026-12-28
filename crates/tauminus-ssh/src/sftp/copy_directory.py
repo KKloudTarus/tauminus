@@ -3,7 +3,6 @@
 """Prepare and publish a directory copy on the current SSH account's filesystem."""
 import ctypes
 import errno
-import fcntl
 import hashlib
 import json
 import os
@@ -338,9 +337,8 @@ def run():
             if len(nonce) != 32:
                 return "CHANGED"
             if marker.startswith(MOVE_PREFIX):
-                # Lock before the client creates its SFTP namespace marker.
-                # The same command then moves the file, using one SSH channel.
-                fcntl.flock(target, fcntl.LOCK_EX)
+                # Each request owns an exclusive nonce name. Publication and
+                # restore do not wait for another request's directory lock.
                 print("__TAUMINUS_MOVE_READY__", flush=True)
                 if sys.stdin.buffer.read(1) != b"1":
                     return "CHANGED"

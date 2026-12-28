@@ -20,6 +20,34 @@ struct MoveMarkers {
     requests: Vec<[String; 2]>,
 }
 
+/// Serialize receipt updates before capture. Publication and restore never
+/// acquire this local lock, so another request cannot extend their name gap.
+async fn move_marker_lease(path: &std::path::Path) -> Result<std::fs::File, SftpError> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let path = std::path::PathBuf::from(name);
+    tokio::task::spawn_blocking(move || {
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_file() => {
+                return Err(std::io::Error::other("invalid marker receipt lock"));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(path)?;
+        file.lock()?;
+        Ok(file)
+    })
+    .await
+    .map_err(std::io::Error::other)?
+    .map_err(SftpError::from)
+}
+
 impl MoveMarkers {
     fn decode(bytes: &[u8]) -> Option<Self> {
         let mut lines = std::str::from_utf8(bytes).ok()?.lines();
@@ -141,10 +169,46 @@ async fn remember_move_marker(
     Ok(previous)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[tokio::test]
+async fn marker_receipt_locks_serialize_only_the_same_folder() {
+    use rand::RngExt as _;
+    let folder = std::env::temp_dir().join(format!(
+        "tauminus-marker-locks-{:032x}",
+        rand::rng().random::<u128>()
+    ));
+    tokio::fs::create_dir(&folder).await.unwrap();
+    let path = folder.join("first.move-markers");
+    let held = move_marker_lease(&path).await.unwrap();
+    let other = tokio::time::timeout(
+        Duration::from_secs(2),
+        move_marker_lease(&folder.join("other.move-markers")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    drop(other);
+    let mut waiting = tokio::spawn(async move { move_marker_lease(&path).await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut waiting)
+            .await
+            .is_err()
+    );
+    drop(held);
+    let next = tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    drop(next);
+    tokio::fs::remove_dir_all(folder).await.unwrap();
+}
+
+#[cfg(test)]
 #[tokio::test]
 async fn marker_receipts_survive_retry_and_refuse_a_different_login() {
     use rand::RngExt as _;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
     let folder = std::env::temp_dir().join(format!(
         "tauminus-marker-receipts-{:032x}",
@@ -172,6 +236,7 @@ async fn marker_receipts_survive_retry_and_refuse_a_different_login() {
         })
         .collect();
     assert_eq!(previous, [[first, "c".repeat(32)]]);
+    #[cfg(unix)]
     assert_eq!(
         tokio::fs::metadata(&path)
             .await
@@ -983,6 +1048,8 @@ impl Sftp {
         {
             return Err(SftpError::Changed);
         }
+        #[cfg(feature = "testing")]
+        crate::testing::reached(crate::testing::Step::BeforeApprovedMove, from);
         if self
             .run_file_move("move-file", to, source, Some(proof), Some(history))
             .await?
@@ -1065,7 +1132,7 @@ impl Sftp {
         self.run_file_move(action, to, source, proof, None).await
     }
 
-    /// The helper locks the parent before asking SFTP for its namespace proof.
+    /// The helper pins the parent before asking SFTP for its namespace proof.
     /// One command channel covers both the handshake and the exclusive move.
     async fn run_file_move(
         &self,
@@ -1085,14 +1152,13 @@ impl Sftp {
         let marker_name = format!(".tauminus-move-v2-{:032x}", rand::rng().random::<u128>());
         let marker = remote_join(parent, &marker_name);
         let nonce = format!("{:032x}", rand::rng().random::<u128>());
+        let _lease = if let Some((path, _, _)) = history {
+            Some(move_marker_lease(path).await?)
+        } else {
+            None
+        };
         let previous = if let Some((path, host, login)) = history {
-            remember_move_marker(
-                path,
-                (host, login, &remote_join(parent, source)),
-                &marker_name,
-                &nonce,
-            )
-            .await?
+            remember_move_marker(path, (host, login, parent), &marker_name, &nonce).await?
         } else {
             String::new()
         };
