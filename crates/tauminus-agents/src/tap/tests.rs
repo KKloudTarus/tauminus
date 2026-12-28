@@ -1003,3 +1003,74 @@ async fn screen_text_in_a_batch_stays_where_it_was_printed() {
         ["osc:Idle", "busy:Working", "osc:Clear", "osc:Idle"]
     );
 }
+
+/// A whole picture that replaces a permission prompt with a screen showing
+/// none retires the prompt: the program's `working` then counts for Send
+/// text, never for automatic input. A picture that still shows the prompt, a
+/// picture the tap could not take whole, and live output that matches no rule
+/// open neither gate (#1181 rules 2 and 3).
+#[tokio::test(start_paused = true)]
+async fn a_whole_picture_without_the_prompt_retires_it() {
+    use tauminus_app::ports::Repaint;
+    use tauminus_domain::agent_gate::{check, check_user_send};
+    use tauminus_domain::agent_status::{Activity, AgentState, HostTime, Source};
+
+    let asked = b"\x1b]7501;app=demo:state=blocked:kind=permission\x07Allow?";
+    let reports = b"\x1b]7501;state=clear\x07\x1b]7501;app=demo:state=working\x07";
+    let approved = b"\x1b[H\x1b[2JApproved\r\nRunning task".to_vec();
+    let still = b"\x1b[H\x1b[2JApproved?\r\nAllow?".to_vec();
+    let huge = [&approved[..], &vec![b' '; QUEUE_BYTES][..]].concat();
+    for (how, screen, opens) in [
+        ("picture", &approved, true),
+        ("picture with the prompt", &still, false),
+        ("picture too big to take", &huge, false),
+        ("live output", &approved, false),
+    ] {
+        let screens = screens();
+        let (signals, mut receiver) = mpsc::channel(64);
+        let status = Arc::<PaneStatus>::default();
+        let tap = screens.watch(
+            &HostRef::Local,
+            "demo",
+            size(),
+            signals,
+            Arc::clone(&status),
+        );
+        settle().await;
+        status.output(asked);
+        tap.output(asked);
+        settle().await;
+        if how == "live output" {
+            let bytes = [&screen[..], &reports[..]].concat();
+            status.output(&bytes);
+            tap.output(&bytes);
+        } else {
+            tap.repaint(&Repaint::Start { fresh: true });
+            tap.repaint(&Repaint::Bytes(screen.clone()));
+            // As the session does: the records take the picture's reports
+            // before its end.
+            status.output(reports);
+            tap.repaint(&Repaint::End { same: false });
+            tap.reported();
+        }
+        settle().await;
+        let mut state = AgentState::launched(HostTime(0));
+        while let Ok(signal) = receiver.try_recv() {
+            state = match signal {
+                PaneSignal::Evidence { evidence, .. }
+                | PaneSignal::Question { evidence, .. }
+                | PaneSignal::StillWorking(evidence) => state.apply(evidence),
+                PaneSignal::Gap => state.mark_gap(Source::Screen),
+                PaneSignal::ReportsLost => state.mark_gap(Source::Osc7501),
+                PaneSignal::Redrawn => state.screen_redrawn(),
+            };
+        }
+        assert!(check(&state).is_err(), "{how}: automatic input");
+        if opens {
+            assert_eq!(state.activity(), Activity::Working, "{how}");
+            assert_eq!(check_user_send(&state), Ok(()), "{how}");
+        } else {
+            assert!(check_user_send(&state).is_err(), "{how}: {state:?}");
+        }
+    }
+}
