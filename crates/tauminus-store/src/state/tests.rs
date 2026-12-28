@@ -1859,6 +1859,60 @@ fn a_replaced_pending_wal_is_kept_separate_from_the_original_database() {
 }
 
 #[test]
+fn an_in_place_replaced_pending_wal_is_kept_separate_from_the_original_database() {
+    let dir = Dir::new("inplace-replaced-pending-wal");
+    let (original, foreign_wal) = partial_archive_with_distinct_wals(&dir);
+    fs::remove_file(preserved(&dir, "-wal")).unwrap();
+    fs::rename(preserved(&dir, ""), dir.db()).unwrap();
+    let record = files::begin(&dir.0, NOW, vec![]).unwrap();
+    files::MOVE_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|from, to| {
+            if from.file_name().unwrap() == "state.db-wal" {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            fs::rename(from, to)
+        }));
+    });
+    let result = files::finish_renames(&dir.0, record);
+    files::MOVE_HOOK.with(|hook| *hook.borrow_mut() = None);
+    assert!(matches!(result, Err(StateError::Unavailable(_))));
+    assert_eq!(
+        fs::metadata(dir.0.join("state.db-wal")).unwrap().len(),
+        foreign_wal.len() as u64
+    );
+    fs::write(dir.0.join("state.db-wal"), &foreign_wal).unwrap();
+    let expected = open_err(&dir);
+    let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &expected).unwrap();
+    let names = opened.notice.unwrap().files;
+    let database = names
+        .iter()
+        .find(|name| {
+            name.starts_with("state.db.broken-")
+                && !name.ends_with("-wal")
+                && !name.ends_with("-shm")
+        })
+        .unwrap();
+    let conn = Connection::open(dir.0.join(database)).unwrap();
+    let pair: (i64, String) = conn.query_row(
+        "SELECT quarantine_number.value, quarantine_theme.value FROM quarantine_number, quarantine_theme",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    drop(conn);
+    assert_eq!(
+        pair,
+        (1, "dark".into()),
+        "the missing original WAL cannot authorize a replacement WAL"
+    );
+    assert_eq!(fs::read(preserved(&dir, "")).unwrap(), original);
+    assert!(
+        names
+            .iter()
+            .filter(|name| name.ends_with("-wal"))
+            .any(|name| fs::read(dir.0.join(name)).unwrap() == foreign_wal)
+    );
+}
+
+#[test]
 fn one_fresh_choice_keeps_a_copied_wal_separate_from_a_restored_damaged_database() {
     let dir = Dir::new("copied-wal-with-restored-damaged-db");
     partial_archive_with_distinct_wals(&dir);
@@ -3116,6 +3170,7 @@ fn a_record_keeps_only_its_latest_paths() {
         stamp: STAMP.into(),
         paths,
         planned: std::collections::BTreeMap::default(),
+        wal_digest: None,
         frozen: false,
         destinations: std::collections::BTreeMap::default(),
     };

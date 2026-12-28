@@ -366,6 +366,8 @@ pub(super) struct Record {
     pub planned: std::collections::BTreeMap<String, String>,
     /// Absent in legacy journals, which predate the frozen source set.
     pub frozen: bool,
+    /// Content proof for a pending WAL, whose inode can survive replacement bytes.
+    pub wal_digest: Option<String>,
     /// Retargeted unrelated members must never share a database basename.
     pub destinations: std::collections::BTreeMap<String, String>,
 }
@@ -388,6 +390,7 @@ impl Record {
             "paths": self.paths,
             "planned": self.planned,
             "frozen": self.frozen,
+            "wal_digest": self.wal_digest,
             "destinations": self.destinations,
         })
         .to_string()
@@ -443,11 +446,22 @@ impl Record {
         {
             return None;
         }
+        let wal_digest = match value.get("wal_digest") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => {
+                let digest = value.as_str()?;
+                if !valid_wal_proof(digest) {
+                    return None;
+                }
+                Some(digest.to_owned())
+            }
+        };
         Some(Self {
             phase,
             stamp,
             paths,
             planned,
+            wal_digest,
             frozen: value.get("frozen").map_or(
                 Some(value.get("planned").is_some()),
                 serde_json::Value::as_bool,
@@ -650,6 +664,7 @@ pub(super) fn begin(dir: &Path, now_secs: u64, earlier: Vec<String>) -> Result<R
         stamp,
         paths: earlier,
         planned: available_identities(dir),
+        wal_digest: wal_digest(dir)?,
         frozen: true,
         destinations: std::collections::BTreeMap::default(),
     };
@@ -775,6 +790,7 @@ pub(super) fn retarget(
         stamp,
         paths: earlier,
         planned,
+        wal_digest: wal_digest(dir)?,
         frozen: true,
         destinations,
     };
@@ -805,7 +821,8 @@ fn source_in_group(
     let matches = previous
         .planned
         .get(suffix)
-        .is_some_and(|expected| planned.get(suffix) == Some(expected));
+        .is_some_and(|expected| planned.get(suffix) == Some(expected))
+        && matches_wal_digest(&active, suffix, previous);
     if belongs && (matches || (legacy && planned.contains_key(suffix))) {
         Some(active)
     } else if owned {
@@ -870,6 +887,7 @@ pub(super) fn finish_renames(dir: &Path, mut record: Record) -> Result<Record, S
     // move nothing if that fails, so a power loss cannot leave a partly
     // moved set without the record that ties it together.
     sync_dir(dir)?;
+    check_sources(dir, &record)?;
     for suffix in SUFFIXES {
         let from = dir.join(format!("{DB}{suffix}"));
         let to = destination(dir, &record, suffix);
@@ -945,6 +963,12 @@ pub(super) fn check_sources(dir: &Path, record: &Record) -> Result<(), StateErro
                 short_name(&source)
             ))
         })?;
+        if !matches_wal_digest(&source, suffix, record) {
+            return Err(StateError::Quarantine(format!(
+                "{} changed before it could be preserved",
+                short_name(&source)
+            )));
+        }
         match record.planned.get(suffix) {
             Some(expected) if expected != &found => {
                 return Err(StateError::Quarantine(format!(
@@ -1034,13 +1058,89 @@ fn recorded(record: &Record, path: &Path) -> bool {
             .is_some_and(|name| name == destination.as_str())
             && let Some(expected) = record.planned.get(suffix)
         {
-            return native_identity(path).is_ok_and(|found| &found == expected);
+            return native_identity(path).is_ok_and(|found| &found == expected)
+                && matches_wal_digest(path, suffix, record);
         }
     }
     record
         .paths
         .iter()
         .any(|name| Path::new(name).file_name() == path.file_name())
+}
+
+fn valid_wal_proof(proof: &str) -> bool {
+    (proof.len() == 64 && proof.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        || proof.strip_prefix("oversize:").is_some_and(|size| {
+            size.parse::<u64>()
+                .is_ok_and(|size| size > MAX_COPY_WAL_BYTES)
+        })
+}
+
+fn matches_wal_digest(path: &Path, suffix: &str, record: &Record) -> bool {
+    suffix != "-wal"
+        || record.wal_digest.as_ref().is_none_or(|expected| {
+            if let Some(size) = expected.strip_prefix("oversize:") {
+                return fs::symlink_metadata(path).is_ok_and(|meta| {
+                    meta.is_file() && Some(meta.len()) == size.parse::<u64>().ok()
+                });
+            }
+            content_digest(path).is_ok_and(|found| &found == expected)
+        })
+}
+
+fn wal_digest(dir: &Path) -> Result<Option<String>, StateError> {
+    let path = dir.join(format!("{DB}-wal"));
+    if !lexists(&path) {
+        return Ok(None);
+    }
+    // Oversized WALs are refused before SQLite opens them. Preserve them
+    // unread on explicit reset, and reject a later shrink before reuse.
+    let metadata = fs::symlink_metadata(&path).map_err(|_| {
+        StateError::Unavailable("state.db-wal could not be identified for recovery".into())
+    })?;
+    if metadata.is_file() && metadata.len() > MAX_COPY_WAL_BYTES {
+        return Ok(Some(format!("oversize:{}", metadata.len())));
+    }
+    content_digest(&path).map(Some).map_err(|_| {
+        StateError::Unavailable("state.db-wal could not be fingerprinted for recovery".into())
+    })
+}
+
+fn content_digest(path: &Path) -> std::io::Result<String> {
+    use sha2::{Digest as _, Sha256};
+    use std::fmt::Write as _;
+    use std::io::Read as _;
+    let identity = native_identity(path)?;
+    let mut file = fs::File::open(path)?;
+    let before = file.metadata()?;
+    let size = before.len();
+    if size > MAX_COPY_WAL_BYTES {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let mut digest = Sha256::new();
+    let mut left = size;
+    let mut buffer = [0_u8; 8 * 1024];
+    while left != 0 {
+        let limit = usize::try_from(left.min(buffer.len() as u64)).expect("bounded read");
+        let count = file.read(&mut buffer[..limit])?;
+        if count == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        digest.update(&buffer[..count]);
+        left -= count as u64;
+    }
+    let after = file.metadata()?;
+    if after.len() != size
+        || after.modified()? != before.modified()?
+        || native_identity(path)? != identity
+    {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let mut text = String::with_capacity(64);
+    for byte in digest.finalize() {
+        let _ = write!(text, "{byte:02x}");
+    }
+    Ok(text)
 }
 
 fn available_identities(dir: &Path) -> std::collections::BTreeMap<String, String> {
