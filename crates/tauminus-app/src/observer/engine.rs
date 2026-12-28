@@ -135,8 +135,9 @@
 //! stale run goes on with the same retries. In front of a fresh one it is
 //! taken for the run's own tool, unless the shell came back to its prompt
 //! since a read found the run: then the run is stale. Disconnect and
-//! suspension, a stopped job included (#1086), are never an exit: a dropped
-//! link marks the run stale and stops reading until
+//! suspension, a stopped job included (#1086), are never an exit. A stopped
+//! job read at the prompt counts as a return to it, also in a shell that
+//! sends no marks. A dropped link marks the run stale and stops reading until
 //! [`rebind`](RunTracker::rebind).
 //!
 //! [`ForegroundProbe::read`]: crate::ports::ForegroundProbe::read
@@ -152,6 +153,7 @@ use super::{Batch, Rebound, Rejected, RunStatus};
 use crate::pane_status::PaneStatus;
 use crate::ports::{
     Candidate, CliId, ExitWatchError, ForegroundRead, ProbeRoot, ProcessIdentity, RunGeneration,
+    Unavailable,
 };
 
 /// How often a pane with a badge is read again, in milliseconds.
@@ -1218,6 +1220,7 @@ impl RunTracker {
         }
         pane.in_flight = None;
         let mut actions = Vec::new();
+        let suspended = matches!(read, ForegroundRead::Unavailable(Unavailable::Suspended));
         match read {
             ForegroundRead::NoForeground => {
                 if let Some(status) = &pane.status {
@@ -1292,6 +1295,11 @@ impl RunTracker {
                 }
             }
             ForegroundRead::Unavailable(_) | ForegroundRead::Failed(_) => {
+                // The shell is at its prompt with the job stopped, also in a
+                // shell that sends no marks: that is a return to the prompt.
+                if suspended {
+                    pane.prompted = pane.prompted.max(Some(probe.issued));
+                }
                 if let Err(rejected) = self.failed(batch, session, now) {
                     return self.lost(session, rejected);
                 }

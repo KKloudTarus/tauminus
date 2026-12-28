@@ -1508,6 +1508,48 @@ async fn a_dialog_printed_after_a_stopped_cli_changes_nothing() {
     }
 }
 
+/// The same in a shell that sends no marks: once a read found the job
+/// stopped at the prompt, a dialog the next command prints changes nothing.
+#[tokio::test(start_paused = true)]
+async fn a_dialog_printed_after_a_stopped_cli_changes_nothing_without_marks() {
+    let typed = running("gemini-cli", GEMINI_WORKING).await;
+    let before = typed.row().unwrap();
+    let stopped = ForegroundRead::Unavailable(Unavailable::Suspended);
+    typed.probe.set(ProbeRoot::new(1), stopped);
+    typed
+        .output(b"\x1b[?1049l\x1b[?2004l\r\n[1]+  Stopped  gemini\r\n$ ")
+        .await;
+    wait(500).await;
+    // `true`, read once it ended.
+    typed.enter().await;
+    wait(500).await;
+    let one_shot = ForegroundRead::OneShot(Candidate {
+        cli: CliId::new("gemini-cli").unwrap(),
+        process: identity(PID + 1),
+    });
+    typed.probe.set(ProbeRoot::new(1), one_shot);
+    typed.enter().await;
+    wait(20).await;
+    typed.output(GEMINI_ASKS.as_bytes()).await;
+    for step in 0..50 {
+        wait(100).await;
+        let row = typed.row().unwrap();
+        assert_eq!(
+            (row.activity, row.result, row.rule.as_ref()),
+            (Activity::Working, None, before.rule.as_ref()),
+            "{step}"
+        );
+    }
+    // `fg` brings it back.
+    typed
+        .types(ForegroundRead::Candidate(candidate("gemini-cli")))
+        .await;
+    typed.shows(GEMINI_ASKS).await;
+    wait(3000).await;
+    let row = typed.row().unwrap();
+    assert_eq!((row.stale, row.activity), (false, Activity::NeedsInput));
+}
+
 /// Turning a CLI's rules off in the middle of a turn ends no turn.
 #[tokio::test(start_paused = true)]
 async fn rules_turned_off_during_a_turn_leave_no_result() {

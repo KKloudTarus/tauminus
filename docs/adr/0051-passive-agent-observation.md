@@ -652,9 +652,11 @@ same picture again leaves the reader as it was.
 
 From a return of the shell to its prompt until a read finds the run in front
 again, the reader decides nothing and nothing it says counts: another program
-may be writing. A read that finds the run lets it go on, with its waits counted
-from where they started. A run that is stale then, as when it was stopped
-there, has no reader until a read finds it in front.
+may be writing. A read that finds the job stopped at the prompt is such a
+return, also in a shell that sends no marks. A read that finds the run lets it
+go on, with its waits counted from where they started. A run that is stale
+then, as when it was stopped there, has no reader until a read finds it in
+front.
 
 An OSC 133 output mark starts a fresh title and progress record. Without
 marks, submitting a line starts that record, even if the reader starts before
