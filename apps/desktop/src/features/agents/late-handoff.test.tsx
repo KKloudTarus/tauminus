@@ -698,17 +698,24 @@ describe("another place gone to while a notice waits for the first list of agent
 });
 
 /**
- * Runs each frame asked for from now on once the task that asked ends, the earliest it can come,
- * and notes whether the agent's pane was drawn by then.
+ * Runs each frame asked for from now on in the next task, the earliest it can come, and notes
+ * whether the agent's pane was drawn by then.
  */
 function framesAtOnce(app: Workbench): { kind: string | undefined; drawn: boolean }[] {
   const seen: { kind: string | undefined; drawn: boolean }[] = [];
   const held = vi.spyOn(window, "requestAnimationFrame").mockImplementation((run) => {
-    queueMicrotask(() => {
-      const tab = app.workspace.activeTab;
-      seen.push({ kind: tab?.kind, drawn: !!tab && paneView(tab.focused) !== null });
-      run(performance.now());
-    });
+    const task = new MessageChannel();
+    task.port1.addEventListener(
+      "message",
+      () => {
+        const tab = app.workspace.activeTab;
+        seen.push({ kind: tab?.kind, drawn: !!tab && paneView(tab.focused) !== null });
+        run(performance.now());
+      },
+      { once: true },
+    );
+    task.port1.start();
+    task.port2.postMessage(undefined);
     return 0;
   });
   onTestFinished(() => held.mockRestore());
@@ -839,4 +846,119 @@ describe("an agent with no pane picked with Open in its row's menu", () => {
     await userEvent.keyboard("{Enter}");
     await waitFor(() => expect(made.backend.written).toEqual(["\r"]));
   });
+});
+
+/** A phone, 390 by 844, for this test. */
+async function onPhone() {
+  const original = { width: window.innerWidth, height: window.innerHeight };
+  onTestFinished(() => page.viewport(original.width, original.height));
+  await page.viewport(390, 844);
+}
+
+const phoneView = (name: string) =>
+  page
+    .getByRole("navigation", { name: "Workspace views" })
+    .getByRole("button", { name: new RegExp(`^${name}`, "u") });
+
+/** On the phone's Agents screen, the agent asked for from `from`; with `a pane` it runs in "work". */
+async function askOnPhone(from: From, where: Where) {
+  await onPhone();
+  const made = await paneless();
+  const work = where === "a pane" ? await openedWork(made.app) : undefined;
+  await phoneView("Agents").click();
+  await waitFor(() => expect(made.app.agentActivity.phoneTerminalVisible).toBe(false));
+  window.tauminusSentToHost = [];
+  const row = work ? /^work\./u : /^Codex\./u;
+  return {
+    ...made,
+    work,
+    pick: async () => {
+      if (from === "a notice") made.lifecycle.openAgentNotice(work?.key ?? made.key);
+      else
+        await page.getByRole("main", { name: "Agents" }).getByRole("button", { name: row }).click();
+    },
+  };
+}
+
+/**
+ * Holds the frames asked for until the phone is told to show Terminal, then runs them before React's
+ * next task, as a busy page may, and presses a button outside the panes.
+ */
+function pressAfterPhoneFrame(app: Workbench) {
+  const place = placeOutside("button");
+  const frames: FrameRequestCallback[] = [];
+  let state: "holding" | "told" | "pressed" = "holding";
+  const real = window.requestAnimationFrame.bind(window);
+  const held = vi.spyOn(window, "requestAnimationFrame").mockImplementation((run) => {
+    if (state === "pressed") return real(run);
+    frames.push(run);
+    return 0;
+  });
+  onTestFinished(() => held.mockRestore());
+  const setNavSheet = app.windowLayout.setNavSheet.bind(app.windowLayout);
+  const told = vi.spyOn(app.windowLayout, "setNavSheet").mockImplementation((open) => {
+    setNavSheet(open);
+    if (open || state !== "holding") return;
+    state = "told";
+    queueMicrotask(() => {
+      for (const run of frames.splice(0)) run(performance.now());
+      state = "pressed";
+      place.element.dispatchEvent(
+        new PointerEvent("pointerdown", { bubbles: true, pointerType: "mouse", button: 0 }),
+      );
+      place.element.focus();
+      place.element.click();
+    });
+  });
+  onTestFinished(() => told.mockRestore());
+  return { ...place, pressed: () => state === "pressed" };
+}
+
+const PHONE_PICKS = PICKS.filter(([, where]) => where === "no pane").concat([
+  ["a notice", "a pane"],
+]);
+
+describe("an agent shown on the phone's Terminal", () => {
+  it.each(PHONE_PICKS)(
+    "leaves the keyboard on a button pressed after the frame, from %s with %s",
+    async (from, where) => {
+      const made = await askOnPhone(from, where);
+      const release = made.backend.hold();
+      const place = pressAfterPhoneFrame(made.app);
+      await made.pick();
+      release();
+      await waitFor(() => expect(place.pressed()).toBe(true));
+      await settle();
+      await enterStaysAt(made.backend, { target: () => place.element, keys: () => place.keys });
+    },
+  );
+
+  it.each(PHONE_PICKS)(
+    "control: with nothing done meanwhile, from %s with %s, the agent gets the keyboard",
+    async (from, where) => {
+      const made = await askOnPhone(from, where);
+      await made.pick();
+      await agentTabShown(made.app, made.backend, where);
+      const pane = made.app.workspace.activeTab!.focused;
+      await waitFor(() => expect(paneView(pane)?.contains(document.activeElement)).toBe(true));
+      await settle();
+      await userEvent.keyboard("{Enter}");
+      await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["\r"]));
+      expect(made.backend.written).toEqual(made.work ? [] : ["\r"]);
+    },
+  );
+
+  it.each(PHONE_PICKS)(
+    "draws the agent's pane before its frame, from %s with %s",
+    async (from, where) => {
+      const made = await askOnPhone(from, where);
+      const seen = framesAtOnce(made.app);
+      await made.pick();
+      await agentTabShown(made.app, made.backend, where);
+      await settle();
+      const agent = seen.filter(({ kind }) => kind === "agent");
+      expect(agent.length).toBeGreaterThan(0);
+      expect(agent).toEqual(agent.map(() => ({ kind: "agent", drawn: true })));
+    },
+  );
 });

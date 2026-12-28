@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import { type ReactNode, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { Sheet } from "@/design/Sheet.tsx";
@@ -150,7 +150,8 @@ function PhoneWorkspace({
     if (next !== "Terminal") shell.agentActivity.setPhoneTerminalVisible(false);
     frame.onNavSheetChange(next === "Hosts");
     shell.savedWorkspaces.closeStart(false);
-    setTab(next);
+    // Drawn now, while a late handoff's question still decides whether its pane takes the keyboard.
+    flushSync(() => setTab(next));
   };
   const needsInput = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () => {
     const list = shell.agentSessions?.getSnapshot();
