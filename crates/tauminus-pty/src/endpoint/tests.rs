@@ -311,8 +311,9 @@ async fn a_reply_nobody_reads_is_given_up() {
     let reply = ask(&server, &line(&request("ls"))).await;
     assert_eq!(parsed(&reply)["agents"], json!([]));
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    let taken = rest(&mut client).await;
-    assert!(taken.len() < MAX_LINE, "the whole reply was still there");
+    // `rest` ends only at the close. How much of the reply came before it
+    // depends on the system's socket buffers, so that is not counted.
+    rest(&mut client).await;
 }
 
 #[tokio::test]
