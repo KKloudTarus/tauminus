@@ -242,7 +242,7 @@ def digest(stack, parent, name, fingerprint=False):
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent)
     except OSError as error:
-        if error.errno == errno.ELOOP:
+        if error.errno in (errno.ELOOP, errno.ENOENT):
             return "CHANGED"
         raise
     stack.callback(os.close, fd)
@@ -261,8 +261,14 @@ def digest(stack, parent, name, fingerprint=False):
         if time.monotonic() - said >= 5:
             print("reading", flush=True)
             said = time.monotonic()
+    try:
+        named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except OSError as error:
+        if error.errno in (errno.ENOENT, errno.ELOOP):
+            return "CHANGED"
+        raise
     if (file_version(os.fstat(fd)) != file_version(before) or
-            file_version(os.stat(name, dir_fd=parent, follow_symlinks=False)) != file_version(before)):
+            file_version(named) != file_version(before)):
         return "CHANGED"
     if fingerprint:
         receipt = json.dumps(file_version(before), separators=(",", ":")).encode().hex()
@@ -316,6 +322,19 @@ def clear_abandoned_moves(parent, requests, current=None):
     return cleared
 
 
+def original_matches(parent, name, proof):
+    try:
+        expected = json.loads(bytes.fromhex(proof.decode("ascii")))
+        info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        return (isinstance(expected, list) and len(expected) == 5 and
+                stat.S_ISREG(info.st_mode) and identity(info) == expected[0])
+    except (ValueError, UnicodeError, TypeError):
+        return False
+    except OSError as error:
+        if error.errno in (errno.ENOENT, errno.ELOOP):
+            return False
+        raise
+
 def run():
     action, path, *args = (bytes.fromhex(arg) for arg in sys.argv[1:])
     native = publisher()
@@ -327,7 +346,7 @@ def run():
             work, receipt = args
             return discard_empty(stack, work, receipt.decode("ascii"))
         target = open_directory(stack, parent)
-        if action in (b"move-file", b"probe-file", b"clean-file-markers"):
+        if action in (b"move-file", b"probe-file", b"clean-file-markers", b"publish-file", b"restore-file", b"verify-original"):
             source, marker, nonce, *proof = args
             previous = []
             if len(proof) == 2:
@@ -337,9 +356,9 @@ def run():
                     return "CHANGED"
             if proof == [b""]:
                 proof = []
-            if len(proof) > 1 or (proof and action != b"move-file") or (previous and not proof and action != b"clean-file-markers"):
+            if len(proof) > 1 or (proof and action not in (b"move-file", b"publish-file", b"restore-file", b"verify-original")) or (previous and not proof and action != b"clean-file-markers"):
                 return "CHANGED"
-            names = (source, marker) if action == b"move-file" else (marker,)
+            names = (source, marker) if action in (b"move-file", b"publish-file", b"restore-file", b"verify-original") else (marker,)
             if any(item in (b"", b".", b"..") or b"/" in item for item in names):
                 return "CHANGED"
             if len(nonce) != 32:
@@ -374,8 +393,25 @@ def run():
                     raise OSError(code, "exclusive moves unavailable")
                 os.unlink(b"to", dir_fd=directory)
                 return "OK"
+            retained = None
+            if action == b"publish-file":
+                try:
+                    original, fingerprint = json.loads(proof[0].decode("utf8"))
+                    original = original.encode("utf8")
+                    fingerprint = fingerprint.encode("ascii")
+                except (IndexError, ValueError, UnicodeError, AttributeError, TypeError):
+                    return "ORIGINAL_CHANGED"
+                if original in (b"", b".", b"..") or b"/" in original:
+                    return "ORIGINAL_CHANGED"
+                if not original_matches(target, original, fingerprint):
+                    return "ORIGINAL_CHANGED"
+                retained = (original, fingerprint)
+            if action == b"verify-original":
+                return "OK" if proof and original_matches(target, source, proof[0]) else "ORIGINAL_CHANGED"
+            if action == b"restore-file" and (not proof or not original_matches(target, source, proof[0])):
+                return "ORIGINAL_CHANGED"
             captured = None
-            if proof:
+            if proof and action in (b"move-file", b"restore-file"):
                 try:
                     expected = json.loads(bytes.fromhex(proof[0].decode("ascii")))
                 except (ValueError, UnicodeError):
@@ -384,9 +420,10 @@ def run():
                     captured = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=target)
                     stack.callback(os.close, captured)
                     before = os.fstat(captured)
-                    if (not stat.S_ISREG(before.st_mode) or list(file_version(before)) != expected or
+                    valid = (identity(before) == expected[0]) if action == b"restore-file" else (list(file_version(before)) == expected)
+                    if (not stat.S_ISREG(before.st_mode) or not valid or
                             file_version(os.stat(source, dir_fd=target, follow_symlinks=False)) != file_version(before)):
-                        return "CHANGED"
+                        return "ORIGINAL_CHANGED" if action == b"restore-file" else "CHANGED"
                 except OSError as error:
                     # No rename has been dispatched: a missing/replaced name is
                     # an ordinary conflict. Post-rename failures remain uncertain.
@@ -406,13 +443,15 @@ def run():
                 try:
                     after = os.fstat(captured)
                     named = os.stat(name, dir_fd=target, follow_symlinks=False)
-                    if (file_version(after) != file_version(named) or
-                            file_version(after)[:-1] != file_version(before)[:-1]):
+                    stable = identity(after) == identity(before) if action == b"restore-file" else file_version(after)[:-1] == file_version(before)[:-1]
+                    if (file_version(after) != file_version(named) or not stable):
                         raise OSError(errno.ESTALE, "captured file changed; recovery required")
                 except OSError as error:
                     # Even EINVAL/ENOTSUP here says nothing about whether the
                     # rename happened: retain the swap journal for recovery.
                     raise OSError(errno.ESTALE, "capture was not confirmed; recovery required") from error
+            if retained is not None and not original_matches(target, *retained):
+                return "ORIGINAL_CHANGED"
             return "OK"
         if action in (b"digest-file", b"fingerprint-file"):
             return digest(stack, target, name, action == b"fingerprint-file")

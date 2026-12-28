@@ -200,8 +200,14 @@ its contents before moving it, while programs can still open its public name.
 The Python helper hashes an open, no-follow descriptor on the host and checks
 that its version still matches the name. Capture rechecks the resulting native
 identity and version immediately before the no-replace rename, and checks the
-captured identity and metadata afterwards. Publication and restore read no file
-contents, scan no directory and acquire no remote directory lock.
+captured identity and metadata afterwards. The swap journal also retains the
+captured native identity independently of the incoming file's metadata. Publication
+checks that identity at the retained name before and after its rename; recovery
+and restore check it again. A substituted original keeps the journal and reports
+both the problem and retained name instead of adopting or restoring that file.
+These checks permit later writes through the same original inode. Publication and
+restore read no file contents, scan no directory and acquire no remote directory
+lock.
 
 The final content check happens before capture. A program can write to the
 original after that check, including through a handle it already held; such
@@ -215,12 +221,19 @@ stops without moving the original. The move has a separate deadline, and marker
 cleanup has a bounded grace period that cannot change a confirmed move into a
 failure. Every probe, capture, publication and restore saves its own immutable
 marker receipt locally before creating even a partial remote nonce. Each
-request holds only its own receipt lock. Before capture, the next Replace in
+request holds only its own receipt lock, including during background marker
+cleanup after cancellation. The receipt and every containing directory entry are
+synced before the remote marker can be created. Before capture, the next Replace in
 that folder skips live requests without waiting and verifies a fresh SFTP
 namespace before cleaning recorded abandoned markers. Missing markers retain
-their receipts in case a cancelled SFTP OPEN finishes later. Probes and unrelated
-files are never cleanup authority. Publication and restore do not enumerate
-receipts or acquire a shared directory lock.
+their receipts in case a cancelled SFTP OPEN finishes later. Each Replace sends
+at most one cleanup command for eight inactive receipts, inspecting at most 32
+local candidates. A persisted cursor advances past absent and live markers so
+later requests eventually reach the rest. Selecting that batch still enumerates
+and sorts local receipt names; it does not bound local enumeration time or disk
+usage. A nonblocking cursor lock serializes only this pre-capture selection;
+publication, restore and probes do not acquire it. Probes and unrelated files
+are never cleanup authority.
 
 On an SSH host the original is never deleted. It stays beside the new file under
 that name, and the finished transfer names it, so every Replace leaves one more

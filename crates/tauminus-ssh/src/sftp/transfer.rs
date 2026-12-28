@@ -1716,6 +1716,7 @@ pub(super) struct OpenGuard {
     sftp: Sftp,
     handle: std::sync::Mutex<Option<String>>,
     part: Option<String>,
+    receipt: std::sync::Mutex<Option<super::move_markers::Receipt>>,
     armed: std::sync::atomic::AtomicBool,
 }
 
@@ -1726,6 +1727,7 @@ impl OpenGuard {
             sftp: sftp.clone(),
             handle: std::sync::Mutex::new(None),
             part: part.map(str::to_owned),
+            receipt: std::sync::Mutex::new(None),
             armed: std::sync::atomic::AtomicBool::new(true),
         }
     }
@@ -1736,6 +1738,31 @@ impl OpenGuard {
             .handle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle.to_owned());
+    }
+
+    pub(super) fn clear_handle(&self) {
+        self.handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
+
+    pub(super) fn hold_move_receipt(&self, receipt: super::move_markers::Receipt) {
+        *self
+            .receipt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(receipt);
+    }
+
+    pub(super) async fn retire_move_receipt(&self) {
+        let receipt = self
+            .receipt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(receipt) = receipt {
+            receipt.retire().await;
+        }
     }
 
     /// The open finished: what it opened is the caller's now.
@@ -1758,14 +1785,83 @@ impl Drop for OpenGuard {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         let (sftp, part) = (self.sftp.clone(), self.part.take());
+        let receipt = self
+            .receipt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         runtime.spawn(async move {
-            if let Some(handle) = handle {
-                let _ = sftp.raw.close(handle.as_str()).await;
-            }
-            if let Some(part) = part {
-                let _ = sftp.raw.remove(part.as_str()).await;
-            }
+            finish_marker_cleanup(receipt, async move {
+                if let Some(handle) = handle {
+                    let _ = sftp.raw.close(handle.as_str()).await;
+                }
+                if let Some(part) = part {
+                    sftp.raw.remove(part.as_str()).await.is_ok()
+                } else {
+                    false
+                }
+            })
+            .await;
         });
+    }
+}
+
+async fn finish_marker_cleanup(
+    receipt: Option<super::move_markers::Receipt>,
+    cleanup: impl Future<Output = bool>,
+) {
+    if cleanup.await
+        && let Some(receipt) = receipt
+    {
+        receipt.retire().await;
+    }
+}
+
+#[cfg(test)]
+mod marker_lease_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_aborted_moves_receipt_stays_live_until_its_cleanup_finishes() {
+        use rand::RngExt as _;
+        for removed in [false, true] {
+            let context = tauminus_app::ports::SftpMoveMarkers {
+                state: std::env::temp_dir().join(format!(
+                    "tauminus-marker-cleanup-{:032x}",
+                    rand::rng().random::<u128>()
+                )),
+                host: "host".into(),
+                login: "login".into(),
+            };
+            let store = crate::sftp::move_markers::Store::new(&context, "/folder");
+            let receipt = store
+                .remember(
+                    ".tauminus-move-v2-0123456789abcdef0123456789abcdef",
+                    "fedcba9876543210fedcba9876543210",
+                )
+                .await
+                .unwrap();
+            let (started, begun) = tokio::sync::oneshot::channel();
+            let (release, waiting) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(finish_marker_cleanup(Some(receipt), async move {
+                started.send(()).unwrap();
+                waiting.await.unwrap();
+                removed
+            }));
+            begun.await.unwrap();
+            let during = store.abandoned().await.unwrap().next_batch().await.unwrap();
+            assert_eq!(
+                during.len(),
+                0,
+                "a second Replace must skip pending cleanup"
+            );
+            release.send(()).unwrap();
+            task.await.unwrap();
+            let after = store.abandoned().await.unwrap().next_batch().await.unwrap();
+            assert_eq!(after.len(), usize::from(!removed));
+            drop(after);
+            std::fs::remove_dir_all(context.state).unwrap();
+        }
     }
 }
 

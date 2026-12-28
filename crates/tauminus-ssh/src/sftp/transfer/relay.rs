@@ -189,6 +189,7 @@ struct Writer {
     sftp: Sftp,
     job: HostCopy,
     approval: Option<tauminus_app::FileVersion>,
+    origin: Mutex<Option<String>>,
     now: Source,
     record: PathBuf,
     part_record: PathBuf,
@@ -220,6 +221,7 @@ pub(super) async fn finish_upload(
         sftp: sftp.clone(),
         job,
         approval,
+        origin: Mutex::new(None),
         now,
         record,
         part_record,
@@ -318,6 +320,7 @@ pub(in crate::sftp) async fn open_write(
         sftp,
         job: job.clone(),
         approval,
+        origin: Mutex::new(None),
         now,
         record,
         part_record,
@@ -393,6 +396,13 @@ async fn continue_part(
 }
 
 impl Writer {
+    fn origin_proof(&self) -> Option<String> {
+        self.origin
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     fn slot(&self) -> std::sync::MutexGuard<'_, Slot> {
         self.slot.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -467,6 +477,7 @@ impl Writer {
                 exclusive: false,
                 state: SwapState::Published,
                 proof: None,
+                origin: self.origin_proof(),
                 host: Some(self.job.to_host.clone()),
                 login: self.job.to_login.clone(),
                 target: self.job.to.clone(),
@@ -552,6 +563,12 @@ impl Writer {
                  replaced; the file it was to replace is kept as {old}",
                 self.job.to
             ))),
+            (Err(error @ SftpError::PublicationIncomplete(_)), Some(_)) => {
+                // The captured identity is no longer confirmed. Neither restore
+                // this candidate nor delete the completed stage on abort.
+                self.ended.store(true, Ordering::Relaxed);
+                Err(error)
+            }
             (Err(error), Some(old)) => Err(self.restore(&old, error).await),
             (Err(error), None) => Err(error),
         }
@@ -615,7 +632,19 @@ impl Writer {
     /// something is at the target. Returns `error`, or one that names the
     /// file when it could not be put back.
     async fn restore(&self, old: &str, error: SftpError) -> SftpError {
-        match self.move_file(old, &self.job.to).await {
+        let restored = if let Some(proof) = self.origin_proof() {
+            self.sftp
+                .move_original(
+                    old,
+                    &self.job.to,
+                    &proof,
+                    &tauminus_app::ports::SftpMoveMarkers::for_copy(&self.job),
+                )
+                .await
+        } else {
+            self.move_file(old, &self.job.to).await
+        };
+        match restored {
             Ok(()) => {
                 self.clear_swap().await;
                 error
@@ -668,7 +697,7 @@ impl Writer {
         };
         let attrs = self.prepare(handle, mode, meta).await?;
         let Some(old) = old else {
-            return self.place(part, handle, stop, stage_read).await;
+            return self.place(part, handle, stop, stage_read, None).await;
         };
         // The part file is final: its bytes, and its type, mode, owner,
         // time and size as the server reports them. The record says so
@@ -685,6 +714,7 @@ impl Writer {
                 exclusive: self.interactive,
                 state: SwapState::Moved,
                 proof,
+                origin: self.origin_proof(),
                 host: Some(self.job.to_host.clone()),
                 login: self.job.to_login.clone(),
                 target: self.job.to.clone(),
@@ -692,7 +722,7 @@ impl Writer {
             },
         )
         .await?;
-        self.place(part, handle, stop, stage_read).await
+        self.place(part, handle, stop, stage_read, Some(old)).await
     }
 
     /// Sets and verifies the open part file's mode and time. Returns its
@@ -733,6 +763,7 @@ impl Writer {
         handle: &str,
         stop: Option<&watch::Receiver<()>>,
         source: Option<(String, OpenGuard)>,
+        original: Option<&str>,
     ) -> Result<(), SftpError> {
         self.sftp.raw.close(handle).await.map_err(server_error)?;
         if self.interactive && !self.job.overwrite {
@@ -750,6 +781,18 @@ impl Writer {
             .await;
         }
         if self.interactive {
+            if let Some((original, proof)) = original.zip(self.origin_proof()) {
+                return self
+                    .sftp
+                    .publish_captured(
+                        part,
+                        &self.job.to,
+                        original,
+                        &proof,
+                        &tauminus_app::ports::SftpMoveMarkers::for_copy(&self.job),
+                    )
+                    .await;
+            }
             return self
                 .sftp
                 .move_exclusive(
@@ -934,6 +977,10 @@ impl RemoteWrite for Writer {
                     None
                 };
                 let name = aside_name(&self.job.to);
+                self.origin
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone_from(&proof);
                 // The swap is written down before the target moves: a
                 // reply that is lost after the server did it must not leave
                 // the original with nothing that names it.
@@ -945,6 +992,7 @@ impl RemoteWrite for Writer {
                         // Written again with the proof once the part file
                         // has its final mode and time.
                         proof: None,
+                        origin: self.origin_proof(),
                         host: Some(self.job.to_host.clone()),
                         login: self.job.to_login.clone(),
                         target: self.job.to.clone(),
@@ -1063,6 +1111,8 @@ struct Swap {
     /// before that point, and when the part file's bytes are not all known
     /// (a continued part file) or the server left out an attribute.
     proof: Option<Proof>,
+    /// Native fingerprint of the captured original, persisted before capture.
+    origin: Option<String>,
     /// The destination's login fingerprint: a swap of another is not ours.
     host: Option<String>,
     login: String,
@@ -1150,11 +1200,13 @@ async fn write_swap(path: &Path, swap: &Swap) -> Result<(), SftpError> {
     let hex = |text: &str| data_encoding::HEXLOWER.encode(text.as_bytes());
     let text = format!(
         "{}\n{}\n{}\n{}\n{}\n{}\n",
-        match (swap.exclusive, swap.host.is_some()) {
-            (true, true) => "tauminus-exclusive-swap 7",
-            (false, true) => "tauminus-swap 7",
-            (true, false) => EXCLUSIVE_SWAP,
-            (false, false) => STANDARD_SWAP,
+        match (swap.exclusive, swap.host.is_some(), swap.origin.is_some()) {
+            (true, true, true) => "tauminus-exclusive-swap 8",
+            (false, true, true) => "tauminus-swap 8",
+            (true, true, false) => "tauminus-exclusive-swap 7",
+            (false, true, false) => "tauminus-swap 7",
+            (true, false, _) => EXCLUSIVE_SWAP,
+            (false, false, _) => STANDARD_SWAP,
         },
         match swap.state {
             SwapState::Moved => "moved",
@@ -1167,6 +1219,11 @@ async fn write_swap(path: &Path, swap: &Swap) -> Result<(), SftpError> {
     );
     let text = if let Some(host) = &swap.host {
         format!("{}{}\n", text, hex(host))
+    } else {
+        text
+    };
+    let text = if let Some(origin) = &swap.origin {
+        format!("{}{}\n", text, hex(origin))
     } else {
         text
     };
@@ -1286,6 +1343,31 @@ async fn read_swap(path: &Path) -> Result<Option<Swap>, SftpError> {
         .map_err(std::io::Error::other)?
 }
 
+fn valid_origin_proof(proof: &str) -> bool {
+    if proof.len() > 1024 {
+        return false;
+    }
+    let Some(bytes) = data_encoding::HEXLOWER.decode(proof.as_bytes()).ok() else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    let Some(fields) = value.as_array().filter(|fields| fields.len() == 5) else {
+        return false;
+    };
+    fields[0]
+        .as_str()
+        .and_then(|id| id.split_once(':'))
+        .is_some_and(|(device, inode)| {
+            [device, inode].into_iter().all(|part| {
+                !part.is_empty()
+                    && part.len() <= 16
+                    && part.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+        })
+}
+
 fn read_swap_file(path: &Path) -> Result<Option<Swap>, SftpError> {
     let bytes = match tauminus_pty::transfer_recovery::read_journal(path) {
         Ok(bytes) => bytes,
@@ -1296,11 +1378,13 @@ fn read_swap_file(path: &Path) -> Result<Option<Swap>, SftpError> {
     let mut lines = text.lines();
     // Previous records did not distinguish interactive swaps. Recovery must
     // protect a late arrival when settling one, including through Discard.
-    let (exclusive, has_host) = match lines.next() {
-        Some("tauminus-exclusive-swap 7") => (true, true),
-        Some("tauminus-swap 7") => (false, true),
-        Some(EXCLUSIVE_SWAP | SWAP_VERSION) => (true, false),
-        Some(STANDARD_SWAP) => (false, false),
+    let (exclusive, has_host, has_origin) = match lines.next() {
+        Some("tauminus-exclusive-swap 8") => (true, true, true),
+        Some("tauminus-swap 8") => (false, true, true),
+        Some("tauminus-exclusive-swap 7") => (true, true, false),
+        Some("tauminus-swap 7") => (false, true, false),
+        Some(EXCLUSIVE_SWAP | SWAP_VERSION) => (true, false, false),
+        Some(STANDARD_SWAP) => (false, false, false),
         _ => return Err(bad_swap(path, "is of an unknown version or damaged")),
     };
     let state = match lines.next() {
@@ -1336,6 +1420,15 @@ fn read_swap_file(path: &Path) -> Result<Option<Swap>, SftpError> {
     } else {
         None
     };
+    let origin = if has_origin {
+        Some(
+            field()
+                .filter(|proof| valid_origin_proof(proof))
+                .ok_or_else(|| bad_swap(path, "has a damaged original identity"))?,
+        )
+    } else {
+        None
+    };
     if lines.next().is_some() {
         return Err(bad_swap(path, "has unexpected fields"));
     }
@@ -1343,6 +1436,7 @@ fn read_swap_file(path: &Path) -> Result<Option<Swap>, SftpError> {
         exclusive,
         state,
         proof,
+        origin,
         host,
         login,
         target,
@@ -1365,6 +1459,22 @@ fn restore_error(error: SftpError, aside: &str, target: &str) -> SftpError {
             "{other}. Restore from {aside} to {target} was not confirmed. Check both paths before retrying."
         )),
     }
+}
+
+async fn verify_retained_original(
+    sftp: &Sftp,
+    job: &HostCopy,
+    swap: &Swap,
+) -> Result<(), SftpError> {
+    if let Some(proof) = &swap.origin {
+        sftp.verify_original(
+            &swap.aside,
+            proof,
+            &tauminus_app::ports::SftpMoveMarkers::for_copy(job),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// Settles a swap an earlier try left in the state folder, before anything
@@ -1403,6 +1513,9 @@ pub(super) async fn reconcile_swap(
     let done = || async {
         let _ = remove_if_file(&path).await;
     };
+    if target.is_some() && aside.is_some() {
+        verify_retained_original(sftp, job, &swap).await?;
+    }
     match (target.is_some(), aside.is_some()) {
         // The copy was in place and is gone since. The file aside may not be
         // the original any more, so it is not for us to move.
@@ -1410,6 +1523,17 @@ pub(super) async fn reconcile_swap(
         // The original is aside and the target is empty: put it back.
         (false, true) => {
             if interactive || swap.exclusive {
+                if let Some(proof) = &swap.origin {
+                    sftp.move_original(
+                        &swap.aside,
+                        &swap.target,
+                        proof,
+                        &tauminus_app::ports::SftpMoveMarkers::for_copy(job),
+                    )
+                    .await?;
+                    done().await;
+                    return Ok(());
+                }
                 sftp.move_exclusive(
                     &swap.aside,
                     &swap.target,
@@ -1953,6 +2077,41 @@ mod startup_recovery {
     use super::*;
 
     #[tokio::test]
+    async fn a_captured_original_identity_survives_recovery_serialization() {
+        let state = std::env::temp_dir().join(format!(
+            "tauminus-origin-record-{:016x}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir(&state).unwrap();
+        let path = state.join("original.swap");
+        let origin = data_encoding::HEXLOWER.encode(br#"["1:2",33188,8,1,1]"#);
+        let swap = Swap {
+            exclusive: true,
+            state: SwapState::Moved,
+            proof: None,
+            origin: Some(origin.clone()),
+            host: Some("saved-host".into()),
+            login: "account".into(),
+            target: "/folder/target".into(),
+            aside: aside_name("/folder/target"),
+        };
+        write_swap(&path, &swap).await.unwrap();
+        assert_eq!(read_swap_file(&path).unwrap().unwrap().origin, Some(origin));
+        let invalid = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .take(7)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, invalid).unwrap();
+        assert!(
+            read_swap_file(&path).is_err(),
+            "version 8 cannot silently lose its original proof"
+        );
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[tokio::test]
     async fn startup_reads_confirmed_and_unconfirmed_legacy_and_current_swaps_without_a_server() {
         let state =
             std::env::temp_dir().join(format!("tauminus-recovery-{:016x}", rand::random::<u64>()));
@@ -1967,6 +2126,7 @@ mod startup_recovery {
                     exclusive: true,
                     state,
                     proof: None,
+                    origin: None,
                     host: recorded_host,
                     login: "original-account".into(),
                     target: to.into(),

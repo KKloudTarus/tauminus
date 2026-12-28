@@ -866,8 +866,8 @@ async fn interactive_upload_publishes_only_over_the_approved_remote_version() {
         .await
         .unwrap();
     assert_eq!(std::fs::read(&job.remote).unwrap(), b"incoming content");
-    // All transfer/swap/request receipts are gone. Empty ownership directories
-    // stay available so publication never races a directory removal.
+    // All transfer/swap/request receipts are gone. Cursor control files remain
+    // in the ownership directories so later cleanups resume fairly.
     for entry in std::fs::read_dir(&job.state).unwrap() {
         let path = entry.unwrap().path();
         assert!(
@@ -878,7 +878,14 @@ async fn interactive_upload_publishes_only_over_the_approved_remote_version() {
         assert_eq!(path.file_name().unwrap(), "sftp-move-requests");
         for folder in std::fs::read_dir(path).unwrap() {
             assert_eq!(
-                std::fs::read_dir(folder.unwrap().path()).unwrap().count(),
+                std::fs::read_dir(folder.unwrap().path())
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .filter(|entry| entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".tauminus-move-v2-"))
+                    .count(),
                 0
             );
         }
@@ -4367,7 +4374,14 @@ mod host_to_host {
         let assert_no_receipts = || {
             for folder in std::fs::read_dir(replace.state.join("sftp-move-requests")).unwrap() {
                 assert_eq!(
-                    std::fs::read_dir(folder.unwrap().path()).unwrap().count(),
+                    std::fs::read_dir(folder.unwrap().path())
+                        .unwrap()
+                        .map(Result::unwrap)
+                        .filter(|entry| entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(".tauminus-move-v2-"))
+                        .count(),
                     0
                 );
             }
@@ -4449,6 +4463,80 @@ mod host_to_host {
                 .count(),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn an_approved_replace_does_not_adopt_a_substituted_original() {
+        let Some(b) = setup().await else { return };
+        let mut replace = upload(&b, "incoming", "target");
+        replace.destination_login = Some("test-login".into());
+        std::fs::write(&replace.local, b"replacement").unwrap();
+        std::fs::write(&replace.remote, b"original").unwrap();
+        let approval = tauminus_app::FileVersion::remote(b.sftp.as_ref(), &replace.remote)
+            .await
+            .unwrap();
+        let saved = b.scratch.path("editor-kept-original");
+        let hook = {
+            let (folder, saved) = (b.scratch.0.clone(), saved.clone());
+            tauminus_ssh::testing::after_file_moved(&replace.remote, move || {
+                let original = aside_files(&folder).pop().unwrap();
+                let metadata = std::fs::metadata(&original).unwrap();
+                std::fs::rename(&original, &saved).unwrap();
+                std::fs::write(&original, b"foreign!").unwrap();
+                std::fs::set_permissions(&original, metadata.permissions()).unwrap();
+                std::fs::File::open(&original)
+                    .unwrap()
+                    .set_modified(metadata.modified().unwrap())
+                    .unwrap();
+            })
+        };
+        let result = b
+            .sftp
+            .upload_interactive(&replace, progress().0, never(), approval)
+            .await;
+        drop(hook);
+        assert!(
+            matches!(result, Err(SftpError::PublicationIncomplete(_))),
+            "{result:?}"
+        );
+        assert_eq!(std::fs::read(&saved).unwrap(), b"original");
+        let aside = aside_files(&b.scratch.0).pop().unwrap();
+        assert_eq!(std::fs::read(&aside).unwrap(), b"foreign!");
+        assert!(!Path::new(&replace.remote).exists());
+        assert!(
+            std::fs::read_dir(&replace.state)
+                .unwrap()
+                .map(Result::unwrap)
+                .any(|entry| entry
+                    .path()
+                    .extension()
+                    .is_some_and(|extension| extension == "swap"))
+        );
+        let (_connection, again) = b.again().await;
+        let retry = again
+            .upload_interactive(&replace, progress().0, never(), approval)
+            .await;
+        assert!(
+            matches!(retry, Err(SftpError::PublicationIncomplete(_))),
+            "{retry:?}"
+        );
+        assert!(
+            !Path::new(&replace.remote).exists(),
+            "recovery must not restore the foreign file"
+        );
+        assert_eq!(std::fs::read(&aside).unwrap(), b"foreign!");
+        let foreign = b.scratch.path("foreign-kept");
+        std::fs::rename(&aside, &foreign).unwrap();
+        std::fs::rename(&saved, &aside).unwrap();
+        again
+            .upload_interactive(&replace, progress().0, never(), approval)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&replace.remote).unwrap(), b"replacement");
+        assert_eq!(std::fs::read(foreign).unwrap(), b"foreign!");
+        let retained = aside_files(&b.scratch.0);
+        assert_eq!(retained.len(), 1);
+        assert_eq!(std::fs::read(&retained[0]).unwrap(), b"original");
     }
 
     #[tokio::test]
@@ -4912,11 +5000,18 @@ mod host_to_host {
                         .sftp
                         .upload_interactive(&replace, progress().0, never(), approval)
                         .await;
-                    let Err(SftpError::Server(reason)) = again else {
-                        panic!("{what}: {again:?}");
+                    let reason = match (again, since) {
+                        (Err(SftpError::PublicationIncomplete(reason)), Since::Substituted) => {
+                            assert!(reason.contains("could not be verified"), "{what}: {reason}");
+                            reason
+                        }
+                        (Err(SftpError::Server(reason)), Since::Nothing | Since::Edited) => {
+                            assert!(reason.contains("seems to have put"), "{what}: {reason}");
+                            reason
+                        }
+                        (again, _) => panic!("{what}: {again:?}"),
                     };
                     assert!(reason.contains(&name), "{what}: {reason}");
-                    assert!(reason.contains("seems to have put"), "{what}: {reason}");
                     assert_eq!(std::fs::read(&aside).unwrap(), bytes, "{what}");
                     assert_eq!(there(), what);
                 }
