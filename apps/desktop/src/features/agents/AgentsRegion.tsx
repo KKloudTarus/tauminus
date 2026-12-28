@@ -167,10 +167,11 @@ export function useOpenRow(shell: Workbench, dismiss: () => void) {
       const saved = held ? "no" : shell.savedWorkspaces.holdsAgent(row.key);
       if (saved !== "no") {
         // Opened as a clicked notification is: once its pane attached.
-        const open = shell.agentActivity.askFirst(row.key);
+        const { open, decline } = shell.agentActivity.askFirst(row.key);
         shell.toast(
           `This agent's terminal ${saved === "yes" ? "is" : "may be"} in the last workspace.`,
           {
+            onDismiss: decline,
             action: {
               label: "Restore session",
               run: () => {

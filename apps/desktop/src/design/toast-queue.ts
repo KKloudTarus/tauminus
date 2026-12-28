@@ -7,6 +7,8 @@ export interface ToastOptions {
   kind?: ToastKind;
   /** One action, such as Undo or Retry. */
   action?: { label: string; run: () => void };
+  /** Called when the person presses Dismiss, not when the toast goes away by itself. */
+  onDismiss?: () => void;
   /** Milliseconds before it goes away. An error stays until dismissed unless this is set. */
   duration?: number;
 }

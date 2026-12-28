@@ -75,7 +75,15 @@ function ToastItem({ item, dismiss }: { item: Item; dismiss: (id: number) => voi
           {item.action.label}
         </Button>
       ) : null}
-      <IconButton label="Dismiss" icon={<Close />} size="sm" onClick={() => dismiss(id)} />
+      <IconButton
+        label="Dismiss"
+        icon={<Close />}
+        size="sm"
+        onClick={() => {
+          dismiss(id);
+          item.onDismiss?.();
+        }}
+      />
     </div>
   );
 }

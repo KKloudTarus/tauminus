@@ -636,17 +636,17 @@ mod tests {
 
     #[test]
     fn a_drop_the_system_refused_to_show_does_not_hide_the_last_one() {
-        const SOON: Duration = Duration::from_millis(200);
         let (app, _dir) = crate::ipc_tests::app("activity-notice-refused");
         super::super::agents::tests::enable_os_notices(&app);
-        let (shown, notices) = channel();
+        let (asked, mut notices) = mpsc::unbounded_channel();
         let refused = AtomicBool::new(false);
         app.state::<super::super::Notices>()
             .set_show(Box::new(move |title, _, _sound| {
-                if !refused.swap(true, Relaxed) {
-                    return Err("busy".to_owned());
-                }
-                shown.send(title).map_err(|error| error.to_string())
+                let shown = refused.swap(true, Relaxed);
+                asked
+                    .send((title, shown))
+                    .map_err(|error| error.to_string())?;
+                shown.then_some(()).ok_or_else(|| "busy".to_owned())
             }));
         let handle = app.handle().clone();
         tauri::async_runtime::block_on(async move {
@@ -656,14 +656,16 @@ mod tests {
                 let title = if up { "up" } else { "down" };
                 event(handle.clone(), "notify.connection", None, title.to_owned())
             }));
-            link.publish(&lost());
-            tokio::time::sleep(SOON).await;
-            link.publish(&LinkStatus::Connected);
-            tokio::time::sleep(SOON).await;
-            link.publish(&lost());
-            tokio::time::sleep(INTERVAL + SOON * 2).await;
+            for (status, title, shown) in [
+                (lost(), "down", false),
+                (LinkStatus::Connected, "up", true),
+                (lost(), "down", true),
+            ] {
+                link.publish(&status);
+                let next = tokio::time::timeout(INTERVAL * 6, notices.recv());
+                assert_eq!(next.await.unwrap(), Some((title.to_owned(), shown)));
+            }
         });
-        assert_eq!(notices.try_iter().collect::<Vec<_>>(), ["up", "down"]);
     }
 
     #[test]

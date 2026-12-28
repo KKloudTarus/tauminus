@@ -964,6 +964,31 @@ describe("opening an Agents row", () => {
       expect(lifecycle.doneClicks).toEqual([1]);
     });
 
+    it("forgets the click once the person dismisses the offer, but not a later one", async () => {
+      const { workspace, sessions } = await kept("plainAgent");
+      workspace.relaunch();
+      const { app, lifecycle } = await setup({ workspace, sessions, restore: false });
+      await show(app);
+      const offer = page.getByRole("button", { name: "Restore session" });
+      const dismiss = page.getByRole("button", { name: "Dismiss" });
+      lifecycle.openAgentNotice(key);
+      await expect.element(offer).toBeVisible();
+      expect(lifecycle.doneClicks).toEqual([]);
+      await dismiss.last().click();
+      expect(lifecycle.doneClicks).toEqual([1]);
+      await expect.element(offer).not.toBeInTheDocument();
+      lifecycle.openAgentNotice(key);
+      await expect.element(offer).toBeVisible();
+      lifecycle.openAgentNotice(key);
+      await expect.poll(() => offer.elements().length).toBe(2);
+      expect(lifecycle.doneClicks).toEqual([1, 2]);
+      await dismiss.nth(dismiss.elements().length - 2).click();
+      await expect.poll(() => offer.elements().length).toBe(1);
+      expect(lifecycle.doneClicks).toEqual([1, 2]);
+      await dismiss.last().click();
+      expect(lifecycle.doneClicks).toEqual([1, 2, 3]);
+    });
+
     it("drops the click once the person opens Hosts on a phone, but not Agents", async () => {
       const { app, answer, lifecycle } = await reload("plainAgent");
       try {

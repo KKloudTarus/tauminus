@@ -102,18 +102,27 @@ export class AgentActivityController {
   }
 
   /**
-   * Puts the click on `key` aside while the person is asked something, and
-   * returns what waits for its pane again. It is not done until then, so a
-   * page that reloads meanwhile gets it again.
+   * Puts the click on `key` aside while the person is asked something: `open`
+   * waits for its pane again, `decline` drops it, unless a later click took
+   * its place. It is not done until then, so a page that reloads meanwhile
+   * gets it again.
    */
-  askFirst(key: AgentKeyView): () => void {
+  askFirst(key: AgentKeyView): { open: () => void; decline: () => void } {
     const target = this.#state.notificationTarget;
-    if (!target || agentKeyId(target) !== agentKeyId(key)) return () => this.openNotification(key);
+    if (!target || agentKeyId(target) !== agentKeyId(key))
+      return { open: () => this.openNotification(key), decline: () => {} };
     const asked = this.#endNotification;
+    const isLast = () => asked !== undefined && this.#endNotification === asked;
     this.#clearTarget();
-    return () => {
-      if (asked && this.#endNotification === asked) this.#awaitPane(key);
-      else this.openNotification(key);
+    return {
+      open: () => {
+        if (isLast()) this.#awaitPane(key);
+        // The person chose this one after the later click.
+        else this.openNotification(key);
+      },
+      decline: () => {
+        if (isLast()) this.dropNotification();
+      },
     };
   }
 
