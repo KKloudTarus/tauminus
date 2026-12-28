@@ -626,8 +626,9 @@ rule reads a region of the visible screen, the title or the progress report
 or Failed. A rule of state `unknown` leaves the last report standing. The
 matching rule of the highest priority wins. A host's override replaces a set;
 an empty one turns the rules off, and the screen then says nothing: Unknown,
-never Idle. A file past a limit (512 characters a pattern, a compile budget
-for each file) is refused and the set in force stays.
+never Idle. Turning them off ends no turn and makes no result. A file past a
+limit (512 characters a pattern, a compile budget for each file) is refused
+and the set in force stays.
 
 ### The waits
 

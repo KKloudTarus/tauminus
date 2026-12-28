@@ -1434,6 +1434,24 @@ async fn an_unchanged_picture_does_not_move_the_silence_deadline() {
     assert_eq!(typed.started(), 1);
 }
 
+/// Turning a CLI's rules off in the middle of a turn ends no turn.
+#[tokio::test(start_paused = true)]
+async fn rules_turned_off_during_a_turn_leave_no_result() {
+    let typed = running("gemini-cli", GEMINI_WORKING).await;
+    assert_eq!(typed.activity(), Some(Activity::Working));
+    typed
+        .readers
+        .screens
+        .set_override(HostRef::Local, "gemini-cli", "")
+        .unwrap();
+    wait(5000).await;
+    let row = typed.row().unwrap();
+    assert_eq!(
+        (row.activity, row.result, row.result_serial),
+        (Activity::Unknown, None, 0)
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_checkpoint_larger_than_the_queue_reaches_the_reader() {
     let size = TerminalSize::new(600, 500).unwrap();
