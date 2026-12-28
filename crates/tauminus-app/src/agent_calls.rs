@@ -1276,8 +1276,9 @@ impl AgentCalls {
         }
         let hook = entry.hook_result.take();
         let stopped = if code == Some(0) {
-            let answer = hook.and_then(|(_, answer)| answer).or(output);
-            AgentEvent::Stopped(Reason::Finished, answer.filter(|a| !a.is_empty()))
+            let said = |answer: &String| !answer.is_empty();
+            let answer = hook.and_then(|(_, answer)| answer).filter(said);
+            AgentEvent::Stopped(Reason::Finished, answer.or_else(|| output.filter(said)))
         } else {
             let detail = match hook {
                 Some((Reason::Error(detail), _)) if !detail.is_empty() => detail,

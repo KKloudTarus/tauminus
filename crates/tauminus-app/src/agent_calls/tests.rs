@@ -2586,3 +2586,23 @@ async fn a_message_no_reply_line_can_carry_is_refused() {
     assert_eq!(world.state(shell, &id).await, CallState::Working);
     assert_eq!(world.stops(&id, "done").await.stdout, "");
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_empty_hook_answer_leaves_a_headless_turn_its_output() {
+    let world = world();
+    let shell = world.shell();
+    let id = world.headless(shell, "x").await;
+    world.works(&id).await;
+    world.stops(&id, "").await;
+    world.prints(&id, "PRINTED").await;
+    let read = world.calls.read(shell, &id).await;
+    assert_eq!(read, Ok(Read::Answer("PRINTED".into())));
+    // One with text still comes before the output.
+    let sent = world.calls.send(shell, &id, "again").await;
+    assert_eq!(sent, Ok(Sent::Delivered));
+    settle().await;
+    world.stops(&id, "HOOKED").await;
+    world.prints(&id, "PRINTED").await;
+    let read = world.calls.read(shell, &id).await;
+    assert_eq!(read, Ok(Read::Answer("HOOKED".into())));
+}
