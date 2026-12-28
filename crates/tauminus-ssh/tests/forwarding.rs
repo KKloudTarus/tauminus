@@ -284,7 +284,7 @@ async fn dynamic_forward_serves_socks5_and_socks4a() {
     assert_eq!(&back, b"4a");
 
     // A port nothing listens on is refused, not hung.
-    let closed = free_loopback_port();
+    let (_taken, closed) = closed_port();
     let mut refused = TcpStream::connect(proxy).await.unwrap();
     let mut request = vec![5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1];
     request.extend_from_slice(&closed.to_be_bytes());
@@ -533,22 +533,21 @@ async fn someone_else_on_the_ipv6_loopback_port_fails_the_rule() {
     wait_until_refused(port).await;
 }
 
-fn free_loopback_port() -> u16 {
-    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// A port that nothing listens on. Nobody else can get it as long as its
+/// socket is there.
+fn closed_port() -> (tokio::net::TcpSocket, u16) {
+    let taken = tokio::net::TcpSocket::new_v4().unwrap();
+    taken.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let port = taken.local_addr().unwrap().port();
+    (taken, port)
 }
 
-/// Waits until nothing accepts on `port`, which a stopped listener may
-/// take a moment to reach.
+/// Waits until nothing listens on `port`, which a stopped listener may
+/// take a moment to reach. It does not connect: another test may have the port
+/// by then, and counts its connections.
 async fn wait_until_refused(port: u16) {
     let deadline = Instant::now() + Duration::from_secs(5);
-    while TcpStream::connect((Ipv4Addr::LOCALHOST, port))
-        .await
-        .is_ok()
-    {
+    while std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err() {
         assert!(Instant::now() < deadline, "port {port} still accepts");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -558,31 +557,22 @@ async fn wait_until_refused(port: u16) {
 async fn a_rule_restarts_on_the_same_port_at_once() {
     let Some(setup) = setup().await else { return };
     let echo = echo_server().await;
-    let port = free_loopback_port();
-    for (kind, forward) in [
-        (
-            "local",
-            Forward::Local {
-                bind: loopback(port),
-                to: to_loopback(echo),
-            },
-        ),
-        (
-            "remote",
-            Forward::Remote {
-                bind: loopback(port),
-                to: to_loopback(echo),
-            },
-        ),
-    ] {
-        let first = setup.connection.start_forward(&forward).await.unwrap();
-        round_trip(first.port(), 1024).await;
+    for kind in ["local", "remote"] {
+        let start = async |port| {
+            let (bind, to) = (loopback(port), to_loopback(echo));
+            let forward = if kind == "local" {
+                Forward::Local { bind, to }
+            } else {
+                Forward::Remote { bind, to }
+            };
+            let started = setup.connection.start_forward(&forward).await;
+            started.unwrap_or_else(|e| panic!("{kind}, port {port}: {e}"))
+        };
+        let first = start(0).await;
+        let port = first.port();
+        round_trip(port, 1024).await;
         first.stop(Duration::from_secs(2)).await;
-        let again = setup
-            .connection
-            .start_forward(&forward)
-            .await
-            .unwrap_or_else(|e| panic!("{kind}: {e}"));
+        let again = start(port).await;
         assert_eq!(again.port(), port);
         round_trip(again.port(), 1024).await;
         again.stop(Duration::from_secs(2)).await;
@@ -688,10 +678,7 @@ async fn a_local_rule_probes_its_destination_over_its_own_connection() {
     assert_eq!(handle.status().open, 0);
 
     // A destination nobody listens on does not answer.
-    let closed = {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        listener.local_addr().unwrap().port()
-    };
+    let (_taken, closed) = closed_port();
     let dead = setup
         .connection
         .start_forward(&Forward::Local {
