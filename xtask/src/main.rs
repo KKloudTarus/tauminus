@@ -31,6 +31,7 @@ Usage: cargo xtask <task>
 Tasks:
   ci        Run every check CI runs: format, lint, types, tests, bindings, layers
   rust      Rust format check, clippy, and tests
+  with-test-folder  Run <program> [args...] with the folder `rust` gives its tests
   deps      Check that inner layers depend only on what they are allowed to
   web       Frontend format check, lint, type check, and tests
   bindings  Regenerate the TypeScript IPC bindings
@@ -45,6 +46,7 @@ fn main() -> ExitCode {
         Some("flood") => flood::run(&args[1..]),
         Some("guard-helper") => guard_helper::run(&args[1..], &workspace_root()),
         Some("updater-sign") => updater::run(&args[1..], &workspace_root()),
+        Some("with-test-folder") => with_test_folder(&args[1..]),
         task => run(task),
     };
     match result {
@@ -118,15 +120,42 @@ const RUST_STEPS: &[&[&str]] = &[
 
 fn rust(root: &Path) -> Result<()> {
     check_evidence_format(root)?;
-    let memory = test_folder_in_memory();
-    let done = RUST_STEPS.iter().try_for_each(|step| {
-        let mut command = cargo_command(root, step);
-        if let Some(folder) = memory.as_ref().filter(|_| step[0] == "test") {
+    with_folder(test_folder_in_memory(), |memory| {
+        RUST_STEPS.iter().try_for_each(|step| {
+            let mut command = cargo_command(root, step);
+            if let Some(folder) = memory.filter(|_| step[0] == "test") {
+                command.env("TMPDIR", folder);
+            }
+            run_command(&mut command)
+        })
+    })
+}
+
+/// `with-test-folder <program> [args...]`: a CI step that reads the tests'
+/// output itself gets the folder `rust` would give them.
+fn with_test_folder(args: &[String]) -> Result<()> {
+    let Some((program, args)) = args.split_first() else {
+        bail!("with-test-folder needs a program to run\n\n{HELP}");
+    };
+    run_in_folder(test_folder_in_memory(), Command::new(program).args(args))
+}
+
+fn run_in_folder(folder: Option<PathBuf>, command: &mut Command) -> Result<()> {
+    with_folder(folder, |folder| {
+        if let Some(folder) = folder {
             command.env("TMPDIR", folder);
         }
-        run_command(&mut command)
-    });
-    if let Some(folder) = memory {
+        run_command(command)
+    })
+}
+
+/// Runs `work` with `folder` and removes the folder, also when `work` fails.
+fn with_folder(
+    folder: Option<PathBuf>,
+    work: impl FnOnce(Option<&Path>) -> Result<()>,
+) -> Result<()> {
+    let done = work(folder.as_deref());
+    if let Some(folder) = folder {
         let _ = std::fs::remove_dir_all(folder);
     }
     done
@@ -574,9 +603,50 @@ fn run_command(command: &mut Command) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ADAPTERS, RUST_STEPS, WEB_STEPS, adapter_violations, layer_violations,
-        runs_programs_in_memory,
+        ADAPTERS, RUST_STEPS, WEB_STEPS, adapter_violations, layer_violations, run_in_folder,
+        runs_programs_in_memory, with_test_folder,
     };
+
+    /// A folder with a file in it, as the tests leave one.
+    fn used_folder(name: &str) -> std::path::PathBuf {
+        let folder = std::env::temp_dir().join(format!("xtask-{name}-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("left"), "by a test").unwrap();
+        folder
+    }
+
+    #[test]
+    fn the_test_folder_is_removed_after_a_command_that_succeeds() {
+        let folder = used_folder("succeeds");
+        let mut command = std::process::Command::new(env!("CARGO"));
+        run_in_folder(Some(folder.clone()), command.arg("--version")).unwrap();
+        assert!(!folder.exists());
+    }
+
+    #[test]
+    fn the_test_folder_is_removed_after_a_command_that_fails_and_it_fails() {
+        let folder = used_folder("fails");
+        let mut command = std::process::Command::new(env!("CARGO"));
+        let done = run_in_folder(Some(folder.clone()), command.arg("--no-such-option"));
+        assert!(done.is_err());
+        assert!(!folder.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_command_writes_to_the_test_folder() {
+        let folder = used_folder("writes");
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", r#"test "$TMPDIR" = "$0""#])
+            .arg(&folder);
+        run_in_folder(Some(folder), &mut command).unwrap();
+    }
+
+    #[test]
+    fn with_test_folder_needs_a_program() {
+        assert!(with_test_folder(&[]).is_err());
+    }
 
     #[test]
     fn the_tests_use_memory_only_where_programs_run() {

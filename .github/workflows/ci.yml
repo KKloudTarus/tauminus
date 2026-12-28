@@ -156,11 +156,9 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         # The tests sync their files some 26,000 times; memory does not wait.
-        env:
-          TMPDIR: /dev/shm
         run: |
-          cargo test --workspace --locked -- --color never | tee "$RUNNER_TEMP/rust-tests.log"
-          cargo test --locked -p tauminus-desktop --lib ipc_tests::clipboard:: -- --ignored --test-threads=1 --color never | tee -a "$RUNNER_TEMP/rust-tests.log"
+          cargo xtask with-test-folder cargo test --workspace --locked -- --color never | tee "$RUNNER_TEMP/rust-tests.log"
+          cargo xtask with-test-folder cargo test --locked -p tauminus-desktop --lib ipc_tests::clipboard:: -- --ignored --test-threads=1 --color never | tee -a "$RUNNER_TEMP/rust-tests.log"
           python3 ci/secret_flow.py native "$RUNNER_TEMP/rust-tests.log"
           echo 'verified=true' >> "$GITHUB_OUTPUT"
 
