@@ -639,15 +639,15 @@ pub(crate) fn stop(folder: &Path, id: HeldId) -> io::Result<bool> {
     check(folder)?;
     let boot = place::boot();
     let files = Files::new(folder, id);
-    // Before the first look. Where that file cannot be made, no record of a
-    // program that goes on is removed either.
-    let mut stopping = files.stopping().transpose();
+    // Before the first look. Without this lock a concurrent --told could
+    // remove the only record of a program that starts while the stop runs.
+    let mut stopping = files.stopping()?;
     // Not after a wait: another holder may have the session's name by then.
     let original = Original::find(&files, &boot);
     let alone = within(OTHER_STOP, || {
         if stopping.is_none() {
             original.look();
-            stopping = files.stopping().transpose();
+            stopping = files.stopping()?;
         }
         Ok(stopping.is_some())
     })?;
@@ -933,6 +933,17 @@ fn pump(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::testdir::TestDir;
+
+    #[test]
+    fn a_stop_that_cannot_create_its_lock_fails() {
+        let dir = TestDir::new();
+        let folder = dir.path().join("hold");
+        sys::create_private_dir(&folder).unwrap();
+        let id = HeldId::from_bytes([1; 16]);
+        // A directory cannot be opened as the stop's lock file, on either OS.
+        std::fs::create_dir(folder.join(format!("{id}.stop"))).unwrap();
+        assert!(stop(&folder, id).is_err());
+    }
 
     fn written_by(holder: u32, holder_start: Option<u64>) -> Record {
         Record {
