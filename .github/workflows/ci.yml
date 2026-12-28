@@ -145,6 +145,11 @@ jobs:
         if: runner.os != 'Linux'
         run: cargo test --workspace --locked
 
+      # Makes an SMB share, which needs the elevated session this runner has.
+      - name: Test what needs an elevated Windows session
+        if: runner.os == 'Windows'
+        run: cargo test --locked -p tauminus-desktop --lib agents::plain::windows::tests::a_share_whose_root_the_user_may_not_list_frees_its_letter_each_launch -- --ignored --exact
+
       # Reaches a folder through this machine's administrative share, which
       # the hosted Windows runner has.
       - name: Test what needs an administrative share on Windows

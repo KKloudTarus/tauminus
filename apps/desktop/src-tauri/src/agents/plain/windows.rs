@@ -2156,14 +2156,93 @@ mod tests {
         folder: &std::path::Path,
         stop: Option<&(String, String)>,
     ) -> std::process::Child {
-        std::process::Command::new("powershell.exe")
+        spawn_logged(launch, folder, stop, None, None)
+    }
+
+    /// [`spawn_stoppable`], with what the launch writes to its standard
+    /// error in `errors`, and the letter it maps in `made`, when given.
+    #[cfg(windows)]
+    fn spawn_logged(
+        launch: &LaunchPlan,
+        folder: &std::path::Path,
+        stop: Option<&(String, String)>,
+        errors: Option<&std::path::Path>,
+        made: Option<&std::path::Path>,
+    ) -> std::process::Child {
+        let mut command = std::process::Command::new("powershell.exe");
+        command
             .args(["-NoLogo", "-NoProfile", "-EncodedCommand", &local_command()])
             .envs(local_env(launch, folder.to_str()).unwrap())
+            .env(
+                format!("{LAUNCH_PREFIX}SCRIPT"),
+                format!(".{}", test_script()),
+            )
             .envs(stop.cloned())
             .env(NO_SCRIPTS.0, NO_SCRIPTS.1)
-            .current_dir(folder)
-            .spawn()
+            .current_dir(folder);
+        if let Some(errors) = errors {
+            command.stderr(std::fs::File::create(errors).unwrap());
+        }
+        if let Some(made) = made {
+            command.env(MADE_FILE, made);
+        }
+        let since = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
+            .as_millis();
+        let child = command.spawn().unwrap();
+        STARTED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(child.id(), since);
+        child
+    }
+
+    /// The variable that names the file the tests' copy of the script
+    /// writes a letter to once it has mapped it ([`test_script`]).
+    #[cfg(windows)]
+    const MADE_FILE: &str = "TAUMINUS_TEST_MADE";
+
+    /// The launch script with one line more: once it has mapped a letter,
+    /// it writes the letter to the file [`MADE_FILE`] names, when given.
+    /// A launch that uses a letter mapped already writes nothing, so the
+    /// file proves that the letter is the launch's.
+    #[cfg(windows)]
+    fn test_script() -> String {
+        let mapped = "$network.MapNetworkDrive($name, $share, $false)\n                            $letter = $name\n";
+        let script = script();
+        assert_eq!(script.matches(mapped).count(), 1);
+        script.replacen(
+            mapped,
+            &format!(
+                "{mapped}                            if ($env:{MADE_FILE}) {{ [IO.File]::WriteAllText($env:{MADE_FILE}, $name) }}\n"
+            ),
+            1,
+        )
+    }
+
+    /// When each launch the tests started began, in milliseconds since 1970,
+    /// by its process id. A process made before its parent is no child of
+    /// it, though an orphan of an earlier process with the same id, such as
+    /// the linker's `vctip.exe` while a build runs, names it as its parent.
+    #[cfg(windows)]
+    static STARTED: std::sync::Mutex<BTreeMap<u32, u128>> = std::sync::Mutex::new(BTreeMap::new());
+
+    /// The PowerShell pipeline of the processes `parent` started: those that
+    /// name it and, for a launch the tests started, came after it.
+    #[cfg(windows)]
+    fn started_by(parent: u32) -> String {
+        let since = STARTED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&parent)
+            .copied();
+        let after = since.map_or_else(String::new, |since| {
+            format!(
+                " | Where-Object {{ $_.CreationDate.ToUniversalTime() -ge [DateTimeOffset]::FromUnixTimeMilliseconds({since}).UtcDateTime }}"
+            )
+        });
+        format!("Get-CimInstance Win32_Process -Filter 'ParentProcessId={parent}'{after}")
     }
 
     #[cfg(windows)]
@@ -2552,6 +2631,8 @@ mod tests {
     async fn a_selected_network_batch_agent_starts_in_its_confirmed_directory() {
         use tauminus_app::ports::TerminalEvent;
         use tauminus_domain::{HostRef, OsFamily, TerminalSize};
+        // Its launch maps a letter, which the other launching tests count.
+        let _launches = one_launcher();
         let temp = tempfile::tempdir().unwrap();
         if !unc(temp.path()).is_dir() {
             eprintln!("requires access to the local drive share");
@@ -2717,10 +2798,87 @@ mod tests {
     /// A folder with a `work` folder in it, spelled as `PowerShell` and node
     /// report the folder a launch runs in.
     #[cfg(windows)]
-    fn scratch(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("tauminus-plain-{tag}-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("work")).unwrap();
-        crate::ipc_tests::physical(&dir)
+    fn scratch(tag: &str) -> Scratch {
+        // A new folder each time: one an earlier run left, such as one with
+        // a launcher's `cd.txt`, is neither taken for this one nor removed.
+        let held = tempfile::Builder::new()
+            .prefix(&format!("tauminus-plain-{tag}-"))
+            .tempdir()
+            .unwrap();
+        std::fs::create_dir(held.path().join("work")).unwrap();
+        Scratch {
+            path: crate::ipc_tests::physical(held.path()),
+            _held: held,
+        }
+    }
+
+    /// A test's own folder, removed when it is dropped.
+    #[cfg(windows)]
+    struct Scratch {
+        path: std::path::PathBuf,
+        _held: tempfile::TempDir,
+    }
+
+    #[cfg(windows)]
+    impl std::ops::Deref for Scratch {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+
+    #[cfg(windows)]
+    impl AsRef<std::path::Path> for Scratch {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+
+    /// What earlier runs left where this one would have gone stays: a file
+    /// of theirs, and a `cd.txt` held open without delete sharing. Each
+    /// launch gets its own folder with nothing in it but `work`.
+    #[cfg(windows)]
+    #[test]
+    fn a_test_folder_is_new_and_leaves_an_earlier_one_alone() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // Each made new by this test, so nothing it writes or removes was
+        // anyone else's, under the name a folder of `scratch` would have.
+        let earlier = |tag: &str| {
+            let held = tempfile::Builder::new()
+                .prefix(&format!("tauminus-plain-{tag}-"))
+                .tempdir()
+                .unwrap();
+            (crate::ipc_tests::physical(held.path()), held)
+        };
+        let ((theirs, theirs_held), (stale, stale_held)) =
+            (earlier("earlier-file"), earlier("earlier-cd"));
+        std::fs::write(theirs.join("sentinel"), b"theirs").unwrap();
+        std::fs::write(stale.join("cd.txt"), "Z:\\\r\n").unwrap();
+        // Read sharing only: nobody may delete it while it is open.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(stale.join("cd.txt"))
+            .unwrap();
+        let (one, two) = (scratch("earlier-file"), scratch("earlier-cd"));
+        assert_ne!(*one, *theirs);
+        assert_ne!(*two, *stale);
+        for dir in [&one, &two] {
+            let names: Vec<_> = std::fs::read_dir(&**dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(names, ["work"]);
+        }
+        assert_eq!(std::fs::read(theirs.join("sentinel")).unwrap(), b"theirs");
+        assert!(stale.join("cd.txt").exists());
+        let gone = one.to_path_buf();
+        drop(one);
+        assert!(!gone.exists());
+        drop(held);
+        drop((theirs_held, stale_held));
+        assert!(!theirs.exists() && !stale.exists());
     }
 
     #[cfg(windows)]
@@ -2891,11 +3049,173 @@ mod tests {
     /// it leaves with those before it, which another launch would change
     /// while it runs.
     #[cfg(windows)]
-    fn one_launcher() -> std::sync::MutexGuard<'static, ()> {
+    fn one_launcher() -> Launches {
         static LAUNCHES: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LAUNCHES
+        let held = LAUNCHES
             .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        made_now().clear();
+        Launches { _held: held }
+    }
+
+    /// The (letter, share) mappings the test whose turn it is made: with
+    /// [`map`], or by a launch on a letter no drive used.
+    #[cfg(windows)]
+    fn made_now() -> std::sync::MutexGuard<'static, Vec<(String, String)>> {
+        static MADE: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+        MADE.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// One test's turn to launch. A test that fails removes the mappings it
+    /// made while they still name the share it made them for, since they
+    /// would change what the tests after it start with. A mapping it did
+    /// not make, or that changed hands, stays.
+    #[cfg(windows)]
+    struct Launches {
+        _held: std::sync::MutexGuard<'static, ()>,
+    }
+
+    #[cfg(windows)]
+    impl Drop for Launches {
+        /// Nothing here may panic: it runs while the test unwinds.
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                remove_made(&std::mem::take(&mut *made_now()));
+            }
+        }
+    }
+
+    /// Removes by force each of `made` that still maps its share, as a
+    /// failing test does on its way out. Nothing here may panic.
+    #[cfg(windows)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a plain test thread, not a runtime worker: blocking stalls nothing"
+    )]
+    fn remove_made(made: &[(String, String)]) {
+        if made.is_empty() {
+            return;
+        }
+        let drops = made
+            .iter()
+            .map(|(letter, share)| format!("Drop '{letter}' '{share}'"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let _ = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-Command",
+                &format!(
+                    "$n = New-Object -ComObject WScript.Network; $d = @($n.EnumNetworkDrives()); \
+                     function Drop($letter, $share) {{ for ($i = 0; $i + 1 -lt $d.Count; $i += 2) {{ if ($d[$i] -eq $letter -and $d[$i + 1] -eq $share) {{ try {{ $n.RemoveNetworkDrive($letter, $true, $false) }} catch {{ }} }} }} }}; {drops}"
+                ),
+            ])
+            .output();
+    }
+
+    /// A test that fails removes the mapping it made, and leaves one made
+    /// during its turn by someone else.
+    #[cfg(windows)]
+    #[test]
+    fn a_failing_test_removes_only_the_mapping_it_made() {
+        // A name for the share no launch maps a letter of: between the
+        // failure and the checks, the tests that launch take their turns,
+        // and a launch would use a letter of its share. The one launch
+        // through this name uses a letter mapped already, and in its turn
+        // only.
+        let share =
+            share_of(&unc(&std::env::temp_dir())).replacen(r"\\localhost\", r"\\127.0.0.1\", 1);
+        let letters = std::sync::Mutex::new(Vec::new());
+        let before = std::sync::Mutex::new(Vec::new());
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _launches = one_launcher();
+            *before.lock().unwrap() = mapped();
+            let free = free_letters();
+            let (own, other) = (free[0].clone(), free[1].clone());
+            map(&own, &share, false);
+            ps(&format!(
+                "(New-Object -ComObject WScript.Network).MapNetworkDrive('{other}', '{share}', $false)"
+            ));
+            *letters.lock().unwrap() = vec![own, other];
+            panic!("the test fails with both letters mapped");
+        }));
+        let _launches = one_launcher();
+        let [own, other] = <[String; 2]>::try_from(letters.lock().unwrap().clone()).unwrap();
+        let after = mapped();
+        if after.contains(&(other.clone(), share.clone())) {
+            unmap(&other, false);
+        }
+        assert!(failed.is_err());
+        assert!(!after.contains(&(own, share.clone())), "{after:?}");
+        assert!(after.contains(&(other, share)), "{after:?}");
+        // Nothing of the test's is left: the drives are as it found them.
+        let before = before.lock().unwrap().clone();
+        assert_eq!(settled(&before), before);
+    }
+
+    /// A letter mapped to a launch's share before the launch starts, by the
+    /// person or by another process at any moment before it, lends the
+    /// launch its letter and stays: a test that would remove its launch's
+    /// letter by force fails without touching it, and the cleanup of a
+    /// test that fails while the launch runs leaves it.
+    #[cfg(windows)]
+    #[test]
+    fn a_letter_a_launch_found_mapped_survives_its_test() {
+        // All in one turn, and through a name for the share no launch of
+        // another test uses, so no other test meets this mapping.
+        let share =
+            share_of(&unc(&std::env::temp_dir())).replacen(r"\\localhost\", r"\\127.0.0.1\", 1);
+        let _launches = one_launcher();
+        let before = mapped();
+        // Not with `map`: this mapping is not the test's.
+        let theirs = free_letters()[0].clone();
+        ps(&format!(
+            "(New-Object -ComObject WScript.Network).MapNetworkDrive('{theirs}', '{share}', $false)"
+        ));
+        let mut run = start_waiting_through("lent", "127.0.0.1");
+        let lent = run.drive.clone();
+        let refused =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| owned(&run))).is_err();
+        // What a test that fails now removes on its way out.
+        remove_made(&std::mem::take(&mut *made_now()));
+        let failed = mapped();
+        let status = finish(&mut run);
+        let ended = mapped();
+        if ended.contains(&(theirs.clone(), share.clone())) {
+            unmap(&theirs, false);
+        }
+        assert_eq!(lent.1, share);
+        assert!(!run.made && refused);
+        for after in [&failed, &ended] {
+            assert!(
+                after.contains(&(theirs.clone(), share.clone())),
+                "{after:?}"
+            );
+            assert!(after.contains(&lent), "{after:?}");
+        }
+        assert!(status.success());
+        assert_eq!(settled(&before), before);
+    }
+
+    /// The network drives once they are `expected` again, or as they are
+    /// after 10 seconds. Windows can still list a letter for a moment after
+    /// its removal returned; one left behind is still there by then.
+    #[cfg(windows)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a plain test thread, not a runtime worker: blocking stalls nothing"
+    )]
+    fn settled(expected: &[(String, String)]) -> Vec<(String, String)> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let now = mapped();
+            if now == expected || std::time::Instant::now() >= deadline {
+                return now;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
     }
 
     /// The network drives of this logon session as (letter, share).
@@ -2969,17 +3289,16 @@ mod tests {
         assert_eq!(run_local(&launch, &work).code(), Some(7));
         assert_eq!(run_local(&launch, &share).code(), Some(7));
         assert_eq!(run_remote(&launch, &share).code(), Some(7));
-        let after = mapped();
+        let after = settled(&before);
         let seen = std::fs::read_to_string(bin.join("seen.txt")).unwrap_or_default();
         let cds = std::fs::read_to_string(npm.join("cd.txt")).unwrap_or_default();
         let marks = std::fs::read_dir(&work)
             .unwrap()
-            .filter(|entry| {
-                entry
-                    .as_ref()
-                    .is_ok_and(|entry| entry.file_name().to_string_lossy().starts_with("mark-"))
+            .filter_map(|entry| {
+                let name = entry.ok()?.file_name().to_string_lossy().into_owned();
+                name.starts_with("mark-").then_some(name)
             })
-            .count();
+            .collect::<Vec<_>>();
         let _ = std::fs::remove_dir_all(&dir);
         // No letter is left behind.
         assert_eq!(after, before);
@@ -2988,7 +3307,11 @@ mod tests {
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
             .collect::<Vec<_>>();
         let cds = cds.lines().collect::<Vec<_>>();
-        assert_eq!((seen.len(), cds.len(), marks), (3, 3, 3));
+        assert_eq!(
+            (seen.len(), cds.len(), marks.len()),
+            (3, 3, 3),
+            "{seen:?} {cds:?} {marks:?}"
+        );
         // The words arrive as they do from a drive letter.
         for run in &seen[1..] {
             assert_eq!(run["argv"], seen[0]["argv"]);
@@ -3027,7 +3350,8 @@ mod tests {
     #[cfg(windows)]
     fn children(parent: u32) -> Vec<(u32, String)> {
         ps(&format!(
-            "Get-CimInstance Win32_Process -Filter 'ParentProcessId={parent}' | ForEach-Object {{ [string]$_.ProcessId + ' ' + $_.Name }}"
+            "{} | ForEach-Object {{ [string]$_.ProcessId + ' ' + $_.Name }}",
+            started_by(parent)
         ))
         .iter()
         .filter_map(|line| line.split_once(' '))
@@ -3050,20 +3374,60 @@ mod tests {
         found[0]
     }
 
+    /// Ends `pid` by force.
     #[cfg(windows)]
-    fn kill(pid: u32, tree: bool) {
-        let pid = pid.to_string();
-        let mut args = vec!["/F", "/PID", pid.as_str()];
-        if tree {
-            args.push("/T");
+    fn kill(pid: u32) {
+        assert!(taskkill(&["/F", "/PID", &pid.to_string()]));
+    }
+
+    /// Ends `pid`, a child of `parent`, by force with what it started.
+    /// A process of the tree that is ending by itself, as the batch's ping
+    /// does every second, cannot be ended and fails the whole call though
+    /// `pid` was: then `pid` is only seen to be gone among `parent`'s
+    /// children, so no process that took its number since is touched.
+    #[cfg(windows)]
+    fn kill_tree(parent: u32, pid: u32) {
+        if !taskkill(&["/F", "/T", "/PID", &pid.to_string()]) {
+            eventually(&format!("{pid} outlived its end"), || {
+                !children(parent).iter().any(|(id, _)| *id == pid)
+            });
         }
-        assert!(
-            std::process::Command::new("taskkill.exe")
-                .args(&args)
-                .status()
-                .unwrap()
-                .success()
-        );
+    }
+
+    #[cfg(windows)]
+    fn taskkill(args: &[&str]) -> bool {
+        std::process::Command::new("taskkill.exe")
+            .args(args)
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    /// Waits up to 60 seconds for every process `parent` started to end,
+    /// and names those left if they do not.
+    #[cfg(windows)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a plain test thread, not a runtime worker: blocking stalls nothing"
+    )]
+    fn all_ended(parent: u32) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let left = children(parent);
+            if left.is_empty() {
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                let lines = ps(&format!(
+                    "{} | ForEach-Object {{ [string]$_.ProcessId + ' ' + $_.CreationDate.ToString('o') + ' ' + $_.CommandLine }}",
+                    started_by(parent)
+                ));
+                panic!(
+                    "the batch launcher never exited: {left:?} still run under {parent}: {lines:#?}"
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
     }
 
     /// Polls `done` for up to 60 seconds.
@@ -3082,44 +3446,117 @@ mod tests {
 
     /// A network launch of a batch launcher that waits, once it runs in a
     /// letter that maps the share, until it is killed or a `go` file
-    /// appears next to it (then it exits with 0), for two minutes at most:
-    /// the scratch folder, the launch, the (letter, share) it runs in, and
-    /// the pipe that stops it.
+    /// appears next to it (then it exits with 0), for two minutes at most.
+    /// A test that disconnects the letter by force can leave cmd.exe in a
+    /// folder that is gone, where it cannot start the program it waits
+    /// with: it then waits in its own folder instead of ending at once.
+    /// Gives the scratch folder, the launch, the (letter, share) it runs
+    /// in, and the pipe that stops it.
     #[cfg(windows)]
     struct Waiting {
-        dir: std::path::PathBuf,
+        dir: Scratch,
         child: std::process::Child,
         drive: (String, String),
+        /// Whether the launch mapped the letter itself, as its copy of the
+        /// script wrote. Else someone else's mapping lent it the letter.
+        made: bool,
         share: String,
         pipe: String,
     }
 
+    /// A launch a failing test leaves ends with its processes. Its letter is
+    /// the turn's to remove, if the launch made it ([`Launches`]). Nothing
+    /// here may panic: it runs while the test unwinds.
+    #[cfg(windows)]
+    impl Drop for Waiting {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a plain test thread, not a runtime worker: blocking stalls nothing"
+        )]
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                return;
+            }
+            let script = self.child.id();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-Command",
+                    &format!(
+                        "{} | ForEach-Object {{ taskkill.exe /F /T /PID $_.ProcessId }}",
+                        started_by(script)
+                    ),
+                ])
+                .output();
+        }
+    }
+
     #[cfg(windows)]
     fn start_waiting(tag: &str) -> Waiting {
+        start_waiting_through(tag, "localhost")
+    }
+
+    /// [`start_waiting`], with the folder's share named through `server`.
+    #[cfg(windows)]
+    fn start_waiting_through(tag: &str, server: &str) -> Waiting {
         let dir = scratch(tag);
-        let share = unc(&dir.join("work"));
+        let share = std::path::PathBuf::from(unc(&dir.join("work")).to_str().unwrap().replacen(
+            r"\\localhost\",
+            &format!(r"\\{server}\"),
+            1,
+        ));
         let waits = dir.join("waits.cmd");
         std::fs::write(
             &waits,
-            "@echo off\r\nrem Waits to be killed or told to end.\r\n>\"%~dp0cd.tmp\" echo(%CD%\r\nmove /y \"%~dp0cd.tmp\" \"%~dp0cd.txt\" >nul\r\nfor /l %%i in (1,1,120) do (\r\n  if exist \"%~dp0go\" exit /b 0\r\n  ping -n 2 127.0.0.1 >nul\r\n)\r\nexit /b 1\r\n",
+            "@echo off\r\nrem Waits to be killed or told to end.\r\n>>\"%~dp0steps.txt\" echo started in %CD%\r\n>\"%~dp0cd.tmp\" echo(%CD%\r\nmove /y \"%~dp0cd.tmp\" \"%~dp0cd.txt\" >nul\r\nfor /l %%i in (1,1,120) do (\r\n  if exist \"%~dp0go\" (\r\n    >>\"%~dp0steps.txt\" echo told to end\r\n    exit /b 0\r\n  )\r\n  ping -n 2 127.0.0.1 >nul 2>nul || (\r\n    >>\"%~dp0steps.txt\" echo lost its folder\r\n    cd /d \"%~dp0\"\r\n  )\r\n)\r\n>>\"%~dp0steps.txt\" echo never told\r\nexit /b 1\r\n",
         )
         .unwrap();
         let (pipe, variable) = local_stop();
-        let child = spawn_stoppable(&plan(waits.to_str().unwrap(), &[]), &share, Some(&variable));
+        let child = spawn_logged(
+            &plan(waits.to_str().unwrap(), &[]),
+            &share,
+            Some(&variable),
+            Some(&dir.join("launcher.err")),
+            Some(&dir.join("made.txt")),
+        );
         let mut cd = String::new();
         eventually("the launcher never ran", || {
             cd = std::fs::read_to_string(dir.join("cd.txt")).unwrap_or_default();
             !cd.is_empty()
         });
         let drive = (cd[..2].to_ascii_uppercase(), share_of(&share));
+        // Only the launch knows whether it mapped the letter: one mapped
+        // before it, even after anything the test could look at, is lent.
+        let made = std::fs::read_to_string(dir.join("made.txt"))
+            .is_ok_and(|letter| letter.eq_ignore_ascii_case(&drive.0));
+        if made {
+            made_now().push(drive.clone());
+        }
         assert!(mapped().contains(&drive), "{drive:?}");
         Waiting {
             dir,
             child,
             drive,
+            made,
             share: share.to_str().unwrap().to_owned(),
             pipe,
         }
+    }
+
+    /// The letter of a waiting launch that mapped it, for a test that
+    /// removes it by force. A letter the launch found mapped is someone
+    /// else's, and the test fails before it touches it.
+    #[cfg(windows)]
+    fn owned(run: &Waiting) -> (String, String) {
+        assert!(
+            run.made,
+            "the launch used {:?}, which it did not map; only a letter a test's launch mapped is the test's to remove",
+            run.drive
+        );
+        run.drive.clone()
     }
 
     /// Lets a waiting launch's batch launcher end with 0 and waits for the
@@ -3130,11 +3567,24 @@ mod tests {
         run.child.wait().unwrap()
     }
 
+    /// What a waiting launch's batch launcher did, and what its launch
+    /// wrote as an error: for a test that failed to say why.
+    #[cfg(windows)]
+    fn what_happened(run: &Waiting) -> String {
+        let read = |name: &str| std::fs::read_to_string(run.dir.join(name)).unwrap_or_default();
+        format!(
+            "steps: {:?}, errors: {:?}",
+            read("steps.txt"),
+            read("launcher.err")
+        )
+    }
+
     #[cfg(windows)]
     fn map(letter: &str, share: &str, remembered: bool) {
         ps(&format!(
             "(New-Object -ComObject WScript.Network).MapNetworkDrive('{letter}', '{share}', ${remembered})"
         ));
+        made_now().push((letter.to_owned(), share.to_owned()));
     }
 
     /// Removes a letter by force, and its remembered connection with
@@ -3217,9 +3667,9 @@ mod tests {
         // The script, then the drive-letter cmd.exe that runs the batch
         // launcher.
         let batch = child_named(run.child.id(), "cmd.exe");
-        kill(batch, true);
+        kill_tree(run.child.id(), batch);
         let status = run.child.wait().unwrap();
-        let after = mapped();
+        let after = settled(&before);
         let _ = std::fs::remove_dir_all(&run.dir);
         assert!(!status.success());
         assert_eq!(after, before);
@@ -3236,7 +3686,7 @@ mod tests {
         let _launches = one_launcher();
         let before = mapped();
         let mut run = start_waiting(tag);
-        let (letter, share) = run.drive.clone();
+        let (letter, share) = owned(&run);
         if replace {
             ps(&format!(
                 "$n = New-Object -ComObject WScript.Network; $n.RemoveNetworkDrive('{letter}', $true, $false); $n.MapNetworkDrive('{letter}', '{share}')"
@@ -3244,12 +3694,10 @@ mod tests {
         }
         let script = run.child.id();
         let batch = child_named(script, "cmd.exe");
-        kill(script, false);
+        kill(script);
         let _ = run.child.wait();
-        kill(batch, true);
-        eventually("the batch launcher never exited", || {
-            children(script).is_empty()
-        });
+        kill_tree(script, batch);
+        all_ended(script);
         let after_stop = mapped().contains(&run.drive);
         let ok = run.dir.join("ok.cmd");
         std::fs::write(&ok, "@echo off\r\nexit /b 0\r\n").unwrap();
@@ -3265,7 +3713,7 @@ mod tests {
         let after_later = mapped().contains(&run.drive);
         unmap(&letter, false);
         let _ = std::fs::remove_dir_all(&run.dir);
-        assert_eq!(mapped(), before);
+        assert_eq!(settled(&before), before);
         ([after_stop, after_later], results)
     }
 
@@ -3321,15 +3769,13 @@ mod tests {
         assert_eq!(free_letters(), std::slice::from_ref(last));
         // A stop the script does not answer, as over SSH.
         let mut first = start_waiting("one-letter-first");
-        assert_eq!(&first.drive.0, last);
+        assert_eq!(&owned(&first).0, last);
         let script = first.child.id();
         let batch = child_named(script, "cmd.exe");
-        kill(script, false);
+        kill(script);
         let _ = first.child.wait();
-        kill(batch, true);
-        eventually("the batch launcher never exited", || {
-            children(script).is_empty()
-        });
+        kill_tree(script, batch);
+        all_ended(script);
         assert!(mapped().contains(&first.drive));
         assert_eq!(free_letters(), Vec::<String>::new());
         // The launch after it runs from the letter the stop left, and leaves
@@ -3374,7 +3820,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&run.dir);
         }
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(mapped(), before);
+        assert_eq!(settled(&before), before);
     }
 
     /// What the person maps on a running launch's letter after removing it
@@ -3399,7 +3845,7 @@ mod tests {
         let _launches = one_launcher();
         let before = mapped();
         let mut run = start_waiting(tag);
-        let (letter, share) = run.drive.clone();
+        let (letter, share) = owned(&run);
         let remembered = matches!(replacement, Replacement::Remembered);
         unmap(&letter, false);
         map(&letter, &share, remembered);
@@ -3410,13 +3856,14 @@ mod tests {
             std::fs::File::open(&file).unwrap()
         });
         let status = finish(&mut run);
+        let happened = what_happened(&run);
         let kept = mapped().contains(&run.drive)
             && std::path::Path::new(&format!(r"{letter}{below}")).is_dir();
         drop(open);
         unmap(&letter, remembered);
         let _ = std::fs::remove_dir_all(&run.dir);
-        assert!(status.success());
-        assert_eq!(mapped(), before);
+        assert!(status.success(), "{status:?}, {happened}");
+        assert_eq!(settled(&before), before);
         kept
     }
 
@@ -3473,12 +3920,16 @@ try {{
     if (-not $reassigned) {{ $network.MapNetworkDrive($letter, $share, $false) }}
     if ([IO.Directory]::Exists($letter + '\')) {{ 'replacement reachable' }}
 }} finally {{
-    try {{ $network.RemoveNetworkDrive($letter, $false, $false) }} catch {{ }}
+    try {{ $network.RemoveNetworkDrive($letter, $false, $false) }} catch {{
+        'the final removal failed: ' + $_.Exception.Message
+        net.exe use
+    }}
 }}
 exit 0"
         ));
-        assert_eq!(mapped(), before);
+        // First, so a removal that failed says why.
         assert_eq!(output, ["disconnected", "replacement reachable"]);
+        assert_eq!(settled(&before), before);
     }
 
     /// Runs the script's cleanup on a letter it maps to a folder of its own
@@ -3635,9 +4086,10 @@ exit 0"
         let _launches = one_launcher();
         let before = mapped();
         let mut run = start_waiting("own");
+        owned(&run);
         assert!(free_letters().iter().all(|letter| *letter != run.drive.0));
         assert!(finish(&mut run).success());
-        let after = mapped();
+        let after = settled(&before);
         let _ = std::fs::remove_dir_all(&run.dir);
         assert!(!after.contains(&run.drive));
         assert_eq!(after, before);
@@ -3649,6 +4101,7 @@ exit 0"
     /// maps and removes it again.
     #[cfg(windows)]
     #[test]
+    #[ignore = "needs an elevated prompt to make an SMB share; CI runs it on Windows"]
     fn a_share_whose_root_the_user_may_not_list_frees_its_letter_each_launch() {
         let _launches = one_launcher();
         let before = mapped();
@@ -3681,9 +4134,9 @@ exit 0"
         ));
         let reached = work.is_dir();
         let first = letter_of_run(&dir, &work, false);
-        let between = mapped();
+        let between = settled(&before);
         let second = letter_of_run(&dir, &work, true);
-        let after = mapped();
+        let after = settled(&before);
         icacls(&["/remove:d", user.as_str()]);
         ps(&format!("Remove-SmbShare -Name '{name}' -Force"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3774,7 +4227,7 @@ exit 0"
             letter_of_run(&dir, &work, false),
             letter_of_run(&dir, &work, true),
         ];
-        let after = mapped();
+        let after = settled(&before);
         icacls(&["/remove:d", user.as_str()]);
         let _ = std::fs::remove_dir_all(&dir);
         // The premise: the folder above refuses a listing.
@@ -3808,7 +4261,7 @@ exit 0"
         let _launches = one_launcher();
         let before = mapped();
         let mut run = start_waiting(tag);
-        let (letter, share) = run.drive.clone();
+        let (letter, share) = owned(&run);
         let below = &run.share[share.len()..];
         let file = format!(r"{letter}{below}\held.txt");
         std::fs::write(&file, b"held").unwrap();
@@ -3826,9 +4279,7 @@ exit 0"
             ));
         };
         let (refused, status) = if during {
-            eventually("the batch launcher never exited", || {
-                children(script).is_empty()
-            });
+            all_ended(script);
             drop(held);
             replace();
             (None, run.child.wait().unwrap())
@@ -3844,7 +4295,7 @@ exit 0"
         unmap(&letter, false);
         let _ = std::fs::remove_dir_all(&run.dir);
         assert!(status.success());
-        assert_eq!(mapped(), before);
+        assert_eq!(settled(&before), before);
         (refused, kept)
     }
 
@@ -3881,7 +4332,7 @@ exit 0"
         unmap(&letter, false);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(kept);
-        assert_eq!(mapped(), before);
+        assert_eq!(settled(&before), before);
     }
 
     #[cfg(windows)]
