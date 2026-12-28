@@ -392,7 +392,7 @@ impl Connection {
             .map_err(|_| EXEC_TIMEOUT.to_owned())?
             .map_err(|error| error.to_string())?;
         let channel = opening.channel.take().expect("open interactive command");
-        Ok(bridge::spawn(channel, self.lease(), Encoding::Utf8, true))
+        Ok(bridge::spawn(channel, self.lease(), Encoding::Utf8, false))
     }
 
     /// Evaluate the command after acquiring the session channel, immediately before dispatch.

@@ -25,6 +25,9 @@ pub(crate) enum Step {
     BeforeApprovedMove,
     /// The helper confirmed an operation; its SFTP marker is still present.
     BeforeMarkerCleanup,
+    BeforeMarkerOpen,
+    AfterMarkerOpen,
+    BeforeFileMoveCapability,
 }
 
 static HOOKS: Mutex<Option<HashMap<(Step, String), Hook>>> = Mutex::new(None);
@@ -56,6 +59,24 @@ pub fn before_approved_move(path: &str, hook: impl FnMut() + Send + 'static) -> 
 #[must_use = "the hook is removed when the guard is dropped"]
 pub fn before_file_marker_cleanup(path: &str, hook: impl FnMut() + Send + 'static) -> HookGuard {
     register(Step::BeforeMarkerCleanup, path, hook)
+}
+
+/// Runs just before SFTP OPEN of a move marker in `parent`.
+#[must_use = "the hook is removed when the guard is dropped"]
+pub fn before_file_marker_open(parent: &str, hook: impl FnMut() + Send + 'static) -> HookGuard {
+    register(Step::BeforeMarkerOpen, parent, hook)
+}
+
+/// Runs after SFTP answers that OPEN, including an ordinary refusal.
+#[must_use = "the hook is removed when the guard is dropped"]
+pub fn after_file_marker_open(parent: &str, hook: impl FnMut() + Send + 'static) -> HookGuard {
+    register(Step::AfterMarkerOpen, parent, hook)
+}
+
+/// Runs before a free-name publication checks helper capabilities for `target`.
+#[must_use = "the hook is removed when the guard is dropped"]
+pub fn before_file_move_capability(target: &str, hook: impl FnMut() + Send + 'static) -> HookGuard {
+    register(Step::BeforeFileMoveCapability, target, hook)
 }
 
 fn register(step: Step, path: &str, hook: impl FnMut() + Send + 'static) -> HookGuard {

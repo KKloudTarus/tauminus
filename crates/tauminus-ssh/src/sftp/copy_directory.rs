@@ -917,6 +917,8 @@ impl Sftp {
         to: &str,
         markers: &SftpMoveMarkers,
     ) -> Result<bool, MoveError> {
+        #[cfg(feature = "testing")]
+        crate::testing::reached(crate::testing::Step::BeforeFileMoveCapability, to);
         if !self.has_directory_helper().await {
             return if self.transfer_transport_closed() {
                 Err(MoveError::NotMoved(SftpError::Closed))
@@ -1331,6 +1333,11 @@ impl Sftp {
     ) -> Result<super::transfer::OpenGuard, SftpError> {
         use russh_sftp::protocol::{FileAttributes, OpenFlags};
 
+        #[cfg(feature = "testing")]
+        crate::testing::reached(
+            crate::testing::Step::BeforeMarkerOpen,
+            marker.rsplit_once('/').map_or(".", |(parent, _)| parent),
+        );
         let opened = self
             .raw
             .open(
@@ -1342,6 +1349,11 @@ impl Sftp {
                 },
             )
             .await;
+        #[cfg(feature = "testing")]
+        crate::testing::reached(
+            crate::testing::Step::AfterMarkerOpen,
+            marker.rsplit_once('/').map_or(".", |(parent, _)| parent),
+        );
         let file = match opened {
             Ok(file) => file,
             Err(error) => {

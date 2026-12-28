@@ -31,6 +31,7 @@ use super::copy_directory::MoveError;
 use super::{InFlight, Sftp, is_eof, server_error};
 
 mod exclusive_copy;
+mod publication;
 mod relay;
 pub(super) use relay::is_absent;
 pub use relay::{RemoteSwapInfo, read_remote_swap_info};
@@ -389,19 +390,19 @@ pub(super) async fn discard(sftp: &Sftp, job: &TransferJob) -> Result<(), SftpEr
                 relay::reconcile_swap(sftp, &swap, false).await?;
             }
             let record = job.state.join(record_name(&job.host, &job.remote));
+            publication::check_pending(sftp, &record, &job.remote).await?;
             discard_upload(sftp, job, &record).await?;
         }
         TransferJob::Copy(job) => {
             // A swap cut short leaves the original under another name:
             // it is put back first, or its loss is reported.
             relay::reconcile_swap(sftp, job, false).await?;
-            discard_remote(
-                sftp,
-                state_record(&job.state, copy_record_name(&job.to_host, &job.to)),
-                &job.to,
-                job.owner,
-                |source| copy_is_for(source, job),
-            )
+            let record = state_record(&job.state, copy_record_name(&job.to_host, &job.to));
+            publication::check_pending(sftp, &record, &job.to).await?;
+            discard_stage_directory(sftp, &record, &job.to).await?;
+            discard_remote(sftp, record, &job.to, job.owner, |source| {
+                copy_is_for(source, job)
+            })
             .await?;
         }
     }
@@ -478,13 +479,25 @@ async fn archive_upload_receipt(
     record: &Path,
     active: &Path,
 ) -> Result<(), SftpError> {
+    archive_stage_receipt(record, active, &job.remote, ".discards")
+        .await
+        .map(drop)
+}
+
+/// Retire writable metadata without losing the stage's cleanup ownership.
+async fn archive_stage_receipt(
+    record: &Path,
+    active: &Path,
+    remote: &str,
+    suffix: &str,
+) -> Result<PathBuf, SftpError> {
     let (part, _, _) = read_part_record(active)
         .await
-        .filter(|(part, _, _)| is_part_name(part, &job.remote))
+        .filter(|(part, _, _)| is_part_name(part, remote))
         .ok_or_else(|| {
             SftpError::Local(std::io::Error::other("Invalid writable upload receipt"))
         })?;
-    let directory = with_suffix(record, ".discards");
+    let directory = with_suffix(record, suffix);
     match tokio::fs::create_dir(&directory).await {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -497,8 +510,24 @@ async fn archive_upload_receipt(
         Err(error) => return Err(error.into()),
     }
     let tag = part.rsplit_once('-').expect("validated stage name").1;
-    tokio::fs::rename(active, directory.join(tag)).await?;
-    Ok(())
+    let retired = directory.join(tag);
+    // Never replace an earlier immutable receipt, including another finisher.
+    drop(create_private(&retired).await?);
+    if let Err(error) = tokio::fs::rename(active, &retired).await {
+        let _ = remove_if_file(&retired).await;
+        return Err(error.into());
+    }
+    let parent = record
+        .parent()
+        .ok_or_else(|| std::io::Error::other("stage receipt has no parent"))?
+        .to_owned();
+    tokio::task::spawn_blocking(move || {
+        tauminus_pty::transfer_recovery::sync_directory(&directory)?;
+        tauminus_pty::transfer_recovery::sync_directory(&parent)
+    })
+    .await
+    .map_err(std::io::Error::other)??;
+    Ok(retired)
 }
 
 /// Retry legacy and current deletion receipts independently of resume discovery.
@@ -1223,6 +1252,7 @@ impl UploadDestination<'_> {
             ));
         }
         let file = source.file.try_clone().await?;
+        publication::check_pending(sftp, record, &job.remote).await?;
         // Pending deletion is independent of the new writable stage. A closed
         // session still goes through the original source check before reconnect.
         if let Err(error) = discard_invalid_upload_part(sftp, record, &job.remote).await {
@@ -1354,11 +1384,12 @@ async fn publish_free_copy(
         Ok(false) => None,
         Err(MoveError::Other(e @ SftpError::Exists(_))) => return Err(e),
         // Nothing was moved, so the copy below is the only publication.
-        Err(MoveError::NotMoved(error)) if !matches!(error, SftpError::Closed) => {
+        Err(MoveError::NotMoved(SftpError::Closed)) => return Err(SftpError::Closed),
+        Err(MoveError::NotMoved(error)) => {
             tracing::warn!(%target, ?error, "an exclusive move did not start; copying instead");
             Some(error)
         }
-        Err(MoveError::NotMoved(error) | MoveError::Other(error)) => {
+        Err(MoveError::Other(error)) => {
             return Err(SftpError::PublicationIncomplete(format!(
                 "The server did not confirm the move from {part} to {target} ({error}). Check both names before retrying."
             )));
@@ -1510,7 +1541,7 @@ pub(super) async fn publish_new(
     mut reader: Option<(String, OpenGuard)>,
     markers: &tauminus_app::ports::SftpMoveMarkers,
 ) -> Result<(), SftpError> {
-    remove_if_file(part_record).await?;
+    let receipt = publication::Receipt::begin(part_record, part, target).await?;
     let result = async {
         if sftp.hardlink {
             match sftp.hardlink(part, target).await {
@@ -1534,34 +1565,32 @@ pub(super) async fn publish_new(
             Ok(_) => guard.disarm(),
             Err(error) => {
                 // The guard retries CLOSE without unlinking the staged name.
-                return match result {
-                    Err(SftpError::Exists(_)) => Err(SftpError::ConflictWithStage(format!(
+                let failure = match result {
+                    Err(error @ (SftpError::Closed | SftpError::Cancelled)) => error,
+                    Err(SftpError::Exists(_)) => SftpError::ConflictWithStage(format!(
                         "{target} already exists. The server did not confirm closing {part} ({error}); the staged file is kept."
-                    ))),
-                    Err(previous) => Err(SftpError::PublicationIncomplete(format!(
+                    )),
+                    Err(previous) => SftpError::PublicationIncomplete(format!(
                         "{previous}. The close of {part} was not confirmed ({error}); check {target} and {part}."
-                    ))),
-                    Ok(_) => Err(SftpError::PublicationIncomplete(format!(
+                    )),
+                    Ok(_) => SftpError::PublicationIncomplete(format!(
                         "Published {target}, but the server did not confirm closing {part} ({error}). Check both names."
-                    ))),
+                    )),
                 };
+                return Err(receipt.failed(sftp, failure).await);
             }
         }
     }
     match result {
         Ok(true) => match sftp.raw.remove(part).await {
-            Ok(_) => Ok(()),
-            Err(e) if is_absent(&e) => Ok(()),
+            Ok(_) => receipt.retire().await,
+            Err(e) if is_absent(&e) => receipt.retire().await,
             Err(e) => Err(SftpError::PublicationIncomplete(format!(
                 "The file was published at {target}. Its staging name {part} could not be removed: {e}"
             ))),
         },
-        Ok(false) => Ok(()),
-        Err(e @ SftpError::Exists(_)) => {
-            remove_part(sftp, part).await?;
-            Err(e)
-        }
-        Err(e) => Err(e),
+        Ok(false) => receipt.retire().await,
+        Err(error) => Err(receipt.failed(sftp, error).await),
     }
 }
 

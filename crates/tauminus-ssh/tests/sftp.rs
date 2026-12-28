@@ -866,8 +866,8 @@ async fn interactive_upload_publishes_only_over_the_approved_remote_version() {
         .await
         .unwrap();
     assert_eq!(std::fs::read(&job.remote).unwrap(), b"incoming content");
-    // All transfer/swap/request receipts are gone. Cursor control files remain
-    // in the ownership directories so later cleanups resume fairly.
+    // All transfer, swap and request receipts are gone; only ownership
+    // directories may remain.
     for entry in std::fs::read_dir(&job.state).unwrap() {
         let path = entry.unwrap().path();
         assert!(
@@ -4728,6 +4728,19 @@ mod host_to_host {
             let folder = shell.0.display();
             let script = format!(
                 r#"#!/bin/sh
+if [ -e "{folder}/stderr-action" ]; then
+  case " $* " in
+    *" $(cat "{folder}/stderr-action") "*)
+      printf 'Session ready' >&2
+      if [ -e "{folder}/stderr-newline" ]; then printf '\n' >&2; fi
+      ;;
+  esac
+fi
+if [ -e "{folder}/occupy-action" ]; then
+  case " $* " in
+    *" $(cat "{folder}/occupy-action") "*) printf 'occupied during restore' > "$(cat "{folder}/occupy-target")" ;;
+  esac
+fi
 for rule in "{folder}"/refuse "{folder}"/deny; do
   [ -e "$rule" ] || continue
   case " $* " in *" $(cat "$rule") "*) ;; *) continue ;; esac
@@ -4756,6 +4769,26 @@ exec /bin/sh "$@"
         fn turn_away(&self, rule: &str, action: &str) {
             let hex = data_encoding::HEXLOWER.encode(action.as_bytes());
             std::fs::write(self.shell.path(rule), hex).unwrap();
+        }
+
+        fn emit_stderr(&self, action: &str, newline: bool) {
+            std::fs::write(
+                self.shell.path("stderr-action"),
+                data_encoding::HEXLOWER.encode(action.as_bytes()),
+            )
+            .unwrap();
+            if newline {
+                std::fs::write(self.shell.path("stderr-newline"), b"").unwrap();
+            }
+        }
+
+        fn occupy_before(&self, action: &str, target: &str) {
+            std::fs::write(
+                self.shell.path("occupy-action"),
+                data_encoding::HEXLOWER.encode(action.as_bytes()),
+            )
+            .unwrap();
+            std::fs::write(self.shell.path("occupy-target"), target).unwrap();
         }
 
         /// Runs every command again. Returns how many were turned away.
@@ -4834,6 +4867,433 @@ exec /bin/sh "$@"
         let none = Vec::<std::path::PathBuf>::new();
         assert_eq!(move_markers(&b.scratch.0), none);
         assert_eq!(move_receipts(&replace.state), none);
+    }
+
+    #[tokio::test]
+    async fn review_one_replace_clears_a_confirmed_marker_with_either_private_creation_mask() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        for mask in [0o077, 0o277] {
+            let Some(b) = setup_with(&format!("internal-sftp -u {mask:04o}")).await else {
+                return;
+            };
+            let replace = replace_job(&b);
+            abandon_a_probe(&b, &replace).await;
+            let marker = move_markers(&b.scratch.0).pop().unwrap();
+            let receipt = move_receipts(&replace.state).pop().unwrap();
+            assert_eq!(
+                std::fs::metadata(&marker).unwrap().permissions().mode() & 0o777,
+                0o600 & !mask
+            );
+
+            let unrelated = b
+                .scratch
+                .path(&format!(".tauminus-move-v2-{}", "e".repeat(32)));
+            std::fs::write(&unrelated, b"unrelated user file").unwrap();
+            std::fs::set_permissions(&unrelated, std::fs::Permissions::from_mode(0o400)).unwrap();
+            let ambiguous = b
+                .scratch
+                .path(&format!(".tauminus-move-v2-{}", "f".repeat(32)));
+            let incomplete = std::fs::read(&marker).unwrap()[..20].to_vec();
+            std::fs::write(&ambiguous, &incomplete).unwrap();
+            std::fs::set_permissions(&ambiguous, std::fs::Permissions::from_mode(0o400)).unwrap();
+            let uncertain_receipt = receipt.with_file_name(ambiguous.file_name().unwrap());
+            std::fs::copy(&receipt, &uncertain_receipt).unwrap();
+
+            let (_connection, sftp) = b.again().await;
+            replace_now(sftp.as_ref(), &replace).await.unwrap();
+            assert!(
+                !marker.exists(),
+                "mask {mask:04o}: one Replace retires the complete owned marker"
+            );
+            assert!(
+                !receipt.exists(),
+                "mask {mask:04o}: its receipt is retired too"
+            );
+            assert_eq!(std::fs::read(&ambiguous).unwrap(), incomplete);
+            assert!(
+                uncertain_receipt.exists(),
+                "an incomplete read-only marker remains uncertain"
+            );
+            assert_eq!(std::fs::read(unrelated).unwrap(), b"unrelated user file");
+        }
+    }
+
+    async fn helper_stderr_is_separate(action: &str, newline: bool) {
+        let Some(guarded) = Guarded::new().await else {
+            return;
+        };
+        let b = &guarded.host;
+        let replace = replace_job(b);
+        guarded.emit_stderr(action, newline);
+        if action == "probe-file" {
+            assert!(
+                probe(b.sftp.as_ref(), &replace).await,
+                "helper stderr is not part of its readiness line (newline: {newline})"
+            );
+        }
+        replace_now(b.sftp.as_ref(), &replace)
+            .await
+            .expect("stderr must not corrupt the publication protocol");
+        assert_eq!(std::fs::read(&replace.remote).unwrap(), b"replacement");
+        assert_eq!(aside_files(&b.scratch.0).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn review_a_probe_ignores_stderr_without_a_newline() {
+        helper_stderr_is_separate("probe-file", false).await;
+    }
+
+    #[tokio::test]
+    async fn review_a_probe_ignores_stderr_with_a_newline() {
+        helper_stderr_is_separate("probe-file", true).await;
+    }
+
+    #[tokio::test]
+    async fn review_publication_ignores_stderr_without_a_newline() {
+        helper_stderr_is_separate("publish-file", false).await;
+    }
+
+    #[tokio::test]
+    async fn review_publication_ignores_stderr_with_a_newline() {
+        helper_stderr_is_separate("publish-file", true).await;
+    }
+
+    async fn restore_failure_names_both_paths(collision: bool) {
+        let Some(guarded) = Guarded::new().await else {
+            return;
+        };
+        let b = &guarded.host;
+        let replace = replace_job(b);
+        let sshd = b.sshd.pid();
+        let hook = tauminus_ssh::testing::after_file_moved(&replace.remote, move || {
+            kill_sessions_of(sshd);
+        });
+        assert!(replace_now(b.sftp.as_ref(), &replace).await.is_err());
+        drop(hook);
+        let aside = aside_files(&b.scratch.0).pop().unwrap();
+        assert_eq!(left_in(&replace.state, ".swap").len(), 1);
+        if collision {
+            guarded.occupy_before("restore-file", &replace.remote);
+        } else {
+            guarded.turn_away("refuse", "restore-file");
+        }
+        let (_connection, sftp) = b.again().await;
+        let error = replace_now(sftp.as_ref(), &replace).await.unwrap_err();
+        assert!(
+            matches!(&error, SftpError::Server(_)),
+            "a failed restore is not an ordinary Replace conflict: {error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains(&replace.remote) && message.contains(&*aside.to_string_lossy()),
+            "both recovery paths must be named: {message}"
+        );
+        assert_eq!(std::fs::read(&aside).unwrap(), b"original");
+        assert_eq!(left_in(&replace.state, ".swap").len(), 1);
+        if collision {
+            assert_eq!(
+                std::fs::read(&replace.remote).unwrap(),
+                b"occupied during restore"
+            );
+        } else {
+            assert!(!Path::new(&replace.remote).exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn review_a_restore_collision_names_both_paths_and_keeps_the_journal() {
+        restore_failure_names_both_paths(true).await;
+    }
+
+    #[tokio::test]
+    async fn review_a_refused_restore_names_both_paths_and_keeps_the_journal() {
+        restore_failure_names_both_paths(false).await;
+    }
+
+    fn deny_marker_while_cancelling(
+        b: &Setup,
+        cancel: watch::Sender<()>,
+    ) -> (
+        tauminus_ssh::testing::HookGuard,
+        tauminus_ssh::testing::HookGuard,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let folder = b.scratch.0.clone();
+        let hit = Arc::clone(&reached);
+        let before = tauminus_ssh::testing::before_file_marker_open(&folder.to_string_lossy(), {
+            let folder = folder.clone();
+            move || {
+                hit.store(true, Ordering::SeqCst);
+                std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+                let _ = cancel.send(());
+            }
+        });
+        let after = tauminus_ssh::testing::after_file_marker_open(&folder.to_string_lossy(), {
+            let folder = folder.clone();
+            move || {
+                std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        });
+        (before, after, reached)
+    }
+
+    #[tokio::test]
+    async fn review_cancelling_an_upload_when_marker_open_is_denied_keeps_discard_effective() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Some(b) = setup_with("internal-sftp -P hardlink").await else {
+            return;
+        };
+        let mut upload = upload(&b, "incoming", "free");
+        upload.overwrite = false;
+        upload.destination_login = Some("test-login".into());
+        std::fs::write(&upload.local, b"complete staged upload").unwrap();
+        let (stop, cancelled) = watch::channel(());
+        let (before, after, reached) = deny_marker_while_cancelling(&b, stop);
+        let result = b
+            .sftp
+            .upload_interactive(&upload, progress().0, cancelled, None)
+            .await;
+        drop((before, after));
+        std::fs::set_permissions(&b.scratch.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            reached.load(Ordering::SeqCst),
+            "cancellation happened at the marker OPEN"
+        );
+        assert!(matches!(result, Err(SftpError::Cancelled)), "{result:?}");
+        b.sftp
+            .discard(&TransferJob::Upload(upload.clone()))
+            .await
+            .unwrap();
+        assert_eq!(
+            part_files(&b.scratch.0),
+            0,
+            "Discard must not report success while the completed stage is orphaned"
+        );
+        assert_eq!(
+            left_in(&upload.state, ".part"),
+            Vec::<std::path::PathBuf>::new()
+        );
+        assert!(!Path::new(&upload.remote).exists());
+    }
+
+    #[tokio::test]
+    async fn review_cancelling_a_host_copy_when_marker_open_is_denied_keeps_discard_effective() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tauminus_app::ports::CopyMeta;
+        let (Some(a), Some(b)) = (setup().await, setup_with("internal-sftp -P hardlink").await)
+        else {
+            return;
+        };
+        std::fs::write(a.scratch.path("source"), b"complete staged copy").unwrap();
+        let mut copy_job = job(&a, &b, "source", "free");
+        copy_job.overwrite = false;
+        let reader = a.sftp.open_read(&a.remote("source")).await.unwrap();
+        let entry = reader.entry().clone();
+        let writer = b
+            .sftp
+            .open_write_interactive(&copy_job, &entry, None)
+            .await
+            .unwrap();
+        let data = std::fs::read(a.scratch.path("source")).unwrap();
+        writer.feed(0, &data);
+        writer.write(0, data).await.unwrap();
+        writer.acked(entry.size);
+        let (stop, cancelled) = watch::channel(());
+        let (before, after, reached) = deny_marker_while_cancelling(&b, stop);
+        let result = writer
+            .finish_until(
+                CopyMeta {
+                    mode: entry.mode,
+                    modified: entry.modified,
+                },
+                Some(cancelled),
+            )
+            .await;
+        drop((before, after));
+        std::fs::set_permissions(&b.scratch.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        reader.close().await;
+        assert!(reached.load(Ordering::SeqCst));
+        assert!(matches!(result, Err(SftpError::Cancelled)), "{result:?}");
+        b.sftp
+            .discard(&TransferJob::Copy(copy_job.clone()))
+            .await
+            .unwrap();
+        assert_eq!(
+            part_files(&b.scratch.0),
+            0,
+            "Discard must still own the completed copy stage"
+        );
+        assert_eq!(
+            left_in(&copy_job.state, ".part"),
+            Vec::<std::path::PathBuf>::new()
+        );
+        assert!(!Path::new(&copy_job.to).exists());
+    }
+
+    #[tokio::test]
+    async fn review_upload_retries_after_capability_disconnects_leave_no_extra_stages() {
+        let Some(b) = setup_with("internal-sftp -P hardlink").await else {
+            return;
+        };
+        let mut upload = upload(&b, "incoming", "free");
+        upload.overwrite = false;
+        upload.resume = true;
+        upload.destination_login = Some("test-login".into());
+        std::fs::write(&upload.local, b"resumable completed upload").unwrap();
+        for _ in 0..2 {
+            let (_connection, sftp) = b.again().await;
+            let sshd = b.sshd.pid();
+            let hook =
+                tauminus_ssh::testing::before_file_move_capability(&upload.remote, move || {
+                    kill_sessions_of(sshd);
+                });
+            let result = sftp
+                .upload_interactive(&upload, progress().0, never(), None)
+                .await;
+            drop(hook);
+            assert_eq!(move_markers(&b.scratch.0), Vec::<std::path::PathBuf>::new());
+            assert_eq!(
+                move_receipts(&upload.state),
+                Vec::<std::path::PathBuf>::new()
+            );
+            assert!(
+                matches!(result, Err(SftpError::Closed)),
+                "a confirmed disconnect before dispatch is not an uncertain publication: {result:?}"
+            );
+        }
+        let (_connection, sftp) = b.again().await;
+        sftp.upload_interactive(&upload, progress().0, never(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(&upload.remote).unwrap(),
+            b"resumable completed upload"
+        );
+        assert_eq!(part_files(&b.scratch.0), 0);
+        assert_eq!(
+            left_in(&upload.state, ".part"),
+            Vec::<std::path::PathBuf>::new()
+        );
+    }
+
+    async fn finish_review_copy(
+        a: &Setup,
+        to: &dyn SftpPort,
+        copy_job: &HostCopy,
+    ) -> Result<(), SftpError> {
+        use tauminus_app::ports::CopyMeta;
+        let reader = a.sftp.open_read(&a.remote("source")).await.unwrap();
+        let entry = reader.entry().clone();
+        let writer = to.open_write_interactive(copy_job, &entry, None).await?;
+        let at = writer.offset();
+        if at < entry.size {
+            let data = reader
+                .read(at, u32::try_from(entry.size - at).unwrap())
+                .await
+                .unwrap();
+            writer.feed(at, &data);
+            writer.write(at, data).await.unwrap();
+        }
+        writer.acked(entry.size);
+        let result = writer
+            .finish(CopyMeta {
+                mode: entry.mode,
+                modified: entry.modified,
+            })
+            .await;
+        reader.close().await;
+        result
+    }
+
+    #[tokio::test]
+    async fn review_host_copy_retries_after_capability_disconnects_leave_no_extra_stages() {
+        let (Some(a), Some(b)) = (setup().await, setup_with("internal-sftp -P hardlink").await)
+        else {
+            return;
+        };
+        std::fs::write(a.scratch.path("source"), b"resumable completed host copy").unwrap();
+        let mut copy_job = job(&a, &b, "source", "free");
+        copy_job.overwrite = false;
+        copy_job.resume = true;
+        for _ in 0..2 {
+            let (_connection, sftp) = b.again().await;
+            let sshd = b.sshd.pid();
+            let hook =
+                tauminus_ssh::testing::before_file_move_capability(&copy_job.to, move || {
+                    kill_sessions_of(sshd);
+                });
+            let result = finish_review_copy(&a, sftp.as_ref(), &copy_job).await;
+            drop(hook);
+            assert_eq!(move_markers(&b.scratch.0), Vec::<std::path::PathBuf>::new());
+            assert_eq!(
+                move_receipts(&copy_job.state),
+                Vec::<std::path::PathBuf>::new()
+            );
+            assert!(matches!(result, Err(SftpError::Closed)), "{result:?}");
+        }
+        let (_connection, sftp) = b.again().await;
+        finish_review_copy(&a, sftp.as_ref(), &copy_job)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(&copy_job.to).unwrap(),
+            b"resumable completed host copy"
+        );
+        assert_eq!(part_files(&b.scratch.0), 0);
+        assert_eq!(
+            left_in(&copy_job.state, ".part"),
+            Vec::<std::path::PathBuf>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn review_failed_receipt_setup_never_opens_a_marker_or_leaves_cleanup_work() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Some(guarded) = Guarded::new().await else {
+            return;
+        };
+        let b = &guarded.host;
+        let replace = replace_job(b);
+        let receipts = replace.state.join("sftp-move-requests");
+        std::fs::create_dir_all(&receipts).unwrap();
+        std::fs::set_permissions(&receipts, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let opened = Arc::new(AtomicU64::new(0));
+        let hook =
+            tauminus_ssh::testing::before_file_marker_open(&b.scratch.0.to_string_lossy(), {
+                let opened = Arc::clone(&opened);
+                move || {
+                    opened.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        let first = probe(b.sftp.as_ref(), &replace).await;
+        let second = probe(b.sftp.as_ref(), &replace).await;
+        drop(hook);
+        std::fs::set_permissions(&receipts, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            !first && !second,
+            "both setup attempts must fail until directory sync works"
+        );
+        assert_eq!(
+            opened.load(Ordering::SeqCst),
+            0,
+            "neither failed setup may issue marker OPEN"
+        );
+        assert_eq!(
+            move_receipts(&replace.state),
+            Vec::<std::path::PathBuf>::new()
+        );
+        guarded.turn_away("refuse", "clean-file-markers");
+        let (_connection, sftp) = b.again().await;
+        replace_now(sftp.as_ref(), &replace).await.unwrap();
+        assert_eq!(
+            guarded.allow(),
+            0,
+            "no failed-setup receipt requires remote cleanup"
+        );
+        assert_eq!(std::fs::read(&replace.remote).unwrap(), b"replacement");
     }
 
     #[tokio::test]

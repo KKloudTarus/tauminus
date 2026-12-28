@@ -305,10 +305,13 @@ def clear_abandoned_moves(parent, requests, current=None):
             raise
         try:
             info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1:
+            mode = stat.S_IMODE(info.st_mode)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or mode not in (0o600, 0o400) or info.st_nlink != 1:
                 continue
             expected = MOVE_MAGIC + nonce if version2 else nonce
             content = os.read(fd, len(expected) + 1)
+            if mode == 0o400 and (not version2 or content != expected):
+                continue
             try:
                 named = os.stat(name, dir_fd=parent, follow_symlinks=False)
                 if expected.startswith(content) and identity(named) == identity(info):

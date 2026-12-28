@@ -261,6 +261,9 @@ pub(in crate::sftp) async fn open_write(
     // A swap an earlier try left half done is settled before the target is
     // looked at: its path may be empty only because the file is aside.
     reconcile_swap(&sftp, job, interactive).await?;
+    let record = job.state.join(copy_record_name(&job.to_host, &job.to));
+    super::publication::check_pending(&sftp, &record, &job.to).await?;
+    super::discard_stage_directory(&sftp, &record, &job.to).await?;
     // `lstat`: a link at the target is replaced by the file, never written
     // through. Only a confirmed absence is an absent target.
     let existing = target_state(
@@ -279,7 +282,6 @@ pub(in crate::sftp) async fn open_write(
         size: source.size,
         modified: source.modified.unwrap_or(0),
     };
-    let record = job.state.join(copy_record_name(&job.to_host, &job.to));
     let part_record = with_suffix(&record, ".part");
     let recorded = read_record(&record)
         .await
@@ -1474,7 +1476,7 @@ fn swap_record(job: &HostCopy) -> PathBuf {
 
 fn restore_error(error: SftpError, aside: &str, target: &str) -> SftpError {
     match error {
-        SftpError::Closed => SftpError::Closed,
+        error @ (SftpError::Closed | SftpError::PublicationIncomplete(_)) => error,
         other => SftpError::Server(format!(
             "{other}. Restore from {aside} to {target} was not confirmed. Check both paths before retrying."
         )),
@@ -1551,7 +1553,8 @@ pub(super) async fn reconcile_swap(
                         proof,
                         &tauminus_app::ports::SftpMoveMarkers::for_copy(job),
                     )
-                    .await?;
+                    .await
+                    .map_err(|error| restore_error(error, &swap.aside, &swap.target))?;
                     done().await;
                     return Ok(());
                 }
@@ -1832,6 +1835,14 @@ mod tests {
             denied.contains("/saved")
                 && denied.contains("/target")
                 && denied.contains("not confirmed")
+        );
+        let detailed = restore_error(
+            SftpError::PublicationIncomplete("the original identity changed".into()),
+            "/saved",
+            "/target",
+        );
+        assert!(
+            matches!(detailed, SftpError::PublicationIncomplete(ref why) if why == "the original identity changed")
         );
     }
 

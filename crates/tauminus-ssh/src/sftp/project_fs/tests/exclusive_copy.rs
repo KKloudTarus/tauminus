@@ -9,7 +9,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
-const STAGE: &str = "/project/original";
+const STAGE: &str = "/project/exclusive-copy-final.tauminus-part-0123456789abcdef";
 pub(super) const TARGET: &str = "/project/exclusive-copy-final";
 
 async fn frame(input: &mut (impl AsyncRead + Unpin)) -> std::io::Result<Vec<u8>> {
@@ -111,6 +111,9 @@ async fn sample(
         .map(|i| (i ^ (i >> 9) ^ (i >> 17)).to_le_bytes()[0])
         .collect();
     peer.original().data.clone_from(&bytes);
+    let staged = peer.files.remove("/project/original").unwrap();
+    let uid = staged.attrs.uid.unwrap();
+    peer.files.insert(STAGE.into(), staged);
     let reads = peer.reads.clone();
     let writes = peer.writes.clone();
     let copies = peer.copy_calls.clone();
@@ -131,8 +134,16 @@ async fn sample(
         rand::random::<u64>()
     ));
     std::fs::create_dir(&scratch).unwrap();
-    let receipt = scratch.join("receipt");
-    std::fs::write(&receipt, []).unwrap();
+    let receipt = scratch.join("receipt.part");
+    std::fs::write(
+        &receipt,
+        format!(
+            "{}\n{}\n{uid}\n",
+            data_encoding::HEXLOWER.encode(STAGE.as_bytes()),
+            bytes.len()
+        ),
+    )
+    .unwrap();
     let probe = Instant::now();
     session.raw.lstat(STAGE).await.unwrap();
     let measured_rtt = probe.elapsed();
@@ -161,8 +172,9 @@ async fn sample(
         elapsed,
     };
     assert!(!receipt.exists());
-    std::fs::remove_dir(scratch).unwrap();
     if cancel || partial {
+        let immutable = scratch.join("receipt.publishing/0123456789abcdef");
+        assert!(immutable.is_file());
         assert!(
             matches!(result, Err(SftpError::PublicationIncomplete(ref note))
             if note.contains(STAGE) && note.contains(TARGET)),
@@ -177,6 +189,7 @@ async fn sample(
         assert_eq!(contents(&session, TARGET).await, bytes);
         assert!(session.raw.lstat(STAGE).await.is_err());
     }
+    std::fs::remove_dir_all(scratch).unwrap();
     counts
 }
 

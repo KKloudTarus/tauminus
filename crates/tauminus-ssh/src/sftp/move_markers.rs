@@ -17,6 +17,7 @@ use tauminus_app::ports::{SftpError, SftpMoveMarkers};
 #[derive(Debug)]
 pub(super) struct Store {
     directory: PathBuf,
+    state: PathBuf,
     scope: [String; 3],
 }
 
@@ -46,6 +47,7 @@ impl Store {
                 .state
                 .join("sftp-move-requests")
                 .join(format!("{name}.move-requests")),
+            state: context.state.clone(),
             scope: [context.host.clone(), context.login.clone(), parent.into()],
         }
     }
@@ -54,6 +56,7 @@ impl Store {
     /// marker. A crash during receipt creation therefore owns no remote file.
     pub(super) async fn remember(&self, marker: &str, nonce: &str) -> Result<Receipt, SftpError> {
         let directory = self.directory.clone();
+        let state = self.state.clone();
         let scope = self.scope.clone();
         let request = [marker.to_owned(), nonce.to_owned()];
         tokio::task::spawn_blocking(move || {
@@ -65,10 +68,11 @@ impl Store {
                 return Err(std::io::Error::other("invalid marker ownership"));
             }
             let directory = std::path::absolute(directory)?;
-            // Existing directories are the state storage's durable boundary.
-            // Sync new entries through their containing existing directory,
-            // without reopening unchanged ancestors above it for reading.
-            let boundary = directory
+            // A scope or marker root left by failed setup is not a durable
+            // boundary. Recheck through the caller's state storage, while
+            // leaving unchanged ancestors above that boundary unopened.
+            let state = std::path::absolute(state)?;
+            let boundary = state
                 .ancestors()
                 .find(|path| path.is_dir())
                 .ok_or(std::io::ErrorKind::NotFound)?
@@ -80,21 +84,35 @@ impl Store {
             #[cfg(unix)]
             std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
             let mut file = options.open(&path)?;
-            file.lock()?;
-            let mut text = String::from("tauminus-move-request 1\n");
-            for field in &scope {
-                text.push_str(&HEXLOWER.encode(field.as_bytes()));
+            let setup = (|| {
+                file.lock()?;
+                let mut text = String::from("tauminus-move-request 1\n");
+                for field in &scope {
+                    text.push_str(&HEXLOWER.encode(field.as_bytes()));
+                    text.push('\n');
+                }
+                text.push_str(&request[1]);
                 text.push('\n');
+                file.write_all(text.as_bytes())?;
+                file.sync_all()?;
+                sync_receipt_directories(
+                    &directory,
+                    &boundary,
+                    tauminus_pty::transfer_recovery::sync_directory,
+                )
+            })();
+            if let Err(error) = setup {
+                // No OPEN is issued until this method returns a receipt.
+                // Retain the lease while removing our failed local setup.
+                let removed = std::fs::remove_file(&path);
+                drop(file);
+                if let Err(remove) = removed
+                    && remove.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(remove);
+                }
+                return Err(error);
             }
-            text.push_str(&request[1]);
-            text.push('\n');
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
-            sync_receipt_directories(
-                &directory,
-                &boundary,
-                tauminus_pty::transfer_recovery::sync_directory,
-            )?;
             Ok(Receipt {
                 path,
                 _lease: file,
@@ -251,6 +269,63 @@ impl Receipt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    async fn failed_directory_setup() -> (bool, bool, bool, bool) {
+        use rand::RngExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let context = SftpMoveMarkers {
+            state: std::env::temp_dir().join(format!(
+                "tauminus-failed-marker-setup-{:032x}",
+                rand::rng().random::<u128>()
+            )),
+            host: "host".into(),
+            login: "login".into(),
+        };
+        let root = context.state.join("sftp-move-requests");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let store = Store::new(&context, "/folder");
+        let first = ".tauminus-move-v2-11111111111111111111111111111111";
+        let second = ".tauminus-move-v2-22222222222222222222222222222222";
+        let a = store
+            .remember(first, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .await;
+        let b = store
+            .remember(second, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+            .await;
+        let failed = (a.is_err(), b.is_err());
+        drop((a, b));
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let left = (
+            store.directory.join(first).exists(),
+            store.directory.join(second).exists(),
+        );
+        std::fs::remove_dir_all(&context.state).unwrap();
+        (failed.0, failed.1, left.0, left.1)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_directory_sync_leaves_no_receipt_before_remote_open() {
+        let (first_failed, _, first_left, _) = failed_directory_setup().await;
+        assert!(first_failed, "the receipt directory could not be flushed");
+        assert!(
+            !first_left,
+            "setup failed before any remote OPEN, so there is no marker to own"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_directory_setup_is_not_trusted_on_the_next_request() {
+        let (first_failed, second_failed, _, _) = failed_directory_setup().await;
+        assert!(first_failed);
+        assert!(
+            second_failed,
+            "an existing directory from failed setup is not a durable boundary"
+        );
+    }
 
     #[cfg(unix)]
     #[tokio::test]

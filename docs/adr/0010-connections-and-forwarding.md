@@ -230,26 +230,39 @@ failure. Every probe, capture, publication and restore saves its own immutable
 marker receipt locally once the helper asks for the marker, and before creating
 even a partial remote nonce. A command the server refuses leaves no receipt. Each
 request holds only its own receipt lock, including during background marker
-cleanup after cancellation. The receipt and newly created containing directory entries are synced through
-the pre-existing state storage boundary before the remote marker can be created.
+cleanup after cancellation. The receipt and newly created containing directory
+entries are synced through the pre-existing state storage boundary before the
+remote marker can be created.
 Unchanged ancestors above that boundary need no read/list permission.
 Directory-entry fsync is provided by the shared recovery helper on Unix. That
 helper is a no-op on Windows; power-loss durability of newly created directory
-entries entries has not been verified there. Before it compares the original or writes the
-swap journal, the next Replace in that folder clears every recorded abandoned
+entries has not been verified there. Before it compares the original or writes
+the swap journal, the next Replace in that folder clears every recorded abandoned
 marker, eight inactive receipts per command, each time through a freshly verified
-SFTP namespace. or writes the swap journal, the next Replace in that folder clears every
-recorded abandoned marker, eight inactive receipts per command, each time through
-a freshly verified SFTP namespace. It skips live requests without waiting. Missing
+SFTP namespace. It skips live requests without waiting. Missing
 markers retain their receipts in case a cancelled SFTP OPEN finishes later, so
 the number of commands, local enumeration time and disk usage grow with the
 retained receipts. A refused cleanup stops the Replace with the original in place
 and no journal. Probes and unrelated files are never cleanup authority.
 
-On an SSH host the original is never deleted. It stays beside the new file under
-that name, and the finished transfer names it, so every Replace leaves one more
-file for the user to delete. Where that name would be longer than 255 bytes the
-file is called `.tauminus-old-<tag>` only, which a listing without hidden files
+A failed local setup removes its receipt before any marker OPEN. Later attempts
+sync through the transfer's state storage again rather than treating a scope
+left by the failed setup as a durable boundary. A complete v2 nonce with matching
+ownership is also eligible at mode `0400`, since a server creation mask can
+remove the requested write bit. A partial read-only nonce is not eligible.
+
+Before a completed free-name stage can be published, its writable resume record
+becomes an immutable publication receipt. Confirmed failures before publication
+queue that receipt for cleanup; cancellation removes the stage, and a confirmed
+disconnect remains a disconnect so reconnection can clean it before a fresh
+attempt. If publication is uncertain, the stage remains non-writable and both
+names are reported. A retry cannot resume writes through a staging name that
+may already alias the public file.
+
+On an SSH host the original is never deleted. It stays beside the new file as
+`<name>.tauminus-old-<tag>`, and the finished transfer names it, so every Replace
+leaves one more file for the user to delete. Where that name would be longer than
+255 bytes the file is called `.tauminus-old-<tag>` only, which a listing without hidden files
 does not show. SFTP deletes by name only: after the digest, a program
 that had the file open can still write to it, and another file can be saved under
 its name. We tried a read lease on Linux, which tells whether someone may write to
