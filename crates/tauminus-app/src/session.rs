@@ -2090,6 +2090,11 @@ impl Pump {
                 // takes the records' place.
                 self.flush();
                 self.redrawn();
+                // A report cut off where output was lost is never finished;
+                // with all of it here a split one still joins.
+                if !same {
+                    self.control.status.output_resumed();
+                }
                 // A registering agent either finds the changes pending or
                 // is in this snapshot. Call the taps outside both locks.
                 let (taps, notified) = {
