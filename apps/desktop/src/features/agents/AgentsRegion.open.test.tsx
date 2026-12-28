@@ -1618,7 +1618,11 @@ async function restoredAttaching(
       attach: async (id, events, kind) => {
         await answered;
         const attached = await backend.client.attach!(id, events, kind);
-        if (ends) events.onExit(0);
+        if (ends) {
+          events.onExit(0);
+          // The reply comes well after the end.
+          await settle();
+        }
         return { ...attached, agentHost: null, ...(ends === "gone" ? {} : { agentKey: key }) };
       },
     },
@@ -2467,12 +2471,12 @@ async function listedAtLast(app: Workbench, listAgents: () => void, fails: boole
   await settle();
 }
 
-/** Agents with and without a pane, listed by the first list or by Retry after it failed. */
+/** Agents with and without a pane. One with a pane needs no list that works. */
 const WAITING = [
   ["no pane", "the first list", false],
   ["a pane", "the first list", false],
   ["no pane", "Retry", true],
-  ["a pane", "Retry", true],
+  ["a pane", "no list", true],
 ] as const;
 
 describe("a notice that arrives before the first list of agents", () => {
@@ -3409,7 +3413,7 @@ describe("a notice clicked behind the navigation", () => {
     ["no pane", "with the first list", true, false],
     ["a pane", "with the first list", true, false],
     ["no pane", "with Retry", true, true],
-    ["a pane", "with Retry", true, true],
+    ["a pane", "though the first list fails", true, true],
   ] as const)(
     "puts the sidebar sheet away for an agent with %s, %s",
     async (where, _when, waits, fails) => {
@@ -3476,6 +3480,37 @@ describe("a notice clicked behind the navigation", () => {
   });
 });
 
+describe("a notice clicked on the phone", () => {
+  it("leaves New tab open, gone to since", async () => {
+    const { app, listAgents, click } = await narrow(390, true);
+    click("a pane");
+    await page.getByRole("button", { name: "New tab", exact: true }).click();
+    await waitFor(() => expect(app.agentActivity.phoneTerminalVisible).toBe(false));
+    await listedAtLast(app, listAgents, false);
+    expect(app.agentActivity.phoneTerminalVisible).toBe(false);
+  });
+
+  it("leaves Hosts open, shown since for a lost connection", async () => {
+    const { app, listAgents, click } = await narrow(390, true);
+    click("a pane");
+    app.windowLayout.showTree();
+    await waitFor(() => expect(app.agentActivity.phoneTerminalVisible).toBe(false));
+    await listedAtLast(app, listAgents, false);
+    expect(app.agentActivity.phoneTerminalVisible).toBe(false);
+    expect(app.getState().navSheet).toBe(true);
+  });
+
+  it("opens its agent for a person who is back in Terminal", async () => {
+    const { app, listAgents, click, takesKeys } = await narrow(390, true);
+    click("no pane");
+    await view("Hosts").click();
+    await view("Terminal").click();
+    await waitFor(() => expect(app.agentActivity.phoneTerminalVisible).toBe(true));
+    await listedAtLast(app, listAgents, false);
+    await takesKeys("no pane");
+  });
+});
+
 /** Of the first list, which comes once the person did something else. */
 async function dropped(
   { app, listAgents, backend }: Awaited<ReturnType<typeof beforeFirstList>>,
@@ -3487,6 +3522,18 @@ async function dropped(
 }
 
 describe("a notice that waits", () => {
+  it("opens the pane its agent is in, though the list fails", async () => {
+    const { app, listAgents, review, work, lifecycle } = await beforeFirstList({ fails: true });
+    lifecycle.openAgentNotice(review.key);
+    await settle();
+    expect(app.workspace.activeTab?.id).toBe(work.tabId);
+    listAgents();
+    await waitFor(() => expect(app.workspace.activeTab?.focused).toBe(review.pane));
+    await focusIn(review.pane);
+    expect(app.agentSessions!.getSnapshot().error).toBeDefined();
+    expect(app.getState().notificationTarget).toBeUndefined();
+  });
+
   it("gives way to Start opened since", async () => {
     const made = await beforeFirstList();
     const { app, key, lifecycle, work } = made;
@@ -3507,29 +3554,35 @@ describe("a notice that waits", () => {
     expect(app.getState().pickedProject).toBe(added.id);
   });
 
-  it("gives way to Restore session while that still loads", async () => {
-    const made = await beforeFirstList();
-    const { app, backend, key, lifecycle } = made;
-    const last = fakeWorkspace();
-    const tab = { title: "", hostId: null, projectId: "home", folder: null };
-    const tree = { kind: "pane", launch: { kind: "local" } } as const;
-    await last.save({ tabs: [{ ...tab, id: "a", kind: "terminal", tree }], activeTab: "a" });
-    last.relaunch();
-    const live = backend.live.splice(0);
-    await app.savedWorkspaces.restoreWorkspace(last, false);
-    backend.live.push(...live);
-    const shown = app.workspace.activeTab?.id;
-    lifecycle.openAgentNotice(key);
-    const release = backend.hold();
-    const restoring = app.savedWorkspaces.restoreSession();
-    await dropped(made, shown);
-    release();
-    await restoring;
-    await settle();
-    expect(backend.attached).toEqual([]);
-    expect(app.workspace.activeTab?.id).not.toBe(shown);
-    expect(app.workspace.activeTab?.kind).toBe("terminal");
-  });
+  it.each(["before", "while"] as const)(
+    "gives way to Restore session, clicked %s it loads",
+    async (when) => {
+      const made = await beforeFirstList();
+      const { app, backend, key, lifecycle } = made;
+      const last = fakeWorkspace();
+      const tab = { title: "", hostId: null, projectId: "home", folder: null };
+      const tree = { kind: "pane", launch: { kind: "local" } } as const;
+      await last.save({ tabs: [{ ...tab, id: "a", kind: "terminal", tree }], activeTab: "a" });
+      last.relaunch();
+      const live = backend.live.splice(0);
+      await app.savedWorkspaces.restoreWorkspace(last, false);
+      backend.live.push(...live);
+      const shown = app.workspace.activeTab?.id;
+      const release = backend.hold();
+      if (when === "before") lifecycle.openAgentNotice(key);
+      const restoring = app.savedWorkspaces.restoreSession();
+      if (when === "before") await dropped(made, shown);
+      else lifecycle.openAgentNotice(key);
+      release();
+      await restoring;
+      const restored = app.workspace.activeTab?.id;
+      if (when === "while") await dropped(made, restored);
+      await settle();
+      expect(backend.attached).toEqual([]);
+      expect(app.workspace.activeTab?.id).not.toBe(shown);
+      expect(app.workspace.activeTab?.kind).toBe("terminal");
+    },
+  );
 
   it("leaves a screen opened from the phone's More since", async () => {
     const { app, listAgents, click } = await narrow(390, true);
@@ -3643,6 +3696,37 @@ describe("a dialog opened while an agent is looked for", () => {
     expect(backend.attached).toEqual(["session-1"]);
     expect(backend.written).toEqual([]);
   });
+
+  it.each(["no pane", "a pane"] as const)(
+    "keeps the keyboard when it opens as a notice shows the phone's terminal, for an agent with %s",
+    async (where) => {
+      const { app, backend, click } = await narrow(390, false);
+      await view("Agents").click();
+      await waitFor(() => expect(app.agentActivity.phoneTerminalVisible).toBe(false));
+      const dialog = document.createElement("div");
+      dialog.setAttribute("role", "dialog");
+      const button = dialog.appendChild(document.createElement("button"));
+      // Runs once the terminal is shown, and before the next frame.
+      const shown = new MutationObserver(() => {
+        if (view("Terminal").element().getAttribute("aria-current") !== "page") return;
+        shown.disconnect();
+        document.body.append(dialog);
+        button.focus();
+      });
+      onTestFinished(() => {
+        shown.disconnect();
+        dialog.remove();
+      });
+      shown.observe(document.body, { attributes: true, childList: true, subtree: true });
+      click(where);
+      await waitFor(() => expect(dialog.isConnected).toBe(true));
+      await waitFor(() => expect(app.agentActivity.phoneTerminalVisible).toBe(true));
+      await settle();
+      await settle();
+      expect(dialog.contains(document.activeElement)).toBe(true);
+      expect(backend.attached).toEqual(where === "no pane" ? ["session-1"] : []);
+    },
+  );
 
   it("keeps the keyboard when it opens once the tab is shown, before the next frame", async () => {
     const { app, backend } = await paneless();

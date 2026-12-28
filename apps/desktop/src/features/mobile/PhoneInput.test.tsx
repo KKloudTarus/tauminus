@@ -7,6 +7,7 @@ import { render } from "vitest-browser-react";
 import { cdp, page, userEvent } from "vitest/browser";
 import { Root } from "@/app/Root.tsx";
 import { Workbench } from "@/app/workbench.ts";
+import { SIZE_APART_MS } from "@/features/terminal/input-queue.ts";
 import { HOME_TERMINAL } from "@/features/workspace/workspace.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
 import { FakeAgents } from "@/ipc/fake-agents.ts";
@@ -82,6 +83,8 @@ async function phone(beforeAnswer?: () => Promise<void>, prod = false) {
   const view = await render(<Root shell={shell} />);
   const command = view.getByRole("textbox", { name: "Command" });
   await expect.element(command).toBeEnabled();
+  // Input right after a size waits, and then goes out in one write.
+  await new Promise((resolve) => setTimeout(resolve, SIZE_APART_MS * 3));
   const terminal = shell.workspace.terminal(shell.workspace.activeTab!.focused)!;
   return {
     view,
@@ -987,11 +990,12 @@ it("sends a command on a production host and masked input as keys without a dial
   await expect.element(password).toHaveAttribute("type", "password");
   const passwordBounds = password.element().getBoundingClientRect();
   expect(Math.min(passwordBounds.width, passwordBounds.height)).toBeGreaterThanOrEqual(44);
-  expect(received).toEqual(["sudo demo", "\r"]);
+  // In one write when the terminal just told its size.
+  await expect.poll(() => received.join("")).toBe("sudo demo\r");
   await expect.element(view.getByRole("button", { name: "Expand input" })).toBeDisabled();
   await password.fill("fixture");
   await view.getByRole("button", { name: "Send", exact: true }).click();
-  await expect.poll(() => received).toEqual(["sudo demo", "\r", "fixture", "\r"]);
+  await expect.poll(() => received.join("")).toBe("sudo demo\rfixture\r");
   await expect.element(command).toHaveValue("");
   await expect.element(view.getByRole("dialog")).not.toBeInTheDocument();
 });

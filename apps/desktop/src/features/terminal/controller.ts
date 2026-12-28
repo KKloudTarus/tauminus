@@ -4722,6 +4722,8 @@ export class TerminalController {
     // While it opens, the open reply sets the status.
     if (this.#status.kind === "running" || this.#status.kind === "away")
       this.#setStatus(this.#runningStatus());
+    // Measured once the notice is gone, as after a checkpoint.
+    if (!away && this.#host) this.#scheduleFit();
   }
 
   /** Keep the screen and close terminal modes and pending work from the old stream. */
@@ -5082,6 +5084,8 @@ export class TerminalController {
     // The cells of the renderer that is on its way have another width. A program
     // that is told both sizes draws twice, and some clear what was above.
     if (this.#screenGap || this.#webglLoading) return;
+    // The notice about its host takes some rows until the host is back.
+    if (this.#awaySince !== undefined) return;
     const session = this.#session;
     const { cols, rows } =
       this.#orderedGrid && this.#host
@@ -5096,7 +5100,7 @@ export class TerminalController {
     )
       return;
     this.#sentSize = { cols, rows };
-    session.resize({ cols, rows }).catch(ignoreEndedSession);
+    this.#input.size(() => session.resize({ cols, rows }));
   }
 
   #setStatus(status: TerminalStatus): void {

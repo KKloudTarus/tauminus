@@ -32,6 +32,19 @@ export const MAX_CHUNK_BYTES = 256 * 1024;
 export const MAX_BYTE_CHUNK = 65_536;
 
 /**
+ * How far a new terminal size and input stay apart. A program that finds both
+ * at once may take only the input: it misses the size, and goes on drawing for
+ * the old one.
+ */
+export const SIZE_APART_MS = 20;
+
+/**
+ * How long a size waits for input on its way. A password manager may ask the
+ * person first, and a program may read nothing for a while.
+ */
+export const SIZE_WAIT_MS = 250;
+
+/**
  * Finds the longest UTF-16 prefix of `text` whose UTF-8 encoding fits within
  * `maxBytes`, without splitting a UTF-16 surrogate pair.
  */
@@ -88,7 +101,14 @@ export class InputQueue {
   #pending: InputChunk[] = [];
   #head = 0;
   #inFlight = false;
+  #writing = false;
   #closed = false;
+  #resize: (() => Promise<void>) | undefined;
+  /** A size that goes out beside input that takes long. */
+  #beside: Promise<void> | undefined;
+  /** When the last input went out, and the last size. */
+  #typedAt = -Infinity;
+  #sizedAt = -Infinity;
 
   constructor(sink: InputSink, onError: (error: unknown) => void) {
     this.#sink = sink;
@@ -110,6 +130,29 @@ export class InputQueue {
     }
   }
 
+  /**
+   * Sends a new size with `resize`, ahead of the input that waits and apart from
+   * the input around it, unless that takes long. One that did not go out yet
+   * is replaced.
+   */
+  size(resize: () => Promise<void>): void {
+    if (this.#closed) return;
+    this.#resize = resize;
+    if (!this.#inFlight) void this.#drain();
+  }
+
+  /** Sends the size that waits. */
+  async #tellSize(): Promise<void> {
+    const resize = this.#resize;
+    this.#resize = undefined;
+    try {
+      await resize?.();
+    } catch (error) {
+      this.#onError(error);
+    }
+    this.#sizedAt = performance.now();
+  }
+
   /** Drops queued input; later pushes still go out. */
   clear(): void {
     this.#drop();
@@ -118,6 +161,7 @@ export class InputQueue {
   /** Drops queued input; later pushes are ignored. */
   close(): void {
     this.#closed = true;
+    this.#resize = undefined;
     this.#drop();
   }
 
@@ -130,47 +174,81 @@ export class InputQueue {
     this.#head = 0;
   }
 
+  /** Whether no input waits or is on its way. */
   get idle(): boolean {
-    return !this.#inFlight && this.#head === this.#pending.length;
+    return !this.#writing && this.#head === this.#pending.length;
   }
 
   async #drain(): Promise<void> {
     this.#inFlight = true;
     try {
-      for (let next = this.#takeMerged(); next; next = this.#takeMerged()) {
-        if (next.kind === "automatic") {
-          let sent = false;
-          try {
-            // oxlint-disable-next-line no-await-in-loop -- terminal writes are serialized
-            sent = await next.write();
-          } catch (error) {
-            this.#onError(error);
-          } finally {
-            next.finish(sent);
-          }
-          continue;
-        }
-        if (next.kind === "secret") {
+      while (this.#resize || this.#head < this.#pending.length) {
+        const typed = this.#head < this.#pending.length;
+        // In turn when both wait: a window that is dragged must not stop input.
+        const resize = typed && this.#sizedAt > this.#typedAt ? undefined : this.#resize;
+        const last = resize ? this.#typedAt : this.#sizedAt;
+        const early = last + SIZE_APART_MS - performance.now();
+        if (early > 0) {
+          // oxlint-disable-next-line no-await-in-loop -- one after the other
+          await new Promise((resolve) => setTimeout(resolve, early));
+        } else if (resize) {
+          // oxlint-disable-next-line no-await-in-loop -- one after the other
+          await this.#tellSize();
+        } else {
+          const next = this.#takeMerged();
+          if (!next) break;
+          const late = setInterval(() => {
+            if (this.#resize) this.#beside = this.#tellSize();
+          }, SIZE_WAIT_MS);
+          this.#writing = true;
           try {
             // oxlint-disable-next-line no-await-in-loop -- sequential by design: order matters
-            await this.#sink.fillPassword(next.seen);
-            next.done();
-          } catch (error) {
-            next.done(error);
+            await this.#send(next);
+          } finally {
+            clearInterval(late);
+            this.#writing = false;
+            this.#typedAt = performance.now();
           }
-          continue;
-        }
-        try {
-          // oxlint-disable-next-line no-await-in-loop -- sequential by design: order matters
-          await (next.kind === "text"
-            ? this.#sink.writeText(next.data)
-            : this.#sink.writeBytes(next.data));
-        } catch (error) {
-          this.#onError(error);
+          if (this.#beside) {
+            // The input after it stays apart from that size too.
+            // oxlint-disable-next-line no-await-in-loop -- one after the other
+            await this.#beside;
+            this.#beside = undefined;
+          }
         }
       }
     } finally {
       this.#inFlight = false;
+    }
+  }
+
+  async #send(next: InputChunk): Promise<void> {
+    if (next.kind === "automatic") {
+      let sent = false;
+      try {
+        sent = await next.write();
+      } catch (error) {
+        this.#onError(error);
+      } finally {
+        next.finish(sent);
+      }
+      return;
+    }
+    if (next.kind === "secret") {
+      try {
+        await this.#sink.fillPassword(next.seen);
+        next.done();
+      } catch (error) {
+        next.done(error);
+      }
+      return;
+    }
+    try {
+      await (next.kind === "text"
+        ? this.#sink.writeText(next.data)
+        : this.#sink.writeBytes(next.data));
+    } catch (error) {
+      this.#onError(error);
     }
   }
 

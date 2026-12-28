@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { useLayoutEffect, useState } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { render } from "vitest-browser-react";
 
 import "@/app/styles.css";
@@ -21,6 +21,7 @@ import { isLive } from "../workspace/close-tab.ts";
 import { type AutomaticAdmission, AutomaticInput } from "./auto-input.ts";
 import { DEFAULT_TERMINAL_CONFIG, fixedFeed } from "./config.ts";
 import { TerminalController } from "./controller.ts";
+import { SIZE_APART_MS } from "./input-queue.ts";
 import type { RecordedCommand } from "./recorder.ts";
 import { TerminalView } from "./TerminalView.tsx";
 
@@ -31,6 +32,9 @@ const gone = () => new SessionCommandError({ code: "not_found", message: "no suc
 
 const unlisted = () =>
   new SessionCommandError({ code: "unavailable", message: "It may still run." });
+
+/** Long enough for a size that is measured again and told. */
+const toldAgain = () => new Promise((resolve) => setTimeout(resolve, 200));
 
 const controllers: TerminalController[] = [];
 afterEach(() => {
@@ -1421,6 +1425,93 @@ describe("a terminal that shows a session already running", () => {
       expect(sessions.session.resize).not.toHaveBeenCalled();
     },
   );
+
+  it("keeps the focus it reports apart from the size it tells", async () => {
+    // A program that finds both at once may take the focus and miss the size.
+    const sessions = new LiveSession("\u001b[?1004h$ ");
+    const controller = adopt(sessions, { renderer: "dom" });
+    const at: { size?: number; focus?: number } = {};
+    sessions.session.resize.mockImplementation(async () => {
+      at.size = performance.now();
+      controller.terminal.focus();
+    });
+    sessions.session.write.mockImplementation(async (data) => {
+      if (data.includes("\u001b[I")) at.focus = performance.now();
+    });
+    await render(<TerminalView controller={controller} className="h-[300px] w-[600px]" />);
+    await vi.waitFor(() => expect(at.focus).toBeDefined());
+    // A timer may be a little early.
+    expect(at.focus! - at.size!).toBeGreaterThan(SIZE_APART_MS - 2);
+  });
+
+  it("tells its program no size while its host is out of reach, as the notice takes rows", async () => {
+    const spec: SessionSpec = {
+      kind: "host",
+      hostId: "db",
+      label: "Database",
+      target: { destination: { user: "ops", host: "db", port: 22 }, route: { kind: "direct" } },
+    };
+    const sessions = new LiveSession("$ ");
+    const begin = sessions.begin;
+    sessions.begin = (events) => {
+      events.onAnswered?.();
+      begin(events);
+    };
+    const controller = adopt(sessions, { spec, renderer: "dom" });
+    const pane = (height: number) => (
+      <div style={{ width: 800, height }}>
+        <TerminalView controller={controller} className="h-full w-full" />
+      </div>
+    );
+    const view = await render(pane(400));
+    await painted(controller);
+    await vi.waitFor(() => expect(sessions.session.resize).toHaveBeenCalled());
+    const size = sessions.session.resize.mock.lastCall![0];
+    sessions.events.onGrid?.(size);
+    await expect.poll(() => controller.terminal.rows).toBe(size.rows);
+    sessions.session.resize.mockClear();
+    sessions.events.onAway?.(true);
+    await expect.element(view.getByTestId("cached-terminal")).toBeVisible();
+    await toldAgain();
+    sessions.events.onAway?.(false);
+    await expect.element(view.getByTestId("cached-terminal")).not.toBeInTheDocument();
+    await toldAgain();
+    expect(sessions.session.resize).not.toHaveBeenCalled();
+
+    // A pane that did change meanwhile has the size without the notice.
+    sessions.events.onAway?.(true);
+    await expect.element(view.getByTestId("cached-terminal")).toBeVisible();
+    await view.rerender(pane(300));
+    await toldAgain();
+    expect(sessions.session.resize).not.toHaveBeenCalled();
+    sessions.events.onAway?.(false);
+    await vi.waitFor(() => expect(sessions.session.resize).toHaveBeenCalled());
+    await toldAgain();
+    expect(sessions.session.resize).toHaveBeenCalledOnce();
+    const now = sessions.session.resize.mock.lastCall![0];
+    expect(now.cols).toBe(size.cols);
+    expect(now.rows).toBeLessThan(size.rows);
+  });
+
+  it("tells a size that changed while its host was away, also where no notice took rows", async () => {
+    const sessions = new LiveSession("$ ");
+    const controller = adopt(sessions, { renderer: "dom" });
+    const host = document.createElement("div");
+    host.style.cssText = "width: 800px; height: 400px";
+    document.body.append(host);
+    onTestFinished(() => host.remove());
+    controller.attach(host);
+    await vi.waitFor(() => expect(sessions.session.resize).toHaveBeenCalled());
+    const { rows } = sessions.session.resize.mock.lastCall![0];
+    sessions.session.resize.mockClear();
+    sessions.events.onAway?.(true);
+    host.style.height = "300px";
+    await toldAgain();
+    expect(sessions.session.resize).not.toHaveBeenCalled();
+    sessions.events.onAway?.(false);
+    await vi.waitFor(() => expect(sessions.session.resize).toHaveBeenCalledOnce());
+    expect(sessions.session.resize.mock.lastCall![0].rows).toBeLessThan(rows);
+  });
 
   it("fits its columns again when the WebGL renderer goes", { timeout: 10_000 }, async () => {
     const sessions = new LiveSession("$ ");

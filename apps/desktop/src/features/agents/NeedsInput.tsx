@@ -59,10 +59,11 @@ export function NeedsInputButton({
     const listed = shell.agentSessions
       ?.backendRows()
       .some((item) => agentKeyId(item.key) === agentKeyId(target));
-    // A list that failed says nothing about the agent: the notice waits for Retry.
-    if (!listed && failed) return;
     // The pane of an agent that has ended keeps its last screen.
-    if (listed || agentActivity.agentPane(target)) {
+    const known = listed || agentActivity.agentPane(target) !== undefined;
+    // A list that failed says nothing about other agents: the notice waits for Retry.
+    if (!known && failed) return;
+    if (known) {
       openNotice(
         { key: target },
         () => agentActivity.takeNotificationTarget(target),
