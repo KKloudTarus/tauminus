@@ -66,6 +66,8 @@ export class AgentActivityController {
     choices: number;
     question?: WeakRef<Element> | undefined;
     noneNewer: () => boolean;
+    /** Retry was pressed for it. */
+    retried?: boolean;
   } = { choices: 0, noneNewer: () => true };
 
   /** Whether nothing opened over the terminals since the last notice came. */
@@ -76,17 +78,26 @@ export class AgentActivityController {
   /** A newer notice replaces one still waiting, as a newer pick does, and another agent still looked for. */
   queueNotification(key: AgentKeyView): void {
     this.#app.savedWorkspaces.supersede(key);
-    const { choices } = this.#app.workspace;
+    this.#atNotice = {
+      choices: this.#app.workspace.choices,
+      question: this.#app.openQuestion(),
+      noneNewer: this.#noneFromNow(),
+    };
+    this.#app.setState({ ...this.#state, notificationTarget: key });
+  }
+
+  #noneFromNow(): () => boolean {
     const { windowLayout } = this.#app;
     const { visits } = windowLayout;
     const noneOpened = noneOpenedSince();
-    this.#atNotice = {
-      choices,
-      question: this.#app.openQuestion(),
-      noneNewer: () =>
-        noneOpened() && (this.#phoneTerminalVisible || windowLayout.visits === visits),
-    };
-    this.#app.setState({ ...this.#state, notificationTarget: key });
+    return () => noneOpened() && (this.#phoneTerminalVisible || windowLayout.visits === visits);
+  }
+
+  /** Lists the agents again. For a waiting notice what is open now was the way here, not newer. */
+  retry(): void {
+    if (this.awaitsRetry)
+      this.#atNotice = { ...this.#atNotice, noneNewer: this.#noneFromNow(), retried: true };
+    this.#app.agentSessions?.retry();
   }
 
   /** The page opened its tabs by itself, before it took any input: a waiting notice is not older. */
@@ -106,6 +117,19 @@ export class AgentActivityController {
     return (
       this.#app.workspace.choices === this.#atNotice.choices &&
       (ended || !this.#app.questionCame(this.#atNotice.question))
+    );
+  }
+
+  /**
+   * Whether a notice waits for Retry, as the list of agents failed, or for the list that Retry asked
+   * for, and nothing newer was picked.
+   */
+  get awaitsRetry(): boolean {
+    return (
+      this.#state.notificationTarget !== undefined &&
+      (this.#atNotice.retried === true ||
+        this.#app.agentSessions?.getSnapshot().error !== undefined) &&
+      this.#app.workspace.choices === this.#atNotice.choices
     );
   }
 

@@ -128,6 +128,10 @@ export function Root(props: RootProps) {
   );
 }
 
+/** They press a button. */
+const PRESSES: ReadonlySet<string> = new Set(["Enter", " "]);
+const MODIFIERS: ReadonlySet<string> = new Set(["Shift", "Alt", "Control", "Meta", "CapsLock"]);
+
 function WorkbenchView({ shell, inspector, editor }: RootProps) {
   const t = useUiText();
   const { workspace } = shell;
@@ -399,15 +403,42 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
     // A press on the text of a question takes the keyboard out of its field before the click comes,
     // as when its fingerprint is copied.
     const own = "[data-pane-id], [data-pane-input], [data-connect-question]";
+    const within = (target: EventTarget | null, places: string) =>
+      target instanceof Element && target.closest(places) !== null;
     const noteOnPane = ({ target }: Event) => {
-      if (target instanceof Element && target.closest(own)) note();
+      if (within(target, own)) note();
     };
-    const typed = ["keydown", "beforeinput", "compositionstart", "paste", "drop"] as const;
+    // Keys that lead to the list of agents and its Retry are for the notice that waits for it.
+    const toRetry = ({ key, target, ctrlKey, metaKey }: KeyboardEvent) => {
+      if (!shell.agentActivity.awaitsRetry || within(target, own)) return false;
+      if (ctrlKey || metaKey) return false;
+      return key === "Tab" || (PRESSES.has(key) && within(target, "[data-to-agents]"));
+    };
+    let pressed: { code: string; outside: boolean; toRetry: boolean } | undefined;
+    const noteKey = (event: KeyboardEvent) => {
+      const { code, key, repeat } = event;
+      if (MODIFIERS.has(key)) {
+        // Alone it types nothing, as when the person goes to another app and comes back.
+        if (!shell.agentActivity.awaitsRetry) note();
+        return;
+      }
+      const outside = !within(event.target, own);
+      if (!repeat) pressed = { code, outside, toRetry: toRetry(event) };
+      const first = pressed?.code === code ? pressed : undefined;
+      if (first?.outside && !outside && PRESSES.has(key)) {
+        // Still held from the button that opened this pane: it does not answer the agent in there.
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      } else if (!first?.toRetry || !outside) note();
+    };
+    const typed = ["beforeinput", "compositionstart", "paste", "drop"] as const;
+    window.addEventListener("keydown", noteKey, true);
     for (const type of typed) window.addEventListener(type, note, true);
     window.addEventListener("pointerdown", noteOnPane, true);
     window.addEventListener("click", noteOnPane, true);
     window.addEventListener("wheel", noteOnPane, { capture: true, passive: true });
     return () => {
+      window.removeEventListener("keydown", noteKey, true);
       for (const type of typed) window.removeEventListener(type, note, true);
       window.removeEventListener("pointerdown", noteOnPane, true);
       window.removeEventListener("click", noteOnPane, true);

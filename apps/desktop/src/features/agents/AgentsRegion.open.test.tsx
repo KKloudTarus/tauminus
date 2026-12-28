@@ -15,6 +15,7 @@ import { render } from "vitest-browser-react";
 import { Workbench } from "@/app/workbench.ts";
 import { Root } from "@/app/Root.tsx";
 import { Dialog } from "@/design/Dialog.tsx";
+import { FOCUSABLE, shown as onScreen } from "@/design/focus.ts";
 import { fakeFiles } from "@/ipc/fake-files.ts";
 import { FakeLifecycle } from "@/ipc/fake-lifecycle.ts";
 import { type FilesClient } from "@/ipc/files.ts";
@@ -2471,6 +2472,29 @@ async function listedAtLast(app: Workbench, listAgents: () => void, fails: boole
   await settle();
 }
 
+/** A notice whose agent waits for Retry, which the keyboard can reach from beside it. */
+async function atRetry() {
+  const made = await beforeFirstList({ fails: true });
+  made.lifecycle.openAgentNotice(made.key);
+  made.listAgents();
+  const retry = region().getByRole("button", { name: "Retry" });
+  await expect.element(retry).toBeVisible();
+  const button = retry.element();
+  const beside = (step: 1 | -1) => {
+    const all = Array.from(document.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(onScreen);
+    all[all.findIndex((one) => one === button) + step]!.focus();
+  };
+  return { ...made, retry, button, beside };
+}
+
+/** As the system repeats a key held down: the test's own keyboard lets go of it after each call. */
+function repeatEnter() {
+  const enter = { key: "Enter", code: "Enter", keyCode: 13, repeat: true };
+  document.activeElement!.dispatchEvent(
+    new KeyboardEvent("keydown", { ...enter, bubbles: true, cancelable: true }),
+  );
+}
+
 /** Agents with and without a pane. One with a pane needs no list that works. */
 const WAITING = [
   ["no pane", "the first list", false],
@@ -2605,6 +2629,128 @@ describe("a notice that arrives before the first list of agents", () => {
     await waitFor(() => expect(backend.attached).toEqual(attached));
     expect(toasts).toEqual(said);
   });
+
+  it.each([
+    ["Tab and Enter", -1, "{Tab}", "{Enter}"],
+    ["Tab and Space", -1, "{Tab}", " "],
+    ["Shift+Tab and Enter", 1, "{Shift>}{Tab}{/Shift}", "{Enter}"],
+    ["Tab and a click", -1, "{Tab}", undefined],
+    ["a click", undefined, undefined, undefined],
+    ["Control pressed alone in a pane", "pane", "{Control}", "{Enter}"],
+  ] as const)("waits for Retry reached with %s", async (_what, from, way, press) => {
+    const { app, backend, retry, button, beside, toasts, work } = await atRetry();
+    if (from === "pane") await focusIn(work.pane);
+    else if (from !== undefined) beside(from);
+    if (way !== undefined) await userEvent.keyboard(way);
+    if (typeof from !== "number") button.focus();
+    expect(document.activeElement).toBe(button);
+    if (press === undefined) await retry.click();
+    else await userEvent.keyboard(press);
+    await waitFor(() => expect(backend.attached).toEqual(["session-1"]));
+    await waitFor(() => expect(app.workspace.activeTab?.kind).toBe("agent"));
+    await focusIn(app.workspace.activeTab!.focused);
+    await settle();
+    expect(backend.attached).toEqual(["session-1"]);
+    expect([...backend.written, ...window.tauminusSentToHost!]).toEqual([]);
+    expect(toasts).toEqual([]);
+  });
+
+  it.each([
+    ["Tab went to a pane", "pane", "Tab", {}],
+    ["Enter went to a pane", "pane", "Enter", {}],
+    ["Enter pressed another button", "elsewhere", "Enter", {}],
+    ["a letter was typed", "retry", "x", {}],
+    ["a shortcut was pressed", "retry", "Tab", { ctrlKey: true }],
+  ] as const)("is dropped though Retry follows, once %s", async (_what, where, key, more) => {
+    const { app, backend, retry, button, work } = await atRetry();
+    if (where === "pane") await focusIn(work.pane);
+    else if (where === "elsewhere")
+      page.getByRole("button", { name: "Search commands" }).element().focus();
+    else button.focus();
+    document.activeElement!.dispatchEvent(
+      new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...more }),
+    );
+    const shown = app.workspace.activeTab?.id;
+    await retry.click();
+    await waitFor(() => expect(app.getState().notificationTarget).toBeUndefined());
+    await settle();
+    expect(backend.attached).toEqual([]);
+    expect(app.workspace.activeTab?.id).toBe(shown);
+  });
+
+  it("waits for a second Retry, once the first one failed too", async () => {
+    const { app, backend, retry, button } = await atRetry();
+    let fail!: () => void;
+    vi.spyOn(fakeAgents, "list").mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          fail = () => reject(new Error("Agent list unavailable"));
+        }),
+    );
+    button.focus();
+    await userEvent.keyboard("{Enter}");
+    await expect.element(retry).not.toBeInTheDocument();
+    await userEvent.keyboard("{Tab}");
+    fail();
+    await expect.element(retry).toBeVisible();
+    expect(app.getState().notificationTarget).toBeDefined();
+    await retry.click();
+    await waitFor(() => expect(backend.attached).toEqual(["session-1"]));
+    await focusIn(app.workspace.activeTab!.focused);
+  });
+
+  it("opens its agent for Retry in the rail's flyout, all by keyboard", async () => {
+    const { app, backend, key, lifecycle, listAgents } = await beforeFirstList({ fails: true });
+    app.windowLayout.setSidebar({ form: "rail", width: 256 });
+    lifecycle.openAgentNotice(key);
+    listAgents();
+    await waitFor(() => expect(app.agentSessions!.getSnapshot().error).toBeDefined());
+    const rail = page.getByRole("navigation", { name: "Hosts (collapsed)" });
+    rail
+      .getByRole("button", { name: /^Agents/u })
+      .element()
+      .focus();
+    await userEvent.keyboard("{Enter}");
+    const agents = page.getByRole("dialog", { name: "Agent sessions on all hosts" });
+    const retry = agents.getByRole("button", { name: "Retry" });
+    await expect.element(retry).toBeVisible();
+    for (let step = 0; step < 6 && document.activeElement !== retry.query(); step++) {
+      // oxlint-disable-next-line no-await-in-loop -- one step after the other
+      await userEvent.keyboard("{Tab}");
+    }
+    expect(document.activeElement).toBe(retry.query());
+    await userEvent.keyboard("{Enter}");
+    await waitFor(() => expect(backend.attached).toEqual(["session-1"]));
+    await waitFor(() => expect(app.workspace.activeTab?.kind).toBe("agent"));
+    await focusIn(app.workspace.activeTab!.focused);
+    await expect.element(agents).not.toBeInTheDocument();
+    await settle();
+    await focusIn(app.workspace.activeTab!.focused);
+    expect([...backend.written, ...window.tauminusSentToHost!]).toEqual([]);
+  });
+
+  it.each(["Retry", "its row"] as const)(
+    "does not get the Enter that is still held down from %s",
+    async (from) => {
+      const { app, backend, button } =
+        from === "Retry" ? await atRetry() : { ...(await paneless()), button: undefined };
+      window.tauminusSentToHost = [];
+      (button ?? codexRow().element()).focus();
+      await userEvent.keyboard("{Enter}");
+      await waitFor(() => expect(backend.attached).toEqual(["session-1"]));
+      await waitFor(() => expect(app.workspace.activeTab?.kind).toBe("agent"));
+      await focusIn(app.workspace.activeTab!.focused);
+      repeatEnter();
+      // Another key pressed meanwhile does not let go of it.
+      await userEvent.keyboard("{Shift}");
+      repeatEnter();
+      await settle();
+      expect([...backend.written, ...window.tauminusSentToHost]).toEqual([]);
+      await userEvent.keyboard("{Enter}");
+      repeatEnter();
+      await waitFor(() => expect(backend.written).toEqual(["\r", "\r"]));
+    },
+  );
 
   it.each([
     ["still opens", ["session-1"]],
@@ -3429,6 +3575,26 @@ describe("a notice clicked behind the navigation", () => {
     },
   );
 
+  it.each([
+    ["the sidebar sheet", 540],
+    ["the phone's Agents", 390],
+  ] as const)("opens its agent for Retry in %s, by keyboard", async (_where, width) => {
+    const { app, listAgents, click, takesKeys } = await narrow(width, true, true);
+    click("no pane");
+    listAgents();
+    await waitFor(() => expect(app.agentSessions!.getSnapshot().error).toBeDefined());
+    const way = width === 540 ? page.getByRole("button", { name: "Show hosts" }) : view("Agents");
+    way.element().focus();
+    await userEvent.keyboard("{Enter}");
+    const retry = page.getByRole("button", { name: "Retry", exact: true });
+    await expect.element(retry).toBeVisible();
+    retry.element().focus();
+    await userEvent.keyboard("{Enter}");
+    await takesKeys("no pane");
+    expect(app.getState().navSheet).toBe(false);
+    expect(app.agentActivity.phoneTerminalVisible).toBe(true);
+  });
+
   it.each(["no pane", "a pane"] as const)(
     "leaves a sidebar sheet opened since the click open, for an agent with %s",
     async (where) => {
@@ -3621,6 +3787,35 @@ async function withFlyout() {
 const trigger = () => page.getByRole("button", { name: "1 needs input", exact: true });
 const flyout = () => page.getByRole("dialog", { name: "Needs input", exact: true });
 const shownFlyout = () => flyout().query();
+
+describe("a menu that was open before a notice", () => {
+  it.each([
+    ["an agent", "no pane"],
+    ["an agent", "a pane"],
+    ["This computer", "no pane"],
+    ["This computer", "a pane"],
+  ] as const)(
+    "closes as the keyboard goes to the pane, for the menu of %s and an agent with %s",
+    async (row, where) => {
+      const { app, backend, key, lifecycle } = await paneless();
+      const work = await openedWork(app);
+      if (row === "an agent") await rowButton(/^Codex\./u).click({ button: "right" });
+      else await page.getByRole("button", { name: `More actions for ${row}` }).click();
+      await waitFor(() => expect(openMenu()?.contains(document.activeElement)).toBe(true));
+      window.tauminusSentToHost = [];
+      lifecycle.openAgentNotice(where === "no pane" ? key : work.key);
+      await waitFor(() => expect(app.workspace.activeTab?.kind).toBe("agent"));
+      const { focused } = app.workspace.activeTab!;
+      expect(focused === work.pane).toBe(where === "a pane");
+      await focusIn(focused);
+      await waitFor(() => expect(openMenu()).toBeNull());
+      await settle();
+      await focusIn(focused);
+      expect(backend.attached).toEqual(where === "no pane" ? ["session-1"] : []);
+      expect([...backend.written, ...window.tauminusSentToHost]).toEqual([]);
+    },
+  );
+});
 
 describe("a dialog opened while an agent is looked for", () => {
   it("keeps the keyboard when the session gets a new tab", async () => {

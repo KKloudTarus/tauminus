@@ -8,6 +8,7 @@ import { render } from "vitest-browser-react";
 
 import { Dialog } from "./Dialog.tsx";
 import { Field } from "./Field.tsx";
+import { dismissFloating } from "./focus.ts";
 import { Select, type SelectOption } from "./Select.tsx";
 import { TYPEAHEAD_RESET_MS } from "./typeahead.ts";
 import { across, html, resetTheme, setTheme, THEMES } from "./test-support.tsx";
@@ -116,6 +117,24 @@ describe("Select", () => {
     expect(list()).not.toBeNull();
     await userEvent.keyboard("{ArrowDown}{ }");
     expect(log).toEqual(["editor", "admin"]);
+  });
+
+  it("closes when something else takes the keyboard, and leaves it there", async () => {
+    const log: string[] = [];
+    const screen = await render(
+      <>
+        <Harness log={log} />
+        <textarea aria-label="Pane" />
+      </>,
+    );
+    await screen.getByRole("button").click();
+    await expect.poll(() => list()?.contains(document.activeElement)).toBe(true);
+    dismissFloating();
+    const pane = screen.getByRole("textbox", { name: "Pane" }).element();
+    pane.focus();
+    await expect.poll(list).toBeNull();
+    expect(document.activeElement).toBe(pane);
+    expect(log).toEqual([]);
   });
 
   it("closes on Escape without a change", async () => {

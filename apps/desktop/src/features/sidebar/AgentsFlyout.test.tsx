@@ -370,6 +370,24 @@ describe("opening a row from the Agents flyout", () => {
     await expect.element(flyout()).toBeVisible();
   });
 
+  it("closes with a row's menu when a notice gives the keyboard to an agent", async () => {
+    const { app, key, tabId, pane } = await hostRow();
+    app.workspace.newTab(HOME_TERMINAL);
+    expect(app.workspace.activeTab?.id).not.toBe(tabId);
+    await userEvent.click(agentsButton().element());
+    await flyout()
+      .getByRole("button", { name: /^Actions for/ })
+      .click();
+    await expect.element(page.getByRole("menu")).toBeVisible();
+    app.agentActivity.queueNotification(key);
+    await waitFor(() => expect(flyoutEl()).toBeNull());
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+    expect(app.workspace.activeTab?.id).toBe(tabId);
+    await waitFor(() =>
+      expect(document.activeElement?.closest(`[data-pane-id="${pane}"]`)).not.toBeNull(),
+    );
+  });
+
   it("pins the tree open with the Agents region expanded", async () => {
     const { app, agents } = await setup({ hostProject: false });
     agents.openPlain(startRequest);

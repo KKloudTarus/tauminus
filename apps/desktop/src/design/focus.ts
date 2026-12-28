@@ -61,6 +61,29 @@ export function noneOpenedSince(): () => boolean {
   return () => openOverlays().every((one) => then.has(one));
 }
 
+const DISMISS = "tm-dismiss";
+
+/**
+ * Closes every menu, listbox and flyout that is open, without a place for the keyboard: something
+ * else takes it now, and none of them may look as if it still had it.
+ */
+export function dismissFloating(): void {
+  window.dispatchEvent(new Event(DISMISS));
+}
+
+/**
+ * Runs `close` on {@link dismissFloating}. It listens without a gap from mount to unmount: an
+ * effect of another component may dismiss in the same commit that gives `close` a new value.
+ */
+export function useDismissal(close: () => void): void {
+  const dismissed = useEffectEvent(close);
+  useEffect(() => {
+    const listener = () => dismissed();
+    window.addEventListener(DISMISS, listener);
+    return () => window.removeEventListener(DISMISS, listener);
+  }, []);
+}
+
 /** True while a dialog, sheet, menu or listbox is open. Global shortcuts check it. */
 export function layerOpen(): boolean {
   return document.querySelector(`[${LAYER_ATTR}]`) !== null;

@@ -8,7 +8,7 @@ import { type PaneId, paneIds } from "@/features/workspace/layout.ts";
 import { HOME_PROJECT, HOME_TERMINAL, type Placement } from "@/features/workspace/workspace.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import { cliName } from "@/features/agents/agents-list.ts";
-import { overlayHasFocus } from "@/design/focus.ts";
+import { dismissFloating, overlayHasFocus } from "@/design/focus.ts";
 import { agentKeyId } from "@/ipc/agents.ts";
 import { SessionCommandError } from "@/ipc/index.ts";
 import type {
@@ -1165,6 +1165,8 @@ export class SavedWorkspaces {
   }
 
   #showPane(tabId: string, pane: PaneId, mayFocus: () => boolean): void {
+    // One that was open before would stay in front while the agent gets its keys.
+    if (mayFocus()) dismissFloating();
     this.#app.tabs.showTab(tabId, mayFocus);
     this.#app.workspace.focusPane(pane, { focusTerminal: mayFocus() });
   }

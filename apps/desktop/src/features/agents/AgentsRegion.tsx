@@ -571,7 +571,8 @@ export function AgentsList({
       <span className="min-w-0 truncate">{snapshot.error}</span>
       <button
         type="button"
-        onClick={() => store.retry()}
+        data-to-agents=""
+        onClick={() => shell.agentActivity.retry()}
         className="h-5 shrink-0 rounded-sm px-1 text-[12px] font-medium text-accent hover:bg-hover hover:text-foreground"
       >
         Retry
@@ -745,14 +746,22 @@ export function AgentsRegion({ store, shell }: { store: AgentsStore; shell: Work
 
   if (chrome.collapsed) {
     return (
-      <section aria-label="Agents" className="flex shrink-0 flex-col bg-surface-1 text-[13px]">
+      <section
+        aria-label="Agents"
+        data-to-agents=""
+        className="flex shrink-0 flex-col bg-surface-1 text-[13px]"
+      >
         {heading}
       </section>
     );
   }
 
   return (
-    <section aria-label="Agents" className="flex min-h-0 flex-1 flex-col bg-surface-1 text-[13px]">
+    <section
+      aria-label="Agents"
+      data-to-agents=""
+      className="flex min-h-0 flex-1 flex-col bg-surface-1 text-[13px]"
+    >
       {heading}
       <div className="min-h-0 flex-1 overflow-y-auto">
         <AgentsList byHost={byHost} store={store} shell={shell} open={open} openRun={openRun} />
