@@ -130,6 +130,8 @@ pub struct StopReport {
     /// The checkout that remains.
     pub path: Option<String>,
     pub branch: Option<String>,
+    /// Held messages that an end dropped.
+    pub dropped: usize,
 }
 
 impl StopReport {
@@ -143,6 +145,7 @@ impl StopReport {
             cut: end.is_some(),
             path: None,
             branch: None,
+            dropped: 0,
         }
     }
 
@@ -166,6 +169,10 @@ impl StopReport {
         }];
         lines.extend(self.path.iter().map(|path| format!("worktree: {path}")));
         lines.extend(self.branch.iter().map(|branch| format!("branch: {branch}")));
+        if self.dropped > 0 {
+            let s = if self.dropped == 1 { "" } else { "s" };
+            lines.push(format!("not delivered: {} held message{s}", self.dropped));
+        }
         lines.extend(self.shown_answer(id).filter(|answer| !answer.is_empty()));
         marked(id, &lines.join("\n"))
     }
@@ -498,8 +505,9 @@ impl AgentNode {
             self.stopped_ms = Some(now_ms);
         }
         self.state = CallState::Ended;
-        self.held.clear();
-        self.last_stop = Some(StopReport::new(reason, self.answer.as_deref()));
+        let mut report = StopReport::new(reason, self.answer.as_deref());
+        report.dropped = std::mem::take(&mut self.held).len();
+        self.last_stop = Some(report);
         Change::Ended
     }
 

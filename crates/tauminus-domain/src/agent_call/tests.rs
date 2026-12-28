@@ -419,3 +419,19 @@ fn debug_prints_no_content() {
         assert!(!text.contains("SECRET"), "{text}");
     }
 }
+
+#[test]
+fn an_end_says_how_many_held_messages_it_dropped() {
+    let mut node = working();
+    node.held.extend(["one".into(), "two".into()]);
+    node.apply(AgentEvent::Ended(Reason::Stopped), 5_000);
+    let report = node.last_stop.clone().unwrap();
+    assert_eq!(report.dropped, 2);
+    assert_eq!(
+        report.message("19a627af"),
+        "[tauminus from 19a627af]\nstopped\nnot delivered: 2 held messages"
+    );
+    let mut node = working();
+    node.apply(AgentEvent::Ended(Reason::Stopped), 5_000);
+    assert_eq!(node.last_stop.unwrap().dropped, 0);
+}
