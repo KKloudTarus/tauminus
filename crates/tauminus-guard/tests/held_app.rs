@@ -661,7 +661,7 @@ fn an_agent_is_in_the_list_again_and_a_shell_is_not() {
 }
 
 #[test]
-fn a_lost_holder_is_told_once() {
+fn a_lost_holder_is_told_until_its_tab_is_closed() {
     use nix::sys::signal::Signal::SIGKILL;
     let home = Home::new();
     let app = App::start(&home);
@@ -672,7 +672,10 @@ fn a_lost_holder_is_told_once() {
     eventually("the loss", || view.0.lock().unwrap().lost.then_some(()));
     // Not only when the app has tried for as long as it waits for an answer.
     assert!(killed.elapsed() < Duration::from_secs(4));
-    // It was told, so the next start has nothing to tell.
+    // The view may be in a tab that nobody looks at.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(app.kept().len(), 1);
+    app.sessions.close(seen).unwrap();
     eventually("nothing left", || app.kept().is_empty().then_some(()));
     let (unseen, view) = app.open("echo up; exec sleep 1000");
     view.wait("up");
@@ -685,11 +688,23 @@ fn a_lost_holder_is_told_once() {
         states.iter().all(|(_, state)| *state == lost).then_some(())
     });
 
+    // Each start says it until the tab is closed, looked at or not.
+    for shown in [false, true] {
+        let app = App::start(&home);
+        assert_eq!(app.restore(), []);
+        assert_eq!(app.sessions.list().len(), 1);
+        if shown {
+            let view = app.show(unseen);
+            view.wait("was lost");
+            assert!(view.0.lock().unwrap().lost);
+        }
+        assert_eq!(app.kept().len(), 1);
+    }
     let app = App::start(&home);
-    assert_eq!(app.restore(), []);
-    let view = app.show(unseen);
-    view.wait("was lost");
-    assert!(view.0.lock().unwrap().lost);
+    app.restore();
+    app.runtime
+        .block_on(async { app.sessions.close(unseen).unwrap() });
+    eventually("nothing left", || app.kept().is_empty().then_some(()));
     drop(app);
     let app = App::start(&home);
     app.restore();
@@ -1330,8 +1345,14 @@ fn a_program_that_outlives_its_holder_is_told_with_its_process() {
     let view = app.show(id);
     view.wait(&format!("still runs (process {pid})"));
     assert!(view.0.lock().unwrap().lost);
-    // It was told, so the next start says nothing of it.
-    assert_eq!(app.kept(), []);
+    // The next start says it too, as this tab was not closed.
+    assert_eq!(app.kept().len(), 1);
+    drop(app);
+    let app = App::start(&home);
+    app.restore();
+    app.show(id).wait("still runs");
+    app.sessions.close(id).unwrap();
+    eventually("nothing left", || app.kept().is_empty().then_some(()));
     let program = nix::unistd::Pid::from_raw(pid);
     nix::sys::signal::kill(program, nix::sys::signal::Signal::SIGKILL).unwrap();
 }
@@ -1606,7 +1627,7 @@ cat "{home}/answer"
 
 /// The next start of the app tells then.
 #[test]
-fn what_is_left_stays_while_its_program_may_run_and_nobody_was_told() {
+fn what_is_left_of_a_lost_session_stays_until_the_user_was_told() {
     let home = Home::new();
     let app = App::start(&home);
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -1655,8 +1676,8 @@ fn what_is_left_stays_while_its_program_may_run_and_nobody_was_told() {
             let terminator = held.stream.terminator;
             drop((held.stream.events, held.stream.input));
             tokio::time::sleep(Duration::from_millis(500)).await;
-            // Of a program that goes on the user has to be told first.
-            let before = told.filter(|&told| !told);
+            // Whoever did not close its tab has to be told first.
+            let before = told.filter(|_| closed);
             assert_eq!(*dial.cleared.lock().unwrap(), before, "{what}");
             terminator.told();
             tokio::time::sleep(Duration::from_millis(500)).await;

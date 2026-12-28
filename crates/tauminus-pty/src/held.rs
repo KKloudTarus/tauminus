@@ -31,7 +31,7 @@ use tauminus_app::held_host::{kept_sessions, nothing_runs, orphan};
 use tauminus_app::ports::ProbeRoot;
 use tauminus_app::ports::{
     BoxFuture, Foreground, HeldNote, KeptSession, KeptShells, LaunchError, Orphan, PtyLauncher,
-    TerminalStream,
+    TerminalStream, Told,
 };
 use tauminus_domain::hold::{
     FOLDER, HeldId, Launch, Launched, Nonce, Profile, Secret, StartFailure, TOLD, Upgrade,
@@ -367,9 +367,10 @@ impl KeptShells for HeldPtyLauncher {
         })
     }
 
-    fn forget(&self, id: SessionId) {
+    fn forgets(&self, id: SessionId) -> Told {
         let id = HeldId::from_bytes(id.get().to_be_bytes());
-        self.holders.forget(id, true);
+        let holders = self.holders.clone();
+        Box::new(move || holders.forget(id, true))
     }
 }
 

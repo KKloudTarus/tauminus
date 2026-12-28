@@ -74,6 +74,9 @@ pub(crate) fn noted_start(pid: u32) -> Option<u64> {
     started(pid)
 }
 
+/// Whether [`is_noted`] knows a process by its start alone.
+pub(crate) const EXACT_STARTS: bool = true;
+
 /// Whether the process of which the system says that it started at `started` is
 /// the one whose start was noted.
 pub(crate) fn is_noted(started: u64, noted: u64) -> bool {

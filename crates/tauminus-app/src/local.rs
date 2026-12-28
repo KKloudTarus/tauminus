@@ -8,7 +8,7 @@ use tauminus_domain::{LocalShell, SessionId, SessionMeta, TerminalSize};
 use crate::agents::AgentSessions;
 use crate::ports::{
     FoundShell, HeldNote, KeptSession, KeptShells, KeptState, Orphan, OutputSink, PtyLauncher,
-    ScreenModel, ShellFinder,
+    ScreenModel, ShellFinder, Told,
 };
 use crate::session::{SessionEnd, SessionError, SessionManager};
 
@@ -204,11 +204,23 @@ impl LocalShells {
                 true,
             ),
         };
-        self.sessions
-            .keep_ended(slot, meta, words, SessionEnd { code, lost });
-        if !matches!(state, KeptState::Here | KeptState::Unreachable) {
-            kept.forget(id);
-        }
+        let told = match state {
+            KeptState::Here | KeptState::Unreachable => None,
+            // Nothing of it runs.
+            KeptState::Ended { .. } | KeptState::Lost { restarted: true } => {
+                kept.forgets(id)();
+                None
+            }
+            // The next start says it again until the tab is closed.
+            KeptState::Lost { restarted: false } | KeptState::Orphaned { .. } => {
+                let (runtime, forgets) = (tokio::runtime::Handle::current(), kept.forgets(id));
+                Some(Box::new(move || {
+                    runtime.spawn_blocking(forgets);
+                }) as Told)
+            }
+        };
+        let end = SessionEnd { code, lost };
+        self.sessions.keep_ended(slot, meta, words, end, told);
     }
 
     /// Starts a local shell and streams its output to `sink` until it exits.

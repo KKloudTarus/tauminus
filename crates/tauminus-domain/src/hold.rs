@@ -54,7 +54,7 @@ pub const FOLDER: &str = ".tauminus/hold";
 /// Any other failure means that something may.
 pub const NOTHING_RUNS: &str = "tauminus-nothing-runs";
 /// With this `hold-forget` removes the record of a program that may go on: the
-/// user was told of it.
+/// user was told of it, and closed its tab.
 pub const TOLD: &str = "--told";
 
 /// The rows above its screen that a user's terminal keeps, unless the setting

@@ -8,8 +8,8 @@
 //! more.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
 
 use tauminus_domain::{FlowControl, SessionId, SessionMeta, TerminalSize};
 use tokio::sync::{mpsc, oneshot};
@@ -17,7 +17,7 @@ use tracing::debug;
 
 use super::screen::ScreenHistory;
 use super::{Pump, SessionError, SessionManager, ShellState, lock};
-use crate::ports::{OutputSink, Terminator};
+use crate::ports::{OutputSink, Told};
 
 /// The number of the view a session starts with. Later ones count up.
 pub const FIRST_VIEW: u32 = 1;
@@ -114,13 +114,14 @@ struct Ended {
     meta: SessionMeta,
     end: SessionEnd,
     seen: bool,
-    /// Hears once a view was given the last screen, or the user closed it.
-    untold: Option<Arc<dyn Terminator>>,
+    /// Runs once the user closed it.
+    untold: Option<Told>,
     /// Orders the sessions by when they ended.
     order: u64,
 }
 
-/// Keeps all unseen exits and the latest seen ones until closed.
+/// Keeps all unseen exits, those that something waits to be closed for, and
+/// the latest others until closed.
 pub(super) struct EndedSessions {
     kept: HashMap<SessionId, Ended>,
     max_seen: usize,
@@ -175,7 +176,8 @@ impl EndedSessions {
     /// Forgets the oldest sessions seen past the limit. O(kept).
     fn trim(&mut self) {
         loop {
-            let seen = self.kept.iter().filter(|(_, e)| e.seen);
+            let seen = self.kept.iter();
+            let seen = seen.filter(|(_, e)| e.seen && e.untold.is_none());
             if seen.clone().count() <= self.max_seen {
                 return;
             }
@@ -186,20 +188,22 @@ impl EndedSessions {
         }
     }
 
-    /// `untold` hears once a view was given how session `id` ended, or that
-    /// is closed.
-    pub(super) fn tell_once_shown(&mut self, id: SessionId, untold: Arc<dyn Terminator>) {
+    /// `untold` runs once session `id` is closed. Not once a view was given
+    /// how it ended: its tab may never have been looked at.
+    pub(super) fn tell_once_closed(&mut self, id: SessionId, untold: Told) {
         if let Some(ended) = self.kept.get_mut(&id) {
             ended.untold = Some(untold);
         }
     }
 
     pub(super) fn forget(&mut self, id: SessionId) -> bool {
-        let ended = self.kept.remove(&id);
-        if let Some(untold) = ended.as_ref().and_then(|ended| ended.untold.as_ref()) {
-            untold.told();
+        let Some(ended) = self.kept.remove(&id) else {
+            return false;
+        };
+        if let Some(untold) = ended.untold {
+            untold();
         }
-        ended.is_some()
+        true
     }
 
     /// Gives `view` the last screen of `id` and how it ended. A page that
@@ -212,7 +216,6 @@ impl EndedSessions {
         let ended = self.kept.get_mut(&id).ok_or(SessionError::NotFound(id))?;
         let shell = ended.screen.shell();
         let snapshot = ended.screen.snapshot_with_above(true).ok();
-        let whole = snapshot.is_some();
         // Too much for the model to draw. How it ended still counts.
         let drawn = snapshot.is_none_or(|screen| view.sink.send_screen(ended.at, screen));
         if !drawn {
@@ -228,9 +231,6 @@ impl EndedSessions {
             meta: ended.meta.clone(),
         };
         ended.seen = true;
-        if let Some(untold) = ended.untold.take_if(|_| whole) {
-            untold.told();
-        }
         self.trim();
         Ok(attached)
     }
@@ -357,7 +357,8 @@ impl SessionManager {
                     outlives: false,
                     keeper: None,
                     end: Some(session.end),
-                    seen: session.seen,
+                    // The page closes one that was seen when it loads again.
+                    seen: session.seen && session.untold.is_none(),
                 });
             }
         }

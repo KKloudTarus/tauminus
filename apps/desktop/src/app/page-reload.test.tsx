@@ -306,6 +306,22 @@ describe("a page that loads while sessions run", () => {
     expect(fresh.start.getSnapshot().restore).toEqual({ kind: "held" });
   });
 
+  it("does not count a lost terminal of the last workspace among those that run", async () => {
+    const backend = new Backend();
+    const store = fakeWorkspace();
+    const lost = backend.run({ outlives: true });
+    backend.run({ outlives: true });
+    await load(backend, store);
+    await settle();
+    backend.sessions.set(lost.view.id, {
+      ...lost,
+      view: { ...lost.view, end: { exitCode: null, lost: true } },
+    });
+    store.relaunch();
+    const app = await load(backend, store, false);
+    expect(app.hosts.getSnapshot().notice).toContain("1 terminal of the last workspace still runs");
+  });
+
   it("opens a new terminal at launch although one of the last workspace still runs", async () => {
     const backend = new Backend();
     const store = fakeWorkspace();

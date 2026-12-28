@@ -1671,6 +1671,18 @@ fn a_holder_nobody_uses_ends_without_running_anything() {
     assert!(!place.root.join("ran").exists());
 }
 
+/// It never ran anything, so nobody has to wonder whether that goes on.
+#[test]
+fn a_holder_that_nobody_used_can_be_stopped() {
+    let place = Place::new();
+    for n in 0..20 {
+        let held = place.start(&place.sh("touch ran")).unwrap();
+        assert_eq!(place.stopped(&held), (true, false), "{n}");
+        clean(&place, &held);
+    }
+    assert!(!place.root.join("ran").exists());
+}
+
 #[test]
 fn a_bad_launch_is_refused_in_words() {
     let place = Place::new();

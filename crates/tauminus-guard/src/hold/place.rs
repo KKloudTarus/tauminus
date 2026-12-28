@@ -3,7 +3,8 @@
 
 //! Where holders are found: a private folder with three files for each. The
 //! holder keeps a `flock` on `<id>.lock` for as long as it lives, listens on
-//! `<id>.sock`, and writes what may be known about it to `<id>.json`.
+//! `<id>.sock`, and writes what may be known about it to `<id>.json`. Whoever
+//! stops it has a `flock` on `<id>.stop` meanwhile.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -287,7 +288,7 @@ pub(super) fn same_boot(a: &str, b: &str) -> bool {
     }
 }
 
-/// The three files of one holder.
+/// The files of one holder: its socket, its lock and its record.
 #[derive(Debug, Clone)]
 pub(super) struct Files {
     folder: PathBuf,
@@ -407,18 +408,14 @@ impl Files {
     /// opening and locking it, and a lock on a removed file protects nothing,
     /// so the name is checked again under the lock.
     pub(super) fn try_lock(&self) -> io::Result<Option<Lock>> {
-        let path = self.lock();
-        loop {
-            let Some(lock) = sys::try_lock(sys::open_private(&path)?)? else {
-                return Ok(None);
-            };
-            match still_named(&lock, &path) {
-                Ok(true) => return Ok(Some(lock)),
-                Ok(false) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-        }
+        take(&self.lock())
+    }
+
+    /// What a stop has from its first look at the session to its last, or from
+    /// when another one is done. `None` while that has it.
+    pub(super) fn stopping(&self) -> io::Result<Option<Stopping>> {
+        let path = self.path("stop");
+        Ok(take(&path)?.map(|lock| Stopping { path, _lock: lock }))
     }
 
     /// Removes the socket, and the record unless it is still to be read. The
@@ -438,6 +435,36 @@ impl Files {
     pub(super) fn remove_lock(&self, lock: Lock) {
         let _ = fs::remove_file(self.lock());
         drop(lock);
+    }
+}
+
+/// While this is there, the record of a program that goes on is not removed: a
+/// stop that still looks for it has nothing else to know it by. Its file goes
+/// with it.
+#[derive(Debug)]
+pub(super) struct Stopping {
+    path: PathBuf,
+    _lock: Lock,
+}
+
+impl Drop for Stopping {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// The lock of the file at `path`, see [`Files::try_lock`].
+fn take(path: &Path) -> io::Result<Option<Lock>> {
+    loop {
+        let Some(lock) = sys::try_lock(sys::open_private(path)?)? else {
+            return Ok(None);
+        };
+        match still_named(&lock, path) {
+            Ok(true) => return Ok(Some(lock)),
+            Ok(false) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
     }
 }
 

@@ -209,6 +209,7 @@ impl HostHolders {
             id,
             socket: Mutex::new(socket),
             joined: AtomicBool::new(false),
+            explained: AtomicBool::new(false),
         })
     }
 }
@@ -220,6 +221,8 @@ pub struct HostDial {
     socket: Mutex<Option<String>>,
     /// The server connects to no sockets, so the helper stands in between.
     joined: AtomicBool,
+    /// See [`HolderDial::explained`].
+    explained: AtomicBool,
 }
 
 impl std::fmt::Debug for HostDial {
@@ -261,7 +264,15 @@ impl HostDial {
         // Nobody listens there, or the server does not connect to sockets.
         // Only the helper can tell.
         let list = self.holders.listed().await.map_err(down)?;
+        // Without a socket nobody can tell whether it was this folder.
+        let whole = !list.more && known.is_some();
         let here = list.look_up(self.id, known.as_deref()).map_err(down)?;
+        let explained = match here.as_ref().map(|here| &here.session.state) {
+            None => whole,
+            Some(KeptState::Ended { .. } | KeptState::Lost { restarted: true }) => true,
+            Some(_) => false,
+        };
+        self.explained.store(explained, Ordering::Relaxed);
         let Some(here) = here else {
             return Err(DialError::Gone);
         };
@@ -325,6 +336,10 @@ impl HolderDial for HostDial {
 
     fn clear(&self, told: bool) -> BoxFuture<'_, ()> {
         Box::pin(self.holders.forget(self.id, told))
+    }
+
+    fn explained(&self) -> bool {
+        self.explained.load(Ordering::Relaxed)
     }
 
     fn orphan(&self) -> BoxFuture<'_, Result<Option<Orphan>, String>> {

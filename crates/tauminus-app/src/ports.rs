@@ -747,8 +747,9 @@ pub trait Terminator: Send + Sync + 'static {
     /// included, for a view that has none of it.
     fn replay(&self) {}
 
-    /// A view was given how a lost session ended, or its tab was closed. Until
-    /// then what tells of it has to stay for the next start of the app.
+    /// The tab of a session that was lost is closed, or it ended otherwise.
+    /// Until then what tells of the loss stays for the next start of the app: a
+    /// view that was given it may be in a tab that nobody looks at.
     fn told(&self) {}
 
     /// The root the passive observer's probe reads for this session
@@ -1219,6 +1220,9 @@ pub struct Orphan {
     pub pid: Option<u32>,
 }
 
+/// Runs once the user knows how a session ended.
+pub type Told = Box<dyn FnOnce() + Send>;
+
 /// Finds the shells [`PtyLauncher::launch_kept`] started. Every call blocks.
 pub trait KeptShells: Send + Sync + 'static {
     /// # Errors
@@ -1234,9 +1238,9 @@ pub trait KeptShells: Send + Sync + 'static {
         id: tauminus_domain::SessionId,
     ) -> Result<(HeldNote, TerminalSize, TerminalStream), String>;
 
-    /// Drops what is left of one that is over. The user knows, also of a program
-    /// that goes on.
-    fn forget(&self, id: tauminus_domain::SessionId);
+    /// Drops what is left of one that is over, once it is called. The user
+    /// knows by then, also of a program that goes on. Blocks.
+    fn forgets(&self, id: tauminus_domain::SessionId) -> Told;
 
     /// The colours of the terminals from now on, also of those that run.
     fn set_looks(&self, looks: &crate::held::Looks);

@@ -576,7 +576,7 @@ impl HostShells {
                         code: None,
                         lost: true,
                     };
-                    sessions.keep_ended(slot, meta, words, end);
+                    sessions.keep_ended(slot, meta, words, end, None);
                     continue;
                 }
             };
@@ -1076,6 +1076,10 @@ impl HolderDial for Kept {
 
     fn orphan(&self) -> BoxFuture<'_, Result<Option<Orphan>, String>> {
         self.dial.orphan()
+    }
+
+    fn explained(&self) -> bool {
+        self.dial.explained()
     }
 
     fn over(&self) -> BoxFuture<'_, ()> {

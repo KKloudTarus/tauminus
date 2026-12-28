@@ -21,7 +21,7 @@ use tracing::{debug, warn};
 
 use crate::ports::{
     Foreground, InputDelivery, LaunchError, OutputSink, OutputTap, Repaint, Secret, TerminalEvent,
-    TerminalInput, TerminalStream, Terminator, TransferAnswer, TransferHost,
+    TerminalInput, TerminalStream, Terminator, Told, TransferAnswer, TransferHost,
 };
 
 /// Limits and timings for terminal sessions.
@@ -649,12 +649,23 @@ impl SessionManager {
     }
 
     /// Lists a session from before this run that is over, with `words` in
-    /// place of the last screen nobody has.
-    pub fn keep_ended(&self, slot: SessionSlot, meta: SessionMeta, words: &str, end: SessionEnd) {
+    /// place of the last screen nobody has. `told` runs once it is closed.
+    pub fn keep_ended(
+        &self,
+        slot: SessionSlot,
+        meta: SessionMeta,
+        words: &str,
+        end: SessionEnd,
+        told: Option<Told>,
+    ) {
         let (id, size) = slot.into_parts();
         let mut screen = screen::ScreenHistory::new(size);
         screen.output(words.as_bytes());
-        lock(&self.ended).keep(id, screen, 0, meta, end, false);
+        let mut ended = lock(&self.ended);
+        ended.keep(id, screen, 0, meta, end, false);
+        if let Some(told) = told {
+            ended.tell_once_closed(id, told);
+        }
     }
 
     fn run(
@@ -753,7 +764,6 @@ impl SessionManager {
             closing: false,
             transfer,
             awaiting_tap: agent && !kept,
-            unshown: false,
         };
         let close = Close {
             registry: Arc::clone(&self.sessions),
@@ -1484,8 +1494,9 @@ impl Close {
                 let meta = pump.meta.clone();
                 let mut ended = lock(&self.ended);
                 ended.keep(id, screen, pump.delivered, meta, end, pump.view.is_some());
-                if end.lost && (pump.unshown || pump.view.is_none()) {
-                    ended.tell_once_shown(id, Arc::clone(&pump.terminator));
+                if end.lost && pump.terminator.outlives() {
+                    let terminator = Arc::clone(&pump.terminator);
+                    ended.tell_once_closed(id, Box::new(move || terminator.told()));
                 } else {
                     pump.terminator.told();
                 }
@@ -1513,10 +1524,6 @@ impl Close {
 
 /// Moves one session's output from the stream to the view, and into the
 /// screen model whether or not there is one.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each is one state of the session, on its own"
-)]
 struct Pump {
     view_requests: mpsc::Receiver<ViewRequest>,
     id: SessionId,
@@ -1546,8 +1553,6 @@ struct Pump {
     /// An agent's session holds its output until its screen model's tap is
     /// in, or [`AGENT_TAP_WAIT`] passed, or the session closed.
     awaiting_tap: bool,
-    /// The last picture that the stream brought did not reach the view.
-    unshown: bool,
 }
 
 enum Step {
@@ -1862,7 +1867,7 @@ impl Pump {
                 let watched = self.view.is_some();
                 let snapshot = lock(&self.control.screen).end_repaint(same, watched);
                 // Without a view the next one asks for the picture itself.
-                self.unshown = self.show_checkpoint(snapshot).is_err();
+                let _ = self.show_checkpoint(snapshot);
             }
         }
     }

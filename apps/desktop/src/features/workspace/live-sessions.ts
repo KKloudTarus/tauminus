@@ -68,7 +68,7 @@ export class LiveSessions {
       const view = tree.session == null ? undefined : this.#waiting.get(tree.session);
       if (!view) return;
       this.forget(view.id);
-      if (!isOver(view)) left += 1;
+      if (view.end === null) left += 1;
     };
     for (const tab of workspace.tabs) visit(tab.tree);
     return left;

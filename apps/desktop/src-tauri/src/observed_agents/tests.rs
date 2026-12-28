@@ -569,7 +569,9 @@ impl tauminus_app::ports::KeptShells for Left {
         Ok((tauminus_app::ports::HeldNote::default(), size, stream))
     }
 
-    fn forget(&self, _: tauminus_domain::SessionId) {}
+    fn forgets(&self, _: tauminus_domain::SessionId) -> tauminus_app::ports::Told {
+        Box::new(|| ())
+    }
 
     fn set_looks(&self, _: &tauminus_app::held::Looks) {}
 

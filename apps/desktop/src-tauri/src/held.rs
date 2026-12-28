@@ -851,7 +851,7 @@ mod tests {
 
     use tauminus_app::agents::AgentSessions;
     use tauminus_app::held::Looks;
-    use tauminus_app::ports::{HeldNote, KeptSession, KeptShells, KeptState, TerminalStream};
+    use tauminus_app::ports::{HeldNote, KeptSession, KeptShells, KeptState, TerminalStream, Told};
     use tauminus_app::{LocalShells, SessionConfig, SessionManager};
     use tauminus_domain::SessionKind;
     use tauminus_domain::hold::{Rgb, Upgrade};
@@ -904,7 +904,9 @@ mod tests {
             Err("nothing runs".into())
         }
 
-        fn forget(&self, _: SessionId) {}
+        fn forgets(&self, _: SessionId) -> Told {
+            Box::new(|| ())
+        }
 
         fn set_looks(&self, _: &Looks) {}
 

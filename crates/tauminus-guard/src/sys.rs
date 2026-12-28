@@ -58,10 +58,14 @@ pub(crate) fn noted_start(pid: u32) -> Option<u64> {
     now_seconds()
 }
 
+/// Whether [`is_noted`] knows a process by its start alone. Elsewhere another
+/// that got its number within a minute passes too.
+pub(crate) const EXACT_STARTS: bool = cfg!(target_os = "linux");
+
 /// Whether the process of which the system says that it started at `started` is
 /// the one whose start was noted.
 pub(crate) fn is_noted(started: u64, noted: u64) -> bool {
-    if cfg!(target_os = "linux") {
+    if EXACT_STARTS {
         return started == noted;
     }
     started_near(started, noted)

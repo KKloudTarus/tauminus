@@ -397,7 +397,10 @@ fn a_dead_holder_on_a_host_is_told_as_lost() {
         nix::sys::signal::kill(holder, nix::sys::signal::Signal::SIGKILL).unwrap();
         let end = screen.until("nothing more comes").await;
         assert!(matches!(end, Some(TerminalEvent::Lost)), "{end:?}");
-        // What is left goes once the app has noted the loss.
+        // What is left goes once the user closed the tab, not before.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_ne!(host.sessions(), "");
+        screen.stream.terminator.told();
         drop(screen);
         let gone = async {
             while !host.sessions().is_empty() {
@@ -1536,6 +1539,62 @@ exec "$guard" "$@"
     });
 }
 
+/// Its tab says once that it is over. It does not come back at every start, as
+/// one does of which nobody knows what became.
+#[test]
+fn a_session_on_a_host_whose_end_is_known_is_told_once() {
+    let Some(host) = Host::start(&[]) else { return };
+    let unsure = "no record, and no folder known";
+    let cases = ["it ended", "the host started again", "no record", unsure];
+    runtime().block_on(async {
+        for (at, what) in (1..).zip(cases) {
+            let run = host.run();
+            let id = SessionId::new(at);
+            let opened = run.open(id, &SessionOptions::default()).await;
+            let mut one = screen(opened.unwrap());
+            let (record, program) = host.outlived(&mut one, true).await;
+            let _program = Left(program);
+            one.until("nothing more comes").await;
+            if what == unsure {
+                // As when saving it failed: this folder may not be the one it ran in.
+                let mut kept = run.files.load().unwrap().remove(0);
+                kept.socket = None;
+                run.files.save(&kept).unwrap();
+            }
+            drop((one, run));
+            assert!(record.exists(), "{what}");
+            let words = std::fs::read_to_string(&record).unwrap();
+            let mut noted: serde_json::Value = serde_json::from_str(words.trim()).unwrap();
+            match what {
+                "it ended" => {
+                    noted["exit"] = serde_json::json!({ "code": 0, "at": noted["started"] });
+                }
+                "the host started again" => noted["boot"] = "another".into(),
+                _ => std::fs::remove_file(&record).unwrap(),
+            }
+            if record.exists() {
+                std::fs::write(&record, noted.to_string()).unwrap();
+            }
+
+            let run = host.run();
+            let sessions = SessionManager::new(SessionConfig::default());
+            run.shells.restore(&sessions, None).await;
+            let over = || {
+                let one = sessions.list().into_iter().find(|one| one.id == id);
+                one.unwrap().end.is_some()
+            };
+            eventually(what, over).await;
+            if what == unsure {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                assert_eq!(run.files.load().unwrap().len(), 1, "{what}");
+                sessions.close(id).unwrap();
+            }
+            eventually(what, || run.files.load().unwrap().is_empty()).await;
+            eventually(what, || !record.exists()).await;
+        }
+    });
+}
+
 /// The user closed the tab of a session whose holder is gone, and the host
 /// cannot end its program. The app does not ask for ever, and its next start
 /// says what goes on.
@@ -1601,19 +1660,28 @@ exec "$guard" "$@"
                 assert!(record.exists(), "{what}");
             }
 
-            let run = host.run_with(helper.to_str().unwrap());
-            let sessions = SessionManager::new(SessionConfig::default());
-            run.shells.restore(&sessions, None).await;
-            let page = Page::default();
-            sessions.attach_view(id, page.clone()).await.unwrap();
-            eventually(&what, || {
-                let shots = page.0.lock().unwrap();
-                shots.iter().any(|shot| shot.contents.contains(words))
-                    || String::from_utf8_lossy(&page.1.lock().unwrap()).contains(words)
-            })
-            .await;
-            // The next one has nothing to say.
-            eventually(&what, || run.files.load().unwrap().is_empty()).await;
+            for closes in [false, true] {
+                let run = host.run_with(helper.to_str().unwrap());
+                let sessions = SessionManager::new(SessionConfig::default());
+                run.shells.restore(&sessions, None).await;
+                let page = Page::default();
+                sessions.attach_view(id, page.clone()).await.unwrap();
+                eventually(&what, || {
+                    let shots = page.0.lock().unwrap();
+                    shots.iter().any(|shot| shot.contents.contains(words))
+                        || String::from_utf8_lossy(&page.1.lock().unwrap()).contains(words)
+                })
+                .await;
+                // Its view may be in a tab that nobody looks at.
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                assert_eq!(run.files.load().unwrap().len(), 1, "{what}");
+                assert!(record.exists(), "{what}");
+                if closes {
+                    // The next one has nothing to say.
+                    sessions.close(id).unwrap();
+                    eventually(&what, || run.files.load().unwrap().is_empty()).await;
+                }
+            }
             eventually(&what, || !record.exists()).await;
             assert!(program.runs(), "{what}");
         }
@@ -1696,6 +1764,7 @@ for n in $(seq {lists}); do mkdir "$0.$n" 2> /dev/null && exec "$guard" "$@"; do
                     || String::from_utf8_lossy(&page.1.lock().unwrap()).contains(words)
             })
             .await;
+            sessions.close(id).unwrap();
             eventually(&what, || run.files.load().unwrap().is_empty()).await;
         }
     });

@@ -51,30 +51,39 @@ Without the final marker it rejects the list so a live session cannot look lost.
 
 `~/.tauminus/hold`, with a folder for each machine below it on Linux, where home folders
 are shared. A session has three files: a lock the holder keeps for its whole life, a
-socket, and a record. The record says when the program started and how it ended. It
-names both processes by number and start time, so that a number the system has given to
-another process is told apart from them. Where a start cannot be read, the process
-counts as running and is not killed, unless it is a holder whose first connection is
-still open. It holds no secret and nothing the terminal showed. Terminal content is
-never written to a disk.
+socket, and a record. A stop adds a fourth for as long as it runs. The record says when
+the program started and how it ended. It names both processes by number and start time,
+so that a number the system has given to another process is told apart from them. Where
+a start cannot be read, the process counts as running and is not killed, unless it is a
+holder whose first connection is still open. It holds no secret and nothing the terminal
+showed. Terminal content is never written to a disk.
 
 The folder and its files are for their owner only, and a holder accepts only
 connections of the same user.
 
 Only the record tells of a program that outlived its holder. `hold-forget` keeps it
 while that program may run, until the app says that the user was told. The app says so
-once a view was given the words, or the user closed the tab. So a tab that still waits
-behind **Restore session** says it again at the next start. A restored tab in the
-background gets them before anybody looks at it. To wait until it is seen is part of
-#1233, and so are sessions of this computer that were lost while the app was closed.
+once the user closed the tab with the words. That a view was given them is not enough: a
+restored tab in the background gets them before anybody looks at it. So each start says
+it again until the tab is closed. The app also waits for that with a session that was
+lost and of which nothing runs any more. It does not where the end is known, as the
+program ended by itself or with a restart of its machine, nor where a host has nothing
+left that tells of the session. Opening another saved workspace closes the tabs of this
+one, which still counts as well. To change that, and to take what was really shown for
+told, is part of #1233.
+
+`hold-stop` locks a file of its own, `<id>.stop`, while it runs. Meanwhile not even
+an app whose user was told removes the record of a program that goes on, as the stop may
+not have read yet which one to end. A second stop of the session waits for the first.
 
 `hold-stop` succeeds once nothing of the session runs. When there was nothing to end it
 fails and says that. Any other failure means that the program may still run, for example
 because the record cannot be read. It is about the holder that has the session as it
 begins. Another one may take the session's name meanwhile, and even the number. So a
 record that is read later counts only when that holder wrote it, by its number and
-start, or while its first connection is still open. Where nobody can tell, `hold-stop`
-signals nobody else and fails.
+start, or while its first connection is still open. On macOS the noted start is only
+near, so there the number and start have to match a record that was read before. Where
+nobody can tell, `hold-stop` signals nobody else and fails.
 
 When `hold-stop` fails on this computer, the app opens no other shell in its place. On a
 host it goes on trying to end the session. When the host has answered three times in a

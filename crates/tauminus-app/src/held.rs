@@ -204,6 +204,12 @@ pub trait HolderDial: Send + Sync + 'static {
         Box::pin(std::future::ready(Ok(None)))
     }
 
+    /// Whether the last look at a holder that is gone said how it ended: with
+    /// its program or with its machine, or found nothing left that tells of it.
+    fn explained(&self) -> bool {
+        false
+    }
+
     /// Called once the holder was told that the end of its program is known.
     fn over(&self) -> BoxFuture<'_, ()> {
         Box::pin(std::future::ready(()))
@@ -387,7 +393,7 @@ struct Ends {
     renewals: mpsc::Receiver<Renewal>,
     /// Counts the views that lack the scrollback.
     replays: watch::Receiver<u64>,
-    /// The user was told how the session ended.
+    /// The user closed the tab that says how the session ended.
     told: watch::Receiver<bool>,
     /// The session was told that its holder cannot be reached.
     away: bool,
@@ -446,8 +452,9 @@ impl Ends {
             TerminalEvent::Lost
         });
         let taken = self.flush(&mut waiting).await;
-        // What is left of a program that may go on stays until the user was
-        // told of it. If not here, the next start of the app tells.
+        // What is left of a session that was lost stays until the user was
+        // told of it, unless its end is known. If not here, the next start of
+        // the app tells.
         let known = if goes_on {
             taken && orphan.is_some()
         } else {
@@ -457,7 +464,8 @@ impl Ends {
             // If the app dies before that, its next start tells.
             self.events.closed().await;
             let mut told = self.told.clone();
-            if goes_on && told.wait_for(|told| *told).await.is_err() {
+            let wonder = !ended && (goes_on || !dial.explained());
+            if wonder && told.wait_for(|told| *told).await.is_err() {
                 return;
             }
             dial.clear(goes_on).await;
