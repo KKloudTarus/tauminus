@@ -754,6 +754,37 @@ fn a_formula_of_a_python_product_names_it_by_its_keg() {
     }
 }
 
+/// The `hermes-agent` formula numbers its releases itself, so its keg's version
+/// is not Hermes's, with or without a revision. The `aider` formula's is Aider's.
+#[test]
+fn a_formula_with_its_own_numbering_gives_no_version() {
+    for (command, target, version) in [
+        (
+            "hermes",
+            "/opt/homebrew/Cellar/hermes-agent/0.22.4/bin/hermes",
+            None,
+        ),
+        (
+            "aider",
+            "/opt/homebrew/Cellar/aider/0.86.2/libexec/bin/aider",
+            Some("0.86.2"),
+        ),
+    ] {
+        let path = format!("/opt/homebrew/bin/{command}");
+        let found = link(command, &path, target, EntryKind::Native);
+        let installs = resolve(&[found], &[], OsFamily::Posix);
+        assert!(
+            matches!(
+                installs[0].source,
+                Fact::Known(InstallSource::HomebrewFormula(_))
+            ),
+            "{command}"
+        );
+        let read = installs[0].version.as_ref().map(|v| v.version.as_str());
+        assert_eq!(read, version, "{command}");
+    }
+}
+
 #[test]
 fn homebrew_and_winget_installs_name_their_catalog_source() {
     let cask = link(

@@ -678,7 +678,7 @@ fn in_node_keg(target: &str) -> bool {
 
 /// The product whose catalog Homebrew formula or cask, or `WinGet` package,
 /// holds `target`, among `names`. A Homebrew version comes from the keg or
-/// cask directory.
+/// cask directory, unless the formula numbers its releases itself.
 fn install_path(
     target: &str,
     names: &[AgentProduct],
@@ -698,10 +698,12 @@ fn install_path(
                     InstallSource::PyPi(name) => uv_tool(target, name).then_some(None)?,
                     _ => return None,
                 };
-                let version = version.map(|version| Versioned {
-                    version,
-                    from: VersionFrom::InstallPath,
-                });
+                let version = version
+                    .filter(|_| !install.renumbered)
+                    .map(|version| Versioned {
+                        version,
+                        from: VersionFrom::InstallPath,
+                    });
                 Some((product, Fact::Known(install.source), version))
             })
         })

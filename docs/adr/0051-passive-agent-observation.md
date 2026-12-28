@@ -562,8 +562,10 @@ product's command (`agent_inventory::homebrew_program`): the inventory's
 rule, read for a running program on macOS and Linux alike. It holds for a
 script of that name that Python runs too, as the `aider` and `hermes-agent`
 formulas have in their kegs. The command of the `cursor-cli` cask is a shell
-script that execs the Node beside it, so Cursor CLI is told by the script that
-Node runs, at its own path in the cask (`agent_inventory::homebrew_file`).
+script that execs the Node beside it, so Cursor CLI is told by that Node and the
+script it runs, each at its own path in the cask
+(`agent_inventory::homebrew_file`). Another Node with the script's path among
+its arguments may have it as the value of an option, and is not Cursor CLI.
 
 Installed another way than with Homebrew, the same products are found on macOS as
 on Linux (#1175). Oh My Pi, Goose and Kiro CLI are told by a file they keep open

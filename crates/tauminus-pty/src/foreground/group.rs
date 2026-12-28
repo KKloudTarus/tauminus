@@ -540,17 +540,20 @@ fn identify(
             let mut arguments = arguments()?;
             let after = arguments.get_mut(1..).unwrap_or_default();
             // The script is the first argument that is not an option.
-            if let Some(at) = after.iter().position(|a| !a.starts_with('-')) {
-                if let Some(real) = resolve(&after[at]) {
-                    after[at] = real;
-                }
+            if let Some(at) = after.iter().position(|a| !a.starts_with('-'))
+                && let Some(real) = resolve(&after[at])
+            {
+                // It may be the value of an option instead, so the Node must
+                // be the cask's own too.
                 let own = processes().find(|(product, evidence)| {
-                    matches!(evidence, ProcessEvidence::HomebrewScript(file)
-                        if homebrew_file(*product, &after[at], file))
+                    matches!(evidence, ProcessEvidence::HomebrewScript { node, script }
+                        if homebrew_file(*product, executable, node)
+                            && homebrew_file(*product, &real, script))
                 });
                 if let Some((product, _)) = own {
                     return Ok(agent(product, &after[at + 1..]));
                 }
+                after[at] = real;
             }
             match node(after) {
                 // A product that retitles itself shows only its title in

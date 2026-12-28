@@ -1170,6 +1170,20 @@ fn cursors_cask_running_its_script_on_node_is_its_product() {
     // Node with options alone has no script.
     fake.job(300, SHELL, 300, &node, "node --use-system-ca");
     assert_eq!(read(&probe, &lease), ForegroundRead::OtherProcess);
+    // Nor is a path that names no file one.
+    let gone = "/opt/homebrew/Caskroom/cursor-cli/1.0/dist-package/index.js";
+    fake.job(300, SHELL, 300, &node, &format!("node {gone}"));
+    assert_eq!(read(&probe, &lease), ForegroundRead::OtherProcess);
+    // Another Node may have the path as the value of an option, and run
+    // something else.
+    let other = "/opt/homebrew/Cellar/node/26.15.1/bin/node";
+    for line in [
+        format!("node --report-filename {own} -e setInterval(()=>{{}},1000)"),
+        format!("node {own}"),
+    ] {
+        fake.job(300, SHELL, 300, other, &line);
+        assert_eq!(read(&probe, &lease), ForegroundRead::OtherProcess, "{line}");
+    }
 }
 
 /// The `aider` and `hermes-agent` formulas run a console script in their keg

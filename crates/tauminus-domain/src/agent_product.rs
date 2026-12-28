@@ -243,6 +243,9 @@ pub enum Channel {
 pub struct Install {
     pub source: InstallSource,
     pub channel: Fact<Channel>,
+    /// The source numbers its releases apart from the product, so the version
+    /// its folder names is not the product's.
+    pub renumbered: bool,
 }
 
 /// An operating system a product may run on natively.
@@ -597,6 +600,7 @@ const fn npm(package: &'static str) -> Install {
     Install {
         source: InstallSource::Npm(package),
         channel: Fact::Known(Channel::NpmTag("latest")),
+        renumbered: false,
     }
 }
 
@@ -604,6 +608,15 @@ const fn formula(name: &'static str) -> Install {
     Install {
         source: InstallSource::HomebrewFormula(name),
         channel: Fact::Known(Channel::Homebrew),
+        renumbered: false,
+    }
+}
+
+/// A formula whose version is not the product's ([`Install::renumbered`]).
+const fn renumbered_formula(name: &'static str) -> Install {
+    Install {
+        renumbered: true,
+        ..formula(name)
     }
 }
 
@@ -611,6 +624,7 @@ const fn cask(name: &'static str) -> Install {
     Install {
         source: InstallSource::HomebrewCask(name),
         channel: Fact::Known(Channel::Homebrew),
+        renumbered: false,
     }
 }
 
@@ -618,6 +632,7 @@ const fn winget(id: &'static str) -> Install {
     Install {
         source: InstallSource::WinGet(id),
         channel: Fact::Known(Channel::WinGet),
+        renumbered: false,
     }
 }
 
@@ -626,6 +641,7 @@ const fn vendor(channel: Fact<Channel>) -> Install {
     Install {
         source: InstallSource::Vendor,
         channel,
+        renumbered: false,
     }
 }
 
@@ -813,7 +829,7 @@ static CATALOG: [Profile; 18] = [
         ]),
         &[
             vendor(Fact::Known(Channel::SelfUpdate)),
-            formula("hermes-agent"),
+            renumbered_formula("hermes-agent"),
         ],
         ALL_THREE,
         badge("hermes"),
@@ -837,6 +853,7 @@ static CATALOG: [Profile; 18] = [
             Install {
                 source: InstallSource::Npm("@mariozechner/pi-coding-agent"),
                 channel: Fact::Unknown,
+                renumbered: false,
             },
         ],
         ALL_THREE,
@@ -1088,6 +1105,7 @@ static CATALOG: [Profile; 18] = [
             Install {
                 source: InstallSource::PyPi("aider-chat"),
                 channel: Fact::Known(Channel::PyPi),
+                renumbered: false,
             },
             vendor(Fact::Known(Channel::PyPi)),
             formula("aider"),

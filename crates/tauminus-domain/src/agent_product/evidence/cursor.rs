@@ -74,7 +74,10 @@ pub(super) static EVIDENCE: Evidence = Evidence {
         signer: None,
         // The cask's `cursor-agent` execs the Node beside it with this script
         // (seen with 2026.12.23-045d656 on macOS).
-        process: Some(ProcessEvidence::HomebrewScript("dist-package/index.js")),
+        process: Some(ProcessEvidence::HomebrewScript {
+            node: "dist-package/node",
+            script: "dist-package/index.js",
+        }),
         node: NodeRole::Agent,
         launchers: &[],
         retitles: false,
