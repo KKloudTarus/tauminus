@@ -2606,3 +2606,27 @@ async fn an_empty_hook_answer_leaves_a_headless_turn_its_output() {
     let read = world.calls.read(shell, &id).await;
     assert_eq!(read, Ok(Read::Answer("HOOKED".into())));
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_for_an_agent_that_did_not_start_ends_at_once_with_the_failure() {
+    let world = world();
+    let shell = world.shell();
+    let session = shell_id(0x20);
+    let agent = NewAgent {
+        session,
+        token: LaunchToken::from_bytes([0xe5; 16]),
+        cli: AgentCli::ClaudeCode,
+        host: HostRef::Local,
+        folder: Some("/src/shop".into()),
+    };
+    world.calls.register(agent).await.unwrap();
+    let waiting = world.waiting(shell, Some("e5e5e5e5")).await;
+    world.calls.unregister(session);
+    settle().await;
+    assert!(waiting.is_finished());
+    let status = changed(waiting.await.unwrap().unwrap());
+    let failed = (status.state, report(&status).0);
+    assert_eq!(failed, (CallState::Ended, "error"));
+    assert_eq!(world.ids(shell).await, Vec::<String>::new());
+    assert_eq!(world.links().await, []);
+}

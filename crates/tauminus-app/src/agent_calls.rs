@@ -986,12 +986,20 @@ impl AgentCalls {
         Ok(Registered { adapter, intro })
     }
 
-    /// The launch [`register`](Self::register) recorded did not start.
+    /// The launch [`register`](Self::register) recorded did not start: the
+    /// waits for it hear so, and it goes.
     pub fn unregister(&self, session: SessionId) {
-        let mut book = self.lock();
-        if book.agents.remove(&session).is_some() {
-            self.write(LinkWrite::Delete(session.hex()));
-        }
+        let debt = {
+            let mut book = self.lock();
+            let failed = Reason::Error("The agent did not start.".into());
+            let debt = self.apply(&mut book, session, AgentEvent::Ended(failed));
+            // The end drops it, unless something still refers to it.
+            if book.agents.remove(&session).is_some() {
+                self.write(LinkWrite::Delete(session.hex()));
+            }
+            debt
+        };
+        drop(debt);
     }
 
     /// What a session's CLI said outside a hook, as OSC 7501 does.
