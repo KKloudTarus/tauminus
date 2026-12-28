@@ -42,6 +42,11 @@ fn setup() -> Setup {
     }
 }
 
+/// The record of a copy holding `content`, with nothing else in it.
+fn record_of(content: &[u8]) -> String {
+    format!("{}\ntauminus command", digest_hex(content))
+}
+
 fn installed(view: &Result<CommandLineView, String>) -> bool {
     view.as_ref().unwrap().installed
 }
@@ -62,7 +67,7 @@ fn install_puts_a_copy_at_the_stable_path_and_remove_takes_it_away() {
     assert_eq!(fs::read_to_string(&command.copy).unwrap(), "build one");
     assert_eq!(
         fs::read_to_string(command.record()).unwrap(),
-        digest_hex(b"build one")
+        record_of(b"build one")
     );
     let bin = folder.path().join("data").join("bin");
     let value = memory.value.lock().unwrap().clone().unwrap();
@@ -97,7 +102,7 @@ fn an_update_replaces_the_installed_copy_at_the_same_path() {
     assert_eq!(fs::read_to_string(&command.copy).unwrap(), "build two");
     assert_eq!(
         fs::read_to_string(command.record()).unwrap(),
-        digest_hex(b"build two")
+        record_of(b"build two")
     );
     // An older copy of ours stays recognised across updates.
     *helper.lock().unwrap() = Some("build three");
@@ -189,7 +194,7 @@ fn a_copy_left_behind_after_remove_is_taken_over_by_the_next_install() {
     assert_eq!(fs::read_to_string(&command.copy).unwrap(), "build two");
     assert_eq!(
         fs::read_to_string(command.record()).unwrap(),
-        digest_hex(b"build two")
+        record_of(b"build two")
     );
     let bin = folder.path().join("data").join("bin");
     let value = memory.value.lock().unwrap().clone().unwrap();
@@ -258,7 +263,7 @@ fn a_failed_record_write_or_path_update_leaves_state_as_it_was() {
     assert_eq!(fs::read_to_string(&command.copy).unwrap(), "build one");
     assert_eq!(
         fs::read_to_string(command.record()).unwrap(),
-        digest_hex(b"build one")
+        record_of(b"build one")
     );
 }
 
@@ -296,26 +301,156 @@ fn remove_keeps_the_record_when_a_running_copy_stays_behind() {
 
 #[cfg(windows)]
 #[test]
-fn a_running_command_is_moved_aside_for_the_new_one() {
+fn a_running_command_is_moved_aside_and_that_file_alone_goes_later() {
     let folder = tempfile::tempdir().unwrap();
-    let source = folder.path().join("source");
-    let target = folder.path().join("bin").join(NAME);
-    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let source = folder.path().join("helper.exe");
+    fs::copy(std::env::var_os("ComSpec").unwrap(), &source).unwrap();
+    let old = digest_hex(&fs::read(&source).unwrap());
+    let helper_path = source.clone();
+    let command = CommandLine {
+        copy: folder.path().join("data").join("bin").join(NAME),
+        helper: Arc::new(move || Some(helper_path.clone())),
+        shells: Box::new(UserPath(Arc::new(Memory::default()))),
+        changing: Mutex::default(),
+    };
+    command.install().unwrap();
+    let bin = command.copy.parent().unwrap();
+    fs::write(bin.join("tauminus.old-my-backup"), "mine").unwrap();
     // Windows holds a running program's file: it can be moved, not overwritten.
-    fs::copy(std::env::var_os("ComSpec").unwrap(), &target).unwrap();
-    let mut running = std::process::Command::new(&target)
+    let mut running = std::process::Command::new(&command.copy)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
     fs::write(&source, "new").unwrap();
-    let replaced = replace(&source, &target);
+    let refreshed = command.refresh();
+    let record = fs::read_to_string(command.record()).unwrap();
+    let moved = record
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("old {old} ")))
+        .map(|name| bin.join(name));
+    let kept = moved.as_deref().is_some_and(Path::exists);
     running.kill().unwrap();
     running.wait().unwrap();
-    replaced.unwrap();
-    assert_eq!(fs::read_to_string(&target).unwrap(), "new");
-    // What was moved aside goes with the next replacement.
+    refreshed.unwrap();
+    assert!(kept, "{record}");
+    assert_eq!(fs::read_to_string(&command.copy).unwrap(), "new");
+    // What was moved aside goes with the next replacement, and only that.
     fs::write(&source, "newer").unwrap();
-    replace(&source, &target).unwrap();
-    assert_eq!(fs::read_dir(target.parent().unwrap()).unwrap().count(), 1);
+    command.refresh().unwrap();
+    let mut names: Vec<_> = fs::read_dir(bin)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort_unstable();
+    let ours = [NAME.to_owned(), format!("{NAME}.sha256")];
+    assert_eq!(
+        names,
+        [&ours[..], &["tauminus.old-my-backup".into()]].concat()
+    );
+    assert_eq!(
+        fs::read_to_string(command.record()).unwrap(),
+        record_of(b"newer")
+    );
+}
+
+#[test]
+fn a_moved_aside_copy_that_changed_since_stays() {
+    let Setup {
+        folder: _folder,
+        command,
+        ..
+    } = setup();
+    command.install().unwrap();
+    let changed = command.copy.with_file_name("tauminus.old-changed");
+    fs::write(&changed, "mine now").unwrap();
+    let record = format!(
+        "{}\nold {} tauminus.old-changed",
+        record_of(b"build one"),
+        digest_hex(b"what was moved")
+    );
+    fs::write(command.record(), record).unwrap();
+    command.remove().unwrap();
+    assert_eq!(fs::read_to_string(&changed).unwrap(), "mine now");
+    assert!(!command.copy.exists() && !command.record().exists());
+}
+
+#[test]
+fn a_bare_digest_of_an_earlier_build_counts_only_beside_its_copy() {
+    let Setup {
+        folder: _folder,
+        command,
+        helper,
+        ..
+    } = setup();
+    command.install().unwrap();
+    fs::write(command.record(), digest_hex(b"build one")).unwrap();
+    *helper.lock().unwrap() = Some("build two");
+    command.refresh().unwrap();
+    assert_eq!(fs::read_to_string(&command.copy).unwrap(), "build two");
+    fs::write(command.record(), digest_hex(b"build two")).unwrap();
+    fs::remove_file(&command.copy).unwrap();
+    assert!(command.install().unwrap_err().contains("not Tauminus's"));
+    command.remove().unwrap();
+    assert_eq!(
+        fs::read_to_string(command.record()).unwrap(),
+        digest_hex(b"build two")
+    );
+}
+
+#[test]
+fn a_users_files_beside_the_command_survive_install_refresh_and_remove() {
+    let Setup {
+        folder: _folder,
+        command,
+        helper,
+        ..
+    } = setup();
+    let bin = command.copy.parent().unwrap();
+    fs::create_dir_all(bin).unwrap();
+    let files = ["tauminus.old-my-backup", "tauminus.new"].map(|name| bin.join(name));
+    for file in &files {
+        fs::write(file, "mine").unwrap();
+    }
+    let kept = |after: &str| {
+        for file in &files {
+            let now = fs::read_to_string(file).ok();
+            assert_eq!(now.as_deref(), Some("mine"), "{file:?} after {after}");
+        }
+    };
+    assert!(installed(&command.install()));
+    kept("install");
+    *helper.lock().unwrap() = Some("build two");
+    command.refresh().unwrap();
+    assert_eq!(fs::read_to_string(&command.copy).unwrap(), "build two");
+    kept("refresh");
+    assert!(!installed(&command.remove()));
+    kept("remove");
+}
+
+#[test]
+fn a_record_tauminus_did_not_write_is_refused_and_stays() {
+    // Words, and what looks like a digest of a copy that is not there.
+    for theirs in ["someone's checksum", &digest_hex(b"other")] {
+        let Setup {
+            folder: _folder,
+            command,
+            memory,
+            ..
+        } = setup();
+        fs::create_dir_all(command.copy.parent().unwrap()).unwrap();
+        fs::write(command.record(), theirs).unwrap();
+        let kept = || fs::read_to_string(command.record()).ok();
+        let why = command.install().unwrap_err();
+        assert!(
+            why.contains(".sha256") && why.contains("not Tauminus's"),
+            "{why}"
+        );
+        assert!(!command.copy.exists());
+        assert_eq!(*memory.writes.lock().unwrap(), 0);
+        assert_eq!(kept().as_deref(), Some(theirs));
+        command.refresh().unwrap();
+        command.remove().unwrap();
+        assert_eq!(kept().as_deref(), Some(theirs));
+    }
 }

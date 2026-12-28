@@ -4,14 +4,16 @@
 //! The `tauminus` command the user installs on `PATH` (#1187).
 //!
 //! It is a second copy of the build's helper at `bin/tauminus[.exe]` in the
-//! app's data, so its path stays the same across updates. Each write records
-//! the copy's SHA-256 digest beside it in `<copy>.sha256`, so Tauminus only
-//! replaces or removes a copy it wrote. Windows adds `bin` to the user's
-//! `Path`; Unix links the copy into `~/.local/bin`, and both change only what
-//! is Tauminus's own.
+//! app's data, so its path stays the same across updates. The user can write
+//! that folder, so a name alone makes no file Tauminus's: `<copy>.sha256`
+//! records the copy's SHA-256 digest and the old copies an update moved aside,
+//! and Tauminus only replaces or removes what the record names and still
+//! matches. Windows adds `bin` to the user's `Path`; Unix links the copy into
+//! `~/.local/bin`, and both change only what is Tauminus's own.
 
+use std::fmt::Write as _;
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -21,7 +23,7 @@ use specta::Type;
 use tauri::Manager as _;
 use tracing::warn;
 
-use crate::call_setup::{Helper, NAME, replace};
+use crate::call_setup::{Helper, MOVED_ASIDE, NAME, replace};
 use crate::ipc::{CommandError, ErrorCode};
 
 #[cfg(unix)]
@@ -59,9 +61,73 @@ pub(crate) struct CommandLineView {
     warning: Option<String>,
 }
 
+/// The second line of a record, which no checksum file of anyone else has.
+const MARK: &str = "tauminus command";
+
+/// What `<copy>.sha256` says Tauminus made.
+#[derive(Debug, Clone, Default)]
+struct Record {
+    /// The digest of the copy.
+    copy: String,
+    /// It has [`MARK`]. An earlier build wrote the digest alone, which counts
+    /// only beside its copy.
+    marked: bool,
+    /// Old copies moved aside while they ran, by file name and digest.
+    old: Vec<(String, String)>,
+}
+
+impl Record {
+    /// `None` for text that is not a record.
+    fn parse(text: &str) -> Option<Self> {
+        let is_digest =
+            |text: &str| text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit());
+        let mut lines = text.lines();
+        let mut record = Self {
+            copy: lines.next()?.trim().to_owned(),
+            ..Self::default()
+        };
+        if !is_digest(&record.copy) {
+            return None;
+        }
+        match lines.next() {
+            None => return Some(record),
+            Some(MARK) => record.marked = true,
+            Some(_) => return None,
+        }
+        for line in lines {
+            let (digest, name) = line.strip_prefix("old ")?.split_once(' ')?;
+            // Only a name an update gives, beside the copy.
+            if !is_digest(digest) || !name.starts_with(MOVED_ASIDE) || name.contains(['/', '\\']) {
+                return None;
+            }
+            record.old.push((name.to_owned(), digest.to_owned()));
+        }
+        Some(record)
+    }
+
+    fn text(&self) -> String {
+        let mut text = format!("{}\n{MARK}", self.copy);
+        for (name, digest) in &self.old {
+            let _ = write!(text, "\nold {digest} {name}");
+        }
+        text
+    }
+}
+
+/// Whether the file at `path` is there with `digest`.
+fn has(path: &Path, digest: &str) -> bool {
+    fs::read(path).is_ok_and(|bytes| digest_hex(&bytes) == digest)
+}
+
+fn foreign(path: &Path) -> String {
+    format!(
+        "{} is already there and is not Tauminus's. Move it and try again.",
+        path.display()
+    )
+}
+
 struct FirstUndo {
-    prev_record: Option<Vec<u8>>,
-    record_existed: bool,
+    previous_record: Option<String>,
     created_dirs: Vec<PathBuf>,
 }
 
@@ -72,16 +138,32 @@ impl CommandLine {
         PathBuf::from(path)
     }
 
+    /// The record when Tauminus wrote it: one marked so, or a bare digest of
+    /// the copy beside it.
+    fn recorded(&self) -> Option<Record> {
+        let record = Record::parse(&fs::read_to_string(self.record()).ok()?)?;
+        (record.marked || has(&self.copy, &record.copy)).then_some(record)
+    }
+
     /// Returns the copy and record when the copy exists and matches the digest
     /// Tauminus recorded.
-    fn owned(&self) -> Option<(Vec<u8>, String)> {
+    fn owned(&self) -> Option<(Vec<u8>, Record)> {
         let copy = fs::read(&self.copy).ok()?;
-        let record = fs::read_to_string(self.record()).ok()?;
-        (record.trim() == digest_hex(&copy)).then_some((copy, record))
+        let record = self.recorded()?;
+        (record.copy == digest_hex(&copy)).then_some((copy, record))
     }
 
     fn is_ours(&self) -> bool {
         self.owned().is_some()
+    }
+
+    /// Removes the old copies the record names that no longer run. One that
+    /// changed is not Tauminus's any more, and stays.
+    fn sweep(&self, record: &mut Record) {
+        record.old.retain(|(name, digest)| {
+            let old = self.copy.with_file_name(name);
+            has(&old, digest) && fs::remove_file(&old).is_err()
+        });
     }
 
     fn view(&self) -> Result<CommandLineView, String> {
@@ -100,13 +182,53 @@ impl CommandLine {
         format!("{} could not be written: {error}.", self.copy.display())
     }
 
-    fn write_record(&self, bytes: &[u8]) -> Result<(), String> {
+    /// Writes over a record that is Tauminus's.
+    fn write_record(&self, record: &Record) -> Result<(), String> {
         let path = self.record();
-        fs::write(&path, digest_hex(bytes))
+        fs::write(&path, record.text())
             .map_err(|error| format!("{} could not be written: {error}.", path.display()))
     }
 
-    fn restore_owned(&self, copy: &[u8], record: &str) {
+    /// Records a first copy, in a new file or in a record Tauminus wrote.
+    /// Gives the record and the text that was there.
+    fn claim_record(&self, copy: &str) -> Result<(Record, Option<String>), String> {
+        let path = self.record();
+        let mut record = Record {
+            copy: copy.to_owned(),
+            marked: true,
+            old: Vec::new(),
+        };
+        let failed =
+            |error: io::Error| format!("{} could not be written: {error}.", path.display());
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(record.text().as_bytes()) {
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                    return Err(failed(error));
+                }
+                Ok((record, None))
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let previous = fs::read_to_string(&path).ok();
+                let ours = previous.as_deref().and_then(Record::parse);
+                let Some(ours) = ours.filter(|record| record.marked) else {
+                    return Err(foreign(&path));
+                };
+                record.old = ours.old;
+                self.write_record(&record)?;
+                Ok((record, previous))
+            }
+            Err(error) => Err(failed(error)),
+        }
+    }
+
+    /// Puts the previous copy back, and records what is at the path then.
+    fn restore_owned(&self, copy: &[u8], record: &Record) {
         if fs::read(&self.copy).ok().as_deref() != Some(copy) {
             let _ = fs::write(&self.copy, copy);
             #[cfg(unix)]
@@ -115,18 +237,20 @@ impl CommandLine {
                 let _ = fs::set_permissions(&self.copy, fs::Permissions::from_mode(0o700));
             }
         }
-        if fs::read_to_string(self.record()).ok().as_deref() != Some(record) {
-            let _ = fs::write(self.record(), record);
+        if let Ok(now) = fs::read(&self.copy) {
+            let _ = self.write_record(&Record {
+                copy: digest_hex(&now),
+                ..record.clone()
+            });
         }
     }
 
     fn undo_first(&self, undo: &FirstUndo) {
         let _ = fs::remove_file(&self.copy);
-        if let Some(bytes) = &undo.prev_record {
-            let _ = fs::write(self.record(), bytes);
-        } else if !undo.record_existed {
-            let _ = fs::remove_file(self.record());
-        }
+        let _ = match &undo.previous_record {
+            Some(text) => fs::write(self.record(), text),
+            None => fs::remove_file(self.record()),
+        };
         undo_dirs(&undo.created_dirs);
     }
 
@@ -134,24 +258,32 @@ impl CommandLine {
     fn replace_owned(
         &self,
         helper: &Path,
-        prev_copy: &[u8],
-        prev_record: &str,
-    ) -> Result<(), String> {
-        replace(helper, &self.copy).map_err(|error| self.write_failed(&error))?;
+        previous_copy: &[u8],
+        previous: &Record,
+    ) -> Result<Record, String> {
+        let aside = replace(helper, &self.copy).map_err(|error| self.write_failed(&error))?;
+        let mut record = previous.clone();
+        record.marked = true;
+        let aside = aside.as_deref().and_then(Path::file_name);
+        if let Some(name) = aside.and_then(|name| name.to_str()) {
+            record.old.push((name.to_owned(), previous.copy.clone()));
+        }
         let recorded = fs::read(&self.copy)
             .map_err(|error| self.write_failed(&error))
-            .and_then(|bytes| self.write_record(&bytes));
+            .and_then(|bytes| {
+                record.copy = digest_hex(&bytes);
+                self.sweep(&mut record);
+                self.write_record(&record)
+            });
         if let Err(error) = recorded {
-            self.restore_owned(prev_copy, prev_record);
+            self.restore_owned(previous_copy, previous);
             return Err(error);
         }
-        Ok(())
+        Ok(record)
     }
 
     /// Writes `bytes` to a brand-new copy without overwriting anything.
     fn create_copy(&self, bytes: &[u8]) -> Result<(), String> {
-        use std::io::Write as _;
-
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -162,10 +294,7 @@ impl CommandLine {
         let mut file = match options.open(&self.copy) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                return Err(format!(
-                    "{} is already there and is not Tauminus's. Move it and try again.",
-                    self.copy.display()
-                ));
+                return Err(foreign(&self.copy));
             }
             Err(error) => return Err(self.write_failed(&error)),
         };
@@ -187,42 +316,42 @@ impl CommandLine {
     }
 
     /// Creates the first copy and its record without overwriting anything
-    /// already there, returning what a failed shell update must undo.
+    /// that is not Tauminus's, returning what a failed shell update must undo.
     fn create_first(&self, helper: &Path) -> Result<FirstUndo, String> {
         let bytes = fs::read(helper).map_err(|error| self.write_failed(&error))?;
         let folder = self
             .copy
             .parent()
             .ok_or_else(|| self.write_failed(&io::Error::from(io::ErrorKind::InvalidInput)))?;
-        let prev_record = fs::read(self.record()).ok();
-        let record_existed = prev_record.is_some() || fs::symlink_metadata(self.record()).is_ok();
-        let undo = FirstUndo {
-            prev_record,
-            record_existed,
-            created_dirs: missing_ancestors(folder),
-        };
+        let created_dirs = missing_ancestors(folder);
         if let Err(error) = fs::create_dir_all(folder) {
-            undo_dirs(&undo.created_dirs);
+            undo_dirs(&created_dirs);
             return Err(self.write_failed(&error));
         }
         if let Err(error) = self.create_copy(&bytes) {
-            undo_dirs(&undo.created_dirs);
+            undo_dirs(&created_dirs);
             return Err(error);
         }
-        if let Err(error) = self.write_record(&bytes) {
-            self.undo_first(&undo);
-            return Err(error);
+        match self.claim_record(&digest_hex(&bytes)) {
+            Ok((_, previous_record)) => Ok(FirstUndo {
+                previous_record,
+                created_dirs,
+            }),
+            Err(error) => {
+                let _ = fs::remove_file(&self.copy);
+                undo_dirs(&created_dirs);
+                Err(error)
+            }
         }
-        Ok(undo)
     }
 
     fn install(&self) -> Result<CommandLineView, String> {
         let _one = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
         let helper = self.helper_path()?;
-        if let Some((prev_copy, prev_record)) = self.owned() {
-            self.replace_owned(&helper, &prev_copy, &prev_record)?;
+        if let Some((previous_copy, previous)) = self.owned() {
+            let record = self.replace_owned(&helper, &previous_copy, &previous)?;
             if let Err(error) = self.shells.add(&self.copy) {
-                self.restore_owned(&prev_copy, &prev_record);
+                self.restore_owned(&previous_copy, &record);
                 return Err(error);
             }
         } else {
@@ -238,9 +367,21 @@ impl CommandLine {
     fn remove(&self) -> Result<CommandLineView, String> {
         let _one = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
         self.shells.remove(&self.copy)?;
-        // If the copy runs right now, its record stays so a later install knows it.
-        if self.is_ours() && fs::remove_file(&self.copy).is_ok() {
-            let _ = fs::remove_file(self.record());
+        if let Some(mut record) = self.recorded() {
+            // A copy that runs right now stays, and its record with it, so
+            // that a later install knows it.
+            let gone = if self.is_ours() {
+                fs::remove_file(&self.copy).is_ok()
+            } else {
+                fs::symlink_metadata(&self.copy)
+                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+            };
+            self.sweep(&mut record);
+            if gone && record.old.is_empty() {
+                let _ = fs::remove_file(self.record());
+            } else {
+                let _ = self.write_record(&record);
+            }
         }
         self.view()
     }
@@ -251,17 +392,16 @@ impl CommandLine {
         if !self.shells.finds(&self.copy)? {
             return Ok(());
         }
-        let Some((prev_copy, prev_record)) = self.owned() else {
+        let Some((previous_copy, previous)) = self.owned() else {
             return Ok(());
         };
         let helper = self.helper_path()?;
-        self.replace_owned(&helper, &prev_copy, &prev_record)
+        self.replace_owned(&helper, &previous_copy, &previous)
+            .map(drop)
     }
 }
 
 fn digest_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-
     let mut hex = String::with_capacity(64);
     for byte in Sha256::digest(bytes) {
         let _ = write!(hex, "{byte:02x}");

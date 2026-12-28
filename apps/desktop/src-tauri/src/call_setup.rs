@@ -9,7 +9,7 @@
 //! stays pinned, so that nothing changes or moves it while the app runs.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(windows)]
@@ -82,40 +82,49 @@ fn verified_copy(source: &Path, digest: &str, bin: &Path) -> io::Result<PinnedIm
     PinnedImage::verify(&copy, digest, LIMIT)
 }
 
-/// Puts a whole copy of `source` at `target`, unless it is there already.
-pub(crate) fn replace(source: &Path, target: &Path) -> io::Result<()> {
+/// What the name of a running copy moved out of the way starts with.
+pub(crate) const MOVED_ASIDE: &str = "tauminus.old-";
+
+/// Puts a whole copy of `source` at `target`, unless it is there already. The
+/// folder is the user's to write: every other file made here gets a new name,
+/// created so that nothing already there is opened, and none is removed by its
+/// name. Gives where a copy that runs was moved, which only the caller may
+/// remove.
+pub(crate) fn replace(source: &Path, target: &Path) -> io::Result<Option<PathBuf>> {
     let bytes = fs::read(source)?;
     if fs::read(target).is_ok_and(|now| now == bytes) {
-        return Ok(());
+        return Ok(None);
     }
     let folder = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
     fs::create_dir_all(folder)?;
-    // What an earlier replacement moved aside and no longer runs.
-    for old in fs::read_dir(folder)?.flatten() {
-        if old
-            .file_name()
-            .to_string_lossy()
-            .starts_with("tauminus.old-")
-        {
-            let _ = fs::remove_file(old.path());
-        }
-    }
-    let new = folder.join("tauminus.new");
-    fs::write(&new, bytes)?;
+    let mut new = tempfile::Builder::new()
+        .prefix("tauminus.new-")
+        .tempfile_in(folder)?;
+    new.write_all(&bytes)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&new, fs::Permissions::from_mode(0o700))?;
+        new.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o700))?;
     }
-    match fs::rename(&new, target) {
+    match new.into_temp_path().persist(target) {
+        Ok(()) => Ok(None),
         // Windows does not overwrite a program that runs, and lets it move.
-        Err(_) if cfg!(windows) && target.exists() => {
-            let since = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
-            let aside = folder.join(format!("tauminus.old-{}", since.as_nanos()));
-            fs::rename(target, aside)?;
-            fs::rename(&new, target)
+        Err(refused) if cfg!(windows) && target.exists() => {
+            // The empty file holds the name until the old copy takes it.
+            let aside = tempfile::Builder::new()
+                .prefix(MOVED_ASIDE)
+                .tempfile_in(folder)?
+                .into_temp_path();
+            fs::rename(target, &aside)?;
+            let aside = aside.keep()?;
+            if let Err(error) = refused.path.persist(target) {
+                let _ = fs::rename(&aside, target);
+                return Err(error.error);
+            }
+            Ok(Some(aside))
         }
-        renamed => renamed,
+        Err(refused) => Err(refused.error),
     }
 }
 
