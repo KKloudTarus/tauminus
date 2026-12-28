@@ -36,7 +36,14 @@ import {
   Wrench,
 } from "@/design/icons.tsx";
 import { SIDEBAR_ROW } from "@/features/sidebar/sidebar-style.ts";
-import { composing, focusFellBack, isTextField, layerOpen, useFieldFocus } from "@/design/focus.ts";
+import {
+  composing,
+  focusFellBack,
+  isTextField,
+  layerOpen,
+  noteInput,
+  useFieldFocus,
+} from "@/design/focus.ts";
 import { AutoInputReport } from "@/features/terminal/AutoInputReport.tsx";
 import { PasteConfirmDialog } from "@/features/terminal/PasteConfirmDialog.tsx";
 import { ToastProvider, useToast } from "@/design/Toast.tsx";
@@ -398,7 +405,10 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
   // hands would send the rest to the agent. Counted here, where the input of every terminal,
   // prompt and phone bar passes. What a terminal answers by itself raises none of these events.
   useEffect(() => {
-    const note = () => shell.workspace.noteChoice();
+    const note = () => {
+      noteInput();
+      shell.workspace.noteChoice();
+    };
     // A press, a click or a scroll counts on a pane, its input bar or a connection's question. A
     // press or a click counts also in a text field, a row of a tree and an editor, which may be
     // read-only: the next Enter there is not for the agent.

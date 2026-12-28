@@ -1957,7 +1957,7 @@ describe("opening a row whose agent has no pane", () => {
 
   it("leaves a dialog its keyboard when the pane attached while the list failed", async () => {
     const made = await restoredAttaching();
-    const { app, agents, backend, toasts, agent } = made;
+    const { app, agents, backend, toasts, shell } = made;
     agents.report(agents.openPlain(startRequest), {
       activity: "needsInput",
       inputKind: "permission",
@@ -1966,7 +1966,8 @@ describe("opening a row whose agent has no pane", () => {
     await made.attach();
     await trigger().click();
     await keepsFocus(shownFlyout, made.release);
-    expect(app.workspace.activeTab?.id).toBe(agent.id);
+    // Its tab is not shown behind the flyout: showing a tab is a handoff too.
+    expect(app.workspace.activeTab?.id).toBe(shell.id);
     expect(toasts).toEqual([]);
     expect(backend.attached).toEqual(["session-1"]);
   });
@@ -2517,8 +2518,8 @@ describe("a notice that arrives before the first list of agents", () => {
       await page.getByRole("button", { name: "Checking for input…" }).click();
       await waitFor(() => expect(shownFlyout()?.contains(document.activeElement)).toBe(true));
       await listedAtLast(app, listAgents, fails);
-      // The agent is shown behind it.
-      expect(app.workspace.activeTab?.id).not.toBe(work.tabId);
+      // Nothing is shown behind it: showing a tab is a handoff too.
+      expect(app.workspace.activeTab?.id).toBe(work.tabId);
       expect(shownFlyout()?.contains(document.activeElement)).toBe(true);
       await userEvent.keyboard("{ArrowDown}{Enter}");
       await settle();
@@ -3185,8 +3186,9 @@ describe("another place that takes the keyboard while an agent is looked for", (
     },
   );
 
-  it("still opens the agent when a new field takes the keyboard by itself", async () => {
+  it("keeps the keyboard in a new field that takes it by itself, the agent opening behind", async () => {
     const { app, backend } = await paneless();
+    const shown = app.workspace.activeTab?.id;
     const release = backend.hold();
     await codexRow().click();
     await waitFor(() => expect(backend.lists).toBe(1));
@@ -3195,8 +3197,11 @@ describe("another place that takes the keyboard while an agent is looked for", (
     field.focus();
     release();
     await waitFor(() => expect(backend.attached).toEqual(["session-1"]));
-    await waitFor(() => expect(app.workspace.activeTab?.kind).toBe("agent"));
-    await focusIn(app.workspace.activeTab!.focused);
+    await settle();
+    await settle();
+    expect(app.workspace.activeTab?.id).toBe(shown);
+    expect(app.workspace.getSnapshot().tabs.some((tab) => tab.kind === "agent")).toBe(true);
+    expect(document.activeElement).toBe(field);
   });
 
   it("gives way to a click in a read-only editor", async () => {
@@ -4023,14 +4028,20 @@ describe("a notice clicked on the phone", () => {
     expect(app.getState().navSheet).toBe(true);
   });
 
-  it("opens its agent for a person who is back in Terminal", async () => {
-    const { app, listAgents, click, takesKeys } = await narrow(390, true);
+  it("opens its agent behind for a person who went to Hosts and back to Terminal", async () => {
+    const { app, backend, listAgents, click } = await narrow(390, true);
+    const shown = app.workspace.activeTab?.id;
     click("no pane");
     await view("Hosts").click();
     await view("Terminal").click();
     await waitFor(() => expect(app.agentActivity.phoneTerminalVisible).toBe(true));
     await listedAtLast(app, listAgents, false);
-    await takesKeys("no pane");
+    // Those presses were newer choices: the agent's tab is not shown and takes no key.
+    expect(backend.attached).toEqual(["session-1"]);
+    expect(app.workspace.activeTab?.id).toBe(shown);
+    await userEvent.keyboard("y");
+    await settle();
+    expect(backend.written).toEqual([]);
   });
 });
 
@@ -4184,7 +4195,8 @@ describe("a dialog opened while an agent is looked for", () => {
     await keepsFocus(shownFlyout, release);
     expect(backend.attached).toEqual(["session-1"]);
     expect(tabs()).toHaveLength(before + 1);
-    expect(app.workspace.activeTab?.kind).toBe("agent");
+    // The new tab stays behind the flyout: showing it is a handoff too.
+    expect(app.workspace.activeTab?.kind).not.toBe("agent");
     await expect.element(flyout()).toBeVisible();
   });
 
@@ -4223,7 +4235,8 @@ describe("a dialog opened while an agent is looked for", () => {
       await rowButton(/^Claude Code\./u).click({ button: "right" });
       window.tauminusSentToHost = [];
       await keepsFocus(openMenu, release);
-      expect(app.workspace.activeTab?.kind).toBe("agent");
+      // Nothing is shown behind it: showing a tab is a handoff too.
+      expect(app.workspace.activeTab?.kind).not.toBe("agent");
       await userEvent.keyboard("{ArrowDown}");
       expect(openMenu()?.contains(document.activeElement)).toBe(true);
       await userEvent.keyboard("{Enter}");
@@ -4241,8 +4254,9 @@ describe("a dialog opened while an agent is looked for", () => {
     await waitFor(() => expect(backend.lists).toBe(1));
     await page.getByRole("button", { name: "tauminus", exact: true }).click();
     await keepsFocus(openMenu, release);
-    await waitFor(() => expect(app.start.getSnapshot().open).toBe(false));
     await settle();
+    // No tab is shown behind it, so Start stays.
+    expect(app.start.getSnapshot().open).toBe(true);
     await userEvent.keyboard("{ArrowDown}");
     expect(openMenu()?.contains(document.activeElement)).toBe(true);
     expect(backend.attached).toEqual(["session-1"]);

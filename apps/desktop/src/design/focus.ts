@@ -15,8 +15,10 @@ export function useFieldFocus() {
   useEffect(() => {
     const root = document.documentElement;
     const keyboard = () => root.removeAttribute("data-pointer-focus");
-    const pointer = () => {
+    const pointer = ({ pointerType }: PointerEvent) => {
       presses += 1;
+      // A finger may be about to scroll: its press counts once it is a tap, with the click.
+      if (pointerType !== "touch") noteInput();
       root.toggleAttribute("data-pointer-focus", true);
       window.addEventListener("keydown", keyboard, { capture: true, once: true });
     };
@@ -26,9 +28,11 @@ export function useFieldFocus() {
       if (from instanceof Element && !from.closest(OVERLAY) && isTextField(target)) moves += 1;
     };
     window.addEventListener("pointerdown", pointer, true);
+    window.addEventListener("click", noteInput, true);
     window.addEventListener("focusin", moved, true);
     return () => {
       window.removeEventListener("pointerdown", pointer, true);
+      window.removeEventListener("click", noteInput, true);
       window.removeEventListener("focusin", moved, true);
       window.removeEventListener("keydown", keyboard, true);
       keyboard();
@@ -102,12 +106,58 @@ export function noFieldSince(): () => boolean {
   };
 }
 
-/** Answers whether nothing opened over the page after this call, and {@link noFieldSince}. */
-export function noneOpenedSince(): () => boolean {
-  // Weak too: a dialog that closes meanwhile goes, with what was typed.
+/** Counts the person's keys, typing and presses in this window: each is a choice of theirs. */
+let inputs = 0;
+
+/** Counts one of those, also where the keyboard already was. */
+export function noteInput(): void {
+  inputs += 1;
+}
+
+/** Orders the picks and what the app hands the keyboard to. */
+let clock = 0;
+
+/** What the app gave the keyboard to last as the rest of a pick, and when. */
+let handed: { readonly element: WeakRef<Element>; readonly at: number } | undefined;
+
+/** Runs `move`, the app's own handoff of the keyboard: where it lands is no newer place of the person's. */
+export function handKeyboard(move: () => void): void {
+  const before = typeof document === "undefined" ? null : document.activeElement;
+  move();
+  const after = typeof document === "undefined" ? null : document.activeElement;
+  if (after && after !== before && after !== document.body)
+    handed = { element: new WeakRef(after), at: (clock += 1) };
+}
+
+/** Whether `element` can no longer have the keyboard: it left the page, or it is hidden. */
+const gone = (element: Element | undefined) =>
+  !element?.isConnected ||
+  (element instanceof HTMLElement && (!element.checkVisibility() || !!element.closest("[inert]")));
+
+/**
+ * The one question of every late handoff, which shows a tab or moves the keyboard: answers whether
+ * the person is still where they were at this call, the pick. They typed, pressed and clicked
+ * nothing since, also where the keyboard was, and nothing opened over the page. The element with
+ * the keyboard is the one of the pick, or where the app handed it since. Or that element left the
+ * page: the keyboard fell back to the page, or went back where the layer of the pick got it from.
+ */
+export function stillAtPick(): () => boolean {
+  if (typeof document === "undefined") return () => true;
+  const [inputsThen, at] = [inputs, (clock += 1)];
+  // Weak, as the answer may be kept for long: a dialog that closes meanwhile goes, with what was typed.
   const then = new WeakSet(openOverlays());
-  const noField = noFieldSince();
-  return () => openOverlays().every((one) => then.has(one)) && noField();
+  const active = document.activeElement;
+  const pick = active === null ? undefined : new WeakRef(active);
+  const opener = active?.closest(OVERLAY) ? outside : undefined;
+  return () => {
+    if (inputs !== inputsThen || !openOverlays().every((one) => then.has(one))) return false;
+    const now = document.activeElement;
+    const there = pick?.deref();
+    if (now === there) return true;
+    if (handed && handed.at > at && handed.element.deref() === now) return true;
+    if (!gone(there)) return false;
+    return focusFellBack() || now === opener?.deref();
+  };
 }
 
 const DISMISS = "tm-dismiss";

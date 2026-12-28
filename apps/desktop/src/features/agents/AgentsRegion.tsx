@@ -37,7 +37,7 @@ import {
 } from "@/design/icons.tsx";
 import { IconButton } from "@/design/Button.tsx";
 import { cx } from "@/design/cx.ts";
-import { noneOpenedSince } from "@/design/focus.ts";
+import { stillAtPick } from "@/design/focus.ts";
 import { AgentIcon } from "@/design/BrandMark.tsx";
 import { type MenuItem, Menu, useMenu } from "@/design/Menu.tsx";
 import { PhoneAgentRow } from "./PhoneAgentRow.tsx";
@@ -168,7 +168,7 @@ export function useOpenRow(shell: Workbench, dismiss: (noneNewer: () => boolean)
     (
       { key }: Pick<AgentRowView, "key">,
       accept?: () => boolean,
-      noneNewer: () => boolean = noneOpenedSince(),
+      noneNewer: () => boolean = stillAtPick(),
     ) => {
       if (accept && !accept()) return;
       if (shell.savedWorkspaces.showAgent(key, noneNewer)) {

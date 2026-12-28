@@ -4,7 +4,7 @@
 import type { AgentKeyView } from "@/ipc/index.ts";
 import type { PaneAttention } from "@/features/terminal/activity.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
-import { noneOpenedSince } from "@/design/focus.ts";
+import { stillAtPick } from "@/design/focus.ts";
 import { isLive } from "@/features/workspace/close-tab.ts";
 import { type PaneId, paneIds } from "@/features/workspace/layout.ts";
 import type { Tab } from "@/features/workspace/workspace.ts";
@@ -60,8 +60,8 @@ export class AgentActivityController {
 
   /**
    * At the last notice: the workspace's count of picks and the question with the keyboard. Since:
-   * whether no dialog or menu opened, and the person went to no text field and no other screen of
-   * the phone.
+   * whether the person is still where they were, as {@link stillAtPick} says, and went to no other
+   * screen of the phone.
    */
   #atNotice: {
     choices: number;
@@ -71,7 +71,7 @@ export class AgentActivityController {
     retried?: boolean;
   } = { choices: 0, noneNewer: () => true };
 
-  /** Whether nothing opened over the terminals since the last notice came. */
+  /** Whether the person is still where they were when the last notice came. */
   get noneSinceNotice(): () => boolean {
     return this.#atNotice.noneNewer;
   }
@@ -90,11 +90,11 @@ export class AgentActivityController {
   #noneFromNow(): () => boolean {
     const { windowLayout } = this.#app;
     const { visits } = windowLayout;
-    const noneOpened = noneOpenedSince();
-    return () => noneOpened() && (this.#phoneTerminalVisible || windowLayout.visits === visits);
+    const still = stillAtPick();
+    return () => still() && (this.#phoneTerminalVisible || windowLayout.visits === visits);
   }
 
-  /** Lists the agents again. For a waiting notice what is open now was the way here, not newer. */
+  /** Lists the agents again. For a waiting notice the press on Retry is the pick now. */
   retry(): void {
     if (this.awaitsRetry)
       this.#atNotice = { ...this.#atNotice, noneNewer: this.#noneFromNow(), retried: true };

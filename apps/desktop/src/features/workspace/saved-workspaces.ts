@@ -1164,11 +1164,14 @@ export class SavedWorkspaces {
     return held !== undefined;
   }
 
+  /** Shows `pane` with the keyboard, if the person is still where they were at the pick. */
   #showPane(tabId: string, pane: PaneId, mayFocus: () => boolean): void {
+    // A tab shown now would hide the place they went to, or take its keys.
+    if (!mayFocus()) return;
     // One that was open before would stay in front while the agent gets its keys.
-    if (mayFocus()) dismissFloating();
+    dismissFloating();
     this.#app.tabs.showTab(tabId, mayFocus);
-    this.#app.workspace.focusPane(pane, { focusTerminal: mayFocus() });
+    this.#app.finishPick(() => this.#app.workspace.focusPane(pane));
   }
 
   /** The agents being given a tab, so a second click waits for the first. */
@@ -1204,7 +1207,8 @@ export class SavedWorkspaces {
    * Shows the agent `key`, which no tab has, on the session it runs. Never
    * starts a process. False when it could not, with a toast that says why, or
    * silently when a newer pick, also of a tab or pane, or any input replaced it.
-   * While `mayFocus` is false the session shows without taking the keyboard.
+   * While `mayFocus` is false nothing is shown and the keyboard stays: a session no tab has gets a
+   * tab behind the shown one.
    * It does not show at all when a question took the keyboard since.
    */
   reopenAgent(key: AgentKeyView, mayFocus: () => boolean = () => true): Promise<boolean> {
@@ -1292,6 +1296,8 @@ export class SavedWorkspaces {
     const name = kept && workspace.paneName(kept.paneId);
     // A terminal tab's name is not the agent's.
     const tabName = kept?.tab.kind === "agent" ? kept.tab.name : undefined;
+    // A tab shown now would hide the place the person went to since: it opens behind.
+    const behind = !this.#mayFocus();
     const opened = workspace.openTemplate(
       {
         kind: "pane",
@@ -1303,9 +1309,11 @@ export class SavedWorkspaces {
       {
         ...(tabName !== undefined && { name: tabName }),
         ...(kept?.tab.folder !== undefined && { folder: kept.tab.folder }),
+        ...(behind && { behind }),
       },
       kept && (() => kept.paneId),
     );
+    if (behind && opened.ok) return false;
     const tab = workspace.activeTab;
     if (!opened.ok || !tab) {
       this.#app.say(opened);

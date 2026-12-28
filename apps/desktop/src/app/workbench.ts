@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { composing, noFieldSince } from "@/design/focus.ts";
+import { composing, handKeyboard, noFieldSince } from "@/design/focus.ts";
 import {
   agentKeyId,
   agentsClient,
@@ -511,22 +511,37 @@ export class Workbench {
     const before = this.#finishing;
     this.#finishing = true;
     try {
-      rest();
+      handKeyboard(rest);
     } finally {
       this.#finishing = before;
     }
   }
 
+  /** What a late handoff asks, from the call that shows its pane to the frame after. */
+  #late: (() => boolean) | undefined;
+
+  /** Whether a pane shown now may take the keyboard: no late handoff runs, or it may move it. */
+  mayTakeKeyboard(): boolean {
+    return this.#late?.() ?? true;
+  }
+
   /**
-   * Hands the keyboard to the active pane, unless the person goes to a text field before the next
-   * frame. `mayFocus` is asked in that frame too: something may have opened meanwhile.
+   * Hands the keyboard to the active pane in the next frame, unless the person goes to a text field
+   * before it, or a late handoff runs that may not move it. A late handoff passes `mayFocus`, the
+   * question of its pick: it is asked in that frame, by a pane drawn meanwhile, and by what is
+   * called as a part of that handoff.
    */
-  focusActivePane(mayFocus: () => boolean = () => true): void {
+  focusActivePane(mayFocus?: () => boolean): void {
     if (!this.#finishing) this.workspace.noteChoice();
     const noField = noFieldSince();
+    // A call while a late handoff may still move the keyboard is a part of it, as its dismissal.
+    const late = mayFocus ?? (this.#late?.() ? this.#late : undefined);
+    this.#late = late;
     // Wait a frame: a split or new tab mounts its view first.
     requestAnimationFrame(() => {
-      if (mayFocus() && noField()) this.finishPick(() => this.focusShownPane());
+      const may = this.mayTakeKeyboard() && (late?.() ?? true) && noField();
+      if (late && this.#late === late) this.#late = undefined;
+      if (may) this.finishPick(() => this.focusShownPane());
     });
   }
 

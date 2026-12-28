@@ -145,6 +145,8 @@ interface TabOptions {
   readonly restored?: boolean;
   readonly savedId?: string;
   readonly opener?: string;
+  /** The tab opens behind the shown one, which stays active. */
+  readonly behind?: boolean;
 }
 
 /** Whether a tab or pane opened, and why not when it did not. */
@@ -989,7 +991,10 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
       ...(name ? { name } : {}),
       ...(opener === undefined ? {} : { opener }),
     };
-    this.#update({ tabs: [...this.#snapshot.tabs, tab], activeTabId: tab.id });
+    this.#update({
+      tabs: [...this.#snapshot.tabs, tab],
+      activeTabId: options?.behind ? this.#snapshot.activeTabId : tab.id,
+    });
     return tab.id;
   }
 
