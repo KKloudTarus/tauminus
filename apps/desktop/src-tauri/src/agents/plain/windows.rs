@@ -57,6 +57,12 @@
 //! another process can disconnect the share, but cannot reassign the
 //! letter between the folder check and removal. The script closes its
 //! folder handle before removal so other open files still prevent it.
+//! Windows also refuses the removal for a moment, with the error for open
+//! files, while another letter of the same share is mapped or removed, as
+//! when two launches from one share end together. So when the wait found
+//! nothing else open through the letter, a removal refused that way is
+//! tried again every 0.1 s for two seconds at most, still holding the
+//! link. Any other refusal, or one after a wait that ran out, is final.
 //! `popd` is not used: Windows does not document how it removes the
 //! letter, and a forced removal would close the user's files.
 //!
@@ -373,6 +379,7 @@ const SCRIPT: &str = r#"try {
             $ours = $false
             if ($held) {
                 for ($wait = 0; $wait -lt 20 -and [Tauminus.Drive]::Opens($letter) -gt 1; $wait++) { Start-Sleep -Milliseconds 100 }
+                $quiet = $wait -lt 20
                 $pin = $null
                 try {
                     $pin = [Tauminus.Drive]::Pin($letter)
@@ -380,8 +387,16 @@ const SCRIPT: &str = r#"try {
                 } catch { }
                 $held.Dispose()
                 try {
-                    if ($ours) { $network.RemoveNetworkDrive($letter, $false, $false) }
-                } catch { } finally {
+                    for ($try = 0; $ours -and $try -lt 20; $try++) {
+                        try {
+                            $network.RemoveNetworkDrive($letter, $false, $false)
+                            break
+                        } catch {
+                            if (-not $quiet -or $_.Exception.GetBaseException().HResult -ne -2147022495) { break }
+                            Start-Sleep -Milliseconds 100
+                        }
+                    }
+                } finally {
                     if ($pin) { $pin.Dispose() }
                 }
             }
@@ -1746,7 +1761,7 @@ mod tests {
             .unwrap();
         let close_folder = cleanup.find("$held.Dispose()").unwrap();
         let remove = cleanup
-            .find("if ($ours) { $network.RemoveNetworkDrive($letter, $false, $false) }")
+            .find("for ($try = 0; $ours -and $try -lt 20; $try++) {\n                        try {\n                            $network.RemoveNetworkDrive($letter, $false, $false)")
             .unwrap();
         let release = cleanup.find("if ($pin) { $pin.Dispose() }").unwrap();
         assert!(off < idle && idle < pin && pin < query);
@@ -1754,12 +1769,11 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_removal_is_final_and_nothing_resolves_the_letter_after_it() {
+    fn a_refused_removal_is_tried_again_only_while_the_link_holds_the_letter() {
         let script = script();
         let cleanup = block(&script, CLEANUP);
-        // After the handle is closed the letter is used once, by the
-        // removal, whose failure ends the cleanup: no second open by
-        // letter, no second removal, no wait, no loop.
+        // After the handle is closed the letter is used by the removal
+        // alone: no second open by letter, no query, no mapping.
         let closed = cleanup.find("$held.Dispose()").unwrap();
         let after = &cleanup[closed..];
         assert_eq!(after.matches("$letter").count(), 1);
@@ -1769,29 +1783,32 @@ mod tests {
                 .count(),
             1
         );
-        assert!(
-            after.contains(
-                "} catch { } finally {\n                    if ($pin) { $pin.Dispose() }"
-            )
-        );
-        for absent in [
-            "Hold",
-            "Alive",
-            "Opens",
-            "Start-Sleep",
-            "for (",
-            "while",
-            "Map",
-        ] {
+        for absent in ["Hold", "Alive", "Opens", "while", "Map"] {
             assert!(!after.contains(absent), "{absent}");
         }
-        // In the whole script: one hold, one query, one removal, and the
-        // retry of the earlier design is gone.
+        // It is tried again only for the error for open files, only when
+        // the wait found nothing else open through the letter, every 0.1 s
+        // for two seconds at most, and all of it before the link that
+        // reserves the letter's name is released.
+        assert_eq!(-2_147_022_495_i64 + (1_i64 << 32), 0x8007_0000 + 2401);
+        let tries = after
+            .find("for ($try = 0; $ours -and $try -lt 20; $try++) {")
+            .unwrap();
+        let refused = after
+            .find("} catch {\n                            if (-not $quiet -or $_.Exception.GetBaseException().HResult -ne -2147022495) { break }\n                            Start-Sleep -Milliseconds 100\n                        }")
+            .unwrap();
+        let released = after.find("if ($pin) { $pin.Dispose() }").unwrap();
+        assert!(tries < refused && refused < released);
+        assert_eq!(after.matches("break").count(), 2);
+        let quiet = cleanup
+            .find("{ Start-Sleep -Milliseconds 100 }\n                $quiet = $wait -lt 20\n")
+            .unwrap();
+        assert!(quiet < closed);
+        // In the whole script: one hold, one query, one removal.
         assert_eq!(script.matches("[Tauminus.Drive]::Hold(").count(), 1);
         assert_eq!(script.matches("[Tauminus.Drive]::Alive(").count(), 1);
         assert_eq!(script.matches("RemoveNetworkDrive").count(), 1);
         assert_eq!(script.matches("$held.Dispose()").count(), 1);
-        assert!(!script.contains("$try"));
         // Before the close, the letter is read to count opens and pin its name.
         let before = &cleanup[..closed];
         assert_eq!(before.matches("$letter").count(), 3);
@@ -3468,6 +3485,84 @@ exit 0"
         ));
         assert_eq!(mapped(), before);
         assert_eq!(output, ["disconnected", "replacement reachable"]);
+    }
+
+    /// Runs the script's cleanup on a letter it mapped and holds, with
+    /// `ahead` run before the cleanup and `each_try` before each removal.
+    /// Gives what they print, then whether the letter is still mapped.
+    #[cfg(windows)]
+    fn removal_with(ahead: &str, each_try: &str) -> Vec<String> {
+        let letter = free_letters().into_iter().next().unwrap();
+        let share = share_of(&unc(&std::env::temp_dir()));
+        let remove = "$network.RemoveNetworkDrive($letter, $false, $false)";
+        let cleanup = block(&script(), CLEANUP).replace(remove, &format!("{each_try}\n{remove}"));
+        ps(&format!(
+            r"$ErrorActionPreference = 'Stop'
+Add-Type -Namespace Tauminus -Name Drive -MemberDefinition '{DRIVE_API}'
+$network = New-Object -ComObject WScript.Network
+$letter = '{letter}'
+$blocker = $null
+$network.MapNetworkDrive($letter, '{share}', $false)
+try {{
+    $held = [Tauminus.Drive]::Hold($letter + '')
+    try {{
+        if (-not $held) {{ throw 'could not hold the test folder' }}
+        {ahead}
+    {cleanup}
+    'mapped ' + (@($network.EnumNetworkDrives()) -contains $letter)
+}} finally {{
+    if ($blocker) {{ $blocker.Dispose() }}
+    try {{ $network.RemoveNetworkDrive($letter, $true, $false) }} catch {{ }}
+}}
+exit 0"
+        ))
+    }
+
+    /// Another letter of the same share mapped or removed at the moment of
+    /// the removal refuses it for a moment with the error for open files.
+    /// A file open through the letter at the first try stands in for that.
+    #[cfg(windows)]
+    #[test]
+    fn a_removal_refused_for_a_moment_is_tried_again() {
+        let _launches = one_launcher();
+        let before = mapped();
+        let output = removal_with(
+            "",
+            "'try ' + $try\nif ($try -eq 0) { $blocker = [Tauminus.Drive]::Hold($letter + '\\') } elseif ($blocker) { $blocker.Dispose(); $blocker = $null }",
+        );
+        assert_eq!(mapped(), before);
+        assert_eq!(output, ["try 0", "try 1", "mapped False"]);
+    }
+
+    /// A refusal that lasts two seconds is final: the letter stays.
+    #[cfg(windows)]
+    #[test]
+    fn a_removal_refused_for_two_seconds_leaves_the_letter() {
+        let _launches = one_launcher();
+        let before = mapped();
+        let output = removal_with(
+            "",
+            "'try ' + $try\nif (-not $blocker) { $blocker = [Tauminus.Drive]::Hold($letter + '\\') }",
+        );
+        assert_eq!(mapped(), before);
+        let mut expected = (0..20).map(|n| format!("try {n}")).collect::<Vec<_>>();
+        expected.push("mapped True".to_owned());
+        assert_eq!(output, expected);
+    }
+
+    /// When a file was still open through the letter once the wait ran
+    /// out, the one refusal is final: the letter is in use.
+    #[cfg(windows)]
+    #[test]
+    fn a_letter_in_use_through_the_wait_is_tried_once() {
+        let _launches = one_launcher();
+        let before = mapped();
+        let output = removal_with(
+            "$blocker = [Tauminus.Drive]::Hold($letter + '\\')",
+            "'try ' + $try",
+        );
+        assert_eq!(mapped(), before);
+        assert_eq!(output, ["try 0", "mapped True"]);
     }
 
     /// A launch that ends normally removes the letter it mapped, and only
