@@ -1859,6 +1859,52 @@ fn a_replaced_pending_wal_is_kept_separate_from_the_original_database() {
 }
 
 #[test]
+fn one_fresh_choice_keeps_a_copied_wal_separate_from_a_restored_damaged_database() {
+    let dir = Dir::new("copied-wal-with-restored-damaged-db");
+    partial_archive_with_distinct_wals(&dir);
+    fs::remove_file(preserved(&dir, "-wal")).unwrap();
+    fs::rename(preserved(&dir, ""), dir.db()).unwrap();
+    let record = files::begin(&dir.0, NOW, vec![]).unwrap();
+    interrupt_archive(&dir, record, "state.db-shm");
+    let replacement = b"a restored damaged workspace";
+    fs::write(dir.db(), replacement).unwrap();
+    let refusal = open_err(&dir);
+    let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &refusal).unwrap();
+    let names = opened.notice.unwrap().files;
+    assert!(
+        names
+            .iter()
+            .any(|name| fs::read(dir.0.join(name)).unwrap() == replacement)
+    );
+    let archived = names
+        .iter()
+        .find(|name| {
+            !name.ends_with("-wal")
+                && !name.ends_with("-shm")
+                && dir.0.join(format!("{name}-wal")).exists()
+        })
+        .expect("the original database and its WAL must stay together");
+    let checked = Dir::new("copied-wal-restored-db-independent-check");
+    fs::create_dir_all(&checked.0).unwrap();
+    fs::copy(dir.0.join(archived), checked.db()).unwrap();
+    fs::copy(
+        dir.0.join(format!("{archived}-wal")),
+        checked.0.join("state.db-wal"),
+    )
+    .unwrap();
+    let copy = Connection::open(checked.db()).unwrap();
+    let pair: (i64, String) = copy.query_row(
+        "SELECT quarantine_number.value, quarantine_theme.value FROM quarantine_number, quarantine_theme",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(pair, (2, "dark".into()));
+    drop(copy);
+    drop(opened.store);
+    let reopened = SqliteStateStore::open_at(&dir.0, NOW + 20).unwrap();
+    assert!(reopened.notice.unwrap().files.contains(archived));
+}
+
+#[test]
 fn repeated_retargeting_preserves_previously_separated_file_groups() {
     for blocked in ["state.db-shm", "state.db-wal"] {
         check_retargeted_groups(blocked);

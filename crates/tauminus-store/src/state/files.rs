@@ -967,7 +967,11 @@ pub(super) fn check_destinations(dir: &Path, record: &Record) -> Result<(), Stat
         let source_exists = from.exists();
         let unrecorded_sidecar = !suffix.is_empty() && !recorded(record, &to);
         let wrong_identity = record.planned.contains_key(suffix) && !recorded(record, &to);
-        if (main_unmoved || source_exists || unrecorded_sidecar || wrong_identity)
+        // A restored active DB cannot conflict with an already copied WAL
+        // belonging to another archived database group.
+        let shares_main = record.destinations.get(suffix).unwrap_or(&record.stamp)
+            == record.destinations.get("").unwrap_or(&record.stamp);
+        if ((main_unmoved && shares_main) || source_exists || unrecorded_sidecar || wrong_identity)
             && lexists(&to)
             && !same_file(&from, &to)
         {
