@@ -13,6 +13,248 @@ use crate::connection::Patience;
 
 const HELPER: &str = include_str!("copy_directory.py");
 
+struct MoveMarkers {
+    host: String,
+    login: String,
+    target: String,
+    requests: Vec<[String; 2]>,
+}
+
+impl MoveMarkers {
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut lines = std::str::from_utf8(bytes).ok()?.lines();
+        if lines.next()? != "tauminus-move-markers 1" {
+            return None;
+        }
+        let decode = |text: &str| String::from_utf8(HEXLOWER.decode(text.as_bytes()).ok()?).ok();
+        let host = decode(lines.next()?)?;
+        let login = decode(lines.next()?)?;
+        let target = decode(lines.next()?)?;
+        let requests = lines
+            .map(|line| {
+                let (marker, nonce) = line.split_once(' ')?;
+                Some([marker.to_owned(), nonce.to_owned()])
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if requests.len() > 8 {
+            return None;
+        }
+        Some(Self {
+            host,
+            login,
+            target,
+            requests,
+        })
+    }
+}
+
+/// Save ownership before SFTP can create even a partial marker. A retry may
+/// clean only these requests, after proving its current remote namespace.
+async fn remember_move_marker(
+    path: &std::path::Path,
+    scope: (&str, &str, &str),
+    marker: &str,
+    nonce: &str,
+) -> Result<String, SftpError> {
+    use tokio::io::AsyncWriteExt as _;
+    let invalid = || {
+        SftpError::Server(format!(
+            "The marker receipt at {} does not match this replacement; it was kept",
+            path.display()
+        ))
+    };
+    let mut history = match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) => {
+            if !meta.is_file() || meta.len() > 16 * 1024 {
+                return Err(invalid());
+            }
+            let saved = MoveMarkers::decode(&tokio::fs::read(path).await?).ok_or_else(invalid)?;
+            if (
+                saved.host.as_str(),
+                saved.login.as_str(),
+                saved.target.as_str(),
+            ) != scope
+                || saved.requests.len() >= 8
+                || saved.requests.iter().any(|entry| {
+                    !entry[0]
+                        .strip_prefix(".tauminus-move-v2-")
+                        .is_some_and(|tag| {
+                            tag.len() == 32 && tag.bytes().all(|b| b.is_ascii_hexdigit())
+                        })
+                        || entry[1].len() != 32
+                        || !entry[1].bytes().all(|b| b.is_ascii_hexdigit())
+                })
+            {
+                return Err(invalid());
+            }
+            saved
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => MoveMarkers {
+            host: scope.0.to_owned(),
+            login: scope.1.to_owned(),
+            target: scope.2.to_owned(),
+            requests: Vec::new(),
+        },
+        Err(error) => return Err(error.into()),
+    };
+    let previous = history
+        .requests
+        .iter()
+        .map(|entry| format!("{} {}", entry[0], entry[1]))
+        .collect::<Vec<_>>()
+        .join("\n");
+    history.requests.push([marker.to_owned(), nonce.to_owned()]);
+    let mut text = format!(
+        "tauminus-move-markers 1\n{}\n{}\n{}\n",
+        HEXLOWER.encode(history.host.as_bytes()),
+        HEXLOWER.encode(history.login.as_bytes()),
+        HEXLOWER.encode(history.target.as_bytes())
+    );
+    for [marker, nonce] in &history.requests {
+        text.push_str(marker);
+        text.push(' ');
+        text.push_str(nonce);
+        text.push('\n');
+    }
+    let bytes = text.into_bytes();
+    let mut next = path.as_os_str().to_owned();
+    next.push(".next");
+    let next = std::path::PathBuf::from(next);
+    match tokio::fs::remove_file(&next).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(&next).await?;
+    file.write_all(&bytes).await?;
+    file.sync_all().await?;
+    drop(file);
+    tokio::fs::rename(&next, path).await?;
+    let parent = path.parent().ok_or(SftpError::Changed)?.to_owned();
+    tokio::task::spawn_blocking(move || tauminus_pty::transfer_recovery::sync_directory(&parent))
+        .await
+        .map_err(std::io::Error::other)??;
+    Ok(previous)
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn marker_receipts_survive_retry_and_refuse_a_different_login() {
+    use rand::RngExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    let folder = std::env::temp_dir().join(format!(
+        "tauminus-marker-receipts-{:032x}",
+        rand::rng().random::<u128>()
+    ));
+    tokio::fs::create_dir(&folder).await.unwrap();
+    let path = folder.join("replacement.markers");
+    let first = format!(".tauminus-move-v2-{}", "a".repeat(32));
+    let second = format!(".tauminus-move-v2-{}", "b".repeat(32));
+    let scope = ("host", "login", "/folder/target");
+    assert_eq!(
+        remember_move_marker(&path, scope, &first, &"c".repeat(32))
+            .await
+            .unwrap(),
+        ""
+    );
+    let previous = remember_move_marker(&path, scope, &second, &"d".repeat(32))
+        .await
+        .unwrap();
+    let previous: Vec<[String; 2]> = previous
+        .lines()
+        .map(|line| {
+            let (marker, nonce) = line.split_once(' ').unwrap();
+            [marker.to_owned(), nonce.to_owned()]
+        })
+        .collect();
+    assert_eq!(previous, [[first, "c".repeat(32)]]);
+    assert_eq!(
+        tokio::fs::metadata(&path)
+            .await
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let saved = tokio::fs::read(&path).await.unwrap();
+    assert!(
+        remember_move_marker(
+            &path,
+            ("host", "other-login", "/folder/target"),
+            &second,
+            &"e".repeat(32)
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(tokio::fs::read(&path).await.unwrap(), saved);
+    assert!(
+        remember_move_marker(
+            &path,
+            ("other-host", "login", "/folder/target"),
+            &second,
+            &"e".repeat(32)
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(tokio::fs::read(&path).await.unwrap(), saved);
+    tokio::fs::remove_dir_all(folder).await.unwrap();
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn move_marker_cleanup_tolerates_removal_by_the_previous_client() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    let fixture = r#"import os, pathlib, sys, tempfile
+helper = sys.stdin.read().replace("\r\n", "\n")
+scope = {}
+exec(helper.rsplit("\ntry:\n    result = run()", 1)[0], scope)
+for step in ("stat", "unlink"):
+    with tempfile.TemporaryDirectory() as folder:
+        root = pathlib.Path(folder)
+        name = scope["MOVE_PREFIX"] + b"a" * 32
+        following = scope["MOVE_PREFIX"] + b"c" * 32
+        for marker in (name, following):
+            path = root / os.fsdecode(marker)
+            path.write_bytes(scope["MOVE_MAGIC"] + b"b" * 32)
+            path.chmod(0o600)
+        parent = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        original = getattr(os, step)
+        unlink = os.unlink
+        def removed(marker, *args, **kwargs):
+            if os.fsencode(marker) == name:
+                unlink(marker, dir_fd=kwargs.get("dir_fd"))
+            return original(marker, *args, **kwargs)
+        setattr(os, step, removed)
+        try:
+            scope["clear_abandoned_moves"](parent, [[os.fsdecode(marker), "b" * 32] for marker in (name, following)])
+        finally:
+            setattr(os, step, original)
+            os.close(parent)
+        assert not (root / os.fsdecode(name)).exists(), step
+        assert not (root / os.fsdecode(following)).exists(), step
+"#;
+    let mut python = Command::new("python3")
+        .args(["-c", fixture])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    python
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(HELPER.as_bytes())
+        .unwrap();
+    assert!(python.wait().unwrap().success());
+}
+
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn a_checked_move_hashes_before_capture_and_rejects_a_changed_identity() {
@@ -246,82 +488,173 @@ with tempfile.TemporaryDirectory() as folder:
 
 #[cfg(all(test, target_os = "linux"))]
 #[test]
-fn move_marker_cleanup_keeps_live_requests_and_unrelated_files() {
+fn a_metadata_error_after_capture_never_reports_an_unsupported_move() {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
-    let fixture = r#"import os, pathlib, select, subprocess, sys, tempfile
+    let fixture = r#"import contextlib, errno, io, os, pathlib, sys, tempfile
+from unittest.mock import patch
 helper = sys.stdin.read()
+for failure in (errno.EINVAL, errno.ENOTSUP):
+    with tempfile.TemporaryDirectory() as folder:
+        root = pathlib.Path(folder)
+        target, aside = root / "target", root / "aside"
+        target.write_bytes(b"approved bytes")
+        (root / "marker").write_bytes(b"a"*32)
+        def call(action, path, *args):
+            sys.argv = ["helper", *(os.fsencode(arg).hex() for arg in (action, str(path), *args))]
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                exec(helper, {})
+            return output.getvalue().splitlines()[-2]
+        proof = call("fingerprint-file", target).split()[2]
+        fstat = os.fstat
+        def fail_after_move(fd):
+            if not target.exists() and aside.exists():
+                raise OSError(failure, "injected metadata failure after the native rename")
+            return fstat(fd)
+        with patch.object(os, "fstat", fail_after_move):
+            result = call("move-file", aside, "target", "marker", "a"*32, proof)
+        assert result == "IO %s" % errno.ESTALE, result
+        assert not target.exists() and aside.read_bytes() == b"approved bytes"
+"#;
+    let mut python = Command::new("python3")
+        .args(["-c", fixture])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    python
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(HELPER.as_bytes())
+        .unwrap();
+    assert!(python.wait().unwrap().success());
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_capability_probe_and_another_replace_preserve_an_ambiguous_legacy_marker() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    let fixture = r#"import os, pathlib, subprocess, sys, tempfile
+helper = sys.stdin.read()
+with tempfile.TemporaryDirectory() as folder:
+    root = pathlib.Path(folder)
+    unrelated = root / (".tauminus-move-" + "a1b2" * 8)
+    unrelated.write_bytes(b"cafe")
+    unrelated.chmod(0o600)
+    original = root / "target"
+    original.write_bytes(b"original")
+    for action, consent in [(b"probe-file", False), (b"probe-file", True), (b"move-file", True)]:
+        marker = root / (".tauminus-move-v2-" + "0" * 32)
+        args = [action, os.fsencode(root / "aside"), b"target", os.fsencode(marker.name), b"e" * 32]
+        child = subprocess.Popen([sys.executable, "-c", helper, *(arg.hex() for arg in args)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            assert child.stdout.readline() == b"__TAUMINUS_MOVE_READY__\n"
+            if consent:
+                marker.write_bytes(b"tauminus-move-v2\n" + b"e" * 32)
+                marker.chmod(0o600)
+            stdout, stderr = child.communicate(b"1" if consent else b"", timeout=10)
+            assert child.returncode == 0, stderr
+            assert unrelated.exists() and unrelated.read_bytes() == b"cafe", (action, consent, stdout, stderr)
+            if action == b"probe-file":
+                assert original.read_bytes() == b"original", "a probe followed by Skip preserves the target"
+            else:
+                assert not original.exists() and (root / "aside").read_bytes() == b"original"
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+            marker.unlink(missing_ok=True)
+"#;
+    let mut python = Command::new("python3")
+        .args(["-c", fixture])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    python
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(HELPER.as_bytes())
+        .unwrap();
+    assert!(python.wait().unwrap().success());
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn move_marker_cleanup_requires_receipts_and_a_verified_namespace() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    let fixture = r#"import json, os, pathlib, subprocess, sys, tempfile
+helper = sys.stdin.read().replace("\r\n", "\n")
 magic = b"tauminus-move-v2\n"
 with tempfile.TemporaryDirectory() as folder:
     root = pathlib.Path(folder)
-    def marker(tag, content, mode=0o600):
-        path = root / (".tauminus-move-v2-" + tag * 32)
+    receipts = []
+    def marker(tag, nonce, content, recorded=True, mode=0o600, legacy=False):
+        prefix = ".tauminus-move-" if legacy else ".tauminus-move-v2-"
+        path = root / (prefix + tag * 32)
         path.write_bytes(content)
         path.chmod(mode)
+        if recorded:
+            receipts.append([path.name, nonce])
         return path
-    stale = [marker("1", magic + b"a" * 32), marker("2", b""), marker("3", magic[:5])]
-    foreign = [marker("4", b"user data"), marker("5", magic + b"c" * 32, 0o644)]
-    legacy = root / (".tauminus-move-" + "6" * 32)
-    legacy.write_bytes(b"d" * 32)
-    legacy.chmod(0o600)
-    stale.append(legacy)
-    for tag, content in [("b", b""), ("c", b"123abc")]:
-        partial = root / (".tauminus-move-" + tag * 32)
-        partial.write_bytes(content)
-        partial.chmod(0o600)
-        stale.append(partial)
-    legacy_data = root / (".tauminus-move-" + "a" * 32)
-    legacy_data.write_bytes(b"user data")
-    legacy_data.chmod(0o600)
-    foreign.append(legacy_data)
+    stale = [marker("1", "a"*32, magic+b"a"*32),
+             marker("2", "b"*32, b""),
+             marker("3", "c"*32, magic[:5]),
+             marker("6", "d"*32, b"d"*32, legacy=True),
+             marker("b", "cafe"*8, b"ca", legacy=True)]
+    foreign = [marker("4", "a"*32, b"user data", recorded=False),
+               marker("5", "c"*32, magic+b"c"*32, mode=0o644),
+               marker("a", "f"*32, b"cafe", recorded=False, legacy=True),
+               marker("9", "f"*32, magic+b"f"*32, recorded=False)]
     original = root / "target"
     original.write_bytes(b"original")
-    link = root / (".tauminus-move-v2-" + "7" * 32)
+    link = root / (".tauminus-move-v2-" + "7"*32)
     link.symlink_to(original)
     foreign.append(link)
+    receipts.append([link.name, "a"*32])
+    # No request can clean a marker before the fresh namespace is proved.
+    fingerprint = subprocess.run([sys.executable, "-c", helper, b"fingerprint-file".hex(), os.fsencode(original).hex()], capture_output=True, check=True).stdout
+    proof = next(line.split()[2] for line in fingerprint.splitlines() if line.startswith(b"FINGERPRINT "))
+    current = root / (".tauminus-move-v2-" + "0"*32)
+    receipts.append([current.name, "e"*32])
+    args = [b"move-file", os.fsencode(root / "aside"), b"target", os.fsencode(current.name), b"e"*32, proof, "\n".join(" ".join(pair) for pair in receipts).encode()]
     def start():
-        return subprocess.Popen([sys.executable, "-c", helper, b"probe-file".hex(), os.fsencode(root / "unused").hex(), "", (b".tauminus-move-v2-" + b"0" * 32).hex(), (b"e" * 32).hex()], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    def ready(child):
-        assert child.stdout.readline() == b"__TAUMINUS_MOVE_READY__\n", child.stderr.read()
-    def finish(child):
-        child.stdin.close()
-        assert child.wait(timeout=10) == 0, child.stderr.read()
+        child = subprocess.Popen([sys.executable, "-c", helper, *(arg.hex() for arg in args)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert child.stdout.readline() == b"__TAUMINUS_MOVE_READY__\n"
+        assert all(path.exists() for path in stale)
+        return child
     first = start()
+    current.write_bytes(magic + b"f"*32)  # wrong SFTP namespace proof
+    current.chmod(0o600)
+    stdout, stderr = first.communicate(b"1", timeout=10)
+    assert b"CHANGED" in stdout, (stdout, stderr)
+    assert all(path.exists() for path in stale)
+    assert original.read_bytes() == b"original"
+    current.unlink()
+    second = start()
+    current.write_bytes(magic+b"e"*32)
+    current.chmod(0o600)
+    stdout, stderr = second.communicate(b"1", timeout=10)
+    assert b"\nOK\n" in stdout, (stdout, stderr)
+    assert all(not path.exists() for path in stale)
+    assert all(path.exists() or path.is_symlink() for path in foreign)
+    assert current.exists(), "the request must never retire its own live marker"
+    assert (root / "aside").read_bytes() == b"original"
+    assert not original.exists()
+    # The cleanup itself needs no directory listing, including after capture.
+    scope = {}
+    exec(helper.rsplit("\ntry:\n    result = run()", 1)[0], scope)
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    listing = os.listdir
+    os.listdir = lambda *_: (_ for _ in ()).throw(AssertionError("unexpected directory scan"))
     try:
-        ready(first)
-        assert all(not path.exists() for path in stale)
-        # An older client that has not verified its nonce must stop safely.
-        args = [b"move-file", os.fsencode(root / "aside"), b"target", os.fsencode(legacy.name), b"d" * 32]
-        old_request = subprocess.run([sys.executable, "-c", helper, *(arg.hex() for arg in args)], input=b"", capture_output=True, timeout=10)
-        assert b"IO 2" in old_request.stdout, old_request.stdout
-        assert original.read_bytes() == b"original" and not (root / "aside").exists()
-        active = marker("8", magic + b"e" * 32)
-        second = start()
-        try:
-            assert not select.select([second.stdout], [], [], 0.2)[0], "a concurrent client must wait before cleanup"
-            assert active.exists(), "the live client's marker is protected"
-            finish(first)
-            ready(second)
-            assert not active.exists()
-        finally:
-            finish(second)
+        scope["clear_abandoned_moves"](fd, receipts, os.fsencode(current.name))
     finally:
-        if first.poll() is None:
-            first.kill()
-            first.wait()
-    killed = start()
-    ready(killed)
-    abandoned = marker("9", magic + b"f" * 32)
-    killed.kill()
-    killed.wait()
-    next_try = start()
-    try:
-        ready(next_try)
-        assert not abandoned.exists(), "a killed client's marker is cleared on the next request"
-        assert all(path.exists() for path in foreign)
-        assert original.read_bytes() == b"original"
-    finally:
-        finish(next_try)
+        os.listdir = listing
+        os.close(fd)
 "#;
     let mut python = Command::new("python3")
         .args(["-c", fixture])
@@ -366,8 +699,60 @@ print("__TAUMINUS_DIR_END__")"#;
 /// How long one request to the helper may take, or be silent when it reads a
 /// whole file.
 const HELPER_TIME: Duration = Duration::from_secs(20);
+const MARKER_CLEANUP_TIME: Duration = Duration::from_secs(2);
 /// What the helper says while it reads a file.
 const READING: &str = "reading\n";
+
+/// Marker removal cannot change a result already confirmed by the helper.
+async fn file_operation_with_cleanup<T, E>(
+    operation: impl Future<Output = Result<T, SftpError>>,
+    cleanup: impl Future<Output = Result<(), E>>,
+    marker: &str,
+) -> Result<T, SftpError>
+where
+    E: std::fmt::Debug,
+{
+    let result = tokio::time::timeout(HELPER_TIME, operation)
+        .await
+        .map_err(|_| SftpError::Server("Timed out waiting for a file replacement".into()))??;
+    match tokio::time::timeout(MARKER_CLEANUP_TIME, cleanup).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::warn!(%marker, ?error, "could not remove the exclusive move marker");
+        }
+        Err(error) => {
+            tracing::warn!(%marker, ?error, "timed out removing the exclusive move marker");
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn a_confirmed_move_survives_a_stalled_marker_cleanup() {
+    let started = tokio::time::Instant::now();
+    let operation = async {
+        tokio::time::sleep(Duration::from_secs(19)).await;
+        Ok::<_, SftpError>(true)
+    };
+    let cleanup = std::future::pending::<Result<(), &'static str>>();
+    let result = file_operation_with_cleanup(operation, cleanup, "marker").await;
+    assert!(matches!(result, Ok(true)), "{result:?}");
+    assert!(started.elapsed() > HELPER_TIME);
+    assert!(started.elapsed() < Duration::from_secs(25));
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn an_unconfirmed_move_keeps_its_operation_deadline() {
+    let operation = std::future::pending::<Result<bool, SftpError>>();
+    let cleanup = async { panic!("unconfirmed operations retain their guarded cleanup") };
+    let result = file_operation_with_cleanup::<_, &'static str>(operation, cleanup, "marker").await;
+    let Err(SftpError::Server(why)) = result else {
+        panic!("{result:?}");
+    };
+    assert!(why.contains("Timed out waiting for a file replacement"));
+}
 
 /// A channel may finish before its exit status or framed reply arrives.
 fn directory_reply(
@@ -590,6 +975,7 @@ impl Sftp {
         from: &str,
         to: &str,
         proof: &str,
+        history: (&std::path::Path, &str, &str),
     ) -> Result<(), SftpError> {
         let source = from.rsplit('/').next().ok_or(SftpError::Changed)?;
         if !from.starts_with('/')
@@ -598,7 +984,7 @@ impl Sftp {
             return Err(SftpError::Changed);
         }
         if self
-            .file_move_request("move-file", to, source, Some(proof))
+            .run_file_move("move-file", to, source, Some(proof), Some(history))
             .await?
         {
             Ok(())
@@ -676,9 +1062,7 @@ impl Sftp {
         source: &str,
         proof: Option<&str>,
     ) -> Result<bool, SftpError> {
-        tokio::time::timeout(HELPER_TIME, self.run_file_move(action, to, source, proof))
-            .await
-            .map_err(|_| SftpError::Server("Timed out waiting for a file replacement".into()))?
+        self.run_file_move(action, to, source, proof, None).await
     }
 
     /// The helper locks the parent before asking SFTP for its namespace proof.
@@ -689,6 +1073,7 @@ impl Sftp {
         to: &str,
         source: &str,
         proof: Option<&str>,
+        history: Option<(&std::path::Path, &str, &str)>,
     ) -> Result<bool, SftpError> {
         use rand::RngExt;
         use tauminus_domain::{remote_join, remote_parent};
@@ -700,9 +1085,26 @@ impl Sftp {
         let marker_name = format!(".tauminus-move-v2-{:032x}", rand::rng().random::<u128>());
         let marker = remote_join(parent, &marker_name);
         let nonce = format!("{:032x}", rand::rng().random::<u128>());
+        let previous = if let Some((path, host, login)) = history {
+            remember_move_marker(
+                path,
+                (host, login, &remote_join(parent, source)),
+                &marker_name,
+                &nonce,
+            )
+            .await?
+        } else {
+            String::new()
+        };
         let mut args = vec![action, to, source, &marker_name, &nonce];
         if let Some(proof) = proof {
             args.push(proof);
+        }
+        if history.is_some() {
+            if proof.is_none() {
+                args.push("");
+            }
+            args.push(&previous);
         }
         let encoded: Vec<_> = args
             .iter()
@@ -711,33 +1113,50 @@ impl Sftp {
         let encoded_args: Vec<_> = encoded.iter().map(String::as_str).collect();
         let command = python_command(&HEXLOWER.encode(HELPER.as_bytes()), &encoded_args);
         let connection = self.connection.as_ref().ok_or(SftpError::Closed)?;
-        let permit = connection
-            .acquire_exec_permit()
-            .await
-            .map_err(SftpError::Server)?;
-        let mut stream = connection
-            .interactive_exec(command, permit)
-            .await
-            .map_err(|error| {
-                if self.transfer_transport_closed() {
-                    SftpError::Closed
-                } else {
-                    SftpError::Server(error)
-                }
-            })?;
-        let (capture, guard) = self.read_move_reply(&mut stream, &marker, &nonce).await?;
-        let result = self.helper_reply(&args, &capture);
-        #[cfg(feature = "testing")]
-        if action == "move-file" && matches!(result.as_deref(), Ok("OK")) {
-            crate::testing::reached(
-                crate::testing::Step::MovedFile,
-                &remote_join(parent, source),
-            );
-        }
-        let cleanup = self.raw.remove(marker.as_str()).await;
+        let operation = async {
+            let permit = connection
+                .acquire_exec_permit()
+                .await
+                .map_err(SftpError::Server)?;
+            let mut stream =
+                connection
+                    .interactive_exec(command, permit)
+                    .await
+                    .map_err(|error| {
+                        if self.transfer_transport_closed() {
+                            SftpError::Closed
+                        } else {
+                            SftpError::Server(error)
+                        }
+                    })?;
+            let (capture, guard) = self.read_move_reply(&mut stream, &marker, &nonce).await?;
+            let result = self.helper_reply(&args, &capture);
+            #[cfg(feature = "testing")]
+            if action == "move-file" && matches!(result.as_deref(), Ok("OK")) {
+                crate::testing::reached(
+                    crate::testing::Step::MovedFile,
+                    &remote_join(parent, source),
+                );
+            }
+            Ok((result, guard))
+        };
+        let removed = std::sync::atomic::AtomicBool::new(false);
+        let (result, guard) = file_operation_with_cleanup(
+            operation,
+            async {
+                self.raw.remove(marker.as_str()).await.map(|_| {
+                    removed.store(true, std::sync::atomic::Ordering::Relaxed);
+                })
+            },
+            &marker,
+        )
+        .await?;
         guard.disarm();
-        if let Err(error) = cleanup {
-            tracing::warn!(%marker, ?error, "could not remove the exclusive move marker");
+        if result.is_ok()
+            && removed.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some((path, _, _)) = history
+        {
+            let _ = tokio::fs::remove_file(path).await;
         }
         match result?.as_str() {
             "OK" => Ok(true),

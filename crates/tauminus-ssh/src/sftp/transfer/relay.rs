@@ -922,7 +922,18 @@ impl RemoteWrite for Writer {
                 )
                 .await?;
                 let captured = if let Some(proof) = proof {
-                    self.sftp.move_approved(&self.job.to, &name, &proof).await
+                    self.sftp
+                        .move_approved(
+                            &self.job.to,
+                            &name,
+                            &proof,
+                            (
+                                &with_suffix(&self.swap_path(), ".markers"),
+                                &self.job.to_host,
+                                &self.job.to_login,
+                            ),
+                        )
+                        .await
                 } else {
                     self.move_file(&self.job.to, &name).await
                 };
