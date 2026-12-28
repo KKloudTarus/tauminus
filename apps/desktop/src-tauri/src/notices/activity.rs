@@ -41,30 +41,35 @@ fn permitted<R: Runtime>(app: &AppHandle<R>, setting: &'static str, host: Option
         .is_ok_and(|book| tauminus_app::notify::permitted(book, setting, host))
 }
 
-/// Shows a notice about `host`, if the settings allow it now. Returns whether
-/// they do.
-fn event<R: Runtime>(
-    app: &AppHandle<R>,
+/// Shows a notice about `host`, if the settings allow it once those before it
+/// were shown. Returns whether it was handed to the system.
+async fn event<R: Runtime>(
+    app: AppHandle<R>,
     setting: &'static str,
     host: Option<HostId>,
     title: String,
 ) -> bool {
-    if !permitted(app, setting, host.as_ref()) {
-        return false;
+    let shown = tauri::async_runtime::spawn_blocking(move || {
+        app.state::<super::Notices>().show(|| {
+            if !permitted(&app, setting, host.as_ref()) {
+                return None;
+            }
+            let settings = app.state::<crate::settings::Settings>();
+            let sound = settings.book().is_ok_and(|book| {
+                matches!(book.get("notify.sound", None), Ok((Value::Bool(true), _)))
+            });
+            let host = super::host_label(&app, host.as_ref());
+            let body = super::notice_text(&host, super::BODY_CHARS, cfg!(target_os = "linux"));
+            Some((title, body, sound))
+        })
+    })
+    .await;
+    match shown {
+        Ok(None) => return false,
+        Ok(Some(Ok(()))) => {}
+        Ok(Some(Err(error))) => tracing::warn!(%error, "could not show activity notification"),
+        Err(error) => tracing::warn!(%error, "activity notification task failed"),
     }
-    let settings = app.state::<crate::settings::Settings>();
-    let Ok(book) = settings.book() else {
-        return false;
-    };
-    let sound = matches!(book.get("notify.sound", None), Ok((Value::Bool(true), _)));
-    let app = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let host = super::host_label(&app, host.as_ref());
-        let body = super::notice_text(&host, super::BODY_CHARS, cfg!(target_os = "linux"));
-        if let Some(Err(error)) = app.state::<super::Notices>().show(title, body, sound) {
-            tracing::warn!(%error, "could not show activity notification");
-        }
-    });
     true
 }
 
@@ -89,15 +94,21 @@ pub(crate) fn transfers<R: Runtime>(app: AppHandle<R>) {
         .state::<Arc<Files>>()
         .notice_events(move |host| permitted(&device, "notify.transfer", host));
     tauri::async_runtime::spawn(group_transfers(events, move |host, title| {
-        event(&app, "notify.transfer", host, title);
+        let shown = event(app.clone(), "notify.transfer", host, title);
+        async {
+            shown.await;
+        }
     }));
 }
 
 /// One notice for all transfers of a host that end within [`INTERVAL`] of
 /// the first, or later but before the notice. O(1) per notice.
-async fn group_transfers(mut events: TransferEvents, show: impl Fn(Option<HostId>, String)) {
+async fn group_transfers<F: Future<Output = ()>>(
+    mut events: TransferEvents,
+    show: impl Fn(Option<HostId>, String) -> F,
+) {
     while let Some((host, group)) = events.recv(INTERVAL).await {
-        show(host, transfer_title(group));
+        show(host, transfer_title(group)).await;
     }
 }
 
@@ -184,7 +195,7 @@ impl LinkReader {
     /// told that last. `show` returns whether the settings still allowed the
     /// notice: one they did not holds back no other. A link ends only with
     /// its saved host, and what was still waiting then concerns nobody.
-    async fn report(mut self, show: impl Fn(bool) -> bool) {
+    async fn report<F: Future<Output = bool>>(mut self, show: impl Fn(bool) -> F) {
         let mut next = Instant::now();
         loop {
             let waits = self.lock().untold().is_some();
@@ -204,7 +215,7 @@ impl LinkReader {
                         (untold, state.changes)
                     };
                     let Some(up) = untold else { continue };
-                    if show(up) {
+                    if show(up).await {
                         next = Instant::now() + INTERVAL;
                     } else {
                         let mut state = self.lock();
@@ -255,7 +266,7 @@ impl Links {
                 "Host disconnected"
             };
             event(
-                &device,
+                device.clone(),
                 "notify.connection",
                 Some(key.clone()),
                 title.to_owned(),
@@ -268,11 +279,13 @@ impl Links {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::ready;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     use std::sync::mpsc::{Receiver, channel};
 
     use tauminus_app::notify::{TransferNotice, transfer_notices};
     use tauminus_domain::ConnectionErrorClass;
+    use tauminus_domain::settings::Scope;
 
     fn ended(notices: &[TransferNotice]) -> String {
         let mut group = FinishedTransfers::default();
@@ -314,6 +327,7 @@ mod tests {
         let (shown, notices) = channel();
         tokio::spawn(group_transfers(events, move |host, title| {
             shown.send((host, title)).unwrap();
+            ready(())
         }));
         // The host is deleted right after, and its mute with it.
         ends.send(Some(gone), TransferNotice::Failed);
@@ -377,7 +391,7 @@ mod tests {
         let permitted = move || !silent.load(Relaxed);
         let (link, reader) = link_changes(permitted.clone());
         link.publish(&LinkStatus::Connected);
-        tokio::spawn(reader.report(move |up| permitted() && shown.send(up).is_ok()));
+        tokio::spawn(reader.report(move |up| ready(permitted() && shown.send(up).is_ok())));
         (link, reports, quiet)
     }
 
@@ -468,10 +482,11 @@ mod tests {
         quiet.store(false, Relaxed);
         ends.send(None, TransferNotice::Completed);
         let (shown, reports) = channel();
-        tokio::spawn(reader.report(move |up| shown.send(up).is_ok()));
+        tokio::spawn(reader.report(move |up| ready(shown.send(up).is_ok())));
         let (shown, notices) = channel();
         tokio::spawn(group_transfers(events, move |_, title| {
             shown.send(title).unwrap();
+            ready(())
         }));
         assert_eq!(after(INTERVAL * 2, &reports).await, NONE);
         assert_eq!(
@@ -493,9 +508,9 @@ mod tests {
                 link.publish(&LinkStatus::Connected);
                 link.publish(&lost());
                 std::mem::forget(link);
-                return false;
+                return ready(false);
             }
-            shown.send(up).is_ok()
+            ready(shown.send(up).is_ok())
         }));
         assert_eq!(after(INTERVAL * 2, &reports).await, [false]);
     }
@@ -507,6 +522,7 @@ mod tests {
             let (shown, notices) = channel();
             tokio::spawn(group_transfers(events, move |_, title| {
                 shown.send(title).unwrap();
+                ready(())
             }));
             for _ in 0..199 {
                 ends.send(None, TransferNotice::Completed);
@@ -568,16 +584,70 @@ mod tests {
             }));
         let host = HostId::parse("h-1").unwrap();
         for (host, body) in [(Some(host), "Build host"), (None, "This computer")] {
-            event(
-                app.handle(),
+            assert!(tauri::async_runtime::block_on(event(
+                app.handle().clone(),
                 "notify.connection",
                 host,
                 "Host disconnected".to_owned(),
-            );
+            )));
             assert_eq!(
                 notices.recv_timeout(Duration::from_secs(5)).unwrap(),
                 ("Host disconnected".to_owned(), body.to_owned())
             );
         }
+    }
+
+    #[test]
+    fn a_host_muted_while_another_notice_is_shown_raises_none() {
+        let (app, _dir) = crate::ipc_tests::app("activity-notice-muted-late");
+        super::super::agents::tests::enable_os_notices(&app);
+        let (shown, notices) = channel();
+        let (release, held) = channel::<()>();
+        let held = Mutex::new(held);
+        app.state::<super::super::Notices>()
+            .set_show(Box::new(move |title, _, _sound| {
+                shown.send(title).map_err(|error| error.to_string())?;
+                held.lock()
+                    .unwrap()
+                    .recv()
+                    .map_err(|error| error.to_string())
+            }));
+        let host = |id| HostId::parse(id).unwrap();
+        let show = |id, setting, title: &str| {
+            tauri::async_runtime::spawn(event(
+                app.handle().clone(),
+                setting,
+                Some(host(id)),
+                title.to_owned(),
+            ))
+        };
+        let first = show("a", "notify.connection", "first");
+        assert_eq!(
+            notices.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "first"
+        );
+        let late = [
+            show("b", "notify.connection", "Host disconnected"),
+            show("b", "notify.transfer", "Transfer failed"),
+        ];
+        // Both wait for the first one by now.
+        tauri::async_runtime::block_on(async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+        tauri::async_runtime::block_on(
+            app.state::<crate::settings::Settings>()
+                .book()
+                .unwrap()
+                .write(&Scope::Host(host("b")), "notify.mute", Value::Bool(true)),
+        )
+        .unwrap();
+        // With nobody to hold it, a notice that is shown now ends at once.
+        release.send(()).unwrap();
+        drop(release);
+        assert!(tauri::async_runtime::block_on(first).unwrap());
+        for notice in late {
+            assert!(!tauri::async_runtime::block_on(notice).unwrap());
+        }
+        assert_eq!(notices.try_iter().count(), 0);
     }
 }

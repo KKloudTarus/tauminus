@@ -17,6 +17,7 @@ import type { Tab } from "@/features/workspace/workspace.ts";
 import { useTabActivity, TAB_ACTIVITY_LABEL } from "@/features/workspace/tab-activity.ts";
 import { reportedInputLabel } from "./agents-store.ts";
 import { agentSessionName, labelsOf, useOpenRow } from "./AgentsRegion.tsx";
+import { menuOpen, subscribeMenus } from "./newer-input.ts";
 import {
   cliName,
   inputRows,
@@ -50,6 +51,11 @@ export function NeedsInputButton({
     target ? shell.agentActivity.subscribePanes : noSubscribe,
     () => target !== undefined && shell.agentActivity.awaitsAgentPane(target),
   );
+  // An open menu keeps the keyboard, and the click waits until it closes.
+  const inMenu = useSyncExternalStore(
+    target ? subscribeMenus : noSubscribe,
+    () => target !== undefined && menuOpen(),
+  );
   const row = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () =>
     target && loaded
       ? shell.agentSessions
@@ -65,11 +71,11 @@ export function NeedsInputButton({
   useEffect(() => {
     if (!target || !loaded) return;
     if (row) {
-      if (attaching) shell.agentActivity.yieldNotificationTarget(target);
-      else openNotice(row, () => shell.agentActivity.takeNotificationTarget(target));
+      if (!attaching && !inMenu)
+        openNotice(row, () => shell.agentActivity.takeNotificationTarget(target));
     } else if (shell.agentActivity.takeNotificationTarget(target))
       shell.toast("This agent session has ended");
-  }, [attaching, loaded, openNotice, row, shell, target]);
+  }, [attaching, inMenu, loaded, openNotice, row, shell, target]);
   const open = useSyncExternalStore(shell.subscribe, () => shell.getState().needsInputOpen);
   const snapshot = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () =>
     shell.agentSessions?.getSnapshot(),

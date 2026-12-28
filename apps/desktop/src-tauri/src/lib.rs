@@ -198,6 +198,7 @@ macro_rules! registered_commands {
             agents::agent_input_changed,
             agents::agent_seen,
             notices::agents::agent_notice_pane,
+            lifecycle::app_agent_notice_done,
             notices::agents::agent_notice_mute,
             guard::guard_helper_status,
             guard::guard_helper_login,

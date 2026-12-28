@@ -157,13 +157,27 @@ export function labelsOf(hosts: HostsState, projects: ProjectsSnapshot): Labels 
 /**
  * Opens a row: shows the tab whose pane holds the agent, also when the agent
  * ended or its host is not connected, and focuses that pane. An agent whose
- * pane is gone opens nothing. `accept` is asked first and may refuse.
+ * pane is gone opens nothing, but one of a workspace held at launch offers
+ * Restore session. `accept` is asked first and may refuse.
  */
 export function useOpenRow(shell: Workbench, dismiss: () => void) {
   return useCallback(
     (row: AgentRowView, accept?: () => boolean) => {
       if (accept && !accept()) return;
       const held = shell.agentActivity.agentPane(row.key);
+      if (!held && shell.savedWorkspaces.mayRestoreAgent(row.key)) {
+        shell.toast("This agent's terminal is in the last workspace.", {
+          action: {
+            label: "Restore session",
+            run: () => {
+              // Opened as a clicked notification is: once its pane attached.
+              shell.agentActivity.openNotification(row.key);
+              void shell.savedWorkspaces.restoreSession();
+            },
+          },
+        });
+        return;
+      }
       if (!held) {
         shell.toast(
           shell.agentActivity.mayHoldAgent(row.key)

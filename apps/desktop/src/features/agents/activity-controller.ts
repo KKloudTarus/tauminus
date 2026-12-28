@@ -12,6 +12,7 @@ import { rememberPaneConversation } from "@/app/agent-conversation.ts";
 import { agentKeyId, type AgentAttentionView } from "@/ipc/agents.ts";
 import type { WindowState } from "@/app/window-state.ts";
 import type { Workbench } from "@/app/workbench.ts";
+import { watchNewerInput } from "./newer-input.ts";
 
 const PANE_MARK = {
   needsInput: "waiting",
@@ -57,26 +58,33 @@ export class AgentActivityController {
     this.#app.setState({ ...this.#state });
   }
 
-  #pendingNotices: AgentKeyView[] = [];
+  /** Ends the wait of the clicked notification. */
+  #endNotification: (() => void) | undefined;
+  #stopInput: (() => void) | undefined;
 
-  queueNotification(key: AgentKeyView): void {
-    const { notificationTarget } = this.#state;
-    if (notificationTarget && !this.awaitsAgentPane(notificationTarget))
-      this.#pendingNotices.push(key);
-    // One that still waits for its pane does not hold back a later click.
-    else this.#app.setState({ ...this.#state, notificationTarget: key });
-  }
-
-  /** Drops `target`, which waits for its pane, if there was a later click. */
-  yieldNotificationTarget(target: AgentKeyView): void {
-    if (this.#pendingNotices.length > 0) this.takeNotificationTarget(target);
+  /**
+   * Opens the session of a clicked notification once its pane is there. Only
+   * the last click counts, and what the person does elsewhere meanwhile drops
+   * it. `done` is called once it was opened or dropped.
+   */
+  openNotification(key: AgentKeyView, done?: () => void): void {
+    this.#endNotification?.();
+    // A key of its own, so a second click on the same session is another target.
+    const target = { ...key };
+    this.#stopInput = watchNewerInput(this.#app, () => this.takeNotificationTarget(target));
+    this.#endNotification = () => {
+      this.#stopInput?.();
+      done?.();
+    };
+    this.#app.setState({ ...this.#state, notificationTarget: target });
   }
 
   takeNotificationTarget(expected: AgentKeyView): boolean {
     if (this.#state.notificationTarget !== expected) return false;
+    this.#endNotification?.();
+    this.#endNotification = undefined;
     const { notificationTarget: _target, ...rest } = this.#state;
-    const next = this.#pendingNotices.shift();
-    this.#app.setState(next ? { ...rest, notificationTarget: next } : rest);
+    this.#app.setState(rest);
     return true;
   }
 
@@ -341,6 +349,8 @@ export class AgentActivityController {
   }
 
   dispose(): void {
+    // Not done: the next page gets a click that still waits.
+    this.#stopInput?.();
     this.#stopConversations?.();
     this.#stopSeenWatch?.();
   }

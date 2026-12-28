@@ -96,9 +96,15 @@ impl Notices {
         *self.show.lock().unwrap_or_else(PoisonError::into_inner) = Some(show);
     }
 
-    /// Shows a notification the way the system does, once there is one.
-    fn show(&self, title: String, body: String, sound: bool) -> Option<Result<(), String>> {
+    /// Shows a notification the way the system does, once there is one. One
+    /// at a time: `notice` makes the title, the body and whether it sounds
+    /// once those before it were shown, or refuses if the settings changed.
+    fn show(
+        &self,
+        notice: impl FnOnce() -> Option<(String, String, bool)>,
+    ) -> Option<Result<(), String>> {
         let show = self.show.lock().unwrap_or_else(PoisonError::into_inner);
+        let (title, body, sound) = notice()?;
         show.as_ref().map(|show| show(title, body, sound))
     }
 
@@ -231,7 +237,11 @@ pub(crate) async fn trigger_notify(
         book.get("notify.sound", None),
         Ok((tauminus_domain::settings::Value::Bool(true), _))
     );
-    match notices.show(title, body, sound) {
+    let notice = || {
+        tauminus_app::notify::permitted(book, "notify.os", host_id.as_ref())
+            .then_some((title, body, sound))
+    };
+    match notices.show(notice) {
         Some(Ok(())) => Ok(true),
         Some(Err(error)) => {
             tracing::warn!(%error, "could not show a notification");

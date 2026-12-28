@@ -8,6 +8,7 @@ import { type PaneId, paneIds } from "@/features/workspace/layout.ts";
 import { HOME_PROJECT, HOME_TERMINAL, type Placement } from "@/features/workspace/workspace.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import { cliName } from "@/features/agents/agents-list.ts";
+import { agentKeyId } from "@/ipc/agents.ts";
 import { SessionCommandError } from "@/ipc/index.ts";
 import type {
   AgentKeyView,
@@ -47,6 +48,8 @@ interface HeldWorkspace {
   readonly client: WorkspacesClient;
   /** The tab launch opened in place of the workspace, when it is still the one to give up. */
   readonly launched: string | undefined;
+  /** The sessions its tabs show again. Missing when they could not be listed. */
+  readonly sessions?: readonly LiveSessionView[];
 }
 
 /** What opening the saved tabs left: how many tabs are usable, and what stayed behind. */
@@ -128,6 +131,20 @@ export class SavedWorkspaces {
   /** The saved workspace held for Restore session, and the tab launch opened instead. */
   #heldWorkspace: HeldWorkspace | undefined;
 
+  /**
+   * Whether Restore session may show the agent `key`: the workspace held for
+   * it has the agent's session, or nobody could list its sessions. O(sessions).
+   */
+  mayRestoreAgent(key: AgentKeyView): boolean {
+    const held = this.#heldWorkspace;
+    if (!held) return false;
+    return (
+      held.sessions?.some(({ agent, hostId, runsAgent }) =>
+        agent ? agentKeyId(agent.key) === agentKeyId(key) : runsAgent && hostId === key.hostId,
+      ) ?? true
+    );
+  }
+
   /** The sessions could not be listed, so those without a tab are not shown yet. */
   #unlisted = false;
 
@@ -138,6 +155,8 @@ export class SavedWorkspaces {
 
   /** The looks for sessions without a tab that go on, see `#lookAgain`. */
   readonly #looks = new Set<() => boolean>();
+  /** How many calls of `#asLook` go on. */
+  #restoring = 0;
   readonly #lookListeners = new Set<() => void>();
 
   /**
@@ -145,7 +164,7 @@ export class SavedWorkspaces {
    * something. Each terminal's state counts too, see `#lookAgain`. O(panes).
    */
   get looksForSessions(): boolean {
-    return [...this.#looks].some((goesOn) => goesOn());
+    return this.#restoring > 0 || [...this.#looks].some((goesOn) => goesOn());
   }
 
   /** Tells `listener` when {@link looksForSessions} may have changed. */
@@ -156,6 +175,18 @@ export class SavedWorkspaces {
 
   #lookChanged(): void {
     for (const listener of this.#lookListeners) listener();
+  }
+
+  /** Counts `work`, which may open tabs for sessions, as such a look. */
+  async #asLook(work: Promise<void>): Promise<void> {
+    this.#restoring += 1;
+    this.#lookChanged();
+    try {
+      await work;
+    } finally {
+      this.#restoring -= 1;
+      this.#lookChanged();
+    }
   }
 
   readonly #recents: RecentsClient | undefined;
@@ -269,10 +300,11 @@ export class SavedWorkspaces {
         this.#app.workspace.newTab(HOME_TERMINAL, { kind: "local", project: HOME_PROJECT });
         launched = this.#app.workspace.getSnapshot().activeTabId;
       }
-      this.#heldWorkspace = { client, launched };
-      if (waiting > 0)
+      const count = waiting.length;
+      this.#heldWorkspace = { client, launched, ...(live.unknown ? {} : { sessions: waiting }) };
+      if (count > 0)
         this.#app.hosts.notify(
-          `${String(waiting)} terminal${waiting === 1 ? "" : "s"} of the last workspace still run${waiting === 1 ? "s" : ""}. Restore session on Start shows ${waiting === 1 ? "it" : "them"}`,
+          `${String(count)} terminal${count === 1 ? "" : "s"} of the last workspace still run${count === 1 ? "s" : ""}. Restore session on Start shows ${count === 1 ? "it" : "them"}`,
         );
       this.#app.start.setRestore({ kind: "held" });
       void this.#app.terminalTools.resumeRecordings();
@@ -391,7 +423,11 @@ export class SavedWorkspaces {
    * open now, shows its active tab, and from then on saves the open tabs as
    * a restore at launch does. Does nothing when no workspace is held.
    */
-  async restoreSession(): Promise<void> {
+  restoreSession(): Promise<void> {
+    return this.#asLook(this.#restoreHeld());
+  }
+
+  async #restoreHeld(): Promise<void> {
     const held = this.#heldWorkspace;
     if (!held) return;
     if (this.#app.hosts.getSnapshot().status === "loading") await this.#app.hosts.load();
@@ -431,7 +467,7 @@ export class SavedWorkspaces {
     if (usable) {
       if (result.saving) this.#startSaving(held.client);
       this.closeStart();
-      if (this.#unlisted) void this.#openLeft(closed);
+      if (this.#unlisted) void this.#asLook(this.#openLeft(closed));
     }
   }
 
@@ -1121,7 +1157,7 @@ export class SavedWorkspaces {
       this.closeStart(false);
       // The held workspace is gone, and with it the way to what it had running.
       // Not waited for: a host that does not answer would hold the dialog.
-      if (held) void this.#openLeft();
+      if (held) void this.#asLook(this.#openLeft());
       return true;
     } finally {
       this.#switchingNamed = false;

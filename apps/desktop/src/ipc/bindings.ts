@@ -380,6 +380,11 @@ export const commands = {
 	instance: string,
 	runtimeId: string,
 } | null) => typedError<null, CommandError>(__TAURI_INVOKE("agent_notice_pane", { key })),
+	/**
+	 *  The page is done with a clicked agent notification, so no later page opens
+	 *  its session again.
+	 */
+	appAgentNoticeDone: (click: number) => __TAURI_INVOKE<void>("app_agent_notice_done", { click }),
 	/**  Read this session's mute state, optionally changing it on this device. */
 	agentNoticeMute: (key: AgentKeyView, muted: boolean | null) => typedError<boolean, CommandError>(__TAURI_INVOKE("agent_notice_mute", { key, muted })),
 	/**
@@ -3091,8 +3096,11 @@ export type LegacySkipView = {
 export type LifecycleEvent = 
 /**  Open the Quit confirmation dialog (from OS Close when set to Quit, or tray Quit). */
 { kind: "quitRequested" } | 
-/**  The user clicked the native notification for this agent session. */
-{ kind: "agentNoticeOpened"; key: AgentKeyView } | 
+/**
+ *  The user clicked the native notification for this agent session.
+ *  The page reports `click` as done once it dealt with it.
+ */
+{ kind: "agentNoticeOpened"; key: AgentKeyView; click: number } | 
 /**  The main window was hidden into the tray. */
 { kind: "hiddenToTray" } | 
 /**  The main window was restored from the tray. */
