@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tauminus_domain::agent_call::{AgentEvent, CallState, Reason};
+use tauminus_domain::agent_call_wire::MAX_LINE;
 use tauminus_domain::agent_launch::{AgentCli, LaunchToken};
 use tauminus_domain::{HostRef, OsFamily, SessionId};
 use tokio::sync::Semaphore;
@@ -2539,4 +2540,49 @@ async fn a_message_to_hold_for_a_turn_already_reported_stopped_is_offered_again(
     assert_eq!(world.stops(&id, "done").await.stdout, "");
     world.adapters.deliver_gate.release(2);
     assert_eq!(sent.await.unwrap(), Ok(Sent::Delivered));
+}
+
+/// The reply line a hook's `stdout` goes out in.
+fn reply_line(stdout: &str) -> usize {
+    json!({"stdout": stdout, "v": 1}).to_string().len() + 1
+}
+
+#[tokio::test(start_paused = true)]
+async fn held_messages_over_one_reply_line_go_out_in_turn_and_in_order() {
+    let world = world();
+    let shell = world.shell();
+    let id = world.start(shell, "x").await;
+    world.works(&id).await;
+    let (first, second) = ("a".repeat(550_091), "b".repeat(550_091));
+    for text in [&first, &second] {
+        lock(&world.adapters.replies).push_back(Ok(Delivery::Hold));
+        assert_eq!(world.calls.send(shell, &id, text).await, Ok(Sent::Held));
+    }
+    let line = |text: &str| format!("[tauminus from a0000000]\n{text}");
+    let reply = world.stops(&id, "one").await;
+    assert_eq!(reply.stdout, line(&first));
+    assert!(reply_line(&reply.stdout) <= MAX_LINE);
+    assert_eq!(world.state(shell, &id).await, CallState::Working);
+    // A new one stays behind what was left, though the adapter could take it.
+    assert_eq!(world.calls.send(shell, &id, "c").await, Ok(Sent::Held));
+    let reply = world.stops(&id, "two").await;
+    assert_eq!(reply.stdout, [line(&second), line("c")].join("\n"));
+    assert_eq!(world.stops(&id, "three").await.stdout, "");
+    // The others queued behind the first, which alone was offered.
+    assert_eq!(world.delivered().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_no_reply_line_can_carry_is_refused() {
+    let world = world();
+    let shell = world.shell();
+    let id = world.start(shell, "x").await;
+    world.works(&id).await;
+    // Escaped once it fits a request, escaped twice no reply.
+    let text = "\n".repeat(400_000);
+    lock(&world.adapters.replies).push_back(Ok(Delivery::Hold));
+    let refused = world.calls.send(shell, &id, &text).await.unwrap_err();
+    assert_eq!(refused.code(), "too_large");
+    assert_eq!(world.state(shell, &id).await, CallState::Working);
+    assert_eq!(world.stops(&id, "done").await.stdout, "");
 }

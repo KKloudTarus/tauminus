@@ -43,6 +43,7 @@ use tauminus_domain::agent_call::{
     AgentEvent, AgentNode, CallState, Change, IdError, LIMITS_FILE, Limits, Reason, StopReport,
     TreeLimit, elapsed_text, find_id, marked, shown_id,
 };
+use tauminus_domain::agent_call_wire::MAX_LINE;
 use tauminus_domain::agent_launch::{AgentCli, LaunchToken, validate_arg_list};
 use tauminus_domain::{HostPath, HostRef, OsFamily, SessionId};
 use thiserror::Error;
@@ -62,6 +63,13 @@ pub const WAIT_LIMIT: Duration = Duration::from_secs(50);
 
 /// The most of a limits file that is read.
 const MAX_LIMITS_BYTES: u64 = 64 * 1024;
+
+/// What a hook's reply line has beside its `stdout` as a JSON string:
+/// `{"stdout":,"v":1}` and the LF.
+const REPLY_FIELDS: usize = 18;
+
+/// The room left for what an adapter prints around the held messages.
+const ADAPTER_ROOM: usize = 4 * 1024;
 
 /// Reported when a headless worker has no conversation reference to resume.
 const NO_CONVERSATION: &str = "This CLI cannot go on with its conversation.";
@@ -184,6 +192,8 @@ pub enum CallError {
     NoAnswer,
     #[error("{0}")]
     CannotReceive(String),
+    #[error("This message is too long to hold until the turn ends.")]
+    TooLarge,
     #[error("This agent is not running.")]
     NotRunning,
     #[error("{0}")]
@@ -206,6 +216,7 @@ impl CallError {
             Self::Limit(TreeLimit::Children { .. }) => "children",
             Self::NoAnswer => "no_answer",
             Self::CannotReceive(_) => "cannot_receive",
+            Self::TooLarge => "too_large",
             Self::NotRunning => "not_running",
             Self::Invalid(_) => "invalid",
             Self::Failed(_) => "failed",
@@ -920,8 +931,8 @@ impl AgentCalls {
             } else {
                 &entry.node.held
             };
-            let offered = held.len();
-            let Ok(reply) = entry.adapter.hook(hook, &entry.intro, held) else {
+            let Ok((reply, taken)) = fitted_reply(entry.adapter.as_ref(), hook, &entry.intro, held)
+            else {
                 warn!(cli, "a hook could not be read");
                 return HookReply::default();
             };
@@ -932,10 +943,10 @@ impl AgentCalls {
             if stops {
                 entry.stop_hooks += 1;
             }
-            // A stop whose output carries the held messages delivered them.
-            let delivered = stops && !reply.stdout.is_empty() && offered > 0;
+            // A stop whose output carries held messages delivered them.
+            let delivered = stops && !reply.stdout.is_empty() && taken > 0;
             if delivered {
-                entry.node.held.drain(..offered);
+                entry.node.held.drain(..taken);
             }
             let debt = self.observe(&mut book, session, event);
             if delivered {
@@ -1366,9 +1377,14 @@ impl AgentCalls {
         let _order = order.lock().await;
         loop {
             let (turns, stop_hooks) = {
-                let book = self.lock();
-                let entry = book.find(token).filter(|entry| !entry.ended());
+                let mut book = self.lock();
+                let entry = book.find_mut(token).filter(|entry| !entry.ended());
                 let entry = entry.ok_or(CallError::NotRunning)?;
+                // Behind what a reply had no room for, while the turn that
+                // will take both goes on.
+                if !entry.node.held.is_empty() && entry.node.state != CallState::Idle {
+                    return hold(entry, text);
+                }
                 (entry.turns, entry.stop_hooks)
             };
             let delivery = adapter.deliver(&text).await;
@@ -1388,8 +1404,7 @@ impl AgentCalls {
                 }
                 Delivery::Hold if entry.ended() => return Err(CallError::NotRunning),
                 Delivery::Hold if same_turn && entry.stop_hooks == stop_hooks => {
-                    entry.node.held.push(text);
-                    return Ok(Sent::Held);
+                    return hold(entry, text);
                 }
                 // The hook that would have taken it has run: offer it again.
                 Delivery::Hold => {}
@@ -1633,10 +1648,14 @@ impl AgentCalls {
             match adapter.deliver(&task).await {
                 Ok(Delivery::Delivered) => {}
                 Ok(Delivery::Hold) => {
-                    let mut book = calls.lock();
-                    let run = book.agents.get_mut(&session);
-                    if let Some(entry) = run.filter(|entry| !entry.exited) {
-                        entry.node.held.push(task);
+                    let held = {
+                        let mut book = calls.lock();
+                        let run = book.agents.get_mut(&session);
+                        run.filter(|entry| !entry.exited)
+                            .map(|entry| hold(entry, task))
+                    };
+                    if let Some(Err(error)) = held {
+                        calls.fail_launch(session, error.to_string());
                     }
                 }
                 Err(cause) => calls.fail_launch(session, cause),
@@ -1686,6 +1705,53 @@ impl AgentCalls {
         self.write(LinkWrite::Flush(done));
         let _ = flushed.await;
     }
+}
+
+/// The bytes of `text` as a JSON string.
+fn json_len(text: &str) -> usize {
+    serde_json::to_string(text).map_or(usize::MAX, |json| json.len())
+}
+
+/// Whether a hook that prints `stdout` gets its reply line through.
+fn reply_fits(stdout: &str) -> bool {
+    json_len(stdout).saturating_add(REPLY_FIELDS) <= MAX_LINE
+}
+
+/// Queues `text` for the hook that ends the turn, unless no reply could carry
+/// it: the hook prints it as a JSON string, which the reply line escapes again.
+fn hold(entry: &mut Entry, text: String) -> Result<Sent, CallError> {
+    let printed = serde_json::to_string(&text).map_or(usize::MAX, |json| json_len(&json));
+    if printed.saturating_add(ADAPTER_ROOM) > MAX_LINE {
+        return Err(CallError::TooLarge);
+    }
+    entry.node.held.push(text);
+    Ok(Sent::Held)
+}
+
+/// The adapter's reply to `hook` with as many of `held`, from the first, as
+/// one reply line takes, and how many those are.
+fn fitted_reply(
+    adapter: &dyn AgentAdapter,
+    hook: &Hook,
+    intro: &str,
+    held: &[String],
+) -> Result<(HookReply, usize), String> {
+    let reply = adapter.hook(hook, intro, held)?;
+    if reply_fits(&reply.stdout) {
+        return Ok((reply, held.len()));
+    }
+    // The first `fit` messages have room, the first `over` do not.
+    let (mut best, mut fit, mut over) = (adapter.hook(hook, intro, &[])?, 0, held.len());
+    while over - fit > 1 {
+        let count = fit.midpoint(over);
+        let reply = adapter.hook(hook, intro, &held[..count])?;
+        if reply_fits(&reply.stdout) {
+            (best, fit) = (reply, count);
+        } else {
+            over = count;
+        }
+    }
+    Ok((best, fit))
 }
 
 /// An idle headless worker with no run starting: no process to close or to
