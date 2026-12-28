@@ -645,18 +645,24 @@ model (size, what draws the screen, and the title and progress the running
 command set), so the reader hears every byte after the checkpoint and none
 before it. The checkpoint does not pass through the reader's bounded queue,
 and no report in old output is read as new. A reader goes with its run, its
-generation and its pane. One that lost output, or whose holder drew the screen
-anew, is replaced from a new checkpoint after 1 s. A stale run also has none
-once the shell came back to its prompt since a read found it, as when it was
-stopped there: the screen is then not the run's. It is read again when a read
-finds the run in front.
+generation and its pane. One that lost output, or whose holder drew another
+screen, is replaced from a new checkpoint after 1 s. While a holder paints, the
+reader decides nothing and none is made, since half a picture is no screen; the
+same picture again leaves the reader as it was.
+
+From a return of the shell to its prompt until a read finds the run in front
+again, the reader decides nothing and nothing it says counts: another program
+may be writing. A read that finds the run lets it go on, with its waits counted
+from where they started. A run that is stale then, as when it was stopped
+there, has no reader until a read finds it in front.
 
 An OSC 133 output mark starts a fresh title and progress record. Without
 marks, submitting a line starts that record, even if the reader starts before
 the command prints anything. The terminal view keeps its last title.
 
 There is no reader while the run's records hold an OSC 7501 report, and what
-the screen said before goes with the first report. A row the screen set names
+the screen said before goes with the first report. A `clear` with no report to
+release changes nothing, the reader included. A row the screen set names
 its rule and the rule set's version, and no text of the screen reaches a row,
 IPC or a log. The 3 s without any match that mean Idle are in ADR 0037.
 

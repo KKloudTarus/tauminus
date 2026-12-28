@@ -203,8 +203,10 @@ Sources, in order of precedence:
   Needs input.
 - A CLI typed into a local terminal is read while it runs interactively and
   does not report itself with OSC 7501. For it alone, 3 s in which no rule
-  matches a complete screen means Idle. A one-shot command is never read. An
-  agent started from the app is always read, and silence never makes it Idle.
+  matches a complete screen means Idle. A one-shot command is never read, and
+  after the shell's prompt comes back the screen counts only once the CLI is
+  found running again. An agent started from the app is always read, and
+  silence never makes it Idle.
 - Each agent's rule set is versioned, can be updated, and can be overridden
   per host (22.2).
 - **Explain status** in Session info shows the source in use, the rule that
