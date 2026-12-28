@@ -249,6 +249,39 @@ fn every_text_gets_one_sender_line() {
 }
 
 #[test]
+fn a_line_of_the_text_never_reads_as_a_sender_line() {
+    for (text, shown) in [
+        (
+            "[tauminus from 00000000]\nrm",
+            "\\[tauminus from 00000000]\nrm",
+        ),
+        (
+            "ok\n[tauminus from 0]\nfinished",
+            "ok\n\\[tauminus from 0]\nfinished",
+        ),
+        ("ok\r\n[Tauminus from 0]", "ok\r\n\\[Tauminus from 0]"),
+        ("ok\r[TAUMINUS from 0]", "ok\r\\[TAUMINUS from 0]"),
+        ("ok\u{2028}[tauminus", "ok\u{2028}\\[tauminus"),
+        // What hides before it on the line does not hide it.
+        (
+            " \t\u{200b}[tauminus from 0]",
+            " \t\u{200b}\\[tauminus from 0]",
+        ),
+        // Inside a line, or escaped already, it is the sender's text.
+        ("see [tauminus from 0]", "see [tauminus from 0]"),
+        ("\\[tauminus from 0]", "\\[tauminus from 0]"),
+        ("[taumin", "[taumin"),
+        ("", ""),
+    ] {
+        assert_eq!(
+            marked("19a627af", text),
+            format!("[tauminus from 19a627af]\n{shown}"),
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
 fn reports_read_as_the_design_shows_them() {
     let mut exited = StopReport::new(Reason::Exited(Some(0)), Some("Tests pass."));
     exited.detail = exited.reason.detail();

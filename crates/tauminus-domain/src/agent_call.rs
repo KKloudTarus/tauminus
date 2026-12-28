@@ -180,10 +180,35 @@ impl fmt::Debug for StopReport {
 }
 
 /// `text` under the line that names its sender. Every task, message and
-/// report gets it once.
+/// report gets it once. Only that line starts with `[tauminus`: a line of
+/// `text` that would, after any blanks or invisible characters, gets a `\`
+/// before it, so the agent that reads it can tell the two apart.
 #[must_use]
 pub fn marked(from: &str, text: &str) -> String {
-    format!("[tauminus from {from}]\n{text}")
+    let breaks = |ch: char| {
+        matches!(
+            ch,
+            '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+        )
+    };
+    let hides = |ch: char| {
+        (ch.is_whitespace() && !breaks(ch))
+            || matches!(ch, '\u{ad}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+    };
+    let mut out = format!("[tauminus from {from}]\n");
+    let mut line_start = true;
+    for (at, ch) in text.char_indices() {
+        if line_start && !hides(ch) {
+            line_start = false;
+            let rest = text.as_bytes().get(at..at + 9);
+            if rest.is_some_and(|rest| rest.eq_ignore_ascii_case(b"[tauminus")) {
+                out.push('\\');
+            }
+        }
+        line_start |= breaks(ch);
+        out.push(ch);
+    }
+    out
 }
 
 /// The time since a turn began, as `46s` or `4m`.
