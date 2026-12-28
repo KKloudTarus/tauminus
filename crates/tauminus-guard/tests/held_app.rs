@@ -1675,7 +1675,9 @@ fn everything_can_be_asked_for_again_while_output_comes() {
                 TerminalEvent::Output(bytes) => {
                     text.extend_from_slice(&bytes);
                     outputs += 1;
-                    if outputs % 3 == 0 {
+                    // On a busy machine the output comes in few parts, and none
+                    // comes after the last to ask again.
+                    if outputs % 3 == 0 || text.ends_with(b"end\r\n") {
                         terminator.replay();
                     }
                 }
