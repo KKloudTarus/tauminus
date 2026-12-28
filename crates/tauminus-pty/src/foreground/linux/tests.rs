@@ -210,7 +210,11 @@ fn a_zombie_is_gone_and_a_name_of_any_bytes_is_read() {
     let program = home.path().join(std::ffi::OsStr::from_bytes(b"agent\xff"));
     // Not `fs::copy`: a child another test forks meanwhile would hold the file
     // open for writing, and then it cannot run (`ETXTBSY`).
-    let copied = Command::new("cp").arg("/bin/sleep").arg(&program).status();
+    let copied = Command::new("cp")
+        .arg("-p")
+        .arg("/bin/sleep")
+        .arg(&program)
+        .status();
     assert!(copied.unwrap().success());
     let mut child = Command::new(&program).arg("30").spawn().unwrap();
     assert!(eventually(|| {
