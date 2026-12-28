@@ -1395,7 +1395,7 @@ impl AgentCalls {
         };
         let _order = order.lock().await;
         loop {
-            let (turns, stop_hooks) = {
+            let (turns, stop_hooks, earlier) = {
                 let mut book = self.lock();
                 let entry = book.find_mut(token).filter(|entry| !entry.ended());
                 let entry = entry.ok_or(CallError::NotRunning)?;
@@ -1404,11 +1404,21 @@ impl AgentCalls {
                 if !entry.node.held.is_empty() && entry.node.state != CallState::Idle {
                     return hold(entry, text);
                 }
-                (entry.turns, entry.stop_hooks)
+                // A turn that ended without taking them, as at Esc, left them:
+                // they go first.
+                let earlier = std::mem::take(&mut entry.node.held);
+                (entry.turns, entry.stop_hooks, earlier)
             };
-            let delivery = adapter.deliver(&text).await;
-            let delivery = delivery.map_err(CallError::CannotReceive)?;
+            let all: Vec<&str> = earlier.iter().map(String::as_str).collect();
+            let all = [&all[..], &[text.as_str()]].concat().join("\n");
+            let delivery = adapter.deliver(&all).await;
             let mut book = self.lock();
+            if !matches!(delivery, Ok(Delivery::Delivered))
+                && let Some(entry) = book.find_mut(token)
+            {
+                entry.node.held.splice(..0, earlier);
+            }
+            let delivery = delivery.map_err(CallError::CannotReceive)?;
             let Some(entry) = book.find_mut(token) else {
                 return Err(CallError::NotRunning);
             };

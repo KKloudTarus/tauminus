@@ -2701,3 +2701,29 @@ async fn a_first_task_failure_that_comes_after_its_run_exited_leaves_the_worker(
     let sent = world.calls.send(shell, &id, "second").await;
     assert_eq!(sent, Ok(Sent::Delivered));
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_message_held_through_an_esc_goes_before_the_next_one() {
+    let world = world();
+    let shell = world.shell();
+    let id = world.start(shell, "x").await;
+    world.works(&id).await;
+    lock(&world.adapters.replies).push_back(Ok(Delivery::Hold));
+    assert_eq!(world.calls.send(shell, &id, "one").await, Ok(Sent::Held));
+    let session = world.session(&id);
+    world.hook(session, "Interrupt", json!({})).await;
+    assert_eq!(world.state(shell, &id).await, CallState::Idle);
+    // A delivery that fails keeps what was held, in its place.
+    lock(&world.adapters.replies).push_back(Err("the inbox is gone".into()));
+    let refused = world.calls.send(shell, &id, "two").await.unwrap_err();
+    assert_eq!(refused.code(), "cannot_receive");
+    assert_eq!(
+        world.calls.send(shell, &id, "three").await,
+        Ok(Sent::Delivered)
+    );
+    let line = |text: &str| format!("[tauminus from a0000000]\n{text}");
+    let last = world.delivered().pop().unwrap().1;
+    assert_eq!(last, [line("one"), line("three")].join("\n"));
+    assert_eq!(world.state(shell, &id).await, CallState::Working);
+    assert_eq!(world.stops(&id, "done").await.stdout, "");
+}
