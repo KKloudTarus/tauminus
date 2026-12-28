@@ -446,7 +446,11 @@ export class SavedWorkspaces {
     if (!tab || tab.root.kind !== "pane") return undefined;
     const terminal = this.#app.workspace.terminal(tab.root.id);
     if (terminal?.used !== false || terminal.spec.kind !== "local") return undefined;
-    this.#app.workspace.closeTab(tab.id);
+    // Automatic replacement of the launch tab is not a dismissal of a lost
+    // program's warning. Keep that pane accessible until display or explicit close.
+    if (terminal.unreadRecovery || (terminal.status.kind === "exited" && terminal.status.lost))
+      return undefined;
+    this.#app.workspace.closeTab(tab.id, { preserveRecovery: true });
     return terminal.closed;
   }
 
@@ -755,8 +759,11 @@ export class SavedWorkspaces {
   async #liveSessions(): Promise<LiveSessions> {
     // A reply may have captured a session before its tab closed. Remember
     // every pane that claimed an ID during this lookup, including panes
-    // opened manually or by Restore session while the reply was pending.
+    // opened manually or by Restore session while the reply was pending, and
+    // those that closed before it and whose sessions are still being ended.
     const claimed = new Set<string>();
+    for (const id of this.#app.workspace.getClosingTerminals().values())
+      if (id !== undefined) claimed.add(id);
     const watching = new Map<TerminalController, () => void>();
     const watch = () => {
       for (const terminal of this.#terminals()) {
@@ -787,6 +794,16 @@ export class SavedWorkspaces {
       stopWatching();
       for (const stop of watching.values()) stop();
     }
+    const present = new Set(this.#terminals());
+    // One that closed before it knew its session leaves an ID in this list
+    // that nobody can name. Look again once that session is closed as well.
+    const unnamed = [...watching.keys()].filter(
+      (terminal) => terminal.creating && !present.has(terminal),
+    );
+    if (unnamed.length > 0) {
+      await Promise.all(unnamed.map((terminal) => terminal.closed));
+      return this.#settledSessions();
+    }
     const live = new LiveSessions(list, complete);
     for (const id of claimed) live.forget(id);
     this.#forgetShown(live);
@@ -814,6 +831,13 @@ export class SavedWorkspaces {
     const creating = this.#creating();
     if (creating.length > 0) {
       await Promise.all(creating.map((terminal) => terminal.waitForOpenOrPrompt()));
+      return this.#settledSessions();
+    }
+    const unnamed = [...this.#app.workspace.getClosingTerminals().keys()].filter(
+      (terminal) => terminal.creating,
+    );
+    if (unnamed.length > 0) {
+      await Promise.all(unnamed.map((terminal) => terminal.closed));
       return this.#settledSessions();
     }
     const live = await this.#liveSessions();

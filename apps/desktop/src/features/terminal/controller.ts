@@ -3929,6 +3929,11 @@ export class TerminalController {
     return this.#status.kind === "failed" && this.#adopt !== undefined;
   }
 
+  /** Its screen tells of a program that may still run, and was not confirmed as seen. */
+  get unreadRecovery(): boolean {
+    return this.#recoveryPending;
+  }
+
   /** A new session is on its way, whose id this terminal does not know yet. */
   get creating(): boolean {
     return this.#opening && this.#adopt === undefined;
@@ -4445,6 +4450,7 @@ export class TerminalController {
     return (
       this.#started &&
       (this.mayStillRun ||
+        this.#recoveryPending ||
         (this.#status.kind === "exited" && this.#status.lost === true) ||
         ["starting", "running", "cached", "away"].includes(this.getStatus().kind))
     );
@@ -4547,7 +4553,8 @@ export class TerminalController {
     if (this.#session) this.#zmodem?.dismiss(this.#session.id);
     const preserveRecovery =
       options?.preserveRecovery === true &&
-      ((this.#status.kind === "exited" && this.#status.lost === true) ||
+      (this.#recoveryPending ||
+        (this.#status.kind === "exited" && this.#status.lost === true) ||
         (!this.#session && !this.#ended && this.#adopt !== undefined));
     this.#preserveRecovery = preserveRecovery;
     const closingSession = this.#session ?? (preserveRecovery ? undefined : this.#ended);

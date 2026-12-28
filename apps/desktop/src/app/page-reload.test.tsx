@@ -36,6 +36,10 @@ interface Running {
   at: number;
   viewer: SessionEvents | undefined;
   attaches: number;
+  /** What tells of its program that goes on, until a page confirmed it was read. */
+  warning?: string;
+  /** How often a page said that the warning was in sight. */
+  shown: number;
 }
 
 /** The backend, which outlives its pages. */
@@ -72,6 +76,7 @@ class Backend {
       at: 0,
       viewer: undefined,
       attaches: 0,
+      shown: 0,
     };
     this.sessions.set(id, one);
     return one;
@@ -106,6 +111,13 @@ class Backend {
           }
           if (here) this.sessions.delete(one.view.id);
         },
+        ...(one.warning === undefined
+          ? {}
+          : {
+              shown: async () => {
+                one.shown += 1;
+              },
+            }),
       };
     };
     const client: SessionClient = {
@@ -131,6 +143,9 @@ class Backend {
             numbered: 0,
             marks: [],
           },
+          ...(one.warning !== undefined && one.view.end
+            ? { recovery: true, end: one.view.end }
+            : {}),
         });
         events.onScreenSnapshot?.(SIZE, one.screen, [], one.at);
         const { end } = one.view;
@@ -207,6 +222,13 @@ function lines(terminal: ReturnType<typeof terminals>[number]): string[] {
     all.push(active.getLine(y)?.translateToString(true) ?? "");
   while (all.at(-1) === "") all.pop();
   return all;
+}
+
+/** `pass` lets through whoever waits for `passed`. */
+function gate(): { pass: () => void; passed: Promise<void> } {
+  let pass!: () => void;
+  const passed = new Promise<void>((resolve) => (pass = resolve));
+  return { pass, passed };
 }
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -394,6 +416,102 @@ describe("a page that loads while sessions run", () => {
     },
   );
 
+  it.each(
+    (["opening during the lookup", "opening before it", "closing slowly"] as const).flatMap(
+      (closes) => [false, true].map((complete) => ({ closes, complete })),
+    ),
+  )("keeps a tab closed while $closes, with complete=$complete", async ({ closes, complete }) => {
+    const backend = new Backend();
+    const store = fakeWorkspace();
+    const saved = backend.run({ outlives: true });
+    await load(backend, store);
+    await settle();
+    const unrelated = backend.run({ outlives: true });
+    const page = backend.page.bind(backend);
+    const asked = gate();
+    const answer = gate();
+    const opened = gate();
+    const closed = gate();
+    const capture = gate();
+    const reply = gate();
+    let lateId: string | undefined;
+    const discover = vi
+      .fn<NonNullable<SessionClient["discovery"]>>()
+      .mockResolvedValueOnce({ sessions: [], complete: false })
+      .mockImplementation(async () => {
+        await capture.passed;
+        const sessions = [...backend.sessions.values()].map((one) => one.view);
+        await reply.passed;
+        return { sessions, complete };
+      });
+    vi.spyOn(backend, "page").mockImplementation(() => {
+      const made = page();
+      const attach = made.client.attach!.bind(made.client);
+      made.client.attach = async (...args) => {
+        if (args[0] === saved.view.id) {
+          asked.pass();
+          await answer.passed;
+        }
+        return attach(...args);
+      };
+      made.client.discovery = discover;
+      const start = made.client.open.bind(made.client);
+      made.client.open = async (...args) => {
+        const session = await start(...args);
+        lateId = session.id;
+        if (closes !== "closing slowly") await opened.passed;
+        const close = session.close.bind(session);
+        session.close = async () => {
+          await closed.passed;
+          await close();
+        };
+        return session;
+      };
+      return made;
+    });
+    const app = await load(backend, store);
+    await asked.passed;
+    const during = closes === "opening during the lookup";
+    const host = document.body.appendChild(document.createElement("div"));
+    try {
+      if (during) {
+        answer.pass();
+        await vi.waitUntil(() => discover.mock.calls.length === 2);
+      }
+      app.workspace.openTemplate(
+        { kind: "pane", spec: { kind: "local", project: HOME_PROJECT } },
+        HOME_TERMINAL,
+      );
+      const closing = terminals(app).at(-1)!;
+      closing.attach(host);
+      await vi.waitFor(() => expect(lateId).toBeDefined());
+      if (closes === "closing slowly") await vi.waitUntil(() => closing.keptSession === lateId);
+      if (during) {
+        capture.pass();
+        await settle();
+      }
+      const openTemplate = vi.spyOn(app.workspace, "openTemplate");
+      app.workspace.closeTab(app.workspace.activeTab!.id);
+      answer.pass();
+      await settle();
+      await settle();
+      // The list has the session of the closed tab, unless nobody read it yet.
+      capture.pass();
+      await settle();
+      opened.pass();
+      closed.pass();
+      await closing.closed;
+      reply.pass();
+      await vi.waitFor(() => expect(unrelated.attaches).toBe(1));
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(openTemplate).toHaveBeenCalledTimes(1);
+      expect(terminals(app).some((one) => one.keptSession === lateId)).toBe(false);
+      expect(backend.started).toBe(3);
+    } finally {
+      host.remove();
+    }
+  });
+
   it("offers Try again through the workspace toast when closing a recovery record fails", async () => {
     const backend = new Backend();
     const held = backend.run({ end: { exitCode: null, lost: true } });
@@ -507,6 +625,37 @@ describe("a page that loads while sessions run", () => {
     await vi.waitFor(() => expect(shown[1]!.status).toMatchObject({ kind: "exited", code: 2 }));
     expect([...backend.sessions.keys()]).toEqual([agent.view.id, failed.view.id]);
     expect(backend.started).toBe(4);
+  });
+
+  it("keeps the unused launch tab's unread holder-loss warning through Restore session", async () => {
+    const backend = new Backend();
+    const store = fakeWorkspace();
+    backend.run({ outlives: true });
+    await load(backend, store);
+    await settle();
+    store.relaunch();
+    const app = await load(backend, store, false);
+    const launch = terminals(app).find((one) => one.keptSession === undefined)!;
+    const host = document.body.appendChild(document.createElement("div"));
+    try {
+      launch.attach(host);
+      await vi.waitFor(() => expect(launch.sessionId).toBeDefined());
+      const id = launch.sessionId!;
+      const program = backend.sessions.get(id)!;
+      app.savedWorkspaces.openStart();
+      launch.setUnseen(true);
+      const warning = "This session was lost. Its program still runs (process 4711).";
+      program.view.end = { exitCode: null, lost: true };
+      program.screen = warning;
+      program.viewer!.onExit(null, true, 0, warning);
+      await vi.waitFor(() => expect(launch.status.kind).toBe("exited"));
+      expect(launch.used).toBe(false);
+      await app.savedWorkspaces.restoreSession();
+      expect(backend.sessions.has(id)).toBe(true);
+      expect(terminals(app).some((one) => one.keptSession === id)).toBe(true);
+    } finally {
+      host.remove();
+    }
   });
 
   it("shows the running tabs even when a launch opens a new terminal", async () => {
@@ -814,6 +963,67 @@ describe("a page that loads while sessions run", () => {
     expect(terminals(app)[1]!.keptSession).toBe(kept.view.id);
     host.remove();
   });
+
+  it.each(
+    (
+      [
+        ["this computer", { kind: "local" }],
+        ["a host", { kind: "ssh", hostId: "web" }],
+        ["a deleted host", { kind: "ssh", hostId: "gone" }],
+      ] as const
+    ).flatMap(([where, part]) =>
+      (["at the start", "while the app runs"] as const).map((lost) => ({ where, part, lost })),
+    ),
+  )(
+    "keeps the unread warning of a background tab on $where, lost $lost, through another workspace and a restart",
+    async ({ part, lost }) => {
+      const warning = "This session was lost. Its program still runs (process 4711).";
+      const backend = new Backend();
+      const store = fakeWorkspace();
+      const hosts = fakeHosts();
+      await hosts.saveHost({ id: "web", label: "web", address: "web.example" });
+      const unread = backend.run({ ...part, outlives: true });
+      const front = backend.run({ outlives: true });
+      const lose = () => {
+        unread.view.end = { exitCode: null, lost: true };
+        unread.screen = warning;
+        unread.warning = warning;
+      };
+      await load(backend, store, true, { hosts });
+      await settle();
+      await store.saveNamed("Other", { tabs: [] });
+      if (lost === "at the start") lose();
+      const app = await load(backend, store, true, { hosts });
+      const background = terminals(app).find((one) => one.keptSession === unread.view.id)!;
+      if (lost === "while the app runs") {
+        await vi.waitUntil(() => background.sessionId === unread.view.id);
+        lose();
+        unread.viewer!.onExit(null, true, 0, warning);
+      }
+      await vi.waitFor(() => expect(background.unreadRecovery).toBe(true));
+
+      const [other] = await store.listNamed();
+      app.savedWorkspaces.setWorkspaceAction("open");
+      await app.savedWorkspaces.openNamedWorkspace(other!.id);
+      await settle();
+      expect(terminals(app)).not.toContain(background);
+      expect(app.workspace.getRetainedTerminals().map((one) => one.terminal)).toContain(background);
+      expect(backend.sessions.has(unread.view.id)).toBe(true);
+      expect(unread.shown).toBe(0);
+      await settle();
+
+      store.relaunch();
+      const next = await load(backend, store, true, { hosts });
+      await vi.waitFor(() =>
+        expect(terminals(next).filter((one) => one.keptSession === unread.view.id)).toHaveLength(1),
+      );
+      const again = terminals(next).find((one) => one.keptSession === unread.view.id)!;
+      await vi.waitFor(() => expect(lines(again).join("\n")).toContain("process 4711"));
+      expect(again.unreadRecovery).toBe(true);
+      expect(unread.shown).toBe(0);
+      expect(backend.sessions.has(front.view.id)).toBe(true);
+    },
+  );
 
   it("keeps a terminal that may still run when another workspace opens", async () => {
     const backend = new Backend();

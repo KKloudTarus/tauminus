@@ -8,6 +8,7 @@ import recoveryCheckpoint from "../../../../../ci/fixtures/terminal/lost-session
 
 import "@/app/styles.css";
 import { Dialog } from "@/design/Dialog.tsx";
+import { ToastProvider, useToast } from "@/design/Toast.tsx";
 import {
   type GridSize,
   type SessionClient,
@@ -26,6 +27,18 @@ import { DEFAULT_TERMINAL_CONFIG, fixedFeed } from "./config.ts";
 import { TerminalController } from "./controller.ts";
 import type { RecordedCommand } from "./recorder.ts";
 import { TerminalView } from "./TerminalView.tsx";
+
+function CleanupAlerts() {
+  const toast = useToast();
+  useLayoutEffect(() => {
+    for (const number of [1, 2])
+      toast(`Tab ${number} cleanup failed`, {
+        kind: "error",
+        action: { label: "Try again", run: () => {} },
+      });
+  }, [toast]);
+  return null;
+}
 
 const ID = "0123456789abcdef0123456789abcdef";
 const SIZE: GridSize = { cols: 60, rows: 12 };
@@ -478,7 +491,43 @@ describe("a terminal that shows a session already running", () => {
     },
   );
 
-  it.each(["menu", "tooltip", "controls"])(
+  it("waits until every persistent cleanup toast clears the recovery warning", async () => {
+    const sessions = lostSession(SIZE, false, "Program still runs (process 4711).");
+    const controller = adopt(sessions, { renderer: "dom" });
+    controller.setUnseen(true);
+    await render(
+      <ToastProvider>
+        <TerminalView controller={controller} className="h-[300px] w-[600px]" />
+        <CleanupAlerts />
+      </ToastProvider>,
+    );
+    await vi.waitFor(() => expect(controller.status.kind).toBe("exited"));
+    await painted(controller);
+    const bounds = document.querySelector(".xterm-screen")!.getBoundingClientRect();
+    const covers = [...document.querySelectorAll<HTMLElement>(".tm-toast")];
+    expect(covers).toHaveLength(2);
+    for (const cover of covers)
+      Object.assign(cover.style, {
+        position: "fixed",
+        left: `${bounds.left}px`,
+        top: `${bounds.top}px`,
+        width: `${bounds.width}px`,
+        height: "40px",
+        zIndex: "10000",
+      });
+    controller.setUnseen(false);
+    await frames();
+    await frames();
+    expect(sessions.session.shown).not.toHaveBeenCalled();
+    covers[0]!.style.top = `${bounds.bottom + 10}px`;
+    await frames();
+    await frames();
+    expect(sessions.session.shown).not.toHaveBeenCalled();
+    covers[1]!.style.top = `${bounds.bottom + 60}px`;
+    await vi.waitFor(() => expect(sessions.session.shown).toHaveBeenCalledTimes(1));
+  });
+
+  it.each(["menu", "listbox", "tooltip", "controls"])(
     "confirms only occupied warning cells are clear of %s",
     async (kind) => {
       const sessions = lostSession(SIZE, false, "Program still runs (process 4711).");
@@ -2095,6 +2144,8 @@ describe("a terminal that shows a session already running", () => {
       // too, and WebGL comes later.
       function Frame() {
         const [measured, setMeasured] = useState(false);
+        // Model the app's synchronous layout measurement before fitting the terminal.
+        // oxlint-disable-next-line react/set-state-in-effect, react-hooks-js/set-state-in-effect
         useLayoutEffect(() => setMeasured(true), []);
         return (
           <div style={{ width: measured ? 400 : 900, height: 300 }}>

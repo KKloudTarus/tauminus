@@ -4,7 +4,7 @@
 import type { IBuffer } from "@xterm/xterm";
 
 export const RECOVERY_OBSTACLES =
-  'dialog, [role="dialog"], [role="alertdialog"], [role="menu"], [role="tooltip"], [data-block-obstacle]';
+  'dialog, [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [role="tooltip"], [data-block-obstacle]';
 
 /** The recovery notice as visible characters, independent of its old ANSI grid. */
 export function screenText(buffer: IBuffer): string {

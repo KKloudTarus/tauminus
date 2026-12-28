@@ -17,6 +17,7 @@ class FakeTerminal implements PaneTerminal {
   status: { kind: string; code?: number | null; lost?: boolean } = { kind: "running" };
   disposed = 0;
   preservedRecovery = false;
+  unreadRecovery = false;
   focused = 0;
   #listeners = new Set<() => void>();
 
@@ -36,6 +37,11 @@ class FakeTerminal implements PaneTerminal {
   dispose(options?: { preserveRecovery?: boolean }) {
     this.preservedRecovery = options?.preserveRecovery === true;
     this.disposed += 1;
+  }
+
+  fail() {
+    this.status = { kind: "failed" };
+    for (const listener of this.#listeners) listener();
   }
 
   exit(code: number | null, lost = false) {
@@ -606,6 +612,20 @@ it("keeps a lost warning reachable when its retained pane reports its loss again
   expect(workspace.terminal(id)).toBe(terminal);
   // A repeated lost status must retain the pane; ordinary exits still release it.
 });
+
+it.each([true, false])(
+  "keeps a retained pane that failed only for its unread warning: %s",
+  (unread) => {
+    const { workspace, terminals } = setup();
+    workspace.newTab(HOME_TERMINAL);
+    const terminal = terminals.get(workspace.activeTab!.focused)!;
+    workspace.leaveLayout(() => true);
+    terminal.unreadRecovery = unread;
+    terminal.fail();
+    expect(workspace.getRetainedTerminals()).toHaveLength(unread ? 1 : 0);
+    expect(terminal.disposed).toBe(unread ? 0 : 1);
+  },
+);
 
 it("returns and reuses retained panes without opening a new terminal", () => {
   const { workspace, terminals } = setup();

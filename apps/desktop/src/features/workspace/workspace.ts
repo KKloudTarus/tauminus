@@ -39,10 +39,14 @@ export interface PaneTerminal {
   readonly keepAfterExit?: boolean;
   /** It failed to show a session that may go on, so it is not over. */
   readonly mayStillRun?: boolean;
+  /** It tells of a program that may still run, and nobody was seen to read it. */
+  readonly unreadRecovery?: boolean;
   getStatus(): { kind: string; code?: unknown; lost?: boolean };
   subscribe(listener: () => void): () => void;
   focus(): void;
   dispose(options?: { preserveRecovery?: boolean }): void;
+  /** The id of the session it shows, or is yet to show. */
+  readonly keptSession?: string | undefined;
   /** Settles once the terminal's session is closed, after `dispose`. */
   readonly closed?: Promise<void>;
 }
@@ -839,6 +843,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
       const terminal = entry.terminal;
       const unsubscribe = terminal.subscribe(() => {
         const kind = terminal.getStatus().kind;
+        if (terminal.unreadRecovery) return;
         if (
           (kind === "exited" && !terminal.getStatus().lost) ||
           (kind === "failed" && !terminal.mayStillRun)
@@ -886,7 +891,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     this.#paneNames.delete(id);
     this.#refreshRetained();
     entry.unsubscribe();
-    entry.terminal.dispose({ preserveRecovery: true });
+    this.#disposeTerminal(entry.terminal, true);
   }
 
   dispose(): void {
@@ -978,8 +983,27 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     this.#terminals.delete(paneId);
     this.#paneNames.delete(paneId);
     entry.unsubscribe();
-    if (preserveRecovery) entry.terminal.dispose({ preserveRecovery: true });
-    else entry.terminal.dispose();
+    this.#disposeTerminal(entry.terminal, preserveRecovery);
+  }
+
+  /** Terminals that left their tab and whose sessions are not closed yet. */
+  readonly #closing = new Map<T, string | undefined>();
+
+  /**
+   * The terminals whose sessions are still being closed, each with the id its
+   * session had. Without one, a session may yet start and then close.
+   */
+  getClosingTerminals(): ReadonlyMap<T, string | undefined> {
+    return this.#closing;
+  }
+
+  #disposeTerminal(terminal: T, preserveRecovery: boolean): void {
+    this.#closing.set(terminal, terminal.keptSession);
+    if (preserveRecovery) terminal.dispose({ preserveRecovery: true });
+    else terminal.dispose();
+    const done = () => this.#closing.delete(terminal);
+    if (terminal.closed) void terminal.closed.then(done, done);
+    else done();
   }
 
   #tabOf(paneId: PaneId): Tab | undefined {
