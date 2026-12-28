@@ -882,6 +882,36 @@ describe("opening an Agents row", () => {
       },
     );
 
+    it("forgets the click once the person types instead of restoring", async () => {
+      const { workspace, sessions } = await kept("plainAgent");
+      workspace.relaunch();
+      const { app, lifecycle } = await setup({ workspace, sessions, restore: false });
+      await show(app);
+      lifecycle.openAgentNotice(key);
+      await expect.element(page.getByRole("button", { name: "Restore session" })).toBeVisible();
+      app.workspace.terminal(app.workspace.activeTab!.focused)!.terminal.focus();
+      await userEvent.keyboard("ls");
+      expect(lifecycle.doneClicks).toEqual([1]);
+    });
+
+    it("drops the click once the person opens Hosts on a phone, but not Agents", async () => {
+      const { app, answer, lifecycle } = await reload("plainAgent");
+      try {
+        await page.viewport(390, 844);
+        const nav = page.getByRole("navigation", { name: "Workspace views" });
+        await nav.getByRole("button", { name: /^Agents/ }).click();
+        expect(app.getState().notificationTarget).toEqual(key);
+        const hosts = nav.getByRole("button", { name: "Hosts" });
+        await hosts.click();
+        expect(app.getState().notificationTarget).toBeUndefined();
+        expect(lifecycle.doneClicks).toEqual([1]);
+        await attachBehind(app, answer);
+        await expect.element(hosts).toHaveAttribute("aria-current", "page");
+      } finally {
+        await page.viewport(1200, 760);
+      }
+    });
+
     it.each([true, false])(
       "offers Restore session for an agent held since launch, listed: %s",
       async (listed) => {
@@ -895,10 +925,18 @@ describe("opening an Agents row", () => {
         const opened = open.mock.calls.length;
         lifecycle.openAgentNotice(key);
         await expect
-          .element(page.getByText("This agent's terminal is in the last workspace."))
+          .element(
+            page.getByText(
+              `This agent's terminal ${listed ? "is" : "may be"} in the last workspace.`,
+            ),
+          )
           .toBeVisible();
+        // A page that reloads before the agent is shown gets the click again.
+        expect(lifecycle.doneClicks).toEqual([]);
         await page.getByRole("button", { name: "Restore session" }).click();
         await waitFor(() => expect(app.workspace.getSnapshot().tabs.length).toBeGreaterThan(1));
+        // A listed session names its agent, so its tab is shown before it attached.
+        await waitFor(() => expect(lifecycle.doneClicks).toEqual(listed ? [1] : []));
         answer.resolve?.(session());
         await waitFor(() => {
           const pane = app.agentActivity.agentPane(key);
@@ -906,6 +944,7 @@ describe("opening an Agents row", () => {
           expect(app.workspace.activeTab?.id).toBe(pane?.tab.id);
         });
         expect(app.getState().notificationTarget).toBeUndefined();
+        expect(lifecycle.doneClicks).toEqual([1]);
         // Only the shell of the last workspace started.
         expect(open.mock.calls.length - opened).toBeLessThanOrEqual(1);
         expect(open.mock.calls.some(([spec]) => spec.kind === "plain-agent")).toBe(false);

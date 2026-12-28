@@ -119,6 +119,8 @@ function PhoneWorkspace({
   const composer = usePhoneComposer(shell, screen === "Terminal");
   const go = (next: PhoneTab) => {
     composer.compose(false);
+    // Agents has the Retry a click may wait for.
+    if (next === "Hosts" || next === "More") shell.agentActivity.dropNotification();
     if (shell.getState().tabLauncher) shell.tabs.closeTabLauncher(false);
     if (next !== "Terminal") shell.agentActivity.setPhoneTerminalVisible(false);
     frame.onNavSheetChange(next === "Hosts");

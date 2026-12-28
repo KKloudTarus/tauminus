@@ -69,23 +69,52 @@ export class AgentActivityController {
    */
   openNotification(key: AgentKeyView, done?: () => void): void {
     this.#endNotification?.();
-    // A key of its own, so a second click on the same session is another target.
-    const target = { ...key };
-    this.#stopInput = watchNewerInput(this.#app, () => this.takeNotificationTarget(target));
     this.#endNotification = () => {
       this.#stopInput?.();
       done?.();
     };
-    this.#app.setState({ ...this.#state, notificationTarget: target });
+    this.#awaitPane(key);
+  }
+
+  #awaitPane(key: AgentKeyView): void {
+    this.#stopInput?.();
+    this.#stopInput = watchNewerInput(this.#app, () => this.dropNotification());
+    // A key of its own, so a second click on the same session is another target.
+    this.#app.setState({ ...this.#state, notificationTarget: { ...key } });
+  }
+
+  #clearTarget(): void {
+    const { notificationTarget: target, ...rest } = this.#state;
+    if (target) this.#app.setState(rest);
+  }
+
+  /** The click is done with: it was opened, or the person chose something else. */
+  dropNotification(): void {
+    this.#endNotification?.();
+    this.#endNotification = undefined;
+    this.#clearTarget();
   }
 
   takeNotificationTarget(expected: AgentKeyView): boolean {
     if (this.#state.notificationTarget !== expected) return false;
-    this.#endNotification?.();
-    this.#endNotification = undefined;
-    const { notificationTarget: _target, ...rest } = this.#state;
-    this.#app.setState(rest);
+    this.dropNotification();
     return true;
+  }
+
+  /**
+   * Puts the click on `key` aside while the person is asked something, and
+   * returns what waits for its pane again. It is not done until then, so a
+   * page that reloads meanwhile gets it again.
+   */
+  askFirst(key: AgentKeyView): () => void {
+    const target = this.#state.notificationTarget;
+    if (!target || agentKeyId(target) !== agentKeyId(key)) return () => this.openNotification(key);
+    const asked = this.#endNotification;
+    this.#clearTarget();
+    return () => {
+      if (asked && this.#endNotification === asked) this.#awaitPane(key);
+      else this.openNotification(key);
+    };
   }
 
   setNeedsInputOpen(open: boolean): void {

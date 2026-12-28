@@ -132,17 +132,19 @@ export class SavedWorkspaces {
   #heldWorkspace: HeldWorkspace | undefined;
 
   /**
-   * Whether Restore session may show the agent `key`: the workspace held for
-   * it has the agent's session, or nobody could list its sessions. O(sessions).
+   * Whether the workspace held for Restore session has the agent `key`:
+   * "maybe" while nobody could list its sessions or tell whose one is.
+   * O(sessions).
    */
-  mayRestoreAgent(key: AgentKeyView): boolean {
+  holdsAgent(key: AgentKeyView): "yes" | "maybe" | "no" {
     const held = this.#heldWorkspace;
-    if (!held) return false;
-    return (
-      held.sessions?.some(({ agent, hostId, runsAgent }) =>
-        agent ? agentKeyId(agent.key) === agentKeyId(key) : runsAgent && hostId === key.hostId,
-      ) ?? true
-    );
+    if (!held) return "no";
+    if (!held.sessions) return "maybe";
+    if (held.sessions.some(({ agent }) => agent && agentKeyId(agent.key) === agentKeyId(key)))
+      return "yes";
+    return held.sessions.some((one) => one.runsAgent && !one.agent && one.hostId === key.hostId)
+      ? "maybe"
+      : "no";
   }
 
   /** The sessions could not be listed, so those without a tab are not shown yet. */
