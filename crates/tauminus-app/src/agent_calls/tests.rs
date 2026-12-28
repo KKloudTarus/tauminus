@@ -2679,3 +2679,25 @@ async fn a_first_task_no_reply_line_can_carry_ends_the_worker() {
     let status = changed(world.calls.wait(shell, Some(&id)).await.unwrap());
     assert_eq!(report(&status).0, "error");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_first_task_failure_that_comes_after_its_run_exited_leaves_the_worker() {
+    let world = world();
+    let shell = world.shell();
+    world
+        .adapters
+        .task_not_in_args
+        .store(true, Ordering::SeqCst);
+    world.adapters.deliver_gate.close();
+    lock(&world.adapters.replies).push_back(Err("no channel".to_owned()));
+    let id = world.headless(shell, "first").await;
+    world.works(&id).await;
+    world.adapters.deliver_gate.holds(1).await;
+    world.prints(&id, "FIRST").await;
+    world.adapters.deliver_gate.release(1);
+    settle().await;
+    assert!(lock(&world.terminals.closed).is_empty());
+    assert_eq!(world.state(shell, &id).await, CallState::Idle);
+    let sent = world.calls.send(shell, &id, "second").await;
+    assert_eq!(sent, Ok(Sent::Delivered));
+}
