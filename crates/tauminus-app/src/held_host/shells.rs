@@ -1299,7 +1299,9 @@ mod tests {
     struct FakeHost(Arc<FakeState>);
 
     struct FakeState {
-        missing: std::sync::atomic::AtomicBool,
+        missing_after: std::sync::atomic::AtomicUsize,
+        lists: std::sync::atomic::AtomicUsize,
+        forgets: std::sync::atomic::AtomicUsize,
         /// What the list says of the session, `None` when it has none.
         state: Mutex<Option<&'static str>>,
         stops: Mutex<std::collections::VecDeque<Stop>>,
@@ -1311,7 +1313,9 @@ mod tests {
     impl FakeHost {
         fn new(state: Option<&'static str>, stops: &[Stop]) -> Self {
             Self(Arc::new(FakeState {
-                missing: std::sync::atomic::AtomicBool::new(false),
+                missing_after: std::sync::atomic::AtomicUsize::new(usize::MAX),
+                lists: std::sync::atomic::AtomicUsize::new(0),
+                forgets: std::sync::atomic::AtomicUsize::new(0),
                 state: Mutex::new(state),
                 stops: Mutex::new(stops.iter().copied().collect()),
                 launching: tokio::sync::Notify::new(),
@@ -1328,19 +1332,23 @@ mod tests {
             const WHOLE: &str = "tauminus-list-is-whole\n";
             let mut state = self.0.state.lock().unwrap();
             if command.contains("hold-list") {
-                if self.0.missing.load(Ordering::SeqCst) {
+                let look = self.0.lists.fetch_add(1, Ordering::SeqCst);
+                if look >= self.0.missing_after.load(Ordering::SeqCst) {
                     return format!(
                         "{{\"folder\":\"/h\",\"missing\":true,\"lost_is_over\":true}}\n{WHOLE}"
                     );
                 }
                 let id = HeldId::from_bytes([1; 16]);
                 let row = state.map_or_else(String::new, |state| {
-                    format!("{{\"id\":\"{id}\",\"state\":\"{state}\"}}\n")
+                    format!(
+                        "{{\"id\":\"{id}\",\"state\":\"{state}\",\"record\":{{\"pid\":4711}}}}\n"
+                    )
                 });
                 let place = r#"{"folder":"/h","missing":false,"lost_is_over":true}"#;
                 return format!("{place}\n{row}{WHOLE}");
             }
             if command.contains("hold-forget") {
+                self.0.forgets.fetch_add(1, Ordering::SeqCst);
                 return WHOLE.into();
             }
             assert!(command.contains("hold-stop"), "{command}");
@@ -1474,16 +1482,16 @@ mod tests {
         }
     }
 
-    /// Nothing of the app can tell of it later, so it goes on while it may.
+    /// A missing folder says nothing about the session's pending close.
     #[tokio::test(start_paused = true)]
     async fn a_missing_host_folder_keeps_the_close_until_its_session_returns() {
         for socket in [None, Some("/h/one.sock".to_owned())] {
-            for present in [false, true] {
+            for (present, missing_after) in [(false, 0), (true, 0), (true, 1)] {
                 let host = FakeHost::new(
                     present.then_some("running"),
                     if present { &[Stop::Ends] } else { &[] },
                 );
-                host.0.missing.store(true, Ordering::SeqCst);
+                host.0.missing_after.store(missing_after, Ordering::SeqCst);
                 let store = Arc::new(PausedStore::default());
                 store.go(true);
                 let shells = shells(Arc::new(host.clone()), &store);
@@ -1499,10 +1507,13 @@ mod tests {
                     Some(true),
                     "missing folder, socket {socket:?}"
                 );
-                assert_eq!(host.stops_left(), usize::from(present));
+                assert_eq!(
+                    host.stops_left(),
+                    usize::from(present && missing_after == 0)
+                );
                 // A new app reads the still-pending close and retries it.
                 drop(shells);
-                host.0.missing.store(false, Ordering::SeqCst);
+                host.0.missing_after.store(usize::MAX, Ordering::SeqCst);
                 let restored = self::shells(Arc::new(host.clone()), &store);
                 let sessions = SessionManager::new(crate::SessionConfig::default());
                 assert!(restored.restore(&sessions, None).await);
@@ -1534,6 +1545,83 @@ mod tests {
         assert_eq!(shells.removing(&saved.id).await.end().await, 0);
         assert_eq!((host.stops_left(), store.ending()), (0, None));
         assert_eq!(*host.0.state.lock().unwrap(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_removed_host_reports_a_session_still_refused_at_the_deadline() {
+        let host = FakeHost::new(Some("orphaned"), &[Stop::Refused; 100]);
+        let store = Arc::new(PausedStore::default());
+        store.go(true);
+        let shells = shells(Arc::new(host.clone()), &store);
+        let saved = saved_host();
+        let id = HeldId::from_bytes([1; 16]);
+        shells
+            .save(HostSession::new(id, &saved, &HeldNote::default()))
+            .await
+            .unwrap();
+        let removing = shells.removing(&saved.id).await;
+        let began = tokio::time::Instant::now();
+        assert_eq!(
+            removing.end().await,
+            1,
+            "one remote session remains unresolved"
+        );
+        assert!(began.elapsed() >= Duration::from_secs(10));
+        assert!(
+            host.stops_left() < 97,
+            "removal must continue past three refusals"
+        );
+        assert!(host.stops_left() > 0, "the deadline must stop retries");
+        assert_eq!(*host.0.state.lock().unwrap(), Some("orphaned"));
+        assert_eq!(
+            store.ending(),
+            None,
+            "the removed host has no local reference"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_folder_lost_during_the_one_second_recheck_keeps_the_known_program() {
+        for socket in [None, Some("/h/one.sock".to_owned())] {
+            let host = FakeHost::new(Some("orphaned"), &[]);
+            host.0.missing_after.store(2, Ordering::SeqCst);
+            let holders = HostHolders::new(Arc::new(Open {
+                connection: Arc::new(host.clone()),
+                helper: "/h/guard".into(),
+                nonce: Arc::new(|| Ok([0; 32])),
+            }));
+            let id = HeldId::from_bytes([1; 16]);
+            let session = HeldSession {
+                id,
+                secret: Secret::from_bytes([0; 32]),
+                size: None,
+                client: [0; 16],
+                profile: None,
+            };
+            let began = tokio::time::Instant::now();
+            let mut stream = attach_later(holders.dial(id, socket), session);
+            let mut words = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(event) = stream.events.recv().await {
+                    match event {
+                        crate::ports::TerminalEvent::Repaint(crate::ports::Repaint::Bytes(
+                            bytes,
+                        )) => words.extend(bytes),
+                        crate::ports::TerminalEvent::Lost => break,
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert!(began.elapsed() >= Duration::from_secs(1));
+            assert!(host.0.lists.load(Ordering::SeqCst) >= 3);
+            let words = String::from_utf8(words).unwrap();
+            assert!(words.contains("4711"), "{words}");
+            drop(stream);
+            tokio::task::yield_now().await;
+            assert_eq!(host.0.forgets.load(Ordering::SeqCst), 0);
+        }
     }
 
     /// The host is removed from the app while a session starts on it.
