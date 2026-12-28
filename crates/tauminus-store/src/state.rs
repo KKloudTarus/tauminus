@@ -233,10 +233,10 @@ impl SqliteStateStore {
         files::check_regular(dir)?;
         check_observed_choice(dir, generation, expected)?;
         let (mut record, mut earlier) = prepare_record(dir, now_secs, reset, expected)?;
-        if let Some(current) = record
-            .as_ref()
-            .filter(|record| record.phase == Phase::Renaming)
-        {
+        record = record
+            .map(|current| prepare_completed_record(dir, now_secs, current))
+            .transpose()?;
+        if let Some(current) = record.as_ref() {
             // The source may have been restored while an earlier launch was
             // blocked. Recheck an existing phase-1 record before any move,
             // on normal startup as well as an explicit reset. A record just
@@ -652,12 +652,44 @@ fn check_observed_choice(
     Ok(())
 }
 
+/// Recheck completed archives without authorizing changes to the active state.
+fn prepare_completed_record(
+    dir: &Path,
+    now_secs: u64,
+    record: Record,
+) -> Result<Record, StateError> {
+    if record.phase == Phase::Creating {
+        check_creating_sidecars(dir)?;
+    }
+    if record.phase == Phase::NoticePending
+        || (record.phase == Phase::Creating && files::main_path(dir).exists())
+    {
+        files::prepare_notice_archives(dir, now_secs, record)
+    } else {
+        Ok(record)
+    }
+}
+
 /// A pending move cannot establish that the current source is still damaged.
 fn recheck_phase_one(dir: &Path, reset: bool, record: &Record) -> Result<(), StateError> {
+    if record.phase != Phase::Renaming {
+        return Ok(());
+    }
     if let Err(error) = files::check_diagnosable(dir, record) {
         // A fresh explicit choice can retarget the changed set. Ordinary
         // startup must not diagnose it using another database's sidecars.
-        return if reset { Ok(()) } else { Err(error) };
+        return if reset
+            && matches!(
+                error,
+                StateError::Quarantine(_)
+                    | StateError::Corrupt(_)
+                    | StateError::NewerVersion { .. }
+                    | StateError::TooLarge { .. }
+            ) {
+            Ok(())
+        } else {
+            Err(error)
+        };
     }
     if !files::main_path(dir).exists() {
         return Ok(());
@@ -798,6 +830,7 @@ fn advance(dir: &Path, mut record: Record) -> Result<(Record, bool), StateError>
         record = files::finish_renames(dir, record)?;
     }
     if record.phase == Phase::Creating {
+        files::validate_notice_archives(dir, &record)?;
         // The phase 2 record must be durable before a fresh state.db can
         // appear beside the moved files.
         files::sync_dir(dir)?;
@@ -815,6 +848,7 @@ fn advance(dir: &Path, mut record: Record) -> Result<(Record, bool), StateError>
 /// whether a database was created.
 fn create_fresh(dir: &Path) -> Result<bool, StateError> {
     let main = files::main_path(dir);
+    check_creating_sidecars(dir)?;
     if main.exists() {
         files::remove_stray_creating(dir);
         return match files::diagnose(dir)? {
@@ -827,14 +861,6 @@ fn create_fresh(dir: &Path) -> Result<bool, StateError> {
             }
         };
     }
-    for suffix in ["-wal", "-shm"] {
-        let sidecar = dir.join(format!("state.db{suffix}"));
-        if files::lexists(&sidecar) {
-            return Err(StateError::Unavailable(format!(
-                "state.db{suffix} has no database; keep it separately before restarting recovery"
-            )));
-        }
-    }
     let building = dir.join("state.db.creating");
     files::remove_stray_creating(dir);
     drop(connect(&building).map_err(Failure::into_error)?);
@@ -846,6 +872,17 @@ fn create_fresh(dir: &Path) -> Result<bool, StateError> {
         StateError::Quarantine("the fresh state.db could not be put in place".into())
     })?;
     Ok(true)
+}
+
+fn check_creating_sidecars(dir: &Path) -> Result<(), StateError> {
+    for suffix in ["-wal", "-shm"] {
+        if files::lexists(&dir.join(format!("state.db{suffix}"))) {
+            return Err(StateError::Unavailable(format!(
+                "state.db{suffix} is not part of the installed fresh database; keep it separately before restarting recovery"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// `path` with every link in its folder's path resolved and its own name

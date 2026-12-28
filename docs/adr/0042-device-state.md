@@ -131,7 +131,10 @@ rewrite, so an older device never erases a value that a newer one saved.
   may have been restored while a previous launch was blocked: in that case
   normal startup and Start empty both stop with an unavailable error and
   leave the database and record unchanged. The person restoring the files
-  can then retire the stale record. This check also stops an interrupted
+  can then retire the stale record. If the old WAL does not belong to that
+  replacement, its health is checked on a private copy of the database alone;
+  the old WAL cannot turn a healthy replacement into a fresh reset offer.
+  This check also stops an interrupted
   explicit reset of a healthy file rather than assuming its earlier consent
   still applies. A newly requested reset can still set aside a healthy file
   whose recovery record is malformed, provided that was the refusal shown
@@ -157,9 +160,23 @@ rewrite, so an older device never erases a value that a newer one saved.
   file over its read budget is held by identity and size. Each recovery step
   checks these before it moves or lists anything, so a file that replaced a
   member, or appeared beside one, is kept separate or stops the recovery. A
-  record from an older build has none of this. When it leaves a database and a
+  phase-2 restart also refuses unexplained active sidecars when the fresh
+  database has already been installed. It never opens that database with a
+  WAL that appeared before the notice could be saved.
+  Completed notices check every displayed archive, including files kept by
+  an earlier quarantine. An unexpected adjacent file is left untouched;
+  only verified members are copied under an independent basename before
+  the archive is listed. The active workspace is not part of that copy.
+  Reading and closing an archive may checkpoint its WAL, so a standalone
+  database with the same identity does not block the current workspace.
+  If a recorded copy and its original have both been moved away, a fresh
+  Start empty choice can preserve the remaining files separately and restore
+  saving. It does not follow or modify either file at its new location.
+  A record from an older build has none of this. When it leaves a database and a
   WAL aside and names neither, the store cannot tell whether they belong
-  together: it changes nothing and names both files.
+  together: it changes nothing and names both files. When a legacy partial
+  move can resume, identities, content digests and absences are recorded for
+  both the already archived and still active members before another move.
   Start empty applies only to the files and record that were present when the
   choice was offered, and a dismissal only to the notice that was shown.
   Acceptance includes a restart immediately after the final rename, one after

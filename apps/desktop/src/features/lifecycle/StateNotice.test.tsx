@@ -213,3 +213,40 @@ it("reads a changed notice before allowing its generation to be dismissed", asyn
   expect(dismiss).toHaveBeenLastCalledWith(newer.generation);
   await expect.element(dialog()).not.toBeInTheDocument();
 });
+
+it.each([false, true])(
+  "keeps keyboard focus inside the notice while refreshing it (read fails: %s)",
+  async (fails) => {
+    const newer = { ...SET_ASIDE, generation: "newer", files: ["state.db.broken-newer"] };
+    const client = fakeStateNotice(newer);
+    let resolve!: (notice: StateNoticeView | null) => void;
+    let reject!: (error: Error) => void;
+    const pending = new Promise<StateNoticeView | null>((yes, no) => {
+      resolve = yes;
+      reject = no;
+    });
+    vi.spyOn(client, "read").mockResolvedValueOnce(SET_ASIDE).mockReturnValueOnce(pending);
+    await render(<StateNotice client={client} onQuit={() => {}} />);
+    const primary = dialog().getByRole("button", { name: "Don't show again" });
+    await primary.click();
+    await expect
+      .element(dialog().getByRole("alert"))
+      .toHaveTextContent("The workspace notice changed");
+    await userEvent.keyboard("{Shift>}{Tab}{/Shift}");
+    await expect
+      .element(dialog().getByRole("button", { name: "Read current notice" }))
+      .toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    await expect.element(primary).toHaveFocus();
+    if (fails) reject(new Error("the retry failed"));
+    else resolve(newer);
+    await expect.element(primary).not.toBeDisabled();
+    await expect.element(primary).toHaveFocus();
+    const outcome = fails
+      ? dialog().getByRole("alert")
+      : dialog().getByText("state.db.broken-newer");
+    await expect
+      .element(outcome)
+      .toHaveTextContent(fails ? "the retry failed" : "state.db.broken-newer");
+  },
+);

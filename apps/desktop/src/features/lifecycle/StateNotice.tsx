@@ -65,6 +65,9 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
     setLoadFailed(false);
   };
   const act = async (action: () => Promise<void>, noticeAfter?: StateNoticeView) => {
+    // Refresh removes its own error action. Transfer focus before that button
+    // disappears, even when the replacement notice has the same screen kind.
+    primary.current?.focus();
     setBusy(true);
     setError(undefined);
     try {
