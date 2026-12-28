@@ -5,9 +5,7 @@ use anyhow::{bail, ensure, Error};
 use filedescriptor::{FileDescriptor, OwnedHandle};
 use lazy_static::lazy_static;
 use shared_library::shared_library;
-use std::ffi::OsString;
 use std::io::Error as IoError;
-use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
 use std::sync::Mutex;
@@ -131,7 +129,6 @@ impl PsuedoCon {
         let mut pi: PROCESS_INFORMATION = unsafe { mem::zeroed() };
 
         let (mut exe, mut cmdline) = cmd.cmdline()?;
-        let cmd_os = OsString::from_wide(&cmdline);
 
         let cwd = cmd.current_directory();
 
@@ -152,13 +149,9 @@ impl PsuedoCon {
             )
         };
         if res == 0 {
-            let err = IoError::last_os_error();
-            let msg = format!(
-                "CreateProcessW `{:?}` in cwd `{:?}` failed: {}",
-                cmd_os,
-                cwd.as_ref().map(|c| OsString::from_wide(c)),
-                err
-            );
+            // The OS cause only: the command line can hold a task and
+            // credentials, and neither the log nor the error may show them.
+            let msg = format!("CreateProcessW failed: {}", IoError::last_os_error());
             log::error!("{}", msg);
             bail!("{}", msg);
         }

@@ -711,7 +711,7 @@ impl CommandBuilder {
         if let Some((program, Some(line))) = &self.launch {
             let wide = |text: &OsStr| -> anyhow::Result<Vec<u16>> {
                 let mut wide: Vec<u16> = text.encode_wide().collect();
-                anyhow::ensure!(!wide.contains(&0), "invalid encoding for {:?}", text);
+                anyhow::ensure!(!wide.contains(&0), "the command line holds a NUL");
                 wide.push(0);
                 Ok(wide)
             };
@@ -735,8 +735,7 @@ impl CommandBuilder {
             cmdline.push(' ' as u16);
             anyhow::ensure!(
                 !arg.encode_wide().any(|c| c == 0),
-                "invalid encoding for command line argument {:?}",
-                arg
+                "a command line argument holds a NUL"
             );
             Self::append_quoted(arg, &mut cmdline);
         }

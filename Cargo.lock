@@ -5749,6 +5749,7 @@ version = "0.1.0"
 dependencies = [
  "filedescriptor",
  "getrandom 0.4.4",
+ "log",
  "memmap2",
  "nix 0.28.0",
  "portable-pty",
