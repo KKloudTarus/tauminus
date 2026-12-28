@@ -3991,7 +3991,7 @@ exit 0"
             "'try ' + $try\nif ($try -eq 0) { $blocker = [Tauminus.Drive]::Hold($letter + '\\') } elseif ($blocker) { $blocker.Dispose(); $blocker = $null }",
             "",
         );
-        assert_eq!(mapped(), before);
+        assert_eq!(settled(&before), before);
         assert_eq!(output, ["try 0", "try 1", "mapped False"]);
     }
 
@@ -4007,7 +4007,7 @@ exit 0"
             "'try ' + $try\nif ($try -eq 1) { $blocker.Dispose(); $blocker = $null }",
             "",
         );
-        assert_eq!(mapped(), before);
+        assert_eq!(settled(&before), before);
         assert_eq!(output, ["try 0", "try 1", "mapped False"]);
     }
 
@@ -4023,7 +4023,7 @@ exit 0"
             "'try ' + $try",
             "",
         );
-        assert_eq!(mapped(), before);
+        assert_eq!(settled(&before), before);
         let mut expected = (0..20).map(|n| format!("try {n}")).collect::<Vec<_>>();
         expected.push("mapped True".to_owned());
         assert_eq!(output, expected);
@@ -4041,7 +4041,7 @@ exit 0"
             "'try ' + $try\nif (-not $blocker) { $blocker = [Tauminus.Drive]::Hold($letter + '\\') }",
             "",
         );
-        assert_eq!(mapped(), before);
+        assert_eq!(settled(&before), before);
         let mut expected = (0..20).map(|n| format!("try {n}")).collect::<Vec<_>>();
         expected.push("mapped True".to_owned());
         assert_eq!(output, expected);
@@ -4075,7 +4075,7 @@ exit 0"
             }
             assert!(kept, "{again}");
         }
-        assert_eq!(mapped(), before);
+        assert_eq!(settled(&before), before);
     }
 
     /// A launch that ends normally removes the letter it mapped, and only
