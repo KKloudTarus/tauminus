@@ -511,3 +511,22 @@ fn remove_takes_only_the_entry_install_added() {
     assert_eq!(path_text(&memory), format!("{theirs};A;B"));
     assert!(view.warning.is_some());
 }
+
+#[test]
+fn a_record_that_names_a_file_elsewhere_removes_nothing() {
+    let Setup {
+        folder, command, ..
+    } = setup();
+    command.install().unwrap();
+    let theirs = folder.path().join("data").join("theirs");
+    fs::write(&theirs, "mine").unwrap();
+    let record = format!(
+        "{}\nold {} tauminus.old-/../../theirs",
+        record_of(b"build one"),
+        digest_hex(b"mine")
+    );
+    fs::write(command.record(), &record).unwrap();
+    command.remove().unwrap();
+    assert_eq!(fs::read_to_string(&theirs).unwrap(), "mine");
+    assert_eq!(fs::read_to_string(command.record()).unwrap(), record);
+}
