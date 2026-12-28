@@ -250,3 +250,60 @@ it.each([false, true])(
       .toHaveTextContent(fails ? "the retry failed" : "state.db.broken-newer");
   },
 );
+
+it.each([
+  [1200, 760, "dismiss"],
+  [480, 320, "dismiss"],
+  [1200, 760, "startEmpty"],
+  [480, 320, "startEmpty"],
+] as const)(
+  "shows the entire command error without more input at %ix%i after %s",
+  async (width, height, command) => {
+    const previous = [window.innerWidth, window.innerHeight] as const;
+    await page.viewport(width, height);
+    try {
+      const notice: StateNoticeView =
+        command === "dismiss"
+          ? {
+              ...SET_ASIDE,
+              files: Array.from(
+                { length: 32 },
+                (_, i) => `state.db.broken-20261228T0000${String(i).padStart(2, "0")}Z`,
+              ),
+            }
+          : { ...UNAVAILABLE, reason: "The original workspace could not be moved. ".repeat(24) };
+      const client = fakeStateNotice(notice);
+      const message =
+        command === "dismiss"
+          ? "The workspace notice changed; read the current notice before dismissing it."
+          : "The workspace files changed; quit and restart Tauminus to review them before choosing Start empty again.";
+      if (command === "dismiss")
+        vi.spyOn(client, "dismiss").mockRejectedValueOnce(new Error(message));
+      else vi.spyOn(client, "startEmpty").mockRejectedValueOnce(new Error(message));
+      await render(<StateNotice client={client} onQuit={() => {}} />);
+      const body = dialog().element().querySelector<HTMLElement>(".tm-dialog-body")!;
+      body.scrollTop = command === "dismiss" ? body.scrollHeight : 0;
+      await dialog()
+        .getByRole("button", {
+          name: command === "dismiss" ? "Don't show again" : "Start empty",
+          exact: true,
+        })
+        .click();
+      const alert = dialog().getByRole("alert");
+      await expect.element(alert).toHaveTextContent(message);
+      await expect
+        .poll(() => {
+          const bounds = body.getBoundingClientRect();
+          const error = alert.element().getBoundingClientRect();
+          return (
+            error.top >= Math.max(0, bounds.top) - 1 &&
+            error.bottom <= Math.min(window.innerHeight, bounds.bottom) + 1
+          );
+        })
+        .toBe(true);
+      expect(dialog().element().contains(document.activeElement)).toBe(true);
+    } finally {
+      await page.viewport(...previous);
+    }
+  },
+);

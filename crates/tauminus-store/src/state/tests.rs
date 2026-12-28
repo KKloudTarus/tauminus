@@ -18,6 +18,8 @@ use super::files::{self, Cause};
 use super::schema;
 use super::{SqliteStateStore, StateOpened};
 
+mod recovery_matrix;
+
 #[test]
 fn stale_notice_generation_preserves_an_in_place_replacement_after_restart() {
     let dir = Dir::new("notice-replaced-generation");
@@ -2456,7 +2458,7 @@ fn a_recorded_archive_is_isolated_from_a_foreign_wal_even_when_the_damaged_sourc
 fn every_listed_database_in_a_rebuilt_partial_set_has_independent_correct_data() {
     for recorded in [false, true] {
         let dir = Dir::new("independent-partial-archive");
-        let (original, foreign_wal) = partial_archive_with_distinct_wals(&dir);
+        let (_, foreign_wal) = partial_archive_with_distinct_wals(&dir);
         let paths = if recorded {
             vec![preserved(&dir, ""), preserved(&dir, "-wal")]
         } else {
@@ -2468,7 +2470,33 @@ fn every_listed_database_in_a_rebuilt_partial_set_has_independent_correct_data()
             matches!(expected, StateError::Quarantine(_)),
             "{expected:?}"
         );
-        let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &expected).unwrap();
+        // Both WALs are valid and the old journal holds no digest, so nothing
+        // on disk proves which one holds the committed value.
+        let names = dir.names();
+        let before: Vec<_> = names
+            .iter()
+            .map(|name| fs::read(dir.0.join(name)).unwrap())
+            .collect();
+        let reason = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &expected)
+            .unwrap_err()
+            .to_string();
+        for name in [
+            format!("state.db.broken-{STAMP} "),
+            format!("state.db.broken-{STAMP}-wal "),
+            "state.db-wal ".to_owned(),
+        ] {
+            assert!(reason.contains(&name), "{reason}");
+        }
+        assert_eq!(dir.names(), names);
+        for (name, bytes) in names.iter().zip(before) {
+            assert_eq!(fs::read(dir.0.join(name)).unwrap(), bytes, "{name}");
+        }
+        // Once the user has moved the unrelated WAL away, the pair is known.
+        let elsewhere = Dir::new("independent-partial-archive-foreign-wal");
+        fs::create_dir_all(&elsewhere.0).unwrap();
+        let foreign_path = elsewhere.0.join("foreign-wal");
+        fs::rename(preserved(&dir, "-wal"), &foreign_path).unwrap();
+        let opened = SqliteStateStore::open_at(&dir.0, NOW + 20).unwrap();
         let files = opened.notice.unwrap().files;
         let mut readings = Vec::new();
         // Read and close every advertised database in its displayed order.
@@ -2497,21 +2525,8 @@ fn every_listed_database_in_a_rebuilt_partial_set_has_independent_correct_data()
                 .all(|(_, number, theme)| *number == 2 && theme == "dark"),
             "{readings:?}"
         );
-        assert!(
-            !files.contains(&format!("state.db.broken-{STAMP}")),
-            "{files:?}"
-        );
-        assert!(
-            !files.contains(&format!("state.db.broken-{STAMP}-wal")),
-            "{files:?}"
-        );
         assert_eq!(
-            fs::read(preserved(&dir, "")).unwrap(),
-            original,
-            "reading the new copy must not write through to the original database"
-        );
-        assert_eq!(
-            fs::read(preserved(&dir, "-wal")).unwrap(),
+            fs::read(&foreign_path).unwrap(),
             foreign_wal,
             "the unrelated WAL remains byte-identical after every listed database was closed"
         );

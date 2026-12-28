@@ -32,6 +32,7 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
   const [error, setError] = useState<string>();
   const [loadFailed, setLoadFailed] = useState(false);
   const primary = useRef<HTMLButtonElement>(null);
+  const alertRef = useRef<HTMLParagraphElement>(null);
   const screen = loadFailed ? "loadFailed" : notice?.kind;
 
   // The dialog remains mounted when an action replaces its contents. Keep
@@ -39,6 +40,10 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
   useLayoutEffect(() => {
     if (screen) primary.current?.focus();
   }, [screen]);
+
+  useLayoutEffect(() => {
+    if (error !== undefined) alertRef.current?.scrollIntoView({ block: "nearest" });
+  }, [error]);
 
   useEffect(() => {
     let current = true;
@@ -159,7 +164,7 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
       <div className="space-y-3 text-[13px]">
         {notice && <NoticeBody notice={notice} />}
         {error !== undefined && (
-          <p role="alert" className="break-words text-danger">
+          <p ref={alertRef} role="alert" className="break-words text-danger">
             {error}
           </p>
         )}
