@@ -1575,3 +1575,45 @@ fn a_partial_list_of_a_host_leaves_its_warning() {
         assert!(words.contains(&program.0.to_string()), "{words}");
     });
 }
+
+/// A warning that could not be removed on its host is not told as read.
+#[test]
+fn a_warning_stays_until_its_host_lets_go_of_it() {
+    let Some(host) = Host::start(&[]) else { return };
+    runtime().block_on(async {
+        let run = host.run();
+        let id = SessionId::new(1);
+        let program = Killed(outliving(&host, &run, id).await);
+        drop(run);
+        eventually("a program without a holder", || {
+            host.sessions().contains("\"orphaned\"")
+        })
+        .await;
+
+        let refusing = host.home.join("refusing");
+        let refuse = host.home.join("refuse");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = hold-forget ] && [ -e {refuse} ]; then exit 1; fi\n\
+             exec {helper} \"$@\"\n",
+            refuse = refuse.display(),
+            helper = host.helper.display(),
+        );
+        std::fs::write(&refusing, script).unwrap();
+        std::fs::set_permissions(&refusing, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&refuse, "").unwrap();
+
+        let run = host.run_with(refusing.to_str().unwrap());
+        let sessions = all_lost(&run, 1).await;
+        let attached = sessions.attach_view(id, Page::default()).await.unwrap();
+        assert!(sessions.confirm_display(id, attached.view).await.is_err());
+        assert!(sessions.close_and_wait(id).await.is_err());
+        assert_eq!(run.files.load().unwrap().len(), 1);
+        assert_ne!(host.sessions(), "");
+
+        std::fs::remove_file(&refuse).unwrap();
+        sessions.close_and_wait(id).await.unwrap();
+        assert_eq!(run.files.load().unwrap().len(), 0);
+        assert_eq!(host.sessions(), "");
+        nix::sys::signal::kill(program.0, None).unwrap();
+    });
+}

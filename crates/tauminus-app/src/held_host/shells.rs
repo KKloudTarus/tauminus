@@ -673,12 +673,17 @@ impl HostShells {
     }
 
     async fn forget(&self, id: HeldId) {
+        if let Err(why) = self.remove(id).await {
+            warn!(%id, why, "a session's record stays");
+        }
+    }
+
+    async fn remove(&self, id: HeldId) -> Result<(), String> {
         let name = id.to_string();
         self.known().retain(|one| one.id != name);
         let store = Arc::clone(&self.0.store);
-        if let Ok(Err(error)) = blocking(move || store.remove(&name)).await {
-            warn!(%id, %error, "a session's record stays");
-        }
+        let removed = blocking(move || store.remove(&name)).await?;
+        removed.map_err(|error| format!("the session's record stays: {error}"))
     }
 
     /// Writes down that the session is to end, so that a later run of the app
@@ -1004,6 +1009,17 @@ impl HolderDial for Kept {
         Box::pin(async move {
             self.dial.clear().await;
             self.over().await;
+        })
+    }
+
+    /// What finds the warning again goes only once the host let go of it.
+    fn clear_confirmed(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.dial.clear_confirmed().await?;
+            match self.shells() {
+                Some(shells) => shells.remove(self.dial.id()).await,
+                None => Ok(()),
+            }
         })
     }
 

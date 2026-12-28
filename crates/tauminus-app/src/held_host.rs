@@ -167,15 +167,34 @@ impl HostHolders {
         }
     }
 
+    /// The same, and says when the record may still be there. A host that
+    /// could know of the session, which listened at `socket`, and does not has
+    /// none.
+    async fn forget_confirmed(&self, id: HeldId, socket: Option<&str>) -> Result<(), String> {
+        if self.succeeds(&format!("hold-forget {id}")).await? {
+            return Ok(());
+        }
+        let list = self.listed().await?;
+        if list.covers(socket) && list.find(id).is_none() {
+            return Ok(());
+        }
+        Err("the warning of this session is still kept on its host".into())
+    }
+
     /// Ends the session's program, and its holder with it.
     async fn stop(&self, id: HeldId) -> Result<(), String> {
+        let stopped = self.succeeds(&format!("hold-stop {id}")).await?;
+        stopped.then_some(()).ok_or_else(|| "it did not end".into())
+    }
+
+    /// Whether the helper did what `words` ask.
+    async fn succeeds(&self, words: &str) -> Result<bool, String> {
         let work = async {
-            let pipe = self.run(&format!("hold-stop {id} && echo {WHOLE}")).await?;
+            let pipe = self.run(&format!("{words} && echo {WHOLE}")).await?;
             let mut said = Vec::new();
             let read = pipe.take(1024 * 1024).read_to_end(&mut said).await;
             read.map_err(|error| error.to_string())?;
-            let stopped = String::from_utf8_lossy(&said).contains(WHOLE);
-            stopped.then_some(()).ok_or_else(|| "it did not end".into())
+            Ok(String::from_utf8_lossy(&said).contains(WHOLE))
         };
         timeout(ANSWER, work)
             .await
@@ -307,6 +326,15 @@ impl HolderDial for HostDial {
 
     fn clear(&self) -> BoxFuture<'_, ()> {
         Box::pin(self.holders.forget(self.id))
+    }
+
+    fn clear_confirmed(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let known = self.known();
+            (self.holders)
+                .forget_confirmed(self.id, known.as_deref())
+                .await
+        })
     }
 
     fn orphan(&self) -> BoxFuture<'_, Result<Option<u32>, String>> {
