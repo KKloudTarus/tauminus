@@ -1615,6 +1615,206 @@ fn interrupted_quarantine_moves_keep_the_matching_wal_at_the_original_stamp() {
 }
 
 #[test]
+fn a_fresh_choice_recovers_a_replaced_phase_one_source() {
+    let dir = Dir::new("fresh-choice-replaced-source");
+    fs::create_dir_all(&dir.0).unwrap();
+    fs::write(dir.db(), garbage()).unwrap();
+    files::begin(&dir.0, NOW, vec![]).unwrap();
+    fs::rename(dir.db(), dir.0.join("original-outside-recovery")).unwrap();
+    let replacement = b"a different damaged workspace";
+    fs::write(dir.db(), replacement).unwrap();
+    let current = open_err(&dir);
+    assert!(
+        current.to_string().contains("changed before"),
+        "{current:?}"
+    );
+    let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &current).unwrap();
+    let notice = opened.notice.unwrap();
+    assert!(
+        notice
+            .files
+            .iter()
+            .any(|name| fs::read(dir.0.join(name)).unwrap() == replacement)
+    );
+    drop(opened.store);
+    assert!(SqliteStateStore::open_at(&dir.0, NOW + 11).is_ok());
+    assert_eq!(
+        fs::read(dir.0.join("original-outside-recovery")).unwrap(),
+        garbage()
+    );
+}
+
+#[test]
+fn a_stale_version_choice_cannot_change_a_missing_database_conflict() {
+    let dir = Dir::new("missing-db-stale-version-choice");
+    seeded(&dir);
+    raw(&dir).pragma_update(None, "user_version", 999).unwrap();
+    let stale = open_err(&dir);
+    fs::rename(dir.db(), dir.0.join("newer-workspace-outside-recovery")).unwrap();
+    fs::write(preserved(&dir, ""), garbage()).unwrap();
+    fs::write(preserved(&dir, "-wal"), b"unrelated archived WAL").unwrap();
+    write_record(&dir, 1, &[preserved(&dir, "")]);
+    let current = open_err(&dir);
+    assert!(matches!(current, StateError::Quarantine(_)), "{current:?}");
+    let before: Vec<_> = dir
+        .names()
+        .into_iter()
+        .map(|name| {
+            let bytes = fs::read(dir.0.join(&name)).unwrap();
+            (name, bytes)
+        })
+        .collect();
+    let refused = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &stale).unwrap_err();
+    assert!(
+        refused.to_string().contains("recovery condition changed"),
+        "{refused:?}"
+    );
+    assert!(!dir.db().exists());
+    for (name, bytes) in &before {
+        assert_eq!(&fs::read(dir.0.join(name)).unwrap(), bytes);
+    }
+    let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 11, &current).unwrap();
+    assert!(opened.notice.is_some());
+    assert_eq!(
+        fs::read(preserved(&dir, "-wal")).unwrap(),
+        b"unrelated archived WAL"
+    );
+}
+
+#[test]
+fn retargeting_matches_the_recorded_pair_across_both_locations() {
+    for blocked in ["state.db-shm", "state.db-wal"] {
+        let dir = Dir::new("retarget-pair-across-locations");
+        let (_, foreign_wal) = partial_archive_with_distinct_wals(&dir);
+        fs::remove_file(preserved(&dir, "-wal")).unwrap();
+        fs::rename(preserved(&dir, ""), dir.db()).unwrap();
+        let record = files::begin(&dir.0, NOW, vec![]).unwrap();
+        files::MOVE_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |from, to| {
+                if from.file_name().unwrap() == blocked {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+                fs::rename(from, to)
+            }));
+        });
+        let interrupted = files::finish_renames(&dir.0, record);
+        files::MOVE_HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert!(matches!(interrupted, Err(StateError::Unavailable(_))));
+        if blocked == "state.db-shm" {
+            fs::write(dir.0.join("state.db-wal"), &foreign_wal).unwrap();
+        } else {
+            fs::write(dir.db(), garbage()).unwrap();
+        }
+        let expected = open_err(&dir);
+        let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &expected).unwrap();
+        let names = opened.notice.unwrap().files;
+        let archived = names
+            .iter()
+            .find(|name| {
+                name.starts_with("state.db.broken-")
+                    && !name.ends_with("-wal")
+                    && !name.ends_with("-shm")
+            })
+            .unwrap();
+        let db = Connection::open(dir.0.join(archived)).unwrap();
+        let pair: (i64, String) = db
+            .query_row(
+                "SELECT quarantine_number.value, quarantine_theme.value
+                 FROM quarantine_number, quarantine_theme",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(pair, (2, "dark".into()), "blocked {blocked}: {names:?}");
+    }
+}
+
+#[test]
+fn a_replaced_pending_wal_is_kept_separate_from_the_original_database() {
+    let dir = Dir::new("replaced-pending-wal");
+    let (original, foreign_wal) = partial_archive_with_distinct_wals(&dir);
+    fs::remove_file(preserved(&dir, "-wal")).unwrap();
+    fs::rename(preserved(&dir, ""), dir.db()).unwrap();
+    let record = files::begin(&dir.0, NOW, vec![]).unwrap();
+    files::MOVE_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|from, to| {
+            if from.file_name().unwrap() == "state.db-wal" {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            fs::rename(from, to)
+        }));
+    });
+    let result = files::finish_renames(&dir.0, record);
+    files::MOVE_HOOK.with(|hook| *hook.borrow_mut() = None);
+    assert!(matches!(result, Err(StateError::Unavailable(_))));
+    fs::rename(
+        dir.0.join("state.db-wal"),
+        dir.0.join("original-wal-outside-recovery"),
+    )
+    .unwrap();
+    fs::write(dir.0.join("state.db-wal"), &foreign_wal).unwrap();
+    let expected = open_err(&dir);
+    let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &expected).unwrap();
+    let names = opened.notice.unwrap().files;
+    let database = names
+        .iter()
+        .find(|name| {
+            name.starts_with("state.db.broken-")
+                && !name.ends_with("-wal")
+                && !name.ends_with("-shm")
+        })
+        .unwrap();
+    let conn = Connection::open(dir.0.join(database)).unwrap();
+    let pair: (i64, String) = conn.query_row(
+        "SELECT quarantine_number.value, quarantine_theme.value FROM quarantine_number, quarantine_theme",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    drop(conn);
+    assert_eq!(
+        pair,
+        (1, "dark".into()),
+        "the missing original WAL cannot authorize a replacement WAL"
+    );
+    assert_eq!(fs::read(preserved(&dir, "")).unwrap(), original);
+    assert!(
+        names
+            .iter()
+            .filter(|name| name.ends_with("-wal"))
+            .any(|name| fs::read(dir.0.join(name)).unwrap() == foreign_wal)
+    );
+}
+
+#[test]
+fn an_interrupted_quarantine_does_not_adopt_a_later_wal() {
+    let dir = Dir::new("late-wal-after-first-move");
+    let (_, foreign_wal) = partial_archive_with_distinct_wals(&dir);
+    fs::remove_file(preserved(&dir, "-wal")).unwrap();
+    fs::remove_file(dir.0.join("state.db-wal")).unwrap();
+    fs::rename(preserved(&dir, ""), dir.db()).unwrap();
+    let record = files::begin(&dir.0, NOW, vec![]).unwrap();
+    files::MOVE_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|from, to| {
+            if from.file_name().unwrap() == "state.db-shm" {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            fs::rename(from, to)
+        }));
+    });
+    let interrupted = files::finish_renames(&dir.0, record);
+    files::MOVE_HOOK.with(|hook| *hook.borrow_mut() = None);
+    assert!(matches!(interrupted, Err(StateError::Unavailable(_))));
+    fs::write(dir.0.join("state.db-wal"), &foreign_wal).unwrap();
+    let record = files::read_record(&dir.0).unwrap().unwrap();
+    let resumed = files::finish_renames(&dir.0, record);
+    assert!(
+        matches!(resumed, Err(StateError::Quarantine(_))),
+        "a later WAL must not become part of the frozen move set"
+    );
+    assert_eq!(fs::read(dir.0.join("state.db-wal")).unwrap(), foreign_wal);
+    assert!(!std::path::Path::new(&preserved(&dir, "-wal")).exists());
+}
+
+#[test]
 fn retargeting_an_unrelated_shm_records_each_copied_archive_member() {
     let dir = Dir::new("retarget-recorded-db-wal-foreign-shm");
     partial_archive_with_distinct_wals(&dir);
@@ -1861,10 +2061,11 @@ fn a_failed_retarget_flush_keeps_the_original_set_and_a_resumable_journal() {
     for flush in [1, 2, 3] {
         let dir = Dir::new("retarget-flush");
         fs::create_dir_all(&dir.0).unwrap();
+        fs::write(dir.db(), garbage()).unwrap();
+        fs::write(dir.0.join("state.db-wal"), b"remaining WAL").unwrap();
         let previous = files::begin(&dir.0, NOW, vec![]).unwrap();
         let original = fs::read(dir.0.join("state.db.quarantine")).unwrap();
-        fs::write(preserved(&dir, ""), garbage()).unwrap();
-        fs::write(dir.0.join("state.db-wal"), b"remaining WAL").unwrap();
+        fs::rename(dir.db(), preserved(&dir, "")).unwrap();
         fs::write(preserved(&dir, "-wal"), b"foreign archive").unwrap();
         fail_flush_number(flush);
         let result = files::retarget(&dir.0, NOW + 10, &previous, vec![]);
@@ -2658,6 +2859,8 @@ fn a_record_keeps_only_its_latest_paths() {
         stamp: STAMP.into(),
         paths,
         planned: std::collections::BTreeMap::default(),
+        frozen: false,
+        destinations: std::collections::BTreeMap::default(),
     };
     files::notice_pending(&dir.0, record).unwrap();
     let read = files::read_record(&dir.0).unwrap().unwrap();

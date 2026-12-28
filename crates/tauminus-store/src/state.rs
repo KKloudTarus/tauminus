@@ -643,7 +643,13 @@ fn recheck_choice(dir: &Path, expected: &StateError) -> Result<(), StateError> {
             // Keep the journal of a partial reset, but a restored source
             // that now requires consent must match the displayed refusal.
             if !files::main_path(dir).exists() {
-                return Ok(());
+                match files::check_pending(dir, &record) {
+                    Ok(()) => return Ok(()),
+                    Err(current) if &current == expected => return Ok(()),
+                    Err(_) => return Err(StateError::Unavailable(
+                        "the recovery condition changed; quit and restart Tauminus to review it before choosing Start empty again".into(),
+                    )),
+                }
             }
             match files::diagnose(dir) {
                 Err(error @ (StateError::NewerVersion { .. } | StateError::TooLarge { .. })) => {
@@ -654,7 +660,7 @@ fn recheck_choice(dir: &Path, expected: &StateError) -> Result<(), StateError> {
                         "the fresh state.db is unusable; starting empty sets it aside".into(),
                     )
                 }
-                Ok(Health::Corrupt(_)) => match files::check_destinations(dir, &record) {
+                Ok(Health::Corrupt(_)) => match files::check_pending(dir, &record) {
                     Err(error) => error,
                     Ok(()) => {
                         return Err(StateError::Unavailable(

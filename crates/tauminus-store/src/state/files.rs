@@ -364,6 +364,10 @@ pub(super) struct Record {
     pub paths: Vec<String>,
     /// Native identities bound to destination suffixes before the first move.
     pub planned: std::collections::BTreeMap<String, String>,
+    /// Absent in legacy journals, which predate the frozen source set.
+    pub frozen: bool,
+    /// Retargeted unrelated members must never share a database basename.
+    pub destinations: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,6 +387,8 @@ impl Record {
             "time": self.stamp,
             "paths": self.paths,
             "planned": self.planned,
+            "frozen": self.frozen,
+            "destinations": self.destinations,
         })
         .to_string()
     }
@@ -423,11 +429,30 @@ impl Record {
         {
             return None;
         }
+        let destinations: std::collections::BTreeMap<String, String> = serde_json::from_value(
+            value
+                .get("destinations")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({})),
+        )
+        .ok()?;
+        if destinations.len() > SUFFIXES.len()
+            || destinations
+                .iter()
+                .any(|(suffix, stamp)| !SUFFIXES.contains(&suffix.as_str()) || !valid_stamp(stamp))
+        {
+            return None;
+        }
         Some(Self {
             phase,
             stamp,
             paths,
             planned,
+            frozen: value.get("frozen").map_or(
+                Some(value.get("planned").is_some()),
+                serde_json::Value::as_bool,
+            )?,
+            destinations,
         })
     }
 
@@ -574,18 +599,29 @@ pub(super) fn begin(dir: &Path, now_secs: u64, earlier: Vec<String>) -> Result<R
         stamp,
         paths: earlier,
         planned: available_identities(dir),
+        frozen: true,
+        destinations: std::collections::BTreeMap::default(),
     };
     write_record(dir, &record)?;
     Ok(record)
 }
 
 fn free_stamp(dir: &Path, now_secs: u64) -> Result<String, StateError> {
+    free_stamp_avoiding(dir, now_secs, &std::collections::BTreeSet::default())
+}
+
+fn free_stamp_avoiding(
+    dir: &Path,
+    now_secs: u64,
+    reserved: &std::collections::BTreeSet<String>,
+) -> Result<String, StateError> {
     let stamp = (0..1_000)
         .map(|i| format_stamp(now_secs.saturating_add(i)))
         .find(|stamp| {
-            SUFFIXES
-                .iter()
-                .all(|suffix| !lexists(&target(dir, stamp, suffix)))
+            !reserved.contains(stamp)
+                && SUFFIXES
+                    .iter()
+                    .all(|suffix| !lexists(&target(dir, stamp, suffix)))
         })
         .ok_or_else(|| StateError::Quarantine("no free quarantine name".into()))?;
     Ok(stamp)
@@ -599,16 +635,57 @@ pub(super) fn retarget(
     previous: &Record,
     mut earlier: Vec<String>,
 ) -> Result<Record, StateError> {
+    // Finish only proven interrupted hard links under the existing durable
+    // journal. Copies below must not retain an alias of an original inode.
+    let mut unlinked = false;
+    for suffix in SUFFIXES {
+        let archived = destination(dir, previous, suffix);
+        let active = dir.join(format!("{DB}{suffix}"));
+        if recorded(previous, &archived) && same_file(&active, &archived) {
+            fs::remove_file(&active).map_err(|_| {
+                StateError::Unavailable(format!("{} could not be moved", short_name(&active)))
+            })?;
+            unlinked = true;
+        }
+    }
+    if unlinked {
+        sync_dir(dir)?;
+    }
     let copy_stamp = free_stamp(dir, now_secs)?;
-    let main_present = main_path(dir).exists();
-    let old_database = target(dir, &previous.stamp, "");
-    let isolate = old_database.exists()
-        && ((!main_present && !previous.planned.contains_key(""))
-            || recorded(previous, &old_database));
-    if isolate {
+    let original = |suffix: &str| {
+        let archived = destination(dir, previous, suffix);
+        let active = dir.join(format!("{DB}{suffix}"));
+        if suffix.is_empty() && recorded(previous, &archived) && archived.exists() {
+            return Some(archived);
+        }
+        let active_matches = previous
+            .planned
+            .get(suffix)
+            .is_some_and(|expected| native_identity(&active).is_ok_and(|found| &found == expected));
+        // Legacy journals predate source identities; retain their resume rule
+        // without applying it to a frozen file set.
+        let legacy_active = !previous.frozen && previous.planned.is_empty() && active.exists();
+        if active_matches || legacy_active {
+            Some(active)
+        } else if archived.exists()
+            && (recorded(previous, &archived)
+                || (suffix.is_empty()
+                    && !previous.frozen
+                    && !main_path(dir).exists()
+                    && previous.planned.is_empty()))
+        {
+            Some(archived)
+        } else {
+            None
+        }
+    };
+    let mut grouped_active = std::collections::BTreeSet::new();
+    // Rebuild only the original, identifiable pair. The matching member may
+    // still be active while its partner has already reached the archive.
+    if original("").is_some() {
         let old_set: Vec<_> = SUFFIXES
             .iter()
-            .map(|suffix| target(dir, &previous.stamp, suffix))
+            .map(|suffix| destination(dir, previous, suffix))
             .collect();
         earlier.retain(|name| {
             old_set
@@ -616,14 +693,13 @@ pub(super) fn retarget(
                 .all(|old| Path::new(name).file_name() != old.file_name())
         });
         for suffix in SUFFIXES {
-            let old = target(dir, &previous.stamp, suffix);
-            let active = dir.join(format!("{DB}{suffix}"));
-            if old.exists()
-                && (suffix.is_empty()
-                    || (recorded(previous, &old) && (main_present || !active.exists())))
-            {
+            if let Some(source) = original(suffix) {
+                if source == dir.join(format!("{DB}{suffix}")) {
+                    grouped_active.insert(suffix.to_owned());
+                    continue;
+                }
                 let new = target(dir, &copy_stamp, suffix);
-                copy_no_replace(&old, &new).map_err(|error| {
+                copy_no_replace(&source, &new).map_err(|error| {
                     tracing::warn!(%error, "cannot preserve a partially moved set");
                     StateError::Unavailable(
                         "the partially moved workspace could not be preserved under one name"
@@ -635,17 +711,31 @@ pub(super) fn retarget(
         }
     }
     sync_dir(dir)?;
-    let stamp = if isolate && main_present {
-        free_stamp(dir, now_secs)?
-    } else {
-        copy_stamp
-    };
+    // Active files whose association is no longer provable are kept under
+    // separate names. In particular an original WAL must never be assigned
+    // to a replacement database, nor a foreign WAL to the original database.
+    let planned = available_identities(dir);
+    let mut destinations = std::collections::BTreeMap::new();
+    let mut reserved = std::collections::BTreeSet::new();
+    reserved.insert(copy_stamp.clone());
+    for suffix in planned.keys() {
+        if grouped_active.contains(suffix) {
+            destinations.insert(suffix.clone(), copy_stamp.clone());
+            continue;
+        }
+        let stamp = free_stamp_avoiding(dir, now_secs, &reserved)?;
+        reserved.insert(stamp.clone());
+        destinations.insert(suffix.clone(), stamp);
+    }
+    let stamp = copy_stamp;
     earlier.push(archive_record(dir, now_secs)?);
     let record = Record {
         phase: Phase::Renaming,
         stamp,
         paths: earlier,
-        planned: available_identities(dir),
+        planned,
+        frozen: true,
+        destinations,
     };
     write_record(dir, &record)?;
     Ok(record)
@@ -672,8 +762,9 @@ fn copy_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 /// A rename failed, or a source and its target both exist. The record stays
 /// in phase 1.
 pub(super) fn finish_renames(dir: &Path, mut record: Record) -> Result<Record, StateError> {
-    check_destinations(dir, &record)?;
-    let mut changed = false;
+    check_pending(dir, &record)?;
+    let mut changed = !record.frozen;
+    record.frozen = true;
     for suffix in SUFFIXES {
         let from = dir.join(format!("{DB}{suffix}"));
         if !from.exists() {
@@ -707,7 +798,7 @@ pub(super) fn finish_renames(dir: &Path, mut record: Record) -> Result<Record, S
     sync_dir(dir)?;
     for suffix in SUFFIXES {
         let from = dir.join(format!("{DB}{suffix}"));
-        let to = target(dir, &record.stamp, suffix);
+        let to = destination(dir, &record, suffix);
         if !from.exists() {
             continue;
         }
@@ -733,7 +824,7 @@ pub(super) fn finish_renames(dir: &Path, mut record: Record) -> Result<Record, S
         })?;
     }
     for suffix in SUFFIXES {
-        let moved = target(dir, &record.stamp, suffix);
+        let moved = destination(dir, &record, suffix);
         if moved.exists() {
             let name = moved.display().to_string();
             if !record.paths.contains(&name) {
@@ -751,12 +842,54 @@ pub(super) fn finish_renames(dir: &Path, mut record: Record) -> Result<Record, S
     Ok(record)
 }
 
+fn destination(dir: &Path, record: &Record, suffix: &str) -> PathBuf {
+    target(
+        dir,
+        record.destinations.get(suffix).unwrap_or(&record.stamp),
+        suffix,
+    )
+}
+
+/// Check the entire frozen set before the first mutation, also when a prompt
+/// is revalidated under the workspace lock.
+pub(super) fn check_pending(dir: &Path, record: &Record) -> Result<(), StateError> {
+    check_destinations(dir, record)?;
+    for suffix in SUFFIXES {
+        let source = dir.join(format!("{DB}{suffix}"));
+        if !lexists(&source) {
+            continue;
+        }
+        let found = native_identity(&source).map_err(|_| {
+            StateError::Unavailable(format!(
+                "{} could not be identified for recovery",
+                short_name(&source)
+            ))
+        })?;
+        match record.planned.get(suffix) {
+            Some(expected) if expected != &found => {
+                return Err(StateError::Quarantine(format!(
+                    "{} changed before it could be preserved",
+                    short_name(&source)
+                )));
+            }
+            None if record.frozen => {
+                return Err(StateError::Quarantine(format!(
+                    "{} appeared after recovery began and must be kept separate",
+                    short_name(&source)
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Refuse a conflicting member before moving any part of a SQLite file set.
 pub(super) fn check_destinations(dir: &Path, record: &Record) -> Result<(), StateError> {
     let main_unmoved = main_path(dir).exists();
     for suffix in SUFFIXES {
         let from = dir.join(format!("{DB}{suffix}"));
-        let to = target(dir, &record.stamp, suffix);
+        let to = destination(dir, record, suffix);
         let source_exists = from.exists();
         let unrecorded_sidecar = !suffix.is_empty() && !recorded(record, &to);
         let wrong_identity = record.planned.contains_key(suffix) && !recorded(record, &to);
@@ -788,7 +921,7 @@ pub(super) fn archived_paths(dir: &Path, record: &Record) -> Vec<String> {
     SUFFIXES
         .iter()
         .filter_map(|suffix| {
-            let path = target(dir, &record.stamp, suffix);
+            let path = destination(dir, record, suffix);
             let from = dir.join(format!("{DB}{suffix}"));
             let linked = same_file(&from, &path);
             let owned = if main_unmoved {
@@ -807,7 +940,10 @@ pub(super) fn archived_paths(dir: &Path, record: &Record) -> Vec<String> {
 
 fn recorded(record: &Record, path: &Path) -> bool {
     for suffix in SUFFIXES {
-        let destination = format!("{DB}.broken-{}{suffix}", record.stamp);
+        let destination = format!(
+            "{DB}.broken-{}{suffix}",
+            record.destinations.get(suffix).unwrap_or(&record.stamp)
+        );
         if path
             .file_name()
             .is_some_and(|name| name == destination.as_str())
