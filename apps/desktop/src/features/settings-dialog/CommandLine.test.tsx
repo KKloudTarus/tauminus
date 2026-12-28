@@ -44,24 +44,24 @@ it.each([
   "a row opened again while %s runs shows how it ended",
   async (action, installed, status, next) => {
     const fake = fakeCommandLine({ installed });
-    let finish = () => {};
-    const gate = new Promise<void>((resolve) => {
-      finish = resolve;
+    const gate: { open?: () => void } = {};
+    const opened = new Promise<void>((resolve) => {
+      gate.open = resolve;
     });
     const later = (change: CommandLineClient["install"]) => async () => {
-      await gate;
+      await opened;
       return change();
     };
     const client = {
-      status: fake.status,
-      install: later(fake.install),
-      remove: later(fake.remove),
+      status: () => fake.status(),
+      install: later(() => fake.install()),
+      remove: later(() => fake.remove()),
     };
     const first = await row(client);
     await first.getByRole("button", { name: action, exact: true }).click();
     await first.unmount();
     const again = await row(client);
-    finish();
+    gate.open?.();
     await expect.element(again.getByText(status, { exact: true })).toBeVisible();
     await expect.element(again.getByRole("button", { name: next, exact: true })).toBeEnabled();
   },
