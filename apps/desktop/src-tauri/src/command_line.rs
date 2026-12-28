@@ -6,10 +6,11 @@
 //! It is a second copy of the build's helper at `bin/tauminus[.exe]` in the
 //! app's data, so its path stays the same across updates. The user can write
 //! that folder, so a name alone makes no file Tauminus's: `<copy>.sha256`
-//! records the copy's SHA-256 digest and the old copies an update moved aside,
-//! and Tauminus only replaces or removes what the record names and still
-//! matches. Windows adds `bin` to the user's `Path`; Unix links the copy into
-//! `~/.local/bin`, and both change only what is Tauminus's own.
+//! records the copy's SHA-256 digest, the old copies an update moved aside and
+//! the `Path` entry Install added, and Tauminus only replaces or removes what
+//! the record names and still matches. Windows adds `bin` to the user's `Path`;
+//! Unix links the copy into `~/.local/bin`, and both change only what is
+//! Tauminus's own.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -36,9 +37,12 @@ mod windows;
 trait UserShells: Send + Sync {
     /// Whether they find `copy`.
     fn finds(&self, copy: &Path) -> Result<bool, String>;
-    fn add(&self, copy: &Path) -> Result<(), String>;
-    /// Removes what [`Self::add`] made for `copy`, and nothing else.
-    fn remove(&self, copy: &Path) -> Result<(), String>;
+    /// Gives the entry it added to a list the user edits too, which only the
+    /// record can tell from theirs later.
+    fn add(&self, copy: &Path) -> Result<Option<String>, String>;
+    /// Removes what [`Self::add`] made for `copy`, and nothing else: from such
+    /// a list only `entry`, which the record kept.
+    fn remove(&self, copy: &Path, entry: Option<&str>) -> Result<(), String>;
     /// What may keep an installed command from being found.
     fn warning(&self) -> Option<String>;
 }
@@ -57,7 +61,8 @@ pub(crate) struct CommandLine {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CommandLineView {
     installed: bool,
-    /// What may keep the shell from finding an installed command.
+    /// What may keep the shell from finding an installed command, or what
+    /// Remove left.
     warning: Option<String>,
 }
 
@@ -72,6 +77,8 @@ struct Record {
     /// It has [`MARK`]. An earlier build wrote the digest alone, which counts
     /// only beside its copy.
     marked: bool,
+    /// The `Path` entry Install added, as it wrote it.
+    entry: Option<String>,
     /// Old copies moved aside while they ran, by file name and digest.
     old: Vec<(String, String)>,
 }
@@ -95,6 +102,10 @@ impl Record {
             Some(_) => return None,
         }
         for line in lines {
+            if let Some(entry) = line.strip_prefix("path ") {
+                record.entry = Some(entry.to_owned());
+                continue;
+            }
             let (digest, name) = line.strip_prefix("old ")?.split_once(' ')?;
             // Only a name an update gives, beside the copy.
             if !is_digest(digest) || !name.starts_with(MOVED_ASIDE) || name.contains(['/', '\\']) {
@@ -107,6 +118,9 @@ impl Record {
 
     fn text(&self) -> String {
         let mut text = format!("{}\n{MARK}", self.copy);
+        if let Some(entry) = &self.entry {
+            let _ = write!(text, "\npath {entry}");
+        }
         for (name, digest) in &self.old {
             let _ = write!(text, "\nold {digest} {name}");
         }
@@ -196,7 +210,7 @@ impl CommandLine {
         let mut record = Record {
             copy: copy.to_owned(),
             marked: true,
-            old: Vec::new(),
+            ..Record::default()
         };
         let failed =
             |error: io::Error| format!("{} could not be written: {error}.", path.display());
@@ -219,6 +233,7 @@ impl CommandLine {
                 let Some(ours) = ours.filter(|record| record.marked) else {
                     return Err(foreign(&path));
                 };
+                record.entry = ours.entry;
                 record.old = ours.old;
                 self.write_record(&record)?;
                 Ok((record, previous))
@@ -317,7 +332,7 @@ impl CommandLine {
 
     /// Creates the first copy and its record without overwriting anything
     /// that is not Tauminus's, returning what a failed shell update must undo.
-    fn create_first(&self, helper: &Path) -> Result<FirstUndo, String> {
+    fn create_first(&self, helper: &Path) -> Result<(FirstUndo, Record), String> {
         let bytes = fs::read(helper).map_err(|error| self.write_failed(&error))?;
         let folder = self
             .copy
@@ -333,10 +348,13 @@ impl CommandLine {
             return Err(error);
         }
         match self.claim_record(&digest_hex(&bytes)) {
-            Ok((_, previous_record)) => Ok(FirstUndo {
-                previous_record,
-                created_dirs,
-            }),
+            Ok((record, previous_record)) => Ok((
+                FirstUndo {
+                    previous_record,
+                    created_dirs,
+                },
+                record,
+            )),
             Err(error) => {
                 let _ = fs::remove_file(&self.copy);
                 undo_dirs(&created_dirs);
@@ -345,18 +363,32 @@ impl CommandLine {
         }
     }
 
+    /// Makes the shells find the copy, and records what that added.
+    fn add_to_shells(&self, record: &Record) -> Result<(), String> {
+        let Some(entry) = self.shells.add(&self.copy)? else {
+            return Ok(());
+        };
+        let record = Record {
+            entry: Some(entry.clone()),
+            ..record.clone()
+        };
+        self.write_record(&record).inspect_err(|_| {
+            let _ = self.shells.remove(&self.copy, Some(&entry));
+        })
+    }
+
     fn install(&self) -> Result<CommandLineView, String> {
         let _one = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
         let helper = self.helper_path()?;
         if let Some((previous_copy, previous)) = self.owned() {
             let record = self.replace_owned(&helper, &previous_copy, &previous)?;
-            if let Err(error) = self.shells.add(&self.copy) {
+            if let Err(error) = self.add_to_shells(&record) {
                 self.restore_owned(&previous_copy, &record);
                 return Err(error);
             }
         } else {
-            let undo = self.create_first(&helper)?;
-            if let Err(error) = self.shells.add(&self.copy) {
+            let (undo, record) = self.create_first(&helper)?;
+            if let Err(error) = self.add_to_shells(&record) {
                 self.undo_first(&undo);
                 return Err(error);
             }
@@ -366,8 +398,11 @@ impl CommandLine {
 
     fn remove(&self) -> Result<CommandLineView, String> {
         let _one = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
-        self.shells.remove(&self.copy)?;
-        if let Some(mut record) = self.recorded() {
+        let record = self.recorded();
+        let entry = record.as_ref().and_then(|record| record.entry.as_deref());
+        self.shells.remove(&self.copy, entry)?;
+        if let Some(mut record) = record {
+            record.entry = None;
             // A copy that runs right now stays, and its record with it, so
             // that a later install knows it.
             let gone = if self.is_ours() {
@@ -383,7 +418,17 @@ impl CommandLine {
                 let _ = self.write_record(&record);
             }
         }
-        self.view()
+        let mut view = self.view()?;
+        // What still lists the folder is not what Install added.
+        if self.shells.finds(&self.copy)?
+            && let Some(folder) = self.copy.parent()
+        {
+            view.warning = Some(format!(
+                "{} stays in your user Path: Tauminus has no record of adding it.",
+                folder.display()
+            ));
+        }
+        Ok(view)
     }
 
     /// Brings an installed command up to this build.
@@ -437,11 +482,11 @@ impl UserShells for NoShells {
         Err(self.0.to_owned())
     }
 
-    fn add(&self, _copy: &Path) -> Result<(), String> {
+    fn add(&self, _copy: &Path) -> Result<Option<String>, String> {
         Err(self.0.to_owned())
     }
 
-    fn remove(&self, _copy: &Path) -> Result<(), String> {
+    fn remove(&self, _copy: &Path, _entry: Option<&str>) -> Result<(), String> {
         Err(self.0.to_owned())
     }
 

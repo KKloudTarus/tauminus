@@ -95,62 +95,81 @@ fn with_entry(units: &[u16], folder: &[u16]) -> Option<Vec<u16>> {
     Some(out)
 }
 
-/// `units` without the entries that name `folder`, or `None` when none does.
-fn without_entry(units: &[u16], folder: &[u16]) -> Option<Vec<u16>> {
-    let mut out = units.to_vec();
-    let mut found = false;
-    while let Some((start, end)) = find(&out, folder) {
-        found = true;
-        if end < out.len() {
-            out.drain(start..=end);
-        } else {
-            out.drain(start.saturating_sub(1)..end);
+/// `units` without the last entry that is `entry` as written, or `None`
+/// without one. Another spelling of the folder is someone else's entry.
+fn without_entry(units: &[u16], entry: &[u16]) -> Option<Vec<u16>> {
+    let mut start = 0;
+    let mut found = None;
+    for one in units.split(|&unit| unit == SEPARATOR) {
+        let end = start + one.len();
+        if one == entry {
+            found = Some((start, end));
         }
+        start = end + 1;
     }
-    found.then_some(out)
+    let (start, end) = found?;
+    let mut out = units.to_vec();
+    if end < out.len() {
+        out.drain(start..=end);
+    } else {
+        out.drain(start.saturating_sub(1)..end);
+    }
+    Some(out)
 }
 
 /// The command's folder as one entry of the user's `Path`.
 pub(super) struct UserPath<E>(pub(super) E);
 
-fn entry(copy: &Path) -> Result<Vec<u16>, String> {
+fn folder(copy: &Path) -> Result<&str, String> {
     let folder = copy
         .parent()
         .and_then(Path::to_str)
         .filter(|folder| !folder.contains(';'));
-    let folder = folder.ok_or_else(|| format!("{} cannot be an entry of Path.", copy.display()))?;
-    Ok(folder.encode_utf16().collect())
+    folder.ok_or_else(|| format!("{} cannot be an entry of Path.", copy.display()))
+}
+
+fn units(text: &str) -> Vec<u16> {
+    text.encode_utf16().collect()
 }
 
 impl<E: UserEnvironment> UserShells for UserPath<E> {
     fn finds(&self, copy: &Path) -> Result<bool, String> {
-        let folder = entry(copy)?;
+        let folder = units(folder(copy)?);
         Ok(self
             .0
             .read()?
             .is_some_and(|value| find(&value.units, &folder).is_some()))
     }
 
-    fn add(&self, copy: &Path) -> Result<(), String> {
-        let folder = entry(copy)?;
+    fn add(&self, copy: &Path) -> Result<Option<String>, String> {
+        let folder = folder(copy)?;
         let value = self.0.read()?.unwrap_or(Stored {
             expand: true,
             units: Vec::new(),
         });
-        if let Some(units) = with_entry(&value.units, &folder) {
-            self.0.write(&Stored { units, ..value })?;
-            self.0.broadcast();
-        }
-        Ok(())
+        let Some(with) = with_entry(&value.units, &units(folder)) else {
+            return Ok(None);
+        };
+        self.0.write(&Stored {
+            units: with,
+            ..value
+        })?;
+        self.0.broadcast();
+        Ok(Some(folder.to_owned()))
     }
 
-    fn remove(&self, copy: &Path) -> Result<(), String> {
-        let folder = entry(copy)?;
+    fn remove(&self, _copy: &Path, entry: Option<&str>) -> Result<(), String> {
+        let Some(entry) = entry else {
+            return Ok(());
+        };
         let Some(value) = self.0.read()? else {
             return Ok(());
         };
-        if let Some(units) = without_entry(&value.units, &folder) {
-            self.0.write(&Stored { units, ..value })?;
+        if let Some(without) = without_entry(&value.units, &units(entry)) {
+            self.0.write(&Stored {
+                units: without,
+                ..value
+            })?;
             self.0.broadcast();
         }
         Ok(())
@@ -338,10 +357,6 @@ pub(super) mod tests {
         }
     }
 
-    fn units(text: &str) -> Vec<u16> {
-        text.encode_utf16().collect()
-    }
-
     const OURS: &str = r"C:\Users\A B\AppData\Local\Tauminus\bin";
 
     fn copy() -> PathBuf {
@@ -368,13 +383,21 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn only_entries_that_name_our_folder_are_ours() {
+    fn another_spelling_of_the_folder_is_found_and_never_removed() {
         let shout = OURS.to_uppercase();
-        let value = format!(r"x;{shout}\;{OURS}-other;{OURS}\sub;y");
-        assert_eq!(with_entry(&units(&value), &units(OURS)), None);
+        let theirs = format!(r"x;{shout}\;{OURS}-other;{OURS}\sub");
+        assert_eq!(with_entry(&units(&theirs), &units(OURS)), None);
+        assert_eq!(without_entry(&units(&theirs), &units(OURS)), None);
+        let value = format!("{theirs};{OURS};y");
         assert_eq!(
             without_entry(&units(&value), &units(OURS)),
-            Some(units(&format!(r"x;{OURS}-other;{OURS}\sub;y")))
+            Some(units(&format!("{theirs};y")))
+        );
+        // Of two written alike, the later one is the one that was appended.
+        let twice = format!("{OURS};x;{OURS}");
+        assert_eq!(
+            without_entry(&units(&twice), &units(OURS)),
+            Some(units(&format!("{OURS};x")))
         );
         for alone in [format!("{OURS};"), OURS.to_owned()] {
             assert_eq!(
@@ -383,8 +406,6 @@ pub(super) mod tests {
                 "{alone}"
             );
         }
-        let others = format!("x;{OURS}-other");
-        assert_eq!(without_entry(&units(&others), &units(OURS)), None);
         // Units that are no character stay as they are.
         let odd = [0xD800, SEPARATOR, 0x61];
         let added = with_entry(&odd, &units(OURS)).unwrap();
@@ -433,8 +454,8 @@ pub(super) mod tests {
             *memory.value.lock().unwrap() = Some(before.clone());
             let path = UserPath(Arc::clone(&memory));
             assert_eq!(path.finds(&copy()), Ok(false));
-            path.add(&copy()).unwrap();
-            path.add(&copy()).unwrap();
+            assert_eq!(path.add(&copy()).unwrap().as_deref(), Some(OURS));
+            assert_eq!(path.add(&copy()), Ok(None));
             assert_eq!(path.finds(&copy()), Ok(true));
             assert_eq!(
                 memory.value.lock().unwrap().clone(),
@@ -443,8 +464,9 @@ pub(super) mod tests {
                     units: units(&format!(r"%A%\x;C:\y;{OURS}"))
                 })
             );
-            path.remove(&copy()).unwrap();
-            path.remove(&copy()).unwrap();
+            path.remove(&copy(), None).unwrap();
+            path.remove(&copy(), Some(OURS)).unwrap();
+            path.remove(&copy(), Some(OURS)).unwrap();
             assert_eq!(memory.value.lock().unwrap().clone(), Some(before));
             assert_eq!(*memory.writes.lock().unwrap(), 2);
             assert_eq!(*memory.told.lock().unwrap(), 2);
@@ -455,7 +477,7 @@ pub(super) mod tests {
     fn a_missing_value_is_made_and_an_unreadable_one_is_never_written() {
         let memory = Arc::new(Memory::default());
         let path = UserPath(Arc::clone(&memory));
-        path.remove(&copy()).unwrap();
+        path.remove(&copy(), Some(OURS)).unwrap();
         assert_eq!(*memory.writes.lock().unwrap(), 0);
         path.add(&copy()).unwrap();
         assert_eq!(
@@ -468,7 +490,7 @@ pub(super) mod tests {
         *memory.unreadable.lock().unwrap() = true;
         assert!(path.finds(&copy()).is_err());
         assert!(path.add(&copy()).is_err());
-        assert!(path.remove(&copy()).is_err());
+        assert!(path.remove(&copy(), Some(OURS)).is_err());
         assert_eq!(*memory.writes.lock().unwrap(), 1);
         assert!(path.add(Path::new("a;b/tauminus")).is_err());
     }

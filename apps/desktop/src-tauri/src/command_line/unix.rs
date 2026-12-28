@@ -43,14 +43,14 @@ impl UserShells for LocalBin {
         Ok(self.is_ours(copy))
     }
 
-    fn add(&self, copy: &Path) -> Result<(), String> {
+    fn add(&self, copy: &Path) -> Result<Option<String>, String> {
         fs::create_dir_all(&self.folder).map_err(|error| self.failed(&error))?;
         // Making a link never replaces what is there.
         match std::os::unix::fs::symlink(copy, self.link()) {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(None),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 if self.is_ours(copy) {
-                    Ok(())
+                    Ok(None)
                 } else {
                     Err(format!(
                         "{} is already there and is not Tauminus's. Move it and try again.",
@@ -62,7 +62,8 @@ impl UserShells for LocalBin {
         }
     }
 
-    fn remove(&self, copy: &Path) -> Result<(), String> {
+    // The link says itself whether it is ours, so nothing is recorded.
+    fn remove(&self, copy: &Path, _entry: Option<&str>) -> Result<(), String> {
         if !self.is_ours(copy) {
             return Ok(());
         }
@@ -99,12 +100,12 @@ mod tests {
         fs::write(&link, "someone else's").unwrap();
         assert_eq!(bin.finds(&copy), Ok(false));
         assert!(bin.add(&copy).unwrap_err().contains("not Tauminus's"));
-        bin.remove(&copy).unwrap();
+        bin.remove(&copy, None).unwrap();
         assert_eq!(fs::read_to_string(&link).unwrap(), "someone else's");
         fs::remove_file(&link).unwrap();
         symlink("/usr/bin/true", &link).unwrap();
         assert!(bin.add(&copy).is_err());
-        bin.remove(&copy).unwrap();
+        bin.remove(&copy, None).unwrap();
         assert_eq!(fs::read_link(&link).unwrap(), Path::new("/usr/bin/true"));
     }
 
@@ -119,8 +120,8 @@ mod tests {
         assert_eq!(bin.finds(&copy), Ok(true));
         assert_eq!(fs::read_link(folder.join("tauminus")).unwrap(), copy);
         assert_eq!(bin.warning(), None);
-        bin.remove(&copy).unwrap();
-        bin.remove(&copy).unwrap();
+        bin.remove(&copy, None).unwrap();
+        bin.remove(&copy, None).unwrap();
         assert!(fs::symlink_metadata(folder.join("tauminus")).is_err());
         for path in [None, Some(OsString::from("/usr/bin:/bin"))] {
             let warning = LocalBin::new(home.path(), path).warning().unwrap();

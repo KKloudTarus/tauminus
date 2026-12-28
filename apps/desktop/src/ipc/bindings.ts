@@ -1779,7 +1779,10 @@ export type CommandError = {
 
 export type CommandLineView = {
 	installed: boolean,
-	/**  What may keep the shell from finding an installed command. */
+	/**
+	 *  What may keep the shell from finding an installed command, or what
+	 *  Remove left.
+	 */
 	warning: string | null,
 };
 

@@ -47,6 +47,12 @@ fn record_of(content: &[u8]) -> String {
     format!("{}\ntauminus command", digest_hex(content))
 }
 
+/// And the `Path` entry Install added for `command`.
+fn record_in_path(content: &[u8], command: &CommandLine) -> String {
+    let bin = command.copy.parent().unwrap().to_str().unwrap();
+    format!("{}\npath {bin}", record_of(content))
+}
+
 fn installed(view: &Result<CommandLineView, String>) -> bool {
     view.as_ref().unwrap().installed
 }
@@ -67,7 +73,7 @@ fn install_puts_a_copy_at_the_stable_path_and_remove_takes_it_away() {
     assert_eq!(fs::read_to_string(&command.copy).unwrap(), "build one");
     assert_eq!(
         fs::read_to_string(command.record()).unwrap(),
-        record_of(b"build one")
+        record_in_path(b"build one", &command)
     );
     let bin = folder.path().join("data").join("bin");
     let value = memory.value.lock().unwrap().clone().unwrap();
@@ -102,7 +108,7 @@ fn an_update_replaces_the_installed_copy_at_the_same_path() {
     assert_eq!(fs::read_to_string(&command.copy).unwrap(), "build two");
     assert_eq!(
         fs::read_to_string(command.record()).unwrap(),
-        record_of(b"build two")
+        record_in_path(b"build two", &command)
     );
     // An older copy of ours stays recognised across updates.
     *helper.lock().unwrap() = Some("build three");
@@ -182,7 +188,8 @@ fn a_copy_left_behind_after_remove_is_taken_over_by_the_next_install() {
     } = setup();
     assert!(installed(&command.install()));
     // Simulate a running copy surviving `remove`: Path goes, copy and record stay.
-    command.shells.remove(&command.copy).unwrap();
+    let bin = command.copy.parent().unwrap().to_str().unwrap();
+    command.shells.remove(&command.copy, Some(bin)).unwrap();
     assert!(!installed(&command.view()));
     assert!(command.is_ours());
 
@@ -194,7 +201,7 @@ fn a_copy_left_behind_after_remove_is_taken_over_by_the_next_install() {
     assert_eq!(fs::read_to_string(&command.copy).unwrap(), "build two");
     assert_eq!(
         fs::read_to_string(command.record()).unwrap(),
-        record_of(b"build two")
+        record_in_path(b"build two", &command)
     );
     let bin = folder.path().join("data").join("bin");
     let value = memory.value.lock().unwrap().clone().unwrap();
@@ -229,13 +236,8 @@ fn a_foreign_file_with_its_folder_in_path_survives_install_refresh_and_remove() 
 
     assert!(!installed(&command.remove()));
     assert_eq!(fs::read_to_string(&command.copy).unwrap(), "foreign");
-    assert_eq!(
-        memory.value.lock().unwrap().clone(),
-        Some(Stored {
-            expand: true,
-            units: Vec::new()
-        })
-    );
+    let bin = command.copy.parent().unwrap().to_str().unwrap();
+    assert_eq!(path_text(&memory), bin);
 }
 
 #[test]
@@ -256,14 +258,15 @@ fn a_failed_record_write_or_path_update_leaves_state_as_it_was() {
 
     fs::remove_dir(command.record()).unwrap();
     assert!(installed(&command.install()));
-    command.shells.remove(&command.copy).unwrap();
+    let bin = command.copy.parent().unwrap().to_str().unwrap();
+    command.shells.remove(&command.copy, Some(bin)).unwrap();
     *helper.lock().unwrap() = Some("build two");
     *memory.unwritable.lock().unwrap() = true;
     assert!(command.install().is_err());
     assert_eq!(fs::read_to_string(&command.copy).unwrap(), "build one");
     assert_eq!(
         fs::read_to_string(command.record()).unwrap(),
-        record_of(b"build one")
+        record_in_path(b"build one", &command)
     );
 }
 
@@ -350,7 +353,7 @@ fn a_running_command_is_moved_aside_and_that_file_alone_goes_later() {
     );
     assert_eq!(
         fs::read_to_string(command.record()).unwrap(),
-        record_of(b"newer")
+        record_in_path(b"newer", &command)
     );
 }
 
@@ -396,6 +399,18 @@ fn a_bare_digest_of_an_earlier_build_counts_only_beside_its_copy() {
         fs::read_to_string(command.record()).unwrap(),
         digest_hex(b"build two")
     );
+}
+
+fn path_text(memory: &Memory) -> String {
+    let value = memory.value.lock().unwrap().clone().unwrap();
+    String::from_utf16(&value.units).unwrap()
+}
+
+fn set_path(memory: &Memory, text: &str) {
+    *memory.value.lock().unwrap() = Some(Stored {
+        expand: false,
+        units: text.encode_utf16().collect(),
+    });
 }
 
 #[test]
@@ -453,4 +468,46 @@ fn a_record_tauminus_did_not_write_is_refused_and_stays() {
         command.remove().unwrap();
         assert_eq!(kept().as_deref(), Some(theirs));
     }
+}
+
+#[test]
+fn remove_leaves_an_entry_install_did_not_add_and_says_so() {
+    let Setup {
+        folder: _folder,
+        command,
+        memory,
+        ..
+    } = setup();
+    let bin = command.copy.parent().unwrap().to_str().unwrap().to_owned();
+    let before = format!("A;{bin};B");
+    set_path(&memory, &before);
+    assert!(installed(&command.install()));
+    let view = command.remove().unwrap();
+    assert_eq!(path_text(&memory), before);
+    assert_eq!(*memory.writes.lock().unwrap(), 0);
+    assert!(!view.installed);
+    assert!(view.warning.unwrap().contains(&bin));
+}
+
+#[test]
+fn remove_takes_only_the_entry_install_added() {
+    let Setup {
+        folder: _folder,
+        command,
+        helper,
+        memory,
+    } = setup();
+    let bin = command.copy.parent().unwrap().to_str().unwrap().to_owned();
+    set_path(&memory, "A;B");
+    command.install().unwrap();
+    // Neither an update nor a second Install forgets which entry it was.
+    *helper.lock().unwrap() = Some("build two");
+    command.refresh().unwrap();
+    command.install().unwrap();
+    // The user names the folder too, spelled another way.
+    let theirs = format!(r"{}\", bin.to_uppercase());
+    set_path(&memory, &format!("{theirs};{}", path_text(&memory)));
+    let view = command.remove().unwrap();
+    assert_eq!(path_text(&memory), format!("{theirs};A;B"));
+    assert!(view.warning.is_some());
 }
