@@ -3117,8 +3117,10 @@ mod tests {
         let share =
             share_of(&unc(&std::env::temp_dir())).replacen(r"\\localhost\", r"\\127.0.0.1\", 1);
         let letters = std::sync::Mutex::new(Vec::new());
+        let before = std::sync::Mutex::new(Vec::new());
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _launches = one_launcher();
+            *before.lock().unwrap() = mapped();
             let free = free_letters();
             let (own, other) = (free[0].clone(), free[1].clone());
             map(&own, &share, false);
@@ -3137,6 +3139,9 @@ mod tests {
         assert!(failed.is_err());
         assert!(!after.contains(&(own, share.clone())), "{after:?}");
         assert!(after.contains(&(other, share)), "{after:?}");
+        // Nothing of the test's is left: the drives are as it found them.
+        let before = before.lock().unwrap().clone();
+        assert_eq!(settled(&before), before);
     }
 
     /// A letter mapped to a launch's share before the launch starts, by the
