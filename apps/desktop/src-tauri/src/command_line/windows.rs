@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The user's `Path` in the registry. Other entries and the value's type stay
-//! as they are, and a value that cannot be read in full is never written. A
-//! value Install made, and that holds nothing else, goes with Remove.
+//! as they are, and a value that cannot be read in full, or that another
+//! program changed since it was read, is never written. A value Install made,
+//! and that holds nothing else, goes with Remove.
 
 use std::path::Path;
 
@@ -135,6 +136,18 @@ fn units(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
 }
 
+impl<E: UserEnvironment> UserPath<E> {
+    /// Refuses when the value is no longer `read`: what another program
+    /// wrote meanwhile would be lost.
+    fn unchanged_since(&self, read: Option<&Stored>) -> Result<(), String> {
+        if self.0.read()?.as_ref() == read {
+            Ok(())
+        } else {
+            Err("The user Path changed while Tauminus was changing it. Try again.".to_owned())
+        }
+    }
+}
+
 impl<E: UserEnvironment> UserShells for UserPath<E> {
     fn finds(&self, copy: &Path) -> Result<bool, String> {
         let folder = units(folder(copy)?);
@@ -146,15 +159,16 @@ impl<E: UserEnvironment> UserShells for UserPath<E> {
 
     fn add(&self, copy: &Path) -> Result<Option<Added>, String> {
         let folder = folder(copy)?;
-        let value = self.0.read()?;
-        let made = value.is_none();
-        let value = value.unwrap_or(Stored {
+        let read = self.0.read()?;
+        let made = read.is_none();
+        let value = read.clone().unwrap_or(Stored {
             expand: true,
             units: Vec::new(),
         });
         let Some(with) = with_entry(&value.units, &units(folder)) else {
             return Ok(None);
         };
+        self.unchanged_since(read.as_ref())?;
         self.0.write(&Stored {
             units: with,
             ..value
@@ -174,6 +188,7 @@ impl<E: UserEnvironment> UserShells for UserPath<E> {
             return Ok(());
         };
         if let Some(without) = without_entry(&value.units, &units(entry)) {
+            self.unchanged_since(Some(&value))?;
             if made && without.is_empty() {
                 self.0.delete()?;
             } else {
@@ -357,6 +372,8 @@ pub(super) mod tests {
         pub(crate) unwritable: Mutex<bool>,
         pub(crate) writes: Mutex<u32>,
         pub(crate) told: Mutex<u32>,
+        /// Someone else's edit, made right after the next read.
+        pub(crate) edit: Mutex<Option<Stored>>,
     }
 
     impl UserEnvironment for Arc<Memory> {
@@ -364,7 +381,11 @@ pub(super) mod tests {
             if *self.unreadable.lock().unwrap() {
                 return Err("cannot read".into());
             }
-            Ok(self.value.lock().unwrap().clone())
+            let value = self.value.lock().unwrap().clone();
+            if let Some(edit) = self.edit.lock().unwrap().take() {
+                *self.value.lock().unwrap() = Some(edit);
+            }
+            Ok(value)
         }
 
         fn write(&self, value: &Stored) -> Result<(), String> {
@@ -505,6 +526,32 @@ pub(super) mod tests {
             assert_eq!(*memory.writes.lock().unwrap(), 2);
             assert_eq!(*memory.told.lock().unwrap(), 2);
         }
+    }
+
+    #[test]
+    fn an_edit_made_meanwhile_is_never_written_over() {
+        let memory = Arc::new(Memory::default());
+        let path = UserPath(Arc::clone(&memory));
+        let stored = |text: &str| Stored {
+            expand: true,
+            units: units(text),
+        };
+        *memory.value.lock().unwrap() = Some(stored("A"));
+        *memory.edit.lock().unwrap() = Some(stored("A;B"));
+        assert!(path.add(&copy()).unwrap_err().contains("changed"));
+        assert_eq!(memory.value.lock().unwrap().clone(), Some(stored("A;B")));
+        // And none made meanwhile.
+        *memory.value.lock().unwrap() = None;
+        *memory.edit.lock().unwrap() = Some(stored("C"));
+        assert!(path.add(&copy()).unwrap_err().contains("changed"));
+        let ours = format!("A;{OURS}");
+        *memory.value.lock().unwrap() = Some(stored(&ours));
+        *memory.edit.lock().unwrap() = Some(stored(&format!("{ours};C")));
+        let refused = path.remove(&copy(), Some(OURS), false).unwrap_err();
+        assert!(refused.contains("changed"), "{refused}");
+        let now = memory.value.lock().unwrap().clone();
+        assert_eq!(now, Some(stored(&format!("{ours};C"))));
+        assert_eq!(*memory.writes.lock().unwrap(), 0);
     }
 
     #[test]
