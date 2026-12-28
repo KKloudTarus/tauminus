@@ -3135,13 +3135,15 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_failing_test_removes_only_the_mapping_it_made() {
-        // A name for the share no launch maps a letter of: between the
-        // failure and the checks, the tests that launch take their turns,
-        // and a launch would use a letter of its share. The one launch
-        // through this name uses a letter mapped already, and in its turn
-        // only.
-        let share =
-            share_of(&unc(&std::env::temp_dir())).replacen(r"\\localhost\", r"\\127.0.0.1\", 1);
+        // A name for the share that only this test uses, its IPv6 loopback
+        // literal: between the failure and the checks, the tests that launch
+        // take their turns, and a launch through `127.0.0.1` would find the
+        // other letter mapped and borrow it.
+        let share = share_of(&unc(&std::env::temp_dir())).replacen(
+            r"\\localhost\",
+            r"\\0--1.ipv6-literal.net\",
+            1,
+        );
         let letters = std::sync::Mutex::new(Vec::new());
         let before = std::sync::Mutex::new(Vec::new());
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
