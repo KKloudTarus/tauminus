@@ -228,10 +228,35 @@ pub trait HolderDial: Send + Sync + 'static {
         Box::pin(std::future::ready(()))
     }
 
+    /// The session ends, and `preserve_recovery` is an automatic close that
+    /// must keep an unread warning.
+    fn closing(&self, preserve_recovery: bool) -> BoxFuture<'_, ()> {
+        if preserve_recovery {
+            Box::pin(std::future::ready(()))
+        } else {
+            self.ending()
+        }
+    }
+
     /// The user ended the session while its holder cannot be reached. True
     /// when this sees to it later, so nobody has to wait.
     fn end_later(&self) -> BoxFuture<'_, bool> {
         Box::pin(std::future::ready(false))
+    }
+
+    /// The same for a close that keeps any survivor warning.
+    fn end_later_for(&self, preserve_recovery: bool) -> BoxFuture<'_, bool> {
+        if preserve_recovery {
+            // No ordinary ending for a close that must keep a warning.
+            Box::pin(std::future::ready(true))
+        } else {
+            self.end_later()
+        }
+    }
+
+    /// A warning is retained: its saved row must not stay marked as ending.
+    fn keep_recovery(&self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
     }
 
     /// What runs in front of the program `pid`, where that can be read.
@@ -454,6 +479,9 @@ impl Ends {
         }
         let retain = (preserve || !self.ended()) && (unsure || orphan.is_some());
         if retain {
+            if preserve {
+                dial.keep_recovery().await;
+            }
             let message = if unsure {
                 "This session was lost. Its program may still run; its state could not be checked."
                     .to_owned()
@@ -1113,15 +1141,14 @@ impl Driver {
                 }
             }
             self.renewed();
-            // Output the session had already gives it nothing, and still
-            // takes room in what the holder may send.
+            // Output already given counts for nothing, but takes room in what a holder may send.
             if self.taken() != self.acked {
                 self.acknowledge();
             }
             let ended = self.ends.ended();
             if ended && !killed {
                 killed = true;
-                self.dial.ending().await;
+                self.dial.closing(self.ends.preserving_recovery()).await;
                 self.link.queue(&Frame::Kill);
                 overdue = Some(Instant::now() + ENDING);
             }
@@ -1132,8 +1159,7 @@ impl Driver {
             }
             let room = self.waiting.len() < WAITING;
             let typing = self.unwritten_cost < UNWRITTEN && self.link.unsent() < UNWRITTEN;
-            // While the session is painted, those who ask are served by that.
-            // An update ends with a new connection of its own.
+            // Painters are served by a picture; an update ends with a new connection.
             let whole = self.offset.is_some() && self.painting.is_none() && self.live_from == 0;
             let paint = whole && !self.asked && self.renewal.is_none() && !killed;
             let late = overdue.map(tokio::time::sleep_until);
@@ -1187,7 +1213,8 @@ impl Driver {
                 }
                 Turn::Overdue => {
                     // It stands still, or the link is dead without a word.
-                    if self.dial.end_later().await {
+                    let preserve = self.ends.preserving_recovery();
+                    if self.dial.end_later_for(preserve).await {
                         return Stop::Later;
                     }
                     overdue = Some(Instant::now() + ENDING);
@@ -1541,7 +1568,7 @@ async fn connect(
                 // The app may be gone before this is over.
                 Ok(()) = async { wish.wait_for(|ended| *ended).await.map(drop) }, if !noted => {
                     noted = true;
-                    dial.ending().await;
+                    dial.closing(ends.preserving_recovery()).await;
                 }
             }
         };
@@ -1556,7 +1583,7 @@ async fn connect(
             Ok(Err(error)) => debug!(%id, %error, "not connected yet"),
             Err(_) => debug!(%id, "no answer yet"),
         }
-        if ends.ended() && dial.end_later().await {
+        if ends.ended() && dial.end_later_for(ends.preserving_recovery()).await {
             return Err(Stop::Later);
         }
         if refusals == REFUSALS || Instant::now() + wait > until {
@@ -2009,6 +2036,94 @@ mod tests {
             "explicit close must also confirm a record transferred during the close"
         );
         assert_eq!(sessions.list().len(), 0);
+    }
+
+    struct Watching {
+        io: bool,
+        ending: std::sync::atomic::AtomicUsize,
+        end_later: std::sync::atomic::AtomicUsize,
+    }
+
+    impl HolderDial for Watching {
+        fn dial(&self) -> BoxFuture<'_, Result<Dialled, DialError>> {
+            if self.io {
+                Box::pin(std::future::ready(Err(DialError::Io(io::Error::other(
+                    "the host is down",
+                )))))
+            } else {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        fn patience(&self) -> Duration {
+            Duration::ZERO
+        }
+
+        fn nonce(&self) -> Result<Nonce, DialError> {
+            Err(DialError::Gone)
+        }
+
+        fn ending(&self) -> BoxFuture<'_, ()> {
+            self.ending
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(std::future::ready(()))
+        }
+
+        fn end_later(&self) -> BoxFuture<'_, bool> {
+            self.end_later
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(std::future::ready(false))
+        }
+    }
+
+    fn watching_session() -> HeldSession {
+        HeldSession {
+            id: HeldId::from_bytes([9; 16]),
+            secret: Secret::from_bytes([0; 32]),
+            size: None,
+            client: [0; 16],
+            profile: None,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_automatic_close_while_connecting_does_not_mark_the_session_ending() {
+        let record = Arc::new(Watching {
+            io: false,
+            ending: std::sync::atomic::AtomicUsize::new(0),
+            end_later: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let dial: Arc<dyn HolderDial> = record.clone();
+        let (stream, mut ends) = ends(&dial);
+        stream.terminator.close(true);
+        let session = watching_session();
+        let ask = session.ask(None, None, false);
+        let _ = timeout(
+            Duration::from_millis(50),
+            connect(&*dial, &session, ask, &mut ends),
+        )
+        .await;
+        assert_eq!(record.ending.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_automatic_close_with_a_dial_error_does_not_request_an_ending() {
+        let record = Arc::new(Watching {
+            io: true,
+            ending: std::sync::atomic::AtomicUsize::new(0),
+            end_later: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let dial: Arc<dyn HolderDial> = record.clone();
+        let (stream, mut ends) = ends(&dial);
+        stream.terminator.close(true);
+        let session = watching_session();
+        let ask = session.ask(None, None, false);
+        let _ = connect(&*dial, &session, ask, &mut ends).await;
+        assert_eq!(record.ending.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            record.end_later.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
     }
 
     impl HolderDial for Nowhere {

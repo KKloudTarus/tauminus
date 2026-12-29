@@ -183,7 +183,11 @@ impl HostHolders {
         self.succeeds(&format!("hold-forget {id}")).await?;
         let list = self.listed().await?;
         let present = list.place.as_ref().is_some_and(|(_, missing)| !missing);
-        if present && list.covers(socket) && list.covers_folder(folder) && list.find(id).is_none() {
+        if present
+            && list.covers_with(socket, folder)
+            && list.covers_folder(folder)
+            && list.find(id).is_none()
+        {
             return Ok(());
         }
         Err("the warning of this session is still kept on its host".into())
@@ -314,8 +318,8 @@ impl HostDial {
         // Nobody listens there, or the server does not connect to sockets.
         // Only the helper can tell.
         let list = self.holders.listed().await.map_err(down)?;
-        let elsewhere =
-            !list.covers(known.as_deref()) || !list.covers_folder(self.folder().as_deref());
+        let elsewhere = !list.covers_with(known.as_deref(), self.folder().as_deref())
+            || !list.covers_folder(self.folder().as_deref());
         let folder = list
             .place
             .as_ref()
@@ -422,7 +426,7 @@ impl HolderDial for HostDial {
     fn orphan(&self) -> BoxFuture<'_, Result<Option<u32>, String>> {
         Box::pin(async move {
             let there = self.holders.listed().await?;
-            let whole = there.covers(self.known().as_deref())
+            let whole = there.covers_with(self.known().as_deref(), self.folder().as_deref())
                 && there.covers_folder(self.folder().as_deref());
             let place = there
                 .place
@@ -509,6 +513,15 @@ impl Listing {
         };
         let parent = socket.rsplit_once('/').map(|(parent, _)| parent);
         !missing && parent == Some(folder.trim_end_matches('/'))
+    }
+
+    /// A folder a list identified replaces the parent of `socket` as evidence.
+    fn covers_with(&self, socket: Option<&str>, folder: Option<&str>) -> bool {
+        if folder.is_some() {
+            self.covers_folder(folder)
+        } else {
+            self.covers(socket)
+        }
     }
 
     fn covers_folder(&self, expected: Option<&str>) -> bool {

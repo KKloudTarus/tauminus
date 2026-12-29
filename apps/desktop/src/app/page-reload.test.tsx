@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 import { TerminalView } from "@/features/terminal/TerminalView.tsx";
 import { resumeLostPane } from "@/app/agent-conversation.ts";
+import { Root } from "@/app/Root.tsx";
 
 import "@/app/styles.css";
 import { Workbench } from "@/app/workbench.ts";
@@ -1750,7 +1751,7 @@ describe("agent sleep during a survivor check", () => {
   const CONVERSATION = "00112233-4455-4677-8899-aabbccddeeff";
   const WARNING = "This session was lost. Its program still runs (process 4711).";
 
-  async function sleepingAgent(where: "local" | "host", survivor: boolean) {
+  async function sleepingAgent(where: "local" | "host", survivor: boolean, late = false) {
     fakeAgents.reset();
     const hostId = where === "host" ? "web" : null;
     const key = fakeAgents.openPlain({
@@ -1770,8 +1771,11 @@ describe("agent sleep during a survivor check", () => {
     });
     const store = fakeWorkspace();
     const settings = fakeSettings();
+    const hosts = fakeHosts();
+    if (where === "host") await hosts.saveHost({ id: "web", label: "web", address: "web.example" });
     await settings.set("agents.sleepAfter", "15");
     const closes: ({ preserveRecovery?: boolean } | undefined)[] = [];
+    let lateLoss: (() => void) | undefined;
     let stops = 0;
     let cleanups = 0;
     const page = backend.page.bind(backend);
@@ -1788,6 +1792,9 @@ describe("agent sleep during a survivor check", () => {
         const close = session.close.bind(session);
         return {
           ...session,
+          shown: async () => {
+            if (one) one.shown += 1;
+          },
           close: async (options) => {
             if (!here) return;
             closes.push(options);
@@ -1798,8 +1805,12 @@ describe("agent sleep during a survivor check", () => {
                 one.screen = WARNING;
                 one.view = { ...one.view, end: { exitCode: null, lost: true } };
                 const events = one.viewer!;
-                events.onScreenSnapshot?.(SIZE, WARNING, [], one.at);
-                events.onExit(null, true, one.at, WARNING);
+                const lose = () => {
+                  events.onScreenSnapshot?.(SIZE, WARNING, [], one.at);
+                  events.onExit(null, true, one.at, WARNING);
+                };
+                if (late) lateLoss = lose;
+                else lose();
               } else {
                 backend.sessions.delete(session.id);
               }
@@ -1833,19 +1844,24 @@ describe("agent sleep during a survivor check", () => {
     const app = await load(backend, store, true, {
       settings,
       agentSessions: fakeAgents,
+      hosts,
     });
     await app.settings.load();
     const terminal = terminals(app)[0]!;
     await vi.waitFor(() => expect(terminal.getStatus().kind).toBe("running"));
+    const tab = app.workspace.activeTab?.id ?? app.workspace.getSnapshot().tabs[0]!.id;
     return {
       app,
       agent,
       backend,
       store,
       settings,
+      hosts,
       terminal,
+      tab,
       key,
       closes,
+      emitLateLoss: () => lateLoss?.(),
       stops: () => stops,
       cleanups: () => cleanups,
     };
@@ -1882,6 +1898,69 @@ describe("agent sleep during a survivor check", () => {
       await vi.waitFor(() => expect(again!.unreadRecovery).toBe(true));
       expect(again!.getRecoveryWarning()).toBe(WARNING);
       expect(run.agent.shown).toBe(0);
+    },
+  );
+
+  it.each(["local", "host"] as const)(
+    "opening a slept %s agent that ended in a loss shows the warning without resuming",
+    async (where) => {
+      const run = await sleepingAgent(where, true);
+      fakeAgents.report(run.key, { source: "hook", activity: "idle", result: "completed" });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      try {
+        run.app.workspace.deactivate();
+        await vi.advanceTimersByTimeAsync(16 * 60_000);
+      } finally {
+        vi.useRealTimers();
+      }
+      await vi.waitFor(() => expect(run.closes.length).toBe(1));
+      await vi.waitFor(() => expect(run.terminal.unreadRecovery).toBe(true));
+      expect(run.terminal.sleeping).toBe(false);
+      const starts = fakeAgents.starts.length;
+      const view = await render(<Root shell={run.app} />);
+      run.app.workspace.activateTab(run.tab);
+      await vi.waitFor(() => expect(run.agent.shown).toBe(1), { timeout: 3000 });
+      await vi.waitFor(() => expect(run.terminal.unreadRecovery).toBe(false));
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(terminals(run.app)).toEqual([run.terminal]);
+      expect(run.terminal.getStatus()).toMatchObject({ kind: "exited", lost: true });
+      expect(fakeAgents.starts.length).toBe(starts);
+      const tab = run.app.workspace.getSnapshot().tabs.find((one) => one.id === run.tab)!;
+      resumeLostPane(run.app, paneIds(tab.root)[0]!);
+      await vi.waitFor(() => expect(terminals(run.app)[0]).not.toBe(run.terminal));
+      await view.unmount();
+    },
+  );
+
+  it.each(
+    (["local", "host"] as const).flatMap((where) =>
+      ([false, true] as const).map((late) => ({ where, late })),
+    ),
+  )(
+    "keeps the slept $where session for a loss late=$late and closes its record explicitly",
+    async ({ where, late }) => {
+      const run = await sleepingAgent(where, true, late);
+      fakeAgents.report(run.key, { source: "hook", activity: "idle", result: "completed" });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      try {
+        run.app.workspace.deactivate();
+        await vi.advanceTimersByTimeAsync(16 * 60_000);
+      } finally {
+        vi.useRealTimers();
+      }
+      await vi.waitFor(() => expect(run.closes.length).toBe(1));
+      await settle();
+      if (late) run.emitLateLoss();
+      await vi.waitFor(() => expect(run.terminal.unreadRecovery).toBe(true));
+      expect(run.terminal.keptSession).toBe(run.agent.view.id);
+      const view = await render(<Root shell={run.app} />);
+      run.app.workspace.activateTab(run.tab);
+      await vi.waitFor(() => expect(run.agent.shown).toBe(1), { timeout: 3000 });
+      await vi.waitFor(() => expect(run.terminal.unreadRecovery).toBe(false));
+      await view.unmount();
+      run.app.workspace.closeTab(run.tab);
+      await run.terminal.closed;
+      expect(run.backend.sessions.has(run.agent.view.id)).toBe(false);
     },
   );
 

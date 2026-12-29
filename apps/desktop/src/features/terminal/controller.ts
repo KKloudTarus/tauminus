@@ -1544,6 +1544,7 @@ export class TerminalController {
     if (
       this.#disposed ||
       this.#sleeping ||
+      this.#recoveryPending ||
       spec.kind !== "plain-agent" ||
       spec.conversation === undefined ||
       session === undefined ||
@@ -1565,6 +1566,7 @@ export class TerminalController {
     if (this.#disposed) return false;
     // The exit report may arrive later than the close, or not at all.
     if (this.#session === session) {
+      this.#ended ??= session;
       this.#session = undefined;
       this.#setStatus({ kind: "exited", code: null });
     }
@@ -4840,11 +4842,13 @@ export class TerminalController {
         onExit: (code, lost, outputBytes, recovery) => {
           if (ended || !current()) return;
           ended = true;
+          if (lost || recovery) this.#sleeping = false;
           if (recovery) {
             if (!this.#recoveryConfirmed) this.#recoveryPending = true;
             this.#recoveryNotice = recovery;
           }
-          this.#ended = this.#session;
+          this.#ended = this.#session ?? this.#ended;
+          if (this.#recoveryConfirmed && this.#ended) this.#shownEnd = this.#ended;
           this.#session = undefined;
           this.#foreground?.reset();
           this.#clipboardSkipped = undefined;
@@ -4949,6 +4953,7 @@ export class TerminalController {
           this.#coalescedClipboard = 0;
           // The exit callback already handled this session.
           this.#ended = opened;
+          if (this.#recoveryConfirmed) this.#shownEnd = opened;
           this.#confirmShown();
           this.#specChanged?.();
           this.#settleOpened?.(undefined);
@@ -5520,6 +5525,8 @@ export class TerminalController {
     this.#status = status;
     // A session that opens again, as Start new agent does, is awake.
     if (status.kind === "starting" || status.kind === "running") this.#sleeping = false;
+    // A sleep that ended in a loss is not a sleep: its warning stays.
+    if (status.kind === "exited" && status.lost === true) this.#sleeping = false;
     if (status.kind !== "running") {
       this.#accepting = undefined;
       this.#clearGhost();

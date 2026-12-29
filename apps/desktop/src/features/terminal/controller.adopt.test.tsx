@@ -2534,3 +2534,65 @@ describe("a terminal that shows a session already running", () => {
       expect([size.cols, size.rows].every(Number.isFinite)).toBe(true);
   });
 });
+
+function confirmedWarning(detail: boolean) {
+  const text = "older output\r\n".repeat(80) + RECOVERY_WARNING;
+  const sessions = new LiveSession(text, {}, 0);
+  const begin = sessions.begin;
+  sessions.begin = (events) => {
+    begin({
+      ...events,
+      onAttached: (state) =>
+        events.onAttached?.({ ...state, recovery: false, end: { exitCode: null, lost: true } }),
+    });
+    if (detail) events.onExit(null, true, 0, RECOVERY_WARNING);
+    else events.onExit(null, true, 0);
+  };
+  if (!detail) {
+    const attach = sessions.attach.bind(sessions);
+    sessions.attach = async (...args) => {
+      const one = await attach(...args);
+      delete one.shown;
+      return one;
+    };
+  }
+  return sessions;
+}
+
+describe("a confirmed recovery warning attached again", () => {
+  it.each([false, true])(
+    "clears scrollback with detail=%s without treating the confirmed warning as unread",
+    async (detail) => {
+      const sessions = confirmedWarning(detail);
+      const controller = adopt(sessions, {
+        renderer: "dom",
+        spec: { kind: "local", project: "home" },
+      });
+      await render(<TerminalView controller={controller} className="h-[300px] w-[600px]" />);
+      await vi.waitFor(() => expect(controller.status.kind).toBe("exited"));
+      await toldAgain();
+      expect(controller.unreadRecovery).toBe(false);
+      expect(controller.terminal.buffer.active.baseY).toBeGreaterThan(0);
+      controller.clearScrollback();
+      expect(controller.terminal.buffer.active.baseY).toBe(0);
+    },
+  );
+
+  it.each([false, true])(
+    "closes the old session once on Start new shell with detail=%s",
+    async (detail) => {
+      const sessions = confirmedWarning(detail);
+      const controller = adopt(sessions, {
+        renderer: "dom",
+        spec: { kind: "local", project: "home" },
+      });
+      await render(<TerminalView controller={controller} className="h-[300px] w-[600px]" />);
+      await vi.waitFor(() => expect(controller.status.kind).toBe("exited"));
+      await toldAgain();
+      controller.startNewShell();
+      await vi.waitFor(() => expect(sessions.opened).toHaveLength(1));
+      await toldAgain();
+      expect(sessions.session.close).toHaveBeenCalledTimes(1);
+    },
+  );
+});

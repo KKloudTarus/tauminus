@@ -134,6 +134,7 @@ mod tests {
             helper: Some("0.0.6".into()),
             note: tauminus_app::ports::HeldNote::default(),
             ending: false,
+            automatic: false,
         }
     }
 
