@@ -223,6 +223,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
   #nextId = 1;
   #disposed = false;
   #choices = 0;
+  #terminalChoiceListeners = new Set<(projectId: string) => void>();
 
   /**
    * `create` makes a pane's terminal, for the running `session` if one is
@@ -248,6 +249,17 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
   /** Counts a pick, also of what is shown already, or an input. */
   noteChoice(): void {
     this.#choices += 1;
+  }
+
+  /** Calls `listener` after an explicit choice of a terminal or agent project succeeds. */
+  onTerminalChoice(listener: (projectId: string) => void): () => void {
+    this.#terminalChoiceListeners.add(listener);
+    return () => this.#terminalChoiceListeners.delete(listener);
+  }
+
+  #terminalChosen(tab: Tab): void {
+    if (tab.kind !== "terminal" && tab.kind !== "agent") return;
+    for (const listener of this.#terminalChoiceListeners) listener(tab.project);
   }
 
   /** The strip `tab` shows in. O(1) plus the group function's cost. */
@@ -530,9 +542,11 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
 
   /** `chosen` is false where the app, not the person, puts a tab back in front. */
   activateTab(tabId: string, { chosen = true }: { chosen?: boolean } = {}): void {
-    if (this.#byId.has(tabId)) {
+    const tab = this.#byId.get(tabId);
+    if (tab) {
       if (chosen) this.noteChoice();
       this.#update({ ...this.#snapshot, activeTabId: tabId });
+      if (chosen) this.#terminalChosen(tab);
     }
   }
 
@@ -702,6 +716,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
         activeTabId: tab.id,
       });
     }
+    if (chosen) this.#terminalChosen(tab);
     if (focusTerminal) this.terminal(paneId)?.focus();
   }
 

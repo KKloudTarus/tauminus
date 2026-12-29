@@ -150,15 +150,13 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
   const [phoneTab, setPhoneTab] = useState<PhoneTab>("Terminal");
   const showWorkspace = useCallback(
     (mayFocus?: () => boolean) => {
-      const shown = shell.tabs.selectedProject();
-      if (shown && editor) editor.cancelTabOpen(shown.id);
       shell.tabs.closeTabLauncher(false);
       setPhoneTab("Terminal");
       shell.windowLayout.setNavSheet(false);
       shell.savedWorkspaces.closeStart(false);
       shell.focusActivePane(mayFocus);
     },
-    [shell, editor],
+    [shell],
   );
   const phone = useSyncExternalStore(watchPhoneLayout, phoneLayout);
   useLayoutEffect(() => {
@@ -346,10 +344,11 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
       },
     };
   };
-  const projectId = project?.id;
   useLayoutEffect(() => {
-    if (projectId && behind) editor?.cancelTabOpen(projectId);
-  }, [projectId, editor, behind]);
+    if (!editor) return undefined;
+    return workspace.onTerminalChoice((projectId) => editor.cancelTabOpen(projectId));
+  }, [workspace, editor]);
+  const projectId = project?.id;
   useLayoutEffect(() => {
     if (projectId && editor) return () => editor.cancelTabOpen(projectId);
     return undefined;

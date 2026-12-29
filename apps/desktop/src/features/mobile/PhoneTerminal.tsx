@@ -180,12 +180,10 @@ export function PhoneTerminalHeader({
   shell,
   git,
   onSearch,
-  onPick,
 }: {
   shell: Workbench;
   git?: GitClient | undefined;
   onSearch: () => void;
-  onPick?: () => void;
 }) {
   const { active, tabs, project, host, tabHost, state } = usePhoneTerminalPlace(shell);
   const { workspace } = shell;
@@ -202,7 +200,6 @@ export function PhoneTerminalHeader({
   const title = active ? names.get(active.id) || "Terminal" : "Terminal";
   const Icon = icons[active?.kind ?? "terminal"];
   const choose = (tab: Tab, pane?: string) => {
-    onPick?.();
     // Closing the sheet restores its opener. Focus the chosen pane after that cleanup.
     flushSync(() => {
       workspace.activateTab(tab.id);

@@ -129,9 +129,10 @@ export class TabController {
   /**
    * Selects a project from the host tree: shows the tab it showed last, else
    * its first tab, else marks it picked. A project's tabs are the ones the
-   * tree lists under it. O(P) for P panes.
+   * tree lists under it. `chosen` is false for a return that is part of another
+   * choice. O(P) for P panes.
    */
-  selectProject(project: ProjectView): void {
+  selectProject(project: ProjectView, { chosen = true }: { chosen?: boolean } = {}): void {
     const { tabs } = this.#app.workspace.getSnapshot();
     const mine = tabs.filter((t) => {
       const place = this.tabPlace(t);
@@ -140,7 +141,7 @@ export class TabController {
     const last = this.#lastTab.get(placeKey(project.host, project.id));
     const tab = mine.find((t) => t.id === last) ?? mine[0];
     if (tab) {
-      this.showTab(tab.id);
+      this.showTab(tab.id, undefined, { chosen });
       return;
     }
     this.#app.savedWorkspaces.supersede();
@@ -155,11 +156,16 @@ export class TabController {
   /**
    * Shows a tab the user chose and focuses its pane. A picked project gives
    * way, also when the tab was active already and the workspace sees no
-   * change. `mayFocus` false leaves the keyboard where it is.
+   * change. `mayFocus` false leaves the keyboard where it is. `chosen` is false
+   * where another choice brought the person here.
    */
-  showTab(tabId: string, mayFocus?: () => boolean): void {
+  showTab(
+    tabId: string,
+    mayFocus?: () => boolean,
+    { chosen = true }: { chosen?: boolean } = {},
+  ): void {
     this.#app.savedWorkspaces.supersede();
-    this.#app.workspace.activateTab(tabId);
+    this.#app.workspace.activateTab(tabId, { chosen });
     if (this.#app.workspace.activeTab?.id !== tabId) return;
     if (this.#state.pickedProject !== undefined) {
       this.#app.setState({ ...this.#state, pickedProject: undefined });

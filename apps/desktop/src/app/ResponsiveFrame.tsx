@@ -253,17 +253,7 @@ function PhoneWorkspace({
               onBack={() => composer.compose(false)}
             />
           ) : screen === "Terminal" ? (
-            <PhoneTerminalHeader
-              shell={shell}
-              git={git}
-              onSearch={frame.onSearch}
-              {...(editor && {
-                onPick: () => {
-                  const id = project?.id ?? shell.tabs.selectedProject()?.id;
-                  if (id) editor.cancelTabOpen(id);
-                },
-              })}
-            />
+            <PhoneTerminalHeader shell={shell} git={git} onSearch={frame.onSearch} />
           ) : (
             <PhoneScreenHeader
               screen={screen}
