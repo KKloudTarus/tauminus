@@ -745,7 +745,7 @@ impl SocketDial {
             .await
             .map_err(io::Error::other)?;
         let (stream, process) = connected.map_err(|error| self.failed(error))?;
-        let stream = windows::bridge(stream, &tokio::runtime::Handle::current())?;
+        let stream = windows::bridge(stream)?;
         Ok(Dialled {
             stream: Box::new(stream),
             process,
