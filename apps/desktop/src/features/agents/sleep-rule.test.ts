@@ -21,6 +21,7 @@ const asleep: SleepCandidate = {
 
 describe("sleepRefusal (spec 10-R10)", () => {
   it("sleeps a hidden finished agent after the interval, and a cancelled one", () => {
+    // The rule reads no seen mark: a Completed turn sleeps, seen or not.
     expect(sleepRefusal(asleep, AFTER)).toBeUndefined();
     const cancelled: SleepCandidate = {
       ...asleep,
@@ -68,6 +69,16 @@ describe("sleepRefusal (spec 10-R10)", () => {
     [
       "an idle agent with no result",
       { row: { activity: "idle", result: null, stale: false } },
+      "notFinished",
+    ],
+    [
+      "an idle agent whose turn ended Unconfirmed",
+      { row: { activity: "idle", result: "unconfirmed", stale: false } },
+      "notFinished",
+    ],
+    [
+      "an idle agent that was stopped",
+      { row: { activity: "idle", result: "interrupted", stale: false } },
       "notFinished",
     ],
     [

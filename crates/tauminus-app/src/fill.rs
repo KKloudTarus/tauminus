@@ -138,8 +138,12 @@ impl Fill {
     }
 
     /// The prompt session `id`'s output ends on, if it asks for `saved`'s
-    /// login, and how much output came in all.
+    /// login, and how much output came in all. None while a holder's picture
+    /// is on its way or painted: the line the screen shows is not known yet.
     fn prompt(&self, id: SessionId, saved: &SavedHost) -> Result<u64, FillError> {
+        if self.sessions.picture_pending(id)? {
+            return Err(FillError::NoPrompt);
+        }
         let (tail, received) = self.sessions.tail(id)?;
         let asks = password_prompt(&tail).is_some_and(|prompt: PasswordPrompt| {
             prompt.asks_for(saved.login.user.as_str(), saved.login.host.as_str())

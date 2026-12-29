@@ -241,7 +241,10 @@ fn read_loop(
         let _ = events.blocking_send(TerminalEvent::Output(rest));
     }
     // A serial line has no exit status.
-    let _ = events.blocking_send(TerminalEvent::Exited { code: None });
+    let _ = events.blocking_send(TerminalEvent::Exited {
+        code: None,
+        signal: None,
+    });
 }
 
 /// What the writer needs of a port, so a test can hold the line.

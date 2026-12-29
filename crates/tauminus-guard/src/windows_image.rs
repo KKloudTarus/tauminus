@@ -24,7 +24,7 @@ use windows_sys::Win32::System::WindowsProgramming::{
 #[derive(Debug)]
 pub struct PinnedImage {
     path: PathBuf,
-    _file: File,
+    file: File,
     _parents: Vec<File>,
 }
 
@@ -102,27 +102,11 @@ impl PinnedImage {
     /// # Errors
     /// Returns an error for an inaccessible, mutable, oversized or unexpected image.
     pub fn verify(path: &Path, digest: &str, limit: u64) -> io::Result<Self> {
-        if !local_disk(path) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let parents = pin_directories(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)?;
-        let meta = file.metadata()?;
-        if !meta.is_file()
-            || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            || meta.len() == 0
-            || meta.len() > limit
-        {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
+        let mut image = Self::open(path, limit)?;
         let mut hash = Sha256::new();
         let mut chunk = vec![0_u8; 64 * 1024];
         loop {
-            let n = file.read(&mut chunk)?;
+            let n = image.read(&mut chunk)?;
             if n == 0 {
                 break;
             }
@@ -135,15 +119,45 @@ impl PinnedImage {
         if !actual.eq_ignore_ascii_case(digest) {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        Ok(image)
+    }
+
+    /// Opens and pins as [`Self::verify`] does, without looking at what is in
+    /// the file: the caller checks that by reading it.
+    pub(crate) fn open(path: &Path, limit: u64) -> io::Result<Self> {
+        if !local_disk(path) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let parents = pin_directories(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file()
+            || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || meta.len() == 0
+            || meta.len() > limit
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         Ok(Self {
             path: path.to_owned(),
-            _file: file,
+            file,
             _parents: parents,
         })
     }
     /// The exact, still-pinned path passed to `CreateProcess`.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+/// Reads the pinned file through the handle that holds it.
+impl Read for PinnedImage {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.file.read(buffer)
     }
 }
 

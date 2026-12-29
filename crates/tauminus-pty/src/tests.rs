@@ -83,14 +83,17 @@ fn queued_exit_follows_the_complete_final_read() {
         panic!("missing second output");
     };
     received.extend(bytes);
-    tx.try_send(TerminalEvent::Exited { code: Some(0) })
-        .unwrap();
+    tx.try_send(TerminalEvent::Exited {
+        code: Some(0),
+        signal: None,
+    })
+    .unwrap();
     go.send(()).unwrap();
     loop {
         let event = rx.try_recv().unwrap();
         match event {
             TerminalEvent::Output(chunk) => received.extend(chunk),
-            TerminalEvent::Exited { code: Some(0) } => break,
+            TerminalEvent::Exited { code: Some(0), .. } => break,
             other => panic!("unexpected PTY event: {other:?}"),
         }
     }
@@ -120,7 +123,7 @@ async fn collect_until_exit(events: &mut mpsc::Receiver<TerminalEvent>) -> (Vec<
         loop {
             match events.recv().await {
                 Some(TerminalEvent::Output(chunk)) => output.extend(chunk),
-                Some(TerminalEvent::Exited { code }) => return code,
+                Some(TerminalEvent::Exited { code, .. }) => return code,
                 Some(TerminalEvent::Closed) => return None,
                 Some(TerminalEvent::Lost) => panic!("a local shell has no connection to lose"),
                 Some(
@@ -1345,7 +1348,7 @@ mod windows {
                         }
                         output.extend(chunk);
                     }
-                    Some(TerminalEvent::Exited { code }) => return code,
+                    Some(TerminalEvent::Exited { code, .. }) => return code,
                     Some(TerminalEvent::Closed) => return None,
                     Some(TerminalEvent::Lost) => panic!("a local shell has no connection to lose"),
                     Some(

@@ -86,9 +86,10 @@ export const commands = {
 	 *  session that ended. The view before gets nothing more. An id with no
 	 *  session fails as `not_found`, or as `unavailable` while it is not known
 	 *  which of its `kind` run, and never starts one. `kind` is `null` when the
-	 *  tab does not say it.
+	 *  tab does not say it. `project` is the project a local terminal was opened
+	 *  in, as for `session_open`.
 	 */
-	sessionAttach: (id: SessionHandle, kind: "local" | "ssh" | "telnet" | "serial" | "mosh" | null, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { answered: true } | { away: boolean } | { screenSnapshot: string, at: number, size: GridSize, utf8Prefix: number[], above: { rows: string, fresh: boolean, shell: ShellStateView | null } | null }>, onExit: Channel<SessionExit>) => typedError<AttachedSessionView, CommandError>(__TAURI_INVOKE("session_attach", { id, kind, onOutput, onExit })),
+	sessionAttach: (id: SessionHandle, kind: "local" | "ssh" | "telnet" | "serial" | "mosh" | null, onOutput: Channel<ArrayBuffer | GridSize | { screenGap: true } | { answered: true } | { away: boolean } | { screenSnapshot: string, at: number, size: GridSize, utf8Prefix: number[], above: { rows: string, fresh: boolean, shell: ShellStateView | null } | null }>, onExit: Channel<SessionExit>, project: string | null) => typedError<AttachedSessionView, CommandError>(__TAURI_INVOKE("session_attach", { id, kind, onOutput, onExit, project })),
 	/**
 	 *  The sessions there are, so a restored workspace can match its tabs to
 	 *  them and find those no tab knows. Fails when that is not known.
@@ -337,6 +338,11 @@ export const commands = {
 	 */
 	observedAgentsDetector: (session: SessionHandle) => __TAURI_INVOKE<{ detector: "observer" } | { detector: "legacy"; reason: UnsupportedReasonView } | { detector: "managed" } | null>("observed_agents_detector", { session }),
 	/**
+	 *  This device showed the result numbered `serial` of an observed run. A
+	 *  serial no longer on show, or a run that ended, changes nothing.
+	 */
+	observedAgentSeen: (observationId: string, serial: string) => typedError<null, CommandError>(__TAURI_INVOKE("observed_agent_seen", { observationId, serial })),
+	/**
 	 *  Sends the agent CLI's cancel key to the session: the user asked to stop
 	 *  the turn.
 	 */
@@ -373,13 +379,16 @@ export const commands = {
 	agentInputChanged: (session: SessionHandle, epoch: number) => __TAURI_INVOKE<void>("agent_input_changed", { session, epoch }),
 	/**  This device showed the session's result to the user. */
 	agentSeen: (key: AgentKeyView, device: "desktop" | "phone" | null, serial: string | null) => typedError<null, CommandError>(__TAURI_INVOKE("agent_seen", { key, device, serial })),
-	/**  The live agent pane currently selected on this device, if any. */
+	/**
+	 *  What this device has selected: the pane's agent by its key, or else the
+	 *  pane's session, where a run found in it would show.
+	 */
 	agentNoticePane: (key: {
 	/**  The saved host; `null` for this computer. */
 	hostId: string | null,
 	instance: string,
 	runtimeId: string,
-} | null) => typedError<null, CommandError>(__TAURI_INVOKE("agent_notice_pane", { key })),
+} | null, session: string | null) => typedError<null, CommandError>(__TAURI_INVOKE("agent_notice_pane", { key, session })),
 	/**  Read this session's mute state, optionally changing it on this device. */
 	agentNoticeMute: (key: AgentKeyView, muted: boolean | null) => typedError<boolean, CommandError>(__TAURI_INVOKE("agent_notice_mute", { key, muted })),
 	/**
@@ -1174,7 +1183,7 @@ export type AgentAnswersView = {
 	keys: ([string, string])[],
 };
 
-export type AgentAttentionView = "needsInput" | "failed" | "interrupted" | "completed";
+export type AgentAttentionView = "needsInput" | "failed" | "completed";
 
 /**  One agent CLI's row of the matrix. */
 export type AgentCapabilitiesView = {
@@ -1195,7 +1204,7 @@ export type AgentEvidenceView = {
 	observedMs: number | null,
 	text: string,
 	rule: string | null,
-	version: number | null,
+	version: string | null,
 };
 
 export type AgentExplanationView = {
@@ -1355,7 +1364,7 @@ export type AgentRowView_Deserialize = {
 	/**  When the host last confirmed the status, including a repeated report. */
 	confirmedMs: number | null,
 	attached: boolean,
-	/**  A Completed or Failed result this device has not shown. */
+	/**  A result, other than a cancel, this device has not shown. */
 	unseen: boolean,
 	/**  Present for a result the phone has not shown. */
 	phoneUnseen?: boolean | null,
@@ -1400,7 +1409,7 @@ export type AgentRowView_Serialize = {
 	/**  When the host last confirmed the status, including a repeated report. */
 	confirmedMs: number | null,
 	attached: boolean,
-	/**  A Completed or Failed result this device has not shown. */
+	/**  A result, other than a cancel, this device has not shown. */
 	unseen: boolean,
 	/**  Present for a result the phone has not shown. */
 	phoneUnseen?: boolean | null,
@@ -3103,6 +3112,8 @@ export type LifecycleEvent =
 { kind: "quitRequested" } | 
 /**  The user clicked the native notification for this agent session. */
 { kind: "agentNoticeOpened"; key: AgentKeyView } | 
+/**  The user clicked the native notification for a run found in a terminal. */
+{ kind: "observedNoticeOpened"; observationId: string; generation: number } | 
 /**  The main window was hidden into the tray. */
 { kind: "hiddenToTray" } | 
 /**  The main window was restored from the tray. */
@@ -3366,8 +3377,8 @@ export type ObservedAgentSnapshotView = {
 };
 
 /**
- *  One agent run found in an ordinary terminal pane. It supports focus and
- *  the explanation of its source only.
+ *  One agent run found in an ordinary terminal pane. It supports focus, the
+ *  seen mark and the explanation of its source only.
  */
 export type ObservedAgentView = {
 	/**  Opaque; stays the same while the same process runs in the pane. */
@@ -3382,8 +3393,14 @@ export type ObservedAgentView = {
 	inputKind: InputKindView | null,
 	/**  How the last turn ended; `null` is not known, never success. */
 	result: TurnResultView | null,
+	/**  The exact turn-end serial, encoded as decimal for JavaScript. */
+	resultSerial: string,
+	/**  A result, other than a cancel, this device has not shown. */
+	unseen: boolean,
 	/**  The source of the latest evidence for the activity. */
 	source: EvidenceSourceView | null,
+	/**  The screen rule behind the activity, when the screen gave it. */
+	rule: ObservedRuleView | null,
 	/**  Kept through a transient failure or a disconnect; it may have ended. */
 	stale: boolean,
 	/**  Counts this observation's upserts, from 1. */
@@ -3398,6 +3415,13 @@ export type ObservedAgentView = {
 export type ObservedBadgeView = {
 	sessionId: SessionHandle,
 	cliId: string,
+};
+
+/**  A screen rule by name, never any text of the screen. */
+export type ObservedRuleView = {
+	id: string,
+	/**  The version of its rule set. */
+	version: string,
 };
 
 /**  Whether a backend can observe runs; never part of a row. */

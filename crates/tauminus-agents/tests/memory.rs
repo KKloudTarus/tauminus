@@ -5,8 +5,7 @@
 //! scrollback. A counting allocator measures the peak heap the screen holds
 //! while it reads output that would grow a scrollback or a buffer.
 //!
-//! One test only: the counter is process-wide, and a second test running
-//! in parallel would add its own allocations.
+//! Run the ignored measurement separately. The counter is process-wide.
 
 #![allow(
     unsafe_code,
@@ -115,4 +114,101 @@ fn a_50_by_200_grid_stays_under_200_kib_and_keeps_no_scrollback() {
     assert_eq!(screen.row_text(0).split(' ').nth(1), Some("9951"));
     assert!(!screen.text().contains("line 9950 "));
     assert!(screen.title().len() <= 256);
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "measures the full observer path with a process-wide allocator"]
+#[expect(clippy::print_stderr, reason = "a measure to read")]
+async fn twenty_readers_from_terminal_output_to_published_rows() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use tauminus_agents::{AgentScreens, RuleBook};
+    use tauminus_app::observer::driver::Driver;
+    use tauminus_app::observer::fake::{FakeProbe, identity};
+    use tauminus_app::observer::feed::Feed;
+    use tauminus_app::observer::{ObservationHub, Observations, ObserverMode};
+    use tauminus_app::ports::{
+        Candidate, CliId, ForegroundProbe, ForegroundRead, ObserverCapability, ProbeRoot,
+        TerminalEvent, TerminalStream, Terminator,
+    };
+    use tauminus_app::{SessionConfig, SessionManager};
+    use tauminus_domain::agent_status::Activity;
+    use tauminus_domain::{HostRef, SessionMeta};
+    use tokio::sync::mpsc;
+    use tokio::time::sleep;
+
+    struct Shell(ProbeRoot);
+    impl Terminator for Shell {
+        fn terminate(&self) {}
+
+        fn probe_root(&self) -> Option<ProbeRoot> {
+            Some(self.0)
+        }
+    }
+
+    let before = LIVE.load(Ordering::Relaxed);
+    PEAK.store(before, Ordering::Relaxed);
+    let start = Instant::now();
+    let hub = Arc::new(ObservationHub::new(ObserverMode::Passive));
+    let probe = Arc::new(FakeProbe::new(ObserverCapability::Supported));
+    hub.register_backend(HostRef::Local, probe.capability());
+    let sessions = SessionManager::new(SessionConfig::default());
+    let (feed, queues) = Feed::new(Arc::clone(&hub));
+    sessions.set_observer_feed(Arc::new(feed));
+    let screens = AgentScreens::new(RuleBook::built_in(), tokio::runtime::Handle::current());
+    let driver = Driver::new(
+        Arc::clone(&hub),
+        Arc::clone(&probe) as Arc<dyn ForegroundProbe>,
+        queues,
+    )
+    .with_screens(Arc::new(screens));
+    tokio::spawn(driver.run());
+    let size = TerminalSize::new(200, 50).unwrap();
+    let mut panes = Vec::new();
+    for pid in 1..=20_u32 {
+        let root = ProbeRoot::new(u64::from(pid));
+        probe.set(root, ForegroundRead::NoForeground);
+        let slot = sessions.reserve().unwrap().with_size(size);
+        let (send, events) = mpsc::channel(64);
+        let (input, receive) = mpsc::channel(64);
+        let stream = TerminalStream {
+            input,
+            events,
+            terminator: Box::new(Shell(root)),
+        };
+        let id = sessions.attach_kept(slot, stream, SessionMeta::local(), None);
+        panes.push((pid, root, id, send, receive));
+    }
+    sleep(Duration::from_secs(3)).await;
+    for (pid, root, id, _, _) in &panes {
+        sessions.write(*id, b"\r".to_vec()).await.unwrap();
+        let agent = Candidate {
+            cli: CliId::new("gemini-cli").unwrap(),
+            process: identity(*pid),
+        };
+        probe.set(*root, ForegroundRead::Candidate(agent));
+    }
+    let work = "\x1b[?1049h⠋ Thinking (esc to cancel, 3s)";
+    let ask = "│ Allow execution of: ping?\r\n│ 1. Yes, allow once";
+    let mut redraw = Instant::now();
+    for (text, expected) in [(work, Activity::Working), (ask, Activity::NeedsInput)] {
+        redraw = Instant::now();
+        for (_, _, _, send, _) in &panes {
+            let bytes = format!("\x1b[2J\x1b[H{text}").into_bytes();
+            send.send(TerminalEvent::Output(bytes)).await.unwrap();
+        }
+        sleep(Duration::from_millis(1500)).await;
+        let rows = hub.snapshot().rows;
+        assert_eq!(rows.len(), 20);
+        for row in rows {
+            assert_eq!(row.status.activity, expected);
+        }
+    }
+    eprintln!(
+        "20 readers: total {} us, last redraw {} us, live heap {} B, peak heap {} B",
+        start.elapsed().as_micros(),
+        redraw.elapsed().as_micros(),
+        LIVE.load(Ordering::Relaxed).saturating_sub(before),
+        PEAK.load(Ordering::Relaxed) - before,
+    );
 }

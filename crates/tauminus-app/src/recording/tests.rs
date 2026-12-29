@@ -430,7 +430,10 @@ async fn the_end_of_a_session_ends_its_recording() {
         .await
         .unwrap();
     events
-        .send(TerminalEvent::Exited { code: Some(0) })
+        .send(TerminalEvent::Exited {
+            code: Some(0),
+            signal: None,
+        })
         .await
         .unwrap();
     wait_for(|| lock(&store.finished).contains_key(&meta.id)).await;
@@ -525,7 +528,10 @@ async fn a_recording_whose_session_ended_can_be_deleted() {
         .await
         .unwrap();
     events
-        .send(TerminalEvent::Exited { code: Some(0) })
+        .send(TerminalEvent::Exited {
+            code: Some(0),
+            signal: None,
+        })
         .await
         .unwrap();
     wait_for(|| lock(&store.finished).contains_key(&meta.id)).await;

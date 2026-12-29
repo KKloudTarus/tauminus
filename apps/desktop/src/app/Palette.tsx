@@ -122,6 +122,10 @@ function PaletteDialog({
   const agentList = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () =>
     shell.agentSessions?.getSnapshot(),
   );
+  const observed = useSyncExternalStore(
+    shell.observedRuns.subscribe,
+    shell.observedRuns.getSnapshot,
+  );
   const projectStatus =
     projects.status === "loading"
       ? "Loading projects…"
@@ -147,6 +151,7 @@ function PaletteDialog({
     openAgent,
     agentList,
     { selectedProject, open: openTaskWorktrees },
+    observed.runs,
     agentNames,
   );
   return <PaletteSearch {...{ shell, scoped, recent, noteRecent, commands, projectStatus }} />;

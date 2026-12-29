@@ -13,7 +13,7 @@ use tauminus_app::{
     SessionEnd, SessionError, SessionManager, SessionSummary, ShellMark, ShellState,
 };
 use tauminus_domain::shell_marks::Mark;
-use tauminus_domain::{HostId, SessionId, SessionKind, TerminalSize};
+use tauminus_domain::{HostId, ProjectId, SessionId, SessionKind, TerminalSize};
 use tauri::State;
 use tauri::ipc::Channel;
 
@@ -286,7 +286,8 @@ pub(crate) async fn session_list(
 /// session that ended. The view before gets nothing more. An id with no
 /// session fails as `not_found`, or as `unavailable` while it is not known
 /// which of its `kind` run, and never starts one. `kind` is `null` when the
-/// tab does not say it.
+/// tab does not say it. `project` is the project a local terminal was opened
+/// in, as for `session_open`.
 #[tauri::command]
 #[specta::specta]
 #[expect(
@@ -303,7 +304,12 @@ pub(crate) async fn session_attach(
     kind: Option<SessionKindView>,
     on_output: Channel<TerminalFrame>,
     on_exit: Channel<SessionExit>,
+    project: Option<String>,
 ) -> Result<AttachedSessionView, CommandError> {
+    let project = project
+        .map(|project| ProjectId::parse(&project))
+        .transpose()
+        .map_err(|e| CommandError::new(ErrorCode::InvalidArgument, e.to_string()))?;
     let sink = ChannelSink::new(on_output, on_exit, sessions.page());
     let id = SessionId::from(id);
     let known = sessions.meta(id).is_ok() || kept.known(kind.map(Into::into)).await;
@@ -311,6 +317,7 @@ pub(crate) async fn session_attach(
         Err(SessionError::NotFound(_)) if !known => return Err(unlisted()),
         attached => attached?,
     };
+    sessions.set_project(id, project);
     // One that is kept on its host needs the way there. It asks nothing: a
     // host that needs an answer says so in the terminal.
     if attached.end.is_none()

@@ -611,7 +611,7 @@ pub(crate) struct AgentRowView {
     /// When the host last confirmed the status, including a repeated report.
     pub(crate) confirmed_ms: f64,
     pub(crate) attached: bool,
-    /// A Completed or Failed result this device has not shown.
+    /// A result, other than a cancel, this device has not shown.
     pub(crate) unseen: bool,
     /// Present for a result the phone has not shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -695,7 +695,6 @@ impl From<&AgentRow> for AgentRowView {
 pub(crate) enum AgentAttentionView {
     NeedsInput,
     Failed,
-    Interrupted,
     Completed,
 }
 
@@ -705,7 +704,6 @@ impl From<tauminus_domain::notify_gate::Notice> for AgentAttentionView {
         match value {
             Notice::NeedsInput => Self::NeedsInput,
             Notice::Failed => Self::Failed,
-            Notice::Interrupted => Self::Interrupted,
             Notice::Completed => Self::Completed,
         }
     }
@@ -1116,14 +1114,7 @@ pub(crate) fn agent_seen(
     )? {
         return Ok(());
     }
-    notices.seen_if(&key, || {
-        serial.is_none_or(|observed| {
-            agents
-                .sessions
-                .row(&key)
-                .is_some_and(|row| row.state.result_serial() == observed)
-        })
-    });
+    notices.managed_seen(&agents.sessions, &key, serial);
     Ok(())
 }
 

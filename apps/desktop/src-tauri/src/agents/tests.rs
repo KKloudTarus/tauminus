@@ -32,6 +32,7 @@ fn separate_failed_turns_reach_the_view_with_distinct_result_serials() {
         project: None,
         state: AgentState::launched(HostTime(1)),
         question: None,
+        request: 0,
         confirmed_rule: None,
         outranked_rule: None,
         attached: None,
@@ -272,9 +273,8 @@ mod sessions {
             ),
             Some(RuleRef {
                 agent: "demo".into(),
-                version: 7,
+                version: "7".into(),
                 rule: "permission".into(),
-                evidence: "Allow edit?".into(),
                 overridden: false,
             }),
         );
@@ -285,7 +285,7 @@ mod sessions {
             prompt["explanation"]["confirmed"],
             serde_json::json!({
                 "source": "screen", "observedMs": 1_700_000_000_100.0,
-                "text": "Allow edit?", "rule": "permission", "version": 7
+                "text": "Needs input (permission)", "rule": "permission", "version": "7"
             })
         );
 
@@ -643,7 +643,7 @@ pub(super) mod runtime {
             seen.iter().any(|e| row(e) && e["row"]["attached"] == true)
         });
 
-        agent.shows("\u{2733} Thinking\u{2026} (esc to interrupt)\r\n");
+        agent.shows("\u{2733} Thinking\u{2026} (3s \u{b7} esc to interrupt)\r\n");
         let seen = wait_for(&events, |seen| {
             seen.iter()
                 .any(|e| row(e) && e["row"]["activity"] == "working")
@@ -773,7 +773,10 @@ pub(super) mod runtime {
         assert!(!removed(&events.lock().unwrap()));
         agent
             .output
-            .try_send(TerminalEvent::Exited { code: Some(0) })
+            .try_send(TerminalEvent::Exited {
+                code: Some(0),
+                signal: None,
+            })
             .unwrap();
         wait_for(&events, |seen| removed(seen));
     }
@@ -800,26 +803,32 @@ pub(super) mod runtime {
             let at = HostTime(at);
             let mut signals = Vec::new();
             pane.feed(bytes, at, &mut signals);
-            signals.extend(pane.evaluate(tokio::time::Instant::now(), at, Some(&rules)));
+            let now = tokio::time::Instant::now();
+            signals.extend(pane.evaluate(now, at, Some(&rules)));
+            signals.extend(pane.evaluate(
+                now + tauminus_agents::pane::IDLE_AFTER,
+                at,
+                Some(&rules),
+            ));
             for signal in signals {
                 state.sessions.pane(agent.session, &signal).unwrap();
             }
             serde_json::to_value(AgentRowView::from(&state.sessions.rows()[0])).unwrap()
         };
-        let first = redraw(b"* Working (4s, esc to interrupt)", 4_000);
+        let first = redraw("• Working (4s • esc to interrupt)".as_bytes(), 4_000);
         assert_eq!(first["activity"], "working");
         assert_eq!(first["source"], "screen");
         call(&app, "agent_cancel", json!({ "key": agent.view() })).unwrap();
         assert!(
             matches!(agent.received.try_recv(), Ok(TerminalInput::Text(key)) if key == "\u{1b}")
         );
-        let ticking = redraw(b"\r* Working (5s, esc to interrupt)", 5_000);
+        let ticking = redraw("\r• Working (5s • esc to interrupt)".as_bytes(), 5_000);
         assert_eq!(ticking["cancelReport"], 0);
         assert_eq!(
             ticking["explanation"]["confirmed"],
             first["explanation"]["confirmed"]
         );
-        let response = redraw(b"\r\x1b[K? for shortcuts", 6_000);
+        let response = redraw(b"\r\x1b[K\x1b]0;demo\x07", 6_000);
         assert_eq!(response["activity"], "idle");
         assert_eq!(response["cancelReport"], 1);
     }
