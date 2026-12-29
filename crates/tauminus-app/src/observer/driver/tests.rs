@@ -1383,6 +1383,7 @@ fn pump(pane: &PaneFeed) {
     if let Some((number, make)) = pane.screen().take_wanted() {
         let from = ScreenCheckpoint {
             size: TerminalSize::default(),
+            restored_text: None,
             contents: Vec::new(),
             title: String::new(),
             progress: String::new(),
@@ -1810,6 +1811,84 @@ fn two_prompt_returns_keep_each_commands_reports_with_its_own_run() {
             [(first.id, Activity::Working), (removed[1], Activity::Idle)]
         );
     }
+}
+
+#[test]
+fn three_prompt_returns_keep_the_middle_commands_result() {
+    use crate::observer::{ChangeKind, StreamItem};
+
+    for drain_between in [false, true] {
+        let mut steps = Steps::new(8);
+        let pane = steps
+            .feed
+            .attach(SessionId::new(2), &SessionMeta::of(SessionKind::Ssh), None)
+            .unwrap();
+        let mut changes = steps.hub.subscribe();
+        for state in ["working", "done", "idle"] {
+            says(&pane, &format!("state={state}:app=codex"));
+            pane.output(b"\x1b]133;D\x07");
+            if drain_between {
+                steps.driver.catch_up(None);
+            }
+        }
+        steps.driver.catch_up(None);
+        let mut rows = Vec::new();
+        while let Some(StreamItem::Change(change)) = changes.try_next() {
+            if let ChangeKind::Upsert(row) = change.kind {
+                rows.push((row.id.get(), row.status.activity, row.status.result));
+            }
+        }
+        assert_eq!(
+            rows,
+            [
+                (1, Activity::Working, None),
+                (2, Activity::Idle, Some(TurnResult::Completed)),
+                (3, Activity::Idle, None),
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_full_list_of_ended_commands_marks_the_gap_before_the_latest() {
+    use tauminus_domain::osc_status::{MAX_CHANGES, StatusChange};
+
+    use crate::observer::feed::Observed;
+
+    let mut steps = Steps::new(8);
+    let pane = steps
+        .feed
+        .attach(SessionId::new(2), &SessionMeta::of(SessionKind::Ssh), None)
+        .unwrap();
+    let mut changes = steps.hub.subscribe();
+    for command in 0..=MAX_CHANGES {
+        let state = if command == MAX_CHANGES - 1 {
+            "done"
+        } else {
+            "working"
+        };
+        says(&pane, &format!("state={state}:app=codex"));
+        pane.output(b"\x1b]133;D\x07");
+    }
+    let items = steps.driver.waiting(None);
+    let mut commands = Vec::new();
+    for item in items {
+        if let Observed::Cleared {
+            command, changes, ..
+        } = &item
+        {
+            commands.push((*command, matches!(changes.first(), Some(StatusChange::Gap))));
+        }
+        steps.driver.observed(item);
+    }
+    steps.driver.finish_drain();
+    assert_eq!(commands.len(), MAX_CHANGES);
+    assert_eq!(commands[0], (0, false));
+    assert_eq!(commands[MAX_CHANGES - 1], (MAX_CHANGES as u64, true));
+    assert_eq!(
+        results(&mut changes),
+        vec![(Activity::Working, None); MAX_CHANGES]
+    );
 }
 
 /// The queue was full at the return to the prompt: the return and the notice

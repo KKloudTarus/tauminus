@@ -23,6 +23,7 @@
 //! the stream's order. Those of output it drops wait in the tap for the next
 //! message, or for the queue to empty.
 
+use std::hash::{BuildHasher as _, BuildHasherDefault, DefaultHasher};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -41,6 +42,7 @@ use tracing::debug;
 
 use crate::pane::{PaneScreen, Sequence};
 use crate::rules::{Change, RuleBook, RuleBookError, RuleSet};
+use crate::screen::Screen;
 
 /// Output bytes queued per pane before the tap drops output: the view's
 /// own high watermark, so a pane the view keeps up with never loses any.
@@ -118,7 +120,19 @@ impl AgentScreens {
     }
 }
 
+fn text_hash(screen: &Screen) -> u64 {
+    let mut text = String::new();
+    screen.content(&mut text);
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(text)
+}
+
 impl ScreenModel for AgentScreens {
+    fn screen_hash(&self, size: TerminalSize, contents: &[u8]) -> Option<u64> {
+        let mut screen = Screen::new(size);
+        screen.feed(contents);
+        Some(text_hash(&screen))
+    }
+
     fn watch(
         &self,
         host: &HostRef,
@@ -530,6 +544,7 @@ struct Worker {
 
 impl Worker {
     async fn run(mut self) {
+        let mut restored = self.from.as_ref().and_then(|from| from.restored_text);
         // Larger than the queue may be, so it does not go through it.
         if let Some(from) = self.from.take() {
             self.pane.load(&from);
@@ -561,10 +576,17 @@ impl Worker {
                         continue;
                     }
                     let rules = read(&self.book).rules_for(&self.host, &self.agent);
-                    if let Some(signal) = self.pane.evaluate(Instant::now(), now(), rules.as_ref())
-                        && self.signals.send(signal).await.is_err()
-                    {
-                        return;
+                    let decision = self.pane.evaluate(Instant::now(), now(), rules.as_ref());
+                    if let Some(signal) = decision {
+                        // Only the same visible text as the kept picture is old news.
+                        if restored.take().is_some_and(|old| old != text_hash(self.pane.screen()))
+                            && self.signals.send(PaneSignal::Restore(false)).await.is_err()
+                        {
+                            return;
+                        }
+                        if self.signals.send(signal).await.is_err() {
+                            return;
+                        }
                     }
                 }
                 message = self.messages.recv() => {

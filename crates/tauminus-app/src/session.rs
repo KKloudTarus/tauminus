@@ -2147,7 +2147,8 @@ impl Pump {
         self.flush();
         let checkpoint = self.control.screen_after_input().checkpoint();
         // A screen the model cannot draw: the request is dropped with `make`.
-        if let Ok(checkpoint) = checkpoint {
+        if let Ok(mut checkpoint) = checkpoint {
+            checkpoint.restored_text = self.control.status.restored_text();
             observed.screen().install(number, make(checkpoint));
         }
         Step::Continue
@@ -2421,6 +2422,9 @@ impl Pump {
                     }
                     snapshot
                 };
+                if let (Some(observed), Ok(picture)) = (&self.control.observed, &snapshot) {
+                    observed.restored_picture(picture);
+                }
                 if unpainted {
                     self.show_agent_the_screen();
                     self.report_pending();

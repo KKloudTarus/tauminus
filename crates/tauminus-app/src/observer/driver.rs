@@ -168,6 +168,7 @@ impl Driver {
     /// Reads the screens of bound runs with `model` (ADR 0051).
     #[must_use]
     pub fn with_screens(mut self, model: Arc<dyn ScreenModel>) -> Self {
+        let _ = self.queues.updates.model.set(Arc::downgrade(&model));
         self.model = Some(model);
         self
     }
@@ -341,10 +342,10 @@ impl Driver {
             self.lifecycle(item);
         }
         // What an ended command left goes before a resync looks for the next.
-        let ended = updates
+        let mut items: Vec<Observed> = updates
             .iter_mut()
-            .flat_map(|pane| std::mem::take(&mut pane.cleared));
-        let mut items: Vec<Observed> = ended.flatten().collect();
+            .flat_map(|pane| pane.cleared.drain(..))
+            .collect();
         items.extend(updates.iter_mut().filter_map(|pane| pane.resync.take()));
         items.extend(first);
         for _ in 0..queued {
@@ -519,6 +520,9 @@ impl Driver {
                         let _ = batch.restored(session, generation, process);
                     }
                 });
+            }
+            PaneSignal::Restore(false) => {
+                self.tracker.take_screen_restore(session);
             }
             // Its screen is not whole: another starts from a checkpoint.
             PaneSignal::Gap => {

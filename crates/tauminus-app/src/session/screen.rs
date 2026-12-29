@@ -339,6 +339,7 @@ impl ScreenHistory {
         contents.extend(snapshot.utf8_prefix);
         Ok(ScreenCheckpoint {
             size: snapshot.size,
+            restored_text: None,
             contents,
             title,
             progress,

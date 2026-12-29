@@ -624,8 +624,8 @@ fn a_report_with_no_room_waits_without_a_resync() {
             [Update {
                 resync: None,
                 report: Some(Observed::Status { .. }),
-                cleared: [None, None],
-            }]
+                ref cleared,
+            }] if cleared.is_empty()
         ),
         "one notice alone: {waiting:?}"
     );
@@ -646,8 +646,8 @@ fn a_report_with_no_room_waits_without_a_resync() {
             [Update {
                 resync: Some(_),
                 report: Some(_),
-                cleared: [None, None],
-            }]
+                ref cleared,
+            }] if cleared.is_empty()
         ),
         "{waiting:?}"
     );
@@ -710,7 +710,7 @@ fn a_held_notice_and_its_return_go_with_a_later_report() {
         matches!(
             waiting[..],
             [Update {
-                cleared: [Some(Observed::Cleared { command: 0, .. }), None],
+                ref cleared,
                 resync: Some(Observed::Evidence {
                     evidence: Evidence::PromptReturn,
                     ..
@@ -720,7 +720,7 @@ fn a_held_notice_and_its_return_go_with_a_later_report() {
                     painted: false,
                     ..
                 }),
-            }]
+            }] if matches!(cleared[..], [Observed::Cleared { command: 0, .. }])
         ),
         "{waiting:?}"
     );
@@ -870,15 +870,7 @@ async fn a_quiet_pane_delivers_its_clear_prompt_and_latest_notice_in_order() {
     let waiting = queues.updates.take();
     let [
         Update {
-            cleared:
-                [
-                    Some(Observed::Cleared {
-                        command: 0,
-                        changes,
-                        ..
-                    }),
-                    None,
-                ],
+            cleared,
             resync: Some(Observed::Resync {
                 prompted: Some(_), ..
             }),
@@ -893,6 +885,16 @@ async fn a_quiet_pane_delivers_its_clear_prompt_and_latest_notice_in_order() {
     ] = &waiting[..]
     else {
         panic!("{waiting:?}");
+    };
+    let [
+        Observed::Cleared {
+            command: 0,
+            changes,
+            ..
+        },
+    ] = &cleared[..]
+    else {
+        panic!("{cleared:?}");
     };
     assert_eq!(changes.len(), 2);
     assert!(queues.updates.take().is_empty());
@@ -949,13 +951,14 @@ fn of_the_commands_that_ended_with_no_room_the_first_and_the_latest_stay() {
         matches!(
             waiting[..],
             [Update {
-                cleared: [
-                    Some(Observed::Cleared { command: 0, .. }),
-                    Some(Observed::Cleared { command: 2, .. })
-                ],
+                ref cleared,
                 report: None,
                 ..
-            }]
+            }] if matches!(cleared[..], [
+                Observed::Cleared { command: 0, .. },
+                Observed::Cleared { command: 1, .. },
+                Observed::Cleared { command: 2, .. },
+            ])
         ),
         "{waiting:?}"
     );

@@ -4344,8 +4344,8 @@ async fn an_observed_pane_feeds_the_observer() {
                 [Update {
                     resync: Some(Observed::Resync { session, interactive, .. }),
                     report: None,
-                    cleared: [None, None],
-                }] if session == id && interactive == counts
+                    ref cleared,
+                }] if cleared.is_empty() && session == id && interactive == counts
             ),
             "{updates:?}"
         );

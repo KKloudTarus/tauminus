@@ -22,7 +22,7 @@
 
 use std::hash::{BuildHasher as _, BuildHasherDefault, DefaultHasher};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tauminus_domain::agent_status::HostTime;
@@ -45,6 +45,7 @@ pub struct PaneStatus {
     painted: Mutex<Option<Painted>>,
     /// The last picture to end restored a terminal from before this run.
     restored: AtomicBool,
+    restored_text: OnceLock<u64>,
     /// No picture and no output came yet of a terminal from before this run:
     /// its first picture restores it.
     awaiting_restore: AtomicBool,
@@ -198,15 +199,26 @@ impl PaneStatus {
         self.awaiting_restore.store(kept, Ordering::Relaxed);
     }
 
-    /// The session printed: a picture after this is no restore, and the
-    /// screen is no longer only the restored one.
+    /// A picture after live output is no restore.
     pub(crate) fn live_output(&self) {
         self.awaiting_restore.store(false, Ordering::Relaxed);
-        self.restored.store(false, Ordering::Relaxed);
+        if self.restored_text.get().is_none() {
+            self.restored.store(false, Ordering::Relaxed);
+        }
     }
 
-    /// Whether the screen is what the last picture restored ([`Self::repaint_end`]).
-    /// Read by the pump's taps as it ends.
+    pub(crate) fn set_restored_text(&self, hash: u64) {
+        let _ = self.restored_text.set(hash);
+    }
+
+    pub(crate) fn restored_text(&self) -> Option<u64> {
+        self.restored_text
+            .get()
+            .copied()
+            .filter(|_| self.restored())
+    }
+
+    /// Whether the restore of the first picture is still pending.
     pub fn restored(&self) -> bool {
         self.restored.load(Ordering::Relaxed)
     }

@@ -40,9 +40,9 @@
 //! start again from the modes the output set, so no window opens on half the
 //! evidence. It also says when the shell last came back to its prompt: a run
 //! that no read has found since may have been stopped there. A pane has there
-//! at most one resync and one status notice, the latest, and what two returns
-//! to the prompt left in its records: the first, which a bound run is in, and
-//! the latest. Claims and session ends go on a queue of their own that is never
+//! at most one resync and one status notice, the latest, and a bounded list of
+//! what ended commands left in its records.
+//! Claims and session ends go on a queue of their own that is never
 //! full: one item at each end of a session, so it holds at most two per session
 //! alive. A followed pane's link goes there too: a held session says it once
 //! each time its holder is lost or back, never on the word of the program in it.
@@ -106,10 +106,10 @@
 //! more than reading it. Process reads, matching and IPC stay with the
 //! observer's task.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use tauminus_domain::interactive_modes::{ModeScanner, Modes, Switch};
-use tauminus_domain::osc_status::{OscSignal, StatusChange, StatusReport};
+use tauminus_domain::osc_status::{MAX_CHANGES, OscSignal, StatusChange, StatusReport};
 use tauminus_domain::shell_marks::{Mark, MarkScanner, ScanEvent};
 use tauminus_domain::{HostRef, SessionId, SessionKind, SessionMeta};
 use tokio::sync::{Notify, mpsc};
@@ -120,7 +120,7 @@ use super::{DetectorClaim, ObservationHub, Observations, PaneAttach};
 use crate::pane_status::{Arrivals, PaneStatus};
 use crate::ports::{
     ConnectionInstance, MakeReader, ObserverCapability, OutputTap, PaneBinding, ProbeRoot, Repaint,
-    RunGeneration,
+    RunGeneration, ScreenModel,
 };
 
 /// Evidence items queued for the observer, across every session.
@@ -208,6 +208,7 @@ pub enum Observed {
 /// that have an [`Update`].
 #[derive(Debug, Default)]
 pub struct Updates {
+    pub(super) model: OnceLock<Weak<dyn ScreenModel>>,
     waiting: Mutex<Vec<Arc<Mutex<Update>>>>,
     come: Notify,
 }
@@ -220,9 +221,9 @@ pub struct Update {
     pub resync: Option<Observed>,
     /// The latest [`Observed::Status`].
     pub report: Option<Observed>,
-    /// [`Observed::Cleared`] of the first command to end, which a bound run is
-    /// in, and of the latest one after it.
-    pub cleared: [Option<Observed>; 2],
+    /// At most [`MAX_CHANGES`] ended commands per pane. On overflow the first
+    /// (which may have a bound run) stays and the latest replaces the last.
+    pub cleared: Vec<Observed>,
 }
 
 impl Updates {
@@ -240,15 +241,12 @@ impl Updates {
             .collect()
     }
 
-    /// `item` takes the place of the pane's last one of its kind; of what ended
-    /// commands left, the first stays. A notice is `painted` only if the one it
-    /// replaces was too. A pane that waits already is not
-    /// announced again, so a flood in many panes does not make them wait for
-    /// each other.
-    fn put(&self, pane: &Arc<Mutex<Update>>, item: Observed) {
+    /// A notice is `painted` only if the one it replaces was too.
+    /// Announce each waiting pane once so floods in other panes cannot delay it.
+    fn put(&self, pane: &Arc<Mutex<Update>>, mut item: Observed) {
         let mut update = locked(pane);
         let waits =
-            update.resync.is_some() || update.report.is_some() || update.cleared[0].is_some();
+            update.resync.is_some() || update.report.is_some() || !update.cleared.is_empty();
         match item {
             Observed::Status {
                 session,
@@ -264,11 +262,16 @@ impl Updates {
                     at,
                 });
             }
-            Observed::Cleared { .. } => {
+            Observed::Cleared {
+                ref mut changes, ..
+            } => {
                 // The changes the notice told of went with the clear.
                 update.report = None;
-                let slot = usize::from(update.cleared[0].is_some());
-                update.cleared[slot] = Some(item);
+                if update.cleared.len() == MAX_CHANGES {
+                    update.cleared.pop();
+                    changes.insert(0, StatusChange::Gap);
+                }
+                update.cleared.push(item);
             }
             Observed::Evidence { .. } | Observed::Resync { .. } => update.resync = Some(item),
         }
@@ -794,6 +797,16 @@ impl PaneState {
 }
 
 impl PaneFeed {
+    pub(crate) fn restored_picture(&self, picture: &crate::session::ScreenSnapshot) {
+        if !self.reports_only
+            && self.status.restored()
+            && let Some(model) = self.updates.model.get().and_then(Weak::upgrade)
+            && let Some(hash) = model.screen_hash(picture.size, picture.contents.as_bytes())
+        {
+            self.status.set_restored_text(hash);
+        }
+    }
+
     /// The session's OSC 7501 scanner and records.
     pub fn status(&self) -> &Arc<PaneStatus> {
         &self.status

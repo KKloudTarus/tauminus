@@ -19,6 +19,10 @@ use crate::pane::SILENCE_AFTER;
 struct Backlogged(AgentScreens);
 
 impl ScreenModel for Backlogged {
+    fn screen_hash(&self, size: TerminalSize, contents: &[u8]) -> Option<u64> {
+        self.0.screen_hash(size, contents)
+    }
+
     fn watch(
         &self,
         host: &HostRef,
@@ -1256,6 +1260,7 @@ fn reader(
     let (signals, receiver) = mpsc::channel(64);
     let from = ScreenCheckpoint {
         size: size(),
+        restored_text: None,
         contents,
         title: String::new(),
         progress: String::new(),

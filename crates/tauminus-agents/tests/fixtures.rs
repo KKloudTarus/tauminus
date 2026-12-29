@@ -921,6 +921,10 @@ impl OutputTap for Counted {
 }
 
 impl ScreenModel for Watched {
+    fn screen_hash(&self, size: TerminalSize, contents: &[u8]) -> Option<u64> {
+        self.screens.screen_hash(size, contents)
+    }
+
     fn watch(
         &self,
         host: &HostRef,
@@ -1096,6 +1100,50 @@ async fn running(cli: &str, screen: &str) -> Typed {
 
 const GEMINI_WORKING: &str = "⠋ Thinking (esc to cancel, 3s)";
 const GEMINI_ASKS: &str = "│ Allow execution of: ping?\r\n│ 1. Yes, allow once";
+
+#[tokio::test(start_paused = true)]
+async fn only_the_question_still_on_the_kept_gemini_screen_is_restored() {
+    for (output, restored) in [
+        ("", true),
+        ("\x1b[?25h", true),
+        ("\x1b]2;Gemini\x07", true),
+        (
+            "\x1b[2J\x1b[H│ Allow execution of: ping?\r\n│ 1. Yes, allow once",
+            true,
+        ),
+        (
+            "\x1b[2J\x1b[H│ Allow execution of: date?\r\n│ 1. Yes, allow once",
+            false,
+        ),
+    ] {
+        let typed = Typed::open(TerminalSize::new(80, 24).unwrap()).await;
+        assert_eq!(
+            typed.hub.snapshot().rows,
+            [] as [tauminus_app::observer::Observation; 0]
+        );
+        typed.probe.set(
+            ProbeRoot::new(1),
+            ForegroundRead::Candidate(candidate("gemini-cli")),
+        );
+        typed.paints(Repaint::Start { fresh: true }).await;
+        typed.draws(&format!("\x1b[?1049h{GEMINI_ASKS}")).await;
+        typed.paints(Repaint::End { same: false }).await;
+        if !output.is_empty() {
+            typed.output(output.as_bytes()).await;
+        }
+        wait(3000).await;
+        let mark = || typed.hub.snapshot().rows[0].restored;
+        assert_eq!(asked(&typed), (Activity::NeedsInput, 0, 1), "{output:?}");
+        assert_eq!(mark(), restored.then_some((1, 0)), "{output:?}");
+        typed.shows(GEMINI_WORKING).await;
+        wait(500).await;
+        assert_eq!(typed.activity(), Some(Activity::Working));
+        typed.shows(GEMINI_ASKS).await;
+        wait(500).await;
+        assert_eq!(asked(&typed), (Activity::NeedsInput, 0, 2), "{output:?}");
+        assert_eq!(mark(), restored.then_some((1, 0)), "{output:?}");
+    }
+}
 
 #[tokio::test(start_paused = true)]
 async fn gemini_waits_for_a_selection_but_not_a_quoted_answer() {

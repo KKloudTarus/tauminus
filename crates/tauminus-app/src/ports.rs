@@ -2241,6 +2241,11 @@ pub trait OutputFileStore: Send + Sync + 'static {
 /// into evidence (ADR 0037): screen rules, and OSC 7501, OSC 9, OSC 777 and
 /// BEL from the same bytes.
 pub trait ScreenModel: Send + Sync + 'static {
+    /// A fingerprint of the visible text the reader would see in this picture.
+    fn screen_hash(&self, _size: TerminalSize, _contents: &[u8]) -> Option<u64> {
+        None
+    }
+
     /// Starts watching one pane of `agent` on `host`, `size` large, whose
     /// session keeps its OSC 7501 reports in `status`. The tap
     /// goes on the pane's session as [`crate::TapKind::Agent`]. Signals
@@ -2259,8 +2264,8 @@ pub trait ScreenModel: Send + Sync + 'static {
 
     /// Starts reading the screen of a CLI typed by hand (ADR 0051), from
     /// `from`, which may be larger than what the tap queues. Its signals are
-    /// screen evidence and gaps alone: the session's records keep the reports,
-    /// and none in `from` is read.
+    /// screen evidence and gaps, plus [`PaneSignal::Restore(false)`](PaneSignal::Restore)
+    /// before a first decision whose text differs from `from.restored_text`.
     fn read(
         &self,
         host: &HostRef,
@@ -2275,6 +2280,8 @@ pub trait ScreenModel: Send + Sync + 'static {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScreenCheckpoint {
     pub size: TerminalSize,
+    /// The visible text hash of a kept picture awaiting its first screen decision.
+    pub restored_text: Option<u64>,
     /// Draws the screen on a blank terminal, the parser's state included.
     pub contents: Vec<u8>,
     /// The title the running command set; empty when none.
