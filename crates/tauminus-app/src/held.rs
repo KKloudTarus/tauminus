@@ -1487,11 +1487,12 @@ impl Driver {
     /// A guarded write is decided on all the output the link has read when it
     /// comes, so it waits until the session took that.
     fn type_or_hold(&mut self, input: TerminalInput) {
-        match &input {
-            TerminalInput::Pending(_, delivery) if delivery.waits_for_output() => {
-                self.held = Some((input, Instant::now(), None));
-            }
-            _ => self.type_in(input),
+        if let TerminalInput::Pending(_, delivery) = &input
+            && let Some(since) = delivery.wait_since()
+        {
+            self.held = Some((input, since, None));
+        } else {
+            self.type_in(input);
         }
     }
 

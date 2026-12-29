@@ -357,6 +357,32 @@ async fn a_cancel_goes_at_once_while_the_session_takes_no_output() {
     assert_eq!(*script.typed.lock().unwrap(), b"\x1b");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_cancel_behind_a_held_answer_waits_at_most_one_handoff() {
+    let world = world();
+    let script = Arc::new(Script::default());
+    let meta = SessionMeta {
+        agent: true,
+        ..SessionMeta::of(SessionKind::Ssh)
+    };
+    let id = held_by(&world, &script, meta).await;
+    let key = started(&world, &HostRef::Local, id.get());
+    let revision = streams::offer_smart_question(&world, &key, id, 1, "Yes");
+    let answer = world.agents.answer_question(key.clone(), id, revision, 'y');
+    tokio::pin!(answer);
+    tokio::select! {
+        biased;
+        result = &mut answer => panic!("answer before handoff: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    tokio::time::advance(HANDOFF / 4).await;
+    let asked = Instant::now();
+    world.agents.cancel(&key).await.unwrap();
+    assert!((HANDOFF * 3 / 4..HANDOFF).contains(&asked.elapsed()));
+    assert!(answer.await.is_err());
+    assert_eq!(*script.typed.lock().unwrap(), b"\x1b");
+}
+
 /// A pane whose link the test plays, or a plain stream.
 enum Pane {
     Held(Box<crate::held::testing::HeldLink>),

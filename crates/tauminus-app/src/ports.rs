@@ -95,6 +95,7 @@ enum WriteCheck {
     Prompt {
         check: std::sync::Mutex<Option<BeginWrite>>,
         report: std::sync::Mutex<Option<ReportWrite>>,
+        wait_since: Option<tokio::time::Instant>,
     },
     Controller(ControllerWrite),
 }
@@ -147,8 +148,6 @@ struct DeliveryState {
     /// An interrupt: also skipped behind a reply a shared writer awaits.
     decision: Option<Arc<WriteDecision>>,
     completion: std::sync::Mutex<Option<ReportComplete>>,
-    /// Asked for by the person, as a cancel key is: not decided on output.
-    at_once: std::sync::atomic::AtomicBool,
 }
 
 impl DeliveryState {
@@ -227,8 +226,6 @@ impl InputDelivery {
         complete: Option<ReportComplete>,
     ) -> Option<Self> {
         use std::sync::atomic::Ordering;
-        // A conditional write never queues behind another write of its
-        // session: it is refused as busy instead.
         if check.is_some() {
             pending
                 .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
@@ -236,11 +233,28 @@ impl InputDelivery {
         } else {
             pending.fetch_add(1, Ordering::AcqRel);
         }
-        let check = check.map(|(check, report)| WriteCheck::Prompt {
+        let check = check.map(|check| Self::prompt(check, Some(tokio::time::Instant::now())));
+        Some(Self::new(pending, check, complete))
+    }
+
+    /// A cancel can queue behind desktop input and must still block a change of control.
+    pub(crate) fn at_once(
+        pending: &Arc<std::sync::atomic::AtomicUsize>,
+        check: (BeginWrite, ReportWrite),
+    ) -> Self {
+        pending.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self::new(pending, Some(Self::prompt(check, None)), None)
+    }
+
+    fn prompt(
+        (check, report): (BeginWrite, ReportWrite),
+        wait_since: Option<tokio::time::Instant>,
+    ) -> WriteCheck {
+        WriteCheck::Prompt {
             check: std::sync::Mutex::new(Some(check)),
             report: std::sync::Mutex::new(Some(report)),
-        });
-        Some(Self::new(pending, check, complete))
+            wait_since,
+        }
     }
 
     fn new(
@@ -252,7 +266,6 @@ impl InputDelivery {
             pending: Arc::clone(pending),
             released: std::sync::atomic::AtomicBool::new(false),
             completion: std::sync::Mutex::new(complete),
-            at_once: std::sync::atomic::AtomicBool::new(false),
             decision: check.map(|check| {
                 Arc::new(WriteDecision {
                     check,
@@ -271,18 +284,18 @@ impl InputDelivery {
             .is_some_and(|decision| matches!(decision.check, WriteCheck::Prompt { .. }))
     }
 
-    /// Marks a conditional write the person asked for, which goes at once.
-    pub(crate) fn at_once(self) -> Self {
-        self.0
-            .at_once
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        self
+    /// Time in the input queue already counts against the handoff deadline.
+    pub(crate) fn wait_since(&self) -> Option<tokio::time::Instant> {
+        match &self.0.decision.as_ref()?.check {
+            WriteCheck::Prompt { wait_since, .. } => *wait_since,
+            WriteCheck::Controller(_) => None,
+        }
     }
 
     /// Whether it is decided on what the screen shows, so a holder's link
     /// decides it once the session took the output the link had read.
     pub fn waits_for_output(&self) -> bool {
-        self.is_conditional() && !self.0.at_once.load(std::sync::atomic::Ordering::Relaxed)
+        self.wait_since().is_some()
     }
 
     /// Includes a live session or device grant that a queued operation can lose.

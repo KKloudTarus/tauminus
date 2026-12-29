@@ -1154,17 +1154,15 @@ impl SessionManager {
             if entry.input.is_closed() {
                 return Err(SessionError::NotFound(id));
             }
-            let Some(delivery) = InputDelivery::reserve_with_completion(
-                &entry.control.pending_writes,
-                Some(check),
-                complete,
-            ) else {
-                return Ok(false);
-            };
+            let pending = &entry.control.pending_writes;
             let delivery = if at_once {
-                delivery.at_once()
-            } else {
+                InputDelivery::at_once(pending, check)
+            } else if let Some(delivery) =
+                InputDelivery::reserve_with_completion(pending, Some(check), complete)
+            {
                 delivery
+            } else {
+                return Ok(false);
             };
             if !interrupt {
                 entry.control.inputs.fetch_add(1, Ordering::Relaxed);

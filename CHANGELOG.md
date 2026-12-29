@@ -83,6 +83,9 @@ and this project adheres to
 
 ### Fixed
 
+- You can cancel an agent just after answering its question, even while the
+  terminal is still sending your answer
+  ([#1181](https://github.com/KKloudTarus/tauminus/issues/1181)).
 - After a kept terminal reconnects, automatic input waits for the terminal to
   show the output that came back with the connection
   ([#1181](https://github.com/KKloudTarus/tauminus/issues/1181)).

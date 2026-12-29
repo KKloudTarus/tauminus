@@ -2048,7 +2048,7 @@ mod streams {
         assert_eq!(row(&world.agents, &key).cancel_report, 1);
     }
 
-    fn offer_smart_question(
+    pub(super) fn offer_smart_question(
         world: &World,
         key: &SessionKey,
         session: SessionId,
@@ -2077,6 +2077,75 @@ mod streams {
             )
             .unwrap();
         row(&world.agents, key).state.prompt_revision()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_cancel_can_queue_behind_an_answer() {
+        use crate::ports::TerminalInput;
+        use crate::session::SessionError;
+        for blocking in [false, true] {
+            let world = world();
+            let (id, _stream, mut input) = gate_stream_with_input(&world, true);
+            let key = started(&world, &HostRef::Local, id.get());
+            let revision = offer_smart_question(&world, &key, id, 1, "Yes");
+            let answer = || world.agents.answer_question(key.clone(), id, revision, 'y');
+            let first = answer();
+            let cancel = world.agents.cancel(&key);
+            tokio::pin!(first, cancel);
+            tokio::select! {
+                biased;
+                result = &mut first => panic!("answer before handoff: {result:?}"),
+                result = answer() => assert!(result.is_err()),
+                () = std::future::ready(()) => panic!("queued a second answer"),
+            }
+            tokio::select! {
+                biased;
+                result = &mut cancel => panic!("cancel before handoff: {result:?}"),
+                () = std::future::ready(()) => {}
+            }
+            for key in ["y", "\x1b"] {
+                let message = input.try_recv().unwrap();
+                let (text, delivery) = message.clone().split_delivery();
+                assert_eq!(text, TerminalInput::Text(key.into()));
+                assert_eq!(delivery.unwrap().waits_for_output(), key == "y");
+                assert!(matches!(
+                    world.sessions.take_control(id),
+                    Err(SessionError::ControlBusy)
+                ));
+                assert!(decide(message, blocking));
+            }
+            first.await.unwrap();
+            cancel.await.unwrap();
+            assert!(input.try_recv().is_err());
+            world.sessions.take_control(id).unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_cannot_follow_another_controllers_write() {
+        use crate::session::SessionError;
+        for blocking in [false, true] {
+            let world = world();
+            let (id, _stream, mut input) = gate_stream_with_input(&world, true);
+            let key = started(&world, &HostRef::Local, id.get());
+            let peer = world.sessions.take_control(id).unwrap();
+            world
+                .sessions
+                .write_from_peer(id, Some(&peer), b"x".to_vec())
+                .await
+                .unwrap();
+            let message = input.try_recv().unwrap();
+            let pending = message.clone();
+            assert!(decide(message, blocking));
+            assert!(matches!(
+                world.sessions.take_local_control(id),
+                Err(SessionError::ControlBusy)
+            ));
+            assert!(world.agents.cancel(&key).await.is_err());
+            assert!(input.try_recv().is_err());
+            drop(pending);
+            world.sessions.take_local_control(id).unwrap();
+        }
     }
 
     async fn check_smart_answer_state(
