@@ -5,7 +5,7 @@
 // build's fake agents: started from the app and found in a terminal.
 // TAUMINUS_SCREENS=<dir> also writes PNGs of every status in light and dark.
 
-import { type Page, expect, test } from "@playwright/test";
+import { type Locator, type Page, expect, test } from "@playwright/test";
 
 import type { AgentRowView } from "../src/ipc/agents.ts";
 import type { FakeAgents } from "../src/ipc/fake-agents.ts";
@@ -86,11 +86,9 @@ async function boot(page: Page, colorScheme: "light" | "dark" = "light") {
 }
 
 const agents = (page: Page) => page.getByRole("region", { name: "Agents", exact: true });
+const codexRow = (list: Locator) => list.getByRole("button", { name: /Codex.*Working/u });
 
-test("a failed turn shows a filled x, a mark on its tab, one more to attend and Idle once opened", async ({
-  page,
-}) => {
-  test.slow();
+async function startCodex(page: Page) {
   await page.addInitScript(() => {
     globalThis.tauminusSeed = {
       groups: [],
@@ -118,14 +116,31 @@ test("a failed turn shows a filled x, a mark on its tab, one more to attend and 
       }, FAKE),
     )
     .toBe(1);
-  const agentTab = await ui.tabs.getAttribute("data-tab-id");
-  await ui.project("Home").click();
   const launched = await page.evaluate(async (path) => {
     const { fakeAgents }: { fakeAgents: FakeAgents } = await import(path);
     const [first] = fakeAgents.rows();
     if (!first) throw new Error("the launcher made no agent");
     return first.key;
   }, FAKE);
+  return { ui, launched };
+}
+
+async function workingMark(mark: Locator) {
+  const arc = mark.locator(".tm-spinner-arc");
+  const animation = (await arc.isVisible())
+    ? await arc.evaluate((svg) => getComputedStyle(svg).animationName)
+    : "none";
+  expect(["tm-spin", "none"]).toContain(animation);
+  return { turning: animation === "tm-spin", name: await mark.getAttribute("aria-label") };
+}
+
+test("a failed turn shows a filled x, a mark on its tab, one more to attend and Idle once opened", async ({
+  page,
+}) => {
+  test.slow();
+  const { ui, launched } = await startCodex(page);
+  const agentTab = await ui.tabs.getAttribute("data-tab-id");
+  await ui.project("Home").click();
   const delivered = () =>
     page.evaluate(async (path) => {
       const { fakeAgents }: { fakeAgents: FakeAgents } = await import(path);
@@ -163,6 +178,49 @@ test("a failed turn shows a filled x, a mark on its tab, one more to attend and 
   await expect(count).toHaveText("Nothing needs attention");
   await expect(region.getByRole("img", { name: "Idle", exact: true })).toBeVisible();
   expect(await delivered()).toEqual([{ kind: "failed", key: launched }]);
+});
+
+test("the Working mark stops on tabs and phones with reduced motion or a lost link", async ({
+  page,
+}) => {
+  test.slow();
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  const { ui, launched } = await startCodex(page);
+  await report(page, launched.runtimeId, { activity: "working", source: "hook" });
+
+  const tab = ui.tab({ selected: true });
+  const shows = async (name: string, turning: boolean, visibleIcon: string) => {
+    const check = async (scope: Locator) => {
+      const mark = scope.getByRole("img", { name, exact: true });
+      await expect(mark.locator(visibleIcon)).toBeVisible();
+      expect(await workingMark(mark)).toEqual({ turning, name });
+    };
+    await check(tab);
+    await check(codexRow(agents(page)));
+
+    await page.setViewportSize({ width: 390, height: 760 });
+    const views = page.getByRole("navigation", { name: "Workspace views" });
+    await views.getByRole("button", { name: /^Agents/u }).click();
+    await check(codexRow(page.getByRole("main", { name: "Agents" })));
+    await views.getByRole("button", { name: /^Terminal/u }).click();
+    await page.setViewportSize({ width: 1200, height: 760 });
+    await expect(views).toHaveCount(0);
+  };
+
+  await shows("Working", true, ".tm-spinner-arc");
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await shows("Working", false, ".tm-spinner-mark");
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  const live = tab.getByRole("img", { name: "Working", exact: true });
+  await expect.poll(() => workingMark(live)).toEqual({ turning: true, name: "Working" });
+  await page.evaluate(
+    async ({ path, hostId }) => {
+      const { fakeAgents }: { fakeAgents: FakeAgents } = await import(path);
+      fakeAgents.loseLink(hostId);
+    },
+    { path: FAKE, hostId: launched.hostId },
+  );
+  await shows("Working (last known)", false, "svg:not(.tm-spinner-arc)");
 });
 
 test("one managed and one found agent wait: every place shows 2, and 1 after one answer", async ({
