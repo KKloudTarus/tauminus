@@ -1,0 +1,78 @@
+14:36:01 == start; processes that Tauminus reads are listed by the wrapper
+14:36:01 ===== claude
+14:36:13 shell PS C:\Users\user> wsl -d tauminus-wsl-1184 -u dev --cd ~ | dev@pc:~$  
+14:36:20 in dev@pc:~/l5/w/claude1036$  
+14:36:20 -- step 2
+14:36:29   2 0 no row
+14:36:29   2 223 Claude Code, found in terminal. Needs input: permission
+14:36:29 -- step 3
+14:36:40   3 0 Claude Code, found in terminal. Idle
+14:36:40  ▝▝   ▝▝   ~/l5/w/claude1036 | ────────────────────────────────────────────────────────────────────────────────────── | ❯   | ────────────────────────────────────────────────────────────────────────────────────── |   ⏸ manual mode on · ? for shortcuts
+14:36:40 -- step 4
+14:36:55   4 0 Claude Code, found in terminal. Idle
+14:36:55   4 41 Claude Code, found in terminal. Working
+14:36:55   4 6061 Claude Code, found in terminal. Idle
+14:36:55 -- step 5
+14:37:02   5 asks 0 Claude Code, found in terminal. Idle
+14:37:02   5 asks 22 Claude Code, found in terminal. Working
+14:37:02   5 asks 40 Claude Code, found in terminal. Needs input: permission
+14:37:21   5 approved 0 Claude Code, found in terminal. Needs input: permission
+14:37:21   5 approved 20 Claude Code, found in terminal. Working
+14:37:21   5 approved 13061 Claude Code, found in terminal. Idle
+14:37:21 -- step 6
+14:37:26   6 asks 0 Claude Code, found in terminal. Idle
+14:37:26   6 asks 21 Claude Code, found in terminal. Working
+14:37:26   6 asks 42 Claude Code, found in terminal. Needs input: permission
+14:37:30   6 refused 0 Claude Code, found in terminal. Needs input: permission
+14:37:30   6 refused 85 Claude Code, found in terminal. Idle
+14:37:43   6 next 0 Claude Code, found in terminal. Idle
+14:37:43   6 next 21 Claude Code, found in terminal. Working
+14:37:43   6 next 6061 Claude Code, found in terminal. Idle
+14:37:43 -- step 7
+14:37:55   7 after Esc 0 Claude Code, found in terminal. Working
+14:37:55   7 after Esc 63 Claude Code, found in terminal. Idle
+14:37:55 -- step 13
+14:38:02   13 0 Claude Code, found in terminal. Unknown
+14:38:02   13 2521 no row
+14:38:02 Resume this session with: | claude --permission-mode default --resume a99efa90-2173-463a-956a-1e2dfa8fd70c | dev@pc:~/l5/w/claude1036$  
+14:38:02 ===== codex
+14:38:15 shell PS C:\Users\user> wsl -d tauminus-wsl-1184 -u dev --cd ~ | dev@pc:~$  
+14:38:22 in dev@pc:~/l5/w/codex2612$  
+14:38:22 -- step 2
+14:39:07   2 0 no row
+14:39:07   2 1085 Codex, found in terminal. Idle
+14:39:07 -- step 3
+14:39:13   3 0 Codex, found in terminal. Idle
+14:39:13 ─────────────────────────────────────────────────────── | › Ask Codex to do anything | ────────────────────────────────────────────────────────────────────────────────────── |   standin default · ~/l5/w/codex2612 |   ← for agents · ? for shortcuts                             ⚠ 1 warning · f2 to view
+14:39:13 -- step 4
+14:39:28   4 0 Codex, found in terminal. Idle
+14:39:28   4 22 Codex, found in terminal. Working
+14:39:28   4 6101 Codex, found in terminal. Idle
+14:39:28 -- step 5
+14:39:34   5 asks 0 Codex, found in terminal. Idle
+14:39:34   5 asks 20 Codex, found in terminal. Working
+14:39:34   5 asks 81 Codex, found in terminal. Needs input: permission
+14:39:53   5 approved 0 Codex, found in terminal. Needs input: permission
+14:39:53   5 approved 20 Codex, found in terminal. Working
+14:39:53   5 approved 13042 Codex, found in terminal. Idle
+14:39:54 -- step 6
+14:39:59   6 asks 0 Codex, found in terminal. Idle
+14:39:59   6 asks 24 Codex, found in terminal. Working
+14:39:59   6 asks 44 Codex, found in terminal. Needs input: permission
+14:40:03   6 refused 0 Codex, found in terminal. Needs input: permission
+14:40:03   6 refused 41 Codex, found in terminal. Working
+14:40:03   6 refused 61 Codex, found in terminal. Idle
+14:40:15   6 next 0 Codex, found in terminal. Idle
+14:40:15   6 next 21 Codex, found in terminal. Working
+14:40:15   6 next 6081 Codex, found in terminal. Idle
+14:40:15 -- step 7
+14:40:27   7 after Esc 1 Codex, found in terminal. Working
+14:40:27   7 after Esc 61 Codex, found in terminal. Idle
+14:40:27 -- step 13
+14:40:34   13 0 Codex, found in terminal. Unknown
+14:40:34   13 2521 no row
+14:40:34   codex resume 01a2c23c-f2c0-7de0-8ec4-3d6f2d0713d1 | Token usage: total=75 input=50 output=25 | dev@pc:~/l5/w/codex2612$  
+14:40:34 ===== opencode
+14:40:47 shell PS C:\Users\user> wsl -d tauminus-wsl-1184 -u dev --cd ~ | PS C:\Users\user> wsl -d tauminus-wsl-1184 -u dev --cd ~
+14:40:49 ERROR Error: not my distro: PS C:\Users\user> wsl -d tauminus-wsl-1184 -u dev --cd ~ | PS C:\Users\user> wsl -d tauminus-wsl-1184 -u dev --cd ~
+14:40:50 END

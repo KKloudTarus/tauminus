@@ -1,0 +1,124 @@
+== package 21:07:28
+== install
+exit 0
+0.1.0
+console host folder: 1.25.2609.30003
+feeef341d891643c62d30b6b07800bc70f0bc148f44cb8c3bee84aa557ae805a conpty.dll
+3d66b23d0a71bb8eed2b77edc8b9df9bf54ce6c8fb74c863a30e760997f80586 OpenConsole.exe
+== case good
+tabs Terminal (58)|Terminal (59)|cmd
+-- app running
+
+21:07:34 conhost.exe                pid 71640  parent 72920  sys\conhost.exe
+21:07:59 tauminus-guard.exe         pid 2292   parent 25560  
+%LA%\io.github.kkloudtarus.tauminus.acc\holder\82deda4d2e427756\tauminus-guard.exe
+21:07:59 OpenConsole.exe            pid 69904  parent 2292   
+%LA%\io.github.kkloudtarus.tauminus.acc\holder\82deda4d2e427756\OpenConsole.exe
+21:07:59 cmd.exe                    pid 30048  parent 2292   sys\cmd.exe
+-- 11 processes
+-- after the app ended (kept terminal)
+21:07:59 tauminus-guard.exe         pid 2292   parent 25560  
+%LA%\io.github.kkloudtarus.tauminus.acc\holder\82deda4d2e427756\tauminus-guard.exe
+21:07:59 OpenConsole.exe            pid 69904  parent 2292   
+%LA%\io.github.kkloudtarus.tauminus.acc\holder\82deda4d2e427756\OpenConsole.exe
+21:07:59 cmd.exe                    pid 30048  parent 2292   sys\cmd.exe
+-- 3 processes
+-- start log
+== case openconsole-missing
+tabs Terminal (59)|Terminal (60)|cmd
+-- app running
+21:08:24 conhost.exe                pid 68736  parent 51760  sys\conhost.exe
+21:08:51 tauminus-guard.exe         pid 69536  parent 72688  
+%LA%\io.github.kkloudtarus.tauminus.acc\holder\e7b6c37efeed8195\tauminus-guard.exe
+21:08:51 conhost.exe                pid 68328  parent 69536  \\?\C:\Windows\system32\conhost.exe
+21:08:51 cmd.exe                    pid 67204  parent 69536  sys\cmd.exe
+-- 11 processes
+-- after the app ended (kept terminal)
+21:08:51 tauminus-guard.exe         pid 69536  parent 72688  
+%LA%\io.github.kkloudtarus.tauminus.acc\holder\e7b6c37efeed8195\tauminus-guard.exe
+21:08:51 conhost.exe                pid 68328  parent 69536  \\?\C:\Windows\system32\conhost.exe
+21:08:51 cmd.exe                    pid 67204  parent 69536  sys\cmd.exe
+-- 3 processes
+-- start log
+2026-12-29T14:08:25.196388Z  WARN tauminus_pty::console_host: terminals use the console host built into Windows error=\\?\C:\work\accept\installed\con
+2026-12-29T14:08:25.382640Z  WARN tauminus_desktop_lib::held: terminals kept without the app use the console host built into Windows error=\\?\C:\work
+== case good-again-1
+tabs Terminal (60)|Terminal (61)|cmd
+-- app running
+21:09:16 conhost.exe                pid 1484   parent 73684  sys\conhost.exe
+21:09:42 tauminus-guard.exe         pid 52880  parent 6572   
+%LA%\io.github.kkloudtarus.tauminus.acc\holder\82deda4d2e427756\tauminus-guard.exe
+21:09:42 OpenConsole.exe            pid 61896  parent 52880  
+%LA%\io.github.kkloudtarus.tauminus.acc\holder\82deda4d2e427756\OpenConsole.exe
+21:09:42 cmd.exe                    pid 38196  parent 52880  sys\cmd.exe
+-- 11 processes
+-- after the app ended (kept terminal)
+21:09:42 tauminus-guard.exe         pid 52880  parent 6572   
+%LA%\io.github.kkloudtarus.tauminus.acc\holder\82deda4d2e427756\tauminus-guard.exe
+21:09:42 OpenConsole.exe            pid 61896  parent 52880  
+%LA%\io.github.kkloudtarus.tauminus.acc\holder\82deda4d2e427756\OpenConsole.exe
+21:09:42 cmd.exe                    pid 38196  parent 52880  sys\cmd.exe
+-- 3 processes
+-- start log
+== case conpty-changed
+tabs Terminal (61)|Terminal (62)|cmd
+-- app running
+21:10:08 conhost.exe                pid 6464   parent 71436  sys\conhost.exe
+21:10:34 tauminus-guard.exe         pid 68060  parent 56632  
+%LA%\io.github.kkloudtarus.tauminus.acc\holder\e7b6c37efeed8195\tauminus-guard.exe
+21:10:34 conhost.exe                pid 72620  parent 68060  \\?\C:\Windows\system32\conhost.exe
+21:10:34 cmd.exe                    pid 60456  parent 68060  sys\cmd.exe
+-- 11 processes
+-- after the app ended (kept terminal)
+21:10:34 tauminus-guard.exe         pid 68060  parent 56632  
+%LA%\io.github.kkloudtarus.tauminus.acc\holder\e7b6c37efeed8195\tauminus-guard.exe
+21:10:34 conhost.exe                pid 72620  parent 68060  \\?\C:\Windows\system32\conhost.exe
+21:10:34 cmd.exe                    pid 60456  parent 68060  sys\cmd.exe
+-- 3 processes
+-- start log
+2026-12-29T14:10:08.315186Z  WARN tauminus_pty::console_host: terminals use the console host built into Windows error=\\?\C:\work\accept\installed\con
+2026-12-29T14:10:08.509148Z  WARN tauminus_desktop_lib::held: terminals kept without the app use the console host built into Windows error=\\?\C:\work
+== case good-again-2
+tabs Terminal (62)|Terminal (63)|cmd
+-- app running
+21:10:59 conhost.exe                pid 68780  parent 71492  sys\conhost.exe
+21:11:25 tauminus-guard.exe         pid 67340  parent 69888  
+%LA%\io.github.kkloudtarus.tauminus.acc\holder\82deda4d2e427756\tauminus-guard.exe
+21:11:25 OpenConsole.exe            pid 73288  parent 67340  
+%LA%\io.github.kkloudtarus.tauminus.acc\holder\82deda4d2e427756\OpenConsole.exe
+21:11:25 cmd.exe                    pid 61956  parent 67340  sys\cmd.exe
+-- 11 processes
+-- after the app ended (kept terminal)
+21:11:25 tauminus-guard.exe         pid 67340  parent 69888  
+%LA%\io.github.kkloudtarus.tauminus.acc\holder\82deda4d2e427756\tauminus-guard.exe
+21:11:25 OpenConsole.exe            pid 73288  parent 67340  
+%LA%\io.github.kkloudtarus.tauminus.acc\holder\82deda4d2e427756\OpenConsole.exe
+21:11:25 cmd.exe                    pid 61956  parent 67340  sys\cmd.exe
+-- 3 processes
+-- start log
+== case both-gone
+tabs Terminal (63)|Terminal (64)|cmd
+-- app running
+21:11:50 conhost.exe                pid 57604  parent 71296  sys\conhost.exe
+21:12:16 tauminus-guard.exe         pid 72416  parent 9240   
+%LA%\io.github.kkloudtarus.tauminus.acc\holder\e7b6c37efeed8195\tauminus-guard.exe
+21:12:16 conhost.exe                pid 69120  parent 72416  \\?\C:\Windows\system32\conhost.exe
+21:12:16 cmd.exe                    pid 73668  parent 72416  sys\cmd.exe
+-- 11 processes
+-- after the app ended (kept terminal)
+21:12:16 tauminus-guard.exe         pid 72416  parent 9240   
+%LA%\io.github.kkloudtarus.tauminus.acc\holder\e7b6c37efeed8195\tauminus-guard.exe
+21:12:16 conhost.exe                pid 69120  parent 72416  \\?\C:\Windows\system32\conhost.exe
+21:12:16 cmd.exe                    pid 73668  parent 72416  sys\cmd.exe
+-- 3 processes
+-- start log
+2026-12-29T14:11:51.102057Z  WARN tauminus_pty::console_host: terminals use the console host built into Windows error=\\?\C:\work\accept\installed\con
+2026-12-29T14:11:51.278120Z  WARN tauminus_desktop_lib::held: terminals kept without the app use the console host built into Windows error=\\?\C:\work
+== restored hashes
+feeef341d891643c62d30b6b07800bc70f0bc148f44cb8c3bee84aa557ae805a conpty.dll
+3d66b23d0a71bb8eed2b77edc8b9df9bf54ce6c8fb74c863a30e760997f80586 OpenConsole.exe
+-- left: 0 processes
+== w1206h done
+
+
+   exit 0

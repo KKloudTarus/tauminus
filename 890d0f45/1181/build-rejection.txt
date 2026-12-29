@@ -1,0 +1,17 @@
+head 890d0f45
+== conpty.dll: sha256 before feeef341d891643c…
+   changed: 8e9d170f566daaec…, git:  M apps/desktop/src-tauri/console-host/1.25.2609.30003/conpty.dll
+   cargo check -p tauminus-desktop: exit 101
+error: failed to run custom build command for `tauminus-desktop v0.1.0 (C:\work\stack\apps\desktop\src-tauri)`
+  thread 'main' (73452) panicked at apps\desktop\src-tauri\build.rs:46:9:
+  the console host file console-host\1.25.2609.30003/conpty.dll does not have the SHA-256 pinned in console-host/SHA256SUMS
+   restored: feeef341d891643c…, git: ''
+== OpenConsole.exe: sha256 before 3d66b23d0a71bb8e…
+   changed: 97105497232d4b58…, git:  M apps/desktop/src-tauri/console-host/1.25.2609.30003/OpenConsole.exe
+   cargo check -p tauminus-desktop: exit 101
+error: failed to run custom build command for `tauminus-desktop v0.1.0 (C:\work\stack\apps\desktop\src-tauri)`
+  thread 'main' (66968) panicked at apps\desktop\src-tauri\build.rs:46:9:
+  the console host file console-host\1.25.2609.30003/OpenConsole.exe does not have the SHA-256 pinned in console-host/SHA256SUMS
+   restored: 3d66b23d0a71bb8e…
+== clone as before: yes
+== rejH done

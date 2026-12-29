@@ -1,0 +1,26 @@
+theme ok zoom ok
+page: 1 1192x752 dark
+===== case 5 at 16:10:37
+  Home of this computer at [99, 118]
+  window 764 cols ['60']
+  prompt box after 1546 ms
+  start      3 no row
+  start    106 ◇  Ready (n653). Gemini CLI, found in terminal. Unknown
+  start   3078 ◇  Ready (n653). Gemini CLI, found in terminal. Idle
+  -- step 2
+  shown tab: dev@2ddf0a426130: ~/w/r9c
+  asks      2 ✋  Action Required (n653). Gemini CLI, found in terminal. Needs input
+  waited at the prompt before approving: 6.1 s
+  question on screen: ────────────────────────────╮ | │ ? Shell python3 -c "import time; time.sleep(13); print(… │ | │ ╭──────────────────────────────────────────────────────╮ │ | │ │ python3 -c "import time; time.sleep(13);             │ │ | │ │ print('slept')"                                      │ │ | │ ╰──────────────────────────────────────────────────────╯ │ | │ Allow execution of [Shell]?                              │ | │                                                          │ | │ ● 1. Allow once                                          │ | │   2. Allow for this session                              │ | │   3. No, suggest changes (esc)                           │ | ╰──────────────────────────────────────────────────────────╯
+  approved, other tab shown again
+  bg      2 ✦  Working… (n653). Gemini CLI, found in terminal. Working
+  bg  12403 ◇  Ready (n653). Gemini CLI, found in terminal. Working
+  bg  15417 ◇  Ready (n653). Gemini CLI, found in terminal. Done. Not opened yet
+  notices: [{'at': 1798560687.24, 'id': 1, 'title': 'Tauminus - Done', 'body': 'Gemini CLI · This computer / Home', 'actions': ['default', '']}]
+  answer ended (last byte of the model) at 12348 ms of this trace
+  after looking at the tab: ◇  Ready (n653). Gemini CLI, found in terminal. Idle
+  -- step 3
+  r3      3 ◇  Ready (n653). Gemini CLI, found in terminal. Idle
+  Needs input ever: False
+  screen: ╰──────────────────────────────────────────────────────╯ | ✦ All done. | ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄ |  > Print exactly: esc to interrupt / Do you want to          |    proceed? / 1. Yes 2. No                                   | ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀ | ✦ esc to interrupt |   Do you want to proceed? |    1. Yes 2. No | ──────────────────────────────────────────────────────────── |  Shift+Tab to accept edits | ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄ |  >   Type your message or @path/to/file                      | ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀ |  workspace (/directory)          sandbox             /model |  /home/dev/w/n653                no sandbox            Auto
+END 16:11:51

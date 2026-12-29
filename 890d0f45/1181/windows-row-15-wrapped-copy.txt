@@ -1,0 +1,6 @@
+== copy 21:23:34
+old {"ipc":2,"copies":1,"rows":[86,86,38,3],"length":210,"expected":210,"newlines":0,"equal":true,"exact":true,"head":"START-0123456789","tail":"456789-END"} | clipboard sequence 1467 1467
+after old -- 0 processes
+installed {"ipc":2,"copies":1,"rows":[86,86,38,3],"length":210,"expected":210,"newlines":0,"equal":true,"exact":true,"head":"START-0123456789","tail":"456789-END"} | clipboard sequence 1467 1467
+after installed -- 0 processes
+   exit 0

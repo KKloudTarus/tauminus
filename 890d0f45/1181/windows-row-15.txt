@@ -1,0 +1,54 @@
+== install v0.1.0 acceptance into installed-old
+installer exit 0
+exe there: True | console-host folder: False
+== run rel010
+w15: vim vim-after pager pager-after wsl ssh pasteDialog paste resize ctrlc vietnamese at wrap
+-- processes while the w15 tab is open
+22:21:05 tauminus-acceptance-old.exe pid 46392  parent 34960  A\installed-old\tauminus-acceptance-old.exe
+22:21:05 msedgewebview2.exe         pid 65700  parent 46392  C:\Program Files (x86)\Microsoft\EdgeWebView\Application\159.0.4402.78\msedgewebview2.exe
+22:21:05 msedgewebview2.exe         pid 8260   parent 65700  C:\Program Files (x86)\Microsoft\EdgeWebView\Application\159.0.4402.78\msedgewebview2.exe
+22:21:05 msedgewebview2.exe         pid 73928  parent 65700  C:\Program Files (x86)\Microsoft\EdgeWebView\Application\159.0.4402.78\msedgewebview2.exe
+22:21:05 msedgewebview2.exe         pid 70356  parent 65700  C:\Program Files (x86)\Microsoft\EdgeWebView\Application\159.0.4402.78\msedgewebview2.exe
+22:21:06 msedgewebview2.exe         pid 74732  parent 65700  C:\Program Files (x86)\Microsoft\EdgeWebView\Application\159.0.4402.78\msedgewebview2.exe
+22:21:06 msedgewebview2.exe         pid 73624  parent 65700  C:\Program Files (x86)\Microsoft\EdgeWebView\Application\159.0.4402.78\msedgewebview2.exe
+22:21:13 conhost.exe                pid 66896  parent 46392  \\?\C:\Windows\system32\conhost.exe
+22:21:13 powershell.exe             pid 71724  parent 46392  sys\WindowsPowerShell\v1.0\powershell.exe
+22:21:18 conhost.exe                pid 73968  parent 46392  \\?\C:\Windows\system32\conhost.exe
+22:21:18 powershell.exe             pid 68616  parent 46392  sys\WindowsPowerShell\v1.0\powershell.exe
+-- 11 processes
+after the end: -- 0 processes
+== run stack-new2
+w15: vim vim-after pager pager-after wsl ssh pasteDialog paste resize ctrlc vietnamese at wrap
+-- processes while the w15 tab is open
+22:22:44 tauminus-acceptance.exe    pid 58964  parent 66496  A\installed\tauminus-acceptance.exe
+22:22:44 conhost.exe                pid 65904  parent 58964  sys\conhost.exe
+22:22:44 msedgewebview2.exe         pid 18092  parent 58964  C:\Program Files (x86)\Microsoft\EdgeWebView\Application\159.0.4402.78\msedgewebview2.exe
+22:22:44 msedgewebview2.exe         pid 71888  parent 18092  C:\Program Files (x86)\Microsoft\EdgeWebView\Application\159.0.4402.78\msedgewebview2.exe
+22:22:44 msedgewebview2.exe         pid 47768  parent 18092  C:\Program Files (x86)\Microsoft\EdgeWebView\Application\159.0.4402.78\msedgewebview2.exe
+22:22:44 msedgewebview2.exe         pid 70072  parent 18092  C:\Program Files (x86)\Microsoft\EdgeWebView\Application\159.0.4402.78\msedgewebview2.exe
+22:22:44 msedgewebview2.exe         pid 60448  parent 18092  C:\Program Files (x86)\Microsoft\EdgeWebView\Application\159.0.4402.78\msedgewebview2.exe
+22:22:44 msedgewebview2.exe         pid 53636  parent 18092  C:\Program Files (x86)\Microsoft\EdgeWebView\Application\159.0.4402.78\msedgewebview2.exe
+22:22:55 tauminus-guard.exe         pid 16524  parent 68720  %LA%\io.github.kkloudtarus.tauminus.acc\holder\82deda4d2e427756\tauminus-guard.exe
+22:22:55 OpenConsole.exe            pid 60592  parent 16524  %LA%\io.github.kkloudtarus.tauminus.acc\holder\82deda4d2e427756\OpenConsole.exe
+22:22:55 powershell.exe             pid 52516  parent 16524  sys\WindowsPowerShell\v1.0\powershell.exe
+-- 11 processes
+after the end: -- 0 processes
+== side by side (steps that differ: last 5 screen lines)
+## vim same
+## vim-after same
+## pager same
+## pager-after same
+## wsl same
+## ssh DIFFERS
+  890d0f45: inverse / dev@600c4ecde2f5:~$ exit / logout / Connection to 127.0.0.1 closed. / PS>
+  v0.1.0: inverse / dev@600c4ecde2f5:~$ exit / logout / Connection to 127.0.0.1 closed. / PS>
+## pasteDialog same
+## paste same
+## resize same
+## ctrlc same
+## vietnamese same
+## at DIFFERS
+  890d0f45: {'x': 292, 'y': 109.9843807220459}
+  v0.1.0: {'x': 292, 'y': 111.9843807220459}
+## wrap same
+== w1626h done

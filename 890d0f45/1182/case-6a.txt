@@ -1,0 +1,26 @@
+trust 105
+0 == r6
+0 AGENTS ~ AGENTS ~ 1 ~ Needs input ~ ( ~ 1 ~ ) ~ Claude Code ~ Home ~ ~ Done ~ ( ~ 1 ~ ) ~ Run sleep 13 please | cx-62778 ~ Codex, found in terminal ~ Activity from OSC 7501. ~ Idle ~ ( ~ 1 ~ ) ~ OC | Test ~ OpenCode, found in terminal ~ Activity from OSC 7501. ~ Unknown ~ ( ~ 1 ~ ) ~
+242 screen shows trust
+647 AGENTS ~ AGENTS ~ 2 ~ Needs input ~ ( ~ 2 ~ ) ~ Claude Code ~ Home ~ ~ dev@2ddf0a426130: ~/w/c6-62893 ~ Claude Code, found in terminal ~ Activity from OSC 7501. ~ Done ~ ( ~ 1 ~ ) ~ Run sleep 13 please | cx-62778 ~ Codex, found in terminal ~ Activity from OSC 7501. ~ Idle ~ ( ~ 1 ~ ) ~ OC | Test ~ OpenCode, found in terminal ~ Activity from OSC 7501. ~ Unknown ~ ( ~ 1 ~ ) ~
+SCREEN
+dev@2ddf0a426130:~/w/c6-62893$ claude
+───────────────────────────────────────────────────────────────────────────────────
+ Trust this folder?
+ /home/dev/w/c6-62893
+ Files here can run code without asking.
+ Learn more: https://code.claude.com/docs/en/permissions
+ ❯ No, exit
+   Yes, I trust this folder
+ enter to confirm · esc to cancel
+dev@2ddf0a426130:~/w/c6-62893$ claude
+───────────────────────────────────────────────────────────────────────────────────
+ Trust this folder?
+ /home/dev/w/c6-62893
+ Files here can run code without asking.
+ Learn more: https://code.claude.com/docs/en/permissions
+ ❯ No, exit
+   Yes, I trust this folder
+ enter to confirm · esc to cancel
+notes []
+tabs ['dev@2ddf0a426130: ~', 'dev@2ddf0a426130: ~ (2)', 'Claude Code', 'Run sleep 13 please | cx-62778', 'dev@2ddf0a426130: ~ (3)', 'OC | Test', 'dev@2ddf0a426130: ~/w/c6-62893']

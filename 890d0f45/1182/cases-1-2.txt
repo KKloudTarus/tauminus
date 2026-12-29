@@ -1,0 +1,15 @@
+['dev@2ddf0a426130: ~', 'dev@2ddf0a426130: ~ (2)'] Local shell ~ Home ~ Nothing needs attention ~ 
+['dev@2ddf0a426130: ~', 'dev@2ddf0a426130: ~ (2)', 'Claude Code', '[ . ] Action Required | Run sleep 13 please | cx-62778', 'dev@2ddf0a426130: ~ (3)']
+two ask 53
+MARKS []
+s3-r1 {'heading': '2', 'bar': '2 need attention'}
+ list:  ~ AGENTS ~ 2 ~  ~  ~ Needs input ~ ( ~ 2 ~ ) ~  ~ Claude Code ~ Home ~ now ~  ~  ~  ~  ~ [ . ] Action Required | Run sleep 13 please | cx-62778 ~ Codex, found in terminal ~  ~ Activity from OSC 7501. ~ Unknown ~ ( ~ 1 ~ ) ~  ~ Codex ~ pair59768 ~ now ~  ~  ~ 
+ popover: 
+ rail: ['Agents, 2 need attention']
+ narrow: ['Agents, 2 need attention']
+one left after 0.55 s {'heading': '1', 'bar': '1 needs attention'}
+s3-r2 {'heading': '1', 'bar': '1 needs attention'}
+ list:  ~ AGENTS ~ 1 ~  ~  ~ Needs input ~ ( ~ 1 ~ ) ~  ~ Claude Code ~ Home ~ now ~  ~  ~ Working ~ ( ~ 1 ~ ) ~  ~  ~ ⠴ Run sleep 13 please | cx-62778 ~ Codex, found in terminal ~  ~ Activity from OSC 7501. ~ Unknown ~ ( ~ 1 ~ ) ~  ~ Codex ~ pair59768 ~ now ~  ~  ~ 
+ popover: 
+ rail: ['Agents, 1 needs attention']
+ narrow: ['Agents, 1 needs attention']

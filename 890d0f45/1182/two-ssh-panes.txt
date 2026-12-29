@@ -1,0 +1,21 @@
+16:43:33 host list This computer | rig
+16:43:35 open Open terminal
+16:43:47 tabs ['dev@600c4ecde2f5: ~'] dev@600c4ecde2f5:~$   | dev@600c4ecde2f5:~$  
+16:43:47 host project at None
+16:43:52 ===== two
+16:43:52 notices on {'notify.input': True, 'notify.completed': True, 'notify.failed': True, 'notify.transfer': True, 'notify.connection': True, 'notify.sound': False, 'notify.os': True, 'notify.quiet': False, 'notify.mute': False}
+16:43:53 host dev@600c4ecde2f5:~/l5/w/pair62632$   | dev@600c4ecde2f5:~/l5/w/pair62632$  
+16:43:53 project added
+16:44:07 tree item ^pair62632 [99, 240]
+16:44:19 tabs 0 -> 1 dev@600c4ecde2f5: ~/l5/w/pair62632 | dev@600c4ecde2f5:~/l5/w/pair62632$   | dev@600c4ecde2f5:~/l5/w/pair62632$  
+16:44:27 tabs 1 -> 2 dev@600c4ecde2f5: ~/l5/w/pair62632 (2) | dev@600c4ecde2f5:~/l5/w/pair62632$   | dev@600c4ecde2f5:~/l5/w/pair62632$  
+16:44:28 host dev@600c4ecde2f5:~/l5/w/twoa2667$   | dev@600c4ecde2f5:~/l5/w/twoa2667$  
+16:44:46 tabs 2 -> 3 dev@600c4ecde2f5: ~/l5/w/pair62632 (2) | dev@600c4ecde2f5:~/l5/w/pair62632$   | dev@600c4ecde2f5:~/l5/w/pair62632$  
+16:44:47 host dev@600c4ecde2f5:~/l5/w/twob2686$   | dev@600c4ecde2f5:~/l5/w/twob2686$  
+16:45:00 both asked, a third tab shown 3.94 s after the first Enter
+  two      2 OC | Test. OpenCode, found in terminal. Working | OC | Test (2). OpenCode, found in terminal. Working
+  two   5229 OC | Test. OpenCode, found in terminal. Done. Not opened yet | OC | Test (2). OpenCode, found in terminal. Working
+  two   5647 OC | Test. OpenCode, found in terminal. Done. Not opened yet | OC | Test (2). OpenCode, found in terminal. Done. Not opened yet
+16:45:17 notices (s after the first Enter) [(10.71, '1', 'Tauminus - Done', 'OpenCode · rig / pair62632')]
+16:45:23 tree item ^Home$ [99, 118]
+16:45:26 END

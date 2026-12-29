@@ -1,0 +1,39 @@
+15:26:07 == start; processes that Tauminus reads are listed by the wrapper
+15:26:07 ===== opencode
+15:26:20 shell PS C:\Users\user> wsl -d tauminus-wsl-1184 -u dev --cd ~ | dev@pc:~$  
+15:26:27 in dev@pc:~/l5/w/opencode7840$  
+15:26:27 -- step 2
+15:27:12   2 0 no row
+15:27:12   2 5565 OpenCode, found in terminal. Idle
+15:27:12 -- step 3
+15:27:18   3 0 OpenCode, found in terminal. Idle
+15:27:18                                   |       ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀      |       ~/l5/w/opencode7840                       shift+tab agents  ctrl+p commands      |                                                                                2.6.7  
+15:27:18 -- step 4
+15:27:33   4 0 OpenCode, found in terminal. Idle
+15:27:33   4 60 OpenCode, found in terminal. Working
+15:27:33   4 6180 OpenCode, found in terminal. Idle
+15:27:33 -- step 5
+15:27:39   5 asks 1 OpenCode, found in terminal. Idle
+15:27:39   5 asks 21 OpenCode, found in terminal. Working
+15:27:39   5 asks 101 OpenCode, found in terminal. Needs input: permission
+15:27:58   5 approved 0 OpenCode, found in terminal. Needs input: permission
+15:27:58   5 approved 42 OpenCode, found in terminal. Working
+15:27:58   5 approved 13164 OpenCode, found in terminal. Idle
+15:27:58 -- step 6
+15:28:03   6 asks 0 OpenCode, found in terminal. Idle
+15:28:03   6 asks 20 OpenCode, found in terminal. Working
+15:28:03   6 asks 100 OpenCode, found in terminal. Needs input: permission
+15:28:08   6 refused 0 OpenCode, found in terminal. Needs input: permission
+15:28:08   6 refused 81 OpenCode, found in terminal. Working
+15:28:08   6 refused 101 OpenCode, found in terminal. Idle
+15:28:20   6 next 0 OpenCode, found in terminal. Idle
+15:28:20   6 next 21 OpenCode, found in terminal. Working
+15:28:20   6 next 6103 OpenCode, found in terminal. Idle
+15:28:20 -- step 7
+15:28:33   7 after Esc 1 OpenCode, found in terminal. Working
+15:28:33   7 after Esc 67 OpenCode, found in terminal. Idle
+15:28:33 -- step 13
+15:28:39   13 0 OpenCode, found in terminal. Unknown
+15:28:39   13 2601 no row
+15:28:39   Session   Test |   Continue  opencode -s ses_d3d963dceffeWoJjcyTFdKrYWW | dev@pc:~/l5/w/opencode7840$  
+15:28:39 END

@@ -1,0 +1,29 @@
+15:28:53 == start; processes that Tauminus reads are listed by the wrapper
+15:28:53 ===== claude
+15:29:06 shell PS C:\Users\user> wsl -d tauminus-wsl-1184 -u dev --cd ~ | dev@pc:~$  
+15:29:12 in dev@pc:~/l5/w/claude3161$  
+15:29:14 -- start
+15:29:24   start 0 no row
+15:29:24   start 5211 Claude Code, found in terminal. Needs input: permission
+15:29:24 ─────────────────────────────────────────────────────────────────── |  Trust this folder? |  /home/dev/l5/w/claude3161 |  Files here can run code without asking. |  Learn more: https://code.claude.com/docs/en/permissions |  ❯ No, exit |    Yes, I trust this folder |  enter to confirm · esc to cancel
+15:29:24 -- accept
+15:29:36   accepted 1 Claude Code, found in terminal. Needs input: permission
+15:29:36   accepted 22 Claude Code, found in terminal. Unknown
+15:29:36   accepted 61 Claude Code, found in terminal. Idle
+15:29:37 -- count
+15:29:53   count 1 Claude Code, found in terminal. Idle
+15:29:53   count 41 Claude Code, found in terminal. Working
+15:29:53   count 5961 Claude Code, found in terminal. Working # 60 on screen
+15:29:53   count 6064 Claude Code, found in terminal. Idle # 60 on screen
+15:29:53 -- quit
+15:30:00   quit 0 Claude Code, found in terminal. Idle # 60 on screen
+15:30:00   quit 21 Claude Code, found in terminal. Unknown
+15:30:00   quit 3023 no row
+15:30:00 claude --permission-mode default --resume 73b7fac7-eac4-485e-98af-e3ed6f69555d | dev@pc:~/l5/w/claude3161$  
+15:30:00 ===== codex
+15:30:13 shell PS C:\Users\user> wsl -d tauminus-wsl-1184 -u dev --cd ~ | PS C:\Users\user> wsl -d tauminus-wsl-1184 -u dev --cd ~
+15:30:15 ERROR Error: not my distro: PS C:\Users\user> wsl -d tauminus-wsl-1184 -u dev --cd ~ | PS C:\Users\user> wsl -d tauminus-wsl-1184 -u dev --cd ~
+15:30:15 ===== opencode
+15:30:28 shell PS C:\Users\user> wsl -d tauminus-wsl-1184 -u dev --cd ~ | PS C:\Users\user> wsl -d tauminus-wsl-1184 -u dev --cd ~
+15:30:30 ERROR Error: not my distro: PS C:\Users\user> wsl -d tauminus-wsl-1184 -u dev --cd ~ | PS C:\Users\user> wsl -d tauminus-wsl-1184 -u dev --cd ~
+15:30:31 END

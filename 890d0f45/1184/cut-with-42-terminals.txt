@@ -1,0 +1,18 @@
+16:19:47 settings ok
+16:20:05 host list This computer | rig
+16:20:07 open Open terminal
+16:20:19 tabs ['dev@600c4ecde2f5: ~/l5/w/pair59768', 'dev@600c4ecde2f5: ~ (2)'] dev@600c4ecde2f5:~$   | dev@600c4ecde2f5:~$  
+16:20:19 host project at None
+16:20:24 first ['dev@600c4ecde2f5: ~/l5/w/opencode9579', 'dev@600c4ecde2f5: ~/l5/w/pair59768', 'dev@600c4ecde2f5: ~ (2)'] dev@600c4ecde2f5:~$   | dev@600c4ecde2f5:~$   | bar rig ~ Nothing needs attention ~ 
+16:20:24 END
+16:20:24 ===== many 32
+16:21:07 terminal 8 ready after ms 2
+16:21:51 terminal 16 ready after ms 3
+16:22:35 terminal 24 ready after ms 2
+16:23:19 terminal 32 ready after ms 2
+16:23:19 tabs 42 rig ~ Nothing needs attention ~ 
+16:23:19 network cut
+16:24:34 network back rig ~ Nothing needs attention ~ 
+16:24:40 new terminal ready after ms 1 dev@600c4ecde2f5:~$   | dev@600c4ecde2f5:~$  
+16:25:18 all old terminals looked at after s 44 not back [] rig ~ Nothing needs attention ~ 
+16:25:18 END

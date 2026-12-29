@@ -1,0 +1,24 @@
+== row 1
+prompt box after 1645 ms
+  r1      3 ◇  Ready (gw713). Gemini CLI, found in terminal. Unknown
+  r1   3077 ◇  Ready (gw713). Gemini CLI, found in terminal. Idle
+== row 6
+row 6: None
+== row 2
+  r2a      2 ✋  Action Required (gw713). Gemini CLI, found in terminal. Needs input
+  screen:                                                │ | │   2. Allow for this session                                                     │ | │   3. No, suggest changes (esc)                                                  │ | ╰─────────────────────────────────────────────────────────────────────────────────╯
+  approved
+  r2b      4 ✋  Action Required (gw713). Gemini CLI, found in terminal. Needs input
+  r2b    138 ✦  Working… (gw713). Gemini CLI, found in terminal. Working
+  r2b  13134 ◇  Ready (gw713). Gemini CLI, found in terminal. Working
+  r2b  16202 ◇  Ready (gw713). Gemini CLI, found in terminal. Idle
+== row 3
+  r3      2 ◇  Ready (gw713). Gemini CLI, found in terminal. Idle
+  screen:            | ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀ |  workspace (/directory)                      sandbox                        /model |  /home/dev/w/gw713                           no sandbox                       Auto
+== row 7
+  before Esc: ✦  Working… (gw713). Gemini CLI, found in terminal. Working
+  r7      2 ✦  Working… (gw713). Gemini CLI, found in terminal. Working
+  r7    104 ◇  Ready (gw713). Gemini CLI, found in terminal. Working
+  r7   3172 ◇  Ready (gw713). Gemini CLI, found in terminal. Idle
+  screen: ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀ |  workspace (/directory)                      sandbox                        /model |  /home/dev/w/gw713                           no sandbox                       Auto
+total 77 s

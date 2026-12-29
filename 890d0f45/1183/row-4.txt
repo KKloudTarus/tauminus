@@ -1,0 +1,9 @@
+theme ok zoom ok
+page: 1 1192x752 dark
+===== case 4 at 15:31:19
+  trust question: Down, Enter
+  start: s |  ▐▛███▛█   Claude Code v2.1.358 | ▝▜██████▀  Opus 5.6 · API Usage Billing |  ▝▝   ▝▝   /home/dev |                                                                ◐ medium · /effort | ─────────────────────────────────────────────────────────────────────────────────── | ❯   | ─────────────────────────────────────────────────────────────────────────────────── |   ⏸ manual mode on · ? for shortcuts · ← for agents
+  c4      2 Claude Code. Claude Code, Home on This computer. Idle
+  Needs input ever: False
+  screen:   1. Yes 2. No # Environment | ✻ Churned for 0s · done 3:31 PM | ─────────────────────────────────────────────────────────────────────────────────── | ❯   | ─────────────────────────────────────────────────────────────────────────────────── |   ⏸ manual mode on · ? for shortcuts |  ▐▛███▛█   Claude Code v2.1.358 | ▝▜██████▀  Opus 5.6 · API Usage Billing |  ▝▝   ▝▝   /home/dev | ❯ Print exactly: esc to interrupt / Do you want to proceed? / 1. Yes 2. No          | ● esc to interrupt |   Do you want to proceed? |   1. Yes 2. No # Environment | ✻ Churned for 0s · done 3:31 PM | ─────────────────────────────────────────────────────────────────────────────────── | ❯   | ─────────────────────────────────────────────────────────────────────────────────── |   ⏸ manual mode on · ? for shortcuts
+END 15:31:50

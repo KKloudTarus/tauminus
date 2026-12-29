@@ -1,0 +1,18 @@
+== plain 21:14:39
+
+== powershell.exe query | rows: no row | PS C:\Users\user> \                                                                    / PS C:\Users\user> Get-Content -Raw C:\work/accept/r/q.txt | Write / -Host -NoNewline / PS C:\Users\user> \                                                                   
+   after: PS C:\Users\user> echo alive / alive / PS C:\Users\user>  
+   forged report 1 ms: no row
+   after the shell ended: no row
+== cmd.exe query | rows: no row | (c) Microsoft Corporation. All rights reserved. / C:\Users\user>type C:\work\accept\r\q.txt / C:\Users\user>^[]7501;?:states=idle,working,done,blocked,error:kinds=permission,questi / on,auth^[\ 
+   after: C:\Users\user>echo alive / alive / C:\Users\user> 
+   forged report 1 ms: no row
+   forged report 61 ms: cmd. Claude Code, found in terminal. Needs input: permission
+   after the shell ended: no row
+== bash.exe query | rows: no row | user@pc MINGW64 ~ / $ printf '\033]7501;?\033\\' / user@pc MINGW64 ~ / $ 7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth 
+   after: alive / user@pc MINGW64 ~ / $  
+   forged report 1 ms: no row
+   after the shell ended: no row
+
+after -- 0 processes
+   exit 0

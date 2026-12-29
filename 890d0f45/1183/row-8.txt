@@ -1,0 +1,7 @@
+before:  ~ AGENTS ~ 0 ~  ~ Done ~ ( ~ 1 ~ ) ~  ~  ~ Claude Code (4) ~ Claude Code, found in terminal ~  ~ Activity from OSC 7501. ~ Idle ~ ( ~ 7 ~ ) ~  ~ Claude Code (3) ~ Home ~ 2m ~  ~  ~  ~ Claude Code (2) ~ Home ~ 2m ~  ~  ~  ~  ~ Cla
+  r8      3  ~ AGENTS ~ 0 ~  ~ Done ~ ( ~ 1 ~ ) ~  ~  ~ Claude Code (4) ~ Claude Code, found in terminal ~  ~ Activity from OSC 7501. ~ Idle ~ ( ~ 7 ~ ) ~  ~ Claude Code (3) ~ Home ~ 2m ~  ~  ~  ~ Claude Code (2) ~ Home ~ 2m ~  ~  ~  ~  ~ Cla
+  r8  11170  ~ AGENTS ~ 0 ~  ~ Done ~ ( ~ 1 ~ ) ~  ~  ~ Claude Code (4) ~ Claude Code, found in terminal ~  ~ Activity from OSC 7501. ~ Idle ~ ( ~ 7 ~ ) ~  ~ Claude Code (3) ~ Home ~ 3m ~  ~  ~  ~ Claude Code (2) ~ Home ~ 3m ~  ~  ~  ~  ~ Cla
+  screen: EXIT=0 | dev@2ddf0a426130:~/w/p798$   | dev@2ddf0a426130:~/w/p798$ claude -p "hi"; echo EXIT=$? | Understood, I leave it. | EXIT=0 | dev@2ddf0a426130:~/w/p798$  
+row 8: rows seen: [' ~ AGENTS ~ 0 ~  ~ Done ~ ( ~ 1 ~ ) ~  ~  ~ Claude Code (4) ~ Claude Code, found in terminal ~  ~ Activity from OSC 7501. ~ Idle ~ ( ~ 7 ~ ) ~  ~ Claude Code (3) ~ Home ~ 2m ~  ~  ~  ~ Claude Code (2) ~ Home ~ 2m ~  ~  ~  ~  ~ Cla', ' ~ AGENTS ~ 0 ~  ~ Done ~ ( ~ 1 ~ ) ~  ~  ~ Claude Code (4) ~ Claude Code, found in terminal ~  ~ Activity from OSC 7501. ~ Idle ~ ( ~ 7 ~ ) ~  ~ Claude Code (3) ~ Home ~ 3m ~  ~  ~  ~ Claude Code (2) ~ Home ~ 3m ~  ~  ~  ~  ~ Cla']
+row 8: notices since: []
+total 23 s

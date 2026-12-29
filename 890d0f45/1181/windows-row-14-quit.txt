@@ -1,0 +1,60 @@
+== quit 21:12:43
+console host folder: 1.25.2609.30003
+== case good
+-- new cmd tab: tabs Terminal (64)|Terminal (65)|cmd
+-- picture of the open terminal: shot u-wquith-good-open
+-- processes with the terminal open
+
+21:12:44 tauminus-acceptance.exe    pid 69808  parent 69616  A\installed\tauminus-acceptance.exe
+21:12:44 conhost.exe                pid 69284  parent 69808  sys\conhost.exe
+21:13:10 tauminus-guard.exe         pid 67560  parent 71184  
+%LA%\io.github.kkloudtarus.tauminus.acc\holder\82deda4d2e427756\tauminus-guard.exe
+21:13:10 OpenConsole.exe            pid 70844  parent 67560  
+%LA%\io.github.kkloudtarus.tauminus.acc\holder\82deda4d2e427756\OpenConsole.exe
+21:13:10 cmd.exe                    pid 69964  parent 67560  sys\cmd.exe
+-- 11 processes
+LOCKED \tauminus-acceptance.exe: The process cannot access the file 
+'C:\work\accept\installed\tauminus-acceptance.exe' because it is being used by another process.
+LOCKED \console-host\1.25.2609.30003\conpty.dll: The process cannot access the file 
+'C:\work\accept\installed\console-host\1.25.2609.30003\conpty.dll' because it is being used by 
+another process.
+LOCKED \console-host\1.25.2609.30003\OpenConsole.exe: The process cannot access the file 
+'C:\work\accept\installed\console-host\1.25.2609.30003\OpenConsole.exe' because it is being used 
+by another process.
+-- locked files in install folder: 3
+-- Quit dialog: Quit tauminus? | The terminals below go on without the app. You find them again when you open it. | GOES ON WITHOUT THE APP | cmd | STOPS ON THIS COMPUTER | 67 local terminal and agent tabs | Quit tauminus | Quit and end terminals | Cancel
+-- processes 8 s after Quit and end terminals
+-- 0 processes
+-- locked files in install folder: 0
+-- start log
+-- nothing of ours runs
+== case openconsole-missing
+-- new cmd tab: tabs Terminal (65)|powershell|cmd
+-- picture of the open terminal: shot u-wquith-openconsole-missing-open
+-- processes with the terminal open
+21:13:41 tauminus-acceptance.exe    pid 73576  parent 41948  A\installed\tauminus-acceptance.exe
+21:13:41 conhost.exe                pid 72788  parent 73576  sys\conhost.exe
+21:13:42 tauminus-guard.exe         pid 47164  parent 66100  
+%LA%\io.github.kkloudtarus.tauminus.acc\holder\e7b6c37efeed8195\tauminus-guard.exe
+21:13:42 conhost.exe                pid 67572  parent 47164  \\?\C:\Windows\system32\conhost.exe
+21:14:07 tauminus-guard.exe         pid 70368  parent 67900  
+%LA%\io.github.kkloudtarus.tauminus.acc\holder\e7b6c37efeed8195\tauminus-guard.exe
+21:14:07 conhost.exe                pid 56592  parent 70368  \\?\C:\Windows\system32\conhost.exe
+21:14:07 cmd.exe                    pid 73272  parent 70368  sys\cmd.exe
+-- 14 processes
+LOCKED \tauminus-acceptance.exe: The process cannot access the file 
+'C:\work\accept\installed\tauminus-acceptance.exe' because it is being used by another process.
+-- locked files in install folder: 1
+-- Quit dialog: Quit tauminus? | The terminals below go on without the app. You find them again when you open it. | GOES ON WITHOUT THE APP | powershell | cmd | STOPS ON THIS COMPUTER | 67 local terminal and agent tabs | Quit tauminus | Quit and end terminals | Cancel
+-- processes 8 s after Quit and end terminals
+-- 0 processes
+-- locked files in install folder: 0
+-- start log
+2026-12-29T14:13:41.796687Z  WARN tauminus_pty::console_host: terminals use the console host built into Windows error=\\?\C:\work\accept\installed\console-host\1.25.2609.30003\OpenConsole.ex
+2026-12-29T14:13:41.943777Z  WARN tauminus_desktop_lib::held: terminals kept without the app use the console host built into Windows error=\\?\C:\work\accept\installed\console-host\1.25.2609
+-- nothing of ours runs
+== OpenConsole.exe back, same hash: True
+== wquith done
+
+
+   exit 0
