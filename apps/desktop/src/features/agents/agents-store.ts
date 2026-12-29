@@ -159,8 +159,23 @@ export class AgentsStore {
     );
   }
 
-  markShown(key: AgentKeyView, serial: string): Promise<void> {
-    return this.#client.seen(key, this.device, serial);
+  readonly #shown = { desktop: new Map<string, string>(), phone: new Map<string, string>() };
+
+  async markShown(key: AgentKeyView, serial: string): Promise<void> {
+    const device = this.device;
+    const shown = this.#shown[device];
+    const id = agentKeyId(key);
+    shown.set(id, serial);
+    this.#rebuild();
+    try {
+      await this.#client.seen(key, device, serial);
+    } catch (error) {
+      if (shown.get(id) === serial) {
+        shown.delete(id);
+        this.#rebuild();
+      }
+      throw error;
+    }
   }
 
   constructor(client: AgentsClient, device: "desktop" | "phone" = "desktop") {
@@ -270,6 +285,13 @@ export class AgentsStore {
     if (this.#disposed) return;
     const before = this.#snapshot.rows;
     this.#rows = applyAgentEvent(this.#rows, event);
+    for (const device of ["desktop", "phone"] as const) {
+      for (const [id, serial] of this.#shown[device]) {
+        const row = this.#rows.get(id);
+        const unseen = device === "desktop" ? row?.unseen : row?.phoneUnseen;
+        if (!unseen || row?.resultSerial !== serial) this.#shown[device].delete(id);
+      }
+    }
     if (event.kind === "row" && event.attention) {
       const { attention, row } = event;
       const result = attention === "completed" || attention === "failed";
@@ -325,10 +347,11 @@ export class AgentsStore {
    * Apply device-local presentation to the backend's rows. O(n).
    */
   #viewRows(rows: AgentRowView[]): ListedAgent[] {
-    if (this.#unread.size === 0 && this.#cancels.size === 0) return rows;
+    const shown = this.#shown[this.device];
+    if (this.#unread.size === 0 && this.#cancels.size === 0 && shown.size === 0) return rows;
     return rows.map((row) => {
       const id = agentKeyId(row.key);
-      const unseen = row.unseen || this.#unread.has(id);
+      const unseen = this.#unread.has(id) || (row.unseen && shown.get(id) !== row.resultSerial);
       const cancel = this.#cancels.get(id);
       if (cancel) return { ...row, unseen, cancelling: true };
       return unseen === row.unseen ? row : { ...row, unseen };
@@ -392,7 +415,9 @@ export class AgentsStore {
     const row = this.#rows.get(id);
     if (!row) return;
     this.#unread.delete(id);
-    void this.markShown(key, row.resultSerial).catch((error: unknown) => onError(messageOf(error)));
+    void this.#client
+      .seen(key, this.device, row.resultSerial)
+      .catch((error: unknown) => onError(messageOf(error)));
     this.#rebuild();
   }
 

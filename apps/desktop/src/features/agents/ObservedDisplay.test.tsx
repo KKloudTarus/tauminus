@@ -51,7 +51,11 @@ function observed(patch: Partial<ObservedAgentView> & { sessionId: string }): Ob
   };
 }
 
-async function boot(agentSessions: AgentsClient = fakeAgents, lifecycle?: FakeLifecycle) {
+async function boot(
+  agentSessions: AgentsClient = fakeAgents,
+  lifecycle?: FakeLifecycle,
+  width = 1400,
+) {
   const shell = new Workbench({
     sessions: fakeSessions,
     hosts: fakeHosts(),
@@ -67,7 +71,7 @@ async function boot(agentSessions: AgentsClient = fakeAgents, lifecycle?: FakeLi
   shells.push(shell);
   shell.windowLayout.setSidebar({ form: "tree", width: 300 });
   await render(
-    <div style={{ width: 1400, height: 700 }}>
+    <div style={{ width, height: 700 }}>
       <Root shell={shell} />
     </div>,
   );
@@ -489,6 +493,29 @@ it("names the screen rule and its version in Session info, and no text of the sc
   expect(field("Matched rule")).toBeUndefined();
 });
 
+it("shows Idle while seen is pending and restores Done if the mark fails", async () => {
+  const shell = await boot();
+  shell.workspace.newTab(HOME_TERMINAL);
+  shell.workspace.newTab(HOME_TERMINAL);
+  const [behind, front] = await sessions(shell, 2);
+  let fail!: (error: Error) => void;
+  const pending = new Promise<void>((_, reject) => {
+    fail = reject;
+  });
+  const seen = vi.spyOn(source, "seen").mockReturnValueOnce(pending);
+  source.put(observed({ sessionId: front!, activity: "working" }));
+  await expect.element(observedRows()).toHaveAccessibleName(/Working$/);
+  const done = { activity: "idle", result: "completed", resultSerial: "1", unseen: true } as const;
+  source.put(observed({ sessionId: front!, ...done, revision: 2 }));
+  await expect.element(observedRows()).toHaveAccessibleName(/Idle$/);
+  expect(agents().getByRole("heading", { name: "Done (1)" }).elements()).toHaveLength(0);
+  source.put(observed({ sessionId: behind!, ...done }));
+  await expect.element(agents().getByRole("heading", { name: "Done (1)" })).toBeVisible();
+  fail(new Error("offline"));
+  await expect.element(agents().getByRole("heading", { name: "Done (2)" })).toBeVisible();
+  expect(seen).toHaveBeenCalledTimes(1);
+});
+
 it("marks a found run's result seen once its pane is on show, and not before", async () => {
   const shell = await boot();
   shell.workspace.newTab(HOME_TERMINAL);
@@ -513,6 +540,29 @@ it("marks a found run's result seen once its pane is on show, and not before", a
   expect(front).not.toBe(behind);
 });
 
+it("only a live observed notice dismisses Sidebar and takes focus from Search hosts", async () => {
+  const lifecycle = new FakeLifecycle();
+  const shell = await boot(fakeAgents, lifecycle, 540);
+  shell.workspace.newTab(HOME_TERMINAL);
+  const pane = shell.workspace.activeTab!.focused;
+  shell.workspace.newTab(HOME_TERMINAL);
+  const [behind] = await sessions(shell, 2);
+  source.put(observed({ sessionId: behind!, observationId: "live", activity: "needsInput" }));
+  await vi.waitFor(() => expect(shell.getState().frameMode).toBe("narrow"));
+  shell.windowLayout.setNavSheet(true);
+  const sidebar = page.getByRole("dialog", { name: "Sidebar" });
+  await sidebar.getByRole("button", { name: "More host actions" }).click();
+  await page.getByRole("menuitem", { name: "Search hosts" }).click();
+  const search = sidebar.getByRole("searchbox", { name: "Search hosts" });
+  await expect.element(search).toHaveFocus();
+  lifecycle.openObservedNotice("gone", 1);
+  await expect.element(search).toHaveFocus();
+  lifecycle.openObservedNotice("live", 1);
+  await expect.element(sidebar).not.toBeInTheDocument();
+  const input = shell.workspace.terminal(pane)!.terminal.textarea!;
+  await vi.waitFor(() => expect(document.activeElement).toBe(input));
+});
+
 it("focuses the pane of a found run's notice, and nothing once the run is replaced", async () => {
   const lifecycle = new FakeLifecycle();
   const shell = await boot(fakeAgents, lifecycle);
@@ -533,6 +583,53 @@ it("focuses the pane of a found run's notice, and nothing once the run is replac
   lifecycle.openObservedNotice("o9", 2);
   expect(shell.workspace.activeTab?.id).not.toBe(front);
 });
+
+it("opens only the latest observed notice once its row reaches the pane", async () => {
+  const lifecycle = new FakeLifecycle();
+  const shell = await boot(fakeAgents, lifecycle);
+  shell.workspace.newTab(HOME_TERMINAL);
+  const target = shell.workspace.activeTab!;
+  shell.workspace.newTab(HOME_TERMINAL);
+  const [behind, front] = await sessions(shell, 2);
+  const show = vi.spyOn(shell.savedWorkspaces, "showAgentPane");
+  const terminal = shell.workspace.terminal(target.focused)!;
+  const attaching = vi.spyOn(terminal, "sessionId", "get").mockReturnValue(undefined);
+  lifecycle.openObservedNotice("old", 1);
+  lifecycle.openObservedNotice("live", 2);
+  source.put(observed({ sessionId: front!, observationId: "old" }));
+  const row = observed({ sessionId: behind!, observationId: "live", generation: 2 });
+  source.put(row);
+  await Promise.resolve();
+  expect(show).not.toHaveBeenCalled();
+  attaching.mockRestore();
+  shell.workspace.renameTab(target.id, "attached");
+  const input = terminal.terminal.textarea!;
+  await vi.waitFor(() => expect(document.activeElement).toBe(input));
+  source.put({ ...row, revision: 2 });
+  expect(show).toHaveBeenCalledTimes(1);
+});
+
+it.each(["focus", "replacement"] as const)(
+  "drops a pending observed notice after a newer %s",
+  async (change) => {
+    const lifecycle = new FakeLifecycle();
+    const shell = await boot(fakeAgents, lifecycle);
+    shell.workspace.newTab(HOME_TERMINAL);
+    shell.workspace.newTab(HOME_TERMINAL);
+    const [behind] = await sessions(shell, 2);
+    const front = shell.workspace.activeTab!.id;
+    lifecycle.openObservedNotice("old", 1);
+    if (change === "focus")
+      agents().getByRole("button", { name: "Group agents by host" }).element().focus();
+    source.put(observed({ sessionId: behind!, observationId: "old" }));
+    if (change === "replacement") {
+      source.remove("old");
+      source.put(observed({ sessionId: behind!, observationId: "next", generation: 2 }));
+    }
+    await Promise.resolve();
+    expect(shell.workspace.activeTab?.id).toBe(front);
+  },
+);
 
 it("leads its group with an unseen found run and marks it not opened yet, until seen", async () => {
   const shell = await boot();

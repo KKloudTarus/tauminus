@@ -1098,6 +1098,24 @@ describe("the seen watcher", () => {
     expect(agents.seenCalls).toHaveLength(1);
   });
 
+  it("shows a watched agent as Idle until a rejected seen restores its result", async () => {
+    const { app, agents, key } = await hostRow();
+    let fail!: (error: Error) => void;
+    const pending = new Promise<void>((_, reject) => {
+      fail = reject;
+    });
+    const seen = vi.spyOn(agents, "seen").mockReturnValueOnce(pending);
+    agents.report(key, { activity: "working" });
+    agents.report(key, { activity: "idle", result: "completed", unseen: true });
+    await waitFor(() => expect(seen).toHaveBeenCalledTimes(1));
+    const group = () => app.agentSessions!.getSnapshot().groups[0]?.id;
+    expect(group()).toBe("idle");
+    fail(new Error("offline"));
+    await waitFor(() => expect(group()).toBe("done"));
+    expect(seen).toHaveBeenCalledTimes(1);
+    seen.mockRestore();
+  });
+
   it("marks a second result that arrives during a pending seen, with exactly two calls", async () => {
     const { agents, key } = await hostRow();
     // Hold the seen call open so a second result can land while it is pending.

@@ -9,7 +9,7 @@ use tauminus_domain::HostId;
 use tauminus_domain::settings::Value;
 use tauri::{AppHandle, Manager, Runtime};
 
-use crate::agents::AgentKeyView;
+use super::agents::Clicked;
 
 /// Shows a native notice. A click on it opens `agent`, where it names one.
 pub(crate) fn show<R: Runtime>(
@@ -17,35 +17,19 @@ pub(crate) fn show<R: Runtime>(
     title: &str,
     body: &str,
     sound: bool,
-    agent: Option<&AgentKeyView>,
+    agent: Option<&Clicked>,
 ) -> tauri_plugin_notification::Result<()> {
     #[cfg(target_os = "macos")]
     if super::mac::show(title, body, sound, agent) {
         return Ok(());
     }
-    let mut item = builder(app, title, body, sound);
-    if let Some(key) = agent {
-        item = item.extra("agentSession", key);
+    let item = builder(app, title, body, sound);
+    match agent {
+        Some(Clicked::Agent(key)) => item.extra("agentSession", key),
+        Some(Clicked::Observed(run)) => item.extra("observedRun", run),
+        None => item,
     }
-    item.show()
-}
-
-/// As [`show`], for a run found in a terminal: a click focuses its pane where
-/// the plugin reports clicks.
-pub(crate) fn show_observed<R: Runtime>(
-    app: &AppHandle<R>,
-    title: &str,
-    body: &str,
-    sound: bool,
-    run: &impl serde::Serialize,
-) -> tauri_plugin_notification::Result<()> {
-    #[cfg(target_os = "macos")]
-    if super::mac::show(title, body, sound, None) {
-        return Ok(());
-    }
-    builder(app, title, body, sound)
-        .extra("observedRun", run)
-        .show()
+    .show()
 }
 
 fn builder<R: Runtime>(

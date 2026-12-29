@@ -946,7 +946,7 @@ pub(crate) struct LifecycleState {
     pending_quit: AtomicBool,
     /// The agent of a notice clicked before the main webview registered its
     /// channel, as when the click started the app.
-    pending_agent: Mutex<Option<AgentKeyView>>,
+    pending_agent: Mutex<Option<LifecycleEvent>>,
     events: Mutex<Option<Channel<LifecycleEvent>>>,
 }
 
@@ -1158,15 +1158,17 @@ impl LifecycleState {
     /// Registers the main webview's event channel and flushes any Quit request
     /// and any clicked notice that arrived while the view was still initializing.
     pub(crate) fn set_channel(&self, channel: Channel<LifecycleEvent>) {
+        let mut pending = self.pending_agent();
         *self.events.lock().unwrap_or_else(PoisonError::into_inner) = Some(channel);
         if self.pending_quit.swap(false, Ordering::SeqCst)
             && !self.send(LifecycleEvent::QuitRequested)
         {
             self.pending_quit.store(true, Ordering::SeqCst);
         }
-        let agent = self.pending_agent().take();
-        if let Some(key) = agent {
-            self.open_agent(key);
+        if let Some(event) = pending.as_ref()
+            && self.send(event.clone())
+        {
+            *pending = None;
         }
     }
 
@@ -1176,7 +1178,7 @@ impl LifecycleState {
         *self.events.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    fn pending_agent(&self) -> std::sync::MutexGuard<'_, Option<AgentKeyView>> {
+    fn pending_agent(&self) -> std::sync::MutexGuard<'_, Option<LifecycleEvent>> {
         self.pending_agent
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1185,10 +1187,12 @@ impl LifecycleState {
     /// Asks the main webview to open the agent of a clicked notice. The latest
     /// one waits while the webview's channel is not registered yet.
     pub(crate) fn open_agent(&self, key: AgentKeyView) {
-        // Held over the send, so a channel registered meanwhile finds the key.
+        self.open_notice(LifecycleEvent::AgentNoticeOpened { key });
+    }
+
+    pub(crate) fn open_notice(&self, event: LifecycleEvent) {
         let mut pending = self.pending_agent();
-        let sent = self.send(LifecycleEvent::AgentNoticeOpened { key: key.clone() });
-        *pending = (!sent).then_some(key);
+        *pending = (!self.send(event.clone())).then_some(event);
     }
 
     /// Sends an event to the main webview. Returns `true` when delivered.

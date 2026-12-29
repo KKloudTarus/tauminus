@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { flushSync } from "react-dom";
 import type { AgentKeyView } from "@/ipc/index.ts";
 import type { PaneAttention } from "@/features/terminal/activity.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
@@ -91,6 +92,7 @@ export class AgentActivityController {
 
   /** A newer notice replaces one still waiting, as a newer pick does, and another agent still looked for. */
   queueNotification(key: AgentKeyView): void {
+    this.#cancelObserved?.();
     this.#app.savedWorkspaces.supersede(key);
     this.#atNotice = {
       choices: this.#app.workspace.choices,
@@ -166,9 +168,55 @@ export class AgentActivityController {
     else this.#app.savedWorkspaces.closeStart(false);
   }
 
-  /** A click on the notice of a found run: its pane, while that run is in it. */
+  #cancelObserved: (() => void) | undefined;
+
+  /** A notice can beat both the observer's row and the attachment of its terminal. */
   openObservedNotice(ref: ObservedRunRef): void {
-    if (!this.#app.observedRuns.resolve(ref)?.live) return;
+    this.#cancelObserved?.();
+    const { observedRuns, workspace } = this.#app;
+    const { notificationTarget, ...rest } = this.#state;
+    if (notificationTarget) this.#app.setState(rest);
+    this.#app.savedWorkspaces.supersede();
+    if (observedRuns.resolve(ref)?.live) {
+      this.#showObserved(ref);
+      return;
+    }
+    this.#atNotice = { choices: workspace.choices, noneNewer: this.#noneFromNow() };
+    const row = () =>
+      observedRuns.source.getRows().find((one) => one.observationId === ref.observationId);
+    let matched = false;
+    const check = () => {
+      const current = row();
+      if (!current && !matched) return;
+      if (!current || current.generation < ref.generation) {
+        cancel();
+        return;
+      }
+      matched = true;
+      if (!observedRuns.resolve(ref)?.live) return;
+      // A replacement may already be in the same batch of changes.
+      queueMicrotask(() => {
+        if (this.#cancelObserved !== cancel) return;
+        cancel();
+        if (workspace.choices !== this.#atNotice.choices || !this.#atNotice.noneNewer()) return;
+        if (observedRuns.resolve(ref)?.live) this.#showObserved(ref);
+      });
+    };
+    const stopRows = observedRuns.source.subscribe(check);
+    const stopRuns = observedRuns.subscribe(check);
+    const cancel = () => {
+      stopRows();
+      stopRuns();
+      this.#cancelObserved = undefined;
+    };
+    this.#cancelObserved = cancel;
+    check();
+  }
+
+  #showObserved(ref: ObservedRunRef): void {
+    // Let the sheet release its focus trap and restore its opener before the pick.
+    if (!this.#showPhoneTerminal && this.#state.navSheet)
+      flushSync(() => this.#app.windowLayout.setNavSheet(false));
     if (activateRun(this.#app, { kind: "observed", ref })) this.showNoticePane();
   }
 
@@ -239,7 +287,7 @@ export class AgentActivityController {
     const marked =
       "key" in shown
         ? agents.markShown(shown.key, sent)
-        : (this.#app.observedRuns.source.seen?.(id, sent) ?? Promise.resolve());
+        : this.#app.observedRuns.markShown(id, sent);
     void marked
       .catch((error: unknown) => {
         this.#seenBlocked.set(mark, sent);
@@ -409,6 +457,7 @@ export class AgentActivityController {
   }
 
   dispose(): void {
+    this.#cancelObserved?.();
     this.#stopConversations?.();
     this.#stopSeenWatch?.();
   }

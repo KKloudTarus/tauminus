@@ -730,24 +730,26 @@ fn notice_body<R: Runtime>(app: &AppHandle<R>, notice: &AgentNotification) -> St
 fn show_native<R: Runtime>(app: &AppHandle<R>, notice: &AgentNotification) {
     let body = notice_body(app, notice);
     let title = format!("Tauminus - {}", notice.kind.label());
-    let shown = match &notice.target {
-        NoticeTarget::Agent(key) => {
-            let agent = AgentKeyView::from(key);
-            super::activity::show(app, &title, &body, notice.sound, Some(&agent))
-        }
-        NoticeTarget::Observed(run) => {
-            super::activity::show_observed(app, &title, &body, notice.sound, run)
-        }
-    };
-    if let Err(error) = shown {
+    let target = Clicked::from(&notice.target);
+    if let Err(error) = super::activity::show(app, &title, &body, notice.sound, Some(&target)) {
         tracing::warn!(%error, "could not show agent notification");
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Clicked {
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub(crate) enum Clicked {
     Agent(AgentKeyView),
     Observed(ObservedRunView),
+}
+
+impl From<&NoticeTarget> for Clicked {
+    fn from(target: &NoticeTarget) -> Self {
+        match target {
+            NoticeTarget::Agent(key) => Self::Agent(AgentKeyView::from(key)),
+            NoticeTarget::Observed(run) => Self::Observed(run.clone()),
+        }
+    }
 }
 
 fn opened(action: &tauri_plugin_notification::ActionPerformed) -> Option<Clicked> {
@@ -774,14 +776,20 @@ pub(crate) fn listen<R: Runtime>(app: &AppHandle<R>) -> tauri_plugin_notificatio
         let on = settings
             .book()
             .is_ok_and(|book| enabled(book, "notify.os", None));
-        super::mac::listen(on, move |key| activate_session(&handle, key));
+        super::mac::listen(on, move |target| activate_click(&handle, target));
     }
-    app.notification()
-        .on_action(move |action| match opened(action) {
-            Some(Clicked::Agent(key)) => activate_session(&handle, key),
-            Some(Clicked::Observed(run)) => activate_observed(&handle, run),
-            None => {}
-        })
+    app.notification().on_action(move |action| {
+        if let Some(target) = opened(action) {
+            activate_click(&handle, target);
+        }
+    })
+}
+
+fn activate_click<R: Runtime>(app: &AppHandle<R>, target: Clicked) {
+    match target {
+        Clicked::Agent(key) => activate_session(app, key),
+        Clicked::Observed(run) => activate_observed(app, run),
+    }
 }
 
 pub(crate) fn activate_session<R: Runtime>(app: &AppHandle<R>, key: AgentKeyView) {
@@ -824,9 +832,7 @@ fn activate<R: Runtime>(
                 crate::lifecycle::LifecycleEvent::AgentNoticeOpened { key } => {
                     lifecycle.open_agent(key);
                 }
-                event => {
-                    lifecycle.send(event);
-                }
+                event => lifecycle.open_notice(event),
             }
         }
     }) {
@@ -1204,9 +1210,16 @@ pub(crate) mod tests {
     /// The desk and the runtime with the paused clock. Agents are opened
     /// before the runtime is entered, as their helpers block on the app's.
     fn desk(name: &str) -> (Desk, tokio::runtime::Runtime) {
+        seeded_desk(name, |_| {})
+    }
+
+    fn seeded_desk(
+        name: &str,
+        seed: impl FnOnce(&std::path::Path),
+    ) -> (Desk, tokio::runtime::Runtime) {
         let producer = FakeProducer::new();
         let builder = tauri::test::mock_builder().manage(ObservedAgents::new(producer.hub.clone()));
-        let (app, scratch) = crate::ipc_tests::app_with_builder(name, |_| {}, builder);
+        let (app, scratch) = crate::ipc_tests::app_with_builder(name, seed, builder);
         enable_os_notices(&app);
         write(&app, "notify.completed", true);
         let list = app.state::<AgentsState>().sessions.subscribe();
@@ -1891,6 +1904,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_kept_gemini_screen_only_notifies_for_its_second_question() {
+        let (mut desk, runtime) = desk("notice-kept-gemini");
+        runtime.block_on(async {
+            let hub = desk.app.state::<ObservedAgents>().observations();
+            desk.observed.reload(desk.app.handle(), &hub);
+            assert_eq!(desk.after(1).await, []);
+            desk.local(1);
+            let generation = desk.producer.attach(1);
+            let id = desk.producer.found(1, generation, "gemini-cli", 1).unwrap();
+            let asks = ScreenReport::NeedsInput(None);
+            for (seq, report) in [(1, asks), (2, ScreenReport::Working), (3, asks), (4, asks)] {
+                let stamp = Stamp {
+                    seq,
+                    at: HostTime(seq),
+                };
+                let session = SessionId::new(1);
+                desk.producer.hub.batch(|b| {
+                    b.screen_report(session, generation, identity(1), report, stamp, None)
+                        .unwrap();
+                    if seq == 1 {
+                        b.restored(session, generation, identity(1)).unwrap();
+                    }
+                });
+                let told = (seq == 3).then(|| (desk.run(id), Notice::NeedsInput));
+                assert_eq!(desk.after(6_000).await, Vec::from_iter(told), "{seq}");
+            }
+        });
+    }
+
+    #[test]
     fn a_question_the_screen_rules_read_is_told_each_time_it_is_asked() {
         let (mut desk, runtime) = desk("notice-observed-screen-question");
         runtime.block_on(async {
@@ -2288,6 +2331,14 @@ pub(crate) mod tests {
     }
 
     fn local_terminal(sessions: &SessionManager, id: SessionId) -> Terminal {
+        kept_terminal(sessions, id, tauminus_domain::SessionMeta::local())
+    }
+
+    fn kept_terminal(
+        sessions: &SessionManager,
+        id: SessionId,
+        meta: tauminus_domain::SessionMeta,
+    ) -> Terminal {
         use tauminus_app::ports::{TerminalStream, Terminator};
 
         struct Shell;
@@ -2304,7 +2355,7 @@ pub(crate) mod tests {
                 events,
                 terminator: Box::new(Shell),
             },
-            tauminus_domain::SessionMeta::local(),
+            meta,
             None,
         );
         (sender, receiver)
@@ -2836,6 +2887,51 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn two_ssh_panes_wait_for_one_labelled_project_notice() {
+        use tauminus_domain::{Endpoint, HostName, SavedHost, SessionKind, SessionMeta, UserName};
+
+        let (mut desk, runtime) = seeded_desk("notice-ssh-project", |dir| {
+            std::fs::create_dir_all(dir).unwrap();
+            let projects = serde_json::json!({"version": 1, "projects": [{
+                "id": "api", "host": "web", "path": "/srv/api", "name": "API",
+                "origin": {"kind": "manual"}, "order": 0
+            }]});
+            std::fs::write(dir.join("projects.json"), projects.to_string()).unwrap();
+        });
+        let sessions = Arc::clone(&desk.app.state::<Arc<SessionManager>>());
+        let host = SavedHost {
+            id: HostId::parse("web").unwrap(),
+            identity: None,
+            login: Endpoint::new(
+                UserName::parse("ops").unwrap(),
+                HostName::parse("web.test").unwrap(),
+                22,
+            )
+            .unwrap(),
+        };
+        runtime.block_on(async {
+            let _terminals = [1, 2].map(|raw| {
+                let meta = SessionMeta {
+                    host: Some(host.clone()),
+                    ..SessionMeta::of(SessionKind::Ssh)
+                };
+                kept_terminal(&sessions, SessionId::new(raw), meta)
+            });
+            let project = ProjectId::parse("api").unwrap();
+            for raw in [1, 2] {
+                let (id, generation) = desk.find(raw);
+                desk.run_says(raw, generation, 1, StatusState::Blocked(None));
+                assert_eq!(desk.told(225).await, []);
+                sessions.set_project(SessionId::new(raw.into()), project.clone());
+                let told =
+                    (raw == 1).then(|| (desk.run(id), Notice::NeedsInput, Some(project.clone())));
+                assert_eq!(desk.told(1).await, Vec::from_iter(told));
+            }
+            assert_eq!(desk.bodies(), ["Codex \u{b7} web / API"]);
+        });
+    }
+
+    #[test]
     fn closing_a_muted_ssh_pane_during_done_never_uses_local_settings() {
         let (mut desk, runtime) = desk("notice-closing-ssh");
         let host = HostId::parse("muted").unwrap();
@@ -2981,6 +3077,62 @@ pub(crate) mod tests {
             assert_eq!(desk.after(2_000).await, [(target(2), Notice::Completed)]);
             assert_eq!(desk.bodies(), ["Codex \u{b7} Staging / Unassigned"]);
         });
+    }
+
+    #[test]
+    fn the_latest_observed_click_waits_for_the_page_once() {
+        use crate::lifecycle::{LifecycleEvent, LifecycleState};
+        let (desk, _runtime) = desk("notice-before-page");
+        let _terminals = kept_terminals(&desk, &[1, 2]);
+        let state = desk.app.state::<LifecycleState>();
+        state.page_reloaded();
+        let mut clicks = Vec::new();
+        for session in [1, 2] {
+            let (id, _) = desk.find(session);
+            let run = ObservedRunView::from(&observed_run(desk.app.handle(), id).unwrap());
+            activate_observed(desk.app.handle(), run.clone());
+            clicks.push(LifecycleEvent::ObservedNoticeOpened {
+                observation_id: run.observation_id,
+                generation: run.generation,
+            });
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        for _ in 0..2 {
+            let sink = Arc::clone(&seen);
+            state.set_channel(tauri::ipc::Channel::new(move |body| {
+                if let tauri::ipc::InvokeResponseBody::Json(json) = body {
+                    let event = serde_json::from_str::<LifecycleEvent>(&json).unwrap();
+                    sink.lock().unwrap().push(event);
+                }
+                Ok(())
+            }));
+        }
+        assert_eq!(*seen.lock().unwrap(), clicks[1..]);
+    }
+
+    #[test]
+    fn native_click_arguments_keep_the_observation_and_generation() {
+        let run = ObservedRunView {
+            observation_id: "42".into(),
+            generation: 7,
+        };
+        let target = NoticeTarget::Observed(run.clone());
+        let payload = serde_json::to_string(&Clicked::from(&target)).unwrap();
+        assert_eq!(payload, serde_json::to_string(&run).unwrap());
+        assert_eq!(
+            serde_json::from_str::<Clicked>(&payload).unwrap(),
+            Clicked::Observed(run)
+        );
+        let agent = AgentKeyView {
+            host_id: None,
+            instance: "plain:0123456789abcdef0123456789abcdef".into(),
+            runtime_id: "pty".into(),
+        };
+        let old = serde_json::to_string(&agent).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Clicked>(&old).unwrap(),
+            Clicked::Agent(agent)
+        );
     }
 
     #[test]

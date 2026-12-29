@@ -6,7 +6,7 @@
 // layout and each pane's session, and hands out one snapshot per change for
 // `useSyncExternalStore`.
 
-import type { ObservedAgentSource } from "@/ipc/observed-agents.ts";
+import type { ObservedAgentSource, ObservedAgentView } from "@/ipc/observed-agents.ts";
 import { type LayoutNode, paneIds, type PaneId } from "@/features/workspace/layout.ts";
 import {
   type ObservedRun,
@@ -84,6 +84,8 @@ export class ObservedRuns {
   readonly #lastSession = new WeakMap<RunTerminal, string>();
   #stops: (() => void)[] = [];
   #terminals = new Map<RunTerminal, () => void>();
+  readonly #shown = new Map<string, string>();
+  readonly #seenRows = new WeakMap<ObservedAgentView, ObservedAgentView>();
 
   constructor(source: ObservedAgentSource, workspace: RunWorkspace) {
     this.#source = source;
@@ -92,6 +94,21 @@ export class ObservedRuns {
 
   get source(): ObservedAgentSource {
     return this.#source;
+  }
+
+  async markShown(id: string, serial: string): Promise<void> {
+    if (!this.#source.seen) return;
+    this.#shown.set(id, serial);
+    this.#changed();
+    try {
+      await this.#source.seen(id, serial);
+    } catch (error) {
+      if (this.#shown.get(id) === serial) {
+        this.#shown.delete(id);
+        this.#changed();
+      }
+      throw error;
+    }
   }
 
   subscribe = (listener: () => void): (() => void) => {
@@ -112,6 +129,13 @@ export class ObservedRuns {
       this.#source.getRows(),
       paneBindings(this.#workspace, this.#lastSession),
     );
+    for (const [i, run] of runs.entries()) {
+      const { row } = run;
+      if (!row.unseen || this.#shown.get(row.observationId) !== row.resultSerial) continue;
+      const seen = this.#seenRows.get(row) ?? { ...row, unseen: false };
+      this.#seenRows.set(row, seen);
+      runs[i] = { ...run, row: seen };
+    }
     const before = this.#snapshot.runs;
     if (
       runs.length === before.length &&
@@ -189,6 +213,10 @@ export class ObservedRuns {
    * comparison is with the published one, not the last one read.
    */
   #changed(): void {
+    for (const [id, serial] of this.#shown) {
+      const row = this.#source.getRows().find((one) => one.observationId === id);
+      if (!row?.unseen || row.resultSerial !== serial) this.#shown.delete(id);
+    }
     const next = this.getSnapshot();
     if (next === this.#published) return;
     this.#published = next;
