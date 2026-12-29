@@ -111,9 +111,11 @@ fn f2_saved_missing_warning_survives_a_foreign_wal_at_the_missing_name() {
             assert_well_named("f2-wal", &notice);
             assert!(
                 notice.warnings.iter().any(|warning| {
-                    warning.contains(&name) && warning.contains("missing at this path")
+                    warning.contains(&name)
+                        && warning.contains("could not be verified as the original")
+                        && !claims_missing(warning, &name)
                 }),
-                "f2 wal legacy={legacy} second={second} at {n}: saved missing warning lost: {notice:?}"
+                "f2 wal legacy={legacy} second={second} at {n}: saved warning lost or false: {notice:?}"
             );
             drop(opened.store);
         }
@@ -157,9 +159,11 @@ fn f2_saved_missing_database_warning_survives_another_file_at_the_name() {
             assert_well_named("f2-db", &notice);
             assert!(
                 notice.warnings.iter().any(|warning| {
-                    warning.contains(&name) && warning.contains("missing at this path")
+                    warning.contains(&name)
+                        && warning.contains("could not be verified as the original")
+                        && !claims_missing(warning, &name)
                 }),
-                "f2 db legacy={legacy} second={second} at {n}: saved missing warning lost: {notice:?}"
+                "f2 db legacy={legacy} second={second} at {n}: saved warning lost or false: {notice:?}"
             );
             drop(opened.store);
         }
@@ -287,9 +291,11 @@ fn f6_legacy_missing_state_saved_on_first_sight() {
             assert_well_named("f6", &notice);
             assert!(
                 notice.warnings.iter().any(|warning| {
-                    warning.contains(&name) && warning.contains("missing at this path")
+                    warning.contains(&name)
+                        && warning.contains("could not be verified as the original")
+                        && !claims_missing(warning, &name)
                 }),
-                "f6 {journal} at {n}: foreign WAL listed as a pair without the saved missing warning: {notice:?}"
+                "f6 {journal} at {n}: foreign WAL listed as a pair without the saved warning: {notice:?}"
             );
             drop(opened.store);
         }
@@ -650,4 +656,108 @@ fn p17_partial_and_origin_change_then_another_recovery() {
         }
         dismiss_ends_notice("p17", &dir, NOW + 40);
     }
+}
+
+/// Files put back at their names are never called missing. A journal without
+/// proofs keeps saying that they could not be verified; one with proofs ends
+/// the warning when the content matches, also for a copy.
+#[test]
+fn put_back_archive_files_are_not_called_missing() {
+    for legacy in [false, true] {
+        for what in ["sole", "db", "wal", "both"] {
+            for second in [false, true] {
+                for copy in [false, true] {
+                    let tag = format!("legacy={legacy} {what} second={second} copy={copy}");
+                    let dir = if what == "sole" {
+                        damaged("put-back")
+                    } else {
+                        archived_pair(3, false)
+                    };
+                    if legacy {
+                        to_main(&dir, 3);
+                    }
+                    let suffixes: &[&str] = match what {
+                        "sole" | "db" => &[""],
+                        "wal" => &["-wal"],
+                        _ => &["", "-wal"],
+                    };
+                    let away = |suffix: &str| dir.0.join(format!("away{suffix}"));
+                    for suffix in suffixes {
+                        fs::rename(preserved(&dir, suffix), away(suffix)).unwrap();
+                    }
+                    go(&format!("{tag} away"), &dir, NOW + 5);
+                    if second {
+                        fs::write(dir.db(), garbage()).unwrap();
+                        go(&format!("{tag} second"), &dir, NOW + 10);
+                    }
+                    for suffix in suffixes {
+                        if copy {
+                            fs::copy(away(suffix), preserved(&dir, suffix)).unwrap();
+                        } else {
+                            fs::rename(away(suffix), preserved(&dir, suffix)).unwrap();
+                        }
+                    }
+                    for n in [20, 30, 40] {
+                        if n == 40 {
+                            fs::write(dir.db(), garbage()).unwrap();
+                        }
+                        let (_, notice) = go_notice(&format!("{tag} back {n}"), &dir, NOW + n);
+                        assert_well_named(&tag, &notice);
+                        for suffix in suffixes {
+                            let name = format!("state.db.broken-{STAMP}{suffix}");
+                            assert!(
+                                !notice.warnings.iter().any(|w| claims_missing(w, &name)),
+                                "{tag} at {n}: {name} called missing: {notice:?}"
+                            );
+                            if legacy {
+                                assert!(
+                                    notice.warnings.iter().any(|w| w.contains(&name)
+                                        && w.contains("could not be verified as the original")),
+                                    "{tag} at {n}: {name} not named: {notice:?}"
+                                );
+                            }
+                        }
+                        if what == "sole" {
+                            let wal = format!("state.db.broken-{STAMP}-wal");
+                            assert!(
+                                !notice.warnings.iter().any(|w| w.contains(&wal)),
+                                "{tag} at {n}: names a WAL that never existed: {notice:?}"
+                            );
+                        }
+                        if !legacy && (second || !copy) {
+                            assert!(notice.warnings.is_empty(), "{tag} at {n}: {notice:?}");
+                        }
+                    }
+                    dismiss_ends_notice(&tag, &dir, NOW + 50);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_warning_tells_absent_names_from_files_it_cannot_verify() {
+    let dir = archived_pair(3, false);
+    to_main(&dir, 3);
+    for suffix in ["", "-wal"] {
+        fs::rename(preserved(&dir, suffix), dir.0.join(format!("away{suffix}"))).unwrap();
+    }
+    go("mixed away", &dir, NOW + 5);
+    fs::rename(dir.0.join("away"), preserved(&dir, "")).unwrap();
+    let (_, notice) = go_notice("mixed", &dir, NOW + 10);
+    let db = format!("state.db.broken-{STAMP}");
+    assert!(
+        notice.warnings.iter().any(|warning| {
+            claims_missing(warning, &format!("{db}-wal"))
+                && !claims_missing(warning, &db)
+                && warning.contains(&format!(
+                    "the file now at {db} could not be verified as the original"
+                ))
+        }),
+        "{notice:?}"
+    );
+    // Moved away again: the name is absent, so the warning says so again.
+    fs::remove_file(preserved(&dir, "")).unwrap();
+    go("mixed away again", &dir, NOW + 20);
+    dismiss_ends_notice("mixed", &dir, NOW + 30);
 }

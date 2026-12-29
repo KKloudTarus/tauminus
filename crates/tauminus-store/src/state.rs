@@ -794,9 +794,19 @@ fn prepare_record(
     }
 }
 
+/// Check that the displayed refusal still stands and that the choice can be
+/// applied: an interrupted move runs the same archive check again later.
+fn recheck_choice(dir: &Path, expected: &StateError) -> Result<(), StateError> {
+    recheck_refusal(dir, expected)?;
+    match files::read_record(dir) {
+        Ok(Some(record)) if record.phase == Phase::Renaming => files::check_choice(dir, &record),
+        _ => Ok(()),
+    }
+}
+
 /// Check before archiving even the record: an old prompt is not authority
 /// to clear a new malformed record over a replacement workspace.
-fn recheck_choice(dir: &Path, expected: &StateError) -> Result<(), StateError> {
+fn recheck_refusal(dir: &Path, expected: &StateError) -> Result<(), StateError> {
     let current = match files::read_record(dir) {
         Err(error @ (StateError::Quarantine(_) | StateError::TooLarge { .. })) => error,
         Err(error) => return Err(error),

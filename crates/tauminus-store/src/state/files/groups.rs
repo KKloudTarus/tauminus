@@ -180,7 +180,15 @@ impl VerifiedGroups {
                 && recorded(record, &target(dir, stamp, "-wal"))
                 && !lexists(&target(dir, stamp, "-wal"));
             if legacy_missing {
+                // With no listed file left, nothing here needs protection
+                // and a refusal would have no way out.
+                let gone = record.phase == Phase::Creating
+                    && SUFFIXES
+                        .iter()
+                        .take(2)
+                        .all(|suffix| !lexists(&target(dir, stamp, suffix)));
                 if self.is_strict(stamp)
+                    && !gone
                     && (chosen || record.phase == Phase::Renaming || !main_path(dir).exists())
                 {
                     return Err(conflict(
@@ -842,10 +850,12 @@ pub(super) fn verification_warning(dir: &Path, stamp: &str, group: &ArchiveGroup
         .map(|index| short_name(&target(dir, stamp, SUFFIXES[index])))
         .collect();
     if names.is_empty() {
-        names = vec![
-            short_name(&target(dir, stamp, "")),
-            short_name(&target(dir, stamp, "-wal")),
-        ];
+        // Name a WAL only when there is one.
+        names.push(short_name(&target(dir, stamp, "")));
+        let wal = target(dir, stamp, "-wal");
+        if lexists(&wal) {
+            names.push(short_name(&wal));
+        }
     }
     format!(
         "Committed changes may be missing: {} could not be verified. Keep the surviving files together for recovery.",
@@ -1246,7 +1256,19 @@ pub(super) fn freeze_pending_groups(dir: &Path, record: &mut Record) -> Result<b
             }
         }
     }
-    record.groups = groups;
+    // A finished archive whose files are all missing has a saved warning. An
+    // empty group for it would reject the original file when it returns.
+    let own: BTreeSet<String> = std::iter::once(record.stamp.clone())
+        .chain(record.destinations.values().cloned())
+        .collect();
+    record.groups = groups
+        .into_iter()
+        .filter(|(stamp, group)| {
+            group.iter().any(Option::is_some)
+                || own.contains(stamp)
+                || record.groups.contains_key(stamp)
+        })
+        .collect();
     clear_absent_plans(record);
     Ok(changed)
 }

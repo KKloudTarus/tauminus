@@ -316,7 +316,16 @@ mod review_6539113777 {
         partial_archive_with_distinct_wals(&dir);
         write_record(&dir, 1, &[]);
         let refusal = open_err(&dir);
-        let choice = SqliteStateStore::recovery_choice(&dir.0, &refusal).unwrap();
+        // Nothing proves which WAL belongs to the database, so no choice that
+        // would fail is offered. One observed earlier still expires.
+        assert_eq!(
+            SqliteStateStore::recovery_choice(&dir.0, &refusal).unwrap_err(),
+            refusal
+        );
+        let choice = crate::state::StateRecoveryChoice {
+            generation: files::recovery_generation(&dir.0).unwrap(),
+            refusal,
+        };
         fs::rename(
             preserved(&dir, ""),
             dir.0.join("original-database-outside-the-record"),

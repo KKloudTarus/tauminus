@@ -200,7 +200,10 @@ rewrite, so an older device never erases a value that a newer one saved.
   archive yields a group or a saved warning, never an error; strict checks
   apply only to that active group. A change to that active group while its
   fresh database is not installed is refused, and no Start empty choice is
-  offered that the same check would refuse. An unreadable or non-file
+  offered that the same check would refuse, in either phase. When a legacy
+  phase 2 journal has no archived database or WAL left at its names, nothing
+  there needs protection: the fresh database is created with a warning. An
+  unreadable or non-file
   finished archive is recorded in the recovery observation as unreadable
   instead of stopping recovery; only the active database files may stop it.
   A changed observation makes an earlier choice stale. An ordinary SQLite
@@ -250,7 +253,13 @@ rewrite, so an older device never erases a value that a newer one saved.
   their stamp on a rebuild, and protect that stamp from rotation. A saved
   missing warning records the expected member proofs and leaves only when
   every missing member verifies against them or on dismissal; old text-only
-  entries stay until dismissal. The "kept separately" list names only the
+  entries stay until dismissal. An equal bounded content digest is enough,
+  also for a copy; a proof that holds only a length also needs the same native
+  identity. A name is called missing only while nothing is there. A file that
+  is there again without a matching proof is named as not verified as the
+  original. A journal from an older build has no proofs, so it cannot detect
+  an archive that was rewritten in place, and a file put back stays unverified
+  until dismissal. The "kept separately" list names only the
   archives it concerns. The 64-entry and 4096-byte bounds are applied when
   writing, before the fresh database is created, so the journal stays
   readable. An unlisted WAL whose copy is over the limit or failed is named

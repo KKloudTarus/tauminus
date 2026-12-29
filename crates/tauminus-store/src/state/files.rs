@@ -417,6 +417,20 @@ pub(super) struct SavedWarning {
     pub(super) missing: Vec<MissingProof>,
 }
 
+impl MissingProof {
+    /// Whether the file at `path` is the expected member. Equal content is
+    /// enough, also for a copy. An oversize proof holds only the length, so
+    /// it needs the same file.
+    fn verifies(&self, path: &Path) -> bool {
+        let (Some(identity), Some(expected)) = (&self.identity, &self.proof) else {
+            return false;
+        };
+        archive_proof(path, self.index).is_ok_and(|proof| proof == *expected)
+            && (!expected.starts_with("oversize:")
+                || native_identity(path).is_ok_and(|current| current == *identity))
+    }
+}
+
 impl From<&str> for SavedWarning {
     fn from(text: &str) -> Self {
         Self::other(text.to_owned())
@@ -439,34 +453,24 @@ impl SavedWarning {
         if self.missing.is_empty() {
             return true;
         }
-        let before = self.missing.len();
-        let tail = missing_tail(&self.text).to_owned();
-        self.missing.retain(|proof| {
-            let (Some(identity), Some(proof_text)) = (&proof.identity, &proof.proof) else {
-                return true;
-            };
-            let expected = ArchiveMember {
-                identity: identity.clone(),
-                proof: proof_text.clone(),
-                origin: None,
-                checkpoint: None,
-                incomplete: None,
-            };
-            !archive_member_matches(
-                &target(dir, stamp, SUFFIXES[proof.index]),
-                &expected,
-                proof.index,
-            )
-        });
+        self.missing
+            .retain(|proof| !proof.verifies(&target(dir, stamp, SUFFIXES[proof.index])));
         if self.missing.is_empty() {
             return false;
         }
-        if self.missing.len() != before
-            && let Some(text) = missing_warning_text(dir, stamp, &self.missing)
-        {
-            self.text = format!("{text}{tail}");
-        }
+        self.describe(dir, stamp);
         true
+    }
+
+    /// Say what is at each expected name now, and keep the added sentences.
+    fn describe(&mut self, dir: &Path, stamp: &str) {
+        if let Some(text) = missing_warning_text(dir, stamp, &self.missing) {
+            let added = self
+                .text
+                .split_once(KEEP_TOGETHER)
+                .map_or("", |(_, added)| added);
+            self.text = format!("{text}{added}");
+        }
     }
 }
 
@@ -1530,31 +1534,44 @@ pub(super) fn record_warnings(
     Ok(VerifiedGroups::read(dir, record)?.warning_map(dir))
 }
 
+const KEEP_TOGETHER: &str = "Keep the surviving files together for recovery.";
+
+/// A name is called missing only while nothing is there. A file that came
+/// back without a matching proof is named as unverified instead.
 pub(super) fn missing_warning_text(
     dir: &Path,
     stamp: &str,
     missing: &[MissingProof],
 ) -> Option<String> {
-    let names: Vec<String> = missing
+    let (present, absent): (Vec<PathBuf>, Vec<PathBuf>) = missing
         .iter()
-        .filter_map(|proof| {
-            SUFFIXES
-                .get(proof.index)
-                .map(|suffix| short_name(&target(dir, stamp, suffix)))
-        })
-        .collect();
-    if names.is_empty() {
+        .filter_map(|proof| SUFFIXES.get(proof.index))
+        .map(|suffix| target(dir, stamp, suffix))
+        .partition(|path| lexists(path));
+    let names = |paths: &[PathBuf]| {
+        let names: Vec<String> = paths.iter().map(|path| short_name(path)).collect();
+        names.join(" and ")
+    };
+    let mut parts = Vec::new();
+    if !absent.is_empty() {
+        parts.push(format!(
+            "the preserved file {} is missing at this path",
+            names(&absent)
+        ));
+    }
+    if !present.is_empty() {
+        parts.push(format!(
+            "the file now at {} could not be verified as the original",
+            names(&present)
+        ));
+    }
+    if parts.is_empty() {
         return None;
     }
     Some(format!(
-        "Committed changes may be missing: the preserved file {} is missing at this path. Keep the surviving files together for recovery.",
-        names.join(" and ")
+        "Committed changes may be missing: {}. {KEEP_TOGETHER}",
+        parts.join("; ")
     ))
-}
-
-fn missing_tail(text: &str) -> &str {
-    text.find(" These WAL files were kept separately")
-        .map_or("", |index| &text[index..])
 }
 
 /// Saved warnings are only added to. A saved missing warning leaves when
@@ -1603,10 +1620,7 @@ pub(super) fn merge_saved_warnings(
                 }
                 if changed {
                     existing.missing.sort_by_key(|proof| proof.index);
-                    let tail = missing_tail(&existing.text).to_owned();
-                    if let Some(text) = missing_warning_text(dir, stamp, &existing.missing) {
-                        existing.text = format!("{text}{tail}");
-                    }
+                    existing.describe(dir, stamp);
                 }
             }
             None => {

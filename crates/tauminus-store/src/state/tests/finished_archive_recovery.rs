@@ -747,3 +747,108 @@ fn a_finished_archive_held_open_on_windows_still_allows_recovery() {
     assert_eq!(fs::read(&archive).unwrap(), original);
     dismiss_ends_notice("held-open", &dir, NOW + 30);
 }
+
+/// A crash between the renames, then the moved database changed: a choice is
+/// offered only when it can be applied, and following the advice works.
+#[test]
+fn a_phase_one_choice_is_offered_only_when_it_works() {
+    for (legacy, moved, how) in [false, true].into_iter().flat_map(|legacy| {
+        (1..=2).flat_map(move |moved| {
+            ["none", "db-rewritten", "db-folder", "wal-rewritten"]
+                .map(move |how| (legacy, moved, how))
+        })
+    }) {
+        let tag = format!("legacy={legacy} moved={moved} {how}");
+        let dir = archived_pair(3, false);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(dir.0.join(format!("state.db{suffix}")));
+        }
+        fs::remove_file(journal(&dir)).unwrap();
+        fs::write(dir.db(), vec![7; 8192]).unwrap();
+        fs::rename(preserved(&dir, "-wal"), dir.0.join("state.db-wal")).unwrap();
+        fs::remove_file(preserved(&dir, "")).unwrap();
+        let _ = files::begin(&dir.0, NOW, vec![]).unwrap();
+        if legacy {
+            put(
+                &dir,
+                &serde_json::json!({"phase":1,"time":STAMP,"paths":[]}),
+            );
+        }
+        for suffix in &["", "-wal"][..moved] {
+            fs::rename(
+                dir.0.join(format!("state.db{suffix}")),
+                preserved(&dir, suffix),
+            )
+            .unwrap();
+        }
+        let wal = if moved == 2 {
+            PathBuf::from(preserved(&dir, "-wal"))
+        } else {
+            dir.0.join("state.db-wal")
+        };
+        match how {
+            "db-rewritten" => fs::write(preserved(&dir, ""), b"rewritten").unwrap(),
+            "wal-rewritten" => fs::write(wal, b"rewritten").unwrap(),
+            "none" => {}
+            _ => {
+                fs::remove_file(preserved(&dir, "")).unwrap();
+                fs::create_dir(preserved(&dir, "")).unwrap();
+            }
+        }
+        let Err(refusal) = SqliteStateStore::open_at(&dir.0, NOW + 10) else {
+            continue;
+        };
+        if let Ok(choice) = SqliteStateStore::recovery_choice(&dir.0, &refusal) {
+            SqliteStateStore::start_empty_for_choice(&dir.0, NOW + 10, &choice).unwrap_or_else(
+                |error| panic!("{tag}: offered choice refused: {error:?} after {refusal:?}"),
+            );
+            continue;
+        }
+        let other = Dir::new("phase-one-moved");
+        fs::create_dir_all(&other.0).unwrap();
+        for name in dir.names() {
+            if name.starts_with("state.db.broken-") || name.starts_with("state.db-") {
+                fs::rename(dir.0.join(&name), other.0.join(&name)).unwrap();
+            }
+        }
+        drop(open_or_choice(&tag, &dir, NOW + 20));
+    }
+}
+
+/// An unfinished recovery from an earlier build, whose archive was moved
+/// away: with nothing left to protect, the workspace starts and warns.
+#[test]
+fn a_legacy_phase_two_without_its_archive_starts_with_a_warning() {
+    for step_by_step in [false, true] {
+        let dir = archived_pair(3, false);
+        to_main(&dir, 2);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(dir.0.join(format!("state.db{suffix}")));
+        }
+        fs::rename(preserved(&dir, "-wal"), dir.0.join("w")).unwrap();
+        if step_by_step {
+            let refusal = open_err(&dir);
+            assert!(SqliteStateStore::recovery_choice(&dir.0, &refusal).is_err());
+        }
+        fs::rename(preserved(&dir, ""), dir.0.join("e")).unwrap();
+        let kept = [
+            fs::read(dir.0.join("e")).unwrap(),
+            fs::read(dir.0.join("w")).unwrap(),
+        ];
+        let opened = SqliteStateStore::open_at(&dir.0, NOW + 10)
+            .unwrap_or_else(|error| panic!("step_by_step={step_by_step}: {error:?}"));
+        let notice = opened.notice.expect("undismissed recovery notice");
+        for suffix in ["", "-wal"] {
+            let name = format!("state.db.broken-{STAMP}{suffix}");
+            assert!(
+                notice.warnings.iter().any(|w| claims_missing(w, &name)),
+                "{name}: {notice:?}"
+            );
+        }
+        drop(opened.store);
+        go("legacy phase two reopened", &dir, NOW + 20);
+        assert_eq!(fs::read(dir.0.join("e")).unwrap(), kept[0]);
+        assert_eq!(fs::read(dir.0.join("w")).unwrap(), kept[1]);
+        dismiss_ends_notice("legacy phase two", &dir, NOW + 30);
+    }
+}
