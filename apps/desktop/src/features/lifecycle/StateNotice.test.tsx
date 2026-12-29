@@ -29,6 +29,30 @@ const UNAVAILABLE: Extract<StateNoticeView, { kind: "unavailable" }> = {
 
 const dialog = () => page.getByRole("dialog");
 
+it("announces archive warnings before a long list and does not initially focus dismissal", async () => {
+  const previous = [window.innerWidth, window.innerHeight] as const;
+  await page.viewport(480, 320);
+  try {
+    const notice = {
+      ...SET_ASIDE,
+      warnings: ["A preserved database is missing at this path."],
+      files: Array.from({ length: 64 }, (_, index) => `state.db.broken-${index}`),
+    };
+    const client = fakeStateNotice(notice);
+    const dismiss = vi.spyOn(client, "dismiss");
+    await render(<StateNotice client={client} onQuit={() => {}} />);
+    await expect.element(dialog()).toHaveAccessibleDescription("Some files need attention");
+    const button = dialog().getByRole("button", { name: "Don't show again" });
+    expect(document.activeElement).not.toBe(button.element());
+    await userEvent.keyboard("{Enter}");
+    expect(dismiss).not.toHaveBeenCalled();
+    await expect.element(dialog().getByText(FOLDER)).toBeVisible();
+    await expect.element(dialog().getByText(notice.files[0]!)).toBeVisible();
+  } finally {
+    await page.viewport(...previous);
+  }
+});
+
 it.each([
   [1200, 760],
   [480, 320],

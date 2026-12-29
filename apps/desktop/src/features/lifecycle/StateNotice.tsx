@@ -36,12 +36,13 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
   const contentRef = useRef<HTMLDivElement>(null);
   const screen = loadFailed ? "loadFailed" : notice?.kind;
   const generation = notice?.kind === "setAside" ? notice.generation : undefined;
+  const hasWarnings = notice?.kind === "setAside" && notice.warnings.length > 0;
 
   // The dialog remains mounted when an action replaces its contents. Keep
   // keyboard focus on the new action instead of the button that was removed.
   useLayoutEffect(() => {
-    if (screen) primary.current?.focus();
-  }, [screen]);
+    if (screen) (hasWarnings ? contentRef.current : primary.current)?.focus();
+  }, [screen, hasWarnings]);
 
   useLayoutEffect(() => {
     if (error !== undefined) alertRef.current?.scrollIntoView({ block: "nearest" });
@@ -95,6 +96,7 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
   return (
     <Dialog
       title={notice ? TITLES[notice.kind] : "Your saved workspace notice could not be read"}
+      description={hasWarnings ? "Some files need attention" : undefined}
       icon={<Warning />}
       dismissBlocked={busy ? "Wait for the current command to finish" : undefined}
       onClose={() => {
@@ -124,7 +126,7 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
               ref={primary}
               variant="primary"
               busy={busy}
-              data-autofocus
+              data-autofocus={hasWarnings ? undefined : true}
               onClick={() => void act(() => client.dismiss(notice.generation))}
             >
               Don't show again
@@ -167,7 +169,12 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
         </>
       }
     >
-      <div ref={contentRef} className="space-y-3 text-[13px]">
+      <div
+        ref={contentRef}
+        tabIndex={hasWarnings ? -1 : undefined}
+        data-autofocus={hasWarnings ? true : undefined}
+        className="space-y-3 text-[13px]"
+      >
         {notice && <NoticeBody notice={notice} />}
         {error !== undefined && (
           <p ref={alertRef} role="alert" className="break-words text-danger">
