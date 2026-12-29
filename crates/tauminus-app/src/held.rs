@@ -392,17 +392,26 @@ struct Ends {
 }
 
 /// Events given to the session and events it took, as
-/// [`Terminator::behind`] and [`Terminator::taken`] tell them.
+/// [`Terminator::unpainted`] and [`Terminator::taken`] tell them.
 #[derive(Debug, Default)]
 struct Flow {
     given: AtomicU64,
     taken: AtomicU64,
     took: tokio::sync::Notify,
+    /// The last event no write may be decided before the session took: a
+    /// picture's start, or the last of what a new link brought first.
+    mark: AtomicU64,
 }
 
 impl Flow {
-    fn behind(&self) -> bool {
-        self.given.load(Ordering::SeqCst) > self.taken.load(Ordering::SeqCst)
+    /// Marks the last event given so far.
+    fn mark(&self) {
+        self.mark
+            .fetch_max(self.given.load(Ordering::SeqCst), Ordering::SeqCst);
+    }
+
+    fn unpainted(&self) -> bool {
+        self.taken.load(Ordering::SeqCst) < self.mark.load(Ordering::SeqCst)
     }
 }
 
@@ -410,6 +419,9 @@ impl Ends {
     /// Puts `event` in line for the session, counted from now.
     fn give(&self, waiting: &mut VecDeque<TerminalEvent>, event: TerminalEvent) {
         self.flow.given.fetch_add(1, Ordering::SeqCst);
+        if matches!(event, TerminalEvent::Repaint(Repaint::Start { .. })) {
+            self.flow.mark();
+        }
         waiting.push_back(event);
     }
 
@@ -602,8 +614,8 @@ impl Terminator for HeldTerminator {
         self.replay.send_modify(|views| *views += 1);
     }
 
-    fn behind(&self) -> bool {
-        self.flow.behind()
+    fn unpainted(&self) -> bool {
+        self.flow.unpainted()
     }
 
     fn taken(&self) {
@@ -847,6 +859,8 @@ struct Driver {
     /// A guarded write, since when, and the events it waits for the session to
     /// take. What is typed after it waits behind it.
     held: Option<(TerminalInput, Instant, Option<u64>)>,
+    /// What a new start of the link brought first is not all read yet.
+    brought: bool,
 }
 
 /// A picture of the session that is on its way.
@@ -918,6 +932,7 @@ impl Driver {
             renewal: None,
             row_open: None,
             held: None,
+            brought: false,
         };
         // It is painted from the start now, for whoever asked.
         driver.ends.replays.borrow_and_update();
@@ -937,6 +952,7 @@ impl Driver {
         if let Some((.., until)) = &mut self.held {
             *until = None;
         }
+        self.brought = true;
         let paint = |fresh| {
             Some(Painting {
                 fresh,
@@ -1077,7 +1093,12 @@ impl Driver {
                         return Err(stop);
                     }
                 }
-                Ok(None) => return Ok(true),
+                Ok(None) => {
+                    if std::mem::take(&mut self.brought) {
+                        self.ends.flow.mark();
+                    }
+                    return Ok(true);
+                }
                 Err(error) => {
                     let error: FrameError = error;
                     warn!(id = %self.session.id, %error, "a holder sent a broken frame");
@@ -1411,7 +1432,7 @@ impl Driver {
     /// comes, so it waits until the session took that.
     fn type_or_hold(&mut self, input: TerminalInput) {
         match &input {
-            TerminalInput::Pending(_, delivery) if delivery.is_conditional() => {
+            TerminalInput::Pending(_, delivery) if delivery.waits_for_output() => {
                 self.held = Some((input, Instant::now(), None));
             }
             _ => self.type_in(input),
@@ -1624,10 +1645,10 @@ async fn next_profile(profile: &mut Option<watch::Receiver<Option<Profile>>>) ->
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod testing {
     use super::*;
 
-    struct Nowhere;
+    pub(crate) struct Nowhere;
 
     impl HolderDial for Nowhere {
         fn dial(&self) -> BoxFuture<'_, Result<Dialled, DialError>> {
@@ -1642,6 +1663,97 @@ mod tests {
             Err(DialError::Gone)
         }
     }
+
+    /// A driver, its session's stream, and the holder's end of its link.
+    pub(super) fn linked(resume: Resume) -> (Driver, TerminalStream, tokio::io::DuplexStream) {
+        let dial: Arc<dyn HolderDial> = Arc::new(Nowhere);
+        let (stream, ends) = ends(&dial);
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let (reader, writer) = tokio::io::split(Box::new(near) as Box<dyn Duplex>);
+        let link = Link {
+            reader,
+            writer,
+            frames: Decoder::default(),
+            buffer: vec![0; 64 * 1024],
+            out: Vec::new(),
+            out_at: 0,
+            deaf: false,
+            details: None,
+            renews: false,
+            release: String::new(),
+        };
+        let session = HeldSession {
+            id: HeldId::from_bytes([1; 16]),
+            secret: Secret::from_bytes([2; 32]),
+            size: None,
+            client: [3; 16],
+            profile: None,
+        };
+        let driver = Driver::new(dial, session, ends, link, &attached(resume), None);
+        (driver, stream, far)
+    }
+
+    pub(super) fn attached(resume: Resume) -> Attached {
+        Attached {
+            resume,
+            control: true,
+            size: TerminalSize::new(80, 24).unwrap(),
+            pid: 1,
+            input: 0,
+            failure: None,
+        }
+    }
+
+    /// A held session's link that a test plays: what it gives is counted as
+    /// the link counts it, and reaches the session only on [`Self::flush`].
+    pub(crate) struct HeldLink {
+        driver: Driver,
+        kept: VecDeque<TerminalEvent>,
+    }
+
+    /// The stream of a held session whose link was just made.
+    pub(crate) async fn held_stream() -> (TerminalStream, HeldLink) {
+        let (mut driver, stream, _) = linked(Resume::Exact);
+        let mut first = std::mem::take(&mut driver.waiting);
+        driver.ends.flush(&mut first).await;
+        let kept = VecDeque::new();
+        (stream, HeldLink { driver, kept })
+    }
+
+    impl HeldLink {
+        pub(crate) fn give(&mut self, event: TerminalEvent) {
+            self.driver.ends.give(&mut self.kept, event);
+        }
+
+        /// What was given so far came first on a new link.
+        pub(crate) fn brought(&self) {
+            self.driver.ends.flow.mark();
+        }
+
+        /// Hands the session what was given, and waits until it took it.
+        pub(crate) async fn flush(&mut self) {
+            self.driver.ends.flush(&mut self.kept).await;
+            let flow = &self.driver.ends.flow;
+            timeout(GREETING, async {
+                while flow.taken.load(Ordering::SeqCst) < flow.given.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the session took what it was given");
+        }
+
+        /// The next input the session wrote to the link.
+        pub(crate) async fn input(&mut self) -> TerminalInput {
+            self.driver.ends.inputs.recv().await.expect("an input")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::{Nowhere, attached, linked};
+    use super::*;
 
     /// The loop looks for an end first and for a view that let go last. Both
     /// can happen between the two looks.
@@ -1675,46 +1787,6 @@ mod tests {
         (driver, stream)
     }
 
-    /// A driver, its session's stream, and the holder's end of its link.
-    fn linked(resume: Resume) -> (Driver, TerminalStream, tokio::io::DuplexStream) {
-        let dial: Arc<dyn HolderDial> = Arc::new(Nowhere);
-        let (stream, ends) = ends(&dial);
-        let (near, far) = tokio::io::duplex(64 * 1024);
-        let (reader, writer) = tokio::io::split(Box::new(near) as Box<dyn Duplex>);
-        let link = Link {
-            reader,
-            writer,
-            frames: Decoder::default(),
-            buffer: vec![0; 64 * 1024],
-            out: Vec::new(),
-            out_at: 0,
-            deaf: false,
-            details: None,
-            renews: false,
-            release: String::new(),
-        };
-        let session = HeldSession {
-            id: HeldId::from_bytes([1; 16]),
-            secret: Secret::from_bytes([2; 32]),
-            size: None,
-            client: [3; 16],
-            profile: None,
-        };
-        let driver = Driver::new(dial, session, ends, link, &attached(resume), None);
-        (driver, stream, far)
-    }
-
-    fn attached(resume: Resume) -> Attached {
-        Attached {
-            resume,
-            control: true,
-            size: TerminalSize::new(80, 24).unwrap(),
-            pid: 1,
-            input: 0,
-            failure: None,
-        }
-    }
-
     fn pictures(driver: &Driver) -> Vec<Repaint> {
         let events = driver.waiting.iter();
         let paints = events.filter_map(|event| match event {
@@ -1726,14 +1798,14 @@ mod tests {
         paints.collect()
     }
 
-    /// A picture is behind from when it comes until the session took it. One
-    /// cut off by a lost link ends when the holder goes on where it was.
+    /// A picture is unpainted from when it comes until the session took its
+    /// start. One cut off by a lost link ends when the holder goes on where it was.
     #[tokio::test]
     async fn a_picture_counts_as_it_comes_and_one_cut_off_ends_when_the_link_is_back() {
         for (fresh, resume) in [(true, Resume::Fresh), (false, Resume::CatchUp)] {
             let (mut driver, stream) = driver(resume);
             assert_eq!(pictures(&driver), [Repaint::Start { fresh }]);
-            assert!(stream.terminator.behind(), "fresh {fresh}");
+            assert!(stream.terminator.unpainted(), "fresh {fresh}");
             driver.begin(&attached(Resume::Exact));
             let ended = if fresh {
                 vec![
@@ -1745,13 +1817,49 @@ mod tests {
                 vec![Repaint::Start { fresh }, Repaint::End { same: false }]
             };
             assert_eq!(pictures(&driver), ended, "fresh {fresh}");
-            stream.terminator.taken();
-            assert!(stream.terminator.behind(), "fresh {fresh}");
-            for _ in 1..driver.waiting.len() {
+            let start = |event: &TerminalEvent| {
+                matches!(event, TerminalEvent::Repaint(Repaint::Start { .. }))
+            };
+            let last = driver.waiting.iter().rposition(start).unwrap();
+            for n in 0..driver.waiting.len() {
+                assert_eq!(
+                    stream.terminator.unpainted(),
+                    n <= last,
+                    "fresh {fresh}: {n}"
+                );
                 stream.terminator.taken();
             }
-            assert!(!stream.terminator.behind(), "fresh {fresh}: all taken");
+            assert!(!stream.terminator.unpainted(), "fresh {fresh}: all taken");
         }
+    }
+
+    /// What a new start of the link brought first is unpainted until the
+    /// session took it; other output on its way is not.
+    #[tokio::test(start_paused = true)]
+    async fn what_a_new_start_brought_first_is_unpainted_until_it_is_taken() {
+        let (driver, mut stream, mut far) = linked(Resume::Exact);
+        serve(driver);
+        let given = given_unread(&mut far, &mut stream).await;
+        for _ in 1..given {
+            stream.terminator.taken();
+        }
+        assert!(!stream.terminator.unpainted(), "live output on its way");
+        stream.terminator.taken();
+        let again = [
+            Frame::Attached(attached(Resume::Exact)),
+            Frame::Data {
+                offset: 12,
+                bytes: b"\r\nnew$ ".to_vec(),
+            },
+        ];
+        let bytes: Vec<u8> = again.iter().flat_map(Frame::encode).collect();
+        far.write_all(&bytes).await.unwrap();
+        while !matches!(stream.events.recv().await, Some(TerminalEvent::Output(_))) {
+            stream.terminator.taken();
+        }
+        assert!(stream.terminator.unpainted(), "brought first");
+        stream.terminator.taken();
+        assert!(!stream.terminator.unpainted(), "taken");
     }
 
     /// When a guarded write was decided, by the events the session had taken.
@@ -1955,7 +2063,7 @@ mod tests {
         driver.decide_held(false);
         assert_eq!(*decided.lock().unwrap(), None, "on the link before");
         driver.decide_held(true);
-        while stream.terminator.behind() {
+        while flow.taken.load(Ordering::SeqCst) < flow.given.load(Ordering::SeqCst) {
             stream.terminator.taken();
         }
         driver.decide_held(false);

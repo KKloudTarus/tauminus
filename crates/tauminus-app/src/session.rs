@@ -227,7 +227,7 @@ impl SessionEntry {
             || self
                 .terminator
                 .upgrade()
-                .is_some_and(|terminator| terminator.behind())
+                .is_some_and(|terminator| terminator.unpainted())
     }
 }
 
@@ -1135,6 +1135,7 @@ impl SessionManager {
         text: String,
         check: (crate::ports::BeginWrite, crate::ports::ReportWrite),
         complete: Option<crate::ports::ReportComplete>,
+        at_once: bool,
     ) -> Result<bool, SessionError> {
         let interrupt = text.contains(char::from(3));
         let line = text.bytes().any(|b| SUBMITS.contains(&b));
@@ -1159,6 +1160,11 @@ impl SessionManager {
                 complete,
             ) else {
                 return Ok(false);
+            };
+            let delivery = if at_once {
+                delivery.at_once()
+            } else {
+                delivery
             };
             if !interrupt {
                 entry.control.inputs.fetch_add(1, Ordering::Relaxed);
@@ -1234,8 +1240,8 @@ impl SessionManager {
         Ok(recent.moved_on(control.received.load(Ordering::Relaxed), seen))
     }
 
-    /// Whether a holder's picture is painted, or its link gave events the
-    /// session has not taken: the line the output ends on may not be the one shown.
+    /// Whether a holder's picture, or what a new link of it brought first, is
+    /// not painted to its end yet: the line the output ends on may not be shown.
     pub fn picture_pending(&self, id: SessionId) -> Result<bool, SessionError> {
         let sessions = lock(&self.sessions);
         let entry = sessions.get(&id).ok_or(SessionError::NotFound(id))?;
@@ -1268,10 +1274,10 @@ impl SessionManager {
             // Before the ring's lock, which the pump takes first.
             let (size, painted) = {
                 let screen = lock(&entry.control.screen);
-                (screen.size(), screen.painting())
+                (screen.size(), entry.picture_pending(&screen))
             };
             // Its last line is the one before the picture until the picture
-            // ends. A holder's link decides only once the session took what it read.
+            // ends, and the line it shows is recorded with that end.
             if painted {
                 return Err(Refusal::PromptMoved);
             }

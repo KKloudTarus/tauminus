@@ -202,21 +202,8 @@ async fn a_write_queued_while_away_is_decided_on_the_output_that_came_back() {
             let world = world();
             let script = Arc::new(Script::default());
             *script.back.lock().unwrap() = coming_back(resume, prompt);
-            let dial: Arc<dyn HolderDial> = Arc::new(Scripted(Arc::clone(&script)));
-            let session = HeldSession {
-                id: HeldId::from_bytes(ID),
-                secret: Secret::from_bytes(SECRET),
-                size: None,
-                client: [3; 16],
-                profile: None,
-            };
-            let held = crate::held::attach(dial, session).await.unwrap();
-            let id = world.sessions.attach(
-                world.sessions.reserve().unwrap(),
-                held.stream,
-                Quiet,
-                SessionMeta::of(SessionKind::Ssh),
-            );
+            let id = held_by(&world, &script, SessionMeta::of(SessionKind::Ssh)).await;
+
             shown(&world, id, b"$ ec").await;
             let seen = world.sessions.received(id).unwrap();
             script.cut.notify_waiters();
@@ -258,5 +245,304 @@ async fn a_write_queued_while_away_is_decided_on_the_output_that_came_back() {
             let typed = if out { &b"ho x"[..] } else { b"x" };
             assert_eq!(*script.typed.lock().unwrap(), typed, "{case}");
         }
+    }
+}
+
+/// A kept session that `script` holds, shown with `meta`.
+async fn held_by(world: &World, script: &Arc<Script>, meta: SessionMeta) -> SessionId {
+    let dial: Arc<dyn HolderDial> = Arc::new(Scripted(Arc::clone(script)));
+    let session = HeldSession {
+        id: HeldId::from_bytes(ID),
+        secret: Secret::from_bytes(SECRET),
+        size: None,
+        client: [3; 16],
+        profile: None,
+    };
+    let held = crate::held::attach(dial, session).await.unwrap();
+    world
+        .sessions
+        .attach(world.sessions.reserve().unwrap(), held.stream, Quiet, meta)
+}
+
+/// Esc asked for to stop an agent goes at once, also while the session takes
+/// none of the output the link has.
+#[tokio::test]
+async fn a_cancel_goes_at_once_while_the_session_takes_no_output() {
+    let world = world();
+    let script = Arc::new(Script::default());
+    // An agent's session takes no output until its screen model is in.
+    let meta = SessionMeta {
+        agent: true,
+        ..SessionMeta::of(SessionKind::Ssh)
+    };
+    let id = held_by(&world, &script, meta).await;
+    let key = start(&world, &HostRef::Local);
+    world.agents.attach(&key, id).unwrap();
+    reports(&world, id.get(), 1, StatusState::Working);
+    world.agents.cancel(&key).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while script.typed.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the program gets the key");
+    assert_eq!(*script.typed.lock().unwrap(), b"\x1b");
+}
+
+/// A pane whose link the test plays, or a plain stream.
+enum Pane {
+    Held(Box<crate::held::testing::HeldLink>),
+    Plain(
+        mpsc::Sender<TerminalEvent>,
+        mpsc::Receiver<crate::ports::TerminalInput>,
+    ),
+}
+
+impl Pane {
+    async fn held(world: &World) -> (SessionId, Self) {
+        let (stream, link) = crate::held::testing::held_stream().await;
+        let meta = SessionMeta::of(SessionKind::Ssh);
+        let slot = world.sessions.reserve().unwrap();
+        (
+            world.sessions.attach(slot, stream, Quiet, meta),
+            Self::Held(Box::new(link)),
+        )
+    }
+
+    fn plain(world: &World) -> (SessionId, Self) {
+        let (id, events, input) = gate_stream_with_input(world, false);
+        (id, Self::Plain(events, input))
+    }
+
+    fn link(&mut self) -> &mut crate::held::testing::HeldLink {
+        match self {
+            Self::Held(link) => link,
+            Self::Plain(..) => panic!("a plain stream has no link"),
+        }
+    }
+
+    async fn show(&mut self, world: &World, id: SessionId, bytes: &[u8]) {
+        let event = TerminalEvent::Output(bytes.to_vec());
+        match self {
+            Self::Held(link) => {
+                link.give(event);
+                link.flush().await;
+            }
+            Self::Plain(events, _) => events.send(event).await.unwrap(),
+        }
+        shown(world, id, bytes).await;
+    }
+
+    async fn input(&mut self) -> crate::ports::TerminalInput {
+        match self {
+            Self::Held(link) => link.input().await,
+            Self::Plain(_, input) => input.recv().await.unwrap(),
+        }
+    }
+}
+
+/// `ho ` written to `target` on what `guards` saw, let out at the writer of
+/// `pane` or not.
+async fn write_to(
+    world: &World,
+    target: SessionId,
+    guards: &[InputGuard],
+    pane: &mut Pane,
+    blocking: bool,
+) -> (Result<(), Refusal>, bool) {
+    let writing = world
+        .agents
+        .write_input(target, "ho ".into(), None, guards.to_vec());
+    tokio::pin!(writing);
+    let message = tokio::select! {
+        biased;
+        // Refused before the handoff, as on live output that moved on.
+        result = &mut writing => {
+            return (result.unwrap().map_err(|refused| refused.skip.refusal), false);
+        }
+        message = pane.input() => message,
+    };
+    let sent = decide(message, blocking);
+    let result = writing
+        .await
+        .unwrap()
+        .map_err(|refused| refused.skip.refusal);
+    (result, sent)
+}
+
+/// A picture that the link of the target, of the source or of a peer has and
+/// the session has not taken, then one it paints, refuses a write at both
+/// kinds of writer, also to a plain stream. The same prompt after its end lets
+/// it out.
+#[tokio::test]
+async fn a_picture_on_its_way_to_the_session_refuses_a_write_until_it_is_painted() {
+    use crate::ports::Repaint;
+    let cases = [
+        (true, true, true),
+        (false, true, true),
+        (false, false, true),
+        (false, true, false),
+    ];
+    for (on_source, pictured_on_source, held_peer) in cases {
+        for blocking in [false, true] {
+            let world = world();
+            let (source, mut at_source) = Pane::held(&world).await;
+            let (peer, mut at_peer) = if held_peer {
+                Pane::held(&world).await
+            } else {
+                Pane::plain(&world)
+            };
+            at_source.show(&world, source, b"$ ec").await;
+            let seen = world.sessions.received(source).unwrap();
+            let guards = [guard(source, 0, Some(seen))];
+            let case = format!(
+                "to the source {on_source}, at the source {pictured_on_source}, \
+                 held peer {held_peer}, blocking {blocking}"
+            );
+            let target = if on_source { source } else { peer };
+            let screen = if pictured_on_source {
+                &b"$ ec"[..]
+            } else {
+                b""
+            };
+            let paints = [
+                // Two, the first cut off by the second.
+                vec![
+                    Repaint::Start { fresh: true },
+                    Repaint::Start { fresh: true },
+                ],
+                vec![Repaint::Bytes(screen.to_vec())],
+                vec![Repaint::End { same: true }],
+            ];
+            for (step, paint) in paints.into_iter().enumerate() {
+                let pictured = if pictured_on_source {
+                    &mut at_source
+                } else {
+                    &mut at_peer
+                };
+                for paint in paint {
+                    pictured.link().give(TerminalEvent::Repaint(paint));
+                }
+                // The first step stays on its way.
+                if step > 0 {
+                    pictured.link().flush().await;
+                }
+                let pane = if on_source {
+                    &mut at_source
+                } else {
+                    &mut at_peer
+                };
+                let decided = write_to(&world, target, &guards, pane, blocking).await;
+                let expected = if step == 2 {
+                    (Ok(()), true)
+                } else {
+                    (Err(Refusal::PromptMoved), false)
+                };
+                assert_eq!(decided, expected, "{case}, step {step}");
+            }
+        }
+    }
+}
+
+/// The source's link came back where it was, with the echo of the suffix or
+/// a password prompt that the session has not taken: a write to the peer is
+/// refused until it is taken, then decided as on live output.
+#[tokio::test]
+async fn what_the_sources_new_link_brought_first_is_taken_before_a_write_to_a_peer() {
+    for (brought, goes_out) in [(&b"ho"[..], true), (b"\r\nPassword: ", false)] {
+        for blocking in [false, true] {
+            let world = world();
+            let (source, mut at_source) = Pane::held(&world).await;
+            let (peer, mut at_peer) = Pane::plain(&world);
+            at_source.show(&world, source, b"$ ec").await;
+            let seen = world.sessions.received(source).unwrap();
+            let guards = [guard(source, 0, Some(seen))];
+            let case = format!(
+                "{:?}, blocking {blocking}",
+                String::from_utf8_lossy(brought)
+            );
+            at_source
+                .link()
+                .give(TerminalEvent::Output(brought.to_vec()));
+            at_source.link().brought();
+            let before = write_to(&world, peer, &guards, &mut at_peer, blocking).await;
+            assert_eq!(before, (Err(Refusal::PromptMoved), false), "{case}");
+            at_source.link().flush().await;
+            let (result, sent) = write_to(&world, peer, &guards, &mut at_peer, blocking).await;
+            assert_eq!(
+                (result.is_ok(), sent),
+                (goes_out, goes_out),
+                "{case}: {result:?}"
+            );
+        }
+    }
+}
+
+/// In a broadcast the source's own echo is nearly always on its way: a write
+/// to the peer goes out.
+#[tokio::test]
+async fn a_broadcast_goes_out_while_the_sources_echo_is_on_its_way() {
+    for blocking in [false, true] {
+        let world = world();
+        let (source, mut at_source) = Pane::held(&world).await;
+        let (peer, mut at_peer) = Pane::plain(&world);
+        at_source.show(&world, source, b"$ ec").await;
+        let seen = world.sessions.received(source).unwrap();
+        let guards = [guard(source, 0, Some(seen))];
+        at_source.link().give(TerminalEvent::Output(b"ho".to_vec()));
+        let decided = write_to(&world, peer, &guards, &mut at_peer, blocking).await;
+        assert_eq!(decided, (Ok(()), true), "blocking {blocking}");
+    }
+}
+
+/// An agent that animates while it asks: its question is answered while its
+/// output is on its way, and not while a picture is.
+#[tokio::test]
+async fn a_question_is_answered_while_output_pours_in() {
+    use crate::ports::{PaneSignal, Repaint};
+    use tauminus_domain::osc_status::AgentQuestion;
+    for blocking in [false, true] {
+        let world = world();
+        let (session, mut pane) = Pane::held(&world).await;
+        let key = start(&world, &HostRef::Local);
+        world.agents.attach(&key, session).unwrap();
+        let ask = |seq| {
+            let state = StatusState::Blocked(Some(InputKind::Question));
+            let question = AgentQuestion {
+                text: "Choose".into(),
+                keys: vec![('y', "Yes".to_owned())],
+            };
+            let signal = PaneSignal::Question {
+                evidence: Evidence::Osc7501(stamp(seq), state),
+                question,
+            };
+            world.agents.pane(session, &signal).unwrap();
+            row(&world.agents, &key).state.prompt_revision()
+        };
+        let answer = async |revision, pane: &mut Pane| {
+            let answering = world
+                .agents
+                .answer_question(key.clone(), session, revision, 'y');
+            tokio::pin!(answering);
+            let message = tokio::select! {
+                biased;
+                result = &mut answering => panic!("returned before handoff: {result:?}"),
+                message = pane.input() => message,
+            };
+            let sent = decide(message, blocking);
+            (answering.await.is_ok(), sent)
+        };
+        let first = ask(1);
+        for frame in [&b"\r\x1b[2K|"[..], b"\r\x1b[2K/"] {
+            pane.link().give(TerminalEvent::Output(frame.to_vec()));
+        }
+        let answered = answer(first, &mut pane).await;
+        assert_eq!(answered, (true, true), "output, blocking {blocking}");
+        let second = ask(2);
+        let start = Repaint::Start { fresh: true };
+        pane.link().give(TerminalEvent::Repaint(start));
+        let answered = answer(second, &mut pane).await;
+        assert_eq!(answered, (false, false), "a picture, blocking {blocking}");
     }
 }

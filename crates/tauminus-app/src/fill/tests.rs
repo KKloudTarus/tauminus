@@ -612,3 +612,27 @@ async fn nothing_is_typed_while_a_picture_is_painted() {
     });
     assert_eq!(got.await.unwrap(), ["s3cret"]);
 }
+
+/// Output on its way after a kept terminal's prompt, such as a cursor that
+/// shows again, is no picture: the password is offered and typed.
+#[tokio::test]
+async fn a_prompt_with_output_on_its_way_behind_it_is_filled() {
+    let world = world(Some("s3cret")).await;
+    let (stream, mut link) = crate::held::testing::held_stream().await;
+    let slot = world.sessions.reserve().unwrap();
+    let id = world
+        .sessions
+        .attach(slot, stream, Quiet, world.saved(SessionKind::Ssh));
+    let prompt = b"[sudo] password for deploy: ";
+    link.give(TerminalEvent::Output(prompt.to_vec()));
+    link.flush().await;
+    let seen = world.sessions.received(id).unwrap();
+    link.give(TerminalEvent::Output(b"\x1b[?25h".to_vec()));
+    assert!(world.fill.offer(id).await.is_ok());
+    world.fill.type_password(id, seen).await.unwrap();
+    let typed = link.input().await.at_writer().map(|(input, _)| input);
+    assert!(
+        matches!(&typed, Some(TerminalInput::Secret(secret)) if secret.as_str() == "s3cret"),
+        "{typed:?}"
+    );
+}

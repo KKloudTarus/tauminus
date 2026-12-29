@@ -147,6 +147,8 @@ struct DeliveryState {
     /// An interrupt: also skipped behind a reply a shared writer awaits.
     decision: Option<Arc<WriteDecision>>,
     completion: std::sync::Mutex<Option<ReportComplete>>,
+    /// Asked for by the person, as a cancel key is: not decided on output.
+    at_once: std::sync::atomic::AtomicBool,
 }
 
 impl DeliveryState {
@@ -250,6 +252,7 @@ impl InputDelivery {
             pending: Arc::clone(pending),
             released: std::sync::atomic::AtomicBool::new(false),
             completion: std::sync::Mutex::new(complete),
+            at_once: std::sync::atomic::AtomicBool::new(false),
             decision: check.map(|check| {
                 Arc::new(WriteDecision {
                     check,
@@ -266,6 +269,20 @@ impl InputDelivery {
             .decision
             .as_ref()
             .is_some_and(|decision| matches!(decision.check, WriteCheck::Prompt { .. }))
+    }
+
+    /// Marks a conditional write the person asked for, which goes at once.
+    pub(crate) fn at_once(self) -> Self {
+        self.0
+            .at_once
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self
+    }
+
+    /// Whether it is decided on what the screen shows, so a holder's link
+    /// decides it once the session took the output the link had read.
+    pub fn waits_for_output(&self) -> bool {
+        self.is_conditional() && !self.0.at_once.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Includes a live session or device grant that a queued operation can lose.
@@ -747,8 +764,9 @@ pub trait Terminator: Send + Sync + 'static {
     /// included, for a view that has none of it.
     fn replay(&self) {}
 
-    /// Whether the stream gave the session events that it has not taken yet.
-    fn behind(&self) -> bool {
+    /// Whether the stream gave the session a picture, or what a new link
+    /// brought first, that the session has not taken yet.
+    fn unpainted(&self) -> bool {
         false
     }
 

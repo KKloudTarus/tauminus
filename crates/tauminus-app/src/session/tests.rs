@@ -873,6 +873,7 @@ async fn a_desktop_permit_reserved_before_handoff_cannot_admit_input_after_it() 
             Box::new(|_| {}),
         ),
         None,
+        false,
     );
     assert!(matches!(result, Err(SessionError::Watching)));
     h.sessions.write(id, b"new".to_vec()).await.unwrap();

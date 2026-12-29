@@ -1054,7 +1054,7 @@ impl AgentSessions {
             });
             match self
                 .sessions
-                .admit_text(id, permit, text, (check, report), complete)
+                .admit_text(id, permit, text, (check, report), complete, false)
             {
                 Ok(true) => {}
                 Ok(false) => return Ok(Err(refused(None, Refusal::Busy))),
@@ -1227,7 +1227,8 @@ impl AgentSessions {
             CancelKey::Escape => '\u{1b}',
             CancelKey::CtrlC => '\u{3}',
         };
-        self.write_agent_key(id, byte, check).await
+        // Asked for, as a key typed by hand: never decided on output.
+        self.write_agent_key(id, byte, check, true).await
     }
 
     /// Writes a source-supplied answer only while that exact question is current.
@@ -1282,7 +1283,7 @@ impl AgentSessions {
             record.answered_revision = Some(revision);
             true
         });
-        self.write_agent_key(id, hotkey, check).await
+        self.write_agent_key(id, hotkey, check, false).await
     }
 
     async fn write_agent_key(
@@ -1290,6 +1291,7 @@ impl AgentSessions {
         id: SessionId,
         byte: char,
         check: crate::ports::BeginWrite,
+        at_once: bool,
     ) -> Result<(), AgentError> {
         let unavailable = |why: &str| AgentRuntimeError::Unavailable(why.to_owned());
         let busy = || unavailable("the agent's terminal is busy or has changed");
@@ -1305,7 +1307,7 @@ impl AgentSessions {
         });
         if !self
             .sessions
-            .admit_text(id, permit, byte.to_string(), (check, report), None)
+            .admit_text(id, permit, byte.to_string(), (check, report), None, at_once)
             .map_err(failed)?
         {
             return Err(busy().into());
