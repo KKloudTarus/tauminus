@@ -12,6 +12,7 @@
 //! is data: the rules for what may become a local file are in the domain.
 
 mod copy_directory;
+mod move_markers;
 mod project_fs;
 mod sftp_directory;
 mod transfer;
@@ -738,8 +739,17 @@ impl Sftp {
 }
 
 impl SftpPort for Sftp {
-    fn replacement_supported<'a>(&'a self, parent: &'a str) -> BoxFuture<'a, bool> {
-        Box::pin(self.can_replace_in(parent))
+    fn replacement_supported<'a>(
+        &'a self,
+        parent: &'a str,
+        markers: Option<&'a tauminus_app::ports::SftpMoveMarkers>,
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            match markers {
+                Some(markers) => self.can_replace_in(parent, markers).await,
+                None => false,
+            }
+        })
     }
 
     fn list<'a>(&'a self, dir: &'a str) -> BoxFuture<'a, Result<Vec<RemoteEntry>, SftpError>> {

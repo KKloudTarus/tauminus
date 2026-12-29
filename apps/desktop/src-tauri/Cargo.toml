@@ -12,9 +12,10 @@ repository.workspace = true
 publish.workspace = true
 
 [lib]
-# Tauri mobile builds load the app as a library; desktop uses the binary.
+# The binary and the tests link the rlib. A mobile entry point (#990) will need
+# "cdylib" or "staticlib" too; those two wrote 2.9 GB more in each debug build.
 name = "tauminus_desktop_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [features]
 # Correlates the quiet local PTY with raw Tauri dispatches in the terminal benchmark.

@@ -237,6 +237,24 @@ mod tests {
     use tauri::Manager as _;
 
     #[test]
+    fn retired_request_directories_do_not_hide_a_pending_swap() {
+        let (app, _scratch) = crate::ipc_tests::app("transfer-recovery-receipt-backlog");
+        let directory = app.state::<AtStartup>().directory.join("scan");
+        let requests = directory.join("sftp-move-requests");
+        std::fs::create_dir_all(&requests).unwrap();
+        for index in 0..16_384 {
+            std::fs::create_dir(requests.join(format!("{index:x}.move-requests"))).unwrap();
+        }
+        let destination = directory.join("report");
+        let original = directory.join(".tauminus-replace-abc/original/report");
+        tauminus_pty::transfer_recovery::LocalJournal::begin(&directory, &destination, &original)
+            .unwrap();
+        let (found, more) = records(&directory, 256, 16_384).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(!more);
+    }
+
+    #[test]
     fn transfer_recovery_stops_scanning_unrelated_entries_at_the_startup_limit() {
         let (app, _scratch) = crate::ipc_tests::app("transfer-recovery-scan-limit");
         let directory = app.state::<AtStartup>().directory.join("scan");

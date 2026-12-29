@@ -3280,10 +3280,42 @@ pub enum CopyPublication {
     Interactive(Option<crate::FileVersion>),
 }
 
+/// App-private ownership receipts for temporary file-move markers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SftpMoveMarkers {
+    pub state: std::path::PathBuf,
+    pub host: String,
+    pub login: String,
+}
+
+impl SftpMoveMarkers {
+    #[must_use]
+    pub fn for_upload(job: &Upload) -> Self {
+        Self {
+            state: job.state.clone(),
+            host: job.host.clone(),
+            login: job.destination_login.clone().unwrap_or_default(),
+        }
+    }
+
+    #[must_use]
+    pub fn for_copy(job: &HostCopy) -> Self {
+        Self {
+            state: job.state.clone(),
+            host: job.to_host.clone(),
+            login: job.to_login.clone(),
+        }
+    }
+}
+
 /// Files on one server, over the SFTP subsystem of a connection.
 pub trait SftpPort: Send + Sync + 'static {
     /// Whether this destination directory supports the capture and restore used for Replace.
-    fn replacement_supported<'a>(&'a self, _parent: &'a str) -> BoxFuture<'a, bool> {
+    fn replacement_supported<'a>(
+        &'a self,
+        _parent: &'a str,
+        _markers: Option<&'a SftpMoveMarkers>,
+    ) -> BoxFuture<'a, bool> {
         Box::pin(async { false })
     }
 
