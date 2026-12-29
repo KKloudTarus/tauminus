@@ -178,18 +178,31 @@ export interface AgentGroupRows extends AgentGroup {
   readonly rows: ListedAgent[];
 }
 
+/** The fields the list sorts rows by: unseen first, then oldest start (9.2-R8). */
+export interface OrderedRow {
+  readonly unseen: boolean;
+  readonly startOrder: string;
+}
+
 /**
  * Unseen first, then the oldest start: the backend's `startOrder`, which it
- * gives a session once and never changes, so the order holds whatever order
- * a snapshot lists the rows in (9.2-R8). Rows of an equal order (the backend
- * can report the same creation order on different hosts) fall back to their key. O(1).
+ * gives a run once and never changes, so the order holds whatever order a
+ * snapshot lists the rows in (9.2-R8). Equal orders fall back to `keyOf`. O(1).
  */
-function compareRows(a: AgentRowView, b: AgentRowView): number {
+export function compareRunOrder<T extends OrderedRow>(
+  a: T,
+  b: T,
+  keyOf: (row: T) => string,
+): number {
   if (a.unseen !== b.unseen) return a.unseen ? -1 : 1;
   if (a.startOrder !== b.startOrder) return a.startOrder < b.startOrder ? -1 : 1;
-  const keyA = agentKeyId(a.key);
-  const keyB = agentKeyId(b.key);
+  const keyA = keyOf(a);
+  const keyB = keyOf(b);
   return keyA < keyB ? -1 : keyA > keyB ? 1 : 0;
+}
+
+function compareRows(a: AgentRowView, b: AgentRowView): number {
+  return compareRunOrder(a, b, (row) => agentKeyId(row.key));
 }
 
 /**
