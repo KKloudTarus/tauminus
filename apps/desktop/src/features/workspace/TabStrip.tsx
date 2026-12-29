@@ -257,7 +257,11 @@ export function TabStrip({ shell, files }: TabStripProps) {
               maximized={maximized === tab.id}
               renaming={renaming === tab.id}
               dragging={dragged !== undefined}
-              onRename={() => setRenaming(tab.id)}
+              onRename={() => {
+                // An agent still looked for would open another strip, and this field would go.
+                workspace.noteChoice();
+                setRenaming(tab.id);
+              }}
               onRenamed={(name) => {
                 if (name !== undefined) workspace.renameTab(tab.id, name);
                 setRenaming(undefined);

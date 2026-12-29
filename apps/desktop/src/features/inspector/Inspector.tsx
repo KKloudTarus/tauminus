@@ -675,7 +675,11 @@ function TreePane({
   const toggleFilter = () => {
     setFilterOpen(!filterOpen);
     if (filterOpen) setQuery("");
-    else requestAnimationFrame(() => filterField.current?.focus());
+    else {
+      // An agent still looked for would show another project, and the field would go.
+      shell.workspace.noteChoice();
+      requestAnimationFrame(() => filterField.current?.focus());
+    }
   };
   useSyncExternalStore(shell.settings.subscribeApp, shell.settings.getViews);
   const preferences = shell.settings.fileSettings;

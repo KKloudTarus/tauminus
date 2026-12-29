@@ -264,6 +264,7 @@ export function Rail({ shell }: RailProps) {
       </ul>
       <button
         type="button"
+        data-to-agents=""
         className="tm-icon-btn tm-rail-btn tm-rail-agents"
         aria-label={agentsLabel}
         aria-haspopup="dialog"

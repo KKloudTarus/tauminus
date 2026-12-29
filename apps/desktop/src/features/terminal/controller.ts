@@ -33,6 +33,7 @@ import {
   type SessionClient,
   SessionCommandError,
   sessionKind,
+  type PlainAgentSpec,
   type SessionSpec,
   type SettingView,
   type TerminalSession,
@@ -586,6 +587,7 @@ export class TerminalController {
   readonly #checkRestoreFolder: (() => Promise<void>) | undefined;
   /** Resumes the saved conversation after this pane's own session has ended. */
   readonly resumeConversation: (() => void) | undefined;
+  readonly #foundAgent: ((hostId: string | null, label: string) => PlainAgentSpec) | undefined;
   readonly #specChanged: (() => void) | undefined;
 
   readonly #leftRunning: (() => void) | undefined;
@@ -924,6 +926,8 @@ export class TerminalController {
       /** The trigger rules for this pane's host, and what to do when one fires. */
       triggers?: { source: TriggerSource; fired: (batch: FiredBatch) => void };
       resumeConversation?: () => void;
+      /** What this pane is, saved as `label`, when the session it shows again is an agent's on `hostId`. */
+      foundAgent?: (hostId: string | null, label: string) => PlainAgentSpec;
       /**
        * Called when the spec this terminal opens changes by itself, as when a
        * created session becomes an attach of its key: what is kept of the
@@ -967,6 +971,7 @@ export class TerminalController {
     this.changeSavedFolder = options.changeSavedFolder;
     this.#checkRestoreFolder = options.checkRestoreFolder;
     this.resumeConversation = options.resumeConversation;
+    this.#foundAgent = options.foundAgent;
     this.#watchOutputs = options.watchOutputs;
     this.#openOutput = options.openOutput;
     this.#specChanged = options.specChanged;
@@ -1665,11 +1670,9 @@ export class TerminalController {
       : undefined;
   }
 
+  /** An agent's last screen stays to be read, also when no conversation can be resumed. */
   get keepAfterExit(): boolean {
-    // The PTY may exit before the open reply supplies its conversation.
-    return (
-      this.#spec.kind === "plain-agent" && (this.#opening || this.#spec.conversation !== undefined)
-    );
+    return this.#spec.kind === "plain-agent";
   }
 
   /** The CLI supplied a recognized prompt, turn or result. */
@@ -4517,12 +4520,20 @@ export class TerminalController {
               this.#finalOutput = { bytes: finalBytes, finish };
             } else finish();
           };
-          // The modes to end and the screen to keep are the checkpoint's.
-          if (this.#screenReplay) this.#exitAfterReplay = settle;
-          else {
-            this.#stopWaiting();
-            settle();
-          }
+          const end = () => {
+            // The modes to end and the screen to keep are the checkpoint's.
+            if (this.#screenReplay) this.#exitAfterReplay = settle;
+            else {
+              this.#stopWaiting();
+              settle();
+            }
+          };
+          // Only the reply tells whether it was an agent's, whose last screen stays.
+          if (this.#opening && adopt !== undefined && this.#spec.kind === "unavailable")
+            void this.#opened?.then(() => {
+              if (current() && this.#status.kind !== "failed") end();
+            });
+          else end();
         },
       })
       .then(async (opened) => {
@@ -4534,15 +4545,21 @@ export class TerminalController {
         }
         this.#opening = false;
         this.#adopt = undefined;
-        if (this.#spec.kind === "plain-agent" && opened.agentKey) {
-          const { label, hostId, hostLabel, exited, project, folder, taskCheckout } = this.#spec;
-          const conversation = opened.conversation ?? this.#spec.conversation;
+        let agent = opened.agentKey && this.#spec.kind === "plain-agent" ? this.#spec : undefined;
+        // An agent with no conversation is saved as a pane that cannot be opened again. One that
+        // ended before this has no key any more.
+        const agentHost = opened.agentKey ? opened.agentKey.hostId : opened.agentHost;
+        if (this.#spec.kind === "unavailable" && agentHost !== undefined && opened.id === adopt)
+          agent = this.#foundAgent?.(agentHost, this.#spec.label);
+        if (agent) {
+          const { label, hostId, hostLabel, exited, project, folder, taskCheckout } = agent;
+          const conversation = opened.conversation ?? agent.conversation;
           this.#setSpec({
             kind: "plain-agent",
             label,
             hostId,
             hostLabel,
-            key: opened.agentKey,
+            ...(opened.agentKey ? { key: opened.agentKey } : {}),
             ...(taskCheckout ? { taskCheckout } : {}),
             ...(project !== undefined ? { project } : {}),
             ...(folder !== undefined ? { folder } : {}),
@@ -4705,6 +4722,8 @@ export class TerminalController {
     // While it opens, the open reply sets the status.
     if (this.#status.kind === "running" || this.#status.kind === "away")
       this.#setStatus(this.#runningStatus());
+    // Measured once the notice is gone, as after a checkpoint.
+    if (!away && this.#host) this.#scheduleFit();
   }
 
   /** Keep the screen and close terminal modes and pending work from the old stream. */
@@ -5065,6 +5084,8 @@ export class TerminalController {
     // The cells of the renderer that is on its way have another width. A program
     // that is told both sizes draws twice, and some clear what was above.
     if (this.#screenGap || this.#webglLoading) return;
+    // The notice about its host takes some rows until the host is back.
+    if (this.#awaySince !== undefined) return;
     const session = this.#session;
     const { cols, rows } =
       this.#orderedGrid && this.#host
@@ -5079,7 +5100,7 @@ export class TerminalController {
     )
       return;
     this.#sentSize = { cols, rows };
-    session.resize({ cols, rows }).catch(ignoreEndedSession);
+    this.#input.size(() => session.resize({ cols, rows }));
   }
 
   #setStatus(status: TerminalStatus): void {

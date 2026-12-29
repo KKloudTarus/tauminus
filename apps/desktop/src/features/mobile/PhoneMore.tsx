@@ -143,6 +143,10 @@ export function PhoneMore({
     }
     previous.current = screen;
   }, [screen, editing]);
+  const go = (next: Screen | undefined) => {
+    shell.windowLayout.noteVisit();
+    setScreen(next);
+  };
   const open = (row: Row) => {
     if (row === "Session sharing") return;
     if (row === "Host tools") return shell.hostActions.openHostTools(selectedHost ?? null);
@@ -156,7 +160,7 @@ export function PhoneMore({
     }
     if (row === "Preview" && project) shell.tabs.openPreview(project);
     setOpeningFile(row === "Files" ? doc?.projectId : undefined);
-    setScreen(row);
+    go(row);
   };
   const frame = { active: "More" as const, status, needsInput, onNavigate };
   if (!screen)
@@ -183,7 +187,7 @@ export function PhoneMore({
       });
     } else {
       setOpeningFile(undefined);
-      setScreen(undefined);
+      go(undefined);
     }
   };
   const previewTab = tabs.find(
@@ -234,12 +238,12 @@ export function PhoneMore({
                       panel: panels[screen],
                       showFiles: () => {
                         setOpeningFile(undefined);
-                        setScreen("Files");
+                        go("Files");
                       },
                       showDiff: onTerminal,
                     }}
                     onOpenFile={() => {
-                      setScreen("Files");
+                      go("Files");
                       setOpeningFile(project?.id);
                     }}
                   />

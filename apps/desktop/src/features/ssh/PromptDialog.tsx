@@ -39,6 +39,7 @@ export function PromptDialog({ prompt, onAnswer }: PromptDialogProps) {
       <dialog
         ref={dialog}
         open
+        data-connect-question=""
         aria-labelledby={titleId}
         onKeyDown={(event) => {
           if (event.key === "Escape") {
@@ -251,6 +252,18 @@ function SecretsForm({
   const baseId = useId();
   const firstRef = useRef<HTMLInputElement>(null);
   useInitialFocus(firstRef);
+  const form = useRef<HTMLFormElement>(null);
+  // What was typed goes with the question, also from a field that something still holds: the
+  // Inspector remembers where the keyboard was, and React the text field that had it.
+  useEffect(() => {
+    const own = form.current;
+    return () => {
+      for (const input of own?.querySelectorAll("input") ?? []) {
+        input.value = "";
+        input.defaultValue = "";
+      }
+    };
+  }, []);
   const submit = (event: FormEvent) => {
     event.preventDefault();
     const answer = values;
@@ -259,7 +272,7 @@ function SecretsForm({
     onAnswer(answer);
   };
   return (
-    <form onSubmit={submit}>
+    <form ref={form} onSubmit={submit}>
       <h2 id={titleId} className="mb-2 font-semibold">
         {title}
       </h2>

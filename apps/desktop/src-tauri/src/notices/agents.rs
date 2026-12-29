@@ -7,6 +7,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use tauminus_app::agents::{AgentChange, AgentRow, ListEvent};
+use tauminus_domain::agent_launch::AgentCli;
 use tauminus_domain::agent_status::Activity;
 use tauminus_domain::notify_gate::{Notice, NotifyGate};
 use tauminus_domain::settings::Value;
@@ -216,9 +217,9 @@ impl Watcher {
     }
 }
 
-fn agent_body(host: &str, project: &str) -> String {
+fn agent_body(cli: &str, host: &str, project: &str) -> String {
     super::notice_text(
-        &format!("{host} / {project}"),
+        &format!("{cli} \u{b7} {host} / {project}"),
         120,
         cfg!(target_os = "linux"),
     )
@@ -272,6 +273,7 @@ async fn deliver<R: Runtime>(
             &app,
             &AgentNotification {
                 key,
+                cli: row.cli,
                 project: project_id,
                 kind,
                 sound,
@@ -286,6 +288,7 @@ async fn deliver<R: Runtime>(
 
 struct AgentNotification {
     key: SessionKey,
+    cli: Option<AgentCli>,
     project: Option<tauminus_domain::ProjectId>,
     kind: Notice,
     sound: bool,
@@ -309,12 +312,11 @@ fn show_native<R: Runtime>(app: &AppHandle<R>, notice: &AgentNotification) {
             || "Unassigned".to_owned(),
             |label| label.as_str().to_owned(),
         );
-    let body = agent_body(&host, &project);
+    let cli = notice.cli.map_or("Agent", AgentCli::name);
+    let body = agent_body(cli, &host, &project);
     let title = format!("Tauminus - {}", notice.kind.label());
-    if let Err(error) = super::activity::native(app, &title, &body, notice.sound)
-        .extra("agentSession", AgentKeyView::from(&notice.key))
-        .show()
-    {
+    let agent = AgentKeyView::from(&notice.key);
+    if let Err(error) = super::activity::show(app, &title, &body, notice.sound, Some(&agent)) {
         tracing::warn!(%error, "could not show agent notification");
     }
 }
@@ -330,6 +332,15 @@ fn opened_session(action: &tauri_plugin_notification::ActionPerformed) -> Option
 pub(crate) fn listen<R: Runtime>(app: &AppHandle<R>) -> tauri_plugin_notification::Result<()> {
     use tauri_plugin_notification::NotificationExt as _;
     let handle = app.clone();
+    #[cfg(target_os = "macos")]
+    {
+        let handle = handle.clone();
+        let settings = app.state::<Settings>();
+        let on = settings
+            .book()
+            .is_ok_and(|book| enabled(book, "notify.os", None));
+        super::mac::listen(on, move |key| activate_session(&handle, key));
+    }
     app.notification().on_action(move |action| {
         if let Some(key) = opened_session(action) {
             activate_session(&handle, key);
@@ -343,7 +354,7 @@ pub(crate) fn activate_session<R: Runtime>(app: &AppHandle<R>, key: AgentKeyView
         crate::lifecycle::restore_main_window(&handle);
         handle
             .state::<crate::lifecycle::LifecycleState>()
-            .send(crate::lifecycle::LifecycleEvent::AgentNoticeOpened { key });
+            .open_agent(key);
     }) {
         tracing::warn!(%error, "could not activate the agent notification on the main thread");
     }
@@ -352,7 +363,6 @@ pub(crate) fn activate_session<R: Runtime>(app: &AppHandle<R>, key: AgentKeyView
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use tauminus_domain::agent_launch::AgentCli;
     use tauminus_domain::settings::Scope;
 
     use crate::agents::{Opened, Quiet, open_agent};
@@ -414,7 +424,13 @@ pub(crate) mod tests {
             tokio::time::sleep(due.saturating_sub(notices.started.elapsed())).await;
         });
         let (shown, displays) = mpsc::channel();
-        for (witness, expected) in [(first, None), (current, Some(Notice::NeedsInput))] {
+        for (witness, expected) in [
+            (first, None),
+            (
+                current,
+                Some((Some(AgentCli::ClaudeCode), Notice::NeedsInput)),
+            ),
+        ] {
             let shown = shown.clone();
             tauri::async_runtime::block_on(deliver(
                 app.handle().clone(),
@@ -422,7 +438,7 @@ pub(crate) mod tests {
                 None,
                 witness,
                 move |_, notice| {
-                    shown.send(notice.kind).unwrap();
+                    shown.send((notice.cli, notice.kind)).unwrap();
                 },
             ));
             assert_eq!(displays.try_recv().ok(), expected);
@@ -665,8 +681,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn os_body_contains_only_host_and_project_labels() {
-        assert_eq!(agent_body("production", "Billing"), "production / Billing");
-        assert_eq!(agent_body("workers\nwest", "Build"), "workers west / Build");
+    fn os_body_contains_only_the_cli_host_and_project_names() {
+        assert_eq!(
+            agent_body("Codex", "This computer", "shop"),
+            "Codex \u{b7} This computer / shop"
+        );
+        assert_eq!(
+            agent_body("Open\nCode", "workers\nwest", "Build\r\n\u{202e}log"),
+            "Open Code \u{b7} workers west / Build log"
+        );
     }
 }
