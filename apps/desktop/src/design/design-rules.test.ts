@@ -272,7 +272,7 @@ test("focus is the reference's neutral ring and the appearance attributes rewrit
   ]) {
     expect(tokens).toContain(`:root${selector} {`);
   }
-  for (const name of ["attention", "progress", "completed", "idle"]) {
+  for (const name of ["attention", "done", "working", "idle"]) {
     expect(tokens).toContain(`--tm-status-${name}:`);
   }
 });
@@ -293,8 +293,8 @@ test("every reference role has a Tailwind color", () => {
     ["close-hover", "tm-close-hover"],
     ["focus-border", "tm-focus-border"],
     ["status-attention", "tm-status-attention"],
-    ["status-progress", "tm-status-progress"],
-    ["status-completed", "tm-status-completed"],
+    ["status-done", "tm-status-done"],
+    ["status-working", "tm-status-working"],
     ["status-idle", "tm-status-idle"],
     ["tooltip", "tm-tooltip-bg"],
     ["tooltip-fg", "tm-tooltip-fg"],

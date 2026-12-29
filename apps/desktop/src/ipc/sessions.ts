@@ -342,12 +342,14 @@ export interface SessionClient {
    * checkpoint of its screen, then its output from there. The view before
    * hears nothing more. Fails with `not_found` when there is no such
    * session, and with `unavailable` while nobody can tell which of its `kind`
-   * run. Never starts one.
+   * run. Never starts one. `project` is where a local terminal was opened,
+   * so a run found in it after a restart is told under it.
    */
   attach?(
     id: string,
     events: SessionEvents,
     kind: SessionKindView | null,
+    project?: string | null,
   ): Promise<TerminalSession>;
   /** The sessions `attach` takes. */
   list?(): Promise<LiveSessionView[]>;
@@ -655,11 +657,13 @@ export const tauriSessions: SessionClient = {
       ...(benchmark ? { benchmarkChannel: stream.channels[0].id } : {}),
     };
   },
-  async attach(id, events, kind) {
+  async attach(id, events, kind, project) {
     const stream = sessionStream(events, false, true);
     let attached: AttachedSessionView;
     try {
-      attached = await unwrap(commands.sessionAttach(id, kind, ...stream.channels));
+      attached = await unwrap(
+        commands.sessionAttach(id, kind, ...stream.channels, project ?? null),
+      );
       // The checkpoint can come before the reply that says what it is of.
       events.onGrid?.(attached.size);
       events.onAttached?.({
@@ -700,7 +704,8 @@ export const tauriSessions: SessionClient = {
 
 /**
  * Agent runs the passive observer found in ordinary terminals (ADR 0051).
- * Read only: an observed run reaches no managed action, control or grant.
+ * An observed run reaches no managed action, control or grant; the one write
+ * is a seen mark.
  */
 export interface ObservedSessionsClient {
   /**
@@ -715,6 +720,8 @@ export interface ObservedSessionsClient {
   capability(hostId: string | null): Promise<ObserverCapabilityView>;
   /** Which detector owns a session's pane; `null` before it attaches or after it ends. */
   detector(sessionId: string): Promise<PaneDetectorView | null>;
+  /** This device showed the result numbered `serial` of an observed run. */
+  seen(observationId: string, serial: string): Promise<void>;
 }
 
 export const tauriObservedSessions: ObservedSessionsClient = {
@@ -727,4 +734,7 @@ export const tauriObservedSessions: ObservedSessionsClient = {
   release: (subscription) => commands.observedAgentsRelease(subscription),
   capability: (hostId) => unwrap(commands.observedAgentsCapability(hostId)),
   detector: (sessionId) => commands.observedAgentsDetector(sessionId),
+  seen: async (observationId, serial) => {
+    await unwrap(commands.observedAgentSeen(observationId, serial));
+  },
 };

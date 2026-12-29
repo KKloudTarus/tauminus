@@ -3,7 +3,8 @@
 
 //! The Win32 calls of the Windows modes: owner-only folders, the process at
 //! the other end of a socket, processes known by number and start, and the
-//! pseudoconsole of a session holder (ADR 0045, ADR 0053).
+//! pseudoconsole of a session holder, from the system or from a `conpty.dll`
+//! (ADR 0045, ADR 0053).
 #![allow(
     unsafe_code,
     reason = "security descriptors, socket peers, processes, jobs and pseudoconsoles have only Win32 handle APIs"
@@ -18,6 +19,7 @@ use std::os::windows::io::{
 };
 use std::path::Path;
 use std::ptr;
+use std::sync::OnceLock;
 
 use uds_windows::UnixStream;
 use windows_sys::Win32::{
@@ -39,6 +41,10 @@ use windows_sys::Win32::{
             SetConsoleCtrlHandler, SetStdHandle,
         },
         JobObjects as jobs,
+        LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+            LoadLibraryExW,
+        },
         Pipes::CreatePipe,
         SystemInformation::{GetSystemDirectoryW, GetSystemWindowsDirectoryW, GetTickCount64},
         Threading::{
@@ -459,9 +465,77 @@ pub(crate) fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
     Ok((owned(read)?, owned(write)?))
 }
 
-/// A pseudoconsole of the system's console host.
+type CreateConsole = unsafe extern "system" fn(COORD, HANDLE, HANDLE, u32, *mut HPCON) -> i32;
+type ResizeConsole = unsafe extern "system" fn(HPCON, COORD) -> i32;
+type CloseConsole = unsafe extern "system" fn(HPCON);
+
+/// The calls of one console host.
 #[derive(Debug)]
-pub(crate) struct PseudoConsole(HPCON);
+struct ConsoleApi {
+    create: CreateConsole,
+    resize: ResizeConsole,
+    close: CloseConsole,
+}
+
+/// The console host built into Windows.
+static SYSTEM_HOST: ConsoleApi = ConsoleApi {
+    create: CreatePseudoConsole,
+    resize: ResizePseudoConsole,
+    close: ClosePseudoConsole,
+};
+/// The one [`use_console_library`] loaded.
+static LOADED_HOST: OnceLock<ConsoleApi> = OnceLock::new();
+
+/// Makes the later pseudoconsoles of this process come from the `conpty.dll` at
+/// `library`, an absolute path, instead of the system. It starts the
+/// `OpenConsole.exe` beside it, so the caller vouches for both files and keeps
+/// them from being changed.
+pub(crate) fn use_console_library(library: &Path) -> io::Result<()> {
+    // A bare or relative name would be looked for on a search path.
+    if !library.is_absolute() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let name = wide(library.as_os_str());
+    // SAFETY: `name` is NUL-terminated and lives across the call. The flags
+    // look for what the library imports in its folder and in System32 only.
+    let module = unsafe {
+        LoadLibraryExW(
+            name.as_ptr(),
+            ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    };
+    if module.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let export = |name: &std::ffi::CStr| {
+        // SAFETY: the module stays loaded for the life of the process, and
+        // `name` is NUL-terminated.
+        unsafe { GetProcAddress(module, name.as_ptr().cast()) }.ok_or_else(io::Error::last_os_error)
+    };
+    let (create, resize, close) = (
+        export(c"CreatePseudoConsole")?,
+        export(c"ResizePseudoConsole")?,
+        export(c"ClosePseudoConsole")?,
+    );
+    // SAFETY: conpty.dll exports these names with the signatures of the system's
+    // functions of the same names, which the types here are.
+    let api = unsafe {
+        type Export = unsafe extern "system" fn() -> isize;
+        ConsoleApi {
+            create: std::mem::transmute::<Export, CreateConsole>(create),
+            resize: std::mem::transmute::<Export, ResizeConsole>(resize),
+            close: std::mem::transmute::<Export, CloseConsole>(close),
+        }
+    };
+    LOADED_HOST
+        .set(api)
+        .map_err(|_| io::ErrorKind::AlreadyExists.into())
+}
+
+/// A pseudoconsole, and the console host that made it.
+#[derive(Debug)]
+pub(crate) struct PseudoConsole(HPCON, &'static ConsoleApi);
 
 // SAFETY: an HPCON may be used and closed from any thread.
 unsafe impl Send for PseudoConsole {}
@@ -485,9 +559,10 @@ impl PseudoConsole {
         output: &OwnedHandle,
     ) -> io::Result<Self> {
         let mut console: HPCON = 0;
+        let host = LOADED_HOST.get().unwrap_or(&SYSTEM_HOST);
         // SAFETY: both pipe ends are live; the console duplicates them.
         let result = unsafe {
-            CreatePseudoConsole(
+            (host.create)(
                 coord(cols, rows),
                 input.as_raw_handle(),
                 output.as_raw_handle(),
@@ -498,12 +573,12 @@ impl PseudoConsole {
         if result < 0 {
             return Err(io::Error::from_raw_os_error(result));
         }
-        Ok(Self(console))
+        Ok(Self(console, host))
     }
 
     pub(crate) fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
         // SAFETY: the console is live until this value is dropped.
-        let result = unsafe { ResizePseudoConsole(self.0, coord(cols, rows)) };
+        let result = unsafe { (self.1.resize)(self.0, coord(cols, rows)) };
         if result < 0 {
             return Err(io::Error::from_raw_os_error(result));
         }
@@ -515,7 +590,7 @@ impl Drop for PseudoConsole {
     fn drop(&mut self) {
         // SAFETY: the console was created by this value and is closed once.
         // It tells the programs attached to it to close.
-        unsafe { ClosePseudoConsole(self.0) };
+        unsafe { (self.1.close)(self.0) };
     }
 }
 

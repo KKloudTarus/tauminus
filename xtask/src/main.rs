@@ -183,6 +183,18 @@ fn test_folder_in_memory() -> Option<PathBuf> {
     }
     let folder = Path::new("/dev/shm").join(format!("tauminus-{}", std::process::id()));
     std::fs::create_dir(&folder).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Creation applies the caller's umask, which can remove directory
+        // search permission. Change only the directory we just created; an
+        // existing name above is never adopted or chmodded.
+        if std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).is_err() {
+            let _ = std::fs::remove_dir(&folder);
+            return None;
+        }
+    }
     Some(folder)
 }
 

@@ -6,7 +6,7 @@ import type { Workbench } from "@/app/workbench.ts";
 import { AgentsList, AgentGrouping } from "@/features/agents/AgentsRegion.tsx";
 import type { AgentRowView } from "@/ipc/agents.ts";
 import type { RunTarget } from "@/features/agents/live-runs.ts";
-import { inputCountLabel } from "@/features/agents/agents-list.ts";
+import { attentionCountLabel } from "@/features/agents/agents-list.ts";
 import type { AgentsStore } from "@/features/agents/agents-store.ts";
 
 import { Flyout } from "./Flyout.tsx";
@@ -20,7 +20,7 @@ interface AgentsFlyoutProps {
   open: (row: AgentRowView) => void;
   /** Focuses an observed run's pane; a successful focus closes the flyout too. */
   openRun?: (target: RunTarget) => void;
-  /** How many sessions are waiting for input, shown in the head when above 0. */
+  /** How many agents need attention, shown in the head when above 0. */
   needsInput: number;
   /** Shows the full sidebar with the Agents region expanded, then closes. */
   onPin: () => void;
@@ -66,7 +66,7 @@ export function AgentsFlyout({
           </strong>
           {needsInput > 0 && (
             <span className="shrink-0 text-xs text-status-attention">
-              {inputCountLabel(needsInput)}
+              {attentionCountLabel(needsInput)}
             </span>
           )}
 

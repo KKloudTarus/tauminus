@@ -532,3 +532,107 @@ async fn nothing_is_typed_while_the_host_is_out_of_reach() {
     settle().await;
     assert_eq!(typed.lock().unwrap().as_slice(), ["s3cret", "s3cret"]);
 }
+
+/// A holder's picture replaces the prompt the output ended on, as a reconnect
+/// paints it: what the screen shows decides, and nothing is typed into a
+/// shell. A picture of the prompt lets the fill go on.
+#[tokio::test]
+async fn a_picture_that_replaces_the_prompt_decides_whether_it_is_typed() {
+    use crate::ports::Repaint;
+    let world = world(Some("s3cret")).await;
+    let (id, events, typed) = session(&world.sessions, world.saved(SessionKind::Ssh));
+    let seen = show(&world, id, &events, "[sudo] password for deploy: ").await;
+    let paint = async |screen: &[u8]| {
+        for paint in [
+            Repaint::Start { fresh: true },
+            Repaint::Bytes(screen.to_vec()),
+            Repaint::End { same: false },
+        ] {
+            events.send(TerminalEvent::Repaint(paint)).await.unwrap();
+        }
+        for _ in 0..5 {
+            settle().await;
+        }
+    };
+    paint(b"\x1b[H\x1b[2J$ sudo ls\r\nfile\r\n$ ").await;
+    assert!(matches!(
+        world.fill.offer(id).await,
+        Err(FillError::NoPrompt)
+    ));
+    assert!(matches!(
+        world.fill.type_password(id, seen).await,
+        Err(FillError::NoPrompt)
+    ));
+    paint(b"\x1b[H\x1b[2J$ sudo ls\r\n[sudo] password for deploy: ").await;
+    world.fill.type_password(id, seen).await.unwrap();
+    settle().await;
+    assert_eq!(typed.lock().unwrap().as_slice(), ["s3cret"]);
+}
+
+/// Until a holder's picture ends, the prompt the output ended on may be gone:
+/// nothing is offered or typed. A picture of the same screen lets it go on.
+#[tokio::test]
+async fn nothing_is_typed_while_a_picture_is_painted() {
+    use crate::ports::Repaint;
+    let world = world(Some("s3cret")).await;
+    let (id, events, typed) = session(&world.sessions, world.saved(SessionKind::Ssh));
+    let prompt = "[sudo] password for deploy: ";
+    let seen = show(&world, id, &events, prompt).await;
+    for paint in [
+        Repaint::Start { fresh: true },
+        Repaint::Bytes(format!("\x1b[H\x1b[2J{prompt}").into_bytes()),
+    ] {
+        events.send(TerminalEvent::Repaint(paint)).await.unwrap();
+    }
+    while !world.sessions.picture_pending(id).unwrap() {
+        tokio::task::yield_now().await;
+    }
+    assert!(matches!(
+        world.fill.offer(id).await,
+        Err(FillError::NoPrompt)
+    ));
+    assert!(matches!(
+        world.fill.type_password(id, seen).await,
+        Err(FillError::NoPrompt)
+    ));
+    let end = Repaint::End { same: true };
+    events.send(TerminalEvent::Repaint(end)).await.unwrap();
+    while world.sessions.picture_pending(id).unwrap() {
+        tokio::task::yield_now().await;
+    }
+    world.fill.type_password(id, seen).await.unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let got = typed.lock().unwrap().clone();
+            if !got.is_empty() {
+                break got;
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    assert_eq!(got.await.unwrap(), ["s3cret"]);
+}
+
+/// Output on its way after a kept terminal's prompt, such as a cursor that
+/// shows again, is no picture: the password is offered and typed.
+#[tokio::test]
+async fn a_prompt_with_output_on_its_way_behind_it_is_filled() {
+    let world = world(Some("s3cret")).await;
+    let (stream, mut link) = crate::held::testing::held_stream().await;
+    let slot = world.sessions.reserve().unwrap();
+    let id = world
+        .sessions
+        .attach(slot, stream, Quiet, world.saved(SessionKind::Ssh));
+    let prompt = b"[sudo] password for deploy: ";
+    link.give(TerminalEvent::Output(prompt.to_vec()));
+    link.flush().await;
+    let seen = world.sessions.received(id).unwrap();
+    link.give(TerminalEvent::Output(b"\x1b[?25h".to_vec()));
+    assert!(world.fill.offer(id).await.is_ok());
+    world.fill.type_password(id, seen).await.unwrap();
+    let typed = link.input().await.at_writer().map(|(input, _)| input);
+    assert!(
+        matches!(&typed, Some(TerminalInput::Secret(secret)) if secret.as_str() == "s3cret"),
+        "{typed:?}"
+    );
+}

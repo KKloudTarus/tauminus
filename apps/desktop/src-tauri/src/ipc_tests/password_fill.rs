@@ -104,7 +104,10 @@ fn a_saved_password_reaches_only_the_terminal_writer_once_after_unlock() {
     assert_eq!(fill().unwrap_err()["code"], "cancelled");
     assert!(matches!(writer.try_recv(), Err(TryRecvError::Empty)));
     events
-        .blocking_send(TerminalEvent::Exited { code: Some(0) })
+        .blocking_send(TerminalEvent::Exited {
+            code: Some(0),
+            signal: None,
+        })
         .unwrap();
     assert!(matches!(
         view.recv_timeout(Duration::from_secs(5)),

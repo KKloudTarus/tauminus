@@ -34,18 +34,18 @@ use objc2_foundation::{
     NSUserNotificationDefaultSoundName,
 };
 
-use crate::agents::AgentKeyView;
+use super::agents::Clicked;
 
 /// Where a notice's values name its agent.
 const SESSION: &str = "agentSession";
 
-type Open = Arc<dyn Fn(AgentKeyView) + Send + Sync>;
+type Open = Arc<dyn Fn(Clicked) + Send + Sync>;
 
 /// What a click does. Set only where notices go this way: see [`listen`].
 static OPEN: OnceLock<Open> = OnceLock::new();
 
 /// The agent of the notice whose click started the app, until [`listen`].
-static STARTED_BY: Mutex<Option<AgentKeyView>> = Mutex::new(None);
+static STARTED_BY: Mutex<Option<Clicked>> = Mutex::new(None);
 
 define_class!(
     // SAFETY: NSObject asks nothing of a subclass, and this one has no Drop.
@@ -128,7 +128,7 @@ pub(crate) fn watch_launch() {
     }
 }
 
-fn started_by(launch: &NSNotification) -> Option<AgentKeyView> {
+fn started_by(launch: &NSNotification) -> Option<Clicked> {
     // SAFETY: a constant of the framework.
     let key = unsafe { NSApplicationLaunchUserNotificationKey };
     let notice = launch.userInfo()?.objectForKey(key)?;
@@ -139,7 +139,7 @@ fn started_by(launch: &NSNotification) -> Option<AgentKeyView> {
 /// a clicked one. With notices `on`, clicks on those from before this start
 /// count at once. Without, the system hears of the app with its first notice,
 /// as it may ask the person whether the app may show any.
-pub(super) fn listen(on: bool, open: impl Fn(AgentKeyView) + Send + Sync + 'static) {
+pub(super) fn listen(on: bool, open: impl Fn(Clicked) + Send + Sync + 'static) {
     let bundled = NSBundle::mainBundle().bundleIdentifier().is_some();
     if !shows(tauri::is_dev(), bundled) {
         return;
@@ -185,7 +185,7 @@ fn center() -> Option<Retained<NSUserNotificationCenter>> {
 }
 
 /// Hands a notice to the system. `false` when the plugin is to show it.
-pub(super) fn show(title: &str, body: &str, sound: bool, agent: Option<&AgentKeyView>) -> bool {
+pub(super) fn show(title: &str, body: &str, sound: bool, agent: Option<&Clicked>) -> bool {
     if OPEN.get().is_none() {
         return false;
     }
@@ -202,7 +202,7 @@ fn notice(
     title: &str,
     body: &str,
     sound: bool,
-    agent: Option<&AgentKeyView>,
+    agent: Option<&Clicked>,
 ) -> Retained<NSUserNotification> {
     let notice = NSUserNotification::new();
     notice.setIdentifier(Some(&NSUUID::UUID().UUIDString()));
@@ -242,7 +242,7 @@ fn answered(answer: Answer, notice: &NSUserNotification, open: &Open) {
 }
 
 /// The agent a notice names.
-fn session(notice: &NSUserNotification) -> Option<AgentKeyView> {
+fn session(notice: &NSUserNotification) -> Option<Clicked> {
     let key = notice
         .userInfo()?
         .objectForKey(&NSString::from_str(SESSION))?;
@@ -253,12 +253,12 @@ fn session(notice: &NSUserNotification) -> Option<AgentKeyView> {
 mod tests {
     use super::*;
 
-    fn agent(id: &str) -> AgentKeyView {
-        AgentKeyView {
+    fn agent(id: &str) -> Clicked {
+        Clicked::Agent(crate::agents::AgentKeyView {
             host_id: Some("build".into()),
             instance: "7c0e".into(),
             runtime_id: id.into(),
-        }
+        })
     }
 
     #[test]

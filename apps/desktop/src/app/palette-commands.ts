@@ -3,7 +3,7 @@
 
 import { formatEndpoint } from "@/features/ssh/destination.ts";
 import { labelsOf } from "@/features/agents/AgentsRegion.tsx";
-import { type AgentsSnapshot, reportedInputLabel } from "@/features/agents/agents-store.ts";
+import { type AgentsSnapshot, reportedAttentionLabel } from "@/features/agents/agents-store.ts";
 import { cliName } from "@/features/agents/agents-list.ts";
 import { agentKeyId, type AgentRowView } from "@/ipc/agents.ts";
 import { snippetTitle } from "@/features/snippets/snippets-store.ts";
@@ -26,6 +26,7 @@ export function paletteCommands(
   openAgent?: (row: AgentRowView) => void,
   agentList: AgentsSnapshot | undefined = shell.agentSessions?.getSnapshot(),
   worktrees?: { selectedProject: ProjectView | undefined; open: (project: ProjectView) => void },
+  observed = shell.observedRuns.getSnapshot().runs,
   agentNames: ReadonlyMap<string, string> = shell.tabNames.getAgentNames(),
   showTab?: (tabId: string) => void,
 ): Command[] {
@@ -117,7 +118,7 @@ export function paletteCommands(
       group: "Navigate",
       label: "Needs input",
       keywords: ["attention", "waiting", "agents"],
-      target: reportedInputLabel(agentList),
+      target: reportedAttentionLabel(agentList, observed),
       run: () => shell.agentActivity.setNeedsInputOpen(true),
     },
     ...openTabs,

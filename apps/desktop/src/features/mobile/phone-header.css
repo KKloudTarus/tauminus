@@ -71,8 +71,8 @@
   background: color-mix(in srgb, var(--tm-status-attention) 14%, transparent);
 }
 .tm-phone-chip.running {
-  color: var(--tm-status-progress);
-  background: color-mix(in srgb, var(--tm-status-progress) 12%, transparent);
+  color: var(--tm-status-working);
+  background: color-mix(in srgb, var(--tm-status-working) 12%, transparent);
 }
 .tm-phone-header[data-collapsed="true"] .tm-screen-head.large,
 .tm-screen-head.compact {

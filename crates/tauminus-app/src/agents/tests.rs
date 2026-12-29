@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use tauminus_domain::agent_status::{Activity, InputKind, ScreenReport, Stamp};
+use tauminus_domain::agent_status::{Activity, HookReport, InputKind, ScreenReport, Stamp};
 use tauminus_domain::osc_status::StatusState;
 use tauminus_domain::{HostId, RuntimeId, RuntimeInstance, SessionKind, SessionMeta};
 use tokio::sync::mpsc;
@@ -212,6 +212,22 @@ fn gate_stream_of(
     mpsc::Sender<TerminalEvent>,
     mpsc::Receiver<crate::ports::TerminalInput>,
 ) {
+    struct Nothing;
+    impl Terminator for Nothing {
+        fn terminate(&self) {}
+    }
+    gate_stream_ended_by(world, meta, Box::new(Nothing))
+}
+
+fn gate_stream_ended_by(
+    world: &World,
+    meta: SessionMeta,
+    terminator: Box<dyn Terminator>,
+) -> (
+    SessionId,
+    mpsc::Sender<TerminalEvent>,
+    mpsc::Receiver<crate::ports::TerminalInput>,
+) {
     struct Quiet;
     impl OutputSink for Quiet {
         fn send_output(&self, _: u64, _batch: Vec<u8>) -> Result<(), SinkClosed> {
@@ -219,16 +235,12 @@ fn gate_stream_of(
         }
         fn send_exit(&self, _code: Option<u32>) {}
     }
-    struct Nothing;
-    impl Terminator for Nothing {
-        fn terminate(&self) {}
-    }
     let (input, drain) = mpsc::channel(8);
     let (keep, events) = mpsc::channel(8);
     let stream = TerminalStream {
         input,
         events,
-        terminator: Box::new(Nothing),
+        terminator,
     };
     let id = world
         .sessions
@@ -1123,6 +1135,311 @@ async fn a_source_prompt_that_moves_on_before_the_writer_is_ready_refuses_the_wr
     assert_eq!(moved, (Err(Refusal::PromptMoved), false));
 }
 
+/// A holder's picture that replaces a pane's screen, as a reconnect paints
+/// it. Waits until the session took it.
+async fn paint_screen(
+    world: &World,
+    id: SessionId,
+    output: &mpsc::Sender<TerminalEvent>,
+    screen: &[u8],
+) {
+    use crate::ports::Repaint;
+    // A record only to see that the picture was taken.
+    let mark = b"\x1b]7501;state=clear\x1b\\\x1b]7501;state=idle:app=sh\x1b\\";
+    for paint in [
+        Repaint::Start { fresh: true },
+        Repaint::Bytes([screen, &mark[..]].concat()),
+        Repaint::End { same: false },
+    ] {
+        output.send(TerminalEvent::Repaint(paint)).await.unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while world
+            .sessions
+            .status(id)
+            .unwrap()
+            .records()
+            .effective()
+            .is_none()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the picture reached the session");
+}
+
+/// A completion queued at `$ ec`, and the screen that pane shows replaced by
+/// a picture of a secret prompt or of a new prompt before the writer takes it:
+/// refused as the same text arriving as output is, for a write to the pane
+/// itself and to a broadcast peer, at both kinds of writer, and for a secret
+/// prompt pictured on the peer (#1181).
+#[tokio::test]
+async fn a_picture_that_replaces_the_prompt_refuses_a_queued_write_as_output_does() {
+    let password = b"\x1b[H\x1b[2Jlogin: ops\r\nPassword: ";
+    let prompt = b"\x1b[H\x1b[2J$ ";
+    for (on_source, pictured_on_source, screen) in [
+        (true, true, &password[..]),
+        (true, true, &prompt[..]),
+        (false, true, &password[..]),
+        (false, true, &prompt[..]),
+        (false, false, &password[..]),
+    ] {
+        for blocking in [false, true] {
+            let mut outcomes = Vec::new();
+            for pictured in [false, true] {
+                let world = world();
+                let (source, output, mut source_input) = gate_stream_with_input(&world, false);
+                let (peer, peer_output, mut peer_input) = gate_stream_with_input(&world, false);
+                output
+                    .send(TerminalEvent::Output(b"$ ec".to_vec()))
+                    .await
+                    .unwrap();
+                shown(&world, source, b"$ ec").await;
+                let seen = world.sessions.received(source).unwrap();
+                let (target, input) = if on_source {
+                    (source, &mut source_input)
+                } else {
+                    (peer, &mut peer_input)
+                };
+                let (shows, shown_on) = if pictured_on_source {
+                    (&output, source)
+                } else {
+                    (&peer_output, peer)
+                };
+                let writing = world.agents.write_input(
+                    target,
+                    "ho ".into(),
+                    None,
+                    vec![guard(source, 0, Some(seen))],
+                );
+                tokio::pin!(writing);
+                let message = tokio::select! {
+                    biased;
+                    result = &mut writing => panic!("returned before handoff: {result:?}"),
+                    message = input.recv() => message.unwrap(),
+                };
+                if pictured {
+                    paint_screen(&world, shown_on, shows, screen).await;
+                } else {
+                    shows
+                        .send(TerminalEvent::Output(screen.to_vec()))
+                        .await
+                        .unwrap();
+                    shown(&world, shown_on, &screen[screen.len() - 2..]).await;
+                }
+                let sent = if blocking {
+                    let (_, delivery) = message.split_delivery();
+                    delivery
+                        .unwrap()
+                        .poll_start::<()>(|| std::task::Poll::Ready(()), |()| true)
+                        == std::task::Poll::Ready(Some(()))
+                } else {
+                    message.at_writer().is_some()
+                };
+                let result = writing
+                    .await
+                    .unwrap()
+                    .map_err(|refused| refused.skip.refusal);
+                outcomes.push((result, sent));
+            }
+            let case = format!(
+                "{} to {}, at {}, blocking {blocking}",
+                String::from_utf8_lossy(screen),
+                if on_source { "the source" } else { "the peer" },
+                if pictured_on_source {
+                    "the source"
+                } else {
+                    "the peer"
+                },
+            );
+            assert!(outcomes[0].0.is_err(), "{case}: output");
+            assert_eq!(outcomes[1], outcomes[0], "{case}: a picture");
+        }
+    }
+}
+
+/// Lets a guarded write out or not, at a writer that cannot block or at one
+/// that can.
+fn decide(message: crate::ports::TerminalInput, blocking: bool) -> bool {
+    if blocking {
+        let (_, delivery) = message.split_delivery();
+        delivery
+            .unwrap()
+            .poll_start::<()>(|| std::task::Poll::Ready(()), |()| true)
+            == std::task::Poll::Ready(Some(()))
+    } else {
+        message.at_writer().is_some()
+    }
+}
+
+/// A picture of `screen` that the session paints and that has not ended.
+async fn start_painting(
+    world: &World,
+    id: SessionId,
+    output: &mpsc::Sender<TerminalEvent>,
+    screen: &[u8],
+) {
+    use crate::ports::Repaint;
+    let mark = b"\x1b]7501;state=clear\x1b\\\x1b]7501;state=idle:app=sh\x1b\\";
+    for paint in [
+        Repaint::Start { fresh: true },
+        Repaint::Bytes([screen, &mark[..]].concat()),
+    ] {
+        output.send(TerminalEvent::Repaint(paint)).await.unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !world.sessions.picture_pending(id).unwrap() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the session paints the picture");
+}
+
+/// Ends the picture being painted, once the session has its end.
+async fn end_painting(
+    world: &World,
+    id: SessionId,
+    output: &mpsc::Sender<TerminalEvent>,
+    same: bool,
+) {
+    use crate::ports::Repaint;
+    output
+        .send(TerminalEvent::Repaint(Repaint::End { same }))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while world.sessions.picture_pending(id).unwrap() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the picture ended");
+}
+
+/// A completion queued at `$ ec`, with a secret or a new prompt pictured on the
+/// pane it goes to or the one it was decided at, at both kinds of writer.
+#[tokio::test]
+async fn a_queued_write_is_refused_while_a_picture_is_painted_and_checked_after_it() {
+    let password = b"\x1b[H\x1b[2Jlogin: ops\r\nPassword: ";
+    let prompt = b"\x1b[H\x1b[2Jnew$ ";
+    for (on_source, pictured_on_source, screen) in [
+        (true, true, &password[..]),
+        (true, true, &prompt[..]),
+        (false, true, &password[..]),
+        (false, true, &prompt[..]),
+        (false, false, &password[..]),
+        (false, false, &prompt[..]),
+    ] {
+        for blocking in [false, true] {
+            for ended in [false, true] {
+                let world = world();
+                let (source, output, mut source_input) = gate_stream_with_input(&world, false);
+                let (peer, peer_output, mut peer_input) = gate_stream_with_input(&world, false);
+                output
+                    .send(TerminalEvent::Output(b"$ ec".to_vec()))
+                    .await
+                    .unwrap();
+                shown(&world, source, b"$ ec").await;
+                let seen = world.sessions.received(source).unwrap();
+                let (target, input) = if on_source {
+                    (source, &mut source_input)
+                } else {
+                    (peer, &mut peer_input)
+                };
+                let (shows, shown_on) = if pictured_on_source {
+                    (&output, source)
+                } else {
+                    (&peer_output, peer)
+                };
+                let writing = world.agents.write_input(
+                    target,
+                    "ho ".into(),
+                    None,
+                    vec![guard(source, 0, Some(seen))],
+                );
+                tokio::pin!(writing);
+                let message = tokio::select! {
+                    biased;
+                    result = &mut writing => panic!("returned before handoff: {result:?}"),
+                    message = input.recv() => message.unwrap(),
+                };
+                start_painting(&world, shown_on, shows, screen).await;
+                if ended {
+                    end_painting(&world, shown_on, shows, false).await;
+                }
+                let sent = decide(message, blocking);
+                let result = writing
+                    .await
+                    .unwrap()
+                    .map_err(|refused| refused.skip.refusal);
+                let case = format!(
+                    "{} to {}, at {}, blocking {blocking}, ended {ended}",
+                    String::from_utf8_lossy(screen),
+                    if on_source { "the source" } else { "the peer" },
+                    if pictured_on_source {
+                        "the source"
+                    } else {
+                        "the peer"
+                    },
+                );
+                if !ended {
+                    assert_eq!((result, sent), (Err(Refusal::PromptMoved), false), "{case}");
+                } else if pictured_on_source || screen == password {
+                    assert!(result.is_err() && !sent, "{case}: {result:?}");
+                } else {
+                    // A new prompt on a pane decided at no line of: as output.
+                    assert_eq!((result, sent), (Ok(()), true), "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// The source and the target are painted at once.
+#[tokio::test]
+async fn a_write_waits_for_the_end_of_every_picture_of_its_panes() {
+    let world = world();
+    let (source, output, _source_input) = gate_stream_with_input(&world, false);
+    let (peer, peer_output, mut peer_input) = gate_stream_with_input(&world, false);
+    output
+        .send(TerminalEvent::Output(b"$ ec".to_vec()))
+        .await
+        .unwrap();
+    shown(&world, source, b"$ ec").await;
+    let seen = world.sessions.received(source).unwrap();
+    let guards = vec![guard(source, 0, Some(seen))];
+    start_painting(&world, source, &output, b"$ ec").await;
+    start_painting(&world, peer, &peer_output, b"$ ").await;
+    for ((id, output), ended) in [((source, &output), false), ((peer, &peer_output), true)] {
+        let writing = world
+            .agents
+            .write_input(peer, "ho ".into(), None, guards.clone());
+        tokio::pin!(writing);
+        let message = tokio::select! {
+            biased;
+            result = &mut writing => panic!("returned before handoff: {result:?}"),
+            message = peer_input.recv() => message.unwrap(),
+        };
+        end_painting(&world, id, output, true).await;
+        let sent = decide(message, false);
+        let result = writing
+            .await
+            .unwrap()
+            .map_err(|refused| refused.skip.refusal);
+        if ended {
+            assert_eq!((result, sent), (Ok(()), true), "both ended");
+        } else {
+            assert_eq!(
+                (result, sent),
+                (Err(Refusal::PromptMoved), false),
+                "one ended"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn output_that_asks_for_no_secret_lets_the_write_out() {
     assert_eq!(
@@ -1394,6 +1711,81 @@ async fn attention_edges_travel_with_the_published_row_and_never_replay_on_subsc
     assert_eq!(next_edge(&mut stream).await, None);
 }
 
+/// What is reported during a screen gap is told once the screen is read
+/// again, and a redraw alone tells nothing.
+#[tokio::test]
+async fn a_report_made_during_a_screen_gap_is_told_once_the_screen_is_read() {
+    async fn edge(list: &mut AgentList) -> Option<Notice> {
+        let Some(ListEvent::Change(AgentChange::Row(_, edge))) = list.next().await else {
+            panic!("expected a live row");
+        };
+        edge
+    }
+
+    let world = world();
+    let web = host("web");
+    let asks = StatusState::Blocked(Some(InputKind::Permission));
+    let mut list = world.agents.subscribe();
+    assert!(matches!(list.next().await, Some(ListEvent::Rows(_))));
+
+    for (id, end, told) in [
+        (1, asks, Notice::NeedsInput),
+        (2, StatusState::Error, Notice::Failed),
+        (3, StatusState::Done, Notice::Completed),
+    ] {
+        started(&world, &web, id);
+        // The record and its stream are two changes.
+        assert_eq!(edge(&mut list).await, None);
+        assert_eq!(edge(&mut list).await, None);
+        reports(&world, id, 1, StatusState::Working);
+        assert_eq!(edge(&mut list).await, None);
+        lost_output(&world, id);
+        assert_eq!(edge(&mut list).await, None, "{end:?}");
+        reports(&world, id, 2, end);
+        assert_eq!(edge(&mut list).await, None, "{end:?} while stale");
+        let redraw = || {
+            world
+                .agents
+                .pane(SessionId::new(id), &PaneSignal::Redrawn)
+                .unwrap();
+        };
+        redraw();
+        assert_eq!(edge(&mut list).await, Some(told), "{end:?}");
+        lost_output(&world, id);
+        assert_eq!(edge(&mut list).await, None, "{end:?}");
+        redraw();
+        assert_eq!(edge(&mut list).await, None, "{end:?} redrawn again");
+    }
+
+    // A redraw drops the question's text, which makes no new request of it.
+    // A later turn's request made during a gap is one, with or without text.
+    let stream = SessionId::new(4);
+    started(&world, &web, 4);
+    assert_eq!(edge(&mut list).await, None);
+    assert_eq!(edge(&mut list).await, None);
+    let signal = |signal: PaneSignal| world.agents.pane(stream, &signal).unwrap();
+    signal(PaneSignal::Question {
+        evidence: Evidence::Osc7501(stamp(1), asks),
+        question: tauminus_domain::osc_status::AgentQuestion {
+            text: "Run?".into(),
+            keys: vec![],
+        },
+    });
+    assert_eq!(edge(&mut list).await, Some(Notice::NeedsInput));
+    signal(PaneSignal::Gap);
+    assert_eq!(edge(&mut list).await, None);
+    signal(PaneSignal::Redrawn);
+    assert_eq!(edge(&mut list).await, None, "the same question");
+    signal(PaneSignal::Gap);
+    assert_eq!(edge(&mut list).await, None);
+    for (seq, state) in [(2, StatusState::Working), (3, asks)] {
+        reports(&world, 4, seq, state);
+        assert_eq!(edge(&mut list).await, None);
+    }
+    signal(PaneSignal::Redrawn);
+    assert_eq!(edge(&mut list).await, Some(Notice::NeedsInput), "a new one");
+}
+
 #[tokio::test]
 async fn a_question_changed_at_the_same_host_time_has_a_new_attention_edge() {
     let world = world();
@@ -1615,6 +2007,7 @@ mod streams {
             agent: &str,
             _size: TerminalSize,
             signals: mpsc::Sender<PaneSignal>,
+            _status: Arc<crate::pane_status::PaneStatus>,
         ) -> Arc<dyn OutputTap> {
             self.watched
                 .lock()
@@ -1622,6 +2015,16 @@ mod streams {
                 .push((host.clone(), agent.to_owned()));
             self.signals.lock().unwrap().push(signals);
             Arc::new(NoTap)
+        }
+
+        fn read(
+            &self,
+            _host: &HostRef,
+            _agent: &str,
+            _from: crate::ports::ScreenCheckpoint,
+            _signals: mpsc::Sender<PaneSignal>,
+        ) -> Arc<dyn OutputTap> {
+            unreachable!("a managed pane is not read from a checkpoint")
         }
     }
 
@@ -1730,7 +2133,7 @@ mod streams {
         assert_eq!(row(&world.agents, &key).cancel_report, 1);
     }
 
-    fn offer_smart_question(
+    pub(super) fn offer_smart_question(
         world: &World,
         key: &SessionKey,
         session: SessionId,
@@ -1759,6 +2162,75 @@ mod streams {
             )
             .unwrap();
         row(&world.agents, key).state.prompt_revision()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_cancel_can_queue_behind_an_answer() {
+        use crate::ports::TerminalInput;
+        use crate::session::SessionError;
+        for blocking in [false, true] {
+            let world = world();
+            let (id, _stream, mut input) = gate_stream_with_input(&world, true);
+            let key = started(&world, &HostRef::Local, id.get());
+            let revision = offer_smart_question(&world, &key, id, 1, "Yes");
+            let answer = || world.agents.answer_question(key.clone(), id, revision, 'y');
+            let first = answer();
+            let cancel = world.agents.cancel(&key);
+            tokio::pin!(first, cancel);
+            tokio::select! {
+                biased;
+                result = &mut first => panic!("answer before handoff: {result:?}"),
+                result = answer() => assert!(result.is_err()),
+                () = std::future::ready(()) => panic!("queued a second answer"),
+            }
+            tokio::select! {
+                biased;
+                result = &mut cancel => panic!("cancel before handoff: {result:?}"),
+                () = std::future::ready(()) => {}
+            }
+            for key in ["y", "\x1b"] {
+                let message = input.try_recv().unwrap();
+                let (text, delivery) = message.clone().split_delivery();
+                assert_eq!(text, TerminalInput::Text(key.into()));
+                assert_eq!(delivery.unwrap().waits_for_output(), key == "y");
+                assert!(matches!(
+                    world.sessions.take_control(id),
+                    Err(SessionError::ControlBusy)
+                ));
+                assert!(decide(message, blocking));
+            }
+            first.await.unwrap();
+            cancel.await.unwrap();
+            assert!(input.try_recv().is_err());
+            world.sessions.take_control(id).unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_cannot_follow_another_controllers_write() {
+        use crate::session::SessionError;
+        for blocking in [false, true] {
+            let world = world();
+            let (id, _stream, mut input) = gate_stream_with_input(&world, true);
+            let key = started(&world, &HostRef::Local, id.get());
+            let peer = world.sessions.take_control(id).unwrap();
+            world
+                .sessions
+                .write_from_peer(id, Some(&peer), b"x".to_vec())
+                .await
+                .unwrap();
+            let message = input.try_recv().unwrap();
+            let pending = message.clone();
+            assert!(decide(message, blocking));
+            assert!(matches!(
+                world.sessions.take_local_control(id),
+                Err(SessionError::ControlBusy)
+            ));
+            assert!(world.agents.cancel(&key).await.is_err());
+            assert!(input.try_recv().is_err());
+            drop(pending);
+            world.sessions.take_local_control(id).unwrap();
+        }
     }
 
     async fn check_smart_answer_state(
@@ -1904,6 +2376,176 @@ mod streams {
             }
         );
         assert!(duplicate.is_err());
+    }
+
+    /// Whether the answer `revision` went out, decided at the writer after
+    /// `between` ran.
+    async fn answered(
+        world: &World,
+        key: &SessionKey,
+        session: SessionId,
+        revision: u64,
+        receiver: &mut mpsc::Receiver<crate::ports::TerminalInput>,
+        blocking: bool,
+        between: impl AsyncFnOnce(),
+    ) -> (bool, bool) {
+        let answering = world
+            .agents
+            .answer_question(key.clone(), session, revision, 'y');
+        tokio::pin!(answering);
+        let message = tokio::select! {
+            biased;
+            result = &mut answering => panic!("returned before handoff: {result:?}"),
+            message = receiver.recv() => message.unwrap(),
+        };
+        between().await;
+        let sent = decide(message, blocking);
+        (answering.await.is_ok(), sent)
+    }
+
+    /// A picture may replace the question on screen: its key is refused at
+    /// both writers until the picture's end, then checked as before.
+    #[tokio::test]
+    async fn a_question_is_not_answered_while_a_picture_is_painted() {
+        for blocking in [false, true] {
+            let world = world();
+            let host = HostRef::Local;
+            let token = LaunchToken::from_bytes([3; 16]);
+            let key = world.agents.reserve_plain(&host, &token);
+            world
+                .agents
+                .record_plain(request(&host), key.clone(), token.clone(), None, None)
+                .unwrap();
+            // Not flagged as an agent's: that session would wait for its tap.
+            let (session, output, mut input) = gate_stream_with_input(&world, false);
+            world.agents.attach(&key, session).unwrap();
+            let first = offer_smart_question(&world, &key, session, 1, "First");
+            start_painting(&world, session, &output, b"Choose").await;
+            let painted = answered(
+                &world,
+                &key,
+                session,
+                first,
+                &mut input,
+                blocking,
+                async || {},
+            )
+            .await;
+            assert_eq!(painted, (false, false), "the same, blocking {blocking}");
+            end_painting(&world, session, &output, true).await;
+            let ended = answered(
+                &world,
+                &key,
+                session,
+                first,
+                &mut input,
+                blocking,
+                async || {},
+            )
+            .await;
+            assert_eq!(ended, (true, true), "the same, blocking {blocking}");
+
+            let second = offer_smart_question(&world, &key, session, 2, "Second");
+            start_painting(&world, session, &output, b"Choose").await;
+            let mut third = 0;
+            let replaced = answered(
+                &world,
+                &key,
+                session,
+                second,
+                &mut input,
+                blocking,
+                async || {
+                    third = offer_smart_question(&world, &key, session, 3, "Third");
+                },
+            )
+            .await;
+            assert_eq!(replaced, (false, false), "replaced, blocking {blocking}");
+            end_painting(&world, session, &output, false).await;
+            let old = answered(
+                &world,
+                &key,
+                session,
+                second,
+                &mut input,
+                blocking,
+                async || {},
+            )
+            .await;
+            assert_eq!(old, (false, false), "replaced, blocking {blocking}");
+            let new = answered(
+                &world,
+                &key,
+                session,
+                third,
+                &mut input,
+                blocking,
+                async || {},
+            )
+            .await;
+            assert_eq!(new, (true, true), "the new one, blocking {blocking}");
+        }
+    }
+
+    /// A child's question of the same kind hides the root's: the keys the root
+    /// offered are refused at dispatch.
+    #[tokio::test]
+    async fn a_childs_question_withdraws_the_roots_keys() {
+        use tauminus_domain::osc_status::{OscSignal, StatusChange, StatusRecords, parse_osc};
+
+        let world = world();
+        let host = HostRef::Local;
+        let token = LaunchToken::from_bytes([3; 16]);
+        let key = world.agents.reserve_plain(&host, &token);
+        world
+            .agents
+            .record_plain(request(&host), key.clone(), token.clone(), None, None)
+            .unwrap();
+        let (session, _stream, mut receiver) = gate_stream_with_input(&world, true);
+        world.agents.attach(&key, session).unwrap();
+        let mut records = StatusRecords::default();
+        let mut seq = 0;
+        let mut report = |pairs: &str| {
+            let payload = format!("7501;{pairs}:app=codex");
+            let Some(OscSignal::Status(report)) = parse_osc(payload.as_bytes()) else {
+                panic!("{pairs}");
+            };
+            records.apply(report, HostTime(100));
+            for change in records.drain() {
+                let StatusChange::Report { report, at, .. } = change else {
+                    panic!("{change:?}");
+                };
+                seq += 1;
+                let evidence = Evidence::Osc7501(Stamp { seq, at }, report.state);
+                let signal = match report.question {
+                    Some(question) => PaneSignal::Question { evidence, question },
+                    None => PaneSignal::Evidence {
+                        evidence,
+                        rule: None,
+                    },
+                };
+                world.agents.pane(session, &signal).unwrap();
+            }
+        };
+        report("state=blocked:kind=question:msg=SGk:tauminuskeys=y.WWVz,n.Tm8");
+        let asked = row(&world.agents, &key);
+        assert_eq!(asked.question.unwrap().1.keys.len(), 2);
+        let revision = asked.state.prompt_revision();
+        let (answer, written) = tokio::join!(
+            world
+                .agents
+                .answer_question(key.clone(), session, revision, 'y'),
+            async {
+                let pending = receiver.recv().await.unwrap();
+                report("state=blocked:kind=question:id=a");
+                let hidden = row(&world.agents, &key);
+                assert_eq!(hidden.question, None);
+                assert_ne!(hidden.state.prompt_revision(), revision);
+                report("state=working");
+                pending.at_writer()
+            },
+        );
+        assert!(answer.is_err() && written.is_none());
     }
 
     #[tokio::test]
@@ -2255,9 +2897,8 @@ async fn session_info_keeps_the_rule_on_the_report_that_matched() {
         ),
         rule: Some(RuleRef {
             agent: "demo".into(),
-            version: 7,
+            version: "7".into(),
             rule: "busy".into(),
-            evidence: "reading file".into(),
             overridden: false,
         }),
     };
@@ -2340,9 +2981,8 @@ async fn session_info_explains_the_visible_prompt_until_the_screen_clears() {
     );
     let rule = RuleRef {
         agent: "demo".into(),
-        version: 7,
+        version: "7".into(),
         rule: "permission".into(),
-        evidence: "Allow edit?".into(),
         overridden: false,
     };
     world
@@ -2453,6 +3093,10 @@ async fn current_question_text_and_time_follow_the_accepted_request() {
     world.agents.pane(stream, &PaneSignal::Gap).unwrap();
     assert_eq!(row(&world.agents, &key).question, None);
     ask(4, "Second?");
+    // Lost output may hide another prompt: no question is offered until the
+    // screen is read again.
+    assert_eq!(row(&world.agents, &key).question, None);
+    world.agents.pane(stream, &PaneSignal::Redrawn).unwrap();
     assert_eq!(
         row(&world.agents, &key).question,
         Some((HostTime(104), prompt("Second?")))
@@ -2474,3 +3118,155 @@ async fn current_question_text_and_time_follow_the_accepted_request() {
     reports(&world, 1, 6, StatusState::Working);
     assert_eq!(row(&world.agents, &key).question, None);
 }
+
+/// The hook still says Needs input while OSC 7501 moved on (#1181): Send
+/// text is refused, with no prompt to confirm, until an OSC 7501 `working`.
+#[tokio::test]
+async fn a_question_only_the_hook_still_holds_is_refused_with_no_confirmation() {
+    let world = world();
+    let (id, _events) = open_gate_stream(&world, true);
+    started(&world, &HostRef::Local, id.get());
+    evidence(
+        &world,
+        id.get(),
+        Evidence::Hook(stamp(1), HookReport::Working),
+    );
+    evidence(
+        &world,
+        id.get(),
+        Evidence::Hook(
+            stamp(2),
+            HookReport::NeedsInput(Some(InputKind::Permission)),
+        ),
+    );
+    reports(&world, id.get(), 1, StatusState::Idle);
+    for refused in [
+        world.agents.gate_user_send(id),
+        world.agents.gate_context_send(id),
+    ] {
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.skip.refusal, Refusal::NeedsInput);
+        assert!(refused.confirmation.is_none());
+    }
+    assert!(world.agents.gate_input(id, None).is_err());
+    reports(&world, id.get(), 3, StatusState::Working);
+    assert!(world.agents.gate_user_send(id).is_ok());
+    assert!(world.agents.gate_input(id, None).is_err());
+}
+
+/// Dropped OSC 7501 changes mark the state until the next report.
+#[tokio::test]
+async fn lost_reports_mark_a_gap_until_the_next_report() {
+    let world = world();
+    let (id, _events) = open_gate_stream(&world, true);
+    let key = started(&world, &host("web"), id.get());
+    reports(&world, id.get(), 1, StatusState::Working);
+    world.agents.pane(id, &PaneSignal::ReportsLost).unwrap();
+    let state = row(&world.agents, &key).state;
+    assert_eq!(state.stale_source(), Some(Source::Osc7501));
+    reports(&world, id.get(), 2, StatusState::Done);
+    assert!(!row(&world.agents, &key).state.is_stale());
+}
+
+/// Rule 4: a `working` that came after the hook's question releases Send
+/// text, though the records showed it already. It publishes no row, starts
+/// no turn and counts no result.
+#[tokio::test]
+async fn a_repeated_working_releases_send_text_and_publishes_no_row() {
+    let world = world();
+    let (id, _events) = open_gate_stream(&world, true);
+    let key = started(&world, &HostRef::Local, id.get());
+    reports(&world, id.get(), 1, StatusState::Working);
+    evidence(
+        &world,
+        id.get(),
+        Evidence::Hook(
+            stamp(1),
+            HookReport::NeedsInput(Some(InputKind::Permission)),
+        ),
+    );
+    let refused = world.agents.gate_user_send(id).unwrap_err();
+    assert_eq!(refused.skip.refusal, Refusal::NeedsInput);
+    let before = row(&world.agents, &key).state;
+    let mut list = world.agents.subscribe();
+    // The rows as they are now.
+    assert!(matches!(list.next().await, Some(ListEvent::Rows(_))));
+    let still = PaneSignal::StillWorking(Evidence::Osc7501(stamp(2), StatusState::Working));
+    world.agents.pane(id, &still).unwrap();
+    assert!(world.agents.gate_user_send(id).is_ok());
+    let after = row(&world.agents, &key).state;
+    assert_eq!(after.activity(), before.activity());
+    assert_eq!(after.result_serial(), before.result_serial());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), list.next())
+            .await
+            .is_err(),
+        "a row was published"
+    );
+}
+
+fn timed(seq: u64, ms: u64) -> Stamp {
+    Stamp {
+        seq,
+        at: HostTime(ms),
+    }
+}
+
+/// A `working` the pane queued before the hook's question, applied after it,
+/// leaves Send text refused (#1181). `signal` is how it comes.
+fn an_older_working_opens_nothing(signal: fn(Evidence) -> PaneSignal) {
+    let world = world();
+    let (id, _events) = open_gate_stream(&world, true);
+    started(&world, &HostRef::Local, id.get());
+    reports(&world, id.get(), 1, StatusState::Working);
+    let asks = HookReport::NeedsInput(Some(InputKind::Permission));
+    evidence(&world, id.get(), Evidence::Hook(timed(1, 10), asks));
+    let working = |seq, ms| signal(Evidence::Osc7501(timed(seq, ms), StatusState::Working));
+    for (seq, ms) in [(2, 9), (3, 10)] {
+        world.agents.pane(id, &working(seq, ms)).unwrap();
+        for refused in [
+            world.agents.gate_user_send(id),
+            world.agents.gate_context_send(id),
+        ] {
+            assert_eq!(refused.unwrap_err().skip.refusal, Refusal::NeedsInput);
+        }
+    }
+    world.agents.pane(id, &working(4, 11)).unwrap();
+    assert!(world.agents.gate_user_send(id).is_ok());
+}
+
+#[tokio::test]
+async fn a_working_from_before_the_hooks_question_leaves_send_text_refused() {
+    an_older_working_opens_nothing(|evidence| PaneSignal::Evidence {
+        evidence,
+        rule: None,
+    });
+}
+
+#[tokio::test]
+async fn a_repeated_working_from_before_the_hooks_question_leaves_send_text_refused() {
+    an_older_working_opens_nothing(PaneSignal::StillWorking);
+}
+
+/// The hooks of a saved host are stamped by its clock, not this computer's.
+#[tokio::test]
+async fn a_saved_hosts_hook_question_is_answered_by_its_hooks_only() {
+    let world = world();
+    let (id, _events) = open_gate_stream(&world, true);
+    started(&world, &host("web"), id.get());
+    let asks = HookReport::NeedsInput(Some(InputKind::Permission));
+    evidence(&world, id.get(), Evidence::Hook(timed(1, 10), asks));
+    let working = Evidence::Osc7501(timed(1, 900), StatusState::Working);
+    evidence(&world, id.get(), working);
+    let refused = world.agents.gate_user_send(id).unwrap_err();
+    assert_eq!(refused.skip.refusal, Refusal::NeedsInput);
+    evidence(
+        &world,
+        id.get(),
+        Evidence::Hook(timed(2, 11), HookReport::Working),
+    );
+    assert!(world.agents.gate_user_send(id).is_ok());
+}
+
+mod b1206;
+mod held_writes;

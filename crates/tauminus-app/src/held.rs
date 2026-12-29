@@ -12,6 +12,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use tauminus_domain::TerminalSize;
@@ -25,6 +26,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, timeout};
 use tracing::{debug, warn};
 
+use crate::agents::HANDOFF;
 use crate::ports::{
     BoxFuture, Foreground, InputDelivery, ProbeRoot, QueueFence, Repaint, TerminalEvent,
     TerminalInput, TerminalStream, Terminator,
@@ -358,7 +360,8 @@ pub fn attach_later(dial: Arc<dyn HolderDial>, session: HeldSession) -> Terminal
         match connect(&*dial, &session, ask, &mut ends).await {
             // It never ran, so nothing of it is left to see.
             Ok((_, attached)) if attached.failure.is_some() => {
-                let _ = ends.events.send(TerminalEvent::Lost).await;
+                ends.events.give(TerminalEvent::Lost);
+                ends.events.flush().await;
             }
             Ok((link, attached)) => {
                 // Nobody could say its size before.
@@ -366,7 +369,7 @@ pub fn attach_later(dial: Arc<dyn HolderDial>, session: HeldSession) -> Terminal
                     .run()
                     .await;
             }
-            Err(stop) => ends.leave(&*dial, VecDeque::new(), &stop).await,
+            Err(stop) => ends.leave(&*dial, &stop).await,
         }
     });
     stream
@@ -374,7 +377,7 @@ pub fn attach_later(dial: Arc<dyn HolderDial>, session: HeldSession) -> Terminal
 
 /// The holder's side of a session's stream.
 struct Ends {
-    events: mpsc::Sender<TerminalEvent>,
+    events: events::Events,
     inputs: mpsc::Receiver<TerminalInput>,
     ending: watch::Receiver<bool>,
     program: watch::Sender<u32>,
@@ -387,24 +390,123 @@ struct Ends {
     away: bool,
 }
 
+/// Events given to the session and events it took, as
+/// [`Terminator::unpainted`] and [`Terminator::taken`] tell them.
+#[derive(Debug, Default)]
+struct Flow {
+    taken: AtomicU64,
+    took: tokio::sync::Notify,
+    /// The last event no write may be decided before the session took: a
+    /// picture's start, or the last of what a new link brought first.
+    mark: AtomicU64,
+}
+
+impl Flow {
+    fn unpainted(&self) -> bool {
+        self.taken.load(Ordering::SeqCst) < self.mark.load(Ordering::SeqCst)
+    }
+}
+
+mod events {
+    use super::{Arc, EVENTS, Flow, Ordering, Repaint, TerminalEvent, VecDeque, left, mpsc, watch};
+
+    pub(super) struct Events {
+        sender: mpsc::Sender<TerminalEvent>,
+        waiting: VecDeque<TerminalEvent>,
+        sent: u64,
+        pub(super) flow: Arc<Flow>,
+    }
+
+    impl Events {
+        pub(super) fn channel() -> (Self, mpsc::Receiver<TerminalEvent>) {
+            let (sender, received) = mpsc::channel(EVENTS);
+            let events = Self {
+                sender,
+                waiting: VecDeque::new(),
+                sent: 0,
+                flow: Arc::default(),
+            };
+            (events, received)
+        }
+
+        pub(super) fn waiting(&self) -> &VecDeque<TerminalEvent> {
+            &self.waiting
+        }
+
+        /// The session must take even the events still waiting for a channel slot.
+        pub(super) fn given(&self) -> u64 {
+            self.sent + self.waiting.len() as u64
+        }
+
+        pub(super) fn mark(&self) {
+            self.flow.mark.store(self.given(), Ordering::SeqCst);
+        }
+
+        pub(super) fn give(&mut self, event: TerminalEvent) {
+            let start = matches!(event, TerminalEvent::Repaint(Repaint::Start { .. }));
+            self.waiting.push_back(event);
+            if start {
+                self.mark();
+            }
+        }
+
+        pub(super) fn discard(&mut self) {
+            self.waiting.clear();
+            self.flow.mark.fetch_min(self.sent, Ordering::SeqCst);
+        }
+
+        async fn send(&mut self) -> bool {
+            if let Ok(place) = self.sender.reserve().await {
+                let event = self.waiting.pop_front().expect("an event waiting");
+                self.sent += 1;
+                place.send(event);
+                return true;
+            }
+            self.discard();
+            false
+        }
+
+        pub(super) async fn send_or_left(&mut self, ending: &watch::Receiver<bool>) -> bool {
+            if self.waiting.is_empty() {
+                left(self, ending).await;
+                return false;
+            }
+            self.send().await
+        }
+
+        pub(super) async fn flush(&mut self) -> bool {
+            while !self.waiting.is_empty() {
+                if !self.send().await {
+                    return false;
+                }
+            }
+            true
+        }
+
+        pub(super) fn is_closed(&self) -> bool {
+            self.sender.is_closed()
+        }
+
+        pub(super) async fn closed(&self) {
+            self.sender.closed().await;
+        }
+    }
+}
+
 impl Ends {
     /// The user ended the session.
     fn ended(&self) -> bool {
         *self.ending.borrow()
     }
 
-    /// Hands over what is left. False when nobody takes it.
-    async fn flush(&self, waiting: &mut VecDeque<TerminalEvent>) -> bool {
-        while let Some(event) = waiting.pop_front() {
-            if self.events.send(event).await.is_err() {
-                return false;
-            }
-        }
-        true
+    async fn away(&mut self) {
+        self.away = true;
+        self.events.give(TerminalEvent::Away(true));
+        self.events.flush().await;
     }
 
     /// The last word of a session without a holder to talk to.
-    async fn leave(&self, dial: &dyn HolderDial, mut waiting: VecDeque<TerminalEvent>, why: &Stop) {
+    async fn leave(&mut self, dial: &dyn HolderDial, why: &Stop) {
         if matches!(why, Stop::Left) {
             return;
         }
@@ -419,27 +521,26 @@ impl Ends {
         let unsure = left.is_err();
         let orphan = left.ok().flatten();
         if (unsure || orphan.is_some()) && self.ended() && dial.end_later().await {
-            waiting.push_back(TerminalEvent::Closed);
-            self.flush(&mut waiting).await;
+            self.events.give(TerminalEvent::Closed);
+            self.events.flush().await;
             return;
         }
         if let Some(pid) = orphan.filter(|_| !self.ended()) {
             let words = format!("\x1b[0m\r\n{}\r\n", orphan_words(Some(pid)));
-            waiting.extend(
-                [
-                    Repaint::Start { fresh: false },
-                    Repaint::Bytes(words.into_bytes()),
-                    Repaint::End { same: false },
-                ]
-                .map(TerminalEvent::Repaint),
-            );
+            for paint in [
+                Repaint::Start { fresh: false },
+                Repaint::Bytes(words.into_bytes()),
+                Repaint::End { same: false },
+            ] {
+                self.events.give(TerminalEvent::Repaint(paint));
+            }
         }
-        waiting.push_back(if self.ended() {
+        self.events.give(if self.ended() {
             TerminalEvent::Closed
         } else {
             TerminalEvent::Lost
         });
-        let told = self.flush(&mut waiting).await;
+        let told = self.events.flush().await;
         if gone && !unsure && (told || self.ended()) {
             // If the app dies before that, its next start tells.
             self.events.closed().await;
@@ -487,7 +588,7 @@ impl Renewal {
 }
 
 fn ends(dial: &Arc<dyn HolderDial>) -> (TerminalStream, Ends) {
-    let (events, received) = mpsc::channel(EVENTS);
+    let (events, received) = events::Events::channel();
     let (input, inputs) = mpsc::channel(INPUTS);
     let (end, ending) = watch::channel(false);
     let (program, pid) = watch::channel(0);
@@ -505,6 +606,7 @@ fn ends(dial: &Arc<dyn HolderDial>) -> (TerminalStream, Ends) {
             release: now,
             renew,
             replay,
+            flow: Arc::clone(&events.flow),
         }),
     };
     let ends = Ends {
@@ -544,6 +646,7 @@ struct HeldTerminator {
     release: watch::Receiver<Option<String>>,
     renew: mpsc::Sender<Renewal>,
     replay: watch::Sender<u64>,
+    flow: Arc<Flow>,
 }
 
 impl Terminator for HeldTerminator {
@@ -572,6 +675,15 @@ impl Terminator for HeldTerminator {
 
     fn replay(&self) {
         self.replay.send_modify(|views| *views += 1);
+    }
+
+    fn unpainted(&self) -> bool {
+        self.flow.unpainted()
+    }
+
+    fn taken(&self) {
+        self.flow.taken.fetch_add(1, Ordering::SeqCst);
+        self.flow.took.notify_one();
     }
 
     fn keeper(&self) -> Option<String> {
@@ -772,7 +884,6 @@ struct Driver {
     dial: Arc<dyn HolderDial>,
     link: Link,
     ends: Ends,
-    waiting: VecDeque<TerminalEvent>,
     /// Nobody will type any more.
     untyped: bool,
     unwritten: VecDeque<Sent>,
@@ -807,6 +918,11 @@ struct Driver {
     /// The last frame of rows ended in the middle of one. `None` before the
     /// first, which only clears the terminal.
     row_open: Option<bool>,
+    /// A guarded write, since when, and the events it waits for the session to
+    /// take. What is typed after it waits behind it.
+    held: Option<(TerminalInput, Instant, Option<u64>)>,
+    /// What a new start of the link brought first is not all read yet.
+    brought: bool,
 }
 
 /// A picture of the session that is on its way.
@@ -830,6 +946,8 @@ enum Turn {
     /// The session took an event.
     Given,
     Moved(bool),
+    /// The session took an event.
+    Took,
 }
 
 /// Why the loop over one connection stopped.
@@ -860,7 +978,6 @@ impl Driver {
             dial,
             link,
             ends,
-            waiting: VecDeque::new(),
             untyped: false,
             unwritten: VecDeque::new(),
             unwritten_cost: 0,
@@ -875,6 +992,8 @@ impl Driver {
             early: 0,
             renewal: None,
             row_open: None,
+            held: None,
+            brought: false,
         };
         // It is painted from the start now, for whoever asked.
         driver.ends.replays.borrow_and_update();
@@ -890,6 +1009,11 @@ impl Driver {
         let release = self.link.renews.then(|| self.link.release.clone());
         self.ends.release.send_replace(release);
         (self.row_open, self.early) = (None, 0);
+        // A waiting write is decided on what this start sends.
+        if let Some((.., until)) = &mut self.held {
+            *until = None;
+        }
+        self.brought = true;
         let paint = |fresh| {
             Some(Painting {
                 fresh,
@@ -899,10 +1023,15 @@ impl Driver {
         };
         self.painting = match attached.resume {
             Resume::Exact => {
-                if self.painting.as_ref().is_some_and(|last| last.fresh) {
-                    // The rest of that picture is not coming.
-                    self.repaint(Repaint::Start { fresh: true });
-                    self.repaint(Repaint::End { same: true });
+                // The rest of that picture is not coming.
+                match self.painting.as_ref().map(|last| last.fresh) {
+                    Some(true) => {
+                        self.repaint(Repaint::Start { fresh: true });
+                        self.repaint(Repaint::End { same: true });
+                    }
+                    // Its rows are shown already; writes wait for its end.
+                    Some(false) => self.repaint(Repaint::End { same: false }),
+                    None => {}
                 }
                 // A session just started has nothing before it.
                 let heard = *self.heard.get_or_insert(0);
@@ -943,18 +1072,18 @@ impl Driver {
     /// The holder can be reached again.
     fn back(&mut self) {
         if std::mem::take(&mut self.ends.away) {
-            self.waiting.push_back(TerminalEvent::Away(false));
+            self.ends.events.give(TerminalEvent::Away(false));
         }
     }
 
     fn repaint(&mut self, paint: Repaint) {
-        self.waiting.push_back(TerminalEvent::Repaint(paint));
+        self.ends.events.give(TerminalEvent::Repaint(paint));
     }
 
     fn resized(&mut self, size: TerminalSize) {
         if self.shown != Some(size) {
             self.shown = Some(size);
-            self.waiting.push_back(TerminalEvent::Resized(size));
+            self.ends.events.give(TerminalEvent::Resized(size));
         }
     }
 
@@ -980,10 +1109,12 @@ impl Driver {
                 }
                 stop => stop,
             };
+            // Its sender is answered now, not after the last word below.
+            self.held = None;
             match last {
                 Stop::Exited(exit) => self.finish(exit).await,
                 Stop::Gone | Stop::Broken | Stop::Later => {
-                    self.ends.leave(&*self.dial, self.waiting, &last).await;
+                    self.ends.leave(&*self.dial, &last).await;
                 }
                 Stop::Left => debug!(id = %self.session.id, "left a kept session running"),
             }
@@ -994,8 +1125,11 @@ impl Driver {
     /// Reports the end, and lets the holder go once the session has it.
     async fn finish(&mut self, exit: Exit) {
         let code = exit.code.map(i32::cast_unsigned);
-        self.waiting.push_back(TerminalEvent::Exited { code });
-        if !self.ends.flush(&mut self.waiting).await && !self.ends.ended() {
+        let signal = exit.signal;
+        self.ends
+            .events
+            .give(TerminalEvent::Exited { code, signal });
+        if !self.ends.events.flush().await && !self.ends.ended() {
             return;
         }
         // The session drops its end once it has recorded how the program
@@ -1010,27 +1144,45 @@ impl Driver {
         self.dial.over().await;
     }
 
+    /// Takes everything that came, before waiting for more: whether no whole
+    /// frame is left.
+    fn read_frames(&mut self) -> Result<bool, Stop> {
+        while self.ends.events.waiting().len() < WAITING {
+            match self.link.frames.next_frame() {
+                Ok(Some(frame)) => {
+                    if let Some(stop) = self.take(frame) {
+                        return Err(stop);
+                    }
+                }
+                Ok(None) => {
+                    if std::mem::take(&mut self.brought) {
+                        self.ends.events.mark();
+                    }
+                    return Ok(true);
+                }
+                Err(error) => {
+                    let error: FrameError = error;
+                    warn!(id = %self.session.id, %error, "a holder sent a broken frame");
+                    return Err(Stop::Broken);
+                }
+            }
+        }
+        // A peer can check this pane while the full queue waits for room.
+        if self.brought {
+            self.ends.events.mark();
+        }
+        Ok(false)
+    }
+
     /// Moves frames both ways until the connection or the session ends.
     async fn serve(&mut self) -> Stop {
         let ending = self.ends.ending.clone();
         let mut killed = false;
         let mut overdue = None;
         loop {
-            // Everything that came, before waiting for more.
-            while self.waiting.len() < WAITING {
-                match self.link.frames.next_frame() {
-                    Ok(Some(frame)) => {
-                        if let Some(stop) = self.take(frame) {
-                            return stop;
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(error) => {
-                        let error: FrameError = error;
-                        warn!(id = %self.session.id, %error, "a holder sent a broken frame");
-                        return Stop::Broken;
-                    }
-                }
+            match self.read_frames() {
+                Ok(read) => self.decide_held(read),
+                Err(stop) => return stop,
             }
             self.renewed();
             // Output the session had already gives it nothing, and still
@@ -1045,17 +1197,26 @@ impl Driver {
                 self.link.queue(&Frame::Kill);
                 overdue = Some(Instant::now() + ENDING);
             }
-            if ended && !self.waiting.is_empty() && self.ends.events.is_closed() {
+            if ended && !self.ends.events.waiting().is_empty() && self.ends.events.is_closed() {
                 // The holder still has to hear it, and to say how it ended.
-                self.waiting.clear();
+                self.ends.events.discard();
                 self.acknowledge();
             }
-            let room = self.waiting.len() < WAITING;
+            let waiting = self.ends.events.waiting().len();
+            let room = waiting < WAITING;
             let typing = self.unwritten_cost < UNWRITTEN && self.link.unsent() < UNWRITTEN;
             // While the session is painted, those who ask are served by that.
             // An update ends with a new connection of its own.
             let whole = self.offset.is_some() && self.painting.is_none() && self.live_from == 0;
             let paint = whole && !self.asked && self.renewal.is_none() && !killed;
+            let flow = Arc::clone(&self.ends.events.flow);
+            let given_up = self.held.as_ref().map(|(_, since, _)| *since + HANDOFF);
+            let given_up = async {
+                match given_up {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
             let late = overdue.map(tokio::time::sleep_until);
             let late = async {
                 match late {
@@ -1067,29 +1228,27 @@ impl Driver {
                 biased;
                 () = late => Turn::Overdue,
                 changed = self.ends.ending.changed(), if !killed => Turn::Ending(changed.is_ok()),
-                input = self.ends.inputs.recv(), if typing && !self.untyped => Turn::Input(input),
+                input = self.ends.inputs.recv(), if typing && !self.untyped && self.held.is_none() => Turn::Input(input),
+                () = flow.took.notified(), if self.held.is_some() => Turn::Took,
+                () = given_up => Turn::Took,
                 profile = next_profile(&mut self.session.profile) => Turn::Profile(profile),
                 Some(renewal) = self.ends.renewals.recv(), if self.renewal.is_none() => Turn::Renew(renewal),
                 Ok(()) = self.ends.replays.changed(), if paint => Turn::Replay,
-                place = self.ends.events.reserve(), if !self.waiting.is_empty() => {
-                    let Ok(place) = place else {
+                sent = self.ends.events.send_or_left(&ending), if !ended || waiting > 0 => {
+                    if !sent {
                         if self.ends.ended() {
                             continue;
                         }
                         return Stop::Left;
-                    };
-                    if let Some(event) = self.waiting.pop_front() {
-                        place.send(event);
                     }
                     Turn::Given
                 }
-                () = left(&self.ends.events, &ending), if !ended && self.waiting.is_empty() => return Stop::Left,
                 moved = self.link.exchange(room) => Turn::Moved(moved.is_ok()),
             };
             match turn {
                 // Its owner dropped it: nobody will ask any more.
                 Turn::Ending(asked) => killed |= !asked,
-                Turn::Input(Some(input)) => self.type_in(input),
+                Turn::Input(Some(input)) => self.type_or_hold(input),
                 Turn::Input(None) => self.untyped = true,
                 Turn::Profile(Some(profile)) => self.link.queue(&Frame::Profile(profile)),
                 Turn::Profile(None) => self.session.profile = None,
@@ -1113,7 +1272,7 @@ impl Driver {
                     overdue = Some(Instant::now() + ENDING);
                 }
                 Turn::Given => self.acknowledge(),
-                Turn::Moved(true) => {}
+                Turn::Moved(true) | Turn::Took => {}
                 Turn::Moved(false) => return Stop::Broken,
             }
         }
@@ -1137,7 +1296,9 @@ impl Driver {
 
     /// Says how an update went, once the session is whole again after it.
     fn renewed(&mut self) {
-        let whole = self.offset.is_some() && self.painting.is_none() && self.waiting.is_empty();
+        let whole = self.offset.is_some()
+            && self.painting.is_none()
+            && self.ends.events.waiting().is_empty();
         let Some(renewal) = self.renewal.take_if(|one| one.moved && whole) else {
             return;
         };
@@ -1152,7 +1313,7 @@ impl Driver {
     /// Tells the holder what the session took. With nothing waiting, that is
     /// everything that came.
     fn acknowledge(&mut self) {
-        if self.waiting.is_empty() && !self.asked {
+        if self.ends.events.waiting().is_empty() && !self.asked {
             self.acked = self.taken();
             let (offset, bulk) = self.acked;
             self.link.queue(&Frame::Ack { offset, bulk });
@@ -1162,6 +1323,14 @@ impl Driver {
     /// How far the output came, and the bytes of pictures.
     fn taken(&self) -> (u64, u64) {
         (self.offset.unwrap_or(0), self.bulk)
+    }
+
+    /// Ends a raw picture that is open.
+    fn raw_shown(&mut self) {
+        if self.live_from != 0 {
+            self.live_from = 0;
+            self.repaint(Repaint::End { same: false });
+        }
     }
 
     fn take(&mut self, frame: Frame) -> Option<Stop> {
@@ -1186,10 +1355,12 @@ impl Driver {
                     self.repaint(Repaint::Bytes(bytes));
                     self.heard = Some(end);
                     if end >= self.live_from {
-                        self.live_from = 0;
-                        self.repaint(Repaint::End { same: false });
+                        self.raw_shown();
                     }
                 } else {
+                    // The ring may have moved past where the link began: no
+                    // picture comes before this output then.
+                    self.raw_shown();
                     self.output(offset, bytes);
                 }
                 self.offset = Some(end);
@@ -1279,7 +1450,7 @@ impl Driver {
         let new = bytes.split_off(known.min(bytes.len()));
         if !new.is_empty() {
             self.heard = Some(offset + (known + new.len()) as u64);
-            self.waiting.push_back(TerminalEvent::Output(new));
+            self.ends.events.give(TerminalEvent::Output(new));
         }
     }
 
@@ -1306,9 +1477,11 @@ impl Driver {
 
     /// Reads what was typed while the connection was broken, for `away`.
     fn catch_up(&mut self, away: Duration) {
-        while let Ok(input) = self.ends.inputs.try_recv() {
+        while self.held.is_none()
+            && let Ok(input) = self.ends.inputs.try_recv()
+        {
             if away <= SECRET {
-                self.type_in(input);
+                self.type_or_hold(input);
                 continue;
             }
             // Nobody knows when it was typed, or what reads it now.
@@ -1325,6 +1498,36 @@ impl Driver {
                     self.type_in(TerminalInput::Pending(Box::new(input), delivery));
                 }
             }
+        }
+    }
+
+    /// A guarded write is decided on all the output the link has read when it
+    /// comes, so it waits until the session took that.
+    fn type_or_hold(&mut self, input: TerminalInput) {
+        if let TerminalInput::Pending(_, delivery) = &input
+            && let Some(since) = delivery.wait_since()
+        {
+            self.held = Some((input, since, None));
+        } else {
+            self.type_in(input);
+        }
+    }
+
+    /// Decides the guarded write once the session took what the link had
+    /// `read` to its end, or once its sender stopped waiting for it.
+    fn decide_held(&mut self, read: bool) {
+        let Some((_, since, until)) = &mut self.held else {
+            return;
+        };
+        let events = &self.ends.events;
+        if read {
+            until.get_or_insert(events.given());
+        }
+        let taken = until.is_some_and(|until| events.flow.taken.load(Ordering::SeqCst) >= until);
+        if (taken || since.elapsed() >= HANDOFF)
+            && let Some((input, ..)) = self.held.take()
+        {
+            self.type_in(input);
         }
     }
 
@@ -1455,8 +1658,7 @@ async fn connect(
                 opened = &mut opening => break opened,
                 // Before that nobody needs to know.
                 () = tokio::time::sleep_until(began + SHORT), if !ends.away => {
-                    ends.away = true;
-                    let _ = ends.events.send(TerminalEvent::Away(true)).await;
+                    ends.away().await;
                 }
                 // The app may be gone before this is over.
                 Ok(()) = async { wish.wait_for(|ended| *ended).await.map(drop) }, if !noted => {
@@ -1483,9 +1685,7 @@ async fn connect(
             return Err(Stop::Broken);
         }
         if !ends.away && began.elapsed() >= SHORT {
-            ends.away = true;
-            // Nobody listening shows at the top of the loop.
-            let _ = ends.events.send(TerminalEvent::Away(true)).await;
+            ends.away().await;
         }
         ends.pause(wait).await;
         wait = (wait * 2).min(SLOWEST);
@@ -1495,7 +1695,7 @@ async fn connect(
 /// Whoever showed the session let go of it without ending it. One that ends it
 /// and lets go at once can do both after the loop looked for an end and before
 /// it looks here: that is an end, which its next turn sees.
-async fn left(events: &mpsc::Sender<TerminalEvent>, ending: &watch::Receiver<bool>) {
+async fn left(events: &events::Events, ending: &watch::Receiver<bool>) {
     events.closed().await;
     if *ending.borrow() {
         std::future::pending::<()>().await;
@@ -1516,10 +1716,10 @@ async fn next_profile(profile: &mut Option<watch::Receiver<Option<Profile>>>) ->
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod testing {
     use super::*;
 
-    struct Nowhere;
+    pub(crate) struct Nowhere;
 
     impl HolderDial for Nowhere {
         fn dial(&self) -> BoxFuture<'_, Result<Dialled, DialError>> {
@@ -1534,6 +1734,95 @@ mod tests {
             Err(DialError::Gone)
         }
     }
+
+    /// A driver, its session's stream, and the holder's end of its link.
+    pub(super) fn linked(resume: Resume) -> (Driver, TerminalStream, tokio::io::DuplexStream) {
+        let dial: Arc<dyn HolderDial> = Arc::new(Nowhere);
+        let (stream, ends) = ends(&dial);
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let (reader, writer) = tokio::io::split(Box::new(near) as Box<dyn Duplex>);
+        let link = Link {
+            reader,
+            writer,
+            frames: Decoder::default(),
+            buffer: vec![0; 64 * 1024],
+            out: Vec::new(),
+            out_at: 0,
+            deaf: false,
+            details: None,
+            renews: false,
+            release: String::new(),
+        };
+        let session = HeldSession {
+            id: HeldId::from_bytes([1; 16]),
+            secret: Secret::from_bytes([2; 32]),
+            size: None,
+            client: [3; 16],
+            profile: None,
+        };
+        let driver = Driver::new(dial, session, ends, link, &attached(resume), None);
+        (driver, stream, far)
+    }
+
+    pub(super) fn attached(resume: Resume) -> Attached {
+        Attached {
+            resume,
+            control: true,
+            size: TerminalSize::new(80, 24).unwrap(),
+            pid: 1,
+            input: 0,
+            failure: None,
+        }
+    }
+
+    /// A held session's link that a test plays: what it gives is counted as
+    /// the link counts it, and reaches the session only on [`Self::flush`].
+    pub(crate) struct HeldLink {
+        driver: Driver,
+    }
+
+    /// The stream of a held session whose link was just made.
+    pub(crate) async fn held_stream() -> (TerminalStream, HeldLink) {
+        let (mut driver, stream, _) = linked(Resume::Exact);
+        driver.ends.events.flush().await;
+        (stream, HeldLink { driver })
+    }
+
+    impl HeldLink {
+        pub(crate) fn give(&mut self, event: TerminalEvent) {
+            self.driver.ends.events.give(event);
+        }
+
+        /// What was given so far came first on a new link.
+        pub(crate) fn brought(&self) {
+            self.driver.ends.events.mark();
+        }
+
+        /// Hands the session what was given, and waits until it took it.
+        pub(crate) async fn flush(&mut self) {
+            let events = &mut self.driver.ends.events;
+            assert!(events.flush().await);
+            timeout(GREETING, async {
+                while events.flow.taken.load(Ordering::SeqCst) < events.given() {
+                    events.flow.took.notified().await;
+                }
+            })
+            .await
+            .expect("the session took what it was given");
+            assert_eq!(events.flow.taken.load(Ordering::SeqCst), events.given());
+        }
+
+        /// The next input the session wrote to the link.
+        pub(crate) async fn input(&mut self) -> TerminalInput {
+            self.driver.ends.inputs.recv().await.expect("an input")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::{Nowhere, attached, linked};
+    use super::*;
 
     /// The loop looks for an end first and for a view that let go last. Both
     /// can happen between the two looks.
@@ -1560,5 +1849,306 @@ mod tests {
                 .is_ok()
         );
         assert!(!ends.ended());
+    }
+
+    fn driver(resume: Resume) -> (Driver, TerminalStream) {
+        let (driver, stream, _) = linked(resume);
+        (driver, stream)
+    }
+
+    fn pictures(driver: &Driver) -> Vec<Repaint> {
+        let events = driver.ends.events.waiting().iter();
+        let paints = events.filter_map(|event| match event {
+            TerminalEvent::Repaint(paint @ (Repaint::Start { .. } | Repaint::End { .. })) => {
+                Some(paint.clone())
+            }
+            _ => None,
+        });
+        paints.collect()
+    }
+
+    /// A picture is unpainted from when it comes until the session took its
+    /// start. One cut off by a lost link ends when the holder goes on where it was.
+    #[tokio::test]
+    async fn a_picture_counts_as_it_comes_and_one_cut_off_ends_when_the_link_is_back() {
+        for (fresh, resume) in [(true, Resume::Fresh), (false, Resume::CatchUp)] {
+            let (mut driver, stream) = driver(resume);
+            assert_eq!(pictures(&driver), [Repaint::Start { fresh }]);
+            assert!(stream.terminator.unpainted(), "fresh {fresh}");
+            driver.begin(&attached(Resume::Exact));
+            let ended = if fresh {
+                vec![
+                    Repaint::Start { fresh },
+                    Repaint::Start { fresh },
+                    Repaint::End { same: true },
+                ]
+            } else {
+                vec![Repaint::Start { fresh }, Repaint::End { same: false }]
+            };
+            assert_eq!(pictures(&driver), ended, "fresh {fresh}");
+            let start = |event: &TerminalEvent| {
+                matches!(event, TerminalEvent::Repaint(Repaint::Start { .. }))
+            };
+            let waiting = driver.ends.events.waiting();
+            let last = waiting.iter().rposition(start).unwrap();
+            for n in 0..waiting.len() {
+                assert_eq!(
+                    stream.terminator.unpainted(),
+                    n <= last,
+                    "fresh {fresh}: {n}"
+                );
+                stream.terminator.taken();
+            }
+            assert!(!stream.terminator.unpainted(), "fresh {fresh}: all taken");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_closed_channel_counts_no_unsent_events() {
+        let (mut driver, stream) = driver(Resume::Fresh);
+        let events = &mut driver.ends.events;
+        assert!(stream.terminator.unpainted());
+        drop(stream.events);
+        assert!(!events.flush().await);
+        assert_eq!(events.given(), 0);
+        assert!(!stream.terminator.unpainted());
+    }
+
+    /// What a new start of the link brought first is unpainted until the
+    /// session took it; other output on its way is not.
+    #[tokio::test(start_paused = true)]
+    async fn what_a_new_start_brought_first_is_unpainted_until_it_is_taken() {
+        let (driver, mut stream, mut far) = linked(Resume::Exact);
+        serve(driver);
+        let given = given_unread(&mut far, &mut stream).await;
+        for _ in 1..given {
+            stream.terminator.taken();
+        }
+        assert!(!stream.terminator.unpainted(), "live output on its way");
+        stream.terminator.taken();
+        let again = [
+            Frame::Attached(attached(Resume::Exact)),
+            Frame::Data {
+                offset: 12,
+                bytes: b"\r\nnew$ ".to_vec(),
+            },
+        ];
+        let bytes: Vec<u8> = again.iter().flat_map(Frame::encode).collect();
+        far.write_all(&bytes).await.unwrap();
+        while !matches!(stream.events.recv().await, Some(TerminalEvent::Output(_))) {
+            stream.terminator.taken();
+        }
+        assert!(stream.terminator.unpainted(), "brought first");
+        stream.terminator.taken();
+        assert!(!stream.terminator.unpainted(), "taken");
+    }
+
+    /// When a guarded write was decided, by the events the session had taken.
+    type Decided = Arc<std::sync::Mutex<Option<u64>>>;
+
+    /// A guarded write of `text` that its check lets out when `allow`. The
+    /// receiver hears whether it went out; it closes when it was refused.
+    fn guarded(
+        text: &str,
+        flow: &Arc<Flow>,
+        allow: bool,
+    ) -> (TerminalInput, Decided, oneshot::Receiver<bool>) {
+        let decided = Decided::default();
+        let (tell, told) = oneshot::channel();
+        let (record, flow) = (Arc::clone(&decided), Arc::clone(flow));
+        let check: crate::ports::BeginWrite = Box::new(move |start| {
+            *record.lock().unwrap() = Some(flow.taken.load(Ordering::SeqCst));
+            allow && start() == std::task::Poll::Ready(true)
+        });
+        let report: crate::ports::ReportWrite = Box::new(move |sent| {
+            let _ = tell.send(sent);
+        });
+        let pending = Arc::default();
+        let delivery =
+            InputDelivery::reserve_with_completion(&pending, Some((check, report)), None).unwrap();
+        let text = TerminalInput::Text(text.into());
+        (
+            TerminalInput::Pending(Box::new(text), delivery),
+            decided,
+            told,
+        )
+    }
+
+    /// The next input or resize the holder's end of the link reads.
+    async fn typed(far: &mut tokio::io::DuplexStream, frames: &mut Decoder) -> Frame {
+        loop {
+            while let Some(frame) = frames.next_frame().unwrap() {
+                if matches!(frame, Frame::Input { .. } | Frame::Resize(_)) {
+                    return frame;
+                }
+            }
+            let mut bytes = vec![0; 4096];
+            let n = far.read(&mut bytes).await.unwrap();
+            assert!(n > 0, "the link closed");
+            frames.push(&bytes[..n]);
+        }
+    }
+
+    fn input(bytes: &[u8]) -> Frame {
+        Frame::Input {
+            seq: 0,
+            bytes: bytes.to_vec(),
+        }
+    }
+
+    fn without_seq(frame: Frame) -> Frame {
+        match frame {
+            Frame::Input { bytes, .. } => input(&bytes),
+            frame => frame,
+        }
+    }
+
+    /// The holder's link gave the session `\r\nPassword: `, which the session
+    /// has not taken: the events given until then.
+    async fn given_unread(far: &mut tokio::io::DuplexStream, stream: &mut TerminalStream) -> u64 {
+        let data = Frame::Data {
+            offset: 0,
+            bytes: b"\r\nPassword: ".to_vec(),
+        };
+        far.write_all(&data.encode()).await.unwrap();
+        let mut given = 0;
+        loop {
+            given += 1;
+            if let TerminalEvent::Output(_) = stream.events.recv().await.unwrap() {
+                return given;
+            }
+        }
+    }
+
+    fn serve(mut driver: Driver) {
+        tokio::spawn(async move {
+            let _ = driver.serve().await;
+        });
+    }
+
+    /// With the link up, a guarded write waits until the session took what
+    /// the link had read, and is decided on that.
+    #[tokio::test(start_paused = true)]
+    async fn a_guarded_write_waits_until_the_session_took_what_the_link_read() {
+        let (driver, mut stream, mut far) = linked(Resume::Exact);
+        let flow = Arc::clone(&driver.ends.events.flow);
+        serve(driver);
+        let given = given_unread(&mut far, &mut stream).await;
+        let (write, decided, _told) = guarded("ho ", &flow, true);
+        stream.input.send(write).await.unwrap();
+        tokio::time::sleep(HANDOFF / 2).await;
+        assert_eq!(
+            *decided.lock().unwrap(),
+            None,
+            "decided on what the session lacks"
+        );
+        for _ in 0..given {
+            stream.terminator.taken();
+        }
+        let frames = &mut Decoder::default();
+        assert_eq!(without_seq(typed(&mut far, frames).await), input(b"ho "));
+        assert_eq!(*decided.lock().unwrap(), Some(given));
+    }
+
+    /// Typing by hand, a paste, Ctrl+C, a resize and a password with no guard
+    /// go at once, while the session has not taken the output.
+    #[tokio::test(start_paused = true)]
+    async fn what_is_typed_by_hand_never_waits_for_the_output() {
+        let (driver, mut stream, mut far) = linked(Resume::Exact);
+        serve(driver);
+        given_unread(&mut far, &mut stream).await;
+        let size = TerminalSize::new(100, 30).unwrap();
+        let typing = [
+            TerminalInput::Text("l".into()),
+            TerminalInput::Data(b"pasted\r".to_vec()),
+            TerminalInput::Text("\u{3}".into()),
+            TerminalInput::Resize(size),
+            TerminalInput::Secret(zeroize::Zeroizing::new("pw".into())),
+        ];
+        let frames = &mut Decoder::default();
+        let expected = [
+            input(b"l"),
+            input(b"pasted\r"),
+            input(b"\x03"),
+            Frame::Resize(size),
+            input(b"pw"),
+        ];
+        for (typed_in, expected) in typing.into_iter().zip(expected) {
+            stream.input.send(typed_in).await.unwrap();
+            let frame = timeout(HANDOFF / 10, typed(&mut far, frames)).await;
+            assert_eq!(frame.map(without_seq), Ok(expected));
+        }
+    }
+
+    /// What is typed after a guarded write comes after it. When the session
+    /// does not take the output, the write is decided once its sender gave up.
+    #[tokio::test(start_paused = true)]
+    async fn what_is_typed_after_a_guarded_write_waits_behind_it() {
+        let (driver, mut stream, mut far) = linked(Resume::Exact);
+        let flow = Arc::clone(&driver.ends.events.flow);
+        serve(driver);
+        given_unread(&mut far, &mut stream).await;
+        let began = Instant::now();
+        let (write, decided, told) = guarded("ho ", &flow, false);
+        stream.input.send(write).await.unwrap();
+        stream
+            .input
+            .send(TerminalInput::Text("x".into()))
+            .await
+            .unwrap();
+        let frames = &mut Decoder::default();
+        assert!(timeout(HANDOFF / 2, typed(&mut far, frames)).await.is_err());
+        let typed = timeout(GREETING, typed(&mut far, frames)).await;
+        assert_eq!(typed.map(without_seq), Ok(input(b"x")));
+        assert!(began.elapsed() >= HANDOFF, "{:?}", began.elapsed());
+        assert_eq!(*decided.lock().unwrap(), Some(0));
+        assert!(told.await.is_err(), "refused");
+    }
+
+    /// A lost link and no holder to come back to: the waiting write is
+    /// answered as not sent, and never decided.
+    #[tokio::test(start_paused = true)]
+    async fn a_guarded_write_that_waits_is_answered_when_the_holder_is_gone() {
+        let (driver, mut stream, mut far) = linked(Resume::Exact);
+        let flow = Arc::clone(&driver.ends.events.flow);
+        tokio::spawn(driver.run());
+        given_unread(&mut far, &mut stream).await;
+        let (write, decided, told) = guarded("ho ", &flow, true);
+        stream.input.send(write).await.unwrap();
+        tokio::time::sleep(HANDOFF / 2).await;
+        drop(far);
+        let answer = timeout(GREETING, told).await;
+        assert_eq!(answer.map(Result::ok), Ok(Some(false)));
+        assert_eq!(*decided.lock().unwrap(), None);
+    }
+
+    /// A link that comes back, or a holder that starts over, sends what a
+    /// waiting write is decided on: not what the link before had.
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_write_is_decided_on_what_the_new_start_sends() {
+        let (mut driver, stream, _far) = linked(Resume::Exact);
+        let flow = Arc::clone(&driver.ends.events.flow);
+        let (write, decided, _told) = guarded("ho ", &flow, true);
+        driver.type_or_hold(write);
+        driver.decide_held(true);
+        let before = driver.ends.events.given();
+        driver.begin(&attached(Resume::Exact));
+        let shown = Frame::Data {
+            offset: 0,
+            bytes: b"\r\nPassword: ".to_vec(),
+        };
+        assert!(driver.take(shown).is_none());
+        for _ in 0..before {
+            stream.terminator.taken();
+        }
+        driver.decide_held(false);
+        assert_eq!(*decided.lock().unwrap(), None, "on the link before");
+        driver.decide_held(true);
+        while flow.taken.load(Ordering::SeqCst) < driver.ends.events.given() {
+            stream.terminator.taken();
+        }
+        driver.decide_held(false);
+        let all = driver.ends.events.given();
+        assert_eq!(*decided.lock().unwrap(), Some(all));
     }
 }
