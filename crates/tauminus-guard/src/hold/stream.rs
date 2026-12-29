@@ -1314,6 +1314,23 @@ mod tests {
     }
 
     #[test]
+    fn restarting_after_lost_output_repeats_neither_the_reply_nor_the_result() {
+        let mut output = Output::lost(size(80, 24), 100, 4096);
+        output.push(b"\x1b]7501;?\x07\x1b]7501;state=done:app=codex\x07");
+        let (_, reply) = output.step();
+        assert_eq!(reply.as_bytes(), tauminus_domain::osc_status::QUERY_ANSWER);
+        let records = output.model.records();
+        assert_eq!(records.matches("state=done").count(), 1);
+
+        let mut parts = Parts::default();
+        let state = output.save(&mut parts).unwrap();
+        let mut next = Output::load(state, &mut parts, 100).unwrap();
+        next.push(b"more");
+        assert_eq!(next.step(), (true, String::new()));
+        assert_eq!(next.model.records(), records);
+    }
+
+    #[test]
     fn the_status_records_go_to_the_next_release_and_outlast_a_lost_screen() {
         let mut output = Output::new(size(80, 24), Profile::default(), 100);
         output.push(b"\x1b]7501;state=blocked:app=codex:kind=permission\x07");
