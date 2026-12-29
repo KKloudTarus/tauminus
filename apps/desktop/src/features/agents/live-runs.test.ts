@@ -7,7 +7,7 @@ import { FakeObservedAgents } from "@/ipc/fake-observed-agents.ts";
 import type { ObservedAgentView } from "@/ipc/observed-agents.ts";
 
 import { fakeStartOrder } from "@/ipc/fake-agents.ts";
-import type { ListedAgent } from "./agents-list.ts";
+import { displayStatus, type ListedAgent } from "./agents-list.ts";
 import {
   type PaneBinding,
   attentionCount,
@@ -157,6 +157,20 @@ describe("resolveObserved", () => {
 });
 
 describe("attention", () => {
+  it.each(["failed", "completed"] as const)(
+    "hides an unseen %s result until the same serial reconnects",
+    (result) => {
+      const run = found({ activity: "idle", result, resultSerial: "7", unseen: true });
+      const states = [false, true, false].map((stale) => {
+        run.row = { ...run.row, stale };
+        return [displayStatus(run.row).word, attentionCount([], [run])];
+      });
+      const fresh = result === "failed" ? ["Failed", 1] : ["Done", 0];
+      expect(states).toEqual([fresh, ["Unknown", 0], fresh]);
+      expect(run.row).toMatchObject({ resultSerial: "7", unseen: true });
+    },
+  );
+
   it("calls for input only on current evidence", () => {
     expect(needsAttention({ activity: "needsInput", stale: false })).toBe(true);
     expect(needsAttention({ activity: "needsInput", stale: true })).toBe(false);

@@ -102,8 +102,13 @@ const UNSEEN_RESULT: Partial<Record<NonNullable<AgentRowView["result"]>, Display
  */
 export function displayStatus(row: StatusRow): DisplayStatus {
   const { activity } = row;
+  // `cliId` marks a run found in a terminal. A started agent's own Working or
+  // Idle report draws no attention, so it keeps its word with a still mark.
+  if (row.stale && (row.cliId !== undefined || activity === "needsInput" || row.unseen)) {
+    const tip = activity === "needsInput" ? "Needs input (last known)" : "Last known";
+    return { group: "unknown", word: "Unknown", tip };
+  }
   if (activity === "needsInput") {
-    if (row.stale) return { group: "unknown", word: "Unknown", tip: "Needs input (last known)" };
     const kind = inputKindText(row.inputKind);
     const tip = kind === null ? "Needs input" : `Needs input: ${kind}`;
     return { group: "attention", word: "Needs input", tip };

@@ -793,7 +793,7 @@ rebound.
 
   | # | When | Group and word | Tooltip |
   |---|---|---|---|
-  | 1 | Needs input, last known | Unknown | Needs input (last known) |
+  | 1 | Last known: a run found in a terminal, Needs input, or an unseen result | Unknown | Needs input (last known), or Last known |
   | 2 | Needs input | Needs input | Needs input, with permission, question or sign-in when known |
   | 3 | A cancel waits on this device | Working | Cancelling… |
   | 4 | Starting or Working | Working | Starting, or Working |
@@ -803,12 +803,15 @@ rebound.
   | 8 | Anything else | Unknown | No status report yet, or No status rules for this CLI |
 
   **Unseen** means there is a result, it is not Cancelled, and this device has
-  not shown it.
+  not shown it. An agent Tauminus started that was Starting, Working or Idle
+  keeps its word when last known: its own reports say what it was doing, and
+  that word counts toward no attention.
 - The groups show in the order Needs input, Done, Working, Idle, Unknown.
   Empty groups are hidden. On desktop the Agents header can regroup by host.
 - Each word has its own mark and colour: Needs input a red dot; Failed a red
   filled circle with an x; Done a teal filled circle with a check; Working a
-  yellow spinner, still when the evidence is last known or with reduced motion;
+  yellow spinner, still for a started agent's last known Working or with
+  reduced motion;
   Idle a green ring; Unknown a grey dashed ring. The word is in the mark's name
   for screen readers, so colour never carries it alone.
 - The **attention count** is the number of agents in the Needs input group,
