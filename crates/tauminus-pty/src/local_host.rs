@@ -17,7 +17,7 @@ use tauminus_app::ports::{
     BoundHostExec, BoxFuture, DirIdentity, ExecError, ExecOutput, ExecRequest, FolderProblem,
     FolderScan, GitIndexTransaction, GitReadSnapshot, HostExec, HostFolders,
     MAX_GIT_INDEX_SNAPSHOT_BYTES, MAX_PINNED_FILE_BYTES, MAX_SCAN, OutputLimit, PathPin,
-    PinnedFile, SubFolder, exec_cancelled, sha256_hex,
+    PinnedFile, StoreLock, SubFolder, exec_cancelled, sha256_hex,
 };
 use tauminus_app::search_path;
 use tauminus_domain::{HostPath, HostRef, OsFamily};
@@ -206,6 +206,42 @@ impl BoundHostExec for LocalBoundExec {
         local_run(&self.slots, request, cancel, None)
     }
 
+    fn check_locked_index(
+        &self,
+        request: ExecRequest,
+        lock: String,
+    ) -> BoxFuture<'_, Result<(ExecOutput, StoreLock), ExecError>> {
+        let slots = Arc::clone(&self.slots);
+        Box::pin(async move {
+            let (_alive, gone) = watch::channel(false);
+            tokio::spawn(async move {
+                let guard = tokio::task::spawn_blocking(move || CheckoutIndexLock::take(lock))
+                    .await
+                    .map_err(|error| ExecError::ScopeChanged(error.to_string()))??;
+                let output = local_run(&slots, request, Some(gone), None).await?;
+                Ok((output, Box::new(guard) as StoreLock))
+            })
+            .await
+            .map_err(|error| ExecError::ScopeChanged(error.to_string()))?
+        })
+    }
+
+    fn redirect_emptied_checkout(
+        &self,
+        admin: String,
+        old: String,
+        new: String,
+        pins: Vec<PathPin>,
+    ) -> BoxFuture<'_, Result<(DirIdentity, StoreLock), ExecError>> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                redirect_emptied_checkout(&admin, &old, &new, &pins)
+            })
+            .await
+            .map_err(|error| ExecError::ScopeChanged(error.to_string()))?
+        })
+    }
+
     fn remove_emptied_checkout<'a>(
         &'a self,
         folder: &'a str,
@@ -311,6 +347,94 @@ impl BoundHostExec for LocalBoundExec {
     }
 }
 
+struct CheckoutIndexLock {
+    path: PathBuf,
+    id: DirIdentity,
+}
+
+impl CheckoutIndexLock {
+    fn take(path: String) -> Result<Self, ExecError> {
+        let path = PathBuf::from(path);
+        let created = std::fs::File::create_new(&path).map_err(not_removed)?;
+        #[cfg(unix)]
+        let id = {
+            use std::os::unix::fs::MetadataExt as _;
+            let metadata = created.metadata().map_err(not_removed)?;
+            DirIdentity {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            }
+        };
+        #[cfg(windows)]
+        let id = process_job::created_file_id(&created).map_err(not_removed)?;
+        Ok(Self { path, id })
+    }
+}
+
+impl Drop for CheckoutIndexLock {
+    fn drop(&mut self) {
+        if open_pinned_file(&self.path).is_ok_and(|(_, id)| id == self.id) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn redirect_emptied_checkout(
+    admin: &str,
+    old: &str,
+    new: &str,
+    pins: &[PathPin],
+) -> Result<(DirIdentity, StoreLock), ExecError> {
+    use std::io::Write as _;
+
+    let changed = || ExecError::ScopeChanged("The worktree registration changed.".into());
+    verify_pins(pins)?;
+    let parent = Path::new(new).parent().ok_or_else(changed)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(parent)
+            .map_err(not_removed)?;
+    }
+    #[cfg(windows)]
+    crate::local_fs::create_private_directory(parent).map_err(not_removed)?;
+    let guard = Box::new(RemovalFolder(parent.to_owned()));
+    let id = directory_pin(parent)?;
+    let backlink = Path::new(admin).join("gitdir");
+    let lock = Path::new(admin).join("gitdir.lock");
+    let mut file = std::fs::File::create_new(&lock).map_err(not_removed)?;
+    let redirect = || {
+        let target = Path::new(new).join(".git");
+        let target = target.to_str().ok_or_else(changed)?;
+        #[cfg(windows)]
+        let target = target.replace('\\', "/");
+        writeln!(file, "{target}").map_err(not_removed)?;
+        drop(file);
+        verify_pins(pins)?;
+        let saved = inspect_file(backlink.to_str().ok_or_else(changed)?)?.ok_or_else(changed)?;
+        let current = std::str::from_utf8(saved.bytes.trim_ascii_end()).map_err(|_| changed())?;
+        if Path::new(current) != Path::new(old).join(".git") || directory_pin(parent)? != id {
+            return Err(changed());
+        }
+        std::fs::rename(&lock, &backlink).map_err(not_removed)
+    };
+    if let Err(error) = redirect() {
+        let _ = std::fs::remove_file(lock);
+        return Err(error);
+    }
+    Ok((id, guard))
+}
+
+struct RemovalFolder(PathBuf);
+
+impl Drop for RemovalFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
 /// See `BoundHostExec::remove_emptied_checkout`. Nothing here deletes a file: every folder
 /// goes by plain `rmdir`, which keeps one that holds a file or a link.
 fn remove_emptied_checkout(
@@ -367,13 +491,10 @@ fn settle_checkout_link(folder: &Path, aside: &Path, restore: bool) -> Result<()
     }
 }
 
-/// Renames `from` to `to` while nothing is at `to`.
+/// Both names are on the same volume. Linking the file refuses an occupied name atomically.
 fn move_unless_taken(from: &Path, to: &Path) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(to) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::fs::rename(from, to),
-        Err(error) => Err(error),
-        Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
-    }
+    std::fs::hard_link(from, to)?;
+    std::fs::remove_file(from)
 }
 
 #[expect(clippy::needless_pass_by_value, reason = "handed to `map_err`")]
@@ -966,7 +1087,7 @@ async fn run_process_at(
     deadline: tokio::time::Instant,
     cancellation: impl Future<Output = ()>,
     transaction: Option<&IndexTransaction>,
-    directory: Option<(&str, DirIdentity, tauminus_app::ports::StoreLock)>,
+    directory: Option<(&str, DirIdentity, StoreLock)>,
 ) -> Result<ExecOutput, ExecError> {
     // Keep the subprocess future off the caller's stack.
     Box::pin(run_child_at(
@@ -985,7 +1106,7 @@ async fn run_child_at(
     deadline: tokio::time::Instant,
     cancellation: impl Future<Output = ()>,
     transaction: Option<&IndexTransaction>,
-    directory: Option<(&str, DirIdentity, tauminus_app::ports::StoreLock)>,
+    directory: Option<(&str, DirIdentity, StoreLock)>,
 ) -> Result<ExecOutput, ExecError> {
     tokio::pin!(cancellation);
     let setup = directory.is_some();
@@ -2009,7 +2130,7 @@ mod tests {
                         Box::pin(async move {
                             signal.notify_one();
                             wait.notified().await;
-                            Ok(Box::new(()) as tauminus_app::ports::StoreLock)
+                            Ok(Box::new(()) as StoreLock)
                         })
                     }),
                 )
@@ -2045,9 +2166,7 @@ mod tests {
             let identity = lease.dir_identity(&path).await.unwrap().unwrap();
             let marker = dir.path().join("released");
             let guard: tauminus_app::ports::LocalSetupDispatch = Box::new(move || {
-                Box::pin(
-                    async move { Ok(Box::new(Released(marker)) as tauminus_app::ports::StoreLock) },
-                )
+                Box::pin(async move { Ok(Box::new(Released(marker)) as StoreLock) })
             });
             let command = "while test ! -f released; do sleep 0.01; done; sleep 30 </dev/null >/dev/null 2>&1 & echo $! > child.pid; exit \"$1\"";
             let output = lease

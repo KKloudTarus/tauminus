@@ -10,6 +10,10 @@ and this project adheres to
 
 ### Added
 
+- The Task worktrees dialog shows paths and commits for checkouts and branches
+  left after an interrupted agent cleanup
+  ([#1187](https://github.com/KKloudTarus/tauminus/issues/1187)).
+
 - Terminals and agents go on when Tauminus quits, crashes or updates, on macOS
   and Linux ([ADR 0053](docs/adr/0053-session-holders.md)). They come back in
   their tabs with their screen, colours and scrollback, and with what was

@@ -224,6 +224,31 @@ impl BoundHostExec for WatchedBound {
         self.inner.has_folder_links(folder)
     }
 
+    fn check_locked_index(
+        &self,
+        request: ExecRequest,
+        lock: String,
+    ) -> BoxFuture<'_, Result<(ExecOutput, StoreLock), ExecError>> {
+        (self.hook)(&ExecRequest::new(vec![LOCKED.into(), lock.clone()]));
+        (self.hook)(&request);
+        Box::pin(async move {
+            let checked = self.inner.check_locked_index(request, lock).await?;
+            (self.hook)(&ExecRequest::new(vec!["index-checked".into()]));
+            tokio::task::yield_now().await;
+            Ok(checked)
+        })
+    }
+
+    fn redirect_emptied_checkout(
+        &self,
+        admin: String,
+        old: String,
+        new: String,
+        pins: Vec<PathPin>,
+    ) -> BoxFuture<'_, Result<(DirIdentity, StoreLock), ExecError>> {
+        self.inner.redirect_emptied_checkout(admin, old, new, pins)
+    }
+
     fn remove_emptied_checkout<'a>(
         &'a self,
         folder: &'a str,
@@ -352,6 +377,14 @@ fn has(request: &ExecRequest, word: &str) -> bool {
 fn deletes(request: &ExecRequest) -> bool {
     let words = |words: &[&str]| words.iter().all(|word| has(request, word));
     words(&["update-ref", "-d"]) || words(&["branch", "-m"])
+}
+
+fn deleting_private(request: &ExecRequest) -> Option<&str> {
+    let input = std::str::from_utf8(request.stdin.as_deref()?).ok()?;
+    let line = input
+        .lines()
+        .find_map(|s| s.strip_prefix("delete refs/heads/"))?;
+    Some(line.split_once(' ')?.0)
 }
 
 struct Fixture {
@@ -1198,6 +1231,17 @@ async fn a_new_task_of_the_same_name_inherits_no_branch_config() {
 
     let end = f.projects.finish_agent_worktree(&first).await;
     assert!(matches!(end, AgentWorktreeEnd::Removed), "{end:?}");
+    let private = git_status(
+        &f.repo,
+        &[
+            "config",
+            "--name-only",
+            "--get-regexp",
+            "^branch\\.tauminus-removing/",
+        ],
+    );
+    assert_eq!(private.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&private.stdout), "");
     let second = f
         .projects
         .create_agent_worktree(&f.folder, Some("cart"), "1a2b3c4d")
@@ -1275,10 +1319,11 @@ async fn b1228_a_private_branch_checked_out_before_its_deletion_gets_its_name_ba
             Arc::clone(&other_dir),
         );
         move |request: &ExecRequest| {
-            if has(request, "branch") && has(request, "-D") && armed.swap(false, Ordering::SeqCst) {
+            if let Some(private) = deleting_private(request)
+                && armed.swap(false, Ordering::SeqCst)
+            {
                 let repo = repo.lock().unwrap().clone();
                 let other = other_dir.lock().unwrap().clone();
-                let private = request.argv.last().unwrap();
                 git_sync(
                     &repo,
                     &["worktree", "add", "-q", other.to_str().unwrap(), private],
@@ -1312,6 +1357,366 @@ async fn b1228_a_private_branch_checked_out_before_its_deletion_gets_its_name_ba
         git(&other, &["symbolic-ref", "HEAD"]).await,
         "refs/heads/task/held"
     );
+}
+
+#[tokio::test]
+async fn bisect_without_checkout_keeps_the_operation_and_branch() {
+    let f = fixture_with_history(|_| {}).await;
+    for message in ["fourth", "fifth"] {
+        git(&f.repo, &["commit", "-qm", message, "--allow-empty"]).await;
+    }
+    let made = f
+        .projects
+        .create_agent_worktree(&f.folder, Some("bisect"), "1a2b3c4d")
+        .await
+        .unwrap();
+    let path = Path::new(made.tree.path.as_str());
+    let admin = PathBuf::from(git(path, &["rev-parse", "--absolute-git-dir"]).await);
+    git(
+        path,
+        &["bisect", "start", "--no-checkout", "HEAD", "HEAD~4"],
+    )
+    .await;
+    for mark_good in [false, true] {
+        if mark_good {
+            git(path, &["bisect", "good"]).await;
+        }
+        let log = std::fs::read(admin.join("BISECT_LOG")).unwrap();
+        let end = f.projects.finish_agent_worktree(&made).await;
+        assert!(matches!(end, AgentWorktreeEnd::Kept { .. }), "{end:?}");
+        assert_eq!(std::fs::read(admin.join("BISECT_LOG")).unwrap(), log);
+        assert_eq!(git(&f.repo, &["rev-parse", "task/bisect"]).await, made.base);
+        assert!(path.join("file.txt").is_file());
+    }
+    git(path, &["bisect", "reset"]).await;
+}
+
+#[tokio::test]
+async fn kept_checkout_follows_its_registration_after_move_or_rename() {
+    let f = fixture(|_| {}).await;
+    let made = f
+        .projects
+        .create_agent_worktree(&f.folder, Some("cart"), "1a2b3c4d")
+        .await
+        .unwrap();
+    let old = Path::new(made.tree.path.as_str());
+    let new = f.scratch.join("relocated");
+    git(old, &["branch", "-m", "task/newname"]).await;
+    for expected in [old, new.as_path()] {
+        if expected == new {
+            git(
+                &f.repo,
+                &[
+                    "worktree",
+                    "move",
+                    made.tree.path.as_str(),
+                    new.to_str().unwrap(),
+                ],
+            )
+            .await;
+        }
+        let end = f.projects.finish_agent_worktree(&made).await;
+        let AgentWorktreeEnd::Kept { path, branch, .. } = end else {
+            panic!("{end:?}");
+        };
+        assert_eq!(Path::new(path.as_str()), expected);
+        assert_eq!(branch, "task/newname");
+        assert_eq!(git(expected, &["rev-parse", "HEAD"]).await, made.base);
+    }
+}
+
+#[tokio::test]
+async fn finish_and_rollback_keep_a_checkout_carried_by_the_private_rename() {
+    for rollback in [false, true] {
+        for lock_name in [false, true] {
+            let f = fixture(move |request| {
+                if rollback && has(request, "worktree") && has(request, "add") {
+                    std::fs::create_dir(folder_of(request).with_file_name("repo-task-cart"))
+                        .unwrap();
+                }
+                if deletes(request)
+                    && has(request, "task/cart")
+                    && request
+                        .argv
+                        .last()
+                        .unwrap()
+                        .starts_with("tauminus-removing/")
+                {
+                    git_sync(
+                        folder_of(request).parent().unwrap(),
+                        &["switch", "-q", "task/cart"],
+                    );
+                }
+                if lock_name
+                    && has(request, "rev-parse")
+                    && request
+                        .argv
+                        .iter()
+                        .any(|s| s.starts_with("refs/heads/tauminus-removing/"))
+                {
+                    let refs = folder_of(request).join("refs/heads/task");
+                    std::fs::create_dir_all(&refs).unwrap();
+                    std::fs::write(refs.join("cart.lock"), "").unwrap();
+                }
+            })
+            .await;
+            let base = git(&f.repo, &["rev-parse", "HEAD"]).await;
+            let made = f
+                .projects
+                .create_agent_worktree(&f.folder, Some("cart"), "1a2b3c4d")
+                .await;
+            let (name, message) = if rollback {
+                let error = made.unwrap_err();
+                let TaskWorktreeError::Interrupted { branch, .. } = &error else {
+                    panic!("{error}");
+                };
+                (branch.clone(), error.to_string())
+            } else {
+                let end = f.projects.finish_agent_worktree(&made.unwrap()).await;
+                let AgentWorktreeEnd::BranchLeft { branch, error } = end else {
+                    panic!("{end:?}");
+                };
+                (branch, error.to_string())
+            };
+            if lock_name {
+                std::fs::remove_file(f.repo.join(".git/refs/heads/task/cart.lock")).unwrap();
+                assert!(name.starts_with("tauminus-removing/cart-"), "{name}");
+            } else {
+                assert_eq!(name, "task/cart");
+            }
+            assert_eq!(
+                git(&f.repo, &["symbolic-ref", "--short", "HEAD"]).await,
+                name
+            );
+            assert_eq!(git(&f.repo, &["rev-parse", "HEAD"]).await, base);
+            let path = f.repo.to_str().unwrap().replace('\\', "/");
+            for part in [name.as_str(), &base, "checked out in", &path] {
+                assert!(message.contains(part), "{message}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn finish_and_rollback_keep_a_commit_made_after_the_private_tip_read() {
+    for rollback in [false, true] {
+        let read = AtomicBool::new(false);
+        let f = fixture(move |request| {
+            if rollback && has(request, "worktree") && has(request, "add") {
+                std::fs::create_dir(folder_of(request).with_file_name("repo-task-cart")).unwrap();
+            }
+            if deletes(request)
+                && request
+                    .argv
+                    .last()
+                    .unwrap()
+                    .starts_with("tauminus-removing/")
+            {
+                git_sync(
+                    folder_of(request).parent().unwrap(),
+                    &["switch", "-q", "task/cart"],
+                );
+            }
+            if has(request, "rev-parse")
+                && request
+                    .argv
+                    .iter()
+                    .any(|s| s.starts_with("refs/heads/tauminus-removing/"))
+            {
+                read.store(true, Ordering::SeqCst);
+            } else if read.swap(false, Ordering::SeqCst) {
+                let common = folder_of(request);
+                let repo = common.parent().unwrap();
+                git_sync(repo, &["commit", "--allow-empty", "-qm", "late"]);
+                git_sync(repo, &["switch", "-q", "main"]);
+            }
+        })
+        .await;
+        let made = f
+            .projects
+            .create_agent_worktree(&f.folder, Some("cart"), "1a2b3c4d")
+            .await;
+        if rollback {
+            let error = made.unwrap_err();
+            assert!(
+                matches!(&error, TaskWorktreeError::Interrupted { branch, .. }
+                if branch == "task/cart"),
+                "{error}"
+            );
+        } else {
+            let end = f.projects.finish_agent_worktree(&made.unwrap()).await;
+            assert!(
+                matches!(&end, AgentWorktreeEnd::BranchLeft { branch, .. }
+                if branch == "task/cart"),
+                "{end:?}"
+            );
+        }
+        assert_eq!(
+            git(&f.repo, &["log", "-1", "--format=%s", "task/cart"]).await,
+            "late"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_private_ref_moved_at_deletion_survives_finish_and_rollback() {
+    for rollback in [false, true] {
+        let changed = Arc::new(AtomicBool::new(false));
+        let hook = {
+            let changed = Arc::clone(&changed);
+            move |request: &ExecRequest| {
+                if rollback && has(request, "worktree") && has(request, "add") {
+                    let occupied = folder_of(request).with_file_name("repo-task-tip");
+                    std::fs::create_dir(occupied).unwrap();
+                }
+                if let Some(private) = deleting_private(request) {
+                    git_sync(&folder_of(request), &["branch", "-f", private, "HEAD~1"]);
+                    changed.store(true, Ordering::SeqCst);
+                }
+            }
+        };
+        let f = fixture_with_history(hook).await;
+        let made = f
+            .projects
+            .create_agent_worktree(&f.folder, Some("tip"), "1a2b3c4d")
+            .await;
+        if rollback {
+            assert!(matches!(made, Err(TaskWorktreeError::Interrupted { .. })));
+        } else {
+            let end = f.projects.finish_agent_worktree(&made.unwrap()).await;
+            assert!(
+                matches!(end, AgentWorktreeEnd::BranchLeft { .. }),
+                "{end:?}"
+            );
+        }
+        assert!(changed.load(Ordering::SeqCst));
+        assert_eq!(
+            git(&f.repo, &["rev-parse", "--verify", "refs/heads/task/tip"]).await,
+            git(&f.repo, &["rev-parse", "HEAD~1"]).await
+        );
+    }
+}
+
+#[tokio::test]
+async fn git_cannot_remove_a_recreated_sibling_when_it_drops_the_record() {
+    let emptied = Mutex::new(PathBuf::new());
+    let f = fixture(move |request| {
+        if has(request, EMPTIED) {
+            *emptied.lock().unwrap() = PathBuf::from(&request.argv[1]);
+        }
+        if has(request, "worktree") && has(request, "remove") {
+            let old = emptied.lock().unwrap().clone();
+            assert_eq!(
+                old,
+                folder_of(request).with_file_name(".repo-task-late-removing")
+            );
+            assert_ne!(Path::new(request.argv.last().unwrap()), old);
+            std::fs::create_dir(&old).unwrap();
+            std::fs::write(old.join(".env"), b"late").unwrap();
+        }
+    })
+    .await;
+    let made = f
+        .projects
+        .create_agent_worktree(&f.folder, Some("late"), "1a2b3c4d")
+        .await
+        .unwrap();
+    let end = f.projects.finish_agent_worktree(&made).await;
+    assert!(matches!(end, AgentWorktreeEnd::Removed), "{end:?}");
+    let old = f.scratch.join(".repo-task-late-removing");
+    assert_eq!(std::fs::read(old.join(".env")).unwrap(), b"late");
+    assert!(!registered(&f.repo, &old).await);
+}
+
+#[tokio::test]
+async fn cancelling_cleanup_lists_the_artifact_and_releases_our_index_lock() {
+    for after_rename in [false, true] {
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let signal = Arc::clone(&reached);
+        let f = fixture(move |request| {
+            let renamed = has(request, "rev-parse")
+                && request
+                    .argv
+                    .iter()
+                    .any(|arg| arg.starts_with("refs/heads/tauminus-removing/"));
+            if (after_rename && renamed) || (!after_rename && has(request, "index-checked")) {
+                signal.notify_one();
+            }
+        })
+        .await;
+        let made = f
+            .projects
+            .create_agent_worktree(&f.folder, Some("cart"), "1a2b3c4d")
+            .await
+            .unwrap();
+        tokio::select! {
+            biased;
+            () = reached.notified() => {},
+            result = f.projects.finish_agent_worktree(&made) => panic!("{result:?}"),
+        }
+        let rows = f.projects.task_worktrees(&f.project).await.unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let row = &rows[0];
+        assert!(row.identity.is_none());
+        let note = row.recovery.as_deref().unwrap();
+        assert!(
+            note.contains("task/cart") && note.contains(&made.base),
+            "{note}"
+        );
+        if after_rename {
+            assert!(row.branch.starts_with("tauminus-removing/cart-"));
+            assert!(note.contains(&row.branch));
+        } else {
+            let checkout = Path::new(row.path.as_str());
+            assert_eq!(checkout, f.scratch.join(".repo-task-cart-removing"));
+            git(checkout, &["add", "--all"]).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn interrupted_checkout_and_private_branch_are_listed_without_actions() {
+    let f = fixture(|_| {}).await;
+    let made = f
+        .projects
+        .create_agent_worktree(&f.folder, Some("aside"), "1a2b3c4d")
+        .await
+        .unwrap();
+    let old = f.scratch.join(".repo-task-aside-removing");
+    let from = made.tree.path.as_str();
+    git(&f.repo, &["worktree", "move", from, old.to_str().unwrap()]).await;
+    let private = "tauminus-removing/other-0123456789abcdef";
+    git(&f.repo, &["branch", private]).await;
+
+    let rows = f.projects.task_worktrees(&f.project).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert!(row.identity.is_none());
+        let note = row.recovery.unwrap();
+        assert!(
+            note.contains("Interrupted removal") && note.contains(&made.base),
+            "{note}"
+        );
+        if row.branch == private {
+            assert!(note.contains("task/other"), "{note}");
+        } else {
+            assert_eq!(row.branch, "task/aside");
+            assert_eq!(Path::new(row.path.as_str()), old);
+            assert!(note.contains(from), "{note}");
+        }
+    }
+    git(&old, &["switch", "--detach"]).await;
+    let rows = f.projects.task_worktrees(&f.project).await.unwrap();
+    let checkout = rows
+        .iter()
+        .find(|r| Path::new(r.path.as_str()) == old)
+        .unwrap();
+    let note = checkout.recovery.as_deref().unwrap();
+    assert!(
+        note.contains("could not confirm") && note.contains("task/aside"),
+        "{note}"
+    );
+    assert!(note.contains(&made.base));
 }
 
 #[tokio::test]

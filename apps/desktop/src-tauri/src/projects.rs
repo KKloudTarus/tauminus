@@ -651,12 +651,15 @@ pub(crate) struct TaskWorktreeView {
     path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     identity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery: Option<String>,
 }
 
 impl From<tauminus_app::TaskWorktree> for TaskWorktreeView {
     fn from(tree: tauminus_app::TaskWorktree) -> Self {
         Self {
             identity: tree.identity,
+            recovery: tree.recovery,
             branch: tree.branch,
             path: tree.path.as_str().to_owned(),
         }

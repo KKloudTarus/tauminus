@@ -1491,6 +1491,24 @@ describe("HostsPanel", () => {
     expect(run).toHaveBeenCalledWith(added.id, added.path, "docs", ["reviewed-project", commands]);
   });
 
+  it("shows an interrupted removal without checkout actions", async () => {
+    const path = "/home/me/.notes-task-docs-removing";
+    const recovery = "Interrupted removal of task/docs. Commit abc123. Recovery path";
+    const { app } = await setup({
+      taskWorktrees: async () => [{ branch: "task/docs", path, recovery }],
+    });
+    const { added } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
+    await render(<TaskWorktreesDialog shell={app} project={added} onClose={() => {}} />);
+    await expect.element(page.getByText(recovery, { exact: true })).toBeVisible();
+    await expect.element(page.getByText(path)).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Remove task/docs" }))
+      .not.toBeInTheDocument();
+    await expect
+      .element(page.getByRole("button", { name: "Choose agent for task/docs" }))
+      .not.toBeInTheDocument();
+  });
+
   it("keeps a CLI-created checkout visible when an older project list arrives last (#851)", async () => {
     const old = deferred();
     const list = vi

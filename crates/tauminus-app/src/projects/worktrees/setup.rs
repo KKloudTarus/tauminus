@@ -206,7 +206,7 @@ impl Projects {
         if !super::task_name(name) {
             return Err(TaskWorktreeError::Name);
         }
-        let declaration = self.remote_declaration(id, expected_path, host).await?;
+        let mut declaration = self.remote_declaration(id, expected_path, host).await?;
         let setup = &declaration.setup;
         if setup.identity != origin {
             return Err(TaskWorktreeError::ProjectChanged);
@@ -218,10 +218,26 @@ impl Projects {
         }
         let bound = declaration.bound.as_ref();
         let root = &declaration.root;
-        let tree = self
+        let (tree, tracking_changed) = self
             .add_task_checkout(id, host, root, (name, "HEAD"), &setup.pins, bound)
             .await?;
         let result = if approved.is_some() {
+            if tracking_changed {
+                // Setting the upstream rewrites Git's config. Pin it again and verify the
+                // approved commands against that exact version before running any of them.
+                let pins = &mut declaration.setup.pins;
+                for pin in &mut *pins {
+                    if let PathPin::RemoteGitConfig { path, .. } = pin {
+                        *pin = bound
+                            .git_config_pin(path)
+                            .await
+                            .map_err(TaskWorktreeError::Execution)?;
+                    }
+                }
+                if Self::setup_at(bound, root, pins).await? != declaration.setup.commands {
+                    return Ok((tree, Err(TaskWorktreeError::SetupChanged.to_string())));
+                }
+            }
             self.setup_remote_checkout(id, host, &declaration, &tree)
                 .await
         } else {

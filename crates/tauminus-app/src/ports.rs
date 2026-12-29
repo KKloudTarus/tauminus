@@ -4148,6 +4148,36 @@ pub trait BoundHostExec: Send + Sync + 'static {
         Box::pin(async { Ok(false) })
     }
 
+    /// Take the checkout's index lock before checking for staged changes. The host holds
+    /// it through child exit on cancellation, or returns it to the caller on completion.
+    fn check_locked_index(
+        &self,
+        _request: ExecRequest,
+        _lock: String,
+    ) -> BoxFuture<'_, Result<(ExecOutput, StoreLock), ExecError>> {
+        Box::pin(async {
+            Err(ExecError::Unresolved(
+                "Cannot lock this checkout's index.".into(),
+            ))
+        })
+    }
+
+    /// Atomically redirect the registration from `old` into a fresh private parent of `new`.
+    /// Return the parent's identity and a guard that removes it only if empty.
+    fn redirect_emptied_checkout(
+        &self,
+        _admin: String,
+        _old: String,
+        _new: String,
+        _pins: Vec<PathPin>,
+    ) -> BoxFuture<'_, Result<(DirIdentity, StoreLock), ExecError>> {
+        Box::pin(async {
+            Err(ExecError::Unresolved(
+                "Private worktree removal unavailable.".into(),
+            ))
+        })
+    }
+
     /// Removes the folder of a checkout that holds no tracked file any more, without deleting
     /// a file: empty folders go, and the link file `.git` waits at `aside`. `false` when the
     /// folder holds anything else: the link is then where it was. `identity` is the folder's.

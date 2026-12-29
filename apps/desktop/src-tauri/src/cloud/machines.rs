@@ -661,7 +661,7 @@ fn registered_checkout(
 ) -> Result<PathBuf, CommandError> {
     tasks
         .iter()
-        .find(|tree| tree.path.as_str() == path)
+        .find(|tree| tree.recovery.is_none() && tree.path.as_str() == path)
         .map(|tree| PathBuf::from(tree.path.as_str()))
         .ok_or_else(|| invalid("The selected checkout is no longer registered for this project."))
 }

@@ -1800,6 +1800,37 @@ impl crate::ports::BoundHostExec for WorktreeGit {
         self.run_cancellable(request, None)
     }
 
+    fn check_locked_index(
+        &self,
+        request: ExecRequest,
+        _: String,
+    ) -> BoxFuture<'_, Result<(ExecOutput, crate::ports::StoreLock), ExecError>> {
+        Box::pin(async move {
+            let output = self.run_cancellable(request, None).await?;
+            Ok((output, Box::new(()) as crate::ports::StoreLock))
+        })
+    }
+
+    fn redirect_emptied_checkout(
+        &self,
+        _: String,
+        _: String,
+        _: String,
+        _: Vec<crate::ports::PathPin>,
+    ) -> BoxFuture<'_, Result<(crate::ports::DirIdentity, crate::ports::StoreLock), ExecError>>
+    {
+        Box::pin(async { Ok((SAME, Box::new(()) as crate::ports::StoreLock)) })
+    }
+
+    fn run_git_branch_merge(
+        &self,
+        request: ExecRequest,
+        _: String,
+        _: String,
+    ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+        self.run_cancellable(request, None)
+    }
+
     fn remove_emptied_checkout<'a>(
         &'a self,
         _: &'a str,

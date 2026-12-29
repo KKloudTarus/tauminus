@@ -169,7 +169,9 @@ function TaskWorktreesForm({
       if (!stillSelected(plan.id, plan.path)) return;
       const previous = pendingRead.current;
       const includeCreated = (rows: TaskWorktreeView[]) =>
-        rows.some((entry) => entry.path === added.path) ? rows : [...rows, added];
+        rows.some((entry) => !entry.recovery && entry.path === added.path)
+          ? rows
+          : [...rows, added];
       publish(includeCreated(latestEntries.current));
       // Keep recovery on the shared read so the tree can finish it after
       // close. A newer observation supersedes both the read and its fallback.
@@ -392,12 +394,13 @@ function TaskWorktreesForm({
       </Dialog>
     );
   }
-  if (comparing && entries) {
+  const checkouts = entries?.filter((entry) => !entry.recovery);
+  if (comparing && checkouts) {
     return (
       <CompareTaskWorktrees
         project={project}
         shell={shell}
-        entries={entries}
+        entries={checkouts}
         onClose={() => setComparing(false)}
       />
     );
@@ -497,7 +500,7 @@ function TaskWorktreesForm({
       )}
       {setupError && <p role="alert">{setupError}</p>}
       {!entries && !error && !setupError && <output>Reading worktrees...</output>}
-      {entries && entries.filter((entry) => entry.identity).length >= 2 && (
+      {checkouts && checkouts.filter((entry) => entry.identity).length >= 2 && (
         <Button disabled={pending} onClick={() => setComparing(true)}>
           Compare worktrees
         </Button>
@@ -507,9 +510,16 @@ function TaskWorktreesForm({
           Detached recovery worktree at <code className="break-all">{recoveryPath}</code>.
         </output>
       )}
-      {entries && entries.length > 0 && (
+      {entries?.map((entry) =>
+        entry.recovery ? (
+          <p className="break-all" key={entry.recovery}>
+            <span>{entry.recovery}</span> <code>{entry.path}</code>
+          </p>
+        ) : null,
+      )}
+      {checkouts && checkouts.length > 0 && (
         <ul>
-          {entries.map((entry) => (
+          {checkouts.map((entry) => (
             <li key={entry.path}>
               <strong>{entry.branch}</strong> <span className="break-all">{entry.path}</span>
               {entry.identity && (

@@ -33,6 +33,7 @@ fn interrupted(tree: &TaskWorktree, source: ExecError) -> TaskWorktreeError {
     TaskWorktreeError::Interrupted {
         branch: tree.branch.clone(),
         path: tree.path.to_string(),
+        detail: format!("Inspect branch {}.", tree.branch),
         source,
     }
 }
@@ -115,6 +116,18 @@ pub(super) async fn register(
     {
         return Err(TaskWorktreeError::BranchExists);
     }
+    if start != "HEAD" {
+        let pattern = format!(r"^branch\.{}\.", tree.branch);
+        let args = ["config", "--name-only", "--get-regexp", &pattern];
+        let settings = optional_read(bound, root, &args, origin)
+            .await
+            .ok_or(TaskWorktreeError::Check)?;
+        if !settings.is_empty() {
+            return Err(TaskWorktreeError::StaleBranchConfig {
+                branch: tree.branch.clone(),
+            });
+        }
+    }
     // A failed checkout's ref is taken back here: what refused the checkout may be a pin of
     // `origin`, or `root` leading to another repository by then.
     let common = super::git_directory(bound, root, "--git-common-dir", origin)
@@ -155,11 +168,95 @@ pub(super) async fn register(
     // checkout deletes it, so one that a worktree switched to stays.
     match super::delete_task_branch(bound, &common, &tree.branch, &commit, &[store]).await {
         Ok(()) => Err(failure),
-        Err(left) => Err(interrupted(
-            tree,
-            ExecError::Unresolved(format!("The task ref stays as {}. {}", left.0, left.1)),
-        )),
+        Err(left) => {
+            let (name, error) = *left;
+            let Some(name) = name else {
+                return Err(error);
+            };
+            let detail = error.to_string();
+            Err(TaskWorktreeError::Interrupted {
+                branch: name,
+                path: tree.path.to_string(),
+                source: ExecError::Unresolved(detail.clone()),
+                detail,
+            })
+        }
     }
+}
+
+/// Creating the ref separately bypasses the tracking setup Git normally does for a branch
+/// made from HEAD. An explicit commit has no upstream.
+pub(super) async fn tracking(
+    bound: &dyn BoundHostExec,
+    root: &HostPath,
+    tree: &TaskWorktree,
+    start: &str,
+    pins: &[PathPin],
+) -> Result<bool, TaskWorktreeError> {
+    let failed = || {
+        interrupted(
+            tree,
+            ExecError::Unresolved("Git could not configure task branch tracking.".into()),
+        )
+    };
+    if start != "HEAD" {
+        return Ok(false);
+    }
+    let args = ["config", "--get", "branch.autoSetupMerge"];
+    let mode = optional_read(bound, root, &args, pins)
+        .await
+        .ok_or_else(failed)?;
+    if !mode.eq_ignore_ascii_case("always") && !mode.eq_ignore_ascii_case("inherit") {
+        return Ok(false);
+    }
+    let mut source = optional_read(bound, root, &["symbolic-ref", "-q", "HEAD"], pins)
+        .await
+        .ok_or_else(failed)?;
+    if !source.starts_with("refs/heads/") {
+        return Ok(false);
+    }
+    if mode.eq_ignore_ascii_case("inherit") {
+        let args = ["for-each-ref", "--format=%(upstream)", &source];
+        source = optional_read(bound, root, &args, pins)
+            .await
+            .ok_or_else(failed)?;
+        if source.is_empty() {
+            return Ok(false);
+        }
+    }
+    let upstream = format!("--set-upstream-to={source}");
+    let args = ["branch", &upstream, "--", &tree.branch];
+    if !super::checkout_write(bound, root, &args, pins)
+        .await
+        .is_ok_and(|out| super::complete_read(&out))
+    {
+        return Err(failed());
+    }
+    Ok(true)
+}
+
+pub(super) async fn optional_read(
+    bound: &dyn BoundHostExec,
+    root: &HostPath,
+    args: &[&str],
+    pins: &[PathPin],
+) -> Option<String> {
+    let mut request =
+        crate::project_git::request(root, args, 16_384, Duration::from_secs(15)).with_stderr(256);
+    request.pins = pins.to_vec();
+    let output = bound.run(request).await.ok()?;
+    if super::missing_setting(&output) {
+        return Some(String::new());
+    }
+    if !super::complete_read(&output) {
+        return None;
+    }
+    Some(
+        std::str::from_utf8(&output.stdout)
+            .ok()?
+            .trim_end()
+            .to_owned(),
+    )
 }
 
 /// Checks that the checkout Git just made is on its branch at `commit`, which the branch can
@@ -208,6 +305,21 @@ mod tests {
     }
 
     impl BoundHostExec for RegistrationReplies {
+        fn run_git_branch_merge(
+            &self,
+            request: ExecRequest,
+            common: String,
+            destination: String,
+        ) -> BoxFuture<'_, Result<ExecOutput, ExecError>> {
+            assert_eq!(common, "/project/.git");
+            assert!(destination.starts_with("tauminus-removing/review-"));
+            let expected =
+                format!("start\ndelete refs/heads/{destination} {COMMIT}\nprepare\ncommit\n");
+            assert_eq!(request.stdin.as_deref(), Some(expected.as_bytes()));
+            assert!(request.atomic_stdin);
+            self.run_cancellable(request, None)
+        }
+
         fn dir_identity<'a>(
             &'a self,
             _: &'a str,
@@ -290,6 +402,7 @@ mod tests {
             branch: "task/review".into(),
             path: HostPath::parse(OsFamily::Posix, "/project-task-review").unwrap(),
             identity: None,
+            recovery: None,
         };
         let result = register(&bound, &root, &tree, "HEAD", &[]).await;
         assert!(bound.replies.into_inner().unwrap().is_empty());
@@ -322,7 +435,9 @@ mod tests {
             ("list", output(Some(0))),
             ("-m", output(Some(0))),
             ("rev-parse", answer(Some(0), &format!("{COMMIT}\n"))),
-            ("-D", output(Some(0))),
+            ("list", output(Some(0))),
+            ("--get-regexp", output(Some(1))),
+            ("--stdin", output(Some(0))),
         ]
     }
 
@@ -415,7 +530,10 @@ mod tests {
         let error = result.unwrap_err();
         assert!(matches!(error, TaskWorktreeError::HostBusy), "{error}");
         assert!(has_words(&calls[6], &["branch", "-m", "task/review"]));
-        assert!(has_words(&calls[8], &["branch", "-D"]));
+        assert!(has_words(
+            &calls[10],
+            &["update-ref", "--no-deref", "--stdin"]
+        ));
     }
 
     #[tokio::test]
@@ -459,11 +577,15 @@ mod tests {
         // name when Git gives that back, else under the name the deletion gave it.
         let cases: [Case; 5] = [
             (taken_back().split_off(1), None),
-            (vec![("-m", output(Some(1)))], Some("task/review")),
+            (
+                vec![("-m", output(Some(1))), ("--quiet", output(Some(0)))],
+                Some("task/review"),
+            ),
             (
                 vec![
                     ("-m", output(Some(0))),
                     ("rev-parse", answer(Some(0), &other_line)),
+                    ("list", output(Some(0))),
                     ("-m", output(Some(0))),
                 ],
                 Some("task/review"),
@@ -472,7 +594,9 @@ mod tests {
                 vec![
                     ("-m", output(Some(0))),
                     ("rev-parse", answer(Some(0), &commit_line)),
-                    ("-D", output(Some(1))),
+                    ("list", output(Some(0))),
+                    ("--get-regexp", output(Some(1))),
+                    ("--stdin", output(Some(1))),
                     ("-m", output(Some(0))),
                 ],
                 Some("task/review"),
@@ -481,7 +605,9 @@ mod tests {
                 vec![
                     ("-m", output(Some(0))),
                     ("rev-parse", answer(Some(0), &commit_line)),
-                    ("-D", output(None)),
+                    ("list", output(Some(0))),
+                    ("--get-regexp", output(Some(1))),
+                    ("--stdin", output(None)),
                     ("-m", output(Some(128))),
                     ("--quiet", answer(Some(0), &commit_line)),
                 ],
