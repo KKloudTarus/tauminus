@@ -976,7 +976,52 @@ describe("opening an Agents row", () => {
       expect(written).toEqual([]);
     });
 
-    it("shows the agent in place of the file open over its own tab", async () => {
+    it.each(["as the agent opens", "with the click"])(
+      "leaves the keyboard to a menu that opens %s",
+      async (when) => {
+        const { app, answer, lifecycle, tabId } = await reload("plainAgent");
+        answer.resolve?.(session());
+        await waitFor(() => expect(app.workspace.activeTab?.id).toBe(tabId));
+        await settle();
+        recordAgent(app);
+        const opener = page.getByRole("button", { name: "More host actions" }).element();
+        if (!(opener instanceof HTMLElement)) throw new Error("not an HTML element");
+        const press = () => {
+          opener.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+          opener.focus();
+          opener.click();
+        };
+        const focusLater = app.focusActivePane.bind(app);
+        const asked = vi.spyOn(app, "focusActivePane").mockImplementation(() => {
+          focusLater();
+          if (when === "as the agent opens") press();
+        });
+        if (when === "with the click") press();
+        lifecycle.openAgentNotice(key);
+        const menu = page.getByRole("menu");
+        await expect.element(menu).toBeVisible();
+        await settle();
+        const items = menu.getByRole("menuitem");
+        await expect.element(items.first()).toHaveFocus();
+        await userEvent.keyboard("{ArrowDown}");
+        await expect.element(items.nth(1)).toHaveFocus();
+        await userEvent.keyboard("{ArrowUp}{Enter}");
+        await expect.element(page.getByRole("searchbox", { name: "Search hosts" })).toHaveFocus();
+        expect(lifecycle.doneClicks).toEqual([1, 2]);
+        expect(asked.mock.calls.length > 0).toBe(when === "as the agent opens");
+        await settle();
+        expect(written).toEqual([]);
+      },
+    );
+
+    it.each([
+      "a notification",
+      "a click on its row",
+      "Enter on its row",
+      "Open in its menu",
+      "its row under Hosts",
+      "Needs input",
+    ])("shows the agent in place of the file open over its own tab from %s", async (from) => {
       const { workspace, sessions, answer } = await kept("plainAgent");
       answer.resolve?.(session());
       const { app, lifecycle } = await setup({ workspace, sessions });
@@ -1009,8 +1054,40 @@ describe("opening an Agents row", () => {
       app.tabs.setFileBehind("home", false);
       const text = page.getByRole("textbox", { name: /notes\.txt/ });
       await expect.element(text).toHaveFocus();
-      lifecycle.openAgentNotice(key);
-      await waitFor(() => expect(lifecycle.doneClicks).toEqual([1, 2]));
+      const row = region()
+        .getByRole("button", { name: /Claude Code,/ })
+        .first();
+      if (from === "a notification") lifecycle.openAgentNotice(key);
+      else if (from === "a click on its row") await row.click();
+      else if (from === "Enter on its row") {
+        const element = row.element();
+        if (!(element instanceof HTMLElement)) throw new Error("not an HTML element");
+        element.focus();
+        await userEvent.keyboard("{Enter}");
+      } else if (from === "Open in its menu") {
+        await region()
+          .getByRole("button", { name: /actions/i })
+          .first()
+          .click();
+        await page.getByRole("menuitem", { name: "Open", exact: true }).click();
+      } else if (from === "Needs input") {
+        fakeAgents.report(key, { activity: "needsInput", inputKind: "question", changedMs: 100 });
+        await page.getByRole("button", { name: /^1 needs? input$/ }).click();
+        await page
+          .getByRole("dialog", { name: "Needs input", exact: true })
+          .getByRole("button", { name: /Claude Code/ })
+          .first()
+          .click();
+      } else {
+        app.tree.setOpen(hostKey(null), true);
+        app.tree.setOpen(projectKey("home"), true);
+        const item = await vi.waitFor(() => {
+          const found = document.querySelector(`[role="treeitem"][data-key="t:${tab}"]`);
+          if (!found) throw new Error("the row is not there yet");
+          return found;
+        });
+        await userEvent.click(item);
+      }
       await waitFor(() =>
         expect(app.activeController()?.terminal.element?.contains(document.activeElement)).toBe(
           true,

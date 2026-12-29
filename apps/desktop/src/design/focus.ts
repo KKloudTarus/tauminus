@@ -37,16 +37,18 @@ export const EDITABLE = 'input,textarea,select,[contenteditable]:not([contentedi
 
 /**
  * Follows whether a key or a press moves the keyboard to a field other than a
- * terminal from now on. The returned call ends that and gives the answer.
+ * terminal, or into a dialog or a menu, from now on. The returned call ends
+ * that and gives the answer.
  */
-export function watchFieldFocus(): () => boolean {
+export function watchFocusMoved(): () => boolean {
   if (typeof window === "undefined") return () => false;
+  const holds = `${EDITABLE},dialog,[${LAYER_ATTR}]`;
   let acted = false;
-  let inField = false;
+  let moved = false;
   const input = () => (acted = true);
   const focused = ({ target }: FocusEvent) => {
     if (acted && target instanceof Element)
-      inField = target.closest(EDITABLE) !== null && target.closest(".xterm") === null;
+      moved = target.closest(holds) !== null && target.closest(".xterm") === null;
   };
   const events = ["keydown", "pointerdown", "click"] as const;
   for (const event of events) window.addEventListener(event, input, true);
@@ -54,7 +56,7 @@ export function watchFieldFocus(): () => boolean {
   return () => {
     for (const event of events) window.removeEventListener(event, input, true);
     window.removeEventListener("focusin", focused, true);
-    return inField;
+    return moved;
   };
 }
 
@@ -70,6 +72,14 @@ export const ENTER_GUARD_MS = 300;
 /** True while a dialog, sheet, menu or listbox is open. Global shortcuts check it. */
 export function layerOpen(): boolean {
   return document.querySelector(`[${LAYER_ATTR}]`) !== null;
+}
+
+/** The box of an open menu or list of choices. */
+export const MENU = `[${LAYER_ATTR}]:is([role="menu"],[role="listbox"])`;
+
+/** Whether a menu or a list of choices is open and has the keyboard. */
+export function menuOpen(): boolean {
+  return document.querySelector(MENU) !== null;
 }
 
 /** An input method is composing: Escape and Enter belong to it, not to the layer. */

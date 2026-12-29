@@ -5,6 +5,7 @@ import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } fr
 import { createPortal, flushSync } from "react-dom";
 
 import type { Workbench } from "@/app/workbench.ts";
+import { menuOpen } from "@/design/focus.ts";
 import { AgentMark, AsksInput } from "@/design/icons.tsx";
 import { AgentIcon } from "@/design/BrandMark.tsx";
 import { connectionDetail, connectionOf, isLostConnection } from "@/features/hosts/host-status.ts";
@@ -17,7 +18,7 @@ import type { Tab } from "@/features/workspace/workspace.ts";
 import { useTabActivity, TAB_ACTIVITY_LABEL } from "@/features/workspace/tab-activity.ts";
 import { reportedInputLabel } from "./agents-store.ts";
 import { agentSessionName, labelsOf, useOpenRow } from "./AgentsRegion.tsx";
-import { menuOpen, subscribeMenus } from "./newer-input.ts";
+import { subscribeMenus } from "./newer-input.ts";
 import {
   cliName,
   inputRows,
@@ -71,7 +72,8 @@ export function NeedsInputButton({
   useEffect(() => {
     if (!target || !loaded) return;
     if (row) {
-      if (!attaching && !inMenu)
+      // A menu that opened just now is not in `inMenu` yet.
+      if (!attaching && !inMenu && !menuOpen())
         openNotice(row, () => shell.agentActivity.takeNotificationTarget(target));
     } else if (shell.agentActivity.takeNotificationTarget(target))
       shell.toast("This agent session has ended");

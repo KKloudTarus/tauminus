@@ -1908,6 +1908,21 @@ describe("New tab launcher", () => {
 });
 
 describe("file tabs", () => {
+  it("step back for a terminal picked by name, not for a project or a preview", async () => {
+    const { app, home } = await setup();
+    const [terminal] = open(app, home, 1);
+    const behind = () => app.getState().filesBehind.has(home.id);
+    app.tabs.setFileBehind(home.id, false);
+    app.tabs.selectProject(home);
+    expect(app.workspace.activeTab?.id).toBe(terminal);
+    expect(behind()).toBe(false);
+    app.tabs.openPreview(home);
+    expect(app.workspace.activeTab?.kind).toBe("preview");
+    expect(behind()).toBe(false);
+    app.tabs.showTab(terminal!);
+    expect(behind()).toBe(true);
+  });
+
   it("follow the terminal tabs, select in their place, and close their files", async () => {
     const { app, home } = await setup();
     const [first, second] = open(app, home, 2);

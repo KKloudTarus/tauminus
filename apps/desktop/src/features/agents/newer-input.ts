@@ -5,19 +5,13 @@
 // newer choice drops the click, and an open menu keeps the keyboard.
 
 import type { Workbench } from "@/app/workbench.ts";
-import { EDITABLE, LAYER_ATTR, PRESS_FOCUS_ATTR } from "@/design/focus.ts";
+import { EDITABLE, MENU, PRESS_FOCUS_ATTR } from "@/design/focus.ts";
 
-const MENU = `[${LAYER_ATTR}]:is([role="menu"],[role="listbox"])`;
 /** What a press chooses: a tab, the terminal it puts the keyboard in, or a key of the phone's. */
 const CHOICE = `[role="tab"],[${PRESS_FOCUS_ATTR}],.tm-phone-keys`;
 const MODIFIERS = new Set(["Alt", "AltGraph", "CapsLock", "Control", "Meta", "Shift"]);
 
-/** Whether a menu or a list of choices is open and has the keyboard. */
-export function menuOpen(): boolean {
-  return document.querySelector(MENU) !== null;
-}
-
-/** Tells `listener` when {@link menuOpen} may have changed. */
+/** Tells `listener` when `menuOpen` may have changed. */
 export function subscribeMenus(listener: () => void): () => void {
   const observer = new MutationObserver(listener);
   observer.observe(document.body, { childList: true, subtree: true });

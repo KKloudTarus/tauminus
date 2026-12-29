@@ -143,13 +143,6 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
     shell.savedWorkspaces.closeStart(false);
     shell.focusActivePane();
   };
-  /** Shows the tab in front, whose project may have a file open over it. */
-  const showTerminal = () => {
-    const shown = workspace.activeTab;
-    const of = shown && shell.tabs.tabPlace(shown).project;
-    if (editor && of) hideFile(of, editor);
-    showWorkspace();
-  };
   const phone = useSyncExternalStore(watchPhoneLayout, phoneLayout);
   const inspectorRequest = useSyncExternalStore(
     shell.inspectorRequests.subscribe,
@@ -290,10 +283,6 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
     setFileOverView(viewKey);
     if (project) shell.tabs.setFileBehind(project.id, false);
   };
-  const hideFile = (projectId: string, store: EditorStore) => {
-    store.cancelTabOpen(projectId);
-    shell.tabs.setFileBehind(projectId, true);
-  };
   /** The shown project's file tabs: the kept ones, then the preview. */
   const fileTabsView = (projectId: string, store: EditorStore): FileTabsView | undefined => {
     const { kept, preview } = keptFiles.get(projectId) ?? { kept: [] };
@@ -316,7 +305,10 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
         openFromTab(path);
         if (path === open) shell.focusActivePane();
       },
-      onHide: () => hideFile(projectId, store),
+      onHide: () => {
+        store.cancelTabOpen(projectId);
+        shell.tabs.setFileBehind(projectId, true);
+      },
       onKeep: (path) => shell.tabs.fileTab(projectId, path, "keep"),
       onClose: (path) => {
         if (path !== open) {
@@ -330,10 +322,11 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
     };
   };
   const projectId = project?.id;
+  // Leaving the project, or its file for a terminal, ends an open that still waits.
   useLayoutEffect(() => {
-    if (projectId && editor && !phone) return () => editor.cancelTabOpen(projectId);
+    if (projectId && editor && !phone && !behind) return () => editor.cancelTabOpen(projectId);
     return undefined;
-  }, [projectId, editor, phone]);
+  }, [projectId, editor, phone, behind]);
   const openPath = fileDoc?.path;
   const keepIt =
     fileDoc !== undefined && (fileDoc.keepTab || fileDoc.dirty || fileDoc.savedAt !== undefined);
@@ -569,7 +562,7 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
             <ShareStatus shell={shell} />
             <WorkStatus shell={shell} />
             <ConnectionCounts client={shell.hostLinks} hosts={sshHosts} />
-            <NeedsInputButton shell={shell} phone={phone} onShowWorkspace={showTerminal} />
+            <NeedsInputButton shell={shell} phone={phone} onShowWorkspace={showWorkspace} />
             {clipboardSkipped && (
               <output>
                 Skipped {clipboardSkipped.count} older clipboard

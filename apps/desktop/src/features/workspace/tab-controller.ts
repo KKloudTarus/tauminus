@@ -140,7 +140,7 @@ export class TabController {
     const last = this.#lastTab.get(placeKey(project.host, project.id));
     const tab = mine.find((t) => t.id === last) ?? mine[0];
     if (tab) {
-      this.showTab(tab.id);
+      this.#show(tab.id);
       return;
     }
     this.#app.savedWorkspaces.noteRecent(project.id);
@@ -152,10 +152,18 @@ export class TabController {
 
   /**
    * Shows a tab the user chose and focuses its pane. A picked project and a
-   * clicked notification that still waits give way, also when the tab was
-   * active already and the workspace sees no change.
+   * clicked notification that still waits give way, and so does a file open
+   * over the terminal, also when the tab was active already and the workspace
+   * sees no change. A preview or a diff covers the file by itself.
    */
   showTab(tabId: string): void {
+    const tab = this.#app.workspace.getSnapshot().tabs.find((entry) => entry.id === tabId);
+    const project = tab && tab.kind !== "preview" && !tab.diff && this.tabPlace(tab).project;
+    if (project) this.setFileBehind(project, true);
+    this.#show(tabId);
+  }
+
+  #show(tabId: string): void {
     this.#app.agentActivity.dropNotification();
     this.#app.workspace.activateTab(tabId);
     if (this.#app.workspace.activeTab?.id !== tabId) return;

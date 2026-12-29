@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { composing, watchFieldFocus } from "@/design/focus.ts";
+import { composing, menuOpen, watchFocusMoved } from "@/design/focus.ts";
 import {
   agentKeyId,
   agentsClient,
@@ -498,10 +498,10 @@ export class Workbench {
 
   focusActivePane(): void {
     // Wait a frame: a split or new tab mounts its view first. A field the
-    // person goes to meanwhile, such as Find, keeps the keyboard.
-    const inField = watchFieldFocus();
+    // person goes to meanwhile, such as Find, or an open menu keeps the keyboard.
+    const moved = watchFocusMoved();
     requestAnimationFrame(() => {
-      if (!inField()) this.focusShownPane();
+      if (!moved() && !menuOpen()) this.focusShownPane();
     });
   }
 
