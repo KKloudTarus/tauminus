@@ -1,0 +1,44 @@
+tabs ['Terminal', 'Claude Code', 'Claude Code (2)', 'Claude Code (3)', 'Terminal (2)', 'Terminal (3)', 'Terminal (4)', 'Terminal (5)', 'Terminal (6)', 'Terminal (7)', 'Claude Code (4)', 'Terminal (8)', 'Claude Code (5)', 'Terminal (9)', 'Terminal (10)', 'Claude Code (6)', 'Terminal (11)', 'Terminal (12)', 'Terminal (13)', 'Claude Code (7)', 'Claude Code (8)', 'Claude Code (9)', 'Claude Code (10)', 'Claude Code (11)', 'Terminal (14)', 'Terminal (15)', 'Claude Code (12)', 'Terminal (16)', 'Terminal (17)', 'Terminal (18)', 'Terminal (19)', 'Terminal (20)', 'Terminal (21)', 'Claude Code (13)', 'Run sleep 13 please | cx-32694', 'dev@2ddf0a426130: ~']
+settings {'notify.input': True, 'notify.completed': True, 'notify.failed': True, 'notify.transfer': True, 'notify.connection': True, 'notify.sound': False, 'notify.os': True, 'notify.quiet': False, 'notify.mute': False}
+window focused True
+idle 13219
+oc tab 36 OpenCode
+0 == r3
+0 AGENTS ~ AGENTS ~ 1 ~ Needs input ~ ( ~ 1 ~ ) ~ Claude Code ~ Home ~ ~ Done ~ ( ~ 1 ~ ) ~ Run sleep 13 please | cx-32694 ~ Codex, found in terminal ~ Activity from OSC 7501. ~ Idle ~ ( ~ 1 ~ ) ~ OpenCode ~ OpenCode, found in terminal ~ Activity from OSC 7501. ~
+648 KEY Enter
+744 AGENTS ~ AGENTS ~ 1 ~ Needs input ~ ( ~ 1 ~ ) ~ Claude Code ~ Home ~ ~ Done ~ ( ~ 1 ~ ) ~ Run sleep 13 please | cx-32694 ~ Codex, found in terminal ~ Activity from OSC 7501. ~ Working ~ ( ~ 1 ~ ) ~ OpenCode ~ OpenCode, found in terminal ~ Activity from OSC 7501. ~
+1049 AGENTS ~ AGENTS ~ 1 ~ Needs input ~ ( ~ 1 ~ ) ~ Claude Code ~ Home ~ ~ Done ~ ( ~ 1 ~ ) ~ Run sleep 13 please | cx-32694 ~ Codex, found in terminal ~ Activity from OSC 7501. ~ Working ~ ( ~ 1 ~ ) ~ OC | Test ~ OpenCode, found in terminal ~ Activity from OSC 7501. ~
+1049 screen shows busy
+1337 screen drops busy
+1831 KEY other tab
+7047 AGENTS ~ AGENTS ~ 1 ~ Needs input ~ ( ~ 1 ~ ) ~ Claude Code ~ Home ~ ~ Done ~ ( ~ 2 ~ ) ~ Run sleep 13 please | cx-32694 ~ Codex, found in terminal ~ Activity from OSC 7501. ~ OC | Test ~ OpenCode, found in terminal ~ Activity from OSC 7501. ~
+Done at 0
+notices (s after Enter) [(8.54, '2', 'Tauminus - Done', 'OpenCode · This computer / Home')]
+notice minus Done (s) [8.54]
+focused True selected Terminal
+click {'at': 1798532812.255, 'id': 2, 'title': 'Tauminus - Done', 'body': 'OpenCode · This computer / Home', 'actions': ['default', '']}
+0 == r4
+0 AGENTS ~ AGENTS ~ 1 ~ Needs input ~ ( ~ 1 ~ ) ~ Claude Code ~ Home ~ ~ Done ~ ( ~ 2 ~ ) ~ Run sleep 13 please | cx-32694 ~ Codex, found in terminal ~ Activity from OSC 7501. ~ OC | Test ~ OpenCode, found in terminal ~ Activity from OSC 7501. ~
+2 KEY click the notice
+152 AGENTS ~ AGENTS ~ 1 ~ Needs input ~ ( ~ 1 ~ ) ~ Claude Code ~ Home ~ ~ Done ~ ( ~ 1 ~ ) ~ Run sleep 13 please | cx-32694 ~ Codex, found in terminal ~ Activity from OSC 7501. ~ Idle ~ ( ~ 1 ~ ) ~ OC | Test ~ OpenCode, found in terminal ~ Activity from OSC 7501. ~
+152 screen shows busy
+202 screen shows sixty
+202 screen drops busy
+after click: selected OC | Test | active xterm-helper-textarea in pane-37 | focused True
+notes [(0.08, '2')]
+0 == r5
+0 AGENTS ~ AGENTS ~ 1 ~ Needs input ~ ( ~ 1 ~ ) ~ Claude Code ~ Home ~ ~ Done ~ ( ~ 1 ~ ) ~ Run sleep 13 please | cx-32694 ~ Codex, found in terminal ~ Activity from OSC 7501. ~ Idle ~ ( ~ 1 ~ ) ~ OC | Test ~ OpenCode, found in terminal ~ Activity from OSC 7501. ~
+0 screen shows sixty
+599 KEY Enter
+645 AGENTS ~ AGENTS ~ 1 ~ Needs input ~ ( ~ 1 ~ ) ~ Claude Code ~ Home ~ ~ Done ~ ( ~ 1 ~ ) ~ Run sleep 13 please | cx-32694 ~ Codex, found in terminal ~ Activity from OSC 7501. ~ Working ~ ( ~ 1 ~ ) ~ OC | Test ~ OpenCode, found in terminal ~ Activity from OSC 7501. ~
+750 screen shows busy
+2852 screen drops sixty
+3763 screen shows thirty
+6562 screen drops thirty
+6921 AGENTS ~ AGENTS ~ 1 ~ Needs input ~ ( ~ 1 ~ ) ~ Claude Code ~ Home ~ ~ Done ~ ( ~ 1 ~ ) ~ Run sleep 13 please | cx-32694 ~ Codex, found in terminal ~ Activity from OSC 7501. ~ Idle ~ ( ~ 1 ~ ) ~ OC | Test ~ OpenCode, found in terminal ~ Activity from OSC 7501. ~
+6972 screen shows sixty
+6972 screen drops busy
+Done at 0
+notices (s after Enter) []
+notice minus Done (s) []
+focused True selected OC | Test

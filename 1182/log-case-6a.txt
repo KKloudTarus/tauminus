@@ -1,0 +1,26 @@
+trust 1031
+0 == r6
+0 AGENTS ~ AGENTS ~ 1 ~ Needs input ~ ( ~ 1 ~ ) ~ Claude Code ~ Home ~ ~ Done ~ ( ~ 1 ~ ) ~ Run sleep 13 please | cx-32694 ~ Codex, found in terminal ~ Activity from OSC 7501. ~ Idle ~ ( ~ 1 ~ ) ~ OC | Test ~ OpenCode, found in terminal ~ Activity from OSC 7501. ~
+1151 AGENTS ~ AGENTS ~ 2 ~ Needs input ~ ( ~ 2 ~ ) ~ Claude Code ~ Home ~ ~ dev@2ddf0a426130: ~/w/c6-32929 ~ Claude Code, found in terminal ~ Activity from OSC 7501. ~ Done ~ ( ~ 1 ~ ) ~ Run sleep 13 please | cx-32694 ~ Codex, found in terminal ~ Activity from OSC 7501. ~ Idle ~ ( ~ 1 ~ ) ~ OC | Test ~ OpenCode, found in terminal ~ Activity from OSC 7501. ~
+1151 screen shows trust
+SCREEN
+dev@2ddf0a426130:~/w/c6-32929$ claude
+───────────────────────────────────────────────────────────────────────────────────
+ Trust this folder?
+ /home/dev/w/c6-32929
+ Files here can run code without asking.
+ Learn more: https://code.claude.com/docs/en/permissions
+ ❯ No, exit
+   Yes, I trust this folder
+ enter to confirm · esc to cancel
+dev@2ddf0a426130:~/w/c6-32929$ claude
+───────────────────────────────────────────────────────────────────────────────────
+ Trust this folder?
+ /home/dev/w/c6-32929
+ Files here can run code without asking.
+ Learn more: https://code.claude.com/docs/en/permissions
+ ❯ No, exit
+   Yes, I trust this folder
+ enter to confirm · esc to cancel
+notes []
+tabs ['Terminal', 'Claude Code', 'Claude Code (2)', 'Claude Code (3)', 'Terminal (2)', 'Terminal (3)', 'Terminal (4)', 'Terminal (5)', 'Terminal (6)', 'Terminal (7)', 'Claude Code (4)', 'Terminal (8)', 'Claude Code (5)', 'Terminal (9)', 'Terminal (10)', 'Claude Code (6)', 'Terminal (11)', 'Terminal (12)', 'Terminal (13)', 'Claude Code (7)', 'Claude Code (8)', 'Claude Code (9)', 'Claude Code (10)', 'Claude Code (11)', 'Terminal (14)', 'Terminal (15)', 'Claude Code (12)', 'Terminal (16)', 'Terminal (17)', 'Terminal (18)', 'Terminal (19)', 'Terminal (20)', 'Terminal (21)', 'Claude Code (13)', 'Run sleep 13 please | cx-32694', 'dev@2ddf0a426130: ~', 'OC | Test', 'dev@2ddf0a426130: ~/w/c6-32929']

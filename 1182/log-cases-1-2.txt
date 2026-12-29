@@ -1,0 +1,15 @@
+['Terminal', 'Claude Code', 'Claude Code (2)', 'Claude Code (3)', 'Terminal (2)', 'Terminal (3)', 'Terminal (4)', 'Terminal (5)', 'Terminal (6)', 'Terminal (7)', 'Claude Code (4)', 'Terminal (8)', 'Claude Code (5)', 'Terminal (9)', 'Terminal (10)', 'Claude Code (6)', 'Terminal (11)', 'Terminal (12)', 'Terminal (13)', 'Claude Code (7)', 'Claude Code (8)', 'Claude Code (9)', 'Claude Code (10)', 'Claude Code (11)', 'Terminal (14)', 'Terminal (15)', 'Claude Code (12)', 'Terminal (16)', 'Terminal (17)', 'Terminal (18)', 'Terminal (19)', 'Terminal (20)', 'Terminal (21)'] Local shell ~ Home ~ Nothing needs attention ~ 
+['Terminal', 'Claude Code', 'Claude Code (2)', 'Claude Code (3)', 'Terminal (2)', 'Terminal (3)', 'Terminal (4)', 'Terminal (5)', 'Terminal (6)', 'Terminal (7)', 'Claude Code (4)', 'Terminal (8)', 'Claude Code (5)', 'Terminal (9)', 'Terminal (10)', 'Claude Code (6)', 'Terminal (11)', 'Terminal (12)', 'Terminal (13)', 'Claude Code (7)', 'Claude Code (8)', 'Claude Code (9)', 'Claude Code (10)', 'Claude Code (11)', 'Terminal (14)', 'Terminal (15)', 'Claude Code (12)', 'Terminal (16)', 'Terminal (17)', 'Terminal (18)', 'Terminal (19)', 'Terminal (20)', 'Terminal (21)', 'Claude Code (13)', '[ ! ] Action Required | Run sleep 13 please | cx-32694', 'dev@2ddf0a426130: ~']
+two ask 53
+MARKS []
+s3-r1 {'heading': '2', 'bar': '2 need attention'}
+ list:  ~ AGENTS ~ 2 ~  ~  ~ Needs input ~ ( ~ 2 ~ ) ~  ~ Claude Code ~ Home ~ now ~  ~  ~  ~  ~ [ ! ] Action Required | Run sleep 13 please | cx-32694 ~ Codex, found in terminal ~  ~ Activity from OSC 7501. ~ 
+ popover: 
+ rail: ['Agents, 2 need attention']
+ narrow: ['Agents, 2 need attention']
+one left after 0.58 s {'heading': '1', 'bar': '1 needs attention'}
+s3-r2 {'heading': '1', 'bar': '1 needs attention'}
+ list:  ~ AGENTS ~ 1 ~  ~  ~ Needs input ~ ( ~ 1 ~ ) ~  ~ Claude Code ~ Home ~ now ~  ~  ~ Working ~ ( ~ 1 ~ ) ~  ~  ~ ⠹ Run sleep 13 please | cx-32694 ~ Codex, found in terminal ~  ~ Activity from OSC 7501. ~ 
+ popover: 
+ rail: ['Agents, 1 needs attention']
+ narrow: ['Agents, 1 needs attention']

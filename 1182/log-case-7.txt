@@ -1,0 +1,63 @@
+tabs ['Terminal', 'Claude Code', 'Claude Code (2)', 'Claude Code (3)', 'Terminal (2)', 'Terminal (3)', 'Terminal (4)', 'Terminal (5)', 'Terminal (6)', 'Terminal (7)', 'Claude Code (4)', 'Terminal (8)', 'Claude Code (5)', 'Terminal (9)', 'Terminal (10)', 'Claude Code (6)', 'Terminal (11)', 'Terminal (12)', 'Terminal (13)', 'Claude Code (7)', 'Claude Code (8)', 'Claude Code (9)', 'Claude Code (10)', 'Claude Code (11)', 'Terminal (14)', 'Terminal (15)', 'Claude Code (12)', 'Terminal (16)', 'Terminal (17)', 'Terminal (18)', 'Terminal (19)', 'Terminal (20)', 'Terminal (21)', 'Claude Code (13)', 'Run sleep 13 please | cx-32694', 'dev@2ddf0a426130: ~', 'OC | Test', 'Claude Code (14)', 'OpenCode', 'cx7-32975', 'Claude Code (15)']
+before  ~ AGENTS ~ 1 ~  ~  ~ Needs input ~ ( ~ 1 ~ ) ~  ~ Claude Code ~ Home ~ 5m ~  ~  ~ Done ~ ( ~ 1 ~ ) ~  ~  ~ Run sleep 13 please | cx-32694 ~ Codex, found in terminal ~  ~ Activity from OSC 7501. ~ Idle ~ ( ~ 5 ~ ) ~  ~  ~ OC | Test ~ OpenCode, found in terminal ~  ~ Activity from OSC 7501. ~  ~  ~ Claude Code (14) ~ Claude Code, found in terminal ~  ~ Activity from OSC 7501. ~  ~  ~ OpenCode ~ OpenCode, found in terminal ~  ~ Activity from OSC 7501. ~  ~  ~ cx7-32975 ~ Codex, found in terminal ~  ~ Activity from OSC 7501. ~  ~  ~ Claude Code (15) ~ Claude Code, found in terminal ~  ~ Activity 
+standin off 3976783
+0 == r7
+0 AGENTS ~ AGENTS ~ 1 ~ Needs input ~ ( ~ 1 ~ ) ~ Claude Code ~ Home ~ ~ Done ~ ( ~ 1 ~ ) ~ Run sleep 13 please | cx-32694 ~ Codex, found in terminal ~ Activity from OSC 7501. ~ Idle ~ ( ~ 5 ~ ) ~ OC | Test ~ OpenCode, found in terminal ~ Activity from OSC 7501. ~ Claude Code (14) ~ Claude Code, found in terminal ~ Activity from OSC 7501. ~ OpenCode ~ OpenCode, found in terminal ~ Activity from OSC 7501. ~ cx7-32975 ~ Codex, found in terminal ~ Activity from OSC 7501. ~ Claude Code (15) ~ Claude Code, found in terminal ~ Activity from OSC 7501. ~
+1383 KEY Enter in OpenCode
+1450 AGENTS ~ AGENTS ~ 1 ~ Needs input ~ ( ~ 1 ~ ) ~ Claude Code ~ Home ~ ~ Done ~ ( ~ 1 ~ ) ~ Run sleep 13 please | cx-32694 ~ Codex, found in terminal ~ Activity from OSC 7501. ~ Working ~ ( ~ 1 ~ ) ~ OpenCode ~ OpenCode, found in terminal ~ Activity from OSC 7501. ~ Idle ~ ( ~ 4 ~ ) ~ OC | Test ~ OpenCode, found in terminal ~ Activity from OSC 7501. ~ Claude Code (14) ~ Claude Code, found in terminal ~ Activity from OSC 7501. ~ cx7-32975 ~ Codex, found in terminal ~ Activity from OSC 7501. ~ Claude Code (15) ~ Claude Code, found in terminal ~ Activity from OSC 7501. ~
+1707 screen shows busy
+1966 screen drops busy
+3287 KEY Enter in Codex
+3334 AGENTS ~ AGENTS ~ 1 ~ Needs input ~ ( ~ 1 ~ ) ~ Claude Code ~ Home ~ ~ Done ~ ( ~ 1 ~ ) ~ Run sleep 13 please | cx-32694 ~ Codex, found in terminal ~ Activity from OSC 7501. ~ Working ~ ( ~ 2 ~ ) ~ OpenCode ~ OpenCode, found in terminal ~ Activity from OSC 7501. ~ cx7-32975 ~ Codex, found in terminal ~ Activity from OSC 7501. ~ Idle ~ ( ~ 3 ~ ) ~ OC | Test ~ OpenCode, found in terminal ~ Activity from OSC 7501. ~ Claude Code (14) ~ Claude Code, found in terminal ~ Activity from OSC 7501. ~ Claude Code (15) ~ Claude Code, found in terminal ~ Activity from OSC 7501. ~
+3438 AGENTS ~ AGENTS ~ 1 ~ Needs input ~ ( ~ 1 ~ ) ~ Claude Code ~ Home ~ ~ Done ~ ( ~ 1 ~ ) ~ Run sleep 13 please | cx-32694 ~ Codex, found in terminal ~ Activity from OSC 7501. ~ Working ~ ( ~ 2 ~ ) ~ OpenCode ~ OpenCode, found in terminal ~ Activity from OSC 7501. ~ Say hello | cx7-32975 ~ Codex, found in terminal ~ Activity from OSC 7501. ~ Idle ~ ( ~ 3 ~ ) ~ OC | Test ~ OpenCode, found in terminal ~ Activity from OSC 7501. ~ Claude Code (14) ~ Claude Code, found in terminal ~ Activity from OSC 7501. ~ Claude Code (15) ~ Claude Code, found in terminal ~ Activity from OSC 7501. ~
+3438 screen shows busy
+3879 screen drops busy
+5192 KEY Enter in Claude
+5244 AGENTS ~ AGENTS ~ 1 ~ Needs input ~ ( ~ 1 ~ ) ~ Claude Code ~ Home ~ ~ Done ~ ( ~ 1 ~ ) ~ Run sleep 13 please | cx-32694 ~ Codex, found in terminal ~ Activity from OSC 7501. ~ Working ~ ( ~ 3 ~ ) ~ OpenCode ~ OpenCode, found in terminal ~ Activity from OSC 7501. ~ Say hello | cx7-32975 ~ Codex, found in terminal ~ Activity from OSC 7501. ~ Claude Code (15) ~ Claude Code, found in terminal ~ Activity from OSC 7501. ~ Idle ~ ( ~ 2 ~ ) ~ OC | Test ~ OpenCode, found in terminal ~ Activity from OSC 7501. ~ Claude Code (14) ~ Claude Code, found in terminal ~ Activity from OSC 7501. ~
+5244 screen shows busy
+5772 screen drops busy
+6279 KEY other tab
+89168 AGENTS ~ AGENTS ~ 1 ~ Needs input ~ ( ~ 1 ~ ) ~ Claude Code ~ Home ~ ~ Done ~ ( ~ 2 ~ ) ~ Run sleep 13 please | cx-32694 ~ Codex, found in terminal ~ Activity from OSC 7501. ~ OpenCode ~ OpenCode, found in terminal ~ Activity from OSC 7501. ~ Working ~ ( ~ 2 ~ ) ~ Say hello | cx7-32975 ~ Codex, found in terminal ~ Activity from OSC 7501. ~ Claude Code (15) ~ Claude Code, found in terminal ~ Activity from OSC 7501. ~ Idle ~ ( ~ 2 ~ ) ~ OC | Test ~ OpenCode, found in terminal ~ Activity from OSC 7501. ~ Claude Code (14) ~ Claude Code, found in terminal ~ Activity from OSC 7501. ~
+186613 AGENTS ~ AGENTS ~ 2 ~ Needs input ~ ( ~ 2 ~ ) ~ Claude Code (15) ~ Claude Code, found in terminal ~ Activity from OSC 7501. ~ Claude Code ~ Home ~ ~ Done ~ ( ~ 2 ~ ) ~ Run sleep 13 please | cx-32694 ~ Codex, found in terminal ~ Activity from OSC 7501. ~ OpenCode ~ OpenCode, found in terminal ~ Activity from OSC 7501. ~ Working ~ ( ~ 1 ~ ) ~ Say hello | cx7-32975 ~ Codex, found in terminal ~ Activity from OSC 7501. ~ Idle ~ ( ~ 2 ~ ) ~ OC | Test ~ OpenCode, found in terminal ~ Activity from OSC 7501. ~ Claude Code (14) ~ Claude Code, found in terminal ~ Activity from OSC 7501. ~
+notices [(90.63, '3', 'Tauminus - Done', 'OpenCode · This computer / Home'), (186.59, '4', 'Tauminus - Failed', 'Claude Code · This computer / Home')]
+BAR Local shell ~ Home ~ 2 need attention ~ 
+marks []
+==== OpenCode OpenCode
+puter able to access the    
+     url?                                                                          
+     Build · standin · 1m 27s                                                      
+  ┃                                                                                
+  ┃                                                                                
+  ┃                                                                                
+  ┃  Build · standin standin                                                       
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀  
+  ~/w/oc7-32975                                 shift+tab agents  ctrl+p commands  
+list now  ~ AGENTS ~ 2 ~  ~  ~ Needs input ~ ( ~ 2 ~ ) ~  ~  ~ Claude Code (15) ~ Claude Code, found in terminal ~  ~ Activity from OSC 7501. ~  ~ Claude Code ~ Home ~ 9m ~  ~  ~ Done ~ ( ~ 1 ~ ) ~  ~  ~ Run sleep 13 please | cx-32694 ~ Codex, found in terminal ~  ~ Activity from OSC 7501. ~ Working ~ ( ~ 1 ~ ) ~  ~  ~ ⠦ Say hello | cx7-32975 ~ Codex, found in terminal ~  ~ Activity from OSC 7501. ~ Idle ~ ( ~ 3 ~ ) ~  ~  ~ OC | Test ~ OpenCode, found in terminal ~  ~ Activity from OSC 7501. ~  ~  ~ Clau
+BAR Local shell ~ Home ~ 2 need attention ~ 
+==== Codex ⠹ Say hello | cx7-32975
+     ~/w/cx7-32975
+› Say hello                                                                        
+• Reconnecting... waiting for network (4m 08s • esc to interrupt)
+  └ Connection failed: error sending request
+  └ Tip: When plugins are enabled, use /plugins to browse plugins.
+───────────────────────────────────────────────────────────────────────────────────
+› Ask Codex to do anything
+───────────────────────────────────────────────────────────────────────────────────
+  standin default · ~/w/cx7-32975 · Say hello
+  ← for agents · ? for shortcuts                          ⚠ 1 warning · f2 to view
+list now  ~ AGENTS ~ 2 ~  ~  ~ Needs input ~ ( ~ 2 ~ ) ~  ~  ~ Claude Code (15) ~ Claude Code, found in terminal ~  ~ Activity from OSC 7501. ~  ~ Claude Code ~ Home ~ 9m ~  ~  ~ Done ~ ( ~ 1 ~ ) ~  ~  ~ Run sleep 13 please | cx-32694 ~ Codex, found in terminal ~  ~ Activity from OSC 7501. ~ Working ~ ( ~ 1 ~ ) ~  ~  ~ ⠹ Say hello | cx7-32975 ~ Codex, found in terminal ~  ~ Activity from OSC 7501. ~ Idle ~ ( ~ 3 ~ ) ~  ~  ~ OC | Test ~ OpenCode, found in terminal ~  ~ Activity from OSC 7501. ~  ~  ~ Clau
+BAR Local shell ~ Home ~ 2 need attention ~ 
+==== Claude Claude Code (15)
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  Opus 5.6 · API Usage Billing
+ ▝▝   ▝▝   ~/w/cl7-32975
+❯ Say hello                                                                        
+∷ API Error: Connection refused — a firewall or proxy may be blocking it 
+  (ECONNREFUSED)
+───────────────────────────────────────────────────────────────────────────────────
+❯ Send a message to try again
+───────────────────────────────────────────────────────────────────────────────────
+  ⏸ manual mode on · ? for shortcuts
+list now  ~ AGENTS ~ 1 ~  ~  ~ Needs input ~ ( ~ 1 ~ ) ~  ~ Claude Code ~ Home ~ 9m ~  ~  ~ Done ~ ( ~ 1 ~ ) ~  ~  ~ Run sleep 13 please | cx-32694 ~ Codex, found in terminal ~  ~ Activity from OSC 7501. ~ Working ~ ( ~ 1 ~ ) ~  ~  ~ ⠏ Say hello | cx7-32975 ~ Codex, found in terminal ~  ~ Activity from OSC 7501. ~ Idle ~ ( ~ 4 ~ ) ~  ~  ~ OC | Test ~ OpenCode, found in terminal ~  ~ Activity from OSC 7501. ~  ~  ~ Claude Code (14) ~ Claude Code, found in terminal ~  ~ Activity from OSC 7501. ~  ~  ~ Open
+BAR Local shell ~ Home ~ 1 needs attention ~ 
+standin on 3977922

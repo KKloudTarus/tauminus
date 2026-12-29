@@ -1,0 +1,7 @@
+window at 20 10
+light 100 light |  | false
+light 150 light |  | false
+dark 100 dark |  | false
+dark 150 dark |  | false
+motion reduce light | reduced | false | arc none none | still mark block | distinct frames of 4: 1
+motion full light |  | false | arc block tm-spin | still mark none | distinct frames of 4: 4
