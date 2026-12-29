@@ -28,6 +28,7 @@ function row(
     resultSerial: "0",
     unseen: false,
     source: null,
+    rule: null,
     stale: false,
     revision,
   };

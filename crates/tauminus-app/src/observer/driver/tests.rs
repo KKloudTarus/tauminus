@@ -4,20 +4,24 @@
 //! The task, driven through the feed as the session path drives it, on a
 //! paused clock, against the fake probe.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tauminus_domain::{HostRef, SessionId, SessionKind, SessionMeta};
+use tauminus_domain::{HostRef, SessionId, SessionKind, SessionMeta, TerminalSize};
+use tokio::sync::mpsc;
 
-use tauminus_domain::agent_status::{Activity, TurnResult};
+use tauminus_domain::agent_status::{
+    Activity, Evidence, HostTime, ScreenReport, Source, Stamp, TurnResult,
+};
 
 use super::Driver;
 use crate::observer::fake::{FakeProbe, identity};
 use crate::observer::feed::{Feed, PaneFeed};
 use crate::observer::{ObservationHub, Observations, ObserverMode};
 use crate::ports::{
-    Candidate, CliId, ForegroundProbe, ForegroundRead, ObserverCapability, ProbeRoot, ReadFailure,
-    Repaint, Unavailable,
+    Candidate, CliId, ForegroundProbe, ForegroundRead, ObserverCapability, OutputTap, PaneSignal,
+    ProbeRoot, ReadFailure, Repaint, RuleRef, ScreenCheckpoint, ScreenModel, Unavailable,
 };
 
 const CLAUDE: u32 = 10;
@@ -47,6 +51,15 @@ impl World {
     }
 
     fn with_capacity(capacity: usize) -> Self {
+        Self::build(capacity, None)
+    }
+
+    /// A world whose task reads screens with `model`.
+    fn reading(model: Arc<dyn ScreenModel>) -> Self {
+        Self::build(crate::observer::feed::EVIDENCE_QUEUE, Some(model))
+    }
+
+    fn build(capacity: usize, model: Option<Arc<dyn ScreenModel>>) -> Self {
         let hub = Arc::new(ObservationHub::new(ObserverMode::Passive));
         let probe = Arc::new(FakeProbe::new(ObserverCapability::Supported));
         hub.register_backend(HostRef::Local, probe.capability());
@@ -56,6 +69,10 @@ impl World {
             Arc::clone(&probe) as Arc<dyn ForegroundProbe>,
             queues,
         );
+        let driver = match model {
+            Some(model) => driver.with_screens(model),
+            None => driver,
+        };
         Self {
             hub,
             probe,
@@ -1270,6 +1287,354 @@ async fn a_done_of_a_command_that_ended_with_no_run_reaches_no_later_run() {
     let seen = results(&mut changes);
     assert!(!seen.is_empty(), "the run is found");
     assert!(seen.iter().all(|(_, result)| result.is_none()), "{seen:?}");
+}
+
+/// A reader the fake screen model made: the CLI, where its signals go and
+/// how often it ended.
+struct Made {
+    cli: String,
+    signals: mpsc::Sender<PaneSignal>,
+    tap: Arc<FakeTap>,
+}
+
+#[derive(Default)]
+struct FakeTap {
+    ended: AtomicUsize,
+}
+
+impl OutputTap for FakeTap {
+    fn output(&self, _: &[u8]) {}
+    fn resize(&self, _: TerminalSize) {}
+    fn end(&self) {
+        self.ended.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+struct Readers(Mutex<Vec<Made>>);
+
+impl ScreenModel for Readers {
+    fn watch(
+        &self,
+        _: &HostRef,
+        _: &str,
+        _: TerminalSize,
+        _: mpsc::Sender<PaneSignal>,
+        _: Arc<crate::pane_status::PaneStatus>,
+    ) -> Arc<dyn OutputTap> {
+        unreachable!("an observed pane is read from a checkpoint")
+    }
+
+    fn read(
+        &self,
+        _: &HostRef,
+        agent: &str,
+        _: ScreenCheckpoint,
+        signals: mpsc::Sender<PaneSignal>,
+    ) -> Arc<dyn OutputTap> {
+        let tap = Arc::<FakeTap>::default();
+        self.0.lock().unwrap().push(Made {
+            cli: agent.to_owned(),
+            signals,
+            tap: Arc::clone(&tap),
+        });
+        tap
+    }
+}
+
+impl Readers {
+    fn made(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+
+    fn ended(&self, at: usize) -> usize {
+        self.0.lock().unwrap()[at].tap.ended.load(Ordering::Relaxed)
+    }
+
+    /// What reader `at` says.
+    async fn says(&self, at: usize, seq: u64, report: ScreenReport) {
+        let signals = self.0.lock().unwrap()[at].signals.clone();
+        let stamp = Stamp {
+            seq,
+            at: HostTime(seq),
+        };
+        let signal = PaneSignal::Evidence {
+            evidence: Evidence::Screen(stamp, report),
+            rule: Some(RuleRef {
+                agent: "claude-code".into(),
+                version: "1".into(),
+                rule: format!("rule-{seq}"),
+                overridden: false,
+            }),
+        };
+        // A reader that ended is heard by nobody.
+        let _ = signals.send(signal).await;
+        wait(10).await;
+    }
+
+    async fn loses_output(&self, at: usize) {
+        let signals = self.0.lock().unwrap()[at].signals.clone();
+        signals.send(PaneSignal::Gap).await.unwrap();
+    }
+}
+
+/// The session's pump, as far as readers go: it makes the one asked for.
+fn pump(pane: &PaneFeed) {
+    if let Some((number, make)) = pane.screen().take_wanted() {
+        let from = ScreenCheckpoint {
+            size: TerminalSize::default(),
+            contents: Vec::new(),
+            title: String::new(),
+            progress: String::new(),
+        };
+        pane.screen().install(number, make(from));
+    }
+}
+
+/// A world that reads screens, with a Claude Code run bound in pane 1.
+async fn read_world() -> (World, Arc<Readers>, Arc<PaneFeed>) {
+    let readers = Arc::new(Readers::default());
+    let world = World::reading(Arc::clone(&readers) as Arc<dyn ScreenModel>);
+    let pane = world.attach(1);
+    wait(3000).await;
+    starts(&world, &pane, 1, "claude-code", CLAUDE);
+    wait(3000).await;
+    pump(&pane);
+    (world, readers, pane)
+}
+
+fn row(world: &World) -> crate::observer::RunStatus {
+    world.hub.snapshot().rows.remove(0).status
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bound_run_is_read_and_its_reader_goes_with_it() {
+    let (world, readers, pane) = read_world().await;
+    assert_eq!(readers.made(), 1);
+    assert_eq!(readers.0.lock().unwrap()[0].cli, "claude-code");
+    readers.says(0, 1, ScreenReport::Working).await;
+    let shown = row(&world);
+    assert_eq!(
+        (shown.activity, shown.source),
+        (Activity::Working, Some(Source::Screen))
+    );
+    assert_eq!(shown.rule.unwrap().rule, "rule-1");
+    // A turn the screen saw end has no result of its own.
+    readers.says(0, 2, ScreenReport::Idle).await;
+    let shown = row(&world);
+    assert_eq!(
+        (shown.activity, shown.result),
+        (Activity::Idle, Some(TurnResult::Unconfirmed))
+    );
+
+    // Another process replaces the run: another reader, the old one unheard.
+    world.probe.set(root(1), agent("codex", CODEX));
+    pane.output(b"\x1b]133;D\x07\x1b]133;C\x07\x1b[?1049l\x1b[?1049h");
+    world.probe.exit(identity(CLAUDE));
+    wait(3000).await;
+    pump(&pane);
+    assert_eq!(readers.ended(0), 1);
+    assert_eq!(readers.made(), 2);
+    assert_eq!(readers.0.lock().unwrap()[1].cli, "codex");
+    readers.says(0, 3, ScreenReport::Working).await;
+    assert_eq!(row(&world).activity, Activity::Unknown);
+
+    world.end(1);
+    wait(10).await;
+    assert_eq!(readers.ended(1), 1, "the pane closed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_that_reports_itself_is_not_read() {
+    let (world, readers, pane) = read_world().await;
+    readers.says(0, 1, ScreenReport::NeedsInput(None)).await;
+    assert_eq!(row(&world).activity, Activity::NeedsInput);
+    pane.output(b"\x1b]7501;state=working:app=claude-code\x07");
+    wait(10).await;
+    pump(&pane);
+    assert_eq!(readers.ended(0), 1);
+    assert_eq!(readers.made(), 1);
+    let shown = row(&world);
+    assert_eq!(
+        (shown.activity, shown.source, shown.rule),
+        (Activity::Working, Some(Source::Osc7501), None)
+    );
+    pane.output(b"\x1b]7501;state=clear\x07");
+    wait(10).await;
+    pump(&pane);
+    assert_eq!(readers.made(), 2);
+}
+
+/// The two reports reach the task in one turn or in two: the prompt still on
+/// the screen shows again, though the old reader already told of it.
+#[tokio::test(start_paused = true)]
+async fn a_prompt_shows_again_after_the_program_withdraws_its_report() {
+    const WORKING: &str = "\x1b]7501;state=working:app=claude-code\x07";
+    const CLEAR: &str = "\x1b]7501;state=clear\x07";
+    let prompt = ScreenReport::NeedsInput(None);
+    for chunks in [
+        vec![[WORKING, CLEAR].concat()],
+        vec![WORKING.into(), CLEAR.into()],
+    ] {
+        let (world, readers, pane) = read_world().await;
+        readers.says(0, 1, prompt).await;
+        for chunk in &chunks {
+            pane.output(chunk.as_bytes());
+            wait(10).await;
+        }
+        pump(&pane);
+        assert_eq!((readers.made(), readers.ended(0)), (2, 1), "{chunks:?}");
+        readers.says(1, 2, prompt).await;
+        wait(60_000).await;
+        let shown = row(&world);
+        assert_eq!(
+            (shown.activity, shown.source),
+            (Activity::NeedsInput, Some(Source::Screen)),
+            "{chunks:?}"
+        );
+        assert_eq!(shown.rule.unwrap().rule, "rule-2");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_release_of_nothing_keeps_the_reader_and_its_prompt() {
+    let (world, readers, pane) = read_world().await;
+    readers.says(0, 1, ScreenReport::NeedsInput(None)).await;
+    pane.output(b"\x1b]7501;state=clear\x07");
+    wait(10).await;
+    pump(&pane);
+    assert_eq!((readers.made(), readers.ended(0)), (1, 0));
+    let shown = row(&world);
+    assert_eq!(
+        (shown.activity, shown.source),
+        (Activity::NeedsInput, Some(Source::Screen))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reader_that_lost_output_is_replaced_after_a_wait() {
+    let (_world, readers, pane) = read_world().await;
+    readers.loses_output(0).await;
+    wait(900).await;
+    pump(&pane);
+    assert_eq!((readers.made(), readers.ended(0)), (1, 0));
+    wait(200).await;
+    pump(&pane);
+    assert_eq!((readers.made(), readers.ended(0)), (2, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_one_shot_run_has_no_reader() {
+    let readers = Arc::new(Readers::default());
+    let world = World::reading(Arc::clone(&readers) as Arc<dyn ScreenModel>);
+    let pane = world.attach(1);
+    wait(3000).await;
+    pane.submitted_lines(1);
+    // The fake counts a process as alive only once it was read as a
+    // candidate; without this a run bound by mistake would be refused.
+    world.probe.set(root(1), agent("claude-code", CLAUDE));
+    let one_shot = ForegroundRead::OneShot(Candidate {
+        cli: CliId::new("claude-code").unwrap(),
+        process: identity(CLAUDE),
+    });
+    world.probe.set(root(1), one_shot);
+    pane.output(b"\x1b[?2004h\x1b[?1049h");
+    wait(5000).await;
+    pump(&pane);
+    assert_eq!(world.shown(1), None);
+    assert_eq!(readers.made(), 0);
+}
+
+/// The app starts again while an agent runs in a shell its holder kept.
+#[tokio::test(start_paused = true)]
+async fn a_run_restored_from_a_picture_is_read() {
+    let readers = Arc::new(Readers::default());
+    let world = World::reading(Arc::clone(&readers) as Arc<dyn ScreenModel>);
+    let pane = world.attach(1);
+    world.probe.set(root(1), agent("claude-code", CLAUDE));
+    for paint in [
+        Repaint::Start { fresh: true },
+        Repaint::Bytes(b"\x1b[?1049h".to_vec()),
+        Repaint::End { same: false },
+    ] {
+        pane.repaint(&paint);
+    }
+    wait(3000).await;
+    pump(&pane);
+    assert_eq!(readers.made(), 1);
+    readers.says(0, 1, ScreenReport::Working).await;
+    assert_eq!(row(&world).activity, Activity::Working);
+}
+
+/// The shell came back to its prompt with another program in front, so the
+/// screen is not the listed run's. It is read again once that run is back. The
+/// same when the prompt found no room, and a resync tells of it.
+#[tokio::test(start_paused = true)]
+async fn a_run_left_at_the_prompt_is_not_read_until_it_is_back() {
+    for lost in [false, true] {
+        let readers = Arc::new(Readers::default());
+        let model = Arc::clone(&readers) as Arc<dyn ScreenModel>;
+        let world = World::build(8, Some(model));
+        let pane = world.attach(1);
+        let noisy = world.attach(9);
+        wait(3000).await;
+        starts(&world, &pane, 1, "claude-code", CLAUDE);
+        wait(3000).await;
+        pump(&pane);
+        readers.says(0, 1, ScreenReport::Working).await;
+
+        world.probe.set(root(1), ForegroundRead::OtherProcess);
+        if lost {
+            for _ in 0..8 {
+                noisy.submitted_lines(1);
+            }
+        }
+        pane.output(b"\x1b]133;A\x07");
+        wait(3000).await;
+        pump(&pane);
+        assert_eq!(world.stale(1), Some(true), "lost: {lost}");
+        assert_eq!((readers.made(), readers.ended(0)), (1, 1), "lost: {lost}");
+        readers.says(0, 2, ScreenReport::Idle).await;
+        assert_eq!(row(&world).activity, Activity::Working);
+
+        world.probe.set(root(1), agent("claude-code", CLAUDE));
+        pane.submitted_lines(1);
+        wait(3000).await;
+        pump(&pane);
+        assert_eq!(world.stale(1), Some(false), "lost: {lost}");
+        assert_eq!(readers.made(), 2, "lost: {lost}");
+        readers.says(1, 3, ScreenReport::Idle).await;
+        assert_eq!(row(&world).activity, Activity::Idle);
+    }
+}
+
+/// The reader can be heard before the queued prompt is taken: the prompt
+/// still counts first.
+#[tokio::test(start_paused = true)]
+async fn a_screen_read_behind_a_queued_prompt_counts_for_nothing() {
+    let (world, readers, pane) = read_world().await;
+    readers.says(0, 1, ScreenReport::Working).await;
+    world.probe.set(root(1), ForegroundRead::OtherProcess);
+    let signal = PaneSignal::Evidence {
+        evidence: Evidence::Screen(
+            Stamp {
+                seq: 2,
+                at: HostTime(2),
+            },
+            ScreenReport::NeedsInput(None),
+        ),
+        rule: None,
+    };
+    readers.0.lock().unwrap()[0]
+        .signals
+        .try_send(signal)
+        .unwrap();
+    pane.output(b"\x1b]133;A\x07");
+    wait(10).await;
+    assert_eq!(row(&world).activity, Activity::Working);
+    // No other reader is made before the read answers.
+    pump(&pane);
+    assert_eq!((readers.made(), readers.ended(0)), (1, 1));
 }
 
 /// The driver reads both commands' notices after the second program starts.

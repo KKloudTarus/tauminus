@@ -96,7 +96,7 @@
 //! more than reading it. Process reads, matching and IPC stay with the
 //! observer's task.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tauminus_domain::interactive_modes::{ModeScanner, Modes, Switch};
 use tauminus_domain::osc_status::{OscSignal, StatusChange, StatusReport};
@@ -108,7 +108,9 @@ use tokio::time::Instant;
 use super::engine::Evidence;
 use super::{DetectorClaim, ObservationHub, PaneAttach};
 use crate::pane_status::PaneStatus;
-use crate::ports::{ConnectionInstance, PaneBinding, ProbeRoot, Repaint, RunGeneration};
+use crate::ports::{
+    ConnectionInstance, MakeReader, OutputTap, PaneBinding, ProbeRoot, Repaint, RunGeneration,
+};
 
 /// Evidence items queued for the observer, across every session.
 pub const EVIDENCE_QUEUE: usize = 1024;
@@ -126,6 +128,8 @@ pub enum Lifecycle {
         at: Instant,
         /// The session's OSC 7501 records.
         status: Arc<PaneStatus>,
+        /// Its screen, for a reader.
+        screen: Arc<ScreenSlot>,
     },
     /// The session ended. Its claim, whatever it was, is the observer's to
     /// release.
@@ -234,7 +238,7 @@ impl Updates {
     }
 }
 
-fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -244,6 +248,110 @@ pub struct FeedQueues {
     pub lifecycle: mpsc::UnboundedReceiver<Lifecycle>,
     pub evidence: mpsc::Receiver<Observed>,
     pub updates: Arc<Updates>,
+}
+
+/// One observed session's screen, for one reader at a time. The observer asks
+/// and stops; the session's pump makes the reader, between two batches of
+/// output, so that the reader hears every byte after its checkpoint and none
+/// before it. No call waits.
+#[derive(Default)]
+pub struct ScreenSlot {
+    state: Mutex<Slot>,
+    /// Wakes the pump to make a reader.
+    asked: Notify,
+}
+
+#[derive(Default)]
+struct Slot {
+    /// Counts the requests and stops: a reader made for an older one is not
+    /// wanted any more.
+    number: u64,
+    wanted: Option<MakeReader>,
+    reader: Option<Arc<dyn OutputTap>>,
+    /// The session ended.
+    ended: bool,
+}
+
+impl std::fmt::Debug for ScreenSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.lock();
+        f.debug_struct("ScreenSlot")
+            .field("wanted", &state.wanted.is_some())
+            .field("reader", &state.reader.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// One session's slot equals only itself.
+impl PartialEq for ScreenSlot {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Eq for ScreenSlot {}
+
+impl ScreenSlot {
+    /// Ends the reader before and asks for one that `make` makes.
+    pub fn read(&self, make: MakeReader) {
+        self.replace(Some(make));
+        self.asked.notify_one();
+    }
+
+    /// Ends the reader, and one not made yet.
+    pub fn stop(&self) {
+        self.replace(None);
+    }
+
+    /// The session ended: no reader goes on it any more.
+    pub(crate) fn end(&self) {
+        self.lock().ended = true;
+        self.stop();
+    }
+
+    fn replace(&self, wanted: Option<MakeReader>) {
+        let old = {
+            let mut state = self.lock();
+            state.number += 1;
+            state.wanted = wanted.filter(|_| !state.ended);
+            state.reader.take()
+        };
+        if let Some(old) = old {
+            old.end();
+        }
+    }
+
+    /// Waits until a reader is asked for.
+    pub(crate) async fn asked(&self) {
+        self.asked.notified().await;
+    }
+
+    /// The reader asked for and the request's number.
+    pub(crate) fn take_wanted(&self) -> Option<(u64, MakeReader)> {
+        let mut state = self.lock();
+        let number = state.number;
+        state.wanted.take().map(|make| (number, make))
+    }
+
+    /// Puts in the reader made for request `number`, or ends it when a later
+    /// request or a stop came meanwhile.
+    pub(crate) fn install(&self, number: u64, reader: Arc<dyn OutputTap>) {
+        let mut state = self.lock();
+        if state.number == number && !state.ended {
+            state.reader = Some(reader);
+        } else {
+            drop(state);
+            reader.end();
+        }
+    }
+
+    pub(crate) fn reader(&self) -> Option<Arc<dyn OutputTap>> {
+        self.lock().reader.clone()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Slot> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Claims local panes as they attach and makes their feeds.
@@ -306,15 +414,18 @@ impl Feed {
             return None;
         };
         let status = Arc::<PaneStatus>::default();
+        let screen = Arc::<ScreenSlot>::default();
         let _ = self.lifecycle.send(Lifecycle::Track {
             session,
             root,
             generation,
             at: Instant::now(),
             status: Arc::clone(&status),
+            screen: Arc::clone(&screen),
         });
         Some(Arc::new(PaneFeed {
             session,
+            screen,
             status,
             evidence: self.evidence.clone(),
             updates: Arc::clone(&self.updates),
@@ -453,6 +564,7 @@ fn switch_evidence(state: &mut PaneState, switch: Switch, batch: &mut Vec<Pendin
 pub struct PaneFeed {
     session: SessionId,
     status: Arc<PaneStatus>,
+    screen: Arc<ScreenSlot>,
     evidence: mpsc::Sender<Observed>,
     updates: Arc<Updates>,
     /// What this pane has in `updates`.
@@ -613,6 +725,11 @@ impl PaneFeed {
     /// The session's OSC 7501 scanner and records.
     pub fn status(&self) -> &Arc<PaneStatus> {
         &self.status
+    }
+
+    /// The session's screen, for the observer's reader.
+    pub fn screen(&self) -> &Arc<ScreenSlot> {
+        &self.screen
     }
 
     /// The view is shown `bytes`. Called on the session's pump. Returns
@@ -816,7 +933,7 @@ impl PaneFeed {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, PaneState> {
+    fn lock(&self) -> MutexGuard<'_, PaneState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }

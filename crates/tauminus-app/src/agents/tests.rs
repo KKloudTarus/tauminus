@@ -2016,6 +2016,16 @@ mod streams {
             self.signals.lock().unwrap().push(signals);
             Arc::new(NoTap)
         }
+
+        fn read(
+            &self,
+            _host: &HostRef,
+            _agent: &str,
+            _from: crate::ports::ScreenCheckpoint,
+            _signals: mpsc::Sender<PaneSignal>,
+        ) -> Arc<dyn OutputTap> {
+            unreachable!("a managed pane is not read from a checkpoint")
+        }
     }
 
     fn size() -> TerminalSize {
@@ -2887,9 +2897,8 @@ async fn session_info_keeps_the_rule_on_the_report_that_matched() {
         ),
         rule: Some(RuleRef {
             agent: "demo".into(),
-            version: 7,
+            version: "7".into(),
             rule: "busy".into(),
-            evidence: "reading file".into(),
             overridden: false,
         }),
     };
@@ -2972,9 +2981,8 @@ async fn session_info_explains_the_visible_prompt_until_the_screen_clears() {
     );
     let rule = RuleRef {
         agent: "demo".into(),
-        version: 7,
+        version: "7".into(),
         rule: "permission".into(),
-        evidence: "Allow edit?".into(),
         overridden: false,
     };
     world

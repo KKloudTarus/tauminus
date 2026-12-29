@@ -1795,6 +1795,9 @@ enum Paints {
     /// Nothing but the word that rows are missing.
     Missing,
     Output,
+    /// Output from where the ring now starts, past the end of the output
+    /// when the link was opened.
+    Past,
 }
 
 impl Endless {
@@ -1836,7 +1839,7 @@ impl Endless {
             mac: key.proof(Side::Holder, Role::Control, &greeting),
         };
         let attached = Frame::Attached(Attached {
-            resume: if what == Paints::Output {
+            resume: if matches!(what, Paints::Output | Paints::Past) {
                 Resume::Raw
             } else {
                 Resume::Fresh
@@ -1857,19 +1860,19 @@ impl Endless {
                 size: TerminalSize::default(),
                 started: 0,
                 full_access: false,
-                offset: u64::MAX,
+                offset: if what == Paints::Past { 10 } else { u64::MAX },
                 note: Vec::new(),
             }),
         });
         for frame in [ours, proof, info, attached] {
             let _ = stream.write_all(&frame.encode()).await;
         }
-        let mut offset = 0;
+        let mut offset = if what == Paints::Past { 100 } else { 0 };
         loop {
             let bytes = vec![b'x'; MAX_CHUNK];
             let last = false;
             let frame = match what {
-                Paints::Output => Frame::Data { offset, bytes },
+                Paints::Output | Paints::Past => Frame::Data { offset, bytes },
                 Paints::Rows => Frame::History {
                     last,
                     skipped: 0,
@@ -1946,6 +1949,33 @@ fn an_app_takes_only_as_much_as_a_holder_can_keep() {
                 "{what:?}: {taken}"
             );
         }
+    });
+}
+
+/// The ring moved past the output the link began at: no picture is coming,
+/// and it ends before the output that follows.
+#[test]
+fn a_raw_picture_ends_when_the_output_has_moved_past_it() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let given = Arc::new(AtomicUsize::new(0));
+        let dial = Arc::new(Endless {
+            given,
+            what: Paints::Past,
+        });
+        let held = attach(dial, session_of(SessionId::new(5))).await.unwrap();
+        let mut events = held.stream.events;
+        let mut painting = false;
+        loop {
+            match tokio::time::timeout(SOON, events.recv()).await.unwrap() {
+                Some(TerminalEvent::Repaint(Repaint::Start { .. })) => painting = true,
+                Some(TerminalEvent::Repaint(Repaint::End { .. })) => painting = false,
+                Some(TerminalEvent::Output(_)) => break,
+                Some(TerminalEvent::Lost) | None => panic!("no output came"),
+                Some(_) => {}
+            }
+        }
+        assert!(!painting, "output came while the picture was still open");
     });
 }
 

@@ -16,7 +16,7 @@
 //! line, insert and delete of characters and lines, scroll regions, origin
 //! mode, insert mode, tab stops, save and restore of the cursor, the
 //! alternate screen (modes 47, 1047, 1049), DEC line drawing in G0 and G1,
-//! RIS, DECSTR, DECALN, REP and the title (OSC 0 and 2).
+//! RIS, DECSTR, DECALN, REP, the title (OSC 0 and 2) and progress (OSC 9;4).
 //!
 //! Left out on purpose: colours and attributes (SGR is read and dropped),
 //! combining marks (a zero-width character is dropped, so `e` plus U+0301
@@ -211,63 +211,37 @@ impl Screen {
         out
     }
 
-    /// Fills `tail` with the last `max` rows that hold text, top to bottom.
-    /// O(rows * cols) in the worst case: it stops once it has `max`.
-    pub fn tail(&self, max: usize, tail: &mut Tail) {
-        tail.clear();
-        let mut kept: Vec<usize> = Vec::with_capacity(max);
-        for row in (0..self.term.rows).rev() {
-            if kept.len() == max {
-                break;
-            }
-            if self.term.row_has_text(row) {
-                kept.push(row);
-            }
+    /// Fills `out` with what screen rules read: the rows down to the last
+    /// one with text, each ending with `\n`. O(rows * cols).
+    pub fn content(&self, out: &mut String) {
+        out.clear();
+        let Some(last) = (0..self.term.rows)
+            .rev()
+            .find(|&row| self.term.row_has_text(row))
+        else {
+            return;
+        };
+        for row in 0..=last {
+            self.term.push_row(row, out);
+            out.push('\n');
         }
-        for row in kept.into_iter().rev() {
-            if !tail.text.is_empty() {
-                tail.text.push('\n');
-            }
-            tail.starts.push(tail.text.len());
-            self.term.push_row(row, &mut tail.text);
-        }
+    }
+
+    /// The last progress report an OSC 9;4 gave, such as `4;0;`.
+    pub fn progress(&self) -> &str {
+        &self.term.progress
+    }
+
+    /// Takes a title and a progress report heard before the model started,
+    /// cut and cleaned as those it reads itself.
+    pub fn set_said(&mut self, title: &str, progress: &str) {
+        self.term.title = said(title.chars());
+        self.term.progress = said(progress.chars());
     }
 
     /// Heap bytes the grid holds now, for the memory check.
     pub fn heap_bytes(&self) -> usize {
         self.term.heap_bytes()
-    }
-}
-
-/// The last rows of a screen that hold text, joined with `\n`, and where
-/// each starts. Kept between evaluations so they reuse its buffers.
-#[derive(Debug, Default, Clone)]
-pub struct Tail {
-    text: String,
-    starts: Vec<usize>,
-}
-
-impl Tail {
-    pub fn clear(&mut self) {
-        self.text.clear();
-        self.starts.clear();
-    }
-
-    /// The last `n` rows, or all of them when there are fewer; empty for
-    /// 0. O(1).
-    pub fn last(&self, n: usize) -> &str {
-        let count = self.starts.len();
-        if n == 0 {
-            return "";
-        }
-        if n >= count {
-            return &self.text;
-        }
-        &self.text[self.starts[count - n]..]
-    }
-
-    pub fn rows(&self) -> usize {
-        self.starts.len()
     }
 }
 
@@ -416,6 +390,7 @@ struct Term {
     charsets: [Charset; 2],
     shift: usize,
     title: String,
+    progress: String,
     last: Option<char>,
     clears: u64,
     known: Known,
@@ -443,6 +418,7 @@ impl Term {
             charsets: [Charset::Ascii; 2],
             shift: 0,
             title: String::new(),
+            progress: String::new(),
             last: None,
             clears: 0,
             known: Known::ALL,
@@ -525,9 +501,11 @@ impl Term {
 
     fn reset(&mut self) {
         let title = std::mem::take(&mut self.title);
+        let progress = std::mem::take(&mut self.progress);
         let clears = self.clears + 1;
         *self = Self::new(self.size);
         self.title = title;
+        self.progress = progress;
         self.clears = clears;
     }
 
@@ -544,6 +522,7 @@ impl Term {
             + self.alternate.as_ref().map_or(0, grid)
             + self.tabs.capacity()
             + self.title.capacity()
+            + self.progress.capacity()
     }
 
     fn grid(&self) -> &[Row] {
@@ -1244,29 +1223,38 @@ impl Perform for Term {
         let Some((&kind, rest)) = params.split_first() else {
             return;
         };
-        if kind != b"0" && kind != b"2" {
+        // `OSC 9 ; 4` is a progress report; other `OSC 9` forms are not.
+        let progress = kind == b"9" && rest.first() == Some(&b"4".as_slice());
+        if kind != b"0" && kind != b"2" && !progress {
             return;
         }
-        let mut title = String::new();
+        let mut joined = String::new();
         for (index, part) in rest.iter().enumerate() {
             if index > 0 {
-                title.push(';');
+                joined.push(';');
             }
-            title.extend(
-                String::from_utf8_lossy(part)
-                    .chars()
-                    .filter(|c| !c.is_control()),
-            );
+            joined.push_str(&String::from_utf8_lossy(part));
         }
-        if title.len() > MAX_TITLE {
-            let mut end = MAX_TITLE;
-            while !title.is_char_boundary(end) {
-                end -= 1;
-            }
-            title.truncate(end);
+        let title = said(joined.chars());
+        if progress {
+            self.progress = title;
+        } else {
+            self.title = title;
         }
-        self.title = title;
     }
+}
+
+/// A title or progress report as kept: no control characters, at most
+/// [`MAX_TITLE`] bytes.
+fn said(chars: impl Iterator<Item = char>) -> String {
+    let mut out = String::new();
+    for c in chars.filter(|c| !c.is_control()) {
+        if out.len() + c.len_utf8() > MAX_TITLE {
+            break;
+        }
+        out.push(c);
+    }
+    out
 }
 
 #[cfg(test)]

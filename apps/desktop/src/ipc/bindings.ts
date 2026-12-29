@@ -1204,7 +1204,7 @@ export type AgentEvidenceView = {
 	observedMs: number | null,
 	text: string,
 	rule: string | null,
-	version: number | null,
+	version: string | null,
 };
 
 export type AgentExplanationView = {
@@ -3395,6 +3395,8 @@ export type ObservedAgentView = {
 	unseen: boolean,
 	/**  The source of the latest evidence for the activity. */
 	source: EvidenceSourceView | null,
+	/**  The screen rule behind the activity, when the screen gave it. */
+	rule: ObservedRuleView | null,
 	/**  Kept through a transient failure or a disconnect; it may have ended. */
 	stale: boolean,
 	/**  Counts this observation's upserts, from 1. */
@@ -3409,6 +3411,13 @@ export type ObservedAgentView = {
 export type ObservedBadgeView = {
 	sessionId: SessionHandle,
 	cliId: string,
+};
+
+/**  A screen rule by name, never any text of the screen. */
+export type ObservedRuleView = {
+	id: string,
+	/**  The version of its rule set. */
+	version: string,
 };
 
 /**  Whether a backend can observe runs; never part of a row. */

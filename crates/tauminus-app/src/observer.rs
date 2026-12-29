@@ -128,7 +128,8 @@ use std::fmt;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use tauminus_domain::agent_status::{
-    Activity, AgentState, Evidence, InputKind, Source, Stamp, TurnResult, result_unseen,
+    Activity, AgentState, Evidence, InputKind, ScreenReport, Source, Stamp, TurnResult,
+    result_unseen,
 };
 use tauminus_domain::osc_status::{AgentQuestion, StatusReport, StatusState};
 use tauminus_domain::{HostRef, SessionId};
@@ -136,7 +137,7 @@ use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 
 use crate::ports::{
-    CliId, ObserverCapability, PaneBinding, ProbeRoot, ProcessIdentity, RunGeneration,
+    CliId, ObserverCapability, PaneBinding, ProbeRoot, ProcessIdentity, RuleRef, RunGeneration,
     UnsupportedReason,
 };
 
@@ -216,6 +217,8 @@ pub struct RunStatus {
     /// [`AgentState::result_serial`].
     pub result_serial: u64,
     pub source: Option<Source>,
+    /// The screen rule behind a [`Source::Screen`] status.
+    pub rule: Option<RuleRef>,
     /// The run is kept through a transient read failure, a failed exit
     /// registration or a disconnect, and may have ended.
     pub stale: bool,
@@ -231,6 +234,7 @@ impl RunStatus {
             result: None,
             result_serial: 0,
             source: None,
+            rule: None,
             stale: false,
         }
     }
@@ -245,8 +249,8 @@ pub struct Observation {
     pub status: RunStatus,
     /// The result serial this device last showed.
     pub seen_serial: u64,
-    /// Counts the requests the run reported, so two of one kind read apart.
-    /// No view carries it.
+    /// Counts the requests of the run, reported or read from its screen, so
+    /// two of one kind read apart. No view carries it.
     pub request: u64,
     /// The request and result serial the run showed when the restore of its
     /// terminal from before this run of the app ended: old news, which no
@@ -304,6 +308,10 @@ pub struct ObservationSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "an item lives until its caller matches it; a box would allocate for every change"
+)]
 pub enum StreamItem {
     Change(ObservationChange),
     /// Changes were lost: take a new snapshot.
@@ -780,14 +788,17 @@ impl Batch<'_> {
     /// the `clear` release hold as for a managed launch. `stamp` numbers the
     /// pane's reports.
     ///
+    /// The screen is read no more once the program reports itself, so what
+    /// the rules said goes with the first report. A `clear` with no report to
+    /// release is none: it changes nothing.
+    ///
     /// Only a report of the root record that names the run's product in
     /// `app` counts, and the root record's release, which Codex sends with
     /// no `app` when it exits: it can only make the activity Unknown. The
-    /// scanner never makes a report of a query. Nothing else
-    /// sets an observed run's activity: a hook needs a launch key the run
-    /// never has, and screen rules, OSC 9, OSC 777, BEL, the title, silence,
-    /// output volume, process presence and exit codes are not proven on
-    /// observed runs. A report read before the run was found, under an
+    /// scanner never makes a report of a query. Besides it only screen rules
+    /// ([`Self::screen_report`]) set an observed run's activity: a hook needs
+    /// a launch key the run never has, and OSC 9, OSC 777, BEL, output volume,
+    /// process presence and exit codes are not proven on observed runs. A report read before the run was found, under an
     /// older generation or for another process is rejected, so output of an
     /// earlier command never reaches a run. Returns whether the row changed.
     ///
@@ -814,41 +825,54 @@ impl Batch<'_> {
         {
             return Err(Rejected::Unbound);
         }
+        let reported = run.state.and_then(|state| state.osc_report());
+        if report.state == StatusState::Clear
+            && reported.is_none_or(|last| last == StatusState::Clear)
+        {
+            return Ok(false);
+        }
+        let last = run.state.map_or_else(
+            || AgentState::discovered(stamp.at),
+            AgentState::forget_screen,
+        );
+        let next = last.apply(Evidence::Osc7501(stamp, report.state));
+        Ok(settle(
+            run,
+            last,
+            next,
+            report.question.as_ref(),
+            None,
+            &mut self.touched,
+        ))
+    }
+
+    /// Applies what the screen rules read of the pane's run (ADR 0051):
+    /// activity, and Unconfirmed for a turn they saw end. Returns whether the
+    /// row changed.
+    ///
+    /// # Errors
+    /// [`Rejected`] as for [`Batch::report`], and [`Rejected::NoRun`] without
+    /// a run.
+    pub fn screen_report(
+        &mut self,
+        session: SessionId,
+        generation: RunGeneration,
+        process: ProcessIdentity,
+        report: ScreenReport,
+        stamp: Stamp,
+        rule: Option<RuleRef>,
+    ) -> Result<bool, Rejected> {
+        let state = &mut *self.state;
+        let pane = current(&mut state.panes, &state.managed, session, generation)?;
+        let run = pane.run.as_mut().ok_or(Rejected::NoRun)?;
+        if run.process != process {
+            return Err(Rejected::IdentityChanged);
+        }
         let last = run
             .state
             .unwrap_or_else(|| AgentState::discovered(stamp.at));
-        let next = last.apply(Evidence::Osc7501(stamp, report.state));
-        run.state = Some(next);
-        let taken = next.confirmation_revision() != last.confirmation_revision();
-        let new_question = report
-            .question
-            .as_ref()
-            .filter(|&question| taken && run.question.as_ref() != Some(question));
-        let asked = taken
-            && next.activity().needs_input()
-            && (new_question.is_some()
-                || !run.status.activity.needs_input()
-                || run.status.input_kind != next.input_kind());
-        if new_question.is_some() {
-            run.question.clone_from(&report.question);
-        }
-        if asked {
-            run.request += 1;
-        }
-        let status = RunStatus {
-            activity: next.activity(),
-            input_kind: next.input_kind(),
-            result: next.result(),
-            result_serial: next.result_serial(),
-            source: next.source(),
-            ..run.status.clone()
-        };
-        if status == run.status && !asked {
-            return Ok(false);
-        }
-        run.status = status;
-        self.touched.insert(run.id);
-        Ok(true)
+        let next = last.apply(Evidence::Screen(stamp, report));
+        Ok(settle(run, last, next, None, rule, &mut self.touched))
     }
 
     /// What the run shows now came with the restore of its terminal from
@@ -1128,6 +1152,50 @@ fn current<'a>(
     } else {
         Err(Rejected::StaleGeneration)
     }
+}
+
+/// Takes what the run's status machine says after new evidence moved it from
+/// `last` to `next`. Evidence that was taken is a new request when the run now
+/// needs input and did not before, asks for another kind or asks `question`,
+/// one not asked last. Returns whether the row changed or the run asked.
+fn settle(
+    run: &mut Run,
+    last: AgentState,
+    next: AgentState,
+    question: Option<&AgentQuestion>,
+    rule: Option<RuleRef>,
+    touched: &mut BTreeSet<ObservationId>,
+) -> bool {
+    run.state = Some(next);
+    let taken = next.confirmation_revision() != last.confirmation_revision();
+    let new_question =
+        question.filter(|&question| taken && run.question.as_ref() != Some(question));
+    let asked = taken
+        && next.activity().needs_input()
+        && (new_question.is_some()
+            || !run.status.activity.needs_input()
+            || run.status.input_kind != next.input_kind());
+    if let Some(question) = new_question {
+        run.question = Some(question.clone());
+    }
+    if asked {
+        run.request += 1;
+    }
+    let status = RunStatus {
+        activity: next.activity(),
+        input_kind: next.input_kind(),
+        result: next.result(),
+        result_serial: next.result_serial(),
+        source: next.source(),
+        rule: rule.filter(|_| next.source() == Some(Source::Screen)),
+        ..run.status.clone()
+    };
+    if status == run.status && !asked {
+        return false;
+    }
+    run.status = status;
+    touched.insert(run.id);
+    true
 }
 
 /// Numbers and sends the net change of each touched run and badge:

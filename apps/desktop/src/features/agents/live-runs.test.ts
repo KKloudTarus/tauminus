@@ -30,6 +30,7 @@ function row(patch: Partial<ObservedAgentView> = {}): ObservedAgentView {
     resultSerial: "0",
     unseen: false,
     source: null,
+    rule: null,
     stale: false,
     revision: 1,
     ...patch,

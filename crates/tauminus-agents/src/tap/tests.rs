@@ -5,12 +5,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tauminus_app::pane_status::PaneStatus;
+use tauminus_app::ports::ScreenCheckpoint;
 use tauminus_domain::HostId;
-use tauminus_domain::agent_status::{Evidence, TurnResult};
+use tauminus_domain::agent_status::{
+    Activity, AgentState, Evidence, HostTime, ScreenReport, TurnResult,
+};
 use tauminus_domain::notify_gate::Notice;
 use tauminus_domain::osc_status::StatusState;
 
 use super::*;
+use crate::pane::SILENCE_AFTER;
 
 struct Backlogged(AgentScreens);
 
@@ -27,6 +31,16 @@ impl ScreenModel for Backlogged {
             signals.try_send(PaneSignal::Restore(false)).unwrap();
         }
         self.0.watch(host, agent, size, signals, status)
+    }
+
+    fn read(
+        &self,
+        host: &HostRef,
+        agent: &str,
+        from: ScreenCheckpoint,
+        signals: mpsc::Sender<PaneSignal>,
+    ) -> Arc<dyn OutputTap> {
+        self.0.read(host, agent, from, signals)
     }
 }
 
@@ -169,31 +183,27 @@ async fn final_report(
 }
 
 const SET: &str = r#"
-format = 1
-agent = "demo"
-version = 1
+id = "demo"
+version = "1"
 
-[[rule]]
-name = "ask"
-region = "rows"
-pattern = '^Allow\?$'
-priority = 30
-activity = "needs-input"
+[[rules]]
+id = "ask"
+state = "blocked"
 kind = "permission"
+priority = 30
+line_regex = ['^Allow\?$']
 
-[[rule]]
-name = "busy"
-region = "rows"
-pattern = 'esc to interrupt'
+[[rules]]
+id = "busy"
+state = "working"
 priority = 20
-activity = "working"
+contains = ["esc to interrupt"]
 
-[[rule]]
-name = "ready"
-region = "rows"
-pattern = '^>'
+[[rules]]
+id = "ready"
+state = "idle"
 priority = 10
-activity = "idle"
+line_regex = ['^>']
 "#;
 
 #[tokio::test(start_paused = true)]
@@ -212,7 +222,7 @@ async fn refusal_after_a_live_resize_clears_permission_on_claude_code_2_1_346() 
 /// No declines the linked repository's permissions and returns to the composer.
 async fn assert_resized_worktree_refusal(stream: &[u8], version: &str) {
     use crate::screen::Screen;
-    use tauminus_domain::agent_status::{Activity, AgentState, HostTime, InputKind};
+    use tauminus_domain::agent_status::InputKind;
 
     // The 14-column welcome banner prints its version across three rows.
     let mut banner = Screen::new(TerminalSize::new(14, 3).unwrap());
@@ -289,6 +299,10 @@ impl OutputTap for Session {
 
     fn missed(&self) {
         self.tap.missed();
+    }
+
+    fn repainted(&self) {
+        self.tap.repainted();
     }
 
     fn end(&self) {
@@ -369,6 +383,10 @@ fn drain(receiver: &mut mpsc::Receiver<PaneSignal>) -> Vec<String> {
                 ..
             } => "weak".to_owned(),
             PaneSignal::Question { .. } => "question".to_owned(),
+            PaneSignal::Evidence {
+                evidence: Evidence::Screen(_, ScreenReport::Withdrawn),
+                rule: None,
+            } => "withdrawn".to_owned(),
             other @ PaneSignal::Evidence { .. } => panic!("{other:?}"),
         });
     }
@@ -398,7 +416,7 @@ async fn evaluation_runs_at_most_every_100_ms_per_pane() {
         let frame: &[u8] = if step % 2 == 0 {
             b"\r\x1b[K> esc to interrupt"
         } else {
-            b"\r\x1b[K> "
+            b"\r\x1b[KAllow?"
         };
         tap.output(frame);
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -699,7 +717,7 @@ async fn a_rule_update_reaches_live_panes_without_new_output() {
     settle().await;
     assert_eq!(drain(&mut receiver), NOTHING);
     let newer = SET
-        .replace("version = 1", "version = 2")
+        .replace("version = \"1\"", "version = \"2\"")
         .replace("'^>'", "'^\\$'");
     screens.update_rules(&newer).unwrap();
     settle().await;
@@ -714,7 +732,7 @@ async fn an_invalid_update_changes_nothing_for_live_panes() {
     settle().await;
     assert_eq!(drain(&mut receiver), ["ready:Idle"]);
     let broken = SET
-        .replace("version = 1", "version = 2")
+        .replace("version = \"1\"", "version = \"2\"")
         .replace("'^>'", "'(>'");
     assert!(screens.update_rules(&broken).is_err());
     settle().await;
@@ -725,7 +743,7 @@ async fn an_invalid_update_changes_nothing_for_live_panes() {
             .unwrap()
             .0
             .version(),
-        1
+        "1"
     );
 }
 
@@ -752,7 +770,7 @@ fn an_invalid_set_is_refused_without_taking_the_write_lock() {
     let screens = Arc::new(AgentScreens::new(book, runtime.handle().clone()));
     assert!(finishes_while_the_book_is_read(&screens, |screens| {
         let broken = SET
-            .replace("version = 1", "version = 2")
+            .replace("version = \"1\"", "version = \"2\"")
             .replace("'^>'", "'(>'");
         assert!(screens.update_rules(&broken).is_err());
     }));
@@ -777,7 +795,7 @@ async fn an_override_reaches_only_panes_on_its_host() {
     settle().await;
     assert_eq!(drain(&mut from_a), ["ready:Idle"]);
     assert_eq!(drain(&mut from_b), ["ready:Idle"]);
-    let mine = SET.replace("name = \"ready\"", "name = \"mine\"");
+    let mine = SET.replace("id = \"ready\"", "id = \"mine\"");
     screens.set_override(host("a"), "demo", &mine).unwrap();
     settle().await;
     assert_eq!(drain(&mut from_a), ["mine:Idle"]);
@@ -1217,6 +1235,127 @@ async fn a_repeated_working_is_passed_on_as_still_working() {
     tap.output(b"\x1b]7501;app=demo:state=working\x07");
     settle().await;
     assert_eq!(drain(&mut receiver), ["still working"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_arrives_on_a_timer_with_no_more_output() {
+    let screens = screens();
+    let (tap, mut receiver) = watch(&screens, &HostRef::Local, "demo");
+    tap.output(b"> ");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(drain(&mut receiver), NOTHING);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(drain(&mut receiver), ["ready:Idle"]);
+}
+
+/// A reader of a CLI typed by hand, from `contents`.
+fn reader(
+    screens: &AgentScreens,
+    contents: Vec<u8>,
+) -> (Arc<dyn OutputTap>, mpsc::Receiver<PaneSignal>) {
+    let (signals, receiver) = mpsc::channel(64);
+    let from = ScreenCheckpoint {
+        size: size(),
+        contents,
+        title: String::new(),
+        progress: String::new(),
+    };
+    let tap = screens.read(&HostRef::Local, "demo", from, signals);
+    (tap, receiver)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reader_reads_no_report_of_its_checkpoint_or_after() {
+    let screens = screens();
+    // More than the queue holds, with a report and a bell in it.
+    let mut contents = b"\x1b]7501;app=demo:state=blocked\x07\x07".to_vec();
+    contents.extend(vec![b' '; QUEUE_BYTES]);
+    contents.extend_from_slice(b"\x1b[H\x1b[2J> ");
+    let (tap, mut receiver) = reader(&screens, contents);
+    settle().await;
+    assert_eq!(drain(&mut receiver), ["ready:Idle"]);
+    tap.output(b"\r\x1b[Kesc to interrupt\x1b]7501;app=demo:state=idle\x07\x07");
+    settle().await;
+    assert_eq!(drain(&mut receiver), ["busy:Working"]);
+    // A holder drew the screen anew: the reader has not seen it.
+    tap.repainted();
+    settle().await;
+    assert_eq!(drain(&mut receiver), ["gap"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reader_counts_silence_on_a_timer_and_an_agents_pane_does_not() {
+    let screens = screens();
+    let (_reader, mut heard) = reader(&screens, b"nothing".to_vec());
+    let (tap, mut managed) = watch(&screens, &HostRef::Local, "demo");
+    tap.output(b"nothing");
+    tokio::time::sleep(Duration::from_millis(2900)).await;
+    assert_eq!(drain(&mut heard), NOTHING);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(drain(&mut heard), ["no-rule-matched:Idle"]);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(drain(&mut heard), NOTHING);
+    assert_eq!(drain(&mut managed), NOTHING);
+    // An agent's pane keeps what it read over a repaint.
+    tap.repainted();
+    settle().await;
+    assert_eq!(drain(&mut managed), NOTHING);
+}
+
+/// Applies what arrived so far to `state`.
+fn apply_all(receiver: &mut mpsc::Receiver<PaneSignal>, mut state: AgentState) -> AgentState {
+    while let Ok(signal) = receiver.try_recv() {
+        if let PaneSignal::Evidence { evidence, .. } = signal {
+            state = state.apply(evidence);
+        }
+    }
+    state
+}
+
+#[tokio::test(start_paused = true)]
+async fn turning_the_rules_off_shows_unknown_until_they_are_restored() {
+    let screens = screens();
+    // A reader of a CLI typed by hand, idle by silence and then by a rule.
+    for contents in ["nothing", "> "] {
+        let (tap, mut receiver) = reader(&screens, contents.into());
+        tokio::time::sleep(SILENCE_AFTER * 2).await;
+        let mut state = apply_all(&mut receiver, AgentState::discovered(HostTime(0)));
+        assert_eq!(state.activity(), Activity::Idle, "{contents}");
+
+        screens.set_override(HostRef::Local, "demo", "").unwrap();
+        tap.output(b"\r\x1b[Kesc to interrupt");
+        tokio::time::sleep(SILENCE_AFTER * 4).await;
+        state = apply_all(&mut receiver, state);
+        assert_eq!(state.activity(), Activity::Unknown, "{contents}");
+
+        assert!(screens.clear_override(&HostRef::Local, "demo"));
+        settle().await;
+        state = apply_all(&mut receiver, state);
+        assert_eq!(state.activity(), Activity::Working, "{contents}");
+        tap.end();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pane_started_with_its_rules_off_shows_unknown_until_they_are_restored() {
+    let screens = screens();
+    screens.set_override(HostRef::Local, "demo", "").unwrap();
+    let (tap, mut managed) = watch(&screens, &HostRef::Local, "demo");
+    let (typed, mut heard) = reader(&screens, b"> esc to interrupt".to_vec());
+    tap.output(b"> esc to interrupt");
+    tokio::time::sleep(SILENCE_AFTER * 2).await;
+    let mut app = apply_all(&mut managed, AgentState::launched(HostTime(0)));
+    let mut hand = apply_all(&mut heard, AgentState::discovered(HostTime(0)));
+    assert_eq!(app.activity(), Activity::Unknown);
+    assert_eq!(hand.activity(), Activity::Unknown);
+
+    assert!(screens.clear_override(&HostRef::Local, "demo"));
+    settle().await;
+    app = apply_all(&mut managed, app);
+    hand = apply_all(&mut heard, hand);
+    assert_eq!(app.activity(), Activity::Working);
+    assert_eq!(hand.activity(), Activity::Working);
+    typed.end();
 }
 
 /// The tap hands each change on with where its report stands, so text after a

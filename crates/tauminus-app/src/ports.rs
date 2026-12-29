@@ -2147,6 +2147,16 @@ pub trait TelnetConnector: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<TerminalStream, ConnectError>>;
 }
 
+/// Why a screen reader decides nothing for now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReaderHold {
+    /// The shell came back to its prompt and no read has found the run in
+    /// front since.
+    Prompt = 1,
+    /// A holder is painting the screen anew, and the picture is not whole.
+    Repaint = 2,
+}
+
 /// Hears a session's output as the view gets it, and its size changes; for
 /// recording. Called on the session's pump: it must never wait.
 pub trait OutputTap: Send + Sync + 'static {
@@ -2155,6 +2165,16 @@ pub trait OutputTap: Send + Sync + 'static {
     /// OSC 7501 changes from a repaint or pending at agent registration.
     /// Called by the pump, between batches. It must never wait.
     fn reported(&self) {}
+    /// A holder drew another screen than the one here. Told to a screen reader
+    /// alone, which is no tap and so does not hear [`Self::repaint`]; its
+    /// [`ReaderHold::Repaint`] stays on. Called on the pump: it must never
+    /// wait.
+    fn repainted(&self) {}
+    /// A screen reader decides nothing while one of its holds is on: it goes
+    /// on drawing what it hears, and its waits keep their start. At the end
+    /// of the last one it draws what is queued before any wait counts. Told
+    /// to a screen reader alone. It must never wait.
+    fn hold(&self, _why: ReaderHold, _held: bool) {}
     /// A picture of a screen the app did not have, every part from `Start`
     /// to `End` in order. `End` comes once the records took the picture's
     /// reports and before [`Self::reported`] says so. Called by the pump. It
@@ -2236,7 +2256,36 @@ pub trait ScreenModel: Send + Sync + 'static {
         signals: mpsc::Sender<PaneSignal>,
         status: Arc<crate::pane_status::PaneStatus>,
     ) -> Arc<dyn OutputTap>;
+
+    /// Starts reading the screen of a CLI typed by hand (ADR 0051), from
+    /// `from`, which may be larger than what the tap queues. Its signals are
+    /// screen evidence and gaps alone: the session's records keep the reports,
+    /// and none in `from` is read.
+    fn read(
+        &self,
+        host: &HostRef,
+        agent: &str,
+        from: ScreenCheckpoint,
+        signals: mpsc::Sender<PaneSignal>,
+    ) -> Arc<dyn OutputTap>;
 }
+
+/// The screen of a session after its output so far, for a reader to start
+/// from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenCheckpoint {
+    pub size: TerminalSize,
+    /// Draws the screen on a blank terminal, the parser's state included.
+    pub contents: Vec<u8>,
+    /// The title the running command set; empty when none.
+    pub title: String,
+    /// Its last `OSC 9;4` report, such as `4;0;`; empty when none.
+    pub progress: String,
+}
+
+/// Makes a reader's tap from the checkpoint it starts at. Called on the
+/// session's pump: it must never wait.
+pub type MakeReader = Box<dyn FnOnce(ScreenCheckpoint) -> Arc<dyn OutputTap> + Send>;
 
 /// What the screen model of one pane reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2272,14 +2321,13 @@ pub enum PaneSignal {
     Restore(bool),
 }
 
-/// The screen rule that matched, and the set it came from.
+/// The screen rule that matched, and the set it came from. Never any text
+/// of the screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleRef {
     pub agent: String,
-    pub version: u32,
+    pub version: String,
     pub rule: String,
-    /// Only the matched text, with controls removed and at most 512 characters.
-    pub evidence: String,
     /// The set is the host's override, not the built-in or updated one.
     pub overridden: bool,
 }

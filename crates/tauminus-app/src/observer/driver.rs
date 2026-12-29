@@ -35,25 +35,58 @@
 //! With no such run they stay in the records until the tracker binds one
 //! (ADR 0051).
 //!
+//! The screen of a bound run is read while its program does not report
+//! itself with OSC 7501: the task asks the session for a reader
+//! ([`ScreenSlot`]) and applies what it says. The reader goes with the run,
+//! its generation and the pane, and with each report the run takes, which
+//! forgets what the screen said. One that lost output, or got no checkpoint,
+//! is replaced after [`RESTART_AFTER`]. A run shown as a badge, such as a
+//! one-shot command, has no reader, nor has a stale run while the shell's prompt
+//! stands between it and the terminal. From a return to the prompt until a read
+//! finds the run again the reader decides nothing and nothing it says counts.
+//!
 //! [`Feed`]: super::feed::Feed
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use tauminus_domain::SessionId;
+use tauminus_domain::agent_status::Evidence as AgentEvidence;
 use tauminus_domain::osc_status::StatusChange;
-use tokio::sync::Notify;
+use tauminus_domain::{HostRef, SessionId};
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::ObservationHub;
 use super::engine::{Action, Evidence, Probe, RunTracker};
-use super::feed::{FeedQueues, Lifecycle, Observed};
+use super::feed::{FeedQueues, Lifecycle, Observed, ScreenSlot};
 use crate::ports::{
-    ExitWatch, ExitWatchError, ForegroundProbe, ForegroundRead, ProcessIdentity, ReadFailure,
-    RunGeneration, WaitEnd,
+    ExitWatch, ExitWatchError, ForegroundProbe, ForegroundRead, PaneSignal, ProcessIdentity,
+    ReadFailure, ReaderHold, RunGeneration, ScreenModel, WaitEnd,
 };
+
+/// How long after a reader broke off a new one starts, so that a flood of
+/// output cannot have a checkpoint taken over and over.
+pub const RESTART_AFTER: Duration = Duration::from_secs(1);
+/// Signals queued from the readers, and by each of them.
+const SIGNALS: usize = 64;
+
+/// A signal of the reader numbered `.1` on session `.0`.
+type FromReader = (SessionId, u64, PaneSignal);
+
+/// The reader of one pane's screen.
+struct Reader {
+    generation: RunGeneration,
+    number: u64,
+    screen: Arc<ScreenSlot>,
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.screen.stop();
+    }
+}
 
 /// The producer's task for one backend. [`run`](Self::run) it on the
 /// runtime.
@@ -65,6 +98,13 @@ pub struct Driver {
     epoch: Instant,
     watches: HashMap<SessionId, Watch>,
     exits: Arc<Notify>,
+    /// What reads screens; none reads none.
+    model: Option<Arc<dyn ScreenModel>>,
+    /// The screen of each tracked session.
+    screens: HashMap<SessionId, Arc<ScreenSlot>>,
+    readers: HashMap<SessionId, Reader>,
+    readers_made: u64,
+    heard: (mpsc::Sender<FromReader>, mpsc::Receiver<FromReader>),
     /// The number of each tracked pane's last resync. Older evidence of the
     /// pane counts no more.
     resynced: HashMap<SessionId, u64>,
@@ -106,9 +146,21 @@ impl Driver {
             epoch: Instant::now(),
             watches: HashMap::new(),
             exits: Arc::new(Notify::new()),
+            model: None,
+            screens: HashMap::new(),
+            readers: HashMap::new(),
+            readers_made: 0,
+            heard: mpsc::channel(SIGNALS),
             resynced: HashMap::new(),
             ending: Vec::new(),
         }
+    }
+
+    /// Reads the screens of bound runs with `model` (ADR 0051).
+    #[must_use]
+    pub fn with_screens(mut self, model: Arc<dyn ScreenModel>) -> Self {
+        self.model = Some(model);
+        self
     }
 
     /// Runs until the feed is gone.
@@ -118,6 +170,8 @@ impl Driver {
         let mut reading: Option<(Vec<Probe>, Reading)> = None;
         let mut evidence_open = true;
         loop {
+            // Whatever the last turn did to the runs, their readers follow.
+            self.follow_screens();
             let due = if reading.is_none() {
                 self.tracker.next_due()
             } else {
@@ -156,6 +210,7 @@ impl Driver {
                 () = &mut timer, if due.is_some() => {
                     reading = self.issue();
                 }
+                Some(signal) = self.heard.1.recv() => self.screen_signal(signal),
                 () = self.queues.updates.come() => self.catch_up(None),
                 item = self.queues.evidence.recv(), if evidence_open => match item {
                     Some(item) => self.catch_up(Some(item)),
@@ -182,7 +237,9 @@ impl Driver {
                 generation,
                 at,
                 status,
+                screen,
             } => {
+                self.screens.insert(session, screen);
                 self.resynced.insert(session, 0);
                 self.tracker.track(session, root, generation);
                 self.tracker.keep(session, status);
@@ -204,6 +261,8 @@ impl Driver {
             self.resynced.remove(&session);
             let actions = self.tracker.forget(session);
             self.perform(actions);
+            self.readers.remove(&session);
+            self.screens.remove(&session);
             // The wait is gone first; the claim, whatever it was, goes.
             self.hub.release(session);
         }
@@ -318,6 +377,93 @@ impl Driver {
                     }
                 }
             }
+        }
+    }
+
+    /// Starts and ends readers so that each pane whose screen is to be read
+    /// has one for its run. O(panes).
+    fn follow_screens(&mut self) {
+        let Some(model) = &self.model else {
+            return;
+        };
+        for (&session, screen) in &self.screens {
+            // Also when the report is withdrawn again by now.
+            if self.tracker.take_reread(session) {
+                self.readers.remove(&session);
+            }
+            let want = self.tracker.screen_to_read(session);
+            let has = self.readers.get(&session).map(|reader| reader.generation);
+            let at_prompt = self.tracker.at_prompt(session);
+            if want.map(|(generation, _)| generation) == has {
+                if let Some(reader) = screen.reader() {
+                    reader.hold(ReaderHold::Prompt, at_prompt);
+                }
+                continue;
+            }
+            // The old one ends before a new one is asked for.
+            self.readers.remove(&session);
+            // At the shell's prompt a new one waits for the read.
+            let Some((generation, cli)) = want.filter(|_| !at_prompt) else {
+                continue;
+            };
+            self.readers_made += 1;
+            let number = self.readers_made;
+            let (signals, received) = mpsc::channel(SIGNALS);
+            let (model, cli) = (Arc::clone(model), cli.as_str().to_owned());
+            screen.read(Box::new(move |from| {
+                model.read(&HostRef::Local, &cli, from, signals)
+            }));
+            tokio::spawn(forward(received, self.heard.0.clone(), session, number));
+            let screen = Arc::clone(screen);
+            let reader = Reader {
+                generation,
+                number,
+                screen,
+            };
+            self.readers.insert(session, reader);
+        }
+    }
+
+    /// What a reader says, if it is still the pane's.
+    fn screen_signal(&mut self, (session, number, signal): FromReader) {
+        // What the session path saw before the reader did counts first, such
+        // as the shell back at its prompt.
+        self.catch_up(None);
+        self.follow_screens();
+        let Some(reader) = self
+            .readers
+            .get(&session)
+            .filter(|reader| reader.number == number)
+        else {
+            return;
+        };
+        match signal {
+            PaneSignal::Evidence {
+                evidence: AgentEvidence::Screen(stamp, report),
+                rule,
+            } => {
+                let Some((generation, process, _)) = self.tracker.bound(session) else {
+                    return;
+                };
+                if generation != reader.generation {
+                    return;
+                }
+                // It takes this for told, so another reads the screen once
+                // the run is found again.
+                if self.tracker.at_prompt(session) {
+                    self.readers.remove(&session);
+                    return;
+                }
+                // A pane the hub let go of since takes nothing.
+                let _ = self.hub.batch(|batch| {
+                    batch.screen_report(session, generation, process, report, stamp, rule)
+                });
+            }
+            // Its screen is not whole: another starts from a checkpoint.
+            PaneSignal::Gap => {
+                self.readers.remove(&session);
+            }
+            _ => {}
         }
     }
 
@@ -483,10 +629,32 @@ impl Driver {
             .collect();
         self.perform(actions);
         self.watches.clear();
+        self.readers.clear();
         for session in sessions {
             self.hub.release(session);
         }
     }
+}
+
+/// Passes one reader's signals on. Once its output was lost, or its tap is
+/// gone with no checkpoint, it says so after [`RESTART_AFTER`].
+async fn forward(
+    mut from: mpsc::Receiver<PaneSignal>,
+    to: mpsc::Sender<FromReader>,
+    session: SessionId,
+    number: u64,
+) {
+    while let Some(signal) = from.recv().await {
+        if signal == PaneSignal::Gap {
+            break;
+        }
+        if to.send((session, number, signal)).await.is_err() {
+            return;
+        }
+    }
+    drop(from);
+    tokio::time::sleep(RESTART_AFTER).await;
+    let _ = to.send((session, number, PaneSignal::Gap)).await;
 }
 
 #[cfg(test)]

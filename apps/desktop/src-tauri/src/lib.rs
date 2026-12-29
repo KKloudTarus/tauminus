@@ -1001,7 +1001,7 @@ fn manage_agents<R: tauri::Runtime>(
         let probe = app
             .try_state::<Arc<dyn tauminus_app::ports::ForegroundProbe>>()
             .map_or(probe, |injected| Arc::clone(&injected));
-        observed_agents::start_observer(sessions, &hub, probe);
+        observed_agents::start_observer(sessions, &hub, probe, screens.clone());
     }
     app.state::<Arc<held::Kept>>().look(
         app.state::<LocalShells>().inner().clone(),

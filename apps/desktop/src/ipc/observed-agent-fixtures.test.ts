@@ -16,6 +16,7 @@ const FIELDS = [
   "result",
   "resultSerial",
   "revision",
+  "rule",
   "sessionId",
   "source",
   "stale",

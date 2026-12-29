@@ -7,7 +7,8 @@
 //! These views are the whole of what an observed run may tell the webview:
 //! the fields of [`OBSERVED_AGENT_FIELDS`] and nothing else. No process id,
 //! path, argument, environment, transcript or message text has a field
-//! here or in the app-level row they are made from. They are desktop-local:
+//! here or in the app-level row they are made from; a screen rule is named
+//! by its id and version. They are desktop-local:
 //! never synced, never sent to a paired phone, never stored.
 //!
 //! An `observationId` is opaque and is not an `AgentKeyView`: it reaches no
@@ -46,7 +47,7 @@ use tauminus_app::observer::{
     ObservationSnapshot, ObservationStream, Observations, ObserverMode, PaneBadge, STREAM_CAPACITY,
     StreamItem,
 };
-use tauminus_app::ports::{ForegroundProbe, ObserverCapability, UnsupportedReason};
+use tauminus_app::ports::{ForegroundProbe, ObserverCapability, ScreenModel, UnsupportedReason};
 use tauminus_domain::HostRef;
 use tauminus_domain::agent_status::{Activity, InputKind, TurnResult};
 use tauri::State;
@@ -68,9 +69,10 @@ pub(crate) fn start_observer(
     sessions: &SessionManager,
     hub: &Arc<ObservationHub>,
     probe: Arc<dyn ForegroundProbe>,
+    screens: Arc<dyn ScreenModel>,
 ) {
     if OBSERVER_MODE == ObserverMode::Passive {
-        tauri::async_runtime::spawn(producer(sessions, hub, probe));
+        tauri::async_runtime::spawn(producer(sessions, hub, probe, screens));
     }
 }
 
@@ -81,11 +83,14 @@ fn producer(
     sessions: &SessionManager,
     hub: &Arc<ObservationHub>,
     probe: Arc<dyn ForegroundProbe>,
+    screens: Arc<dyn ScreenModel>,
 ) -> impl Future<Output = ()> + Send + 'static {
     hub.register_backend(HostRef::Local, probe.capability());
     let (feed, queues) = Feed::new(Arc::clone(hub));
     sessions.set_observer_feed(Arc::new(feed));
-    Driver::new(Arc::clone(hub), probe, queues).run()
+    Driver::new(Arc::clone(hub), probe, queues)
+        .with_screens(screens)
+        .run()
 }
 
 /// Subscriptions the view may hold at once: one store per window, and
@@ -97,7 +102,7 @@ const MAX_BATCH: usize = STREAM_CAPACITY;
 
 /// Every key an [`ObservedAgentView`] serializes, and the only ones it may.
 #[cfg(test)]
-pub(crate) const OBSERVED_AGENT_FIELDS: [&str; 12] = [
+pub(crate) const OBSERVED_AGENT_FIELDS: [&str; 13] = [
     "observationId",
     "sessionId",
     "generation",
@@ -108,6 +113,7 @@ pub(crate) const OBSERVED_AGENT_FIELDS: [&str; 12] = [
     "resultSerial",
     "unseen",
     "source",
+    "rule",
     "stale",
     "revision",
 ];
@@ -136,11 +142,22 @@ pub(crate) struct ObservedAgentView {
     unseen: bool,
     /// The source of the latest evidence for the activity.
     source: Option<EvidenceSourceView>,
+    /// The screen rule behind the activity, when the screen gave it.
+    rule: Option<ObservedRuleView>,
     /// Kept through a transient failure or a disconnect; it may have ended.
     stale: bool,
     /// Counts this observation's upserts, from 1.
     #[specta(type = u32)]
     revision: u64,
+}
+
+/// A screen rule by name, never any text of the screen.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ObservedRuleView {
+    id: String,
+    /// The version of its rule set.
+    version: String,
 }
 
 /// One numbered change of the observed runs. Apply in order; see
@@ -259,6 +276,10 @@ impl TryFrom<&Observation> for ObservedAgentView {
             result_serial: status.result_serial.to_string(),
             unseen: row.unseen(),
             source: status.source.map(Into::into),
+            rule: status.rule.as_ref().map(|rule| ObservedRuleView {
+                id: rule.rule.clone(),
+                version: rule.version.clone(),
+            }),
             stale: status.stale,
             revision: row.revision,
         })

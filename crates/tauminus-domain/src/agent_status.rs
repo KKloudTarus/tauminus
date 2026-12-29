@@ -43,7 +43,11 @@
 //!    changes nothing.
 //! 3. Screen rules set the activity. A turn they see end, or a move to Idle
 //!    while a turn runs, without a result, is Unconfirmed. A prompt the
-//!    screen shows also wins over a live hook or OSC 7501 (rule 8).
+//!    screen shows also wins over a live hook or OSC 7501 (rule 8). Rules
+//!    turned off withdraw the screen ([`ScreenReport::Withdrawn`]): the
+//!    activity it held becomes Unknown and no turn ends, so there is no
+//!    result. They also end a launch's Starting when nothing else has
+//!    reported.
 //! 4. Weak evidence never joins the live set and only suggests Needs input
 //!    with no kind, while no hook, OSC 7501 or screen source is live.
 //!    [`AgentState::source`] then says [`Source::Weak`], and the
@@ -286,6 +290,8 @@ pub enum ScreenReport {
     Working,
     NeedsInput(Option<InputKind>),
     TurnEnded,
+    /// The pane's screen rules were turned off.
+    Withdrawn,
 }
 
 /// What is known of the agent process alone.
@@ -404,6 +410,7 @@ impl Evidence {
                 ScreenReport::Working => Step::Working,
                 ScreenReport::NeedsInput(kind) => Step::NeedsInput(kind),
                 ScreenReport::TurnEnded => Step::End(TurnResult::Unconfirmed),
+                ScreenReport::Withdrawn => Step::Withdraw,
             },
             Self::Weak(_) => Step::Suggest,
             Self::Process(..) => return None,
@@ -424,6 +431,9 @@ enum Step {
     /// OSC 7501 `clear`: the source withdraws its status. A turn in progress
     /// ends Unconfirmed, as at a session end.
     Release,
+    /// Screen rules turned off: the screen withdraws its status, which says
+    /// nothing of how or whether the turn ended.
+    Withdraw,
     SessionEnd,
 }
 
@@ -493,7 +503,9 @@ impl View {
             Step::Release | Step::SessionEnd if self.turn => {
                 (to(Activity::Unknown, Some(TurnResult::Unconfirmed)), true)
             }
-            Step::Release | Step::SessionEnd => (to(Activity::Unknown, self.result), false),
+            Step::Withdraw | Step::Release | Step::SessionEnd => {
+                (to(Activity::Unknown, self.result), false)
+            }
         }
     }
 }
@@ -855,6 +867,16 @@ impl AgentState {
         self
     }
 
+    /// Drops what screen rules said, for a run whose screen is read no more
+    /// while it reports itself (ADR 0051): a prompt seen before must not
+    /// outlive the reading.
+    #[must_use]
+    pub const fn forget_screen(mut self) -> Self {
+        self.screen_danger = None;
+        self.live &= !Source::Screen.bit();
+        self
+    }
+
     /// The source that holds the status: OSC 7501 while it is live, else the
     /// highest live source.
     fn holder(&self) -> Option<Source> {
@@ -910,7 +932,10 @@ impl AgentState {
         if gap_ends {
             self.stale = None;
         }
-        if source == Source::Screen {
+        // Rules turned off say nothing of what is on the screen.
+        if source == Source::Screen
+            && !matches!(evidence, Evidence::Screen(_, ScreenReport::Withdrawn))
+        {
             self.screen_lost = false;
         }
         self
@@ -946,9 +971,13 @@ impl AgentState {
         self.ask(source, step, stamp.at);
         let holder = self.holder();
         let holds = match (source, step) {
+            // Nothing else will say when the launched agent is ready.
+            (Source::Screen, Step::Withdraw) if holder.is_none() => {
+                self.view.activity == Activity::Starting
+            }
             // A withdrawn record says nothing about a status the source did
             // not hold.
-            (_, Step::Release) => holder == Some(source),
+            (_, Step::Release | Step::Withdraw) => holder == Some(source),
             // The program's own report moves the activity, also past a hook
             // that reported first (module rule 2).
             (Source::Osc7501, _) => true,
@@ -957,7 +986,7 @@ impl AgentState {
             }
             _ => holder.is_none_or(|holder| source >= holder),
         };
-        let releases = matches!(step, Step::Release | Step::SessionEnd);
+        let releases = matches!(step, Step::Release | Step::Withdraw | Step::SessionEnd);
         if releases {
             // The source gives up its precedence whether or not it holds the
             // status; while a higher source holds, nothing else changes.

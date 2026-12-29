@@ -992,6 +992,44 @@ fn an_osc_report_with_no_prompt_on_screen_still_sets_the_status() {
 }
 
 #[test]
+fn a_withdrawn_screen_leaves_what_another_source_says() {
+    let prompt = screen(1, ScreenReport::NeedsInput(None));
+    let off = screen(2, ScreenReport::Withdrawn);
+    // A live OSC 7501 report stays, also under the screen's prompt.
+    let both = apply(run(start(), &[osc(1, StatusState::Working), prompt]), off);
+    assert_eq!(both.activity(), Activity::Working);
+    assert_eq!(both.source(), Some(Source::Osc7501));
+    assert_eq!(both.screen_prompt_evidence(), None);
+    // Alone, the screen takes its status and its turn with it, and ends
+    // none: turning rules off says nothing of the turn.
+    let alone = run(start(), &[screen(1, ScreenReport::Working), off]);
+    assert_eq!(alone.activity(), Activity::Unknown);
+    assert_eq!(alone.result(), None);
+    assert_eq!(alone.result_serial(), 0);
+    // An earlier result stays as it was, and the rules turned on again end no
+    // turn with what they see first.
+    let turns = run(
+        start(),
+        &[
+            screen(1, ScreenReport::Working),
+            screen(2, ScreenReport::Idle),
+            screen(3, ScreenReport::Working),
+        ],
+    );
+    let quiet = apply(turns, screen(4, ScreenReport::Withdrawn));
+    for state in [quiet, apply(quiet, screen(5, ScreenReport::Idle))] {
+        assert_eq!(
+            (state.result(), state.result_serial()),
+            (Some(TurnResult::Unconfirmed), turns.result_serial())
+        );
+    }
+    // A launch nothing else reported on is not starting for ever.
+    let launched = apply(AgentState::launched(HostTime(0)), off);
+    assert_eq!(launched.activity(), Activity::Unknown);
+    assert_eq!(launched.result(), None);
+}
+
+#[test]
 fn the_screen_prompt_also_wins_over_a_live_hook() {
     let prompt = ScreenReport::NeedsInput(Some(InputKind::Permission));
     // A hook no longer holds the activity, so the screen has to guard it.
@@ -1150,6 +1188,7 @@ fn random_evidence(rng: &mut Rng, seqs: &mut [u64; 5], at: HostTime) -> Evidence
                 ScreenReport::Working,
                 ScreenReport::NeedsInput(kind),
                 ScreenReport::TurnEnded,
+                ScreenReport::Withdrawn,
             ]),
         ),
         Source::Weak => Evidence::Weak(stamp),
@@ -1573,4 +1612,20 @@ fn late_lines_after_the_exit_follow_the_same_rule() {
     assert_eq!(failed.result(), Some(TurnResult::Failed));
     let late = apply(exited, osc(3, StatusState::Error));
     assert_eq!(late.result(), Some(TurnResult::Failed));
+}
+
+#[test]
+fn a_forgotten_screen_holds_no_prompt_over_the_programs_report() {
+    let stamp = |seq| Stamp {
+        seq,
+        at: HostTime(seq),
+    };
+    let asked = AgentState::discovered(HostTime(0))
+        .apply(Evidence::Screen(stamp(1), ScreenReport::NeedsInput(None)));
+    let report = Evidence::Osc7501(stamp(1), StatusState::Working);
+    // Kept, the prompt would win (rule 8).
+    assert_eq!(asked.apply(report).activity(), Activity::NeedsInput);
+    let working = asked.forget_screen().apply(report);
+    assert_eq!(working.activity(), Activity::Working);
+    assert_eq!(working.source(), Some(Source::Osc7501));
 }

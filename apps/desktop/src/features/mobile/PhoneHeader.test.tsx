@@ -53,6 +53,7 @@ const found = (activity: "needsInput" | "working") => ({
     resultSerial: "0",
     unseen: false,
     source: null,
+    rule: null,
     stale: false,
     revision: 1,
   },

@@ -135,8 +135,9 @@
 //! stale run goes on with the same retries. In front of a fresh one it is
 //! taken for the run's own tool, unless the shell came back to its prompt
 //! since a read found the run: then the run is stale. Disconnect and
-//! suspension, a stopped job included (#1086), are never an exit: a dropped
-//! link marks the run stale and stops reading until
+//! suspension, a stopped job included (#1086), are never an exit. A stopped
+//! job read at the prompt counts as a return to it, also in a shell that
+//! sends no marks. A dropped link marks the run stale and stops reading until
 //! [`rebind`](RunTracker::rebind).
 //!
 //! [`ForegroundProbe::read`]: crate::ports::ForegroundProbe::read
@@ -152,6 +153,7 @@ use super::{Batch, Rebound, Rejected, RunStatus};
 use crate::pane_status::PaneStatus;
 use crate::ports::{
     Candidate, CliId, ExitWatchError, ForegroundRead, ProbeRoot, ProcessIdentity, RunGeneration,
+    Unavailable,
 };
 
 /// How often a pane with a badge is read again, in milliseconds.
@@ -280,6 +282,10 @@ struct Pane {
     /// The bound run's process, and whether it is stale. Its status lives
     /// in the hub alone: another producer may have changed it since.
     bound: Option<(ProcessIdentity, bool)>,
+    /// The bound run's CLI.
+    cli: Option<CliId>,
+    /// The run took a status report since its reader was last looked at.
+    reread: bool,
     /// The command the bound run is in: the records' when the latest read
     /// that found it was issued. It takes the changes of no other.
     command: u64,
@@ -351,6 +357,8 @@ impl Pane {
             interactive: None,
             pending: None,
             bound: None,
+            cli: None,
+            reread: false,
             command: 0,
             found: 0,
             verified: 0,
@@ -667,6 +675,7 @@ impl Pane {
         self.pending = None;
         self.seen = None;
         self.bound = None;
+        self.cli = None;
         self.failures = 0;
         self.watch_missing = false;
         self.watch_failures = 0;
@@ -730,6 +739,19 @@ impl Pane {
         let since = self.verified..=issued;
         let mut prompts = [self.returned, self.prompted].into_iter().flatten();
         self.fresh_run() && prompts.any(|at| since.contains(&at))
+    }
+
+    /// Whether the run is stale and the shell came back to its prompt since a
+    /// read found it: what the terminal shows then is not the run's.
+    fn left_behind(&self) -> bool {
+        self.stale_run() && self.unverified_since_prompt()
+    }
+
+    /// Whether the shell came back to its prompt since a read found the bound
+    /// run.
+    fn unverified_since_prompt(&self) -> bool {
+        let prompt = self.returned.max(self.prompted);
+        self.bound.is_some() && prompt.is_some_and(|at| at >= self.verified)
     }
 
     /// Once nothing more is due, a command remembered during the window
@@ -841,7 +863,7 @@ impl RunTracker {
         session: SessionId,
         change: StatusChange,
     ) {
-        let Some(pane) = self.panes.get(&session) else {
+        let Some(pane) = self.panes.get_mut(&session) else {
             return;
         };
         let Some((process, _)) = pane.bound else {
@@ -861,7 +883,9 @@ impl RunTracker {
                 };
                 batch
                     .status_report(session, generation, process, &report, stamp)
-                    .and_then(|_| {
+                    .and_then(|changed| {
+                        // A report that changed nothing leaves the reader be.
+                        pane.reread |= changed;
                         if restored {
                             batch.restored(session, generation, process)?;
                         }
@@ -918,7 +942,8 @@ impl RunTracker {
         let old = self.panes.remove(&from);
         let mut pane = Pane::new(root, generation);
         let mut actions = vec![Action::DropWatch { session: from }];
-        if kept && let Some((process, _)) = old.and_then(|p| p.bound) {
+        if kept && let Some((process, cli)) = old.and_then(|p| Some((p.bound?.0, p.cli))) {
+            pane.cli = cli;
             pane.bound = Some((process, true));
             pane.found = now;
             actions.push(Action::WatchExit {
@@ -1112,6 +1137,35 @@ impl RunTracker {
             .map(|(process, _)| (pane.generation, process, pane.found))
     }
 
+    /// The bound run whose screen is to be read, and its CLI: not while its
+    /// link is down, nor while its program reports itself with OSC 7501, nor
+    /// while it is stale behind a prompt of the shell, until a read finds it
+    /// in front again.
+    pub fn screen_to_read(&self, session: SessionId) -> Option<(RunGeneration, &CliId)> {
+        let pane = self.panes.get(&session)?;
+        let cli = pane.cli.as_ref()?;
+        let hidden = pane.dropped || pane.left_behind() || pane.reported(cli, pane.command);
+        (pane.bound.is_some() && !hidden).then_some((pane.generation, cli))
+    }
+
+    /// Whether the shell came back to its prompt and no read has found the
+    /// bound run in front since: what the terminal shows may be another
+    /// program's, so nothing its screen says counts.
+    pub fn at_prompt(&self, session: SessionId) -> bool {
+        self.panes
+            .get(&session)
+            .is_some_and(Pane::unverified_since_prompt)
+    }
+
+    /// Whether the pane's run took a status report since the last call. It
+    /// forgot what its screen had said then, so a reader that told of it must
+    /// not keep it as told.
+    pub fn take_reread(&mut self, session: SessionId) -> bool {
+        self.panes
+            .get_mut(&session)
+            .is_some_and(|pane| std::mem::take(&mut pane.reread))
+    }
+
     /// When the next read falls due, for the caller's timer.
     pub fn next_due(&self) -> Option<u64> {
         self.panes
@@ -1176,6 +1230,7 @@ impl RunTracker {
         }
         pane.in_flight = None;
         let mut actions = Vec::new();
+        let suspended = matches!(read, ForegroundRead::Unavailable(Unavailable::Suspended));
         match read {
             ForegroundRead::NoForeground => {
                 if let Some(status) = &pane.status {
@@ -1250,6 +1305,11 @@ impl RunTracker {
                 }
             }
             ForegroundRead::Unavailable(_) | ForegroundRead::Failed(_) => {
+                // The shell is at its prompt with the job stopped, also in a
+                // shell that sends no marks: that is a return to the prompt.
+                if suspended {
+                    pane.prompted = pane.prompted.max(Some(probe.issued));
+                }
                 if let Err(rejected) = self.failed(batch, session, now) {
                     return self.lost(session, rejected);
                 }
@@ -1340,6 +1400,7 @@ impl RunTracker {
             // The run replaces the badge in the hub.
             pane.badge = None;
             pane.bound = Some((candidate.process, false));
+            pane.cli = Some(candidate.cli.clone());
             pane.command = probe.command;
             pane.found = now;
             pane.verified = probe.issued;

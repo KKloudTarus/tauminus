@@ -13,18 +13,24 @@
 //! then sends [`PaneSignal::Gap`] and starts a blank screen. Memory per
 //! pane: the queue, plus one [`PaneScreen`].
 //!
+//! The screen of a CLI typed by hand is read by the same worker
+//! ([`ScreenModel::read`]): it starts from a checkpoint, which does not go
+//! through the queue, and takes no reports.
+//!
 //! OSC 7501 is read by the session's scanner, which keeps the reports in its
 //! [`PaneStatus`] before the tap hears the batch. The tap drains the ordered
 //! changes there and queues them with the batch, so the worker takes both in
 //! the stream's order. Those of output it drops wait in the tap for the next
 //! message, or for the queue to empty.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tauminus_app::pane_status::PaneStatus;
-use tauminus_app::ports::{OutputTap, PaneSignal, Repaint, ScreenModel};
+use tauminus_app::ports::{
+    OutputTap, PaneSignal, ReaderHold, Repaint, ScreenCheckpoint, ScreenModel,
+};
 use tauminus_domain::agent_status::HostTime;
 use tauminus_domain::osc_status::{MAX_CHANGES, StatusChange};
 use tauminus_domain::{HostRef, TerminalSize};
@@ -96,7 +102,7 @@ impl AgentScreens {
         agent: &str,
         src: &str,
     ) -> Result<Change, RuleBookError> {
-        let set = RuleSet::parse(src)?;
+        let set = RuleSet::parse_for(agent, src)?;
         self.edit(|book| book.set_override_with(host, agent, set))
     }
 
@@ -123,6 +129,17 @@ impl ScreenModel for AgentScreens {
     ) -> Arc<dyn OutputTap> {
         self.open(host, agent, size, signals, status)
     }
+
+    fn read(
+        &self,
+        host: &HostRef,
+        agent: &str,
+        from: ScreenCheckpoint,
+        signals: mpsc::Sender<PaneSignal>,
+    ) -> Arc<dyn OutputTap> {
+        let pane = PaneScreen::typed_by_hand(from.size, agent, Arc::clone(&self.sequence));
+        self.start(host, agent, pane, from.size, signals, None, Some(from))
+    }
 }
 
 impl AgentScreens {
@@ -133,6 +150,25 @@ impl AgentScreens {
         size: TerminalSize,
         signals: mpsc::Sender<PaneSignal>,
         status: Arc<PaneStatus>,
+    ) -> Arc<PaneTap> {
+        // Another program's reports in this pane are not the agent's.
+        status.records().expect(agent);
+        let pane = PaneScreen::new(size, agent, Arc::clone(&self.sequence));
+        self.start(host, agent, pane, size, signals, Some(status), None)
+    }
+
+    /// Spawns the worker of `pane` and gives its tap. The worker loads `from`
+    /// before it reads the queue.
+    #[expect(clippy::too_many_arguments, reason = "the parts of one new pane")]
+    fn start(
+        &self,
+        host: &HostRef,
+        agent: &str,
+        pane: PaneScreen,
+        size: TerminalSize,
+        signals: mpsc::Sender<PaneSignal>,
+        status: Option<Arc<PaneStatus>>,
+        from: Option<ScreenCheckpoint>,
     ) -> Arc<PaneTap> {
         let (queue, messages) = mpsc::channel(QUEUE_MESSAGES);
         let shared = Arc::new(Shared {
@@ -146,11 +182,11 @@ impl AgentScreens {
                 picture: None,
             }),
             wake: Notify::new(),
+            holds: AtomicU8::new(0),
         });
-        // Another program's reports in this pane are not the agent's.
-        status.records().expect(agent);
         let worker = Worker {
-            pane: PaneScreen::new(size, agent, Arc::clone(&self.sequence)),
+            pane,
+            from,
             host: host.clone(),
             agent: agent.to_owned(),
             book: Arc::clone(&self.book),
@@ -192,8 +228,10 @@ struct Shared {
     /// Output bytes in the queue; the worker takes off what it reads.
     queued: AtomicUsize,
     inlet: Mutex<Inlet>,
-    /// Tells an idle worker about a loss.
+    /// Tells an idle worker about a loss or the end of a hold.
     wake: Notify,
+    /// The [`ReaderHold`]s that are on.
+    holds: AtomicU8,
 }
 
 /// The sending end and the loss, under one lock. The tap queues and marks
@@ -292,8 +330,9 @@ fn unplaced(changes: Vec<StatusChange>) -> Vec<(usize, StatusChange)> {
 #[derive(Debug)]
 struct PaneTap {
     shared: Arc<Shared>,
-    /// The session's records, drained on its pump.
-    status: Arc<PaneStatus>,
+    /// The session's records, drained on its pump; none for a reader of a
+    /// CLI typed by hand.
+    status: Option<Arc<PaneStatus>>,
 }
 
 impl Drop for PaneTap {
@@ -310,8 +349,22 @@ impl PaneTap {
     /// worker, which sends the gap once it has read what is queued before.
     fn lose(&self, inlet: &mut Inlet) {
         inlet.lost = true;
-        owe(&mut inlet.owed, unplaced(self.status.records().drain()));
+        owe(&mut inlet.owed, unplaced(self.drain()));
         self.shared.wake.notify_one();
+    }
+
+    /// The status changes the session's records have for this pane.
+    fn drain(&self) -> Vec<StatusChange> {
+        self.status
+            .as_ref()
+            .map_or_else(Vec::new, |status| status.records().drain())
+    }
+
+    /// As [`Self::drain`], each change with its offset in the batch.
+    fn drain_at(&self) -> Vec<(usize, StatusChange)> {
+        self.status
+            .as_ref()
+            .map_or_else(Vec::new, |status| status.records().drain_at())
     }
 
     /// Queues the message `make` builds, of `bytes` output bytes, carrying
@@ -335,7 +388,7 @@ impl PaneTap {
         let Some(slot) = slot else {
             // As `lose` does, on the fields apart: the queue is borrowed.
             inlet.lost = true;
-            owe(&mut inlet.owed, unplaced(self.status.records().drain()));
+            owe(&mut inlet.owed, unplaced(self.drain()));
             shared.wake.notify_one();
             return;
         };
@@ -344,7 +397,7 @@ impl PaneTap {
         let message = make();
         // A resize comes between batches, and carries none.
         let changes = if matches!(message, Message::Output(_) | Message::Picture(..)) {
-            owe(&mut inlet.owed, self.status.records().drain_at());
+            owe(&mut inlet.owed, self.drain_at());
             std::mem::take(&mut inlet.owed)
         } else {
             Vec::new()
@@ -416,7 +469,7 @@ impl OutputTap for PaneTap {
             }
         };
         if let Some(picture) = picture {
-            let restore = self.status.restored();
+            let restore = self.status.as_ref().is_some_and(|status| status.restored());
             self.offer(picture.len(), || Message::Picture(picture, restore));
         }
     }
@@ -433,11 +486,26 @@ impl OutputTap for PaneTap {
     /// The changes wait for the queue to empty, behind what was printed
     /// before them.
     fn reported(&self) {
-        owe(
-            &mut lock(&self.shared.inlet).owed,
-            unplaced(self.status.records().drain()),
-        );
+        owe(&mut lock(&self.shared.inlet).owed, unplaced(self.drain()));
         self.shared.wake.notify_one();
+    }
+
+    /// A reader's screen is not the one drawn anew: it is a loss to it. An
+    /// agent's pane takes the picture in [`Self::repaint`].
+    fn repainted(&self) {
+        if self.status.is_none() {
+            lock(&self.shared.inlet).lost = true;
+            self.shared.wake.notify_one();
+        }
+    }
+
+    fn hold(&self, why: ReaderHold, held: bool) {
+        let holds = &self.shared.holds;
+        if held {
+            holds.fetch_or(why as u8, Ordering::Release);
+        } else if holds.fetch_and(!(why as u8), Ordering::Release) & why as u8 != 0 {
+            self.shared.wake.notify_one();
+        }
     }
 
     /// Closes the queue: the worker reads what is in it, sends a gap still
@@ -449,6 +517,8 @@ impl OutputTap for PaneTap {
 
 struct Worker {
     pane: PaneScreen,
+    /// The checkpoint to start from.
+    from: Option<ScreenCheckpoint>,
     host: HostRef,
     agent: String,
     book: Arc<RwLock<RuleBook>>,
@@ -460,15 +530,36 @@ struct Worker {
 
 impl Worker {
     async fn run(mut self) {
+        // Larger than the queue may be, so it does not go through it.
+        if let Some(from) = self.from.take() {
+            self.pane.load(&from);
+        }
         let mut out = Vec::new();
         let mut book_open = true;
+        let mut was_held = false;
         loop {
-            let due = self.pane.due(Instant::now());
+            let held = self.shared.holds.load(Ordering::Acquire) != 0;
+            if std::mem::replace(&mut was_held, held) && !held {
+                // What is queued at the end of a hold is drawn before a wait
+                // the hold outlasted counts.
+                while let Ok(message) = self.messages.try_recv() {
+                    self.apply(message, &mut out);
+                }
+                self.claim_loss(&mut out);
+                if !self.send(&mut out).await {
+                    return;
+                }
+            }
+            let due = self.pane.due(Instant::now()).filter(|_| !held);
             tokio::select! {
                 // The deadline first, so a flood of output cannot starve
                 // the rules.
                 biased;
                 () = tokio::time::sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {
+                    // Put on since the wait was set.
+                    if self.shared.holds.load(Ordering::Acquire) != 0 {
+                        continue;
+                    }
                     let rules = read(&self.book).rules_for(&self.host, &self.agent);
                     if let Some(signal) = self.pane.evaluate(Instant::now(), now(), rules.as_ref())
                         && self.signals.send(signal).await.is_err()

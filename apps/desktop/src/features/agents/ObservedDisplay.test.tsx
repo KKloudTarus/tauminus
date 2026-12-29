@@ -44,6 +44,7 @@ function observed(patch: Partial<ObservedAgentView> & { sessionId: string }): Ob
     resultSerial: "0",
     unseen: false,
     source: null,
+    rule: null,
     stale: false,
     revision: 1,
     ...patch,
@@ -459,6 +460,33 @@ it("counts a found run that waits once in Needs input, and only focuses it", asy
         .getByRole("button", { name: /Claude Code/ }),
     )
     .toHaveLength(0);
+});
+
+it("names the screen rule and its version in Session info, and no text of the screen", async () => {
+  const shell = await boot();
+  shell.workspace.newTab(HOME_TERMINAL);
+  const [first] = await sessions(shell, 1);
+  source.put(
+    observed({
+      sessionId: first!,
+      activity: "working",
+      source: "screen",
+      rule: { id: "esc_cancel_working", version: "2026.06.10.1" },
+    }),
+  );
+  shell.tabs.showSessionInfo(shell.workspace.activeTab!.id);
+  const section = page.getByRole("region", { name: "Agent status" });
+  const field = (name: string) =>
+    [...section.element().querySelectorAll("dt")].find((dt) => dt.textContent === name)
+      ?.nextElementSibling?.textContent;
+  await vi.waitFor(() => expect(field("Source")).toBe("Screen rules"));
+  expect(field("Matched rule")).toBe("esc_cancel_working");
+  expect(field("Rule set version")).toBe("2026.06.10.1");
+  expect(section.element().querySelector("pre")).toBeNull();
+  // A report takes over: no rule is named.
+  source.put(observed({ sessionId: first!, source: "osc7501", revision: 2 }));
+  await vi.waitFor(() => expect(field("Source")).toBe("OSC 7501"));
+  expect(field("Matched rule")).toBeUndefined();
 });
 
 it("marks a found run's result seen once its pane is on show, and not before", async () => {

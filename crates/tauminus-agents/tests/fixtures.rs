@@ -10,44 +10,61 @@
 //! and codex-cli 0.173.0; paths were rewritten to equal-length stand-ins.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tauminus_agents::pane::{PaneScreen, Sequence};
-use tauminus_agents::rules::{MAX_ROWS, Verdict};
-use tauminus_agents::{RuleBook, Screen, Tail};
-use tauminus_app::observer::Observations;
-use tauminus_app::observer::fake::{FakeProducer, status};
+use tauminus_agents::pane::{IDLE_AFTER, NO_MATCH, PaneScreen, Sequence};
+use tauminus_agents::rules::{Input, Rule, RuleSet};
+use tauminus_agents::tap::QUEUE_BYTES;
+use tauminus_agents::{AgentScreens, RuleBook, Screen};
+use tauminus_app::observer::driver::Driver;
+use tauminus_app::observer::fake::{FakeProbe, FakeProducer, identity, status};
+use tauminus_app::observer::feed::Feed;
+use tauminus_app::observer::{
+    ChangeKind, ObservationHub, Observations, ObserverMode, RunStatus, StreamItem,
+};
 use tauminus_app::pane_status::PaneStatus;
-use tauminus_app::ports::PaneSignal;
+use tauminus_app::ports::{
+    Candidate, CliId, ForegroundProbe, ForegroundRead, ObserverCapability, OutputTap, PaneSignal,
+    ProbeRoot, ReaderHold, Repaint, ScreenCheckpoint, ScreenModel, TerminalEvent, TerminalInput,
+    TerminalStream, Terminator, Unavailable,
+};
+use tauminus_app::{SessionConfig, SessionManager};
 use tauminus_domain::agent_gate::{Refusal, check};
 use tauminus_domain::agent_status::{
-    Activity, AgentState, Evidence, HostTime, InputKind, ScreenReport,
+    Activity, AgentState, Evidence, HostTime, InputKind, ScreenReport, Source, TurnResult,
 };
 use tauminus_domain::osc_status::{OscScanner, OscSignal, StatusState};
-use tauminus_domain::{HostRef, TerminalSize};
+use tauminus_domain::{HostRef, SessionId, SessionMeta, TerminalSize};
+use tokio::runtime::Handle;
+use tokio::sync::mpsc;
 
 const PERMISSION: ScreenReport = ScreenReport::NeedsInput(Some(InputKind::Permission));
 
 /// The state, the rule expected to match, and its activity.
 const CLAUDE: [(&str, &str, ScreenReport); 8] = [
     ("start", "folder-trust", PERMISSION),
-    ("idle", "prompt", ScreenReport::Idle),
-    ("typed", "prompt", ScreenReport::Idle),
-    ("working", "working", ScreenReport::Working),
-    ("permission", "tool-permission", PERMISSION),
-    ("denied", "prompt", ScreenReport::Idle),
-    ("working2", "working", ScreenReport::Working),
-    ("answered", "prompt", ScreenReport::Idle),
+    ("idle", "live_prompt_box", ScreenReport::Idle),
+    ("typed", "live_prompt_box", ScreenReport::Idle),
+    ("working", "live_turn_working", ScreenReport::Working),
+    ("permission", "bash_permission_prompt", PERMISSION),
+    ("denied", "live_prompt_box", ScreenReport::Idle),
+    ("working2", "live_turn_working", ScreenReport::Working),
+    ("answered", "live_prompt_box", ScreenReport::Idle),
 ];
 
 const CODEX: [(&str, &str, ScreenReport); 6] = [
-    ("start", "shortcuts-hint", ScreenReport::Idle),
-    ("typed", "composer", ScreenReport::Idle),
-    ("working", "working", ScreenReport::Working),
-    ("permission", "command-approval", PERMISSION),
-    ("denied", "shortcuts-hint", ScreenReport::Idle),
-    ("answered", "shortcuts-hint", ScreenReport::Idle),
+    ("start", "osc_title_idle", ScreenReport::Idle),
+    ("typed", "osc_title_idle", ScreenReport::Idle),
+    ("working", "osc_title_working", ScreenReport::Working),
+    (
+        "permission",
+        "osc_title_blocked",
+        ScreenReport::NeedsInput(None),
+    ),
+    ("denied", "osc_title_idle", ScreenReport::Idle),
+    ("answered", "osc_title_idle", ScreenReport::Idle),
 ];
 
 struct Fixture {
@@ -56,6 +73,17 @@ struct Fixture {
     /// The rows the terminal showed.
     rows: Vec<String>,
     title: String,
+}
+
+/// The rule of `set` that matches `screen`.
+fn matching<'a>(set: &'a RuleSet, screen: &Screen) -> Option<&'a Rule> {
+    let mut content = String::new();
+    screen.content(&mut content);
+    set.evaluate(Input {
+        screen: &content,
+        title: screen.title(),
+        progress: screen.progress(),
+    })
 }
 
 fn dir(agent: &str) -> PathBuf {
@@ -117,51 +145,36 @@ fn the_grid_shows_what_the_terminal_showed() {
 
 #[test]
 fn a_five_column_prompt_matches_its_single_row_rule() {
-    let rule = tauminus_agents::rules::RuleSet::parse(
+    let set = RuleSet::parse(
         r#"
-format = 1
-agent = "codex"
-version = 1
-[[rule]]
-name = "prompt"
-region = "rows"
-rows = 2
-pattern = '^abc☰x$'
-priority = 1
-activity = "working"
+id = "codex"
+[[rules]]
+id = "prompt"
+state = "working"
+region = "bottom_non_empty_lines(2)"
+line_regex = ['^abc☰x$']
 "#,
     )
     .unwrap();
     let mut screen = Screen::new(TerminalSize::new(5, 2).unwrap());
     screen.feed("abc☰x".as_bytes());
-    let mut tail = Tail::default();
-    screen.tail(MAX_ROWS, &mut tail);
-    let Verdict::Matched(found) = rule.evaluate(screen.title(), &tail) else {
-        panic!("expected the five-column prompt on one row");
-    };
+    let found = matching(&set, &screen).expect("the five-column prompt on one row");
     assert_eq!(found.name(), "prompt");
-    assert_eq!(found.report(), ScreenReport::Working);
+    assert_eq!(found.report(), Some(ScreenReport::Working));
 }
 
 #[test]
 fn saved_screens_match_the_expected_rule_and_activity() {
     let book = RuleBook::built_in();
-    let mut tail = Tail::default();
+    let mut wrong = Vec::new();
     for (fixture, agent, rule, report) in fixtures() {
         let (set, _) = book.rules_for(&HostRef::Local, agent).unwrap();
-        fixture.screen.tail(MAX_ROWS, &mut tail);
-        match set.evaluate(fixture.screen.title(), &tail) {
-            Verdict::Matched(found) => {
-                assert_eq!(
-                    (found.name(), found.report()),
-                    (rule, report),
-                    "{}",
-                    fixture.name
-                );
-            }
-            other => panic!("{}: {other:?}", fixture.name),
+        let found = matching(&set, &fixture.screen).map(|found| (found.name(), found.report()));
+        if found != Some((rule, Some(report))) {
+            wrong.push((fixture.name.clone(), found.map(|(n, r)| (n.to_owned(), r))));
         }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Claude Code 2.1.345 on Windows `ConPTY` (#838). The 64-column capture
@@ -199,8 +212,9 @@ fn windows_workspace_trust_reports_permission_until_the_composer_returns() {
         // The same dialog in the transcript above a live composer.
         let composer = format!("\x1b[{rows};1H\r\n? for shortcuts");
         pane.feed(composer.as_bytes(), HostTime(2), &mut signals);
+        assert_eq!(pane.evaluate(now, HostTime(2), Some(&rules)), None);
         assert!(matches!(
-            pane.evaluate(now, HostTime(2), Some(&rules)),
+            pane.evaluate(now + IDLE_AFTER, HostTime(2), Some(&rules)),
             Some(PaneSignal::Evidence {
                 evidence: Evidence::Screen(_, ScreenReport::Idle),
                 ..
@@ -222,12 +236,10 @@ fn a_linked_worktree_reports_permission_at_both_repository_notice_sizes() {
         let path = dir("claude-code").join(format!("scope-{cols}x{rows}.bin"));
         let mut screen = Screen::new(TerminalSize::new(cols, rows).unwrap());
         screen.feed(&std::fs::read(path).unwrap());
-        let mut tail = Tail::default();
-        screen.tail(MAX_ROWS, &mut tail);
-        let Verdict::Matched(rule) = rules.evaluate(screen.title(), &tail) else {
+        let Some(rule) = matching(&rules, &screen) else {
             panic!("the {cols}-column repository trust controls must report permission");
         };
-        assert_eq!(rule.report(), PERMISSION);
+        assert_eq!(rule.report(), Some(PERMISSION));
     }
 }
 
@@ -263,13 +275,12 @@ fn declining_repository_permissions_returns_the_running_agent_to_idle() {
             from = to;
             // The pane deduplicates consecutive reports. Check each selection
             // still matches, as well as the activity its reports produce.
-            let mut tail = Tail::default();
-            pane.screen().tail(MAX_ROWS, &mut tail);
-            let Verdict::Matched(rule) = rules.0.evaluate(pane.screen().title(), &tail) else {
+            let Some(rule) = matching(&rules.0, pane.screen()) else {
                 panic!("no active screen rule at byte {to} on the {cols}-column screen");
             };
-            assert_eq!(rule.report(), expected, "at {to}");
+            assert_eq!(rule.report(), Some(expected), "at {to}");
             signals.extend(pane.evaluate(now, at, Some(&rules)));
+            signals.extend(pane.evaluate(now + IDLE_AFTER, at, Some(&rules)));
             state = applied(state, &signals);
             if expected == PERMISSION {
                 assert_eq!(state.activity(), Activity::NeedsInput);
@@ -290,9 +301,7 @@ fn a_short_composer_box_needs_its_live_mode_footer() {
     let is_idle = |cols, text: &str| {
         let mut screen = Screen::new(TerminalSize::new(cols, 24).unwrap());
         screen.feed(text.as_bytes());
-        let mut tail = Tail::default();
-        screen.tail(MAX_ROWS, &mut tail);
-        matches!(rules.evaluate(screen.title(), &tail), Verdict::Matched(rule) if rule.report() == ScreenReport::Idle)
+        matching(&rules, &screen).is_some_and(|rule| rule.report() == Some(ScreenReport::Idle))
     };
     let border = "─".repeat(14);
     let composer = format!("{border}\r\n>\r\n{border}");
@@ -359,12 +368,7 @@ fn quoting_trust_text_without_the_active_dialog_does_not_report_permission() {
     ] {
         let mut screen = Screen::new(TerminalSize::new(100, 24).unwrap());
         screen.feed(quote.as_bytes());
-        let mut tail = Tail::default();
-        screen.tail(MAX_ROWS, &mut tail);
-        assert!(matches!(
-            rules.evaluate(screen.title(), &tail),
-            Verdict::NoMatch
-        ));
+        assert!(matching(&rules, &screen).is_none(), "{quote}");
     }
 }
 
@@ -387,10 +391,8 @@ fn repository_trust_requires_the_notice_one_selection_and_a_live_footer() {
     ] {
         let mut screen = Screen::new(TerminalSize::new(100, 36).unwrap());
         screen.feed(quote.as_bytes());
-        let mut tail = Tail::default();
-        screen.tail(MAX_ROWS, &mut tail);
-        if let Verdict::Matched(rule) = rules.evaluate(screen.title(), &tail) {
-            assert_ne!(rule.report(), PERMISSION, "{quote}");
+        if let Some(rule) = matching(&rules, &screen) {
+            assert_ne!(rule.report(), Some(PERMISSION), "{quote}");
         }
     }
 }
@@ -400,12 +402,11 @@ fn a_shell_screen_matches_no_built_in_rule() {
     let book = RuleBook::built_in();
     let mut screen = Screen::new(TerminalSize::new(200, 50).unwrap());
     screen.feed(b"\x1b]2;user@host: ~\x07$ ls\r\nCargo.toml  src\r\n$ echo 'Do you want to proceed?'\r\nDo you want to proceed?\r\n$ ");
-    let mut tail = Tail::default();
-    screen.tail(MAX_ROWS, &mut tail);
-    for agent in ["claude-code", "codex"] {
+    // Codex says Idle with any title that shows no turn and no question.
+    for (agent, expected) in [("claude-code", None), ("codex", Some("osc_title_idle"))] {
         let (set, _) = book.rules_for(&HostRef::Local, agent).unwrap();
-        let verdict = set.evaluate(screen.title(), &tail);
-        assert!(matches!(verdict, Verdict::NoMatch), "{agent}: {verdict:?}");
+        let found = matching(&set, &screen).map(Rule::name);
+        assert_eq!(found, expected, "{agent}");
     }
 }
 
@@ -415,12 +416,10 @@ fn verdict_on(agent: &str, text: &str) -> (String, ScreenReport) {
     let (set, _) = book.rules_for(&HostRef::Local, agent).unwrap();
     let mut screen = Screen::new(TerminalSize::new(200, 50).unwrap());
     screen.feed(text.as_bytes());
-    let mut tail = Tail::default();
-    screen.tail(MAX_ROWS, &mut tail);
-    match set.evaluate(screen.title(), &tail) {
-        Verdict::Matched(rule) => (rule.name().to_owned(), rule.report()),
-        other => panic!("{agent}: {other:?}"),
-    }
+    let Some(rule) = matching(&set, &screen) else {
+        panic!("{agent}: no rule matches");
+    };
+    (rule.name().to_owned(), rule.report().unwrap())
 }
 
 #[test]
@@ -436,19 +435,22 @@ fn a_permission_dialog_quoted_above_the_idle_box_is_idle() {
     );
     assert_eq!(
         verdict_on("claude-code", &boxed),
-        ("prompt".to_owned(), ScreenReport::Idle)
+        ("live_prompt_box".to_owned(), ScreenReport::Idle)
     );
     let codex = "• The approval dialog reads:\r\n  Would you like to run the following command?\r\n  $ ls\r\n  Press enter to confirm or esc to cancel\r\n\r\n› \r\n\r\n  ? for shortcuts";
-    assert_eq!(
-        verdict_on("codex", codex),
-        ("shortcuts-hint".to_owned(), ScreenReport::Idle)
-    );
-    // The composer with a draft hides the hint; its status line remains.
+    // Codex has no Idle rule on the screen: its title says it. A quoted dialog
+    // above the composer matches nothing.
+    let quoted = |text: &str| {
+        let (set, _) = RuleBook::built_in()
+            .rules_for(&HostRef::Local, "codex")
+            .unwrap();
+        let mut screen = Screen::new(TerminalSize::new(200, 50).unwrap());
+        screen.feed(text.as_bytes());
+        matching(&set, &screen).map(|rule| rule.name().to_owned())
+    };
+    assert_eq!(quoted(codex), None);
     let drafted = "  Would you like to run the following command?\r\n  $ ls\r\n  Press enter to confirm or esc to cancel\r\n\r\n› run it\r\n  model low · ~/work";
-    assert_eq!(
-        verdict_on("codex", drafted),
-        ("composer".to_owned(), ScreenReport::Idle)
-    );
+    assert_eq!(quoted(drafted), None);
 }
 
 /// Needs input rules matched while the session replays, in order, with
@@ -459,15 +461,11 @@ fn outcomes(agent: &str) -> Vec<String> {
     let (set, _) = book.rules_for(&HostRef::Local, agent).unwrap();
     let stream = std::fs::read(dir(agent).join("stream.bin")).unwrap();
     let mut screen = Screen::new(TerminalSize::new(200, 50).unwrap());
-    let mut tail = Tail::default();
     let mut seen: Vec<String> = Vec::new();
     for chunk in stream.chunks(256) {
         screen.feed(chunk);
-        screen.tail(MAX_ROWS, &mut tail);
-        let now = match set.evaluate(screen.title(), &tail) {
-            Verdict::Matched(rule) if matches!(rule.report(), ScreenReport::NeedsInput(_)) => {
-                rule.name()
-            }
+        let now = match matching(&set, &screen) {
+            Some(rule) if matches!(rule.report(), Some(ScreenReport::NeedsInput(_))) => rule.name(),
             _ => "-",
         };
         if seen.last().map_or(now != "-", |last| last != now) {
@@ -485,12 +483,16 @@ fn a_replayed_session_needs_input_only_while_a_dialog_is_up() {
     // draws the dialog.
     assert_eq!(
         outcomes("claude-code"),
-        ["folder-trust", "-", "tool-permission", "-"]
+        [
+            "folder-trust",
+            "-",
+            "bash_permission_prompt",
+            // The same dialog, half erased.
+            "legacy_no_prompt_blocker",
+            "-"
+        ]
     );
-    assert_eq!(
-        outcomes("codex"),
-        ["action-required-title", "command-approval", "-"]
-    );
+    assert_eq!(outcomes("codex"), ["osc_title_blocked", "-"]);
 }
 
 #[test]
@@ -505,12 +507,10 @@ fn a_permission_dialog_quoted_in_the_transcript_is_no_prompt() {
         "❯ what does \"Do you want to proceed?\" mean\r\n● It is the permission dialog.\r\n· Thinking…\r\n  ⏸ manual mode on · esc to interrupt\r\n"
             .as_bytes(),
     );
-    let mut tail = Tail::default();
-    screen.tail(MAX_ROWS, &mut tail);
-    let Verdict::Matched(rule) = set.evaluate("", &tail) else {
+    let Some(rule) = matching(&set, &screen) else {
         panic!("no match");
     };
-    assert_eq!(rule.report(), ScreenReport::Working);
+    assert_eq!(rule.report(), Some(ScreenReport::Working));
 }
 
 /// Spec: evaluation takes under 1 ms on the fixture screens. Covers reading
@@ -520,14 +520,12 @@ fn a_permission_dialog_quoted_in_the_transcript_is_no_prompt() {
 fn evaluation_takes_under_a_millisecond() {
     const RUNS: u32 = 200;
     let book = RuleBook::built_in();
-    let mut tail = Tail::default();
     let mut slowest = (Duration::ZERO, String::new());
     for (fixture, agent, ..) in fixtures() {
         let (set, _) = book.rules_for(&HostRef::Local, agent).unwrap();
         let started = Instant::now();
         for _ in 0..RUNS {
-            fixture.screen.tail(MAX_ROWS, &mut tail);
-            std::hint::black_box(set.evaluate(fixture.screen.title(), &tail));
+            std::hint::black_box(matching(&set, &fixture.screen));
         }
         let each = started.elapsed() / RUNS;
         if each > slowest.0 {
@@ -571,10 +569,10 @@ fn after_a_gap_mid_session_the_rules_stay_quiet() {
         let mut at = offset(agent, before);
         pane.feed(&stream[..at], HostTime(1), &mut out);
         let now = tokio::time::Instant::now();
-        assert!(
-            pane.evaluate(now, HostTime(1), Some(&rules)).is_some(),
-            "{agent}"
-        );
+        let first = pane
+            .evaluate(now, HostTime(1), Some(&rules))
+            .or_else(|| pane.evaluate(now + IDLE_AFTER, HostTime(1), Some(&rules)));
+        assert!(first.is_some(), "{agent}");
         pane.gap(size);
         for state in after {
             let to = offset(agent, state);
@@ -870,4 +868,970 @@ fn codex_reports_each_turn_with_osc_7501() {
             "an interrupted turn ends: {seen:?}"
         );
     }
+}
+
+// CLIs typed by hand, over the whole path: the session's pump, the
+// observer's feed and task, and the readers of their screens (ADR 0051).
+
+/// A local shell whose adapter minted a probe root.
+struct Rooted;
+
+impl Terminator for Rooted {
+    fn terminate(&self) {}
+
+    fn probe_root(&self) -> Option<ProbeRoot> {
+        Some(ProbeRoot::new(1))
+    }
+}
+
+/// [`AgentScreens`], with the size of each checkpoint a reader started from
+/// and the readers that ended.
+struct Watched {
+    screens: AgentScreens,
+    started: Mutex<Vec<usize>>,
+    ended: Arc<AtomicUsize>,
+}
+
+struct Counted {
+    tap: Arc<dyn OutputTap>,
+    ended: Arc<AtomicUsize>,
+}
+
+impl OutputTap for Counted {
+    fn output(&self, bytes: &[u8]) {
+        self.tap.output(bytes);
+    }
+
+    fn resize(&self, size: TerminalSize) {
+        self.tap.resize(size);
+    }
+
+    fn repainted(&self) {
+        self.tap.repainted();
+    }
+
+    fn hold(&self, why: ReaderHold, held: bool) {
+        self.tap.hold(why, held);
+    }
+
+    fn end(&self) {
+        self.ended.fetch_add(1, Ordering::Relaxed);
+        self.tap.end();
+    }
+}
+
+impl ScreenModel for Watched {
+    fn watch(
+        &self,
+        host: &HostRef,
+        agent: &str,
+        size: TerminalSize,
+        signals: mpsc::Sender<PaneSignal>,
+        status: Arc<PaneStatus>,
+    ) -> Arc<dyn OutputTap> {
+        self.screens.watch(host, agent, size, signals, status)
+    }
+
+    fn read(
+        &self,
+        host: &HostRef,
+        agent: &str,
+        from: ScreenCheckpoint,
+        signals: mpsc::Sender<PaneSignal>,
+    ) -> Arc<dyn OutputTap> {
+        self.started.lock().unwrap().push(from.contents.len());
+        Arc::new(Counted {
+            tap: self.screens.read(host, agent, from, signals),
+            ended: Arc::clone(&self.ended),
+        })
+    }
+}
+
+const PID: u32 = 7;
+
+/// One local terminal with a shell at its prompt.
+struct Typed {
+    sessions: SessionManager,
+    session: SessionId,
+    events: mpsc::Sender<TerminalEvent>,
+    hub: Arc<ObservationHub>,
+    probe: Arc<FakeProbe>,
+    readers: Arc<Watched>,
+    _input: mpsc::Receiver<TerminalInput>,
+}
+
+impl Typed {
+    async fn open(size: TerminalSize) -> Self {
+        let hub = Arc::new(ObservationHub::new(ObserverMode::Passive));
+        let probe = Arc::new(FakeProbe::new(ObserverCapability::Supported));
+        hub.register_backend(HostRef::Local, probe.capability());
+        let sessions = SessionManager::new(SessionConfig::default());
+        let (feed, queues) = Feed::new(Arc::clone(&hub));
+        sessions.set_observer_feed(Arc::new(feed));
+        let readers = Arc::new(Watched {
+            screens: AgentScreens::new(RuleBook::built_in(), Handle::current()),
+            started: Mutex::default(),
+            ended: Arc::default(),
+        });
+        let driver = Driver::new(
+            Arc::clone(&hub),
+            Arc::clone(&probe) as Arc<dyn ForegroundProbe>,
+            queues,
+        )
+        .with_screens(Arc::clone(&readers) as Arc<dyn ScreenModel>);
+        tokio::spawn(driver.run());
+        probe.set(ProbeRoot::new(1), ForegroundRead::NoForeground);
+        let slot = sessions.reserve().unwrap().with_size(size);
+        let (events, received) = mpsc::channel(64);
+        let (input, input_received) = mpsc::channel(64);
+        let stream = TerminalStream {
+            input,
+            events: received,
+            terminator: Box::new(Rooted),
+        };
+        let session = sessions.attach_kept(slot, stream, SessionMeta::local(), None);
+        wait(3000).await;
+        Self {
+            sessions,
+            session,
+            events,
+            hub,
+            probe,
+            readers,
+            _input: input_received,
+        }
+    }
+
+    async fn enter(&self) {
+        self.sessions
+            .write(self.session, b"\r".to_vec())
+            .await
+            .unwrap();
+    }
+
+    /// The user types a CLI's name: `read` is what the probe then finds.
+    async fn types(&self, read: ForegroundRead) {
+        self.enter().await;
+        self.probe.set(ProbeRoot::new(1), read);
+    }
+
+    async fn output(&self, bytes: &[u8]) {
+        self.events
+            .send(TerminalEvent::Output(bytes.to_vec()))
+            .await
+            .unwrap();
+    }
+
+    /// A part of a picture the terminal's holder paints.
+    async fn paints(&self, paint: Repaint) {
+        self.events
+            .send(TerminalEvent::Repaint(paint))
+            .await
+            .unwrap();
+    }
+
+    async fn draws(&self, text: &str) {
+        self.paints(Repaint::Bytes(text.as_bytes().to_vec())).await;
+    }
+
+    /// Clears the screen and draws `text`.
+    async fn shows(&self, text: &str) {
+        self.output(format!("\x1b[2J\x1b[H{text}").as_bytes()).await;
+    }
+
+    fn row(&self) -> Option<RunStatus> {
+        self.hub
+            .snapshot()
+            .rows
+            .first()
+            .map(|row| row.status.clone())
+    }
+
+    fn activity(&self) -> Option<Activity> {
+        self.row().map(|row| row.activity)
+    }
+
+    fn rule(&self) -> Option<String> {
+        self.row().and_then(|row| row.rule).map(|rule| rule.rule)
+    }
+
+    fn started(&self) -> usize {
+        self.readers.started.lock().unwrap().len()
+    }
+
+    fn ended(&self) -> usize {
+        self.readers.ended.load(Ordering::Relaxed)
+    }
+
+    fn exit(&self) {
+        self.probe
+            .set(ProbeRoot::new(1), ForegroundRead::NoForeground);
+        self.probe.exit(identity(PID));
+    }
+}
+
+async fn wait(ms: u64) {
+    tokio::time::sleep(Duration::from_millis(ms)).await;
+}
+
+fn candidate(cli: &str) -> Candidate {
+    Candidate {
+        cli: CliId::new(cli).unwrap(),
+        process: identity(PID),
+    }
+}
+
+/// A CLI typed by hand that shows `screen` before its run is found, on the
+/// alternate screen.
+async fn running(cli: &str, screen: &str) -> Typed {
+    let typed = Typed::open(TerminalSize::new(80, 24).unwrap()).await;
+    typed.types(ForegroundRead::Candidate(candidate(cli))).await;
+    typed
+        .output(format!("\x1b[?2004h\x1b[?1049h\x1b[2J\x1b[H{screen}").as_bytes())
+        .await;
+    wait(1500).await;
+    assert!(typed.row().is_some(), "the run is bound");
+    typed
+}
+
+const GEMINI_WORKING: &str = "⠋ Thinking (esc to cancel, 3s)";
+const GEMINI_ASKS: &str = "│ Allow execution of: ping?\r\n│ 1. Yes, allow once";
+
+#[tokio::test(start_paused = true)]
+async fn gemini_waits_for_a_selection_but_not_a_quoted_answer() {
+    for cols in [80, 60] {
+        let typed = Typed::open(TerminalSize::new(cols, 24).unwrap()).await;
+        typed
+            .types(ForegroundRead::Candidate(candidate("gemini-cli")))
+            .await;
+        typed.shows(&format!("\x1b[?1049h{GEMINI_WORKING}")).await;
+        wait(1500).await;
+        assert_eq!(typed.activity(), Some(Activity::Working));
+        typed
+            .shows("esc to interrupt\r\nDo you want to proceed?\r\n1. Yes 2. No")
+            .await;
+        wait(200).await;
+        assert_eq!(typed.activity(), Some(Activity::Working), "{cols}");
+        typed.output(b"\r\n\r\n> Type your message").await;
+        wait(200).await;
+        assert_eq!(typed.activity(), Some(Activity::Working), "{cols}");
+        wait(4800).await;
+        assert_eq!(typed.activity(), Some(Activity::Idle), "{cols}");
+        assert_eq!(typed.rule().as_deref(), Some(NO_MATCH));
+
+        typed.enter().await;
+        typed.shows(GEMINI_WORKING).await;
+        wait(200).await;
+        assert_eq!(typed.activity(), Some(Activity::Working));
+        typed
+            .shows("│ Do you want to proceed?\r\n│ ❯ 1. Yes, allow once\r\n│   2. No")
+            .await;
+        wait(200).await;
+        assert_eq!(typed.activity(), Some(Activity::NeedsInput), "{cols}");
+        wait(60_000).await;
+        assert_eq!(typed.activity(), Some(Activity::NeedsInput), "{cols}");
+        typed.enter().await;
+        typed.shows(GEMINI_WORKING).await;
+        wait(200).await;
+        assert_eq!(typed.activity(), Some(Activity::Working));
+    }
+}
+
+/// Two commands in a shell without OSC 133. Kiro has no matching screen text.
+async fn kiro_after_progress(own: &str) -> Typed {
+    let typed = Typed::open(TerminalSize::new(80, 24).unwrap()).await;
+    typed.enter().await;
+    typed.output(b"\x1b]2;/ kiro: old\x07\x1b]9;4;3;\x07").await;
+    wait(3000).await;
+    typed
+        .types(ForegroundRead::Candidate(candidate("kiro-cli")))
+        .await;
+    typed.shows(&format!("\x1b[?1049h{own}")).await;
+    wait(50).await;
+    typed.output(b"Ready").await;
+    wait(1500).await;
+    assert_eq!(typed.started(), 1);
+    typed
+}
+
+#[tokio::test(start_paused = true)]
+async fn kiro_does_not_inherit_an_earlier_commands_title_or_progress() {
+    let typed = kiro_after_progress("").await;
+    assert_eq!(typed.activity(), Some(Activity::Unknown));
+    wait(3000).await;
+    assert_eq!(typed.activity(), Some(Activity::Idle));
+    assert_eq!(typed.rule().as_deref(), Some(NO_MATCH));
+}
+
+#[tokio::test(start_paused = true)]
+async fn kiros_own_progress_survives_the_submission() {
+    let typed = kiro_after_progress("\x1b]9;4;3;\x07").await;
+    wait(3000).await;
+    assert_eq!(typed.activity(), Some(Activity::Working));
+    assert_eq!(typed.rule().as_deref(), Some("osc_progress_working"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cli_typed_by_hand_is_read_from_the_screen_it_already_shows() {
+    let typed = running("gemini-cli", GEMINI_WORKING).await;
+    // Nothing was written since the run was found.
+    assert_eq!(typed.activity(), Some(Activity::Working));
+    let row = typed.row().unwrap();
+    assert_eq!(row.source, Some(Source::Screen));
+    let rule = row.rule.unwrap();
+    assert_eq!(rule.rule, "esc_cancel_working");
+    assert_eq!(rule.version, "2026.06.10.1");
+    assert_eq!(typed.started(), 1);
+    typed.shows(GEMINI_ASKS).await;
+    wait(200).await;
+    assert_eq!(typed.activity(), Some(Activity::NeedsInput));
+    wait(60_000).await;
+    assert_eq!(typed.activity(), Some(Activity::NeedsInput));
+    typed.exit();
+    wait(1000).await;
+    assert_eq!(typed.row(), None);
+    assert_eq!(typed.ended(), 1, "the reader goes with the run");
+    wait(5000).await;
+    assert_eq!((typed.row(), typed.started()), (None, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn three_seconds_of_silence_end_a_turn_unconfirmed() {
+    // At its prompt before any turn: Idle, with no result.
+    let typed = running("gemini-cli", "Type your message").await;
+    wait(3000).await;
+    let row = typed.row().unwrap();
+    assert_eq!((row.activity, row.result), (Activity::Idle, None));
+    assert_eq!(typed.rule().as_deref(), Some(NO_MATCH));
+    typed.shows(GEMINI_WORKING).await;
+    wait(200).await;
+    assert_eq!(typed.activity(), Some(Activity::Working));
+    typed.shows("The answer.").await;
+    wait(2900).await;
+    assert_eq!(typed.activity(), Some(Activity::Working));
+    wait(300).await;
+    let row = typed.row().unwrap();
+    assert_eq!(
+        (row.activity, row.result),
+        (Activity::Idle, Some(TurnResult::Unconfirmed))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_screen_is_not_read_while_the_cli_reports_itself() {
+    let typed = running("gemini-cli", GEMINI_ASKS).await;
+    assert_eq!(typed.activity(), Some(Activity::NeedsInput));
+    // The prompt the screen showed does not outlive the first report.
+    typed
+        .output(b"\x1b]7501;app=gemini-cli:state=working\x07")
+        .await;
+    wait(100).await;
+    assert_eq!(typed.activity(), Some(Activity::Working));
+    assert_eq!(typed.ended(), 1);
+    typed.shows(GEMINI_ASKS).await;
+    wait(5000).await;
+    assert_eq!(typed.activity(), Some(Activity::Working));
+    assert_eq!(typed.row().unwrap().source, Some(Source::Osc7501));
+    assert_eq!(typed.started(), 1);
+    // The report withdrawn, the screen speaks again.
+    typed
+        .output(b"\x1b]7501;app=gemini-cli:state=clear\x07")
+        .await;
+    wait(500).await;
+    assert_eq!(typed.started(), 2);
+    assert_eq!(typed.activity(), Some(Activity::NeedsInput));
+    assert_eq!(typed.row().unwrap().source, Some(Source::Screen));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_headless_candidate_without_interactive_evidence_has_no_reader() {
+    let typed = Typed::open(TerminalSize::new(80, 24).unwrap()).await;
+    let cli = candidate("gemini-cli");
+    typed.types(ForegroundRead::Candidate(cli.clone())).await;
+    typed.shows(GEMINI_ASKS).await;
+    wait(5000).await;
+    let snapshot = typed.hub.snapshot();
+    assert_eq!(snapshot.badges.len(), 1);
+    assert_eq!(snapshot.badges[0].cli, cli.cli);
+    assert_eq!(snapshot.rows, []);
+    assert_eq!(typed.started(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_one_shot_run_that_prints_a_permission_dialog_makes_no_row() {
+    let typed = Typed::open(TerminalSize::new(80, 24).unwrap()).await;
+    // The fake counts a process as alive only once it was read as a
+    // candidate; without this a run bound by mistake would be refused.
+    for read in [
+        ForegroundRead::Candidate(candidate("claude-code")),
+        ForegroundRead::NoForeground,
+    ] {
+        typed.probe.set(ProbeRoot::new(1), read);
+    }
+    typed
+        .types(ForegroundRead::OneShot(candidate("claude-code")))
+        .await;
+    typed
+        .output(
+            "\x1b[?2004h Do you want to proceed?\r\n ❯ 1. Yes\r\n   2. No\r\n Esc to cancel"
+                .as_bytes(),
+        )
+        .await;
+    for _ in 0..10 {
+        wait(500).await;
+        assert_eq!(typed.row(), None);
+    }
+    assert_eq!(typed.started(), 0);
+}
+
+/// The CLI is stopped and the shell is back at its prompt. What runs next is
+/// not the CLI, also before a read says so: it changes nothing until `fg`.
+#[tokio::test(start_paused = true)]
+async fn what_runs_after_a_stopped_cli_changes_nothing() {
+    let typed = running("gemini-cli", GEMINI_WORKING).await;
+    let before = typed.row().unwrap();
+    assert_eq!(before.activity, Activity::Working);
+    let stopped = ForegroundRead::Unavailable(Unavailable::Suspended);
+    typed.probe.set(ProbeRoot::new(1), stopped.clone());
+    typed.output(b"\x1b]133;D;148\x07").await;
+    wait(20).await;
+    let one_shot = ForegroundRead::OneShot(candidate("gemini-cli"));
+    for read in [one_shot, ForegroundRead::OtherProcess] {
+        typed.probe.set(ProbeRoot::new(1), read);
+        typed.enter().await;
+        typed.shows(GEMINI_ASKS).await;
+        for _ in 0..30 {
+            wait(100).await;
+            let row = typed.row().unwrap();
+            assert_eq!(
+                (row.activity, row.result, row.rule.as_ref()),
+                (Activity::Working, None, before.rule.as_ref())
+            );
+        }
+        assert!(typed.row().unwrap().stale);
+        typed.output(b"\x1b]133;D;0\x07").await;
+        typed.probe.set(ProbeRoot::new(1), stopped.clone());
+        wait(3000).await;
+    }
+    // `fg` brings the run back, and its screen is read again.
+    typed
+        .types(ForegroundRead::Candidate(candidate("gemini-cli")))
+        .await;
+    typed.shows(GEMINI_ASKS).await;
+    wait(3000).await;
+    let row = typed.row().unwrap();
+    assert_eq!((row.stale, row.activity), (false, Activity::NeedsInput));
+}
+
+/// A mark the program wrote itself: a read finds it still in front, and the
+/// three seconds of silence still count from the last match.
+#[tokio::test(start_paused = true)]
+async fn a_shell_mark_from_the_cli_itself_does_not_move_the_silence_deadline() {
+    let typed = running("gemini-cli", GEMINI_WORKING).await;
+    typed.shows("The answer.").await;
+    // The three seconds run out before the read at 150 ms answers.
+    wait(2900).await;
+    typed.output(b"\x1b]133;D;0\x07").await;
+    wait(50).await;
+    assert_eq!(typed.activity(), Some(Activity::Working));
+    wait(300).await;
+    let row = typed.row().unwrap();
+    assert_eq!(
+        (row.stale, row.activity, row.result),
+        (false, Activity::Idle, Some(TurnResult::Unconfirmed))
+    );
+}
+
+/// A `clear` with no report to release says nothing: the reader and its
+/// three seconds of silence stay.
+#[tokio::test(start_paused = true)]
+async fn a_release_of_nothing_does_not_move_the_silence_deadline() {
+    const BARE: &str = "\x1b]7501;state=clear\x07";
+    const NAMED: &str = "\x1b]7501;app=gemini-cli:state=clear\x07";
+    const REPORT: &str = "\x1b]7501;app=gemini-cli:state=working\x07";
+    for (released, clear) in [(false, BARE), (true, BARE), (true, NAMED)] {
+        let typed = running("gemini-cli", GEMINI_WORKING).await;
+        if released {
+            typed.output(format!("{REPORT}{NAMED}").as_bytes()).await;
+            wait(500).await;
+        }
+        assert_eq!(typed.activity(), Some(Activity::Working));
+        assert_eq!(typed.row().unwrap().source, Some(Source::Screen));
+        let (started, serial) = (typed.started(), typed.row().unwrap().result_serial);
+        typed.shows("The answer.").await;
+        wait(2800).await;
+        typed.output(clear.as_bytes()).await;
+        wait(400).await;
+        let row = typed.row().unwrap();
+        assert_eq!(
+            (row.activity, row.result, row.result_serial),
+            (Activity::Idle, Some(TurnResult::Unconfirmed), serial + 1),
+            "{released} {clear:?}"
+        );
+        assert_eq!(typed.started(), started, "{released} {clear:?}");
+    }
+}
+
+/// A terminal's holder draws the screen anew for longer than the silence had
+/// left. Nothing is decided on the old screen or on half a picture.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_decided_while_the_screen_is_drawn_anew() {
+    for fresh in [false, true] {
+        let typed = running("gemini-cli", GEMINI_WORKING).await;
+        typed.shows("The answer.").await;
+        wait(2800).await;
+        typed.paints(Repaint::Start { fresh }).await;
+        typed.draws("\x1b[?1049h\x1b[2J\x1b[HThe answer.").await;
+        wait(600).await;
+        assert_eq!(typed.row().unwrap().result_serial, 0, "{fresh}");
+        typed.draws(&format!("\r\n{GEMINI_ASKS}")).await;
+        typed.paints(Repaint::End { same: false }).await;
+        for _ in 0..50 {
+            wait(100).await;
+            assert_eq!(typed.row().unwrap().result_serial, 0, "{fresh}");
+        }
+        assert_eq!(typed.activity(), Some(Activity::NeedsInput), "{fresh}");
+    }
+}
+
+/// A run found in the middle of a picture is read once the picture is whole.
+#[tokio::test(start_paused = true)]
+async fn a_reader_asked_for_during_a_picture_waits_for_its_end() {
+    let typed = Typed::open(TerminalSize::new(80, 24).unwrap()).await;
+    typed
+        .types(ForegroundRead::Candidate(candidate("gemini-cli")))
+        .await;
+    typed.output(b"\x1b[?2004h\x1b[?1049h").await;
+    typed.paints(Repaint::Start { fresh: false }).await;
+    typed
+        .draws(&format!("\x1b[?1049h\x1b[2J\x1b[H{GEMINI_WORKING}"))
+        .await;
+    wait(1500).await;
+    assert_eq!(typed.activity(), Some(Activity::Unknown));
+    assert_eq!(typed.started(), 0);
+    typed.draws(&format!("\x1b[2J\x1b[H{GEMINI_ASKS}")).await;
+    typed.paints(Repaint::End { same: false }).await;
+    wait(500).await;
+    assert_eq!(typed.activity(), Some(Activity::NeedsInput));
+    assert_eq!(typed.started(), 1);
+}
+
+/// The same picture again is no new screen: the reader stays, and its three
+/// seconds of silence still count from the last match.
+#[tokio::test(start_paused = true)]
+async fn an_unchanged_picture_does_not_move_the_silence_deadline() {
+    let typed = running("gemini-cli", GEMINI_WORKING).await;
+    typed.shows("The answer.").await;
+    wait(2000).await;
+    typed.paints(Repaint::Start { fresh: true }).await;
+    typed.draws("\x1b[?1049h\x1b[2J\x1b[HThe answer.").await;
+    typed.paints(Repaint::End { same: true }).await;
+    wait(900).await;
+    assert_eq!(typed.activity(), Some(Activity::Working));
+    wait(300).await;
+    let row = typed.row().unwrap();
+    assert_eq!(
+        (row.activity, row.result),
+        (Activity::Idle, Some(TurnResult::Unconfirmed))
+    );
+    assert_eq!(typed.started(), 1);
+}
+
+/// The activity, the result serial and the request count of the row.
+fn asked(typed: &Typed) -> (Activity, u64, u64) {
+    let row = typed.hub.snapshot().rows[0].clone();
+    (row.status.activity, row.status.result_serial, row.request)
+}
+
+/// A question the screen shows is one request, also once its holder painted
+/// it again and another reader read it; the same question asked again after
+/// an answer is a new one.
+#[tokio::test(start_paused = true)]
+async fn a_question_read_from_the_screen_is_one_request() {
+    for same in [true, false] {
+        let typed = running("gemini-cli", GEMINI_WORKING).await;
+        typed.shows(GEMINI_ASKS).await;
+        wait(300).await;
+        assert_eq!(asked(&typed), (Activity::NeedsInput, 0, 1), "{same}");
+        typed.paints(Repaint::Start { fresh: true }).await;
+        typed
+            .draws(&format!("\x1b[?1049h\x1b[2J\x1b[H{GEMINI_ASKS}"))
+            .await;
+        wait(600).await;
+        typed.paints(Repaint::End { same }).await;
+        for step in 0..50 {
+            wait(100).await;
+            assert_eq!(asked(&typed), (Activity::NeedsInput, 0, 1), "{same} {step}");
+        }
+        assert_eq!(typed.started(), if same { 1 } else { 2 });
+        typed.enter().await;
+        typed.shows(GEMINI_WORKING).await;
+        wait(30).await;
+        typed.shows(GEMINI_ASKS).await;
+        wait(500).await;
+        assert_eq!(asked(&typed), (Activity::NeedsInput, 0, 2), "{same}");
+    }
+}
+
+/// A stopped CLI and a shell back at its prompt, marked by a primary `A`
+/// alone: a dialog printed 20 ms later, by a background job with no Enter or
+/// by a one-shot run of another process, changes nothing.
+#[tokio::test(start_paused = true)]
+async fn a_dialog_printed_after_a_stopped_cli_changes_nothing() {
+    let one_shot = ForegroundRead::OneShot(Candidate {
+        cli: CliId::new("gemini-cli").unwrap(),
+        process: identity(PID + 1),
+    });
+    for enter in [false, true] {
+        let typed = running("gemini-cli", GEMINI_WORKING).await;
+        let before = typed.row().unwrap();
+        assert_eq!(before.activity, Activity::Working);
+        typed.probe.set(
+            ProbeRoot::new(1),
+            ForegroundRead::Unavailable(Unavailable::Suspended),
+        );
+        typed.output(b"\x1b[?1049l\x1b]133;A\x07$ ").await;
+        if enter {
+            wait(500).await;
+            typed.probe.set(ProbeRoot::new(1), one_shot.clone());
+            typed.enter().await;
+            typed.output(b"\x1b]133;C\x07").await;
+        }
+        wait(20).await;
+        typed.output(GEMINI_ASKS.as_bytes()).await;
+        for step in 0..50 {
+            wait(100).await;
+            let row = typed.row().unwrap();
+            assert_eq!(
+                (row.activity, row.result, row.rule.as_ref()),
+                (Activity::Working, None, before.rule.as_ref()),
+                "{enter} {step}"
+            );
+        }
+    }
+}
+
+/// The same in a shell that sends no marks: once a read found the job
+/// stopped at the prompt, a dialog the next command prints changes nothing.
+#[tokio::test(start_paused = true)]
+async fn a_dialog_printed_after_a_stopped_cli_changes_nothing_without_marks() {
+    let typed = running("gemini-cli", GEMINI_WORKING).await;
+    let before = typed.row().unwrap();
+    let stopped = ForegroundRead::Unavailable(Unavailable::Suspended);
+    typed.probe.set(ProbeRoot::new(1), stopped);
+    typed
+        .output(b"\x1b[?1049l\x1b[?2004l\r\n[1]+  Stopped  gemini\r\n$ ")
+        .await;
+    wait(500).await;
+    // `true`, read once it ended.
+    typed.enter().await;
+    wait(500).await;
+    let one_shot = ForegroundRead::OneShot(Candidate {
+        cli: CliId::new("gemini-cli").unwrap(),
+        process: identity(PID + 1),
+    });
+    typed.probe.set(ProbeRoot::new(1), one_shot);
+    typed.enter().await;
+    wait(20).await;
+    typed.output(GEMINI_ASKS.as_bytes()).await;
+    for step in 0..50 {
+        wait(100).await;
+        let row = typed.row().unwrap();
+        assert_eq!(
+            (row.activity, row.result, row.rule.as_ref()),
+            (Activity::Working, None, before.rule.as_ref()),
+            "{step}"
+        );
+    }
+    // `fg` brings it back.
+    typed
+        .types(ForegroundRead::Candidate(candidate("gemini-cli")))
+        .await;
+    typed.shows(GEMINI_ASKS).await;
+    wait(3000).await;
+    let row = typed.row().unwrap();
+    assert_eq!((row.stale, row.activity), (false, Activity::NeedsInput));
+}
+
+/// Output still queued when a picture ends is drawn before the silence it
+/// came in counts: a match in it keeps the turn going.
+#[tokio::test(start_paused = true)]
+async fn output_queued_at_the_end_of_a_picture_is_read_before_the_silence() {
+    for split in [false, true] {
+        let typed = running("gemini-cli", GEMINI_WORKING).await;
+        typed.shows("The answer.").await;
+        wait(2000).await;
+        typed.paints(Repaint::Start { fresh: true }).await;
+        typed.draws("\x1b[?1049h\x1b[2J\x1b[HThe answer.").await;
+        wait(1500).await;
+        assert_eq!(typed.row().unwrap().result_serial, 0, "{split}");
+        // No timer from here to the end: the pump takes it all in one turn.
+        typed.output(b"\x1b[2J\x1b[H").await;
+        if split {
+            let size = TerminalSize::new(80, 24).unwrap();
+            typed
+                .events
+                .send(TerminalEvent::Resized(size))
+                .await
+                .unwrap();
+        }
+        typed.output(GEMINI_WORKING.as_bytes()).await;
+        typed.paints(Repaint::End { same: true }).await;
+        for step in 0..50 {
+            wait(100).await;
+            let row = typed.row().unwrap();
+            assert_eq!(
+                (row.activity, row.result, row.result_serial),
+                (Activity::Working, None, 0),
+                "{split} {step}"
+            );
+        }
+    }
+}
+
+/// Turning a CLI's rules off in the middle of a turn ends no turn.
+#[tokio::test(start_paused = true)]
+async fn rules_turned_off_during_a_turn_leave_no_result() {
+    let typed = running("gemini-cli", GEMINI_WORKING).await;
+    assert_eq!(typed.activity(), Some(Activity::Working));
+    typed
+        .readers
+        .screens
+        .set_override(HostRef::Local, "gemini-cli", "")
+        .unwrap();
+    wait(5000).await;
+    let row = typed.row().unwrap();
+    assert_eq!(
+        (row.activity, row.result, row.result_serial),
+        (Activity::Unknown, None, 0)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_checkpoint_larger_than_the_queue_reaches_the_reader() {
+    let size = TerminalSize::new(600, 500).unwrap();
+    let typed = Typed::open(size).await;
+    typed
+        .types(ForegroundRead::Candidate(candidate("gemini-cli")))
+        .await;
+    let row: String = "0123456789".chars().cycle().take(599).collect();
+    let mut screen = String::from("\x1b[?2004h\x1b[?1049h\x1b[2J\x1b[H");
+    for _ in 0..480 {
+        screen.push_str(&row);
+        screen.push_str("\r\n");
+    }
+    screen.push_str(GEMINI_WORKING);
+    for part in screen.as_bytes().chunks(16 * 1024) {
+        typed.output(part).await;
+    }
+    wait(2000).await;
+    assert_eq!(typed.activity(), Some(Activity::Working));
+    let started = typed.readers.started.lock().unwrap().clone();
+    assert_eq!(started.len(), 1, "no gap made it start over");
+    assert!(started[0] > QUEUE_BYTES, "{started:?}");
+}
+
+/// The recordings of real sessions, with what the status was from which
+/// second on.
+const TRUTH: &str = include_str!("fixtures/recordings/truth.json");
+
+const RECORDINGS: [(&str, &str, &str); 7] = [
+    (
+        "claude-code",
+        "claude-silent",
+        include_str!("fixtures/recordings/claude-silent.jsonl"),
+    ),
+    (
+        "claude-code",
+        "claude-answer",
+        include_str!("fixtures/recordings/claude-answer.jsonl"),
+    ),
+    (
+        "claude-code",
+        "claude-narrow",
+        include_str!("fixtures/recordings/claude-narrow.jsonl"),
+    ),
+    (
+        "codex",
+        "codex-answer",
+        include_str!("fixtures/recordings/codex-answer.jsonl"),
+    ),
+    (
+        "opencode",
+        "opencode-silent",
+        include_str!("fixtures/recordings/opencode-silent.jsonl"),
+    ),
+    (
+        "opencode",
+        "opencode-answer",
+        include_str!("fixtures/recordings/opencode-answer.jsonl"),
+    ),
+    (
+        "opencode",
+        "opencode-narrow",
+        include_str!("fixtures/recordings/opencode-narrow.jsonl"),
+    ),
+];
+
+/// `chunks` without their OSC 7501 sequences, however they were split.
+fn without_reports(chunks: &[String]) -> Vec<Vec<u8>> {
+    let all: Vec<u8> = chunks.concat().into_bytes();
+    let mut cut = vec![false; all.len()];
+    let mut at = 0;
+    while at < all.len() {
+        if all[at..].starts_with(b"\x1b]7501;") {
+            let body = &all[at..];
+            let end = (0..body.len())
+                .find_map(|i| match body[i] {
+                    0x07 => Some(i + 1),
+                    0x1b if body.get(i + 1) == Some(&b'\\') => Some(i + 2),
+                    _ => None,
+                })
+                .unwrap();
+            cut[at..at + end].fill(true);
+            at += end;
+        } else {
+            at += 1;
+        }
+    }
+    let mut start = 0;
+    chunks
+        .iter()
+        .map(|chunk| {
+            let range = start..start + chunk.len();
+            start = range.end;
+            range.filter(|&i| !cut[i]).map(|i| all[i]).collect()
+        })
+        .collect()
+}
+
+/// The row over time, `None` while there is none, over one recording typed
+/// into a terminal of its size.
+async fn replay(cli: &str, recording: &str, size: TerminalSize) -> Vec<(f64, Option<Activity>)> {
+    let typed = Typed::open(size).await;
+    let mut lines = recording.lines();
+    let meta: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    let (times, texts): (Vec<f64>, Vec<String>) = lines
+        .map(|line| serde_json::from_str::<(f64, String)>(line).unwrap())
+        .unzip();
+    let mut events: Vec<(f64, Option<Vec<u8>>, &str)> = times
+        .into_iter()
+        .zip(without_reports(&texts))
+        .map(|(at, bytes)| (at, Some(bytes), ""))
+        .collect();
+    for mark in meta["meta"]["marks"].as_array().unwrap() {
+        let name = mark[1].as_str().unwrap();
+        events.push((mark[0].as_f64().unwrap(), None, name));
+    }
+    events.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut changes = typed.hub.subscribe();
+    let start = tokio::time::Instant::now();
+    let timeline = Arc::<Mutex<Vec<(f64, Option<Activity>)>>>::default();
+    let seen = Arc::clone(&timeline);
+    let listener = tokio::spawn(async move {
+        while let Some(item) = changes.next().await {
+            let StreamItem::Change(change) = item else {
+                panic!("the replay fell behind");
+            };
+            let at = start.elapsed().as_secs_f64();
+            match change.kind {
+                ChangeKind::Upsert(row) => {
+                    seen.lock().unwrap().push((at, Some(row.status.activity)));
+                }
+                ChangeKind::Removed(_) => seen.lock().unwrap().push((at, None)),
+                ChangeKind::Badge { .. } => {}
+            }
+        }
+    });
+    typed.types(ForegroundRead::Candidate(candidate(cli))).await;
+    for (at, bytes, mark) in events {
+        tokio::time::sleep_until(start + Duration::from_secs_f64(at)).await;
+        if let Some(bytes) = bytes {
+            typed.output(&bytes).await;
+        } else if ["submit", "approve", "deny", "trust-answered"]
+            .iter()
+            .any(|entered| mark.ends_with(entered))
+        {
+            typed.enter().await;
+        } else if mark == "exit" {
+            typed.exit();
+        }
+    }
+    wait(5000).await;
+    listener.abort();
+    if let Err(error) = listener.await {
+        assert!(error.is_cancelled(), "{error}");
+    }
+    let timeline = timeline.lock().unwrap();
+    timeline.clone()
+}
+
+#[tokio::test(start_paused = true)]
+#[expect(clippy::print_stderr, reason = "a measure to read")]
+async fn the_seven_recordings_without_reports_follow_the_truth() {
+    let truth: serde_json::Value = serde_json::from_str(TRUTH).unwrap();
+    let mut failed = Vec::new();
+    for (cli, name, recording) in RECORDINGS {
+        let size = TerminalSize::new(
+            truth[name]["cols"].as_u64().unwrap().try_into().unwrap(),
+            truth[name]["rows"].as_u64().unwrap().try_into().unwrap(),
+        )
+        .unwrap();
+        let timeline = replay(cli, recording, size).await;
+        let shows = |at: f64| {
+            timeline
+                .iter()
+                .take_while(|(changed, _)| *changed <= at)
+                .last()
+                .and_then(|&(_, activity)| activity)
+        };
+        let during = |from: f64, to: f64| {
+            let inside = timeline
+                .iter()
+                .filter(move |(changed, _)| *changed > from && *changed <= to);
+            std::iter::once(shows(from))
+                .chain(inside.map(|&(_, activity)| activity))
+                .collect::<Vec<_>>()
+        };
+        let steps: Vec<(f64, &str)> = truth[name]["truth"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|step| (step[0].as_f64().unwrap(), step[1].as_str().unwrap()))
+            .collect();
+        // Samples of 10 ms, but for the first second after each change.
+        let (mut right, mut all) = (0u32, 0u32);
+        for pair in steps.windows(2) {
+            let ((from, word), (until, _)) = (pair[0], pair[1]);
+            let expected = match word {
+                "needs input" => Activity::NeedsInput,
+                "working" => Activity::Working,
+                "idle" => Activity::Idle,
+                other => panic!("{other}"),
+            };
+            let mut at = from + 1.0;
+            while at < until {
+                all += 1;
+                right += u32::from(shows(at) == Some(expected));
+                at += 0.01;
+            }
+            if expected == Activity::NeedsInput
+                && !during(from - 0.5, until).contains(&Some(Activity::NeedsInput))
+            {
+                failed.push(format!("{name}: missed the prompt at {from} s"));
+            }
+            if expected != Activity::Idle
+                && during(from + 1.0, until - 0.5).contains(&Some(Activity::Idle))
+            {
+                failed.push(format!("{name}: {word} from {from} s ended early"));
+            }
+        }
+        let score = 100.0 * f64::from(right) / f64::from(all);
+        eprintln!("{name}: {score:.1} % of {all} samples right");
+        if score < 97.0 {
+            failed.push(format!("{name}: {score:.1} % right\n{timeline:?}"));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }

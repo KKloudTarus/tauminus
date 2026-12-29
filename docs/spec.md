@@ -150,7 +150,7 @@ last turn** ([ADR 0037](adr/0037-agent-status-from-events.md)).
 | Starting | Launch requested, readiness not confirmed. | |
 | Working | The agent confirmed it is processing. | A process that is merely alive. |
 | Needs input | The agent waits for the user, with its kind (*permission*, *question* or *sign-in*) when the source gives one. | A screen that does not clearly match an interaction request. |
-| Idle | The session is alive and waits for a new task. | Silent output. |
+| Idle | The session is alive and waits for a new task. | Silent output, but for a CLI typed by hand (2.3). |
 | Cancelling… | A cancel was sent; confirmation is pending. | |
 | Unknown | Not enough reliable data, for example only a process is seen. | |
 
@@ -173,6 +173,7 @@ last turn** ([ADR 0037](adr/0037-agent-status-from-events.md)).
 | Unconfirmed | The turn ended with no evidence of its result. |
 
 - No result means not known, never success.
+- A turn that the screen ends, by a rule or by silence (2.3), is Unconfirmed.
 - Closing a tab is not Completed, a lost connection is not Cancelled, and a
   lost connection is not Interrupted.
 - Every result but Cancelled stays **unseen** until the user looks at the
@@ -189,8 +190,8 @@ Sources, which hold the status as the rules after them say:
    `permission`, `question` or `auth` where the program sends one.
    Which agent CLIs send it is checked per agent; without a kind from any
    source, Needs input shows no kind.
-3. Screen rules per agent, matched against the end of the buffer (never the
-   part the user scrolled to).
+3. Screen rules per agent, matched against the visible screen, the title and
+   the progress report (never the part the user scrolled to).
 4. Only a known running process.
 
 - While OSC 7501 is live it holds the status: a hook's Idle, Working or Needs
@@ -199,13 +200,20 @@ Sources, which hold the status as the rules after them say:
   live hook beats screen rules; when the process exits, the hook loses its
   precedence ([ADR 0037](adr/0037-agent-status-from-events.md)).
 - A report older than one already applied from the same source is ignored.
-- Screen rules may set the activity, never a Completed result: a turn they see
-  end is Unconfirmed. OSC 9, OSC 777 and BEL count only as weak evidence of
+- Screen rules may set the activity, never a Completed or Failed result: a turn
+  they see end is Unconfirmed. They report Idle only once the same rule has
+  matched for 0.3 s. OSC 9, OSC 777 and BEL count only as weak evidence of
   Needs input.
+- A CLI typed into a local terminal is read while it runs interactively and
+  does not report itself with OSC 7501. For it alone, 3 s in which no rule
+  matches a complete screen means Idle. A one-shot command is never read, and
+  after the shell's prompt comes back the screen counts only once the CLI is
+  found running again. An agent started from the app is always read, and
+  silence never makes it Idle.
 - Each agent's rule set is versioned, can be updated, and can be overridden
   per host (22.2).
 - **Explain status** in Session info shows the source in use, the rule that
-  matched and the evidence, and the rule set's version.
+  matched and the rule set's version, and never text of the screen.
 - Each session records when its status last changed and when its current
   source last confirmed it. A repeat report updates the confirmation time.
   A status stays as its source reported it; a lost connection marks it stale.

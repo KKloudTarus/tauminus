@@ -22,8 +22,8 @@ use tracing::{debug, warn};
 
 use crate::pane_status::PaneStatus;
 use crate::ports::{
-    Foreground, InputDelivery, LaunchError, OutputSink, OutputTap, Repaint, Secret, TerminalEvent,
-    TerminalInput, TerminalStream, Terminator, TransferAnswer, TransferHost,
+    Foreground, InputDelivery, LaunchError, OutputSink, OutputTap, ReaderHold, Repaint, Secret,
+    TerminalEvent, TerminalInput, TerminalStream, Terminator, TransferAnswer, TransferHost,
 };
 
 /// Limits and timings for terminal sessions.
@@ -320,7 +320,7 @@ struct SessionControl {
     /// Views up to this number are gone, whether or not their channel says so.
     views_gone: AtomicU32,
     view_gone: Notify,
-    /// Someone sent the session a line.
+    /// A line was sent since the pump last checked for a submission.
     line_sent: AtomicBool,
     /// The session's host cannot be reached for now.
     away: AtomicBool,
@@ -1708,6 +1708,16 @@ impl SessionManager {
 }
 
 impl SessionControl {
+    /// Apply a submission once, before the next output or a reader that
+    /// starts before any output arrives.
+    fn screen_after_input(&self) -> MutexGuard<'_, screen::ScreenHistory> {
+        let mut screen = lock(&self.screen);
+        if self.line_sent.swap(false, Ordering::Relaxed) {
+            screen.line_sent();
+        }
+        screen
+    }
+
     /// Waits until the session's pump ended.
     async fn released(&self) {
         loop {
@@ -1723,6 +1733,23 @@ impl SessionControl {
         let taps = lock(&self.tap.0).all();
         for tap in taps.into_iter().flatten() {
             tap.resize(size);
+        }
+        if let Some(reader) = self.screen_reader() {
+            reader.resize(size);
+        }
+    }
+
+    /// The observer's reader of the screen, of an observed pane.
+    fn screen_reader(&self) -> Option<Arc<dyn OutputTap>> {
+        self.observed.as_ref()?.screen().reader()
+    }
+
+    /// Waits until the observer asks for a reader; forever for a pane it does
+    /// not observe.
+    async fn reader_asked(&self) {
+        match &self.observed {
+            Some(observed) => observed.screen().asked().await,
+            None => std::future::pending().await,
         }
     }
 }
@@ -1863,6 +1890,9 @@ impl Close {
         }
         for tap in taps.into_iter().flatten() {
             tap.end();
+        }
+        if let Some(observed) = &pump.control.observed {
+            observed.screen().end();
         }
         if let Some(feed) = &self.feed {
             feed.ended(id, pump.meta.kind);
@@ -2064,6 +2094,7 @@ impl Pump {
                     self.acked();
                     Step::Continue
                 }
+                () = self.control.reader_asked() => self.start_reader(),
                 () = &mut timer, if timer_armed => {
                     timer_armed = false;
                     self.flush();
@@ -2093,6 +2124,29 @@ impl Pump {
                 Step::Stop(end) => return end,
             }
         }
+    }
+
+    /// Makes the reader the observer asked for, from the screen as it is now.
+    fn start_reader(&mut self) -> Step {
+        let Some(observed) = self.control.observed.clone() else {
+            return Step::Continue;
+        };
+        // Half a picture is no screen: the request waits for its end.
+        if lock(&self.control.screen).painting() {
+            return Step::Continue;
+        }
+        let Some((number, make)) = observed.screen().take_wanted() else {
+            return Step::Continue;
+        };
+        // The screen has every byte received, a batch not yet sent included:
+        // it goes out first, so the reader hears none of it again.
+        self.flush();
+        let checkpoint = self.control.screen_after_input().checkpoint();
+        // A screen the model cannot draw: the request is dropped with `make`.
+        if let Ok(checkpoint) = checkpoint {
+            observed.screen().install(number, make(checkpoint));
+        }
+        Step::Continue
     }
 
     /// Takes the user's answer to the offer: what the view shows next.
@@ -2289,6 +2343,9 @@ impl Pump {
                 // The view waits for the whole picture.
                 self.desktop_gapped = true;
                 lock(&self.control.screen).start_repaint(fresh);
+                if let Some(reader) = self.control.screen_reader() {
+                    reader.hold(ReaderHold::Repaint, true);
+                }
             }
             Repaint::Rows(bytes) => {
                 let mut screen = lock(&self.control.screen);
@@ -2336,6 +2393,15 @@ impl Pump {
                         tap.reported();
                     }
                 }
+                // The same picture again leaves the reader where it was; for
+                // another one it stays held until it is replaced.
+                if let Some(reader) = self.control.screen_reader() {
+                    if same {
+                        reader.hold(ReaderHold::Repaint, false);
+                    } else {
+                        reader.repainted();
+                    }
+                }
                 self.drop_gone_view();
                 let watched = self.view.is_some();
                 let snapshot = {
@@ -2354,6 +2420,8 @@ impl Pump {
                 }
                 // Without a view the next one asks for the picture itself.
                 let _ = self.show_checkpoint(snapshot);
+                // A reader asked for meanwhile starts from the whole picture.
+                self.start_reader();
             }
         }
     }
@@ -2396,7 +2464,6 @@ impl Pump {
         }
     }
 
-    /// The screen changed by other than the output so far.
     /// An agent's tap was set: it hears the changes the records hold. Here,
     /// between batches, they are all of batches the tap did not hear; taken
     /// while a batch is tapped, its own changes would come before its bytes.
@@ -2412,6 +2479,7 @@ impl Pump {
         }
     }
 
+    /// The screen changed by other than the output so far.
     fn redrawn(&self) {
         let mut recent = lock(&self.control.recent);
         recent.redrawn = Some(self.control.received.load(Ordering::Relaxed));
@@ -2480,10 +2548,7 @@ impl Pump {
             }
         }
         {
-            let mut screen = lock(&self.control.screen);
-            if self.control.line_sent.load(Ordering::Relaxed) {
-                screen.line_sent();
-            }
+            let mut screen = self.control.screen_after_input();
             for bytes in chunk.chunks(RECENT_OUTPUT) {
                 screen.output(bytes);
             }
@@ -2525,6 +2590,9 @@ impl Pump {
         let taps = lock(&self.control.tap.0).all();
         for tap in taps.into_iter().flatten() {
             tap.output(batch);
+        }
+        if let Some(reader) = self.control.screen_reader() {
+            reader.output(batch);
         }
         if asked {
             self.answer_query();

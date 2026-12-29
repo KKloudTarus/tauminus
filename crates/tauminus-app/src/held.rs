@@ -1325,6 +1325,14 @@ impl Driver {
         (self.offset.unwrap_or(0), self.bulk)
     }
 
+    /// Ends a raw picture that is open.
+    fn raw_shown(&mut self) {
+        if self.live_from != 0 {
+            self.live_from = 0;
+            self.repaint(Repaint::End { same: false });
+        }
+    }
+
     fn take(&mut self, frame: Frame) -> Option<Stop> {
         match frame {
             Frame::Data { offset, bytes } => {
@@ -1347,10 +1355,12 @@ impl Driver {
                     self.repaint(Repaint::Bytes(bytes));
                     self.heard = Some(end);
                     if end >= self.live_from {
-                        self.live_from = 0;
-                        self.repaint(Repaint::End { same: false });
+                        self.raw_shown();
                     }
                 } else {
+                    // The ring may have moved past where the link began: no
+                    // picture comes before this output then.
+                    self.raw_shown();
                     self.output(offset, bytes);
                 }
                 self.offset = Some(end);
