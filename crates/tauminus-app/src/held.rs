@@ -26,6 +26,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, timeout};
 use tracing::{debug, warn};
 
+use crate::agents::HANDOFF;
 use crate::ports::{
     BoxFuture, Foreground, InputDelivery, ProbeRoot, QueueFence, Repaint, TerminalEvent,
     TerminalInput, TerminalStream, Terminator,
@@ -386,17 +387,30 @@ struct Ends {
     replays: watch::Receiver<u64>,
     /// The session was told that its holder cannot be reached.
     away: bool,
-    /// The pictures taken so far, as [`Terminator::pictures`] tells them.
-    pictures: Arc<AtomicU64>,
+    /// What the link gave the session and what it took (see [`Flow`]).
+    flow: Arc<Flow>,
+}
+
+/// Events given to the session and events it took, as
+/// [`Terminator::behind`] and [`Terminator::taken`] tell them.
+#[derive(Debug, Default)]
+struct Flow {
+    given: AtomicU64,
+    taken: AtomicU64,
+    took: tokio::sync::Notify,
+}
+
+impl Flow {
+    fn behind(&self) -> bool {
+        self.given.load(Ordering::SeqCst) > self.taken.load(Ordering::SeqCst)
+    }
 }
 
 impl Ends {
-    /// Puts `paint` in line for the session, counting a picture as it comes.
-    fn repaint(&self, waiting: &mut VecDeque<TerminalEvent>, paint: Repaint) {
-        if matches!(paint, Repaint::Start { .. }) {
-            self.pictures.fetch_add(1, Ordering::SeqCst);
-        }
-        waiting.push_back(TerminalEvent::Repaint(paint));
+    /// Puts `event` in line for the session, counted from now.
+    fn give(&self, waiting: &mut VecDeque<TerminalEvent>, event: TerminalEvent) {
+        self.flow.given.fetch_add(1, Ordering::SeqCst);
+        waiting.push_back(event);
     }
 
     /// The user ended the session.
@@ -441,7 +455,7 @@ impl Ends {
                 Repaint::Bytes(words.into_bytes()),
                 Repaint::End { same: false },
             ] {
-                self.repaint(&mut waiting, paint);
+                self.give(&mut waiting, TerminalEvent::Repaint(paint));
             }
         }
         waiting.push_back(if self.ended() {
@@ -504,7 +518,7 @@ fn ends(dial: &Arc<dyn HolderDial>) -> (TerminalStream, Ends) {
     let (release, now) = watch::channel(None);
     let (renew, renewals) = mpsc::channel(1);
     let (replay, replays) = watch::channel(0);
-    let pictures = Arc::<AtomicU64>::default();
+    let flow = Arc::<Flow>::default();
     let dial = Arc::clone(dial);
     let stream = TerminalStream {
         input,
@@ -516,7 +530,7 @@ fn ends(dial: &Arc<dyn HolderDial>) -> (TerminalStream, Ends) {
             release: now,
             renew,
             replay,
-            pictures: Arc::clone(&pictures),
+            flow: Arc::clone(&flow),
         }),
     };
     let ends = Ends {
@@ -528,7 +542,7 @@ fn ends(dial: &Arc<dyn HolderDial>) -> (TerminalStream, Ends) {
         renewals,
         replays,
         away: false,
-        pictures,
+        flow,
     };
     (stream, ends)
 }
@@ -557,7 +571,7 @@ struct HeldTerminator {
     release: watch::Receiver<Option<String>>,
     renew: mpsc::Sender<Renewal>,
     replay: watch::Sender<u64>,
-    pictures: Arc<AtomicU64>,
+    flow: Arc<Flow>,
 }
 
 impl Terminator for HeldTerminator {
@@ -588,8 +602,13 @@ impl Terminator for HeldTerminator {
         self.replay.send_modify(|views| *views += 1);
     }
 
-    fn pictures(&self) -> u64 {
-        self.pictures.load(Ordering::SeqCst)
+    fn behind(&self) -> bool {
+        self.flow.behind()
+    }
+
+    fn taken(&self) {
+        self.flow.taken.fetch_add(1, Ordering::SeqCst);
+        self.flow.took.notify_one();
     }
 
     fn keeper(&self) -> Option<String> {
@@ -825,6 +844,9 @@ struct Driver {
     /// The last frame of rows ended in the middle of one. `None` before the
     /// first, which only clears the terminal.
     row_open: Option<bool>,
+    /// A guarded write, since when, and the events it waits for the session to
+    /// take. What is typed after it waits behind it.
+    held: Option<(TerminalInput, Instant, Option<u64>)>,
 }
 
 /// A picture of the session that is on its way.
@@ -848,6 +870,8 @@ enum Turn {
     /// The session took an event.
     Given,
     Moved(bool),
+    /// The session took an event.
+    Took,
 }
 
 /// Why the loop over one connection stopped.
@@ -893,6 +917,7 @@ impl Driver {
             early: 0,
             renewal: None,
             row_open: None,
+            held: None,
         };
         // It is painted from the start now, for whoever asked.
         driver.ends.replays.borrow_and_update();
@@ -908,6 +933,10 @@ impl Driver {
         let release = self.link.renews.then(|| self.link.release.clone());
         self.ends.release.send_replace(release);
         (self.row_open, self.early) = (None, 0);
+        // A waiting write is decided on what this start sends.
+        if let Some((.., until)) = &mut self.held {
+            *until = None;
+        }
         let paint = |fresh| {
             Some(Painting {
                 fresh,
@@ -966,18 +995,21 @@ impl Driver {
     /// The holder can be reached again.
     fn back(&mut self) {
         if std::mem::take(&mut self.ends.away) {
-            self.waiting.push_back(TerminalEvent::Away(false));
+            self.ends
+                .give(&mut self.waiting, TerminalEvent::Away(false));
         }
     }
 
     fn repaint(&mut self, paint: Repaint) {
-        self.ends.repaint(&mut self.waiting, paint);
+        self.ends
+            .give(&mut self.waiting, TerminalEvent::Repaint(paint));
     }
 
     fn resized(&mut self, size: TerminalSize) {
         if self.shown != Some(size) {
             self.shown = Some(size);
-            self.waiting.push_back(TerminalEvent::Resized(size));
+            self.ends
+                .give(&mut self.waiting, TerminalEvent::Resized(size));
         }
     }
 
@@ -1003,6 +1035,8 @@ impl Driver {
                 }
                 stop => stop,
             };
+            // Its sender is answered now, not after the last word below.
+            self.held = None;
             match last {
                 Stop::Exited(exit) => self.finish(exit).await,
                 Stop::Gone | Stop::Broken | Stop::Later => {
@@ -1033,27 +1067,36 @@ impl Driver {
         self.dial.over().await;
     }
 
+    /// Takes everything that came, before waiting for more: whether no whole
+    /// frame is left.
+    fn read_frames(&mut self) -> Result<bool, Stop> {
+        while self.waiting.len() < WAITING {
+            match self.link.frames.next_frame() {
+                Ok(Some(frame)) => {
+                    if let Some(stop) = self.take(frame) {
+                        return Err(stop);
+                    }
+                }
+                Ok(None) => return Ok(true),
+                Err(error) => {
+                    let error: FrameError = error;
+                    warn!(id = %self.session.id, %error, "a holder sent a broken frame");
+                    return Err(Stop::Broken);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Moves frames both ways until the connection or the session ends.
     async fn serve(&mut self) -> Stop {
         let ending = self.ends.ending.clone();
         let mut killed = false;
         let mut overdue = None;
         loop {
-            // Everything that came, before waiting for more.
-            while self.waiting.len() < WAITING {
-                match self.link.frames.next_frame() {
-                    Ok(Some(frame)) => {
-                        if let Some(stop) = self.take(frame) {
-                            return stop;
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(error) => {
-                        let error: FrameError = error;
-                        warn!(id = %self.session.id, %error, "a holder sent a broken frame");
-                        return Stop::Broken;
-                    }
-                }
+            match self.read_frames() {
+                Ok(read) => self.decide_held(read),
+                Err(stop) => return stop,
             }
             self.renewed();
             // Output the session had already gives it nothing, and still
@@ -1079,6 +1122,14 @@ impl Driver {
             // An update ends with a new connection of its own.
             let whole = self.offset.is_some() && self.painting.is_none() && self.live_from == 0;
             let paint = whole && !self.asked && self.renewal.is_none() && !killed;
+            let flow = Arc::clone(&self.ends.flow);
+            let given_up = self.held.as_ref().map(|(_, since, _)| *since + HANDOFF);
+            let given_up = async {
+                match given_up {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
             let late = overdue.map(tokio::time::sleep_until);
             let late = async {
                 match late {
@@ -1090,7 +1141,9 @@ impl Driver {
                 biased;
                 () = late => Turn::Overdue,
                 changed = self.ends.ending.changed(), if !killed => Turn::Ending(changed.is_ok()),
-                input = self.ends.inputs.recv(), if typing && !self.untyped => Turn::Input(input),
+                input = self.ends.inputs.recv(), if typing && !self.untyped && self.held.is_none() => Turn::Input(input),
+                () = flow.took.notified(), if self.held.is_some() => Turn::Took,
+                () = given_up => Turn::Took,
                 profile = next_profile(&mut self.session.profile) => Turn::Profile(profile),
                 Some(renewal) = self.ends.renewals.recv(), if self.renewal.is_none() => Turn::Renew(renewal),
                 Ok(()) = self.ends.replays.changed(), if paint => Turn::Replay,
@@ -1112,7 +1165,7 @@ impl Driver {
             match turn {
                 // Its owner dropped it: nobody will ask any more.
                 Turn::Ending(asked) => killed |= !asked,
-                Turn::Input(Some(input)) => self.type_in(input),
+                Turn::Input(Some(input)) => self.type_or_hold(input),
                 Turn::Input(None) => self.untyped = true,
                 Turn::Profile(Some(profile)) => self.link.queue(&Frame::Profile(profile)),
                 Turn::Profile(None) => self.session.profile = None,
@@ -1136,7 +1189,7 @@ impl Driver {
                     overdue = Some(Instant::now() + ENDING);
                 }
                 Turn::Given => self.acknowledge(),
-                Turn::Moved(true) => {}
+                Turn::Moved(true) | Turn::Took => {}
                 Turn::Moved(false) => return Stop::Broken,
             }
         }
@@ -1302,7 +1355,8 @@ impl Driver {
         let new = bytes.split_off(known.min(bytes.len()));
         if !new.is_empty() {
             self.heard = Some(offset + (known + new.len()) as u64);
-            self.waiting.push_back(TerminalEvent::Output(new));
+            self.ends
+                .give(&mut self.waiting, TerminalEvent::Output(new));
         }
     }
 
@@ -1329,9 +1383,11 @@ impl Driver {
 
     /// Reads what was typed while the connection was broken, for `away`.
     fn catch_up(&mut self, away: Duration) {
-        while let Ok(input) = self.ends.inputs.try_recv() {
+        while self.held.is_none()
+            && let Ok(input) = self.ends.inputs.try_recv()
+        {
             if away <= SECRET {
-                self.type_in(input);
+                self.type_or_hold(input);
                 continue;
             }
             // Nobody knows when it was typed, or what reads it now.
@@ -1348,6 +1404,35 @@ impl Driver {
                     self.type_in(TerminalInput::Pending(Box::new(input), delivery));
                 }
             }
+        }
+    }
+
+    /// A guarded write is decided on all the output the link has read when it
+    /// comes, so it waits until the session took that.
+    fn type_or_hold(&mut self, input: TerminalInput) {
+        match &input {
+            TerminalInput::Pending(_, delivery) if delivery.is_conditional() => {
+                self.held = Some((input, Instant::now(), None));
+            }
+            _ => self.type_in(input),
+        }
+    }
+
+    /// Decides the guarded write once the session took what the link had
+    /// `read` to its end, or once its sender stopped waiting for it.
+    fn decide_held(&mut self, read: bool) {
+        let Some((_, since, until)) = &mut self.held else {
+            return;
+        };
+        let flow = &self.ends.flow;
+        if read {
+            until.get_or_insert(flow.given.load(Ordering::SeqCst));
+        }
+        let taken = until.is_some_and(|until| flow.taken.load(Ordering::SeqCst) >= until);
+        if (taken || since.elapsed() >= HANDOFF)
+            && let Some((input, ..)) = self.held.take()
+        {
+            self.type_in(input);
         }
     }
 
@@ -1586,15 +1671,21 @@ mod tests {
     }
 
     fn driver(resume: Resume) -> (Driver, TerminalStream) {
+        let (driver, stream, _) = linked(resume);
+        (driver, stream)
+    }
+
+    /// A driver, its session's stream, and the holder's end of its link.
+    fn linked(resume: Resume) -> (Driver, TerminalStream, tokio::io::DuplexStream) {
         let dial: Arc<dyn HolderDial> = Arc::new(Nowhere);
         let (stream, ends) = ends(&dial);
-        let (near, _) = tokio::io::duplex(64);
+        let (near, far) = tokio::io::duplex(64 * 1024);
         let (reader, writer) = tokio::io::split(Box::new(near) as Box<dyn Duplex>);
         let link = Link {
             reader,
             writer,
             frames: Decoder::default(),
-            buffer: vec![0; 64],
+            buffer: vec![0; 64 * 1024],
             out: Vec::new(),
             out_at: 0,
             deaf: false,
@@ -1610,7 +1701,7 @@ mod tests {
             profile: None,
         };
         let driver = Driver::new(dial, session, ends, link, &attached(resume), None);
-        (driver, stream)
+        (driver, stream, far)
     }
 
     fn attached(resume: Resume) -> Attached {
@@ -1635,14 +1726,14 @@ mod tests {
         paints.collect()
     }
 
-    /// A picture counts from when it comes, before the session has it. One cut
-    /// off by a lost link ends when the holder goes on where it was.
+    /// A picture is behind from when it comes until the session took it. One
+    /// cut off by a lost link ends when the holder goes on where it was.
     #[tokio::test]
     async fn a_picture_counts_as_it_comes_and_one_cut_off_ends_when_the_link_is_back() {
         for (fresh, resume) in [(true, Resume::Fresh), (false, Resume::CatchUp)] {
             let (mut driver, stream) = driver(resume);
             assert_eq!(pictures(&driver), [Repaint::Start { fresh }]);
-            assert_eq!(stream.terminator.pictures(), 1, "fresh {fresh}");
+            assert!(stream.terminator.behind(), "fresh {fresh}");
             driver.begin(&attached(Resume::Exact));
             let ended = if fresh {
                 vec![
@@ -1654,7 +1745,221 @@ mod tests {
                 vec![Repaint::Start { fresh }, Repaint::End { same: false }]
             };
             assert_eq!(pictures(&driver), ended, "fresh {fresh}");
-            assert_eq!(stream.terminator.pictures(), ended.len() as u64 - 1);
+            stream.terminator.taken();
+            assert!(stream.terminator.behind(), "fresh {fresh}");
+            for _ in 1..driver.waiting.len() {
+                stream.terminator.taken();
+            }
+            assert!(!stream.terminator.behind(), "fresh {fresh}: all taken");
         }
+    }
+
+    /// When a guarded write was decided, by the events the session had taken.
+    type Decided = Arc<std::sync::Mutex<Option<u64>>>;
+
+    /// A guarded write of `text` that its check lets out when `allow`. The
+    /// receiver hears whether it went out; it closes when it was refused.
+    fn guarded(
+        text: &str,
+        flow: &Arc<Flow>,
+        allow: bool,
+    ) -> (TerminalInput, Decided, oneshot::Receiver<bool>) {
+        let decided = Decided::default();
+        let (tell, told) = oneshot::channel();
+        let (record, flow) = (Arc::clone(&decided), Arc::clone(flow));
+        let check: crate::ports::BeginWrite = Box::new(move |start| {
+            *record.lock().unwrap() = Some(flow.taken.load(Ordering::SeqCst));
+            allow && start() == std::task::Poll::Ready(true)
+        });
+        let report: crate::ports::ReportWrite = Box::new(move |sent| {
+            let _ = tell.send(sent);
+        });
+        let pending = Arc::default();
+        let delivery =
+            InputDelivery::reserve_with_completion(&pending, Some((check, report)), None).unwrap();
+        let text = TerminalInput::Text(text.into());
+        (
+            TerminalInput::Pending(Box::new(text), delivery),
+            decided,
+            told,
+        )
+    }
+
+    /// The next input or resize the holder's end of the link reads.
+    async fn typed(far: &mut tokio::io::DuplexStream, frames: &mut Decoder) -> Frame {
+        loop {
+            while let Some(frame) = frames.next_frame().unwrap() {
+                if matches!(frame, Frame::Input { .. } | Frame::Resize(_)) {
+                    return frame;
+                }
+            }
+            let mut bytes = vec![0; 4096];
+            let n = far.read(&mut bytes).await.unwrap();
+            assert!(n > 0, "the link closed");
+            frames.push(&bytes[..n]);
+        }
+    }
+
+    fn input(bytes: &[u8]) -> Frame {
+        Frame::Input {
+            seq: 0,
+            bytes: bytes.to_vec(),
+        }
+    }
+
+    fn without_seq(frame: Frame) -> Frame {
+        match frame {
+            Frame::Input { bytes, .. } => input(&bytes),
+            frame => frame,
+        }
+    }
+
+    /// The holder's link gave the session `\r\nPassword: `, which the session
+    /// has not taken: the events given until then.
+    async fn given_unread(far: &mut tokio::io::DuplexStream, stream: &mut TerminalStream) -> u64 {
+        let data = Frame::Data {
+            offset: 0,
+            bytes: b"\r\nPassword: ".to_vec(),
+        };
+        far.write_all(&data.encode()).await.unwrap();
+        let mut given = 0;
+        loop {
+            given += 1;
+            if let TerminalEvent::Output(_) = stream.events.recv().await.unwrap() {
+                return given;
+            }
+        }
+    }
+
+    fn serve(mut driver: Driver) {
+        tokio::spawn(async move {
+            let _ = driver.serve().await;
+        });
+    }
+
+    /// With the link up, a guarded write waits until the session took what
+    /// the link had read, and is decided on that.
+    #[tokio::test(start_paused = true)]
+    async fn a_guarded_write_waits_until_the_session_took_what_the_link_read() {
+        let (driver, mut stream, mut far) = linked(Resume::Exact);
+        let flow = Arc::clone(&driver.ends.flow);
+        serve(driver);
+        let given = given_unread(&mut far, &mut stream).await;
+        let (write, decided, _told) = guarded("ho ", &flow, true);
+        stream.input.send(write).await.unwrap();
+        tokio::time::sleep(HANDOFF / 2).await;
+        assert_eq!(
+            *decided.lock().unwrap(),
+            None,
+            "decided on what the session lacks"
+        );
+        for _ in 0..given {
+            stream.terminator.taken();
+        }
+        let frames = &mut Decoder::default();
+        assert_eq!(without_seq(typed(&mut far, frames).await), input(b"ho "));
+        assert_eq!(*decided.lock().unwrap(), Some(given));
+    }
+
+    /// Typing by hand, a paste, Ctrl+C, a resize and a password with no guard
+    /// go at once, while the session has not taken the output.
+    #[tokio::test(start_paused = true)]
+    async fn what_is_typed_by_hand_never_waits_for_the_output() {
+        let (driver, mut stream, mut far) = linked(Resume::Exact);
+        serve(driver);
+        given_unread(&mut far, &mut stream).await;
+        let size = TerminalSize::new(100, 30).unwrap();
+        let typing = [
+            TerminalInput::Text("l".into()),
+            TerminalInput::Data(b"pasted\r".to_vec()),
+            TerminalInput::Text("\u{3}".into()),
+            TerminalInput::Resize(size),
+            TerminalInput::Secret(zeroize::Zeroizing::new("pw".into())),
+        ];
+        let frames = &mut Decoder::default();
+        let expected = [
+            input(b"l"),
+            input(b"pasted\r"),
+            input(b"\x03"),
+            Frame::Resize(size),
+            input(b"pw"),
+        ];
+        for (typed_in, expected) in typing.into_iter().zip(expected) {
+            stream.input.send(typed_in).await.unwrap();
+            let frame = timeout(HANDOFF / 10, typed(&mut far, frames)).await;
+            assert_eq!(frame.map(without_seq), Ok(expected));
+        }
+    }
+
+    /// What is typed after a guarded write comes after it. When the session
+    /// does not take the output, the write is decided once its sender gave up.
+    #[tokio::test(start_paused = true)]
+    async fn what_is_typed_after_a_guarded_write_waits_behind_it() {
+        let (driver, mut stream, mut far) = linked(Resume::Exact);
+        let flow = Arc::clone(&driver.ends.flow);
+        serve(driver);
+        given_unread(&mut far, &mut stream).await;
+        let began = Instant::now();
+        let (write, decided, told) = guarded("ho ", &flow, false);
+        stream.input.send(write).await.unwrap();
+        stream
+            .input
+            .send(TerminalInput::Text("x".into()))
+            .await
+            .unwrap();
+        let frames = &mut Decoder::default();
+        assert!(timeout(HANDOFF / 2, typed(&mut far, frames)).await.is_err());
+        let typed = timeout(GREETING, typed(&mut far, frames)).await;
+        assert_eq!(typed.map(without_seq), Ok(input(b"x")));
+        assert!(began.elapsed() >= HANDOFF, "{:?}", began.elapsed());
+        assert_eq!(*decided.lock().unwrap(), Some(0));
+        assert!(told.await.is_err(), "refused");
+    }
+
+    /// A lost link and no holder to come back to: the waiting write is
+    /// answered as not sent, and never decided.
+    #[tokio::test(start_paused = true)]
+    async fn a_guarded_write_that_waits_is_answered_when_the_holder_is_gone() {
+        let (driver, mut stream, mut far) = linked(Resume::Exact);
+        let flow = Arc::clone(&driver.ends.flow);
+        tokio::spawn(driver.run());
+        given_unread(&mut far, &mut stream).await;
+        let (write, decided, told) = guarded("ho ", &flow, true);
+        stream.input.send(write).await.unwrap();
+        tokio::time::sleep(HANDOFF / 2).await;
+        drop(far);
+        let answer = timeout(GREETING, told).await;
+        assert_eq!(answer.map(Result::ok), Ok(Some(false)));
+        assert_eq!(*decided.lock().unwrap(), None);
+    }
+
+    /// A link that comes back, or a holder that starts over, sends what a
+    /// waiting write is decided on: not what the link before had.
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_write_is_decided_on_what_the_new_start_sends() {
+        let (mut driver, stream, _far) = linked(Resume::Exact);
+        let flow = Arc::clone(&driver.ends.flow);
+        let (write, decided, _told) = guarded("ho ", &flow, true);
+        driver.type_or_hold(write);
+        driver.decide_held(true);
+        let before = flow.given.load(Ordering::SeqCst);
+        driver.begin(&attached(Resume::Exact));
+        let shown = Frame::Data {
+            offset: 0,
+            bytes: b"\r\nPassword: ".to_vec(),
+        };
+        assert!(driver.take(shown).is_none());
+        for _ in 0..before {
+            stream.terminator.taken();
+        }
+        driver.decide_held(false);
+        assert_eq!(*decided.lock().unwrap(), None, "on the link before");
+        driver.decide_held(true);
+        while stream.terminator.behind() {
+            stream.terminator.taken();
+        }
+        driver.decide_held(false);
+        let all = flow.given.load(Ordering::SeqCst);
+        assert_eq!(*decided.lock().unwrap(), Some(all));
     }
 }

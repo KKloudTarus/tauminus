@@ -85,7 +85,7 @@ const CHANGES: usize = 1024;
 /// How long an automatic write may take from admission to its transport.
 /// Its caller checked the target just before; a write that waited longer is
 /// refused as busy, and the caller checks again before it retries.
-const HANDOFF: Duration = Duration::from_millis(100);
+pub(crate) const HANDOFF: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Error)]
 pub enum AgentError {

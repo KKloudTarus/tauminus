@@ -227,7 +227,7 @@ impl SessionEntry {
             || self
                 .terminator
                 .upgrade()
-                .is_some_and(|terminator| terminator.pictures() > screen.pictures())
+                .is_some_and(|terminator| terminator.behind())
     }
 }
 
@@ -1234,8 +1234,8 @@ impl SessionManager {
         Ok(recent.moved_on(control.received.load(Ordering::Relaxed), seen))
     }
 
-    /// Whether a holder's picture of the session came and is not painted to
-    /// its end yet: the line the output ends on is not the one it shows.
+    /// Whether a holder's picture is painted, or its link gave events the
+    /// session has not taken: the line the output ends on may not be the one shown.
     pub fn picture_pending(&self, id: SessionId) -> Result<bool, SessionError> {
         let sessions = lock(&self.sessions);
         let entry = sessions.get(&id).ok_or(SessionError::NotFound(id))?;
@@ -1268,10 +1268,10 @@ impl SessionManager {
             // Before the ring's lock, which the pump takes first.
             let (size, painted) = {
                 let screen = lock(&entry.control.screen);
-                (screen.size(), entry.picture_pending(&screen))
+                (screen.size(), screen.painting())
             };
             // Its last line is the one before the picture until the picture
-            // ends, and the line it shows is recorded with that end.
+            // ends. A holder's link decides only once the session took what it read.
             if painted {
                 return Err(Refusal::PromptMoved);
             }
@@ -2110,6 +2110,7 @@ impl Pump {
                 // as closed, as it did for an exit without a status.
                 Some(TerminalEvent::Closed) | None => return self.finish(SessionEnd::default()),
             }
+            self.terminator.taken();
             if !self.accepting() {
                 return Step::Continue;
             }

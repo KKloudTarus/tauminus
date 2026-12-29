@@ -1397,34 +1397,16 @@ async fn a_queued_write_is_refused_while_a_picture_is_painted_and_checked_after_
     }
 }
 
-/// A holder's stream tells how many pictures it took, before it hands them
-/// on as the session asks for them.
-struct Pictures(Arc<std::sync::atomic::AtomicU64>);
-
-impl Terminator for Pictures {
-    fn terminate(&self) {}
-    fn pictures(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
-    }
-}
-
 /// At the target, the source and a peer, at both kinds of writer. A picture of
 /// the same prompt lets the write out once it is painted.
 #[tokio::test]
-async fn a_picture_on_its_way_to_the_session_refuses_a_write_until_it_is_painted() {
+async fn a_picture_cut_off_by_another_refuses_a_write_until_the_last_ends() {
     use crate::ports::Repaint;
     for (on_source, pictured_on_source) in [(true, true), (false, true), (false, false)] {
         for blocking in [false, true] {
             let world = world();
-            let counted = |world: &World| {
-                let taken = Arc::<std::sync::atomic::AtomicU64>::default();
-                let meta = SessionMeta::of(SessionKind::Ssh);
-                let pictures = Box::new(Pictures(Arc::clone(&taken)));
-                let (id, output, input) = gate_stream_ended_by(world, meta, pictures);
-                (id, output, input, taken)
-            };
-            let (source, output, mut source_input, source_taken) = counted(&world);
-            let (peer, peer_output, mut peer_input, peer_taken) = counted(&world);
+            let (source, output, mut source_input) = gate_stream_with_input(&world, false);
+            let (peer, peer_output, mut peer_input) = gate_stream_with_input(&world, false);
             output
                 .send(TerminalEvent::Output(b"$ ec".to_vec()))
                 .await
@@ -1436,10 +1418,10 @@ async fn a_picture_on_its_way_to_the_session_refuses_a_write_until_it_is_painted
             } else {
                 (peer, &mut peer_input)
             };
-            let (shows, shown_on, taken) = if pictured_on_source {
-                (&output, source, &source_taken)
+            let (shows, shown_on) = if pictured_on_source {
+                (&output, source)
             } else {
-                (&peer_output, peer, &peer_taken)
+                (&peer_output, peer)
             };
             let guards = vec![guard(source, 0, Some(seen))];
             let case = format!(
@@ -1462,13 +1444,6 @@ async fn a_picture_on_its_way_to_the_session_refuses_a_write_until_it_is_painted
                     .map_err(|refused| refused.skip.refusal);
                 (result, sent)
             };
-            // Two came, the first cut off by the second.
-            taken.fetch_add(2, Ordering::SeqCst);
-            assert_eq!(
-                write(input).await,
-                (Err(Refusal::PromptMoved), false),
-                "{case}"
-            );
             shows
                 .send(TerminalEvent::Repaint(Repaint::Start { fresh: true }))
                 .await
@@ -3208,3 +3183,5 @@ async fn a_saved_hosts_hook_question_is_answered_by_its_hooks_only() {
     );
     assert!(world.agents.gate_user_send(id).is_ok());
 }
+
+mod held_writes;
