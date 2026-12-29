@@ -129,7 +129,7 @@ fn an_explicit_tmpdir_is_used_and_retained() {
             "with-test-folder",
             "sh",
             "-c",
-            "cd \"$TMPDIR\" && printf test > explicit",
+            "cd \"$TMPDIR\" && printf test > explicit && chmod 600 explicit",
         ])
         .env("TMPDIR", &folder)
         .output()
