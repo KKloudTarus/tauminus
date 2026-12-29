@@ -1213,3 +1213,231 @@ async fn a_new_task_of_the_same_name_inherits_no_branch_config() {
     let upstream = git_status(&checkout, &["rev-parse", "--abbrev-ref", "@{upstream}"]);
     assert!(!upstream.status.success());
 }
+
+// b1228: expected red if the reported name is gone
+#[tokio::test]
+async fn b1228_a_private_branch_renamed_away_before_its_check_is_reported_where_it_is() {
+    let state = Arc::new(AtomicUsize::new(0));
+    let repo = Arc::new(Mutex::new(PathBuf::new()));
+    let hook = {
+        let (state, repo) = (Arc::clone(&state), Arc::clone(&repo));
+        move |request: &ExecRequest| {
+            if has(request, "rev-parse")
+                && let Some(private) = request.argv.iter().find_map(|word| {
+                    word.strip_prefix("refs/heads/")?
+                        .strip_suffix("^{commit}")
+                        .filter(|name| name.starts_with("tauminus-removing/"))
+                })
+                && state
+                    .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                let repo = repo.lock().unwrap().clone();
+                git_sync(&repo, &["branch", "-m", private, "task/stolen"]);
+            }
+        }
+    };
+    let f = fixture(hook).await;
+    let made = f
+        .projects
+        .create_agent_worktree(&f.folder, Some("away"), "1a2b3c4d")
+        .await
+        .unwrap();
+    repo.lock().unwrap().clone_from(&f.repo);
+    state.store(1, Ordering::SeqCst);
+
+    let end = f.projects.finish_agent_worktree(&made).await;
+
+    assert_eq!(state.load(Ordering::SeqCst), 2, "the hook did not run");
+    let AgentWorktreeEnd::BranchLeft { branch, .. } = end else {
+        panic!("{end:?}");
+    };
+    let check = git_status(
+        &f.repo,
+        &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+    );
+    assert!(
+        check.status.success(),
+        "{branch}: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+}
+
+#[tokio::test]
+async fn b1228_a_private_branch_checked_out_before_its_deletion_gets_its_name_back() {
+    let armed = Arc::new(AtomicBool::new(false));
+    let repo = Arc::new(Mutex::new(PathBuf::new()));
+    let other_dir = Arc::new(Mutex::new(PathBuf::new()));
+    let hook = {
+        let (armed, repo, other_dir) = (
+            Arc::clone(&armed),
+            Arc::clone(&repo),
+            Arc::clone(&other_dir),
+        );
+        move |request: &ExecRequest| {
+            if has(request, "branch") && has(request, "-D") && armed.swap(false, Ordering::SeqCst) {
+                let repo = repo.lock().unwrap().clone();
+                let other = other_dir.lock().unwrap().clone();
+                let private = request.argv.last().unwrap();
+                git_sync(
+                    &repo,
+                    &["worktree", "add", "-q", other.to_str().unwrap(), private],
+                );
+            }
+        }
+    };
+    let f = fixture(hook).await;
+    let made = f
+        .projects
+        .create_agent_worktree(&f.folder, Some("held"), "1a2b3c4d")
+        .await
+        .unwrap();
+    let other = f.scratch.join("other");
+    repo.lock().unwrap().clone_from(&f.repo);
+    other_dir.lock().unwrap().clone_from(&other);
+    armed.store(true, Ordering::SeqCst);
+
+    let end = f.projects.finish_agent_worktree(&made).await;
+
+    assert!(!armed.load(Ordering::SeqCst), "the hook did not run");
+    let AgentWorktreeEnd::BranchLeft { branch, .. } = end else {
+        panic!("{end:?}");
+    };
+    assert_eq!(branch, "task/held");
+    assert_eq!(
+        git(&f.repo, &["rev-parse", "--verify", "refs/heads/task/held"]).await,
+        made.base
+    );
+    assert_eq!(
+        git(&other, &["symbolic-ref", "HEAD"]).await,
+        "refs/heads/task/held"
+    );
+}
+
+#[tokio::test]
+async fn b1228_a_ref_in_the_way_of_the_private_name_leaves_the_task_branch() {
+    let f = fixture(|_| {}).await;
+    let made = f
+        .projects
+        .create_agent_worktree(&f.folder, Some("cart"), "1a2b3c4d")
+        .await
+        .unwrap();
+    git(&f.repo, &["branch", "tauminus-removing"]).await;
+
+    let end = f.projects.finish_agent_worktree(&made).await;
+
+    let AgentWorktreeEnd::BranchLeft { branch, .. } = end else {
+        panic!("{end:?}");
+    };
+    assert_eq!(branch, "task/cart");
+    assert_eq!(
+        git(&f.repo, &["rev-parse", "--verify", "refs/heads/task/cart"]).await,
+        made.base
+    );
+    assert!(!Path::new(made.tree.path.as_str()).exists());
+}
+
+#[tokio::test]
+async fn b1228_a_lock_held_by_someone_else_is_left_to_them() {
+    let armed = Arc::new(AtomicBool::new(false));
+    let lock = Arc::new(Mutex::new(PathBuf::new()));
+    let hook = {
+        let (armed, lock) = (Arc::clone(&armed), Arc::clone(&lock));
+        move |request: &ExecRequest| {
+            if has(request, LOCKED) && armed.swap(false, Ordering::SeqCst) {
+                let path = PathBuf::from(&request.argv[1]);
+                std::fs::write(&path, "").unwrap();
+                *lock.lock().unwrap() = path;
+            }
+        }
+    };
+    let f = fixture(hook).await;
+    let made = f
+        .projects
+        .create_agent_worktree(&f.folder, Some("locked"), "1a2b3c4d")
+        .await
+        .unwrap();
+    let checkout = PathBuf::from(made.tree.path.as_str());
+    let before = std::fs::read_to_string(checkout.join("file.txt")).unwrap();
+    armed.store(true, Ordering::SeqCst);
+
+    let end = f.projects.finish_agent_worktree(&made).await;
+
+    assert!(!armed.load(Ordering::SeqCst), "the hook did not run");
+    let AgentWorktreeEnd::Kept { why, .. } = end else {
+        panic!("{end:?}");
+    };
+    assert!(matches!(why, TaskWorktreeError::Check), "{why}");
+    assert!(lock.lock().unwrap().is_file());
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("file.txt")).unwrap(),
+        before
+    );
+}
+
+#[tokio::test]
+async fn b1228_a_removal_that_keeps_the_checkout_gives_back_the_index_lock() {
+    let armed = Arc::new(AtomicBool::new(false));
+    let hook = {
+        let armed = Arc::clone(&armed);
+        move |request: &ExecRequest| {
+            if has(request, EMPTIED) && armed.swap(false, Ordering::SeqCst) {
+                std::fs::write(Path::new(&request.argv[1]).join(".env"), "secret\n").unwrap();
+            }
+        }
+    };
+    let f = fixture(hook).await;
+    let made = f
+        .projects
+        .create_agent_worktree(&f.folder, Some("unlock"), "1a2b3c4d")
+        .await
+        .unwrap();
+    let checkout = PathBuf::from(made.tree.path.as_str());
+    armed.store(true, Ordering::SeqCst);
+
+    let end = f.projects.finish_agent_worktree(&made).await;
+
+    assert!(!armed.load(Ordering::SeqCst), "the hook did not run");
+    assert!(matches!(end, AgentWorktreeEnd::Kept { .. }), "{end:?}");
+    assert_eq!(
+        std::fs::read_to_string(checkout.join(".env")).unwrap(),
+        "secret\n"
+    );
+    let add = git_status(&checkout, &["add", "--all"]);
+    assert!(
+        add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    assert_eq!(git(&checkout, &["status", "--porcelain"]).await, "");
+}
+
+#[tokio::test]
+async fn b1228_a_checkout_detached_at_its_commit_is_not_reported_made() {
+    let armed = Arc::new(AtomicBool::new(false));
+    let hook = {
+        let armed = Arc::clone(&armed);
+        move |request: &ExecRequest| {
+            if has(request, "--symbolic-full-name") && armed.swap(false, Ordering::SeqCst) {
+                git_sync(&folder_of(request), &["switch", "-q", "--detach", "HEAD"]);
+            }
+        }
+    };
+    let f = fixture(hook).await;
+    armed.store(true, Ordering::SeqCst);
+
+    let made = f
+        .projects
+        .create_agent_worktree(&f.folder, Some("loose"), "1a2b3c4d")
+        .await;
+
+    assert!(!armed.load(Ordering::SeqCst), "the hook did not run");
+    let Err(TaskWorktreeError::Interrupted { branch, .. }) = made else {
+        panic!("{made:?}");
+    };
+    assert_eq!(branch, "task/loose");
+    assert_eq!(
+        git(&f.repo, &["rev-parse", "--verify", "refs/heads/task/loose"]).await,
+        git(&f.repo, &["rev-parse", "HEAD"]).await
+    );
+}

@@ -16,7 +16,7 @@ use super::{Projects, ProjectsError};
 use crate::ProjectScope;
 use crate::git_changes::{GitChanges, GitError, ProjectAtDispatch};
 use crate::ports::{
-    BoundHostExec, DirIdentity, ExecError, ExecOutput, PathPin, PinnedFile, ProjectFs,
+    BoundHostExec, DirIdentity, ExecError, ExecOutput, ExecRequest, PathPin, PinnedFile, ProjectFs,
     ProjectStore, StoreLock, sha256_hex,
 };
 
@@ -47,8 +47,7 @@ pub enum AgentWorktreeEnd {
         branch: String,
         why: TaskWorktreeError,
     },
-    /// The checkout is gone, and Git did not confirm that the branch is. `branch` is the name
-    /// it is left under, which `error` names too when it is not the task's own.
+    /// The checkout is gone. `branch` is empty if Git could not confirm a remaining name.
     BranchLeft {
         branch: String,
         error: TaskWorktreeError,
@@ -81,7 +80,7 @@ impl crate::ports::HostExec for SelectedExec {
     fn run<'a>(
         &'a self,
         host: &'a HostRef,
-        request: crate::ports::ExecRequest,
+        request: ExecRequest,
     ) -> crate::ports::BoxFuture<'a, Result<ExecOutput, ExecError>> {
         Box::pin(async move { self.bind(host, true).await?.run(request).await })
     }
@@ -327,11 +326,9 @@ pub enum TaskWorktreeError {
         "Git could not remove the worktree. Check its lock and whether a program still uses the folder."
     )]
     Remove,
-    #[error("Git could not delete the task branch. Inspect it in Git.")]
+    #[error("Git could not confirm deletion of the task branch. Check the branches and reflog.")]
     BranchDelete,
-    #[error(
-        "Git could not give the task branch its name back. Its commit is kept on branch {name}; rename it in Git."
-    )]
+    #[error("Git could not restore the task branch's name. Inspect branch {name} in Git.")]
     BranchRenamed { name: String },
     #[error("Another worktree has the task branch checked out. Inspect it in Git.")]
     BranchInUse,
@@ -609,7 +606,7 @@ impl Projects {
     }
 
     /// The outer error left the branch in place. The inner one is from deleting it, after
-    /// the checkout was removed, with the name the branch is left under.
+    /// the checkout was removed, with the remaining branch name if known.
     async fn remove_agent_checkout(
         &self,
         worktree: &AgentWorktree,
@@ -758,10 +755,22 @@ impl Projects {
         checkout_write(bound, waiting, &["update-index", "-q", "--refresh"], &pins)
             .await
             .map_err(TaskWorktreeError::Execution)?;
+        let aside = link_aside(waiting)?;
+        let lock = git_path(&held.repository.git_dir, "index.lock")?;
+        // Keep the live index intact so checkout-index can refill even if another writer
+        // takes index.lock as soon as read-tree releases it.
+        let scratch_name = format!("empty-{:016x}.lock", nonce());
+        let scratch = git_path(&held.repository.git_dir, &scratch_name)?;
+        let output = format!("--index-output={scratch}");
         let empty = empty_tree(held.base);
-        let emptied = ["read-tree", "-m", "-u", held.base, empty];
+        let emptied = ["read-tree", "-m", "-u", &output, held.base, empty];
+        pins.push(PathPin::Absent {
+            path: scratch.as_str().to_owned(),
+        });
         match checkout_write(bound, waiting, &emptied, &pins).await {
-            Ok(output) if output.code == Some(0) => {}
+            Ok(output) if output.code == Some(0) => {
+                let _ = bound.remove_lock_file(scratch.as_str()).await;
+            }
             // Git can take the files out and then fail to write its index.
             failed => {
                 refill(bound, waiting, held).await;
@@ -770,11 +779,10 @@ impl Projects {
                 );
             }
         }
-        let aside = link_aside(waiting)?;
+        pins.pop();
         // Git's own lock on the checkout's index, held until Git drops the checkout's record
         // with it: a write that came before it shows in the index, and none can come after.
-        let lock = git_path(&held.repository.git_dir, "index.lock")?;
-        if let Err(error) = hold_empty_index(bound, waiting, &lock, &pins).await {
+        if let Err(error) = hold_clean_index(bound, waiting, &lock, held.base, &pins).await {
             refill(bound, waiting, held).await;
             return Err(error);
         }
@@ -1095,7 +1103,7 @@ impl Projects {
                 "/usr/local/bin/git".into(),
                 "/opt/homebrew/bin/git".into(),
             ];
-            let mut probe = crate::ports::ExecRequest::new(argv)
+            let mut probe = ExecRequest::new(argv)
                 .limited(8192, Duration::from_secs(10))
                 .with_stderr(1024);
             probe.trusted_launch = true;
@@ -1422,7 +1430,8 @@ impl WorktreeRecovery {
         mut pins: Vec<PathPin>,
     ) -> Result<(), TaskWorktreeError> {
         pins.push(self.folder_pin.clone());
-        move_checkout(bound, root, git_dir, (checkout, &self.saved), pins)
+        let request = move_request(root, checkout, &self.saved, pins);
+        move_checkout(bound, git_dir, request)
             .await
             .map_err(|error| match error {
                 ExecError::ScopeChanged(_) => TaskWorktreeError::Selection,
@@ -1443,7 +1452,28 @@ impl WorktreeRecovery {
         let back = async {
             let (mut pins, _, _) = checkout_pins(bound, root, &self.saved, None).await?;
             pins.push(self.folder_pin.clone());
-            move_checkout(bound, root, git_dir, (&self.saved, checkout), pins)
+            let mut request = move_request(root, &self.saved, checkout, pins);
+            let lock = git_path(git_dir, "index.lock")?;
+            if matches!(error, TaskWorktreeError::Check)
+                && let Ok(Some(file)) = bound.inspect_file(lock.as_str()).await
+            {
+                // Moving back only changes the worktree's location. Pin the other writer's
+                // lock through dispatch and hold HEAD ourselves without touching their index.
+                let directory = directory_pin(bound, git_dir).await?;
+                request.dispatch_pins.push(directory);
+                request.dispatch_pins.push(file_pin(&lock, &file));
+                let head = git_path(git_dir, "HEAD.lock")?;
+                if !matches!(bound.create_lock_file(head.as_str()).await, Ok(true)) {
+                    return Err(TaskWorktreeError::Check);
+                }
+                let moved = bound.run(request).await;
+                let _ = bound.remove_lock_file(head.as_str()).await;
+                return match moved {
+                    Ok(output) if output.code == Some(0) => Ok(()),
+                    _ => Err(TaskWorktreeError::Remove),
+                };
+            }
+            move_checkout(bound, git_dir, request)
                 .await
                 .map_err(|_| TaskWorktreeError::Selection)
         };
@@ -1652,15 +1682,12 @@ async fn pins_at(
     Ok(pins)
 }
 
-/// `git worktree move` of the checkout `from` to `to`, holding the checkout's index and HEAD
-/// locks through it.
-async fn move_checkout(
-    bound: &dyn BoundHostExec,
+fn move_request(
     root: &HostPath,
-    git_dir: &HostPath,
-    (from, to): (&HostPath, &HostPath),
+    from: &HostPath,
+    to: &HostPath,
     mut pins: Vec<PathPin>,
-) -> Result<(), ExecError> {
+) -> ExecRequest {
     let mut request = crate::project_git::request(
         root,
         &["worktree", "move", "--", from.as_str(), to.as_str()],
@@ -1671,6 +1698,15 @@ async fn move_checkout(
         path: to.as_str().to_owned(),
     });
     request.dispatch_pins = pins;
+    request
+}
+
+/// Hold the checkout's index and HEAD locks through the move.
+async fn move_checkout(
+    bound: &dyn BoundHostExec,
+    git_dir: &HostPath,
+    request: ExecRequest,
+) -> Result<(), ExecError> {
     let moved = bound
         .run_worktree_move(request, git_dir.as_str().to_owned())
         .await?;
@@ -1708,8 +1744,7 @@ async fn branch_users(
         .count())
 }
 
-/// A branch name that only this deletion knows, with a random part.
-fn private_branch(branch: &str) -> String {
+fn nonce() -> u64 {
     use std::hash::{BuildHasher as _, Hasher as _};
     let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
     hasher.write_u128(
@@ -1717,8 +1752,13 @@ fn private_branch(branch: &str) -> String {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |time| time.as_nanos()),
     );
+    hasher.finish()
+}
+
+/// A branch name that only this deletion knows, with a random part.
+fn private_branch(branch: &str) -> String {
     let name = branch.strip_prefix("task/").unwrap_or(branch);
-    format!("tauminus-removing/{name}-{:016x}", hasher.finish())
+    format!("tauminus-removing/{name}-{:016x}", nonce())
 }
 
 /// Deletes the task branch only while it is at `commit` and nothing uses it, and leaves Git to
@@ -1728,8 +1768,7 @@ fn private_branch(branch: &str) -> String {
 /// read, and `branch -D` refuses a branch that a worktree has checked out; either doubt gives
 /// the branch its name back. `branch -D` also drops the branch's config, so a new task of that
 /// name inherits none. It all runs in the pinned common directory, never through `root/.git`,
-/// which can be replaced after the pins. The error comes with the name the branch is left
-/// under.
+/// which can be replaced after the pins.
 async fn delete_task_branch(
     bound: &dyn BoundHostExec,
     common: &HostPath,
@@ -1778,8 +1817,7 @@ async fn delete_task_branch(
     ))
 }
 
-/// Gives the branch that `delete_task_branch` may have renamed to `private` its name back, and
-/// names where it is left: under `private` while that still exists.
+/// Tries to undo the private rename. A failed deletion may already have removed the ref.
 async fn restore_name(
     bound: &dyn BoundHostExec,
     common: &HostPath,
@@ -1787,21 +1825,71 @@ async fn restore_name(
     pins: &[PathPin],
     why: TaskWorktreeError,
 ) -> (String, TaskWorktreeError) {
-    let back = checkout_write(bound, common, &["branch", "-m", private, branch], pins).await;
-    if matches!(&back, Ok(output) if output.code == Some(0)) {
+    let args = ["branch", "-m", private, branch];
+    let mut back = crate::project_git::request(common, &args, 16_384, Duration::from_secs(120));
+    back.pins = pins.to_vec();
+    if let Ok(output) = bound.run(back).await {
+        if let Some(error) = output.post_pin_error {
+            return (String::new(), TaskWorktreeError::Execution(error));
+        }
+        if output.code == Some(0) {
+            return (branch.to_owned(), why);
+        }
+    }
+    if branch_present(bound, common, private, pins).await {
+        let name = private.to_owned();
+        return (name.clone(), TaskWorktreeError::BranchRenamed { name });
+    }
+    if let Some(name) = renamed_branch(bound, common, private, pins).await {
+        if name == branch {
+            return (name, why);
+        }
+        return (name.clone(), TaskWorktreeError::BranchRenamed { name });
+    }
+    if branch_present(bound, common, branch, pins).await {
         return (branch.to_owned(), why);
     }
-    let spec = format!("refs/heads/{private}");
-    let gone = matches!(
-        checkout_write(bound, common, &["rev-parse", "--verify", "--quiet", &spec], pins).await,
-        Ok(output) if output.code == Some(1) && output.stdout.is_empty()
-    );
-    if gone {
-        (branch.to_owned(), why)
-    } else {
-        let name = private.to_owned();
-        (name.clone(), TaskWorktreeError::BranchRenamed { name })
+    (String::new(), TaskWorktreeError::BranchDelete)
+}
+
+async fn branch_present(
+    bound: &dyn BoundHostExec,
+    common: &HostPath,
+    name: &str,
+    pins: &[PathPin],
+) -> bool {
+    let reference = format!("refs/heads/{name}");
+    let args = ["show-ref", "--verify", "--quiet", &reference];
+    pinned_read(bound, common, &args, 256, pins).await.is_ok()
+}
+
+/// Several branches can share the base commit. Only a rename from our private ref identifies it.
+async fn renamed_branch(
+    bound: &dyn BoundHostExec,
+    common: &HostPath,
+    private: &str,
+    pins: &[PathPin],
+) -> Option<String> {
+    let prefix = format!("Branch: renamed refs/heads/{private} to refs/heads/");
+    let filter = format!("--grep-reflog={prefix}");
+    let args = [
+        "log",
+        "-g",
+        "--branches",
+        "--format=%gs",
+        "--fixed-strings",
+        &filter,
+    ];
+    let log = pinned_read(bound, common, &args, 16_384, pins).await.ok()?;
+    let mut names = std::str::from_utf8(&log.stdout)
+        .ok()?
+        .lines()
+        .filter_map(|line| line.strip_prefix(&prefix));
+    let name = names.next()?;
+    if names.any(|other| other != name) || !branch_present(bound, common, name, pins).await {
+        return None;
     }
+    Some(name.to_owned())
 }
 
 /// A Git command that changes the checkout or repository at `path`, pinned up to dispatch.
@@ -1824,24 +1912,32 @@ fn empty_tree(commit: &str) -> &'static str {
     }
 }
 
-/// Takes Git's lock `lock` on the index of the checkout at `place`, and keeps it only while
-/// the index is empty, as `read-tree` left it.
-async fn hold_empty_index(
+/// Keep the lock only if no one staged changes while Git took the files out.
+async fn hold_clean_index(
     bound: &dyn BoundHostExec,
     place: &HostPath,
     lock: &HostPath,
+    base: &str,
     pins: &[PathPin],
 ) -> Result<(), TaskWorktreeError> {
     // Taken by a Git command that is writing the index, or that died doing so.
     if !matches!(bound.create_lock_file(lock.as_str()).await, Ok(true)) {
         return Err(TaskWorktreeError::Check);
     }
-    let index = pinned_read(bound, place, &["ls-files", "--stage", "-z"], 4096, pins).await;
-    let held = match index {
-        Ok(output) if output.stdout.is_empty() => return Ok(()),
-        // Staged after Git emptied the checkout.
-        Ok(_) => TaskWorktreeError::Dirty,
-        Err(error) => error,
+    let args = [
+        "diff-index",
+        "--cached",
+        "--quiet",
+        "--ignore-submodules=none",
+        base,
+        "--",
+    ];
+    let mut request = crate::project_git::request(place, &args, 4096, Duration::from_secs(15));
+    request.pins = pins.to_vec();
+    let held = match bound.run(request).await {
+        Ok(output) if complete_read(&output) => return Ok(()),
+        Ok(output) if output.code == Some(1) => TaskWorktreeError::Dirty,
+        _ => TaskWorktreeError::Check,
     };
     let _ = bound.remove_lock_file(lock.as_str()).await;
     Err(held)
@@ -1854,9 +1950,6 @@ async fn refill(bound: &dyn BoundHostExec, place: &HostPath, held: &Removal<'_>)
         return;
     };
     pins.extend(held.shared.iter().cloned());
-    // From the empty tree, Git replaces an empty index only, so no staged change is lost.
-    let index = ["read-tree", "-m", empty_tree(held.base), held.base];
-    let _ = checkout_write(bound, place, &index, &pins).await;
     let _ = checkout_write(bound, place, &["checkout-index", "-a", "-q"], &pins).await;
 }
 
