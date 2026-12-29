@@ -1376,6 +1376,13 @@ impl RunTracker {
             .is_some_and(Pane::unverified_since_prompt)
     }
 
+    pub(super) fn take_screen_restore(&self, session: SessionId) -> bool {
+        self.panes
+            .get(&session)
+            .and_then(|pane| pane.status.as_ref())
+            .is_some_and(|status| status.take_screen_restore())
+    }
+
     /// Whether the old reader and any signals it queued must be discarded.
     pub fn take_reread(&mut self, session: SessionId) -> bool {
         self.panes

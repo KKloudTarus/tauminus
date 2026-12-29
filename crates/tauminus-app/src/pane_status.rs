@@ -211,6 +211,11 @@ impl PaneStatus {
         self.restored.load(Ordering::Relaxed)
     }
 
+    /// Only the first screen decision on a restored pane is old news.
+    pub(crate) fn take_screen_restore(&self) -> bool {
+        self.restored.swap(false, Ordering::Relaxed)
+    }
+
     /// The records. Hold the guard only to read or change them.
     pub fn records(&self) -> MutexGuard<'_, StatusRecords> {
         lock(&self.records)

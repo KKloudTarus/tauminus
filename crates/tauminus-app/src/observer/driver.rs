@@ -511,8 +511,13 @@ impl Driver {
                     return;
                 }
                 // A pane the hub let go of since takes nothing.
-                let _ = self.hub.batch(|batch| {
-                    batch.screen_report(session, generation, process, report, stamp, rule)
+                let restored = self.tracker.take_screen_restore(session);
+                self.hub.batch(|batch| {
+                    let applied =
+                        batch.screen_report(session, generation, process, report, stamp, rule);
+                    if restored && applied.is_ok() {
+                        let _ = batch.restored(session, generation, process);
+                    }
                 });
             }
             // Its screen is not whole: another starts from a checkpoint.

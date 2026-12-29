@@ -2101,6 +2101,28 @@ async fn a_report_read_after_the_link_dropped_is_stale() {
     assert!(world.row(1).unwrap().status.stale);
 }
 
+/// The first screen decision after a kept pane is restored is old news; a later one is new.
+#[tokio::test(start_paused = true)]
+async fn only_the_first_question_on_a_kept_gemini_screen_is_restored() {
+    let readers = Arc::new(Readers::default());
+    let world = World::reading(Arc::clone(&readers) as Arc<dyn ScreenModel>);
+    assert_eq!(world.hub.snapshot().rows, []);
+    let pane = world.attach(1);
+    world.probe.set(root(1), agent("gemini-cli", 30));
+    pane.status().await_restore(true);
+    holder_paints(&pane, format!("{MODES}Allow this command?").as_bytes());
+    wait(3000).await;
+    pump(&pane);
+    let asks = ScreenReport::NeedsInput(None);
+    readers.says(0, 1, asks).await;
+    let old = world.row(1).unwrap();
+    assert_eq!((old.request, old.restored), (1, Some((1, 0))));
+    readers.says(0, 2, ScreenReport::Working).await;
+    readers.says(0, 3, asks).await;
+    let new = world.row(1).unwrap();
+    assert_eq!((new.request, new.restored), (2, Some((1, 0))));
+}
+
 /// The app starts again while an agent runs in a shell its holder kept.
 #[tokio::test(start_paused = true)]
 async fn a_run_restored_from_a_picture_is_read() {
