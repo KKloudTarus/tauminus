@@ -35,6 +35,25 @@ fn restrictive_masks_leave_a_usable_private_folder_and_cleanup_on_both_outcomes(
         );
         return;
     }
+    // The mount can permit execution without letting this user create a
+    // directory. Probe that independently of the runner's fallback behavior.
+    let probe = Path::new("/dev/shm").join(format!(
+        "xtask-mask-probe-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    if let Err(error) = std::fs::create_dir(&probe) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "skipped: cannot create {}: {error}; restrictive-mask cases did not run",
+            probe.display()
+        );
+        return;
+    }
+    std::fs::remove_dir(&probe).expect("the fresh test probe must be removable");
     for mask in ["0111", "0777", "0022", "0077"] {
         for exit in ["0", "7"] {
             let output = Command::new("sh")
