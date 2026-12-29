@@ -130,6 +130,7 @@ mod tests {
             address: "web.example".into(),
             port: 22,
             socket: None,
+            folder: None,
             helper: Some("0.0.6".into()),
             note: tauminus_app::ports::HeldNote::default(),
             ending: false,
@@ -168,6 +169,47 @@ mod tests {
         files.set_helped(&["web".into(), "db".into()]).unwrap();
         assert_eq!(files.helped(), ["web", "db"]);
         assert_eq!(files.load().unwrap(), [session("b2"), f6]);
+    }
+
+    #[test]
+    fn a_folder_round_trips_through_a_saved_row() {
+        let dir = Dir::new("folder-roundtrip");
+        let files = HostSessionFiles::new(dir.0.join("hosts"));
+        let raw = serde_json::json!({
+            "id": "g7",
+            "host": "web",
+            "user": "me",
+            "address": "web.example",
+            "port": 22,
+            "folder": "/saved"
+        });
+        let row: HostSession = serde_json::from_value(raw).unwrap();
+        files.save(&row).unwrap();
+        let loaded = files.load().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&loaded[0]).unwrap()["folder"],
+            "/saved"
+        );
+    }
+
+    #[test]
+    fn an_old_row_without_a_folder_is_read_as_unknown() {
+        let dir = Dir::new("old-row");
+        let folder = dir.0.join("hosts");
+        let files = HostSessionFiles::new(folder.clone());
+        std::fs::create_dir_all(&folder).unwrap();
+        let old = r#"{"id":"f6","host":"web","user":"me","address":"web.example","port":22}"#;
+        std::fs::write(folder.join("f6.json"), old).unwrap();
+        let loaded = files.load().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "f6");
+        assert!(
+            serde_json::to_value(&loaded[0])
+                .unwrap()
+                .get("folder")
+                .is_none()
+        );
     }
 
     #[test]

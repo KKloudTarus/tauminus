@@ -199,6 +199,11 @@ impl LocalShells {
                 orphan = crate::held::orphan_words(pid);
                 (&*orphan, None, true)
             }
+            KeptState::Unreadable => (
+                "This session was lost. Its program may still run; its state could not be checked.",
+                None,
+                true,
+            ),
             KeptState::Lost { restarted: false } => (
                 "This session was lost: the process that kept it is gone.",
                 None,
@@ -206,7 +211,9 @@ impl LocalShells {
             ),
         };
         let record = match state {
-            KeptState::Orphaned { .. } | KeptState::Lost { restarted: false } => Some(kept),
+            KeptState::Orphaned { .. }
+            | KeptState::Unreadable
+            | KeptState::Lost { restarted: false } => Some(kept),
             KeptState::Here | KeptState::Unreachable => None,
             KeptState::Ended { .. } | KeptState::Lost { restarted: true } => {
                 kept.forget(id);
@@ -513,6 +520,64 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    struct RawRecord(std::sync::atomic::AtomicBool);
+
+    impl KeptShells for RawRecord {
+        fn list(&self) -> Result<Vec<KeptSession>, String> {
+            if !self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(Vec::new());
+            }
+            Ok(crate::held_host::kept_sessions(&format!(
+                r#"{{"id":"{:032x}","state":"lost","restarted":false}}"#,
+                4711_u128
+            )))
+        }
+        fn attach(
+            &self,
+            _: SessionId,
+        ) -> Result<(HeldNote, TerminalSize, crate::ports::TerminalStream), String> {
+            unreachable!()
+        }
+        fn forget(&self, _: SessionId) {
+            self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn set_looks(&self, _: &crate::held::Looks) {}
+        fn release(&self) -> Result<tauminus_domain::hold::Upgrade, String> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_record_says_the_program_may_still_run() {
+        struct WarningView(Arc<std::sync::Mutex<Option<String>>>);
+        impl OutputSink for WarningView {
+            fn send_output(&self, _: u64, _: Vec<u8>) -> Result<(), crate::ports::SinkClosed> {
+                Ok(())
+            }
+            fn send_exit(&self, _: Option<u32>) {}
+            fn send_screen(&self, _: u64, _: crate::ScreenSnapshot) -> bool {
+                true
+            }
+            fn send_recovery_lost(&self, warning: &str) {
+                *self.0.lock().unwrap() = Some(warning.to_owned());
+            }
+        }
+        let record: Arc<dyn KeptShells> =
+            Arc::new(RawRecord(std::sync::atomic::AtomicBool::new(true)));
+        let app = shells();
+        assert!(app.restore(&record, None));
+        let words = Arc::new(std::sync::Mutex::new(None));
+        app.sessions
+            .attach_view(SessionId::new(4711), WarningView(Arc::clone(&words)))
+            .await
+            .unwrap();
+        let words = words.lock().unwrap();
+        let words = words.as_deref().expect("generated recovery warning");
+        assert!(words.contains("may still run"), "{words}");
+        assert!(!words.contains("still runs"), "{words}");
+        assert_eq!(record.list().unwrap().len(), 1);
     }
 
     #[tokio::test]

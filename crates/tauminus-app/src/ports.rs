@@ -726,6 +726,12 @@ pub trait Terminator: Send + Sync + 'static {
     /// Asks the remote side to end, as closing a terminal window does.
     fn terminate(&self);
 
+    /// Ends the session for an automatic close, which must not end a surviving
+    /// program or dismiss an unread recovery warning when `preserve_recovery`.
+    fn close(&self, _preserve_recovery: bool) {
+        self.terminate();
+    }
+
     /// Ends the remote side forcibly, for when `terminate` was ignored.
     fn kill(&self) {
         self.terminate();
@@ -1215,6 +1221,8 @@ pub enum KeptState {
     Ended { code: Option<u32> },
     /// Nothing says how it ended. `restarted`: the computer started again.
     Lost { restarted: bool },
+    /// Its record could not be read, so its program may still run.
+    Unreadable,
     /// What held it is gone, and its program goes on without a terminal.
     Orphaned { pid: Option<u32> },
     /// Something holds it and does not answer. It may still run.

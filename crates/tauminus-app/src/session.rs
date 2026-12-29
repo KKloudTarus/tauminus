@@ -300,6 +300,9 @@ struct SessionControl {
     /// The app ends after this close, so the session gets [`RELEASE_WAIT`]
     /// and not the close grace: nobody would see to it later.
     last_wait: AtomicBool,
+    /// This close is an automatic replacement that preserves an unread
+    /// recovery warning.
+    preserve_recovery: AtomicBool,
     /// The agent slot of the taps was set: the pump of an agent's session
     /// stops holding its output.
     agent_tap_set: Notify,
@@ -1254,6 +1257,10 @@ impl SessionManager {
                 return Ok(());
             }
             sessions.remove(&id).map(|entry| {
+                entry
+                    .control
+                    .preserve_recovery
+                    .store(preserve_recovery, Ordering::Release);
                 entry.control.closed.notify_one();
                 (Arc::clone(&entry.control), entry.terminator.upgrade())
             })
@@ -1660,7 +1667,8 @@ impl Pump {
                 () = self.control.closed.notified(), if !self.closing => {
                     self.closing = true;
                     self.awaiting_tap = false;
-                    self.terminator.terminate();
+                    let preserve = self.control.preserve_recovery.load(Ordering::Acquire);
+                    self.terminator.close(preserve);
                     grace.as_mut().reset(Instant::now() + self.closing_wait());
                     Step::Continue
                 }

@@ -211,10 +211,22 @@ impl HostHolders {
 
     /// The way to one holder. `socket` is where it listens, when known.
     pub fn dial(&self, id: HeldId, socket: Option<String>) -> Arc<HostDial> {
-        let folder = socket
-            .as_deref()
-            .and_then(|path| path.rsplit_once('/'))
-            .map(|(folder, _)| folder.to_owned());
+        self.dial_in(id, socket, None)
+    }
+
+    /// The same, with the folder discovery found the session in before.
+    pub fn dial_in(
+        &self,
+        id: HeldId,
+        socket: Option<String>,
+        folder: Option<String>,
+    ) -> Arc<HostDial> {
+        let folder = folder.or_else(|| {
+            socket
+                .as_deref()
+                .and_then(|path| path.rsplit_once('/'))
+                .map(|(folder, _)| folder.to_owned())
+        });
         Arc::new(HostDial {
             holders: self.clone(),
             id,
@@ -330,7 +342,10 @@ impl HostDial {
         }
         match here.session.state {
             KeptState::Here | KeptState::Unreachable => {}
-            KeptState::Ended { .. } | KeptState::Lost { .. } | KeptState::Orphaned { .. } => {
+            KeptState::Ended { .. }
+            | KeptState::Lost { .. }
+            | KeptState::Unreadable
+            | KeptState::Orphaned { .. } => {
                 return Err(DialError::Gone);
             }
         }
@@ -571,7 +586,7 @@ impl Listing {
             "ended" => KeptState::Ended { code },
             "orphaned" => KeptState::Orphaned { pid },
             // The helper could not read what it ran, so that may still run.
-            "lost" if !readable && !line.restarted => KeptState::Orphaned { pid: None },
+            "lost" if !readable && !line.restarted => KeptState::Unreadable,
             "lost" => KeptState::Lost {
                 restarted: line.restarted,
             },

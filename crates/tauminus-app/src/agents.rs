@@ -1534,6 +1534,10 @@ impl<S: OutputSink> OutputSink for StreamSink<S> {
         self.inner.send_lost();
     }
 
+    fn send_recovery_lost(&self, warning: &str) {
+        self.inner.send_recovery_lost(warning);
+    }
+
     fn page(&self) -> Option<u64> {
         self.inner.page()
     }

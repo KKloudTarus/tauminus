@@ -57,6 +57,9 @@ pub struct HostSession {
     /// Where its holder listens, once that is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socket: Option<String>,
+    /// The folder where discovery found it, once that is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     /// The release of the helper that started it. This app may have a newer
     /// one that is not on the host yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,6 +81,7 @@ impl HostSession {
             address: host.login.host.as_str().to_owned(),
             port: host.login.port,
             socket: None,
+            folder: None,
             helper: Some(HELPER_VERSION.to_owned()),
             note: note.clone(),
             ending: false,
@@ -194,6 +198,8 @@ struct Shared {
     profile: watch::Sender<Option<Profile>>,
     /// What this run knows of the sessions, as it is on the disk.
     known: Mutex<Vec<HostSession>>,
+    /// One write at a time, so that the disk ends with what is known last.
+    writing: Arc<tokio::sync::Mutex<()>>,
     /// The hosts the helper was seen on, once they were read.
     helped: tokio::sync::Mutex<Option<Vec<String>>>,
     /// The sessions that are being ended in the background.
@@ -318,6 +324,7 @@ impl HostShells {
             client,
             profile: watch::Sender::new(None),
             known: Mutex::default(),
+            writing: Arc::default(),
             helped: tokio::sync::Mutex::default(),
             ending: Mutex::default(),
             kept: Mutex::default(),
@@ -473,7 +480,7 @@ impl HostShells {
         if let Err(why) = self.save(record.clone()).await {
             debug!(%id, why, "the socket of a session is asked for again later");
         }
-        let dial = self.dial(&holders, id, record.socket);
+        let dial = self.dial(&holders, id, record.socket, record.folder);
         let fenced = fence.map(|fence| fence as &dyn QueueFence);
         let attached = attach_under(dial, session, fenced).await;
         opening.over = true;
@@ -578,7 +585,7 @@ impl HostShells {
                 }
             };
             let holders = HostHolders::new(self.way(&host.id, None, record.helper.clone()));
-            let dial = self.dial(&holders, id, record.socket);
+            let dial = self.dial(&holders, id, record.socket, record.folder);
             let back = agent.zip(agents).and_then(|(agent, (list, screens))| {
                 let back = list.returning(agent, &at);
                 let back = back.inspect_err(|error| {
@@ -650,11 +657,34 @@ impl HostShells {
         })
     }
 
-    fn dial(&self, holders: &HostHolders, id: HeldId, socket: Option<String>) -> Arc<Kept> {
+    fn dial(
+        &self,
+        holders: &HostHolders,
+        id: HeldId,
+        socket: Option<String>,
+        folder: Option<String>,
+    ) -> Arc<Kept> {
         Arc::new(Kept {
-            dial: holders.dial(id, socket),
+            dial: holders.dial_in(id, socket, folder),
             shells: Arc::downgrade(&self.0),
         })
+    }
+
+    async fn remember_folder(&self, id: HeldId, folder: String) {
+        let name = id.to_string();
+        {
+            let mut known = self.known();
+            let Some(record) = known.iter_mut().find(|one| one.id == name) else {
+                return;
+            };
+            if record.folder.as_ref() == Some(&folder) {
+                return;
+            }
+            record.folder = Some(folder);
+        }
+        if let Err(why) = self.write(name).await {
+            warn!(%id, why, "a session's folder is not written down");
+        }
     }
 
     fn known(&self) -> std::sync::MutexGuard<'_, Vec<HostSession>> {
@@ -662,13 +692,26 @@ impl HostShells {
     }
 
     async fn save(&self, record: HostSession) -> Result<(), String> {
+        let name = record.id.clone();
         {
             let mut known = self.known();
-            known.retain(|one| one.id != record.id);
-            known.push(record.clone());
+            known.retain(|one| one.id != name);
+            known.push(record);
         }
+        self.write(name).await
+    }
+
+    /// Writes down what is known of a session now, unless it was removed.
+    async fn write(&self, name: String) -> Result<(), String> {
+        let turn = Arc::clone(&self.0.writing).lock_owned().await;
+        let record = self.known().iter().find(|one| one.id == name).cloned();
+        let Some(record) = record else { return Ok(()) };
         let store = Arc::clone(&self.0.store);
-        let saved = blocking(move || store.save(&record)).await?;
+        let saved = blocking(move || {
+            let _turn = turn;
+            store.save(&record)
+        })
+        .await?;
         saved.map_err(|error| format!("the session could not be written down: {error}"))
     }
 
@@ -681,8 +724,13 @@ impl HostShells {
     async fn remove(&self, id: HeldId) -> Result<(), String> {
         let name = id.to_string();
         self.known().retain(|one| one.id != name);
+        let turn = Arc::clone(&self.0.writing).lock_owned().await;
         let store = Arc::clone(&self.0.store);
-        let removed = blocking(move || store.remove(&name)).await?;
+        let removed = blocking(move || {
+            let _turn = turn;
+            store.remove(&name)
+        })
+        .await?;
         removed.map_err(|error| format!("the session's record stays: {error}"))
     }
 
@@ -690,15 +738,15 @@ impl HostShells {
     /// sees to it if this one cannot. False when nothing is known of it.
     async fn mark_ending(&self, id: HeldId) -> bool {
         let name = id.to_string();
-        let record = self.known().iter().find(|one| one.id == name).cloned();
-        let Some(mut record) = record else {
-            return false;
+        let new = {
+            let mut known = self.known();
+            let Some(record) = known.iter_mut().find(|one| one.id == name) else {
+                return false;
+            };
+            !std::mem::replace(&mut record.ending, true)
         };
-        if !record.ending {
-            record.ending = true;
-            if let Err(why) = self.save(record).await {
-                warn!(%id, why, "a session is only ended while this app runs");
-            }
+        if new && let Err(why) = self.write(name).await {
+            warn!(%id, why, "a session is only ended while this app runs");
         }
         true
     }
@@ -716,9 +764,14 @@ impl HostShells {
         if new {
             let name = id.to_string();
             let record = self.known().iter().find(|one| one.id == name).cloned();
-            let (older, socket) = record.map_or((None, None), |one| (one.helper, one.socket));
+            let (older, socket, folder) = record.map_or((None, None, None), |one| {
+                let folder = one
+                    .folder
+                    .or_else(|| folder_of_socket(one.socket.as_deref()));
+                (one.helper, one.socket, folder)
+            });
             let holders = HostHolders::new(self.way(host, None, older));
-            tokio::spawn(end(Arc::downgrade(&self.0), holders, id, socket));
+            tokio::spawn(end(Arc::downgrade(&self.0), holders, id, socket, folder));
         }
     }
 }
@@ -794,6 +847,11 @@ impl Removing {
             };
             let holders = ways.get(&record.helper).cloned().flatten();
             let (shells, turns) = (shells.clone(), Arc::clone(&turns));
+            let weak = Arc::downgrade(&shells.0);
+            let socket = record.socket;
+            let mut folder = record
+                .folder
+                .or_else(|| folder_of_socket(socket.as_deref()));
             ends.spawn(async move {
                 let ending = async {
                     let Some(holders) = holders else {
@@ -803,7 +861,9 @@ impl Removing {
                         // Given back before the wait, so that one that cannot
                         // end yet does not hold up the others.
                         let turn = turns.acquire().await;
-                        let Err(why) = holders.end(id, record.socket.as_deref()).await else {
+                        let Err(why) =
+                            end_attempt(&weak, &holders, id, socket.as_deref(), &mut folder).await
+                        else {
                             return true;
                         };
                         drop(turn);
@@ -873,12 +933,25 @@ impl Drop for Opening<'_> {
     }
 }
 
+fn folder_of_socket(socket: Option<&str>) -> Option<String> {
+    socket
+        .and_then(|path| path.rsplit_once('/'))
+        .map(|(folder, _)| folder.to_owned())
+}
+
 /// Tries until the session is over on its host.
-async fn end(shells: Weak<Shared>, holders: HostHolders, id: HeldId, socket: Option<String>) {
+async fn end(
+    shells: Weak<Shared>,
+    holders: HostHolders,
+    id: HeldId,
+    socket: Option<String>,
+    folder: Option<String>,
+) {
     let mut wait = SOONEST;
     let name = id.to_string();
+    let mut folder = folder.or_else(|| folder_of_socket(socket.as_deref()));
     loop {
-        match holders.end(id, socket.as_deref()).await {
+        match end_attempt(&shells, &holders, id, socket.as_deref(), &mut folder).await {
             Ok(()) => break,
             Err(why) => debug!(%id, why, "a session on a host is not ended yet"),
         }
@@ -895,40 +968,67 @@ async fn end(shells: Weak<Shared>, holders: HostHolders, id: HeldId, socket: Opt
     }
 }
 
-impl HostHolders {
-    /// Ends the session and clears what is left of it. Fine when there is
-    /// none, if the host could know: it listened at `socket`.
-    async fn end(&self, id: HeldId, socket: Option<&str>) -> Result<(), String> {
-        let list = self.listed().await?;
-        let elsewhere = !list.covers(socket);
-        let folder = list.place.as_ref().map(|(folder, _)| folder.clone());
-        let first = list.find(id);
-        if first.is_none() && elsewhere {
-            return Err("the host does not have its folder".into());
+/// One try to end the session and clear what is left of it. Fine when there
+/// is none, if the host could know: it listened at `socket` or in `folder`.
+async fn end_attempt(
+    shells: &Weak<Shared>,
+    holders: &HostHolders,
+    id: HeldId,
+    socket: Option<&str>,
+    folder: &mut Option<String>,
+) -> Result<(), String> {
+    let list = holders.listed().await?;
+    let elsewhere = !list.covers(socket) || !list.covers_folder(folder.as_deref());
+    let seen = (list.place.as_ref())
+        .filter(|(_, missing)| !missing)
+        .map(|(folder, _)| folder.clone());
+    let first = list.find(id);
+    // Only a list that has the session tells which folder is its own.
+    if folder.is_none()
+        && first.is_some()
+        && let Some(seen) = seen
+        && socket.is_none_or(|socket| {
+            folder_of_socket(Some(socket)).as_deref() == Some(seen.trim_end_matches('/'))
+        })
+    {
+        *folder = Some(seen.clone());
+        if let Some(shells) = shells.upgrade() {
+            HostShells(shells).remember_folder(id, seen).await;
         }
-        if first.as_ref().is_some_and(|one| one.waiting) {
-            // What starts its program may still be on its way. If nothing
-            // comes it ends by itself.
-            return Err("nothing runs in it yet".into());
+    }
+    if first.is_none() && elsewhere {
+        return Err("the host does not have its folder".into());
+    }
+    if first.as_ref().is_some_and(|one| one.waiting) {
+        // What starts its program may still be on its way. If nothing
+        // comes it ends by itself.
+        return Err("nothing runs in it yet".into());
+    }
+    match first.map(|one| one.session.state) {
+        None => return Ok(()),
+        Some(
+            KeptState::Here
+            | KeptState::Unreachable
+            | KeptState::Unreadable
+            | KeptState::Orphaned { .. },
+        ) => {
+            holders.stop(id).await?;
         }
-        match first.map(|one| one.session.state) {
-            None => return Ok(()),
-            Some(KeptState::Here | KeptState::Unreachable | KeptState::Orphaned { .. }) => {
-                self.stop(id).await?;
-            }
-            Some(KeptState::Ended { .. } | KeptState::Lost { .. }) => {}
-        }
-        self.forget(id).await;
-        let listed = self.listed().await?;
-        if !listed.covers(socket) || !listed.covers_folder(folder.as_deref()) {
-            return Err("the host does not have its folder".into());
-        }
-        match listed.find(id).map(|one| one.session.state) {
-            Some(KeptState::Here | KeptState::Unreachable | KeptState::Orphaned { .. }) => {
-                Err("it still runs".into())
-            }
-            _ => Ok(()),
-        }
+        Some(KeptState::Ended { .. } | KeptState::Lost { .. }) => {}
+    }
+    holders.forget(id).await;
+    let listed = holders.listed().await?;
+    if !listed.covers(socket) || !listed.covers_folder(folder.as_deref()) {
+        return Err("the host does not have its folder".into());
+    }
+    match listed.find(id).map(|one| one.session.state) {
+        Some(
+            KeptState::Here
+            | KeptState::Unreachable
+            | KeptState::Unreadable
+            | KeptState::Orphaned { .. },
+        ) => Err("it still runs".into()),
+        _ => Ok(()),
     }
 }
 
@@ -995,7 +1095,15 @@ impl Kept {
 
 impl HolderDial for Kept {
     fn dial(&self) -> BoxFuture<'_, Result<Dialled, DialError>> {
-        self.dial.dial()
+        Box::pin(async move {
+            let result = self.dial.dial().await;
+            if let Some(folder) = self.dial.folder()
+                && let Some(shells) = self.shells()
+            {
+                shells.remember_folder(self.dial.id(), folder).await;
+            }
+            result
+        })
     }
 
     fn patience(&self) -> Duration {
@@ -1126,6 +1234,247 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_discovered_folder_survives_for_the_next_start() {
+        let id = HeldId::from_bytes([2; 16]);
+        let folder = r#"{"folder":"/saved","missing":false}"#;
+        let present = format!(
+            "{folder}\n{{\"id\":\"{id}\",\"state\":\"orphaned\",\"record\":{{\"pid\":4711}}}}"
+        );
+        let rows = Arc::new(Rows::default());
+        let start = || {
+            HostShells::new(
+                Arc::new(NoLinks),
+                rows.clone(),
+                Arc::new(|_| Ok(Secret::from_bytes([0; 32]))),
+                Arc::new(|| Ok([0; 32])),
+                Arc::new(|_| Launch::HISTORY),
+            )
+            .unwrap()
+        };
+        let shells = start();
+        let row = HostSession {
+            id: id.to_string(),
+            host: "test".into(),
+            identity: None,
+            user: "test".into(),
+            address: "localhost".into(),
+            port: 22,
+            socket: None,
+            folder: None,
+            helper: None,
+            note: HeldNote::default(),
+            ending: false,
+        };
+        rows.save(&row).unwrap();
+        shells.0.known.lock().unwrap().push(row);
+
+        let holders = scripted(vec![("hold-list", whole(&present))]);
+        let dial = shells.dial(&holders, id, None, None);
+        assert!(matches!(dial.dial().await, Err(DialError::Gone)));
+        assert_eq!(rows.load().unwrap()[0].folder.as_deref(), Some("/saved"));
+        assert_eq!(shells.known()[0].folder.as_deref(), Some("/saved"));
+
+        let saved = rows.load().unwrap().remove(0);
+        let shells = start();
+        shells.0.known.lock().unwrap().push(saved.clone());
+        let elsewhere = r#"{"folder":"/elsewhere","missing":false}"#;
+        let holders = scripted(vec![("hold-list", whole(elsewhere))]);
+        let dial = shells.dial(&holders, id, saved.socket.clone(), saved.folder.clone());
+        assert!(dial.orphan().await.is_err());
+        let holders = scripted(vec![
+            ("hold-forget", whole("")),
+            ("hold-list", whole(elsewhere)),
+        ]);
+        let dial = shells.dial(&holders, id, saved.socket.clone(), saved.folder.clone());
+        assert!(dial.clear_confirmed().await.is_err());
+        assert_eq!(rows.load().unwrap().len(), 1);
+        assert_eq!(shells.known().len(), 1);
+
+        let holders = scripted(vec![("hold-list", whole(&present))]);
+        let dial = shells.dial(&holders, id, saved.socket, saved.folder);
+        assert_eq!(dial.orphan().await.unwrap(), Some(4711));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pending_close_keeps_its_discovered_folder_between_attempts() {
+        let id = HeldId::from_bytes([3; 16]);
+        let saved = r#"{"folder":"/saved","missing":false}"#;
+        let present = format!("{saved}\n{{\"id\":\"{id}\",\"state\":\"running\"}}");
+        let elsewhere = r#"{"folder":"/elsewhere","missing":false}"#;
+        let rows = Arc::new(Rows::default());
+        let shells = HostShells::new(
+            Arc::new(NoLinks),
+            rows.clone(),
+            Arc::new(|_| Ok(Secret::from_bytes([0; 32]))),
+            Arc::new(|| Ok([0; 32])),
+            Arc::new(|_| Launch::HISTORY),
+        )
+        .unwrap();
+        let row = HostSession {
+            id: id.to_string(),
+            host: "test".into(),
+            identity: None,
+            user: "test".into(),
+            address: "localhost".into(),
+            port: 22,
+            socket: None,
+            folder: None,
+            helper: None,
+            note: HeldNote::default(),
+            ending: true,
+        };
+        rows.save(&row).unwrap();
+        shells.0.known.lock().unwrap().push(row);
+
+        let holders = scripted(vec![
+            ("hold-list", whole(&present)),
+            ("hold-stop", String::new()),
+            ("hold-list", whole(elsewhere)),
+            ("hold-list", whole(saved)),
+        ]);
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            end(Arc::downgrade(&shells.0), holders.clone(), id, None, None),
+        )
+        .await;
+        assert_eq!(rows.load().unwrap()[0].folder.as_deref(), Some("/saved"));
+        assert_eq!(shells.known()[0].folder.as_deref(), Some("/saved"));
+        let folder = rows.load().unwrap()[0].folder.clone();
+
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            end(
+                Arc::downgrade(&shells.0),
+                holders.clone(),
+                id,
+                None,
+                folder.clone(),
+            ),
+        )
+        .await;
+        assert_eq!(rows.load().unwrap().len(), 1);
+        assert_eq!(shells.known().len(), 1);
+
+        end(Arc::downgrade(&shells.0), holders, id, None, folder).await;
+        assert!(shells.known().is_empty());
+        assert_eq!(rows.load().unwrap(), []);
+    }
+
+    fn ending_row(id: HeldId, ending: bool) -> HostSession {
+        HostSession {
+            id: id.to_string(),
+            host: "test".into(),
+            identity: None,
+            user: "test".into(),
+            address: "localhost".into(),
+            port: 22,
+            socket: None,
+            folder: None,
+            helper: None,
+            note: HeldNote::default(),
+            ending,
+        }
+    }
+
+    fn shells_with(store: Arc<dyn HostSessionStore>, row: &HostSession) -> HostShells {
+        store.save(row).unwrap();
+        let shells = HostShells::new(
+            Arc::new(NoLinks),
+            store,
+            Arc::new(|_| Ok(Secret::from_bytes([0; 32]))),
+            Arc::new(|| Ok([0; 32])),
+            Arc::new(|_| Launch::HISTORY),
+        )
+        .unwrap();
+        shells.known().push(row.clone());
+        shells
+    }
+
+    /// Only a list that has the session tells which folder is its own.
+    #[tokio::test(start_paused = true)]
+    async fn a_pending_close_learns_no_folder_from_a_list_without_its_session() {
+        let id = HeldId::from_bytes([4; 16]);
+        let rows = Arc::new(Rows::default());
+        let shells = shells_with(rows.clone(), &ending_row(id, true));
+        let saved = r#"{"folder":"/saved","missing":false}"#;
+        let present = format!("{saved}\n{{\"id\":\"{id}\",\"state\":\"running\"}}");
+        let holders = scripted(vec![
+            (
+                "hold-list",
+                whole("{\"folder\":\"/elsewhere\",\"missing\":false}\n{\"more\":true}"),
+            ),
+            ("hold-list", whole(&present)),
+            ("hold-stop", whole("")),
+            ("hold-forget", whole("")),
+            ("hold-list", whole(saved)),
+        ]);
+        let weak = Arc::downgrade(&shells.0);
+        let mut folder = None;
+        assert!(
+            end_attempt(&weak, &holders, id, None, &mut folder)
+                .await
+                .is_err()
+        );
+        assert_eq!(folder, None);
+        assert_eq!(rows.load().unwrap()[0].folder, None);
+        assert_eq!(
+            end_attempt(&weak, &holders, id, None, &mut folder).await,
+            Ok(())
+        );
+        assert_eq!(rows.load().unwrap()[0].folder.as_deref(), Some("/saved"));
+    }
+
+    /// A row of a session that is not ending takes long to write.
+    #[derive(Default)]
+    struct SlowRows(Rows);
+    impl HostSessionStore for SlowRows {
+        fn load(&self) -> io::Result<Vec<HostSession>> {
+            self.0.load()
+        }
+        fn save(&self, row: &HostSession) -> io::Result<()> {
+            if !row.ending {
+                let (_open, never) = std::sync::mpsc::channel::<()>();
+                let _ = never.recv_timeout(Duration::from_millis(200));
+            }
+            self.0.save(row)
+        }
+        fn remove(&self, id: &str) -> io::Result<()> {
+            self.0.remove(id)
+        }
+        fn helped(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn set_helped(&self, _: &[String]) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_written_late_undoes_neither_a_close_nor_a_removal() {
+        let id = HeldId::from_bytes([5; 16]);
+        for removed in [false, true] {
+            let rows = Arc::new(SlowRows::default());
+            let shells = shells_with(rows.clone(), &ending_row(id, false));
+            let late = HostShells(Arc::clone(&shells.0));
+            let late = tokio::spawn(async move { late.remember_folder(id, "/saved".into()).await });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if removed {
+                shells.remove(id).await.unwrap();
+            } else {
+                assert!(shells.mark_ending(id).await);
+            }
+            late.await.unwrap();
+            let saved = rows.load().unwrap();
+            if removed {
+                assert_eq!(saved, []);
+            } else {
+                assert!(saved[0].ending);
+                assert_eq!(saved[0].folder.as_deref(), Some("/saved"));
+            }
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_pending_close_survives_missing_folders_at_either_lookup() {
         let id = HeldId::from_bytes([1; 16]);
@@ -1170,6 +1519,7 @@ mod tests {
                         address: "localhost".into(),
                         port: 22,
                         socket: socket.clone(),
+                        folder: None,
                         helper: None,
                         note: HeldNote::default(),
                         ending: true,
@@ -1183,6 +1533,7 @@ mod tests {
                             holders.clone(),
                             id,
                             socket.clone(),
+                            None,
                         ),
                     )
                     .await;
@@ -1192,7 +1543,15 @@ mod tests {
                         "{socket:?}, final {last}, {absent}"
                     );
                     assert!(rows.load().unwrap()[0].ending);
-                    end(Arc::downgrade(&shells.0), holders, id, socket.clone()).await;
+                    let folder = rows.load().unwrap()[0].folder.clone();
+                    end(
+                        Arc::downgrade(&shells.0),
+                        holders,
+                        id,
+                        socket.clone(),
+                        folder,
+                    )
+                    .await;
                     assert!(shells.known().is_empty());
                     assert_eq!(rows.load().unwrap(), []);
                 }
