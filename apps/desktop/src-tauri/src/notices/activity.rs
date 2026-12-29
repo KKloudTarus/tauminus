@@ -9,19 +9,29 @@ use tauminus_domain::HostId;
 use tauminus_domain::settings::Value;
 use tauri::{AppHandle, Manager, Runtime};
 
-pub(crate) fn native<R: Runtime>(
+use crate::agents::AgentKeyView;
+
+/// Shows a native notice. A click on it opens `agent`, where it names one.
+pub(crate) fn show<R: Runtime>(
     app: &AppHandle<R>,
     title: &str,
     body: &str,
     sound: bool,
-) -> tauri_plugin_notification::NotificationBuilder<R> {
+    agent: Option<&AgentKeyView>,
+) -> tauri_plugin_notification::Result<()> {
     use tauri_plugin_notification::NotificationExt as _;
-    let item = app.notification().builder().title(title).body(body);
-    if sound {
-        item.sound(if cfg!(windows) { "Default" } else { "default" })
-    } else {
-        item
+    #[cfg(target_os = "macos")]
+    if super::mac::show(title, body, sound, agent) {
+        return Ok(());
     }
+    let mut item = app.notification().builder().title(title).body(body);
+    if sound {
+        item = item.sound(if cfg!(windows) { "Default" } else { "default" });
+    }
+    if let Some(key) = agent {
+        item = item.extra("agentSession", key);
+    }
+    item.show()
 }
 
 pub(crate) fn event<R: Runtime>(
@@ -40,8 +50,7 @@ pub(crate) fn event<R: Runtime>(
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let body = super::notice_text(&body, 120, cfg!(target_os = "linux"));
-        let item = native(&app, status, &body, sound);
-        if let Err(error) = item.show() {
+        if let Err(error) = show(&app, status, &body, sound, None) {
             tracing::warn!(%error,"could not show activity notification");
         }
     });

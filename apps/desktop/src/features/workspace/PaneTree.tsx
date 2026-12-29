@@ -25,6 +25,7 @@ import { IconButton } from "@/design/Button.tsx";
 import { cx } from "@/design/cx.ts";
 import { BroadcastIcon, Close, Maximize, Restore } from "@/design/icons.tsx";
 import { type PaneAttention, mostUrgent } from "@/features/terminal/activity.ts";
+import { handKeyboard, isTextField, overlayHasFocus } from "@/design/focus.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
 import { TerminalView } from "@/features/terminal/TerminalView.tsx";
 
@@ -512,9 +513,19 @@ function TerminalPane({
   );
 
   const pane = useRef<HTMLElement>(null);
+  /** The pane is taking the keyboard by itself: no pick of the person's. */
+  const takingFocus = useRef(false);
   useEffect(() => {
-    if (focused && !pane.current?.contains(document.activeElement)) controller?.focus();
-  }, [focused, controller]);
+    if (!focused || pane.current?.contains(document.activeElement)) return;
+    // By itself a pane never takes the keyboard from a layer or a text field outside the panes.
+    // What opens a pane on purpose hands it the keyboard; a late handoff asks first.
+    const active = document.activeElement;
+    if (overlayHasFocus() || (isTextField(active) && !active?.closest("[data-pane-id]"))) return;
+    if (shell && !shell.mayTakeKeyboard()) return;
+    takingFocus.current = true;
+    handKeyboard(() => controller?.focus());
+    takingFocus.current = false;
+  }, [focused, controller, shell]);
 
   const fills = filling === paneId;
   const hidden = filling !== undefined && !fills;
@@ -554,8 +565,17 @@ function TerminalPane({
           "after:pointer-events-none after:absolute after:inset-0 after:z-[3] after:rounded-[inherit] after:border after:border-[var(--tm-share)]",
       )}
       onPointerDown={() => workspace.focusPane(paneId)}
-      onFocusCapture={() => {
-        if (!focused) workspace.focusPane(paneId, { focusTerminal: false });
+      onFocusCapture={(event) => {
+        // The person moved the keyboard here from another control. The pane and its question
+        // take it by themselves, the rest of a pick was counted with it, and a window that comes
+        // back names no control the focus left.
+        const chosen =
+          !takingFocus.current &&
+          !shell?.finishingPick &&
+          event.relatedTarget !== null &&
+          !event.target.closest("dialog");
+        if (!focused) workspace.focusPane(paneId, { focusTerminal: false, chosen });
+        else if (chosen) workspace.noteChoice();
       }}
     >
       {shell && <ShareBar shell={shell} tabId={tabId} paneId={paneId} />}

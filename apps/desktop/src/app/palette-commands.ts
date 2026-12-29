@@ -26,6 +26,7 @@ export function paletteCommands(
   openAgent?: (row: AgentRowView) => void,
   agentList: AgentsSnapshot | undefined = shell.agentSessions?.getSnapshot(),
   worktrees?: { selectedProject: ProjectView | undefined; open: (project: ProjectView) => void },
+  agentNames: ReadonlyMap<string, string> = shell.tabNames.getAgentNames(),
 ): Command[] {
   const hostNames = new Map(hosts.map((host) => [host.id, host.label]));
   const projectsById = new Map(projects.map((project) => [project.id, project]));
@@ -68,8 +69,9 @@ export function paletteCommands(
   const agents = openAgent
     ? (agentList?.rows ?? []).map((row): Command => {
         const id = agentKeyId(row.key);
+        // An agent that exited has no plain name, but its pane keeps the tab's.
         const held = shell.agentActivity.agentPane(row.key);
-        const session = (held && names.get(held.tab.id)) ?? row.key.runtimeId;
+        const session = agentNames.get(id) ?? (held && names.get(held.tab.id)) ?? cliName(row.cli);
         const project = labels.project(row);
         const host = labels.host(row.key.hostId);
         const place = project ? `${project} on ${host}` : host;

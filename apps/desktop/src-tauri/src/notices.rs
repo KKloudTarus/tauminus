@@ -13,6 +13,8 @@
 
 pub(crate) mod activity;
 pub(crate) mod agents;
+#[cfg(target_os = "macos")]
+pub(crate) mod mac;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};

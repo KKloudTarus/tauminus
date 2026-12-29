@@ -133,6 +133,7 @@ export function PhoneFrame({
                   : t(name)
               }
               aria-current={active === name ? "page" : undefined}
+              data-to-agents={name === "Agents" ? "" : undefined}
               onClick={() => onNavigate(name)}
             >
               <span className="tm-phone-nav-mark" aria-hidden>

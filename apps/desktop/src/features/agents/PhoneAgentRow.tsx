@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { type PointerEvent, type ReactNode, useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { IconButton } from "@/design/Button.tsx";
 import { More } from "@/design/icons.tsx";
 import type { MenuItem } from "@/design/Menu.tsx";
@@ -179,7 +180,8 @@ export function PhoneAgentRow({
                 aria-disabled={!item.run || undefined}
                 onClick={() => {
                   if (item.run) {
-                    onSheetChange(false);
+                    // The keyboard is back at the row before the item's pick notes where it is.
+                    flushSync(() => onSheetChange(false));
                     item.run();
                   }
                 }}
