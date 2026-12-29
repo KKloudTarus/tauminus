@@ -3010,7 +3010,7 @@ async fn v3_relay_writes_the_free_name_and_keeps_an_occupied_name() {
     let mut peer = Peer::new(false, false);
     peer.original().data = b"original".to_vec();
     let session = connect_sftp(peer).await;
-    assert!(!session.replacement_supported("/project").await);
+    assert!(!session.replacement_supported("/project", None).await);
     let state = std::env::temp_dir().join(format!("tauminus-relay-{:016x}", rand::random::<u64>()));
     let source = session.stat("/project/original").await.unwrap();
     let job = HostCopy {
