@@ -14,6 +14,25 @@ import { fakeVault } from "@/ipc/fake-vault.ts";
 import type { LocalShellView } from "@/ipc/sessions.ts";
 import { agentRows, commandName, Launcher } from "./Launcher.tsx";
 
+it("offers a WSL distribution and preserves its exact selector when chosen", async () => {
+  const path = "wsl:Ubuntu Work 研究";
+  const localShells = vi.fn<() => Promise<LocalShellView[]>>().mockResolvedValue([
+    { path: "powershell.exe", name: "PowerShell", default: true },
+    { path, name: "Ubuntu Work 研究 (WSL)", default: false },
+  ]);
+  const { shell, open } = await newTab({ ...fakeSessions, localShells });
+  const launch = vi.spyOn(shell.workspace, "newTab").mockReturnValue({ ok: true });
+  try {
+    const menu = await open();
+    const row = menu.getByRole("menuitem", { name: "Ubuntu Work 研究 (WSL)", exact: true });
+    await expect.element(row).toBeVisible();
+    await row.click();
+    expect(JSON.stringify(launch.mock.calls)).toContain(path);
+  } finally {
+    shell.dispose();
+  }
+});
+
 it("lists found CLIs without missing agents or setup actions", async () => {
   const inventory = await new FakeInventory().run(null);
   const launch = vi.fn<(group: string) => void>();

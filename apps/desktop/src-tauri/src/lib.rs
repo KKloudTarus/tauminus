@@ -86,7 +86,7 @@ macro_rules! registered_commands {
     ($registry:ident) => {
         $registry![
             commands::session_open::<tauri::Wry>,
-            commands::local_shells,
+            commands::local_shells::<tauri::Wry>,
             device_view::device_view_list,
             device_view::device_view_capture,
             preflight::preflight_run,
@@ -1118,6 +1118,7 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
     app.manage(windows_shells::WindowsShells::new(Arc::new(
         NativeShellFinder,
     )));
+    app.manage(commands::WslShells(Arc::new(tauminus_pty::wsl::installed)));
     let (shells, kept) = held::local_shells(app, &local_data_dir, home.as_deref(), &sessions);
     app.manage(shells);
     app.manage(kept);
