@@ -334,6 +334,9 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
   };
   const projectId = project?.id;
   useLayoutEffect(() => {
+    if (projectId && behind) editor?.cancelTabOpen(projectId);
+  }, [projectId, editor, behind]);
+  useLayoutEffect(() => {
     if (projectId && editor && !phone) return () => editor.cancelTabOpen(projectId);
     return undefined;
   }, [projectId, editor, phone]);

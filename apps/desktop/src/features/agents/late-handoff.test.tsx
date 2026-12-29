@@ -679,6 +679,50 @@ async function chooseReleaseReviewTab(app: Workbench) {
 }
 
 describe("a terminal tab chosen by name in the palette, with Home's notes.txt in front", () => {
+  it.each([false, true])("cancels a pending file lookup when chosen (dirty: %s)", async (dirty) => {
+    const made = await notesOverReleaseReview();
+    if (dirty) {
+      made.view.focus();
+      await userEvent.keyboard("x");
+    }
+    const source = made.editor!.getSnapshot().docs.get("home")!;
+    let release!: () => void;
+    const opened = vi.spyOn(made.editor!, "open");
+    onTestFinished(() => opened.mockRestore());
+    const pending = made.editor!.openTab(
+      "home",
+      "later.txt",
+      () =>
+        new Promise((resolve) => {
+          release = () =>
+            resolve({
+              projectId: "home",
+              projectName: "Home",
+              host: "This computer",
+              hostId: null,
+              scope: { host: null, root: "/home/me", context: "test" },
+              files: {
+                read: vi.fn<EditorFiles["read"]>(),
+                readRange: vi.fn<EditorFiles["readRange"]>(),
+                write: vi.fn<EditorFiles["write"]>(),
+              },
+              path: "later.txt",
+            });
+        }),
+    );
+    made.app.setPaletteOpen(true);
+    await chooseReleaseReviewTab(made.app);
+    release();
+    await pending;
+    expect(opened).not.toHaveBeenCalled();
+    expect(made.editor!.getSnapshot().docs.get("home")).toEqual(source);
+    await expect
+      .element(page.getByRole("dialog", { name: /Save changes/u }))
+      .not.toBeInTheDocument();
+    await userEvent.keyboard("j");
+    await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
+  });
+
   it("puts the file behind the agent tab already selected", async () => {
     const made = await notesOverReleaseReview();
     made.app.setPaletteOpen(true);
@@ -991,6 +1035,13 @@ describe("Startup notice handoff under StrictMode", () => {
       await userEvent.keyboard("j");
       await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
       expect(made.backend.written).toEqual(["j"]);
+      const tabs = made.app.workspace.getSnapshot().tabs;
+      expect(tabs.filter((tab) => tab.kind === "agent")).toHaveLength(1);
+      expect(tabs).toHaveLength(2);
+      const panes = tabs.flatMap((tab) => paneIds(tab.root));
+      expect(
+        panes.filter((id) => made.app.workspace.terminal(id)?.sessionId === "session-1"),
+      ).toHaveLength(1);
       expect(screen(made.app, made.app.workspace.activeTab!.focused)).toContain(
         "Allow this command?",
       );

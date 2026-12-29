@@ -130,19 +130,24 @@ let handed:
 
 let watcher: MutationObserver | undefined;
 
-/** Whether the handed element left the page since, even if a remount brought it back. */
-function handedLeft(records: MutationRecord[] = watcher?.takeRecords() ?? []): boolean {
+/** Records a removal, even if a remount already brought the handed element back. */
+function noteHandedRemoval(records: MutationRecord[]): void {
   const element = handed?.element.deref();
-  if (!handed || !element) return true;
+  if (!handed || !element) return;
   handed.left ||= records.some(({ removedNodes }) =>
     Array.from(removedNodes).some((node) => node.contains(element)),
   );
-  return handed.left || gone(element);
+}
+
+/** Whether the handed element left the page since, even if a remount brought it back. */
+function handedLeft(): boolean {
+  noteHandedRemoval(watcher?.takeRecords() ?? []);
+  return !handed || handed.left || gone(handed.element.deref());
 }
 
 /** Notes a removal of the handed element, as StrictMode detaches and reattaches it. */
 function watchHanded(element: Element): void {
-  watcher ??= new MutationObserver((records) => void handedLeft(records));
+  watcher ??= new MutationObserver(noteHandedRemoval);
   watcher.disconnect();
   for (let node = element.parentNode; node; node = node.parentNode)
     watcher.observe(node, { childList: true });
