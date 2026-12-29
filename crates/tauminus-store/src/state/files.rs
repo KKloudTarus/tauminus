@@ -718,7 +718,7 @@ fn archive_record_owned(dir: &Path, now_secs: u64) -> Result<(String, bool), Sta
                 .to_str()
                 .and_then(|name| name.strip_prefix("state.db.quarantine.broken-"))
                 .is_some_and(valid_stamp)
-                && same_file(&from, &entry.path())
+                && same_identity(&from, &entry.path())
             {
                 sync_dir(dir)?;
                 return Ok((entry.path().display().to_string(), false));
@@ -1661,9 +1661,19 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
     #[cfg(not(unix))]
     {
-        // Nothing here makes a hard link, so no half-moved pair arises.
+        // Moves elsewhere rename and leave no half-moved pair; the archived
+        // journal compares identities itself.
         let _ = (a, b);
         false
+    }
+}
+
+/// True when both names are verified to be the same physical file. An
+/// identity that cannot be read is not the same file.
+fn same_identity(a: &Path, b: &Path) -> bool {
+    match (native_identity(a), native_identity(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
     }
 }
 

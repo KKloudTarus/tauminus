@@ -299,21 +299,33 @@ mod review_6539113777 {
 
     #[test]
     fn failed_journal_publication_reuses_only_a_verified_link_of_the_same_record() {
-        let dir = Dir::new("malformed-journal-retry-link");
-        fs::create_dir_all(&dir.0).unwrap();
-        fs::write(dir.db(), garbage()).unwrap();
-        fs::write(dir.0.join("state.db.quarantine"), b"malformed journal").unwrap();
-        fs::create_dir(dir.0.join("state.db.quarantine.tmp")).unwrap();
-        for index in 0..3 {
-            let refusal = open_err(&dir);
-            assert!(SqliteStateStore::start_empty_after(&dir.0, NOW + index, &refusal).is_err());
-            assert_eq!(
-                dir.names()
-                    .iter()
-                    .filter(|name| name.starts_with("state.db.quarantine.broken-"))
-                    .count(),
-                1
-            );
+        for decoy in [false, true] {
+            let dir = Dir::new("malformed-journal-retry-link");
+            fs::create_dir_all(&dir.0).unwrap();
+            fs::write(dir.db(), garbage()).unwrap();
+            fs::write(dir.0.join("state.db.quarantine"), b"malformed journal").unwrap();
+            if decoy {
+                fs::write(
+                    dir.0.join(format!("state.db.quarantine.broken-{STAMP}")),
+                    b"malformed journal",
+                )
+                .unwrap();
+            }
+            fs::create_dir(dir.0.join("state.db.quarantine.tmp")).unwrap();
+            for index in 0..3 {
+                let refusal = open_err(&dir);
+                assert!(
+                    SqliteStateStore::start_empty_after(&dir.0, NOW + index, &refusal).is_err()
+                );
+                assert_eq!(
+                    dir.names()
+                        .iter()
+                        .filter(|name| name.starts_with("state.db.quarantine.broken-"))
+                        .count(),
+                    if decoy { 2 } else { 1 },
+                    "decoy {decoy}, retry {index}"
+                );
+            }
         }
     }
 
