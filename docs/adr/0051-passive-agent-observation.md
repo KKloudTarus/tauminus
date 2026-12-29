@@ -459,9 +459,11 @@ request, with the reason.
 A CLI typed into an SSH terminal, a WSL shell or a terminal whose local
 adapter has no usable process probe runs where no process can be read
 (#1184). On local macOS the adapter reads processes where it can (#1052);
-those panes are claimed by the observer, and only a pane without a usable
-probe falls back to its reports alone. There the report is the only
-evidence, so it makes the row. This is still only on this computer: the
+those panes are claimed by the observer. Report-only tracking is selected
+at attach when the probe root is absent or the backend is unsupported. A
+later process-read failure leaves the pane observer-owned; a report alone
+cannot identify its CLI before a process is bound. For a report-only pane
+the report is the only evidence, so it makes the row. This is still only on this computer: the
 reports come out of the terminal's own output, and nothing is installed or
 asked on the host.
 

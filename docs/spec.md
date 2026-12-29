@@ -210,11 +210,13 @@ Sources, which hold the status as the rules after them say:
   after the shell's prompt comes back the screen counts only once the CLI is
   found running again. An agent started from the app is always read, and
   silence never makes it Idle.
-- In an SSH or WSL terminal, and in a local terminal whose process probe is
-  unavailable, no process can be read. There a CLI is known by its OSC 7501
-  reports alone: the report's `app` names it, and it has no screen rules. A
-  local macOS terminal with a usable process probe is read from its process
-  and screen, as on Windows and Linux. The app answers the status query over
+- At attach, an SSH or WSL terminal, and a local terminal with no probe root
+  or an unsupported process backend, uses OSC 7501 reports alone: the report's
+  `app` names the CLI, and it has no screen rules. A local pane attached with
+  a probe root stays observer-owned if a later process read fails; a report
+  alone cannot identify its CLI before a process is bound. A local macOS
+  terminal with a usable process probe is read from its process and screen,
+  as on Windows and Linux. The app answers the status query over
   SSH, never over Telnet, serial or Mosh. A `clear` makes the status Unknown,
   and the row goes 3 s later unless a report follows, or at the next prompt
   with shell integration. Any program that prints a valid report can make such
