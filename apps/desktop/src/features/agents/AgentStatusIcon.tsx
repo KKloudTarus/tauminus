@@ -41,7 +41,7 @@ export function AgentStatusIcon({ status, id }: { status: AgentStatus; id?: stri
   const row: StatusRow = status.kind === "placeholder" ? placeholder(status.word) : status.row;
   const { group, word, tip } = displayStatus(row);
   const lastKnown = (text: string) =>
-    row.stale && !text.includes("last known") ? `${text} (last known)` : text;
+    row.stale && !text.toLowerCase().includes("last known") ? `${text} (last known)` : text;
   // A request that still waits wins over its cancel.
   const cancelling = row.cancelling === true && word === "Working";
   return (

@@ -702,6 +702,45 @@ it("keeps the count in the open palette in step with observed runs", async () =>
   await expect.poll(() => option.element().textContent).toBe("Needs input2 need attention");
 });
 
+it("says last known once on the mark of a stale idle run found in a terminal", async () => {
+  const shell = await boot();
+  shell.workspace.newTab(HOME_TERMINAL);
+  const [sessionId] = await sessions(shell, 1);
+  source.put(observed({ sessionId: sessionId!, activity: "idle", stale: true }));
+
+  const mark = observedRows().getByRole("img", { name: "Unknown. Last known", exact: true });
+  await expect.element(mark).toHaveAttribute("data-tip", "Last known");
+});
+
+it("says last known once on the mark of a started agent with a stale unseen failure", async () => {
+  const shell = await boot();
+  plain(shell);
+  shell.workspace.newTab(HOME_TERMINAL);
+  await sessions(shell, 2);
+  const { key } = fakeAgents.rows()[0]!;
+  fakeAgents.report(key, { activity: "idle", result: "failed" });
+  fakeAgents.loseLink(key.hostId);
+
+  const row = agents().getByRole("button", { name: /Codex.*Not opened yet/ });
+  const mark = row.getByRole("img", { name: "Unknown. Last known", exact: true });
+  await expect.element(mark).toHaveAttribute("data-tip", "Last known");
+});
+
+it("says last known once on a row that loses its link while cancelling a request", async () => {
+  const shell = await boot();
+  plain(shell);
+  await sessions(shell, 1);
+  const { key } = fakeAgents.rows()[0]!;
+  fakeAgents.report(key, { activity: "needsInput", inputKind: "permission" });
+  const store = shell.agentSessions!;
+  await store.cancel(key, vi.fn());
+  fakeAgents.loseLink(key.hostId);
+
+  const row = agents().getByRole("button", { name: /Codex.*Last known/ });
+  await expect.element(row).toHaveAccessibleName(/\. Unknown\. Last known$/);
+  expect(store.getSnapshot().rows[0]?.cancelling).toBe(true);
+});
+
 /** The size and fill of each request's status mark in `within`. */
 const marks = (within: Element) =>
   ["Needs input: permission", "Failed", "Needs input: question"].map((name) => {

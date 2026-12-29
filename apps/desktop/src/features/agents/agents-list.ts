@@ -133,7 +133,7 @@ export function displayStatus(row: StatusRow): DisplayStatus {
 /** A row's status in its accessible name: the word, with what waits or cancels. */
 export function statusLabel(row: StatusRow): string {
   const { word, tip } = displayStatus(row);
-  return word === "Needs input" || row.cancelling ? tip : word;
+  return word === "Needs input" || (word === "Working" && row.cancelling) ? tip : word;
 }
 
 /** A status mark's accessible name: always the word, then what its tooltip adds. */
