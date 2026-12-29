@@ -21,6 +21,7 @@ use tauri::menu::{MenuBuilder, MenuEvent, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{App, AppHandle, Manager, Runtime, State, WebviewWindow};
 
+use crate::agents::AgentKeyView;
 use crate::ipc::{CommandError, ErrorCode};
 use crate::settings::Settings;
 use crate::workspaces;
@@ -890,7 +891,7 @@ pub(crate) enum LifecycleEvent {
     /// Open the Quit confirmation dialog (from OS Close when set to Quit, or tray Quit).
     QuitRequested,
     /// The user clicked the native notification for this agent session.
-    AgentNoticeOpened { key: crate::agents::AgentKeyView },
+    AgentNoticeOpened { key: AgentKeyView },
     /// The user clicked the native notification for a run found in a terminal.
     ObservedNoticeOpened {
         observation_id: String,
@@ -943,6 +944,9 @@ pub(crate) struct LifecycleState {
     /// Set when Quit is requested before the main webview registers its channel,
     /// so confirmation is never bypassed during startup.
     pending_quit: AtomicBool,
+    /// The agent of a notice clicked before the main webview registered its
+    /// channel, as when the click started the app.
+    pending_agent: Mutex<Option<AgentKeyView>>,
     events: Mutex<Option<Channel<LifecycleEvent>>>,
 }
 
@@ -1152,7 +1156,7 @@ impl LifecycleState {
     }
 
     /// Registers the main webview's event channel and flushes any Quit request
-    /// that arrived while the view was still initializing.
+    /// and any clicked notice that arrived while the view was still initializing.
     pub(crate) fn set_channel(&self, channel: Channel<LifecycleEvent>) {
         *self.events.lock().unwrap_or_else(PoisonError::into_inner) = Some(channel);
         if self.pending_quit.swap(false, Ordering::SeqCst)
@@ -1160,6 +1164,31 @@ impl LifecycleState {
         {
             self.pending_quit.store(true, Ordering::SeqCst);
         }
+        let agent = self.pending_agent().take();
+        if let Some(key) = agent {
+            self.open_agent(key);
+        }
+    }
+
+    /// The main page starts loading again, and its channel goes with it. Until
+    /// the new page registers one, a Quit or a clicked notice waits for it.
+    pub(crate) fn page_reloaded(&self) {
+        *self.events.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    fn pending_agent(&self) -> std::sync::MutexGuard<'_, Option<AgentKeyView>> {
+        self.pending_agent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Asks the main webview to open the agent of a clicked notice. The latest
+    /// one waits while the webview's channel is not registered yet.
+    pub(crate) fn open_agent(&self, key: AgentKeyView) {
+        // Held over the send, so a channel registered meanwhile finds the key.
+        let mut pending = self.pending_agent();
+        let sent = self.send(LifecycleEvent::AgentNoticeOpened { key: key.clone() });
+        *pending = (!sent).then_some(key);
     }
 
     /// Sends an event to the main webview. Returns `true` when delivered.
@@ -2360,7 +2389,7 @@ plugin=org.kde.plasma.digitalclock
 
     #[test]
     fn agent_notice_restores_its_session_and_discards_pending_close_probes() {
-        use crate::agents::{AgentKeyView, AgentsState, Quiet, open_agent};
+        use crate::agents::{AgentsState, Quiet, open_agent};
         use crate::notices::agents::activate_session;
         use tauminus_domain::agent_launch::AgentCli;
         use tauminus_domain::{HostId, HostRef};
@@ -3101,6 +3130,78 @@ plugin=org.kde.plasma.digitalclock
         state.set_channel(channel);
         assert!(!state.has_pending_quit());
         assert_eq!(*seen.lock().unwrap(), vec![LifecycleEvent::QuitRequested]);
+    }
+
+    #[test]
+    fn the_latest_notice_clicked_before_the_channel_opens_its_agent_once() {
+        let agent = |id: &str| AgentKeyView {
+            host_id: None,
+            instance: "plain:0123456789abcdef0123456789abcdef".into(),
+            runtime_id: id.into(),
+        };
+        let state = LifecycleState::default();
+        state.open_agent(agent("one"));
+        state.open_agent(agent("two"));
+
+        let broken: Channel<LifecycleEvent> =
+            Channel::new(|_| Err(tauri::Error::AssetNotFound("closed".into())));
+        state.set_channel(broken);
+        let (channel, seen) = capture_channel();
+        state.set_channel(channel);
+        let opened = |id| LifecycleEvent::AgentNoticeOpened { key: agent(id) };
+        assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), [opened("two")]);
+
+        state.open_agent(agent("three"));
+        let (next, seen_next) = capture_channel();
+        state.set_channel(next);
+        assert_eq!(*seen.lock().unwrap(), [opened("three")]);
+        assert!(seen_next.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_notice_clicked_while_the_page_reloads_reaches_the_new_page_once() {
+        let key = AgentKeyView {
+            host_id: None,
+            instance: "plain:0123456789abcdef0123456789abcdef".into(),
+            runtime_id: "one".into(),
+        };
+        let state = LifecycleState::default();
+        let (old, seen_old) = capture_channel();
+        state.set_channel(old);
+
+        state.page_reloaded();
+        state.open_agent(key.clone());
+        let (new, seen_new) = capture_channel();
+        state.set_channel(new);
+        let (third, seen_third) = capture_channel();
+        state.set_channel(third);
+
+        assert!(seen_old.lock().unwrap().is_empty());
+        assert_eq!(
+            *seen_new.lock().unwrap(),
+            [LifecycleEvent::AgentNoticeOpened { key }]
+        );
+        assert!(seen_third.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_quit_asked_while_the_page_reloads_asks_the_new_page_once() {
+        let state = LifecycleState::default();
+        let (old, seen_old) = capture_channel();
+        state.set_channel(old);
+
+        state.page_reloaded();
+        assert!(!state.request_quit());
+        assert!(!state.is_quitting());
+        assert!(state.has_pending_quit());
+        let (new, seen_new) = capture_channel();
+        state.set_channel(new);
+        let (third, seen_third) = capture_channel();
+        state.set_channel(third);
+
+        assert!(seen_old.lock().unwrap().is_empty());
+        assert_eq!(*seen_new.lock().unwrap(), [LifecycleEvent::QuitRequested]);
+        assert!(seen_third.lock().unwrap().is_empty());
     }
 
     /// Cmd+Q and the app menu's Quit ask first, from the tray too, and

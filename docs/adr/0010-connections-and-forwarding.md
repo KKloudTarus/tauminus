@@ -195,19 +195,84 @@ cancelled stops the retries of the whole session, so a dead password
 never counts against the account once per transfer. Two downloads to one local file never run together.
 
 On the two-pane SFTP page, Replace authorizes one version of a regular
-file. The transfer moves the original aside and checks its digest before
-publishing. Nobody finds a file at the path until then, so on an SSH host the
-Python helper computes that digest there: a download of the original would keep
-the path empty for as long as it takes. The helper reports while it reads. After
-20 seconds without a word, or when the digest is another, the transfer tries to
-put the original back. If something else has taken the path meanwhile, that stays,
-and the original stays beside it as `<name>.tauminus-old-<tag>`, which the error
-names.
+file. For [#1220](https://github.com/KKloudTarus/tauminus/issues/1220), compare
+its contents before moving it, while programs can still open its public name.
+The Python helper hashes an open, no-follow descriptor on the host and checks
+that its version still matches the name. Capture rechecks the resulting native
+identity and version immediately before the no-replace rename, and checks the
+captured identity and metadata afterwards. The swap journal also retains the
+captured native identity independently of the incoming file's metadata. Publication
+checks that identity at the retained name before and after its rename; recovery
+and restore check it again. A substituted original keeps the journal and reports
+both the problem and retained name instead of adopting or restoring that file.
+Version 8 journals require a client that understands the original-identity field.
+An older client refuses the journal without moving files and may not identify the
+retained original in its startup view. Finish recovery with a version-8-capable
+client before downgrading, or return to that client to recover afterward.
+These checks permit later writes through the same original inode. Publication and
+restore read no file contents, scan no directory and acquire no remote directory
+lock.
 
-On an SSH host the original is never deleted. It stays beside the new file under
-that name, and the finished transfer names it, so every Replace leaves one more
-file for the user to delete. Where that name would be longer than 255 bytes the
-file is called `.tauminus-old-<tag>` only, which a listing without hidden files
+The final content check happens before capture. A program can write to the
+original after that check, including through a handle it already held; such
+writes remain in the retained original and may not prevent publication. Replace
+does not make the original immutable. A changed version detected before capture
+is a conflict. A capture that is known not to have moved the original, because
+the helper was never told to go on or the system refused its rename, removes the
+swap journal. An uncertain result keeps it so the next connection can reconcile
+both names. For a free name, a move that is known not to have started falls back to
+the exclusive create and copy.
+
+The helper reports while hashing. After 20 seconds without a word the comparison
+stops without moving the original. The move has a separate deadline, and marker
+cleanup has a bounded grace period that cannot change a confirmed move into a
+failure. Every probe, capture, publication and restore saves its own immutable
+marker receipt locally once the helper asks for the marker, and before creating
+even a partial remote nonce. A command the server refuses leaves no receipt. Each
+request holds only its own receipt lock, including during background marker
+cleanup after cancellation. Before the remote marker can be created, the receipt
+is synced, then every folder from its own up to the state folder, then each
+folder above that in which this user can create entries. That a folder exists
+does not prove that its entry was synced: an earlier setup may have made it and
+failed. The first ancestor in which the user cannot create ends the walk and
+needs no list permission.
+Directory-entry fsync is provided by the shared recovery helper on Unix. That
+helper is a no-op on Windows; power-loss durability of newly created directory
+entries has not been verified there. Before it compares the original or writes
+the swap journal, the next Replace in that folder clears every recorded abandoned
+marker, eight inactive receipts per command, each time through a freshly verified
+SFTP namespace. It skips live requests without waiting. Missing
+markers retain their receipts in case a cancelled SFTP OPEN finishes later, so
+the number of commands, local enumeration time and disk usage grow with the
+retained receipts. A refused cleanup stops the Replace with the original in place
+and no journal. Probes and unrelated files are never cleanup authority.
+
+A failed local setup removes its receipt before any marker OPEN, and later
+attempts sync the same folders again. A complete v2 nonce with matching
+ownership is also eligible at mode `0400`, since a server creation mask can
+remove the requested write bit. A partial read-only nonce is not eligible.
+
+Before a completed stage is given a free name, its writable resume record is
+moved to `<record>.publication` with one rename that replaces nothing, so a crash
+leaves either the record or the whole receipt. Its folder is synced where that is
+possible. Every publication then ends in one of three outcomes:
+
+- Not published, also when the connection closed before the exclusive create was
+  sent: the receipt goes to the cleanup queue, and Retry and Discard both work
+  once access returns. Where the queue cannot be written, the receipt itself is
+  marked for cleanup through the verified handle kept open before dispatch.
+  Losing search permission on its parent therefore cannot turn a known failure
+  into an unconfirmed publication.
+- Published: the transfer succeeds. A staging name or a local record that could
+  not be removed is a warning, and the next transfer to that target removes it.
+- Not confirmed: the stage and its receipt are kept and both names are reported.
+  Retry and Discard change nothing until the staging name is gone, since it may
+  be another name of the public file.
+
+On an SSH host the original is never deleted. It stays beside the new file as
+`<name>.tauminus-old-<tag>`, and the finished transfer names it, so every Replace
+leaves one more file for the user to delete. Where that name would be longer than
+255 bytes the file is called `.tauminus-old-<tag>` only, which a listing without hidden files
 does not show. SFTP deletes by name only: after the digest, a program
 that had the file open can still write to it, and another file can be saved under
 its name. We tried a read lease on Linux, which tells whether someone may write to

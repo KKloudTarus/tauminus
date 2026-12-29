@@ -140,6 +140,8 @@ export type SessionSpec =
    */
   | { kind: "unavailable"; label: string; message: string; saved: PaneLaunchSpec };
 
+export type PlainAgentSpec = Extract<SessionSpec, { kind: "plain-agent" }>;
+
 /** Asks the user during a connect. Must settle: answer `cancel` rather than hang. */
 /**
  * Answers a question an SSH connect raised. `withdrawn` aborts when the
@@ -253,6 +255,8 @@ export interface SessionEvents {
 
 export interface TerminalSession {
   readonly agentKey?: AgentKeyView;
+  /** The saved host of the agent it runs or ran, `null` for this computer. Known without a key too. */
+  readonly agentHost?: string | null;
   readonly conversation?: ConversationSpec;
   /** Names the session for as long as it lives, on every page. Never used again. */
   readonly id: string;
@@ -365,7 +369,7 @@ type CommandResult<T> = Promise<
   { status: "ok"; data: T } | { status: "error"; error: CommandError }
 >;
 
-type OpenedSession = Pick<TerminalSession, "id" | "agentKey" | "conversation">;
+type OpenedSession = Pick<TerminalSession, "id" | "agentKey" | "agentHost" | "conversation">;
 
 type OutputFrame =
   | ArrayBuffer
@@ -681,6 +685,7 @@ export const tauriSessions: SessionClient = {
       {
         id,
         ...(agent ? { agentKey: agent.key } : {}),
+        ...(attached.runsAgent ? { agentHost: attached.hostId } : {}),
         ...(agent?.conversation && agent.cli
           ? { conversation: conversationOf(agent.key, agent.cli, agent.conversation) }
           : {}),

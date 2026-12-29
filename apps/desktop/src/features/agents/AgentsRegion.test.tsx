@@ -192,9 +192,10 @@ describe("AgentsRegion", () => {
       executable: null,
     };
     const working = agents.openPlain(request);
-    const completed = agents.openPlain(request);
-    const waiting = agents.openPlain(request);
-    const starting = agents.openPlain(request);
+    // With no pane a row is named for its CLI, so each takes its own.
+    const completed = agents.openPlain({ ...request, cli: "opencode" });
+    const waiting = agents.openPlain({ ...request, cli: "claude-code" });
+    agents.openPlain({ ...request, cli: "gemini-cli" });
     agents.report(working, { activity: "working" });
     agents.report(completed, { activity: "idle", result: "completed", unseen: true });
     agents.report(waiting, { activity: "needsInput", inputKind: "permission" });
@@ -211,11 +212,9 @@ describe("AgentsRegion", () => {
         "Done (1)",
         "Working (2)",
       ]);
-      expect(desktop[0]?.rows).toEqual([waiting.runtimeId]);
-      expect(desktop[1]?.rows).toEqual([completed.runtimeId]);
-      expect(desktop[2]?.rows).toEqual(
-        expect.arrayContaining([working.runtimeId, starting.runtimeId]),
-      );
+      expect(desktop[0]?.rows).toEqual(["Claude Code"]);
+      expect(desktop[1]?.rows).toEqual(["OpenCode"]);
+      expect(desktop[2]?.rows).toEqual(expect.arrayContaining(["Codex", "Gemini CLI"]));
 
       await page.viewport(390, 844);
       await page
@@ -556,8 +555,8 @@ describe("AgentsRegion", () => {
     agents.report(a, { activity: "needsInput", inputKind: "permission" });
     await show(app);
     const row = region().getByRole("listitem").element();
-    // The session name (the key's own id, with no pane here) is the main line.
-    expect(row.querySelector(".font-medium")?.textContent).toBe("pty");
+    // The session name (its CLI's, with no pane here) is the main line.
+    expect(row.querySelector(".font-medium")?.textContent).toBe("Claude Code");
     // As in the reference, the desktop row has no status words; the mark names the kind (9.2).
     expect(row.textContent).not.toContain("permission");
     expect(region().getByRole("img", { name: "Needs input: permission" }).elements()).toHaveLength(
@@ -677,8 +676,9 @@ describe("AgentsRegion", () => {
   it("renders hostile session names and evidence labels as plain text", async () => {
     const { app, agents } = await setup();
     const hostileSession = '$(touch /tmp/pwn)<img src=x onerror="window.agXssProbe=1"> ; rm -rf /';
-    const key = { hostId: null, instance: "plain:1", runtimeId: hostileSession };
-    agents.restore(key, "claude");
+    const key = { hostId: null, instance: "plain:1", runtimeId: "pty" };
+    // With no pane, a CLI id nobody knows is what the session is called.
+    agents.restore(key, hostileSession);
     agents.report(key, {
       activity: "needsInput",
       inputKind: "question",

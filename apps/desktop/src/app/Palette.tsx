@@ -45,11 +45,21 @@ import type { PaletteScope } from "@/app/window-state.ts";
 
 const noSubscribe = () => () => {};
 
-export function Palette({ shell }: { shell: Workbench }) {
+export function Palette({
+  shell,
+  onShowWorkspace,
+}: {
+  shell: Workbench;
+  onShowWorkspace?: (mayFocus: () => boolean) => void;
+}) {
   const { paletteOpen, paletteScope } = useSyncExternalStore(shell.subscribe, shell.getState);
   const [recent, setRecent] = useState<string[]>([]);
   const [taskProject, setTaskProject] = useState<ProjectView>();
-  const open = useOpenRow(shell, () => shell.setPaletteOpen(false));
+  const open = useOpenRow(shell, (noneNewer) => {
+    shell.setPaletteOpen(false);
+    // On the phone the Agents screen would stay over the pane.
+    onShowWorkspace?.(noneNewer);
+  });
   return (
     <>
       {paletteOpen && (
@@ -107,6 +117,8 @@ function PaletteDialog({
 
   const projects = useSyncExternalStore(shell.projects.subscribe, shell.projects.getSnapshot);
   const names = useSyncExternalStore(shell.tabNames.subscribe, shell.tabNames.getSnapshot);
+  // Passed on, not read inside: a pane can be renamed with no tab name changing.
+  const agentNames = useSyncExternalStore(shell.tabNames.subscribe, shell.tabNames.getAgentNames);
   const agentList = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () =>
     shell.agentSessions?.getSnapshot(),
   );
@@ -140,6 +152,7 @@ function PaletteDialog({
     agentList,
     { selectedProject, open: openTaskWorktrees },
     observed.runs,
+    agentNames,
   );
   return <PaletteSearch {...{ shell, scoped, recent, noteRecent, commands, projectStatus }} />;
 }

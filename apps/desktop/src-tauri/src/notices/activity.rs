@@ -9,7 +9,46 @@ use tauminus_domain::HostId;
 use tauminus_domain::settings::Value;
 use tauri::{AppHandle, Manager, Runtime};
 
-pub(crate) fn native<R: Runtime>(
+use crate::agents::AgentKeyView;
+
+/// Shows a native notice. A click on it opens `agent`, where it names one.
+pub(crate) fn show<R: Runtime>(
+    app: &AppHandle<R>,
+    title: &str,
+    body: &str,
+    sound: bool,
+    agent: Option<&AgentKeyView>,
+) -> tauri_plugin_notification::Result<()> {
+    #[cfg(target_os = "macos")]
+    if super::mac::show(title, body, sound, agent) {
+        return Ok(());
+    }
+    let mut item = builder(app, title, body, sound);
+    if let Some(key) = agent {
+        item = item.extra("agentSession", key);
+    }
+    item.show()
+}
+
+/// As [`show`], for a run found in a terminal: a click focuses its pane where
+/// the plugin reports clicks.
+pub(crate) fn show_observed<R: Runtime>(
+    app: &AppHandle<R>,
+    title: &str,
+    body: &str,
+    sound: bool,
+    run: &impl serde::Serialize,
+) -> tauri_plugin_notification::Result<()> {
+    #[cfg(target_os = "macos")]
+    if super::mac::show(title, body, sound, None) {
+        return Ok(());
+    }
+    builder(app, title, body, sound)
+        .extra("observedRun", run)
+        .show()
+}
+
+fn builder<R: Runtime>(
     app: &AppHandle<R>,
     title: &str,
     body: &str,
@@ -40,8 +79,7 @@ pub(crate) fn event<R: Runtime>(
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let body = super::notice_text(&body, 120, cfg!(target_os = "linux"));
-        let item = native(&app, status, &body, sound);
-        if let Err(error) = item.show() {
+        if let Err(error) = show(&app, status, &body, sound, None) {
             tracing::warn!(%error,"could not show activity notification");
         }
     });

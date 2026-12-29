@@ -13,6 +13,7 @@ use tauminus_app::agents::{AgentChange, AgentRow, AgentSessions, ListEvent};
 use tauminus_app::observer::{
     ChangeKind, Observation as ObservedRun, ObservationId, Observations, StreamItem,
 };
+use tauminus_domain::agent_launch::AgentCli;
 use tauminus_domain::agent_status::Activity;
 use tauminus_domain::notify_gate::{Notice, NoticeKey, NotifyGate, result_notice};
 use tauminus_domain::settings::Value;
@@ -512,9 +513,9 @@ fn pane_host<R: Runtime>(app: &AppHandle<R>, session: SessionId) -> Option<HostI
     sessions.meta(session).ok()?.saved_host().cloned()
 }
 
-fn agent_body(host: &str, project: &str) -> String {
+fn agent_body(cli: &str, host: &str, project: &str) -> String {
     super::notice_text(
-        &format!("{host} / {project}"),
+        &format!("{cli} \u{b7} {host} / {project}"),
         120,
         cfg!(target_os = "linux"),
     )
@@ -577,6 +578,7 @@ async fn deliver<R: Runtime>(
             &AgentNotification {
                 host: saved_host.cloned(),
                 target: NoticeTarget::Agent(key),
+                cli: row.cli,
                 project: project_id,
                 kind,
                 sound,
@@ -646,11 +648,16 @@ async fn deliver_observed<R: Runtime>(
             });
         }
         let sound = enabled(book, "notify.sound", None);
+        // A run that is gone, as after a failure, has no CLI to name.
+        let cli = live
+            .as_ref()
+            .and_then(|row| AgentCli::from_id(row.status.cli.as_str()));
         show(
             &app,
             &AgentNotification {
                 host,
                 target: NoticeTarget::Observed(target),
+                cli,
                 project,
                 kind,
                 sound,
@@ -696,6 +703,7 @@ struct AgentNotification {
     /// The saved host the agent's terminal is on.
     host: Option<HostId>,
     target: NoticeTarget,
+    cli: Option<AgentCli>,
     project: Option<ProjectId>,
     kind: Notice,
     sound: bool,
@@ -720,18 +728,23 @@ fn notice_body<R: Runtime>(app: &AppHandle<R>, notice: &AgentNotification) -> St
             || "Unassigned".to_owned(),
             |label| label.as_str().to_owned(),
         );
-    agent_body(&host, &project)
+    let cli = notice.cli.map_or("Agent", AgentCli::name);
+    agent_body(cli, &host, &project)
 }
 
 fn show_native<R: Runtime>(app: &AppHandle<R>, notice: &AgentNotification) {
     let body = notice_body(app, notice);
     let title = format!("Tauminus - {}", notice.kind.label());
-    let native = super::activity::native(app, &title, &body, notice.sound);
-    let native = match &notice.target {
-        NoticeTarget::Agent(key) => native.extra("agentSession", AgentKeyView::from(key)),
-        NoticeTarget::Observed(run) => native.extra("observedRun", run),
+    let shown = match &notice.target {
+        NoticeTarget::Agent(key) => {
+            let agent = AgentKeyView::from(key);
+            super::activity::show(app, &title, &body, notice.sound, Some(&agent))
+        }
+        NoticeTarget::Observed(run) => {
+            super::activity::show_observed(app, &title, &body, notice.sound, run)
+        }
     };
-    if let Err(error) = native.show() {
+    if let Err(error) = shown {
         tracing::warn!(%error, "could not show agent notification");
     }
 }
@@ -759,6 +772,15 @@ fn opened(action: &tauri_plugin_notification::ActionPerformed) -> Option<Clicked
 pub(crate) fn listen<R: Runtime>(app: &AppHandle<R>) -> tauri_plugin_notification::Result<()> {
     use tauri_plugin_notification::NotificationExt as _;
     let handle = app.clone();
+    #[cfg(target_os = "macos")]
+    {
+        let handle = handle.clone();
+        let settings = app.state::<Settings>();
+        let on = settings
+            .book()
+            .is_ok_and(|book| enabled(book, "notify.os", None));
+        super::mac::listen(on, move |key| activate_session(&handle, key));
+    }
     app.notification()
         .on_action(move |action| match opened(action) {
             Some(Clicked::Agent(key)) => activate_session(&handle, key),
@@ -801,9 +823,16 @@ fn activate<R: Runtime>(
     if let Err(error) = app.run_on_main_thread(move || {
         if let Some(event) = event(&handle) {
             crate::lifecycle::restore_main_window(&handle);
-            handle
-                .state::<crate::lifecycle::LifecycleState>()
-                .send(event);
+            let lifecycle = handle.state::<crate::lifecycle::LifecycleState>();
+            // An agent waits for a main page that has no channel yet.
+            match event {
+                crate::lifecycle::LifecycleEvent::AgentNoticeOpened { key } => {
+                    lifecycle.open_agent(key);
+                }
+                event => {
+                    lifecycle.send(event);
+                }
+            }
         }
     }) {
         tracing::warn!(%error, "could not activate the agent notification on the main thread");
@@ -820,7 +849,6 @@ pub(crate) mod tests {
     use tauminus_app::ports::{
         ConnectionInstance, PaneBinding, PaneSignal, RunGeneration, TerminalEvent,
     };
-    use tauminus_domain::agent_launch::AgentCli;
     use tauminus_domain::agent_status::{
         Evidence, ExitCause, HostTime, InputKind, ProcessReport, ScreenReport, Stamp, TurnResult,
     };
@@ -884,7 +912,13 @@ pub(crate) mod tests {
             tokio::time::sleep(due.saturating_sub(notices.started.elapsed())).await;
         });
         let (shown, displays) = mpsc::channel();
-        for (witness, expected) in [(first, None), (current, Some(Notice::NeedsInput))] {
+        for (witness, expected) in [
+            (first, None),
+            (
+                current,
+                Some((Some(AgentCli::ClaudeCode), Notice::NeedsInput)),
+            ),
+        ] {
             let shown = shown.clone();
             tauri::async_runtime::block_on(deliver(
                 app.handle().clone(),
@@ -893,7 +927,7 @@ pub(crate) mod tests {
                 None,
                 witness,
                 move |_, notice| {
-                    shown.send(notice.kind).unwrap();
+                    shown.send((notice.cli, notice.kind)).unwrap();
                 },
             ));
             assert_eq!(displays.try_recv().ok(), expected);
@@ -1139,9 +1173,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn os_body_contains_only_host_and_project_labels() {
-        assert_eq!(agent_body("production", "Billing"), "production / Billing");
-        assert_eq!(agent_body("workers\nwest", "Build"), "workers west / Build");
+    fn os_body_contains_only_the_cli_host_and_project_names() {
+        assert_eq!(
+            agent_body("Codex", "This computer", "shop"),
+            "Codex \u{b7} This computer / shop"
+        );
+        assert_eq!(
+            agent_body("Open\nCode", "workers\nwest", "Build\r\n\u{202e}log"),
+            "Open Code \u{b7} workers west / Build log"
+        );
     }
 
     /// A notice shown, and the project it names.
@@ -2864,7 +2904,7 @@ pub(crate) mod tests {
             prod_gen = report(1, prod_gen, 1, StatusState::Blocked(None));
             staging_gen = report(2, staging_gen, 1, StatusState::Blocked(None));
             assert_eq!(desk.after(10).await, [(target(1), Notice::NeedsInput)]);
-            assert_eq!(desk.bodies(), ["Production / Unassigned"]);
+            assert_eq!(desk.bodies(), ["Codex \u{b7} Production / Unassigned"]);
 
             // Past the cooldown, Production has notify.completed off; Staging still notifies.
             tokio::time::sleep(Duration::from_secs(6)).await;
@@ -2874,7 +2914,7 @@ pub(crate) mod tests {
             report(1, prod_gen, 3, StatusState::Done);
             report(2, staging_gen, 3, StatusState::Done);
             assert_eq!(desk.after(2_000).await, [(target(2), Notice::Completed)]);
-            assert_eq!(desk.bodies(), ["Staging / Unassigned"]);
+            assert_eq!(desk.bodies(), ["Codex \u{b7} Staging / Unassigned"]);
         });
     }
 

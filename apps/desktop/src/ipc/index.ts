@@ -226,6 +226,7 @@ export {
   SessionCommandError,
   sessionKind,
   type SessionEvents,
+  type PlainAgentSpec,
   type SessionSpec,
   type TerminalSession,
 } from "./sessions.ts";

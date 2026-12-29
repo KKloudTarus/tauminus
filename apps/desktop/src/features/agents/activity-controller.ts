@@ -4,6 +4,7 @@
 import type { AgentKeyView } from "@/ipc/index.ts";
 import type { PaneAttention } from "@/features/terminal/activity.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
+import { stillAtPick } from "@/design/focus.ts";
 import { isLive } from "@/features/workspace/close-tab.ts";
 import { type PaneId, paneIds } from "@/features/workspace/layout.ts";
 import type { Tab } from "@/features/workspace/workspace.ts";
@@ -65,19 +66,85 @@ export class AgentActivityController {
     this.#app.setState({ ...this.#state });
   }
 
-  #pendingNotices: AgentKeyView[] = [];
+  /**
+   * At the last notice: the workspace's count of picks and the question with the keyboard. Since:
+   * whether the person is still where they were, as {@link stillAtPick} says, and went to no other
+   * screen of the phone.
+   */
+  #atNotice: {
+    choices: number;
+    question?: WeakRef<Element> | undefined;
+    noneNewer: () => boolean;
+    /** Retry was pressed for it. */
+    retried?: boolean;
+  } = { choices: 0, noneNewer: () => true };
 
-  queueNotification(key: AgentKeyView): void {
-    if (this.#state.notificationTarget) this.#pendingNotices.push(key);
-    else this.#app.setState({ ...this.#state, notificationTarget: key });
+  /** Whether the person is still where they were when the last notice came. */
+  get noneSinceNotice(): () => boolean {
+    return this.#atNotice.noneNewer;
   }
 
-  takeNotificationTarget(expected: AgentKeyView): boolean {
+  /** A newer notice replaces one still waiting, as a newer pick does, and another agent still looked for. */
+  queueNotification(key: AgentKeyView): void {
+    this.#app.savedWorkspaces.supersede(key);
+    this.#atNotice = {
+      choices: this.#app.workspace.choices,
+      question: this.#app.openQuestion(),
+      noneNewer: this.#noneFromNow(),
+    };
+    this.#app.setState({ ...this.#state, notificationTarget: key });
+  }
+
+  #noneFromNow(): () => boolean {
+    const { windowLayout } = this.#app;
+    const { visits } = windowLayout;
+    const still = stillAtPick();
+    return () => still() && (this.#phoneTerminalVisible || windowLayout.visits === visits);
+  }
+
+  /** Lists the agents again. For a waiting notice the press on Retry is the pick now. */
+  retry(): void {
+    if (this.awaitsRetry)
+      this.#atNotice = { ...this.#atNotice, noneNewer: this.#noneFromNow(), retried: true };
+    this.#app.agentSessions?.retry();
+  }
+
+  /** The page opened its tabs by itself, before it took any input: a waiting notice is not older. */
+  keepNotice(): void {
+    this.#atNotice = { ...this.#atNotice, choices: this.#app.workspace.choices };
+  }
+
+  /**
+   * Takes the waiting notice off. False when it is not `expected`, or when it is stale: the person
+   * picked or typed something since, or a question asked since holds the keyboard. For an agent
+   * that has `ended` no question counts, as nothing opens.
+   */
+  takeNotificationTarget(expected: AgentKeyView, ended = false): boolean {
     if (this.#state.notificationTarget !== expected) return false;
     const { notificationTarget: _target, ...rest } = this.#state;
-    const next = this.#pendingNotices.shift();
-    this.#app.setState(next ? { ...rest, notificationTarget: next } : rest);
-    return true;
+    this.#app.setState(rest);
+    return (
+      this.#app.workspace.choices === this.#atNotice.choices &&
+      (ended || !this.#app.questionCame(this.#atNotice.question))
+    );
+  }
+
+  /**
+   * Whether a notice waits for Retry, as the list of agents failed, or for the list that Retry asked
+   * for, and nothing newer was picked.
+   */
+  get awaitsRetry(): boolean {
+    return (
+      this.#state.notificationTarget !== undefined &&
+      (this.#atNotice.retried === true ||
+        this.#app.agentSessions?.getSnapshot().error !== undefined) &&
+      this.#app.workspace.choices === this.#atNotice.choices
+    );
+  }
+
+  /** Whether Retry is there for that notice now, so that keys may be on their way to it. */
+  get offersRetry(): boolean {
+    return this.awaitsRetry && this.#app.agentSessions?.getSnapshot().error !== undefined;
   }
 
   #showPhoneTerminal: (() => void) | undefined;

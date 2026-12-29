@@ -36,6 +36,7 @@ import {
 } from "@/design/icons.tsx";
 import { IconButton } from "@/design/Button.tsx";
 import { cx } from "@/design/cx.ts";
+import { stillAtPick } from "@/design/focus.ts";
 import { AgentIcon } from "@/design/BrandMark.tsx";
 import { type MenuItem, Menu, useMenu } from "@/design/Menu.tsx";
 import { PhoneAgentRow } from "./PhoneAgentRow.tsx";
@@ -139,7 +140,7 @@ export function agentSessionName(
   row: AgentRowView,
   plainNames: ReadonlyMap<string, string>,
 ): string {
-  return plainNames.get(agentKeyId(row.key)) ?? row.key.runtimeId;
+  return plainNames.get(agentKeyId(row.key)) ?? cliName(row.cli);
 }
 
 interface Labels {
@@ -173,21 +174,28 @@ export function labelsOf(hosts: HostsState, projects: ProjectsSnapshot): Labels 
 
 /**
  * Opens a row: shows the tab whose pane holds the agent, also when the agent
- * ended or its host is not connected, and focuses that pane. An agent whose
- * pane is gone opens nothing. `accept` is asked first and may refuse.
+ * ended or its host is not connected, and focuses that pane. An agent with no
+ * pane gets a tab on its running session. `dismiss` runs once the agent is
+ * shown. A dialog or menu opened since the pick keeps the keyboard, and
+ * `dismiss` does not run: `noneNewer` says whether there is none, and is passed
+ * on for what takes the keyboard later. `accept` is asked first and may refuse.
  */
-export function useOpenRow(shell: Workbench, dismiss: () => void) {
+export function useOpenRow(shell: Workbench, dismiss: (noneNewer: () => boolean) => void) {
   return useCallback(
-    (row: AgentRowView, accept?: () => boolean) => {
+    (
+      { key }: Pick<AgentRowView, "key">,
+      accept?: () => boolean,
+      noneNewer: () => boolean = stillAtPick(),
+    ) => {
       if (accept && !accept()) return;
-      const held = shell.agentActivity.agentPane(row.key);
-      if (!held) {
-        shell.toast("This agent's terminal is closed.");
+      if (shell.savedWorkspaces.showAgent(key, noneNewer)) {
+        if (noneNewer()) dismiss(noneNewer);
         return;
       }
-      shell.tabs.showTab(held.tab.id);
-      shell.workspace.focusPane(held.pane);
-      dismiss();
+      void shell.savedWorkspaces.reopenAgent(key, noneNewer).then((shown) => {
+        // `dismiss` must not close a surface other than the one that asked.
+        if (shown && noneNewer()) shell.finishPick(() => dismiss(noneNewer));
+      });
     },
     [dismiss, shell],
   );
@@ -573,7 +581,8 @@ export function AgentsList({
       <span className="min-w-0 truncate">{snapshot.error}</span>
       <button
         type="button"
-        onClick={() => store.retry()}
+        data-to-agents=""
+        onClick={() => shell.agentActivity.retry()}
         className="h-5 shrink-0 rounded-sm px-1 text-[12px] font-medium text-accent hover:bg-hover hover:text-foreground"
       >
         Retry
@@ -740,14 +749,22 @@ export function AgentsRegion({ store, shell }: { store: AgentsStore; shell: Work
 
   if (chrome.collapsed) {
     return (
-      <section aria-label="Agents" className="flex shrink-0 flex-col bg-surface-1 text-[13px]">
+      <section
+        aria-label="Agents"
+        data-to-agents=""
+        className="flex shrink-0 flex-col bg-surface-1 text-[13px]"
+      >
         {heading}
       </section>
     );
   }
 
   return (
-    <section aria-label="Agents" className="flex min-h-0 flex-1 flex-col bg-surface-1 text-[13px]">
+    <section
+      aria-label="Agents"
+      data-to-agents=""
+      className="flex min-h-0 flex-1 flex-col bg-surface-1 text-[13px]"
+    >
       {heading}
       <div className="min-h-0 flex-1 overflow-y-auto">
         <AgentsList byHost={byHost} store={store} shell={shell} open={open} openRun={openRun} />

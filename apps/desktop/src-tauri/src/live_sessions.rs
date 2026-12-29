@@ -221,6 +221,10 @@ pub(crate) struct AttachedSessionView {
     shell: ShellStateView,
     /// The input epoch the page before had reached.
     input_epoch: u32,
+    /// The saved host it runs on; `null` for this computer.
+    host_id: Option<String>,
+    /// Whether it runs an agent, also once that ended and `agent` is `null`.
+    runs_agent: bool,
     agent: Option<LiveAgentView>,
 }
 
@@ -332,6 +336,8 @@ pub(crate) async fn session_attach(
         end: attached.end.map(Into::into),
         shell: attached.shell.into(),
         input_epoch: u32::try_from(agents.sessions.input_epoch(id)).unwrap_or(u32::MAX),
+        host_id: attached.meta.saved_host().map(|id| id.as_str().to_owned()),
+        runs_agent: attached.meta.agent,
         agent: attached
             .meta
             .agent

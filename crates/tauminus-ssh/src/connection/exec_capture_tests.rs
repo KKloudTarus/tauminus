@@ -932,3 +932,39 @@ async fn captures_both_eof_orders_missing_status_signals_and_only_stdout() {
         "remote command output exceeded limit"
     );
 }
+
+#[tokio::test]
+async fn cancelling_an_interactive_helper_closes_its_late_open_without_dispatch() {
+    let fixture = Arc::new(Fixture {
+        hold_open: true,
+        delayed_slot: Some(DelayedSlot::default()),
+        ..Fixture::default()
+    });
+    let connection = connected_fixture(Arc::clone(&fixture)).await;
+    let slots = Arc::new(Semaphore::new(1));
+    let permit = Arc::clone(&slots).acquire_owned().await.unwrap();
+    let owner = Arc::clone(&connection);
+    let job = tokio::spawn(async move { owner.interactive_exec("ok".into(), permit).await });
+    fixture.opening.notified().await;
+    job.abort();
+    assert!(job.await.unwrap_err().is_cancelled());
+    assert_eq!(slots.available_permits(), 0);
+    fixture.allow_open.notify_one();
+    timeout(Duration::from_secs(2), fixture.closed.notified())
+        .await
+        .unwrap();
+    let _permit = timeout(Duration::from_secs(2), slots.acquire())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fixture
+            .delayed_slot
+            .as_ref()
+            .unwrap()
+            .commands
+            .load(Ordering::Relaxed),
+        0
+    );
+    assert!(connection.is_open());
+}
