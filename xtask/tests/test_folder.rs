@@ -3,6 +3,7 @@
 
 #![cfg(target_os = "linux")]
 
+use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
@@ -28,6 +29,10 @@ fn executable_memory() -> bool {
 )]
 fn restrictive_masks_leave_a_usable_private_folder_and_cleanup_on_both_outcomes() {
     if !executable_memory() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "skipped: /dev/shm is not an executable tmpfs; restrictive-mask cases did not run"
+        );
         return;
     }
     for mask in ["0111", "0777", "0022", "0077"] {
