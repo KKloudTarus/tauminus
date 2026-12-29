@@ -10,6 +10,28 @@ and this project adheres to
 
 ### Added
 
+- A CLI typed into an SSH or WSL terminal, or a macOS one, shows in its row
+  whether it works, waits for you or finished when it sends OSC 7501 status
+  reports, as Claude Code, Codex and OpenCode do. The terminal answers the
+  status query over SSH too. A lost connection keeps the row, marked last
+  known. Any program that prints a valid report there can add a wrong row; it
+  goes at the next prompt with shell integration, or with the pane
+  ([#1184](https://github.com/KKloudTarus/tauminus/issues/1184)).
+- A CLI that sends no status reports, such as Gemini CLI or GitHub Copilot CLI,
+  typed into a local terminal shows from its screen whether it works, waits for
+  you or is idle. The screen rules are Herdr's (Apache-2.0), for 13 agent CLIs,
+  and agents started from the app read them too. Session info names the rule and
+  its version and holds no text of the screen
+  ([#1183](https://github.com/KKloudTarus/tauminus/issues/1183)).
+- A `claude`, `codex` or `opencode` typed into a local terminal shows in its
+  row whether it works, waits for you or finished, with no setup and no hooks.
+  The terminal now answers the OSC 7501 status query Claude Code asks when it
+  starts. A report is applied over a hook's, a question before any work (a
+  folder trust prompt) leaves no result, and **Send text** stays refused while
+  a hook says the agent waits, until a later hook report or a later OSC 7501
+  `working`. When a child agent asks a question, the parent's answer keys
+  disappear. A terminal that goes on without the app keeps its status
+  ([#1181](https://github.com/KKloudTarus/tauminus/issues/1181)).
 - Terminals and agents go on when Tauminus quits, crashes or updates, on macOS
   and Linux ([ADR 0053](docs/adr/0053-session-holders.md)). They come back in
   their tabs with their screen, colours and scrollback, and with what was
@@ -31,6 +53,22 @@ and this project adheres to
 
 ### Changed
 
+- One status for every agent, started from the app or typed into a terminal:
+  **Needs input**, **Failed**, **Done**, **Working**, **Idle** and **Unknown**,
+  each with its own mark and colour. A turn that ended and you have not looked
+  at is **Done**, also without a reported result, and a failed or stopped one
+  is **Failed**. The rail, the Agents heading, the status bar, its popover and
+  the phone layout show one count, "1 needs attention", and typed CLIs raise
+  notifications too. Clicking a notification on a narrow screen opens the
+  terminal while the run is still there. The **Failed** notification setting
+  now covers **Interrupted** too
+  ([#1182](https://github.com/KKloudTarus/tauminus/issues/1182)).
+- On Windows, local terminals run in Microsoft's console host from Windows
+  Terminal 1.25 (`conpty.dll` and `OpenConsole.exe`, MIT), shipped with the
+  app, instead of the one built into Windows, also for terminals that go on
+  without the app, so that an agent shows its status there too. Tauminus no
+  longer loads a `conpty.dll` found in the current folder or on `PATH`
+  ([#1181](https://github.com/KKloudTarus/tauminus/issues/1181)).
 - **New tab** hides missing agent CLIs. Choose **Agent CLI settings…** to see
   the full list or rescan the selected computer or host.
 
@@ -68,6 +106,35 @@ and this project adheres to
 
 ### Fixed
 
+- You can cancel an agent just after answering its question, even while the
+  terminal is still sending your answer
+  ([#1181](https://github.com/KKloudTarus/tauminus/issues/1181)).
+- After a kept terminal reconnects, automatic input waits for the terminal to
+  show the output that came back with the connection
+  ([#1181](https://github.com/KKloudTarus/tauminus/issues/1181)).
+- An agent's question is not answered from its row while a kept terminal is
+  being painted again: the picture may show another question or a shell
+  ([#1181](https://github.com/KKloudTarus/tauminus/issues/1181)).
+- An automatic write, **Send text** or a broadcast decided at a prompt is
+  refused while a kept terminal is being painted again after a reconnect, in
+  the pane it goes to and in the pane it was decided at, until the prompt the
+  picture shows is known
+  ([#1181](https://github.com/KKloudTarus/tauminus/issues/1181)).
+- No vault password is offered or typed while a kept terminal is being painted
+  again: the prompt it was asked for may be gone
+  ([#1181](https://github.com/KKloudTarus/tauminus/issues/1181)).
+- An agent's last status report before it exits decides its notification, a
+  late **Done** waits for fresh status, and a question repeated without its
+  text is told once
+  ([#1182](https://github.com/KKloudTarus/tauminus/issues/1182)).
+- A CLI that quotes a permission question in its answer no longer asks for
+  input on those words alone. A new command in a shell without command marks
+  no longer inherits the previous command's title or progress in its status
+  ([#1183](https://github.com/KKloudTarus/tauminus/issues/1183)).
+- A finished agent keeps its **Done** notification when its CLI then clears its
+  status, and **Mark as read** no longer drops the notification of a question
+  that arrived meanwhile
+  ([#1182](https://github.com/KKloudTarus/tauminus/issues/1182)).
 - An agent with no tab, such as one left in another workspace, opens again from
   its row, the command palette, Needs input or its notification, on the session
   it already runs. Rows and palette entries show its CLI's name instead of

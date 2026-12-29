@@ -56,7 +56,7 @@ async fn plaintext_settings_shape_has_only_reviewed_fields() {
     let reviewed: BTreeSet<_> = "
         agents.claudeArgs agents.codexArgs agents.opencodeArgs
         agents.geminiArgs agents.customArgs agents.customExecutable agents.sleepAfter
-        notify.input notify.completed notify.failed notify.interrupted notify.transfer
+        notify.input notify.completed notify.failed notify.transfer
         notify.connection notify.sound notify.os notify.quiet notify.mute
         appearance.theme appearance.language appearance.zoom appearance.uiFont appearance.uiSize appearance.density
         appearance.motion appearance.avatars workspace.onLaunch workspace.railLabels

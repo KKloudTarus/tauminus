@@ -24,6 +24,7 @@ import {
   ArrowUpRight01Icon,
   BubbleChatIcon,
   Cancel01Icon,
+  CancelCircleIcon,
   CheckmarkCircle02Icon,
   CircleIcon,
   CircleDashedIcon,
@@ -68,7 +69,6 @@ import {
   MinusSignSquareIcon,
   MoreHorizontalIcon,
   MoreVerticalIcon,
-  PauseIcon,
   PencilEdit02Icon,
   PlayIcon,
   PlugIcon,
@@ -172,6 +172,8 @@ export const Trash = adapt(Delete02Icon);
 export const Warning = adapt(Alert02Icon);
 export const WarningCircle = adapt(AlertCircleIcon);
 export const Close = adapt(Cancel01Icon);
+/** An agent's failed turn. */
+export const CloseCircle = adapt(CancelCircleIcon);
 export const BroadcastIcon = adapt(RadioTowerIcon);
 export const Maximize = adapt(ArrowExpandIcon);
 export const Restore = adapt(ArrowShrinkIcon);
@@ -199,7 +201,6 @@ export function StatusRing({ dashed = false, size = 16 }: { dashed?: boolean; si
     </svg>
   );
 }
-export const Interrupted = adapt(PauseIcon);
 export const Working = adapt(Loading03Icon);
 export const Cancelled = adapt(CircleSlashIcon);
 /** A person: the account a host signs in as. */

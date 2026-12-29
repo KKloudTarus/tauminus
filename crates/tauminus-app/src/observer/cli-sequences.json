@@ -1,0 +1,48 @@
+[
+  {
+    "cli": "claude-code",
+    "name": "Claude Code 2.1.355",
+    "steps": [
+      { "at": 1.5, "record": { "state": "blocked", "kind": "permission" }, "row": { "activity": "needsInput", "inputKind": "permission", "result": null, "unseen": false }, "want": "Needs input", "note": "Asks to trust the folder" },
+      { "at": 7.5, "record": { "state": "clear" }, "row": { "activity": "unknown", "inputKind": null, "result": null, "unseen": false }, "want": "Unknown", "note": "Trust answered" },
+      { "at": 9.1, "record": { "state": "idle" }, "row": { "activity": "idle", "inputKind": null, "result": null, "unseen": false }, "want": "Idle", "note": "Ready. No turn has run, so this is not Done" },
+      { "at": 26.3, "record": { "state": "working" }, "row": { "activity": "working", "inputKind": null, "result": null, "unseen": false }, "want": "Working", "note": "Prompt sent" },
+      { "at": 31.4, "record": { "state": "blocked", "kind": "permission" }, "row": { "activity": "needsInput", "inputKind": "permission", "result": null, "unseen": false }, "want": "Needs input", "note": "Asks to run a command" },
+      { "at": 36.3, "record": { "state": "working" }, "row": { "activity": "working", "inputKind": null, "result": null, "unseen": false }, "want": "Working", "note": "Allowed" },
+      { "at": 56.4, "record": { "state": "done" }, "row": { "activity": "idle", "inputKind": null, "result": "completed", "unseen": true }, "want": "Done", "note": "Turn ended" },
+      { "at": 61.0, "record": { "state": "working" }, "row": { "activity": "working", "inputKind": null, "result": "completed", "unseen": true }, "want": "Working", "note": "Next prompt" },
+      { "at": 63.5, "record": { "state": "blocked", "kind": "permission" }, "row": { "activity": "needsInput", "inputKind": "permission", "result": "completed", "unseen": true }, "want": "Needs input", "note": "Asks to write a file" },
+      { "at": 67.7, "record": { "state": "idle" }, "row": { "activity": "idle", "inputKind": null, "result": "unconfirmed", "unseen": true }, "want": "Done", "note": "Refused: the CLI says idle, not done" }
+    ]
+  },
+  {
+    "cli": "codex",
+    "name": "Codex 0.179.0",
+    "steps": [
+      { "at": 3.1, "record": { "state": "blocked", "kind": "permission", "id": "startup/trust" }, "row": { "activity": "needsInput", "inputKind": "permission", "result": null, "unseen": false }, "want": "Needs input", "note": "Trust question, sent as a child" },
+      { "at": 7.1, "record": { "state": "clear", "id": "startup/trust" }, "row": { "activity": "idle", "inputKind": null, "result": null, "unseen": false }, "want": "Idle", "note": "Trust answered" },
+      { "at": 10.3, "record": { "state": "working" }, "row": { "activity": "working", "inputKind": null, "result": null, "unseen": false }, "want": "Working", "note": "Prompt sent" },
+      { "at": 18.6, "record": { "state": "done" }, "row": { "activity": "idle", "inputKind": null, "result": "completed", "unseen": true }, "want": "Done", "note": "Turn ended" },
+      { "at": 22.2, "record": { "state": "idle" }, "row": { "activity": "idle", "inputKind": null, "result": "completed", "unseen": true }, "want": "Done", "note": "Idle after done keeps the result" },
+      { "at": 89.1, "record": { "state": "working" }, "row": { "activity": "working", "inputKind": null, "result": "completed", "unseen": true }, "want": "Working", "note": "Next prompt" },
+      { "at": 97.7, "record": { "state": "blocked", "kind": "permission" }, "row": { "activity": "needsInput", "inputKind": "permission", "result": "completed", "unseen": true }, "want": "Needs input", "note": "Asks to run a command" },
+      { "at": 101.9, "record": { "state": "working" }, "row": { "activity": "working", "inputKind": null, "result": "completed", "unseen": true }, "want": "Working", "note": "Allowed" },
+      { "at": 104.2, "record": { "state": "idle" }, "row": { "activity": "idle", "inputKind": null, "result": "unconfirmed", "unseen": true }, "want": "Done", "note": "Turn ended without a result" }
+    ]
+  },
+  {
+    "cli": "opencode",
+    "name": "OpenCode 2.6.3",
+    "steps": [
+      { "at": 5.2, "record": { "state": "idle" }, "row": { "activity": "idle", "inputKind": null, "result": null, "unseen": false }, "want": "Idle", "note": "Ready" },
+      { "at": 31.7, "record": { "state": "working" }, "row": { "activity": "working", "inputKind": null, "result": null, "unseen": false }, "want": "Working", "note": "Prompt sent, root record" },
+      { "at": 31.8, "record": { "state": "working", "id": "ses_1" }, "row": { "activity": "working", "inputKind": null, "result": null, "unseen": false }, "want": "Working", "note": "The same turn again, as a child" },
+      { "at": 34.1, "record": { "state": "blocked", "kind": "permission" }, "row": { "activity": "needsInput", "inputKind": "permission", "result": null, "unseen": false }, "want": "Needs input", "note": "Asks to run a command" },
+      { "at": 34.1, "record": { "state": "blocked", "kind": "permission", "id": "ses_1" }, "row": { "activity": "needsInput", "inputKind": "permission", "result": null, "unseen": false }, "want": "Needs input", "note": "The child waits too" },
+      { "at": 38.4, "record": { "state": "working" }, "row": { "activity": "needsInput", "inputKind": "permission", "result": null, "unseen": false }, "want": "Needs input", "note": "Allowed; the child still counts as waiting" },
+      { "at": 38.4, "record": { "state": "working", "id": "ses_1" }, "row": { "activity": "working", "inputKind": null, "result": null, "unseen": false }, "want": "Working", "note": "17 ms later the child works again" },
+      { "at": 55.4, "record": { "state": "clear", "id": "ses_1" }, "row": { "activity": "working", "inputKind": null, "result": null, "unseen": false }, "want": "Working", "note": "Child closed. The run must not become Unknown" },
+      { "at": 55.4, "record": { "state": "idle" }, "row": { "activity": "idle", "inputKind": null, "result": "unconfirmed", "unseen": true }, "want": "Done", "note": "Turn ended. OpenCode never says done" }
+    ]
+  }
+]

@@ -71,8 +71,8 @@ pub fn capabilities(cli: AgentCli, family: Option<OsFamily>) -> Capabilities {
         AgentCli::OpenCode | AgentCli::GeminiCli => Capabilities {
             cli,
             launch: Support::Available,
-            status: Source::Process,
-            status_note: Some("no hook, status report or screen rule is known for this agent yet"),
+            status: Source::Screen,
+            status_note: Some("no hook is known for this agent yet, so screen rules report"),
             structured: Support::Unavailable(NOT_MEASURED),
             resume: Support::Unavailable(NOT_MEASURED),
             pre_tool_hook: Support::Unavailable(NOT_MEASURED),

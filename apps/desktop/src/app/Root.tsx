@@ -13,6 +13,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { flushSync } from "react-dom";
 import { EditorPane } from "@/features/editor/EditorPane.tsx";
 import type { EditorStore } from "@/features/editor/editor-store.ts";
 import { projectFileActions } from "@/features/editor/project-file-actions.ts";
@@ -149,14 +150,25 @@ function WorkbenchView({ shell, inspector, editor, stateNotice }: RootProps) {
     shell.serialPicker.getSnapshot,
   );
   const [phoneTab, setPhoneTab] = useState<PhoneTab>("Terminal");
-  const showWorkspace = (mayFocus?: () => boolean) => {
-    shell.tabs.closeTabLauncher(false);
-    setPhoneTab("Terminal");
-    shell.windowLayout.setNavSheet(false);
-    shell.savedWorkspaces.closeStart(false);
-    shell.focusActivePane(mayFocus);
-  };
+  const showWorkspace = useCallback(
+    (mayFocus?: () => boolean) => {
+      shell.tabs.closeTabLauncher(false);
+      setPhoneTab("Terminal");
+      shell.windowLayout.setNavSheet(false);
+      shell.savedWorkspaces.closeStart(false);
+      shell.focusActivePane(mayFocus);
+    },
+    [shell],
+  );
   const phone = useSyncExternalStore(watchPhoneLayout, phoneLayout);
+  useLayoutEffect(() => {
+    if (!phone) return undefined;
+    return shell.agentActivity.onPhoneNotice(() => {
+      // Reattaching the terminal can drop focus back to the body, even after its first focus.
+      flushSync(() => showWorkspace());
+      if (document.activeElement === document.body) shell.finishPick(() => shell.focusShownPane());
+    });
+  }, [phone, shell, showWorkspace]);
   const inspectorRequest = useSyncExternalStore(
     shell.inspectorRequests.subscribe,
     shell.inspectorRequests.getSnapshot,

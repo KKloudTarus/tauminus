@@ -40,7 +40,7 @@ See [layout rules](#layout-rules) for clipping and spacing.
 | `--tm-green`, `--tm-amber`, `--tm-red`, `--tm-sky` | State |
 | `--tm-prod-fill`, `--tm-prod-soft` | Production hosts only |
 | `--tm-red-soft`, `--tm-danger-line`, `--tm-warn-bg`, `--tm-warn-line`, `--tm-close-hover` | Error and warning banners, the close button hover |
-| `--tm-status-attention`, `--tm-status-progress`, `--tm-status-completed`, `--tm-status-idle` | Agents list headings (9.2): the attention color, the accent, aqua, grey |
+| `--tm-status-attention`, `--tm-status-done`, `--tm-status-working`, `--tm-status-idle`, `--tm-status-unknown` | The agent status words (9.2): red, teal, yellow, green, grey |
 | `--tm-mark-*` | One-color vendor marks: the brand hex, or on the dark theme a lighter tint of the same hue where the hex would not read |
 | `--tm-diff-*`, `--tm-git-*`, `--tm-syn-*`, `--tm-fi-*` | Diffs, git status, syntax, file types |
 | `--tm-tooltip-bg`, `--tm-tooltip-fg`, `--tm-scrim`, `--tm-elev-1` to `--tm-elev-3`, `--tm-shadow-lg` | Tooltips, modal backdrop, elevation |

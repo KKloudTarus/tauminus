@@ -11,8 +11,8 @@ const vietnamese: Readonly<Record<string, string>> = {
   "Open start screen": "Mở màn hình bắt đầu",
   "Back to": "Quay lại",
   "Workspace views": "Các màn hình làm việc",
-  "need input": "cần phản hồi",
-  "needs input": "cần phản hồi",
+  "need attention": "cần chú ý",
+  "needs attention": "cần chú ý",
   "Interface language": "Ngôn ngữ giao diện",
   "Settings, navigation and common actions are available in Vietnamese. Other screens use English.":
     "Tiếng Việt có trong phần cài đặt, điều hướng và các thao tác thường dùng. Các màn hình khác dùng tiếng Anh.",

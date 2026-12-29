@@ -892,6 +892,11 @@ pub(crate) enum LifecycleEvent {
     QuitRequested,
     /// The user clicked the native notification for this agent session.
     AgentNoticeOpened { key: AgentKeyView },
+    /// The user clicked the native notification for a run found in a terminal.
+    ObservedNoticeOpened {
+        observation_id: String,
+        generation: u32,
+    },
     /// The main window was hidden into the tray.
     HiddenToTray,
     /// The main window was restored from the tray.
@@ -941,7 +946,7 @@ pub(crate) struct LifecycleState {
     pending_quit: AtomicBool,
     /// The agent of a notice clicked before the main webview registered its
     /// channel, as when the click started the app.
-    pending_agent: Mutex<Option<AgentKeyView>>,
+    pending_agent: Mutex<Option<LifecycleEvent>>,
     events: Mutex<Option<Channel<LifecycleEvent>>>,
 }
 
@@ -1153,15 +1158,17 @@ impl LifecycleState {
     /// Registers the main webview's event channel and flushes any Quit request
     /// and any clicked notice that arrived while the view was still initializing.
     pub(crate) fn set_channel(&self, channel: Channel<LifecycleEvent>) {
+        let mut pending = self.pending_agent();
         *self.events.lock().unwrap_or_else(PoisonError::into_inner) = Some(channel);
         if self.pending_quit.swap(false, Ordering::SeqCst)
             && !self.send(LifecycleEvent::QuitRequested)
         {
             self.pending_quit.store(true, Ordering::SeqCst);
         }
-        let agent = self.pending_agent().take();
-        if let Some(key) = agent {
-            self.open_agent(key);
+        if let Some(event) = pending.as_ref()
+            && self.send(event.clone())
+        {
+            *pending = None;
         }
     }
 
@@ -1171,7 +1178,7 @@ impl LifecycleState {
         *self.events.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    fn pending_agent(&self) -> std::sync::MutexGuard<'_, Option<AgentKeyView>> {
+    fn pending_agent(&self) -> std::sync::MutexGuard<'_, Option<LifecycleEvent>> {
         self.pending_agent
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1180,10 +1187,12 @@ impl LifecycleState {
     /// Asks the main webview to open the agent of a clicked notice. The latest
     /// one waits while the webview's channel is not registered yet.
     pub(crate) fn open_agent(&self, key: AgentKeyView) {
-        // Held over the send, so a channel registered meanwhile finds the key.
+        self.open_notice(LifecycleEvent::AgentNoticeOpened { key });
+    }
+
+    pub(crate) fn open_notice(&self, event: LifecycleEvent) {
         let mut pending = self.pending_agent();
-        let sent = self.send(LifecycleEvent::AgentNoticeOpened { key: key.clone() });
-        *pending = (!sent).then_some(key);
+        *pending = (!self.send(event.clone())).then_some(event);
     }
 
     /// Sends an event to the main webview. Returns `true` when delivered.
@@ -1876,15 +1885,20 @@ mod tests {
             mac_main, &expected,
             "the macOS window differs beyond its frame"
         );
-        // No other platform file brings the frame back.
-        for file in ["tauri.windows.conf.json", "tauri.linux.conf.json"] {
-            assert!(
-                !std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join(file)
-                    .exists(),
-                "{file} overrides the window"
-            );
-        }
+        // No other platform file brings the frame back. The Windows one only
+        // adds bundled files (#1181), so it has no `app` section to merge.
+        let windows_file: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.windows.conf.json")).unwrap();
+        assert!(
+            windows_file.get("app").is_none(),
+            "tauri.windows.conf.json overrides the window"
+        );
+        assert!(
+            !std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tauri.linux.conf.json")
+                .exists(),
+            "tauri.linux.conf.json overrides the window"
+        );
     }
 
     #[test]
@@ -2379,13 +2393,14 @@ plugin=org.kde.plasma.digitalclock
 
     #[test]
     fn agent_notice_restores_its_session_and_discards_pending_close_probes() {
+        use crate::agents::{AgentsState, Quiet, open_agent};
         use crate::notices::agents::activate_session;
-        use tauri::test::{mock_builder, mock_context, noop_assets};
+        use tauminus_domain::agent_launch::AgentCli;
+        use tauminus_domain::{HostId, HostRef};
 
-        let app = mock_builder()
-            .manage(LifecycleState::default())
-            .build(mock_context(noop_assets()))
-            .unwrap();
+        let (app, _scratch) = crate::ipc_tests::app("notice-managed-click");
+        let host = HostRef::Saved(HostId::parse("web").unwrap());
+        let agent = open_agent(&app, &host, AgentCli::ClaudeCode, None, Quiet);
         let window = tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
             .build()
             .unwrap();
@@ -2393,11 +2408,7 @@ plugin=org.kde.plasma.digitalclock
         let (channel, seen) = capture_channel();
         state.set_tray_status(true, false);
         state.set_channel(channel);
-        let key = AgentKeyView {
-            host_id: Some("web".into()),
-            instance: "plain:0123456789abcdef0123456789abcdef".into(),
-            runtime_id: "pty".into(),
-        };
+        let key = AgentKeyView::from(&agent.key);
         let opened = LifecycleEvent::AgentNoticeOpened { key: key.clone() };
         for available in [true, false] {
             let close = state.begin_hide_probe().unwrap();
@@ -2415,18 +2426,35 @@ plugin=org.kde.plasma.digitalclock
             );
         }
 
+        let expect_open = || {
+            hide_to_tray(app.handle(), &window);
+            assert!(state.in_tray());
+            activate_session(app.handle(), key.clone());
+            assert!(!state.in_tray());
+            assert_eq!(
+                std::mem::take(&mut *seen.lock().unwrap()),
+                [
+                    LifecycleEvent::HiddenToTray,
+                    LifecycleEvent::RestoredFromTray,
+                    opened.clone()
+                ]
+            );
+        };
+        expect_open();
+
+        let sessions = &app.state::<AgentsState>().sessions;
+        sessions.stream_lost(agent.session);
+        let detached = sessions.row(&agent.key).unwrap();
+        assert!(detached.attached.is_none());
+        assert!(detached.state.is_stale());
+        expect_open();
+
+        sessions.remove(&agent.key).unwrap();
         hide_to_tray(app.handle(), &window);
-        assert!(state.in_tray());
+        seen.lock().unwrap().clear();
         activate_session(app.handle(), key);
-        assert!(!state.in_tray());
-        assert_eq!(
-            *seen.lock().unwrap(),
-            [
-                LifecycleEvent::HiddenToTray,
-                LifecycleEvent::RestoredFromTray,
-                opened
-            ]
-        );
+        assert!(state.in_tray());
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     #[test]

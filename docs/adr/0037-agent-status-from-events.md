@@ -1,6 +1,6 @@
 # ADR 0037: Agent status from evidence
 
-- Status: accepted, amended 2026-12-04 (`M5-04`: the status hook is a mode of the guard helper, and the journal reader's stream), amended 2026-11-30 (two layers, OSC 7501, screen rules), amended 2026-12-01 (herdr-core carries the OSC 7501 kind; a runtime that keeps its sessions keeps its instance), amended 2026-12-02 (spike `M5-01` results: one journal per host with generations, agent keys, Codex hook trust, OSC 7501 per agent and through tmux, Cancelling as a view state), amended 2026-12-11 (guarded hosts are deferred to #814); amended 2026-12-22 by [ADR 0052](0052-remove-tmux-and-herdr.md) (tmux and Herdr sessions are no longer a source of status or identity); amended 2026-12-24 by [ADR 0053](0053-session-holders.md) (a session kept by a holder is known by the id of that holder); amended 2026-12-27 (the status hook and the journal are withdrawn; see the last amendment)
+- Status: accepted, amended 2026-12-04 (`M5-04`: the status hook is a mode of the guard helper, and the journal reader's stream), amended 2026-11-30 (two layers, OSC 7501, screen rules), amended 2026-12-01 (herdr-core carries the OSC 7501 kind; a runtime that keeps its sessions keeps its instance), amended 2026-12-02 (spike `M5-01` results: one journal per host with generations, agent keys, Codex hook trust, OSC 7501 per agent and through tmux, Cancelling as a view state), amended 2026-12-11 (guarded hosts are deferred to #814); amended 2026-12-22 by [ADR 0052](0052-remove-tmux-and-herdr.md) (tmux and Herdr sessions are no longer a source of status or identity); amended 2026-12-24 by [ADR 0053](0053-session-holders.md) (a session kept by a holder is known by the id of that holder), amended 2026-12-26 by [#1181](https://github.com/KKloudTarus/tauminus/issues/1181) (the app answers the OSC 7501 query, OSC 7501 moves the activity over a hook, a turn starts at Working), amended 2026-12-26 by [#1182](https://github.com/KKloudTarus/tauminus/issues/1182) (every result but Cancelled is unseen), amended 2026-12-26 by [#1183](https://github.com/KKloudTarus/tauminus/issues/1183) (screen rules in herdr's format; Idle from the screen waits 0.3 s; 3 s of silence means Idle for a CLI typed by hand); amended 2026-12-27 (the status hook and the journal are withdrawn; see the last amendment)
 - Date: 2026-11-30
 
 ## Context
@@ -44,15 +44,18 @@ A session always carries two independent values, plus metadata:
   - Interrupted means the agent stopped or died without anyone asking.
   - Cancelled follows only a confirmation; when none comes, the view returns
     to the evidenced activity with the reason (amended 2026-12-02 below).
-- **Unseen:** Completed and Failed stay marked unseen until the user opens the
-  session, counted per device.
+- **Unseen:** every result but Cancelled stays unseen until the user looks at
+  the session, counted per device (amended 2026-12-26 by #1182, which also
+  gives the words and groups of the list in spec 9.2).
 - **Changed at**, **confirmed at**, and **source** track the last change and
   the latest accepted report of the current status. Repeated reports update
   confirmation time, which the Agents list shows.
 
 A pure state machine in `tauminus-domain`, `apply(state, evidence) -> state`,
 changes either layer only when evidence arrives. No timer and no silence moves
-it. Closing a tab is not Completed, a lost connection is not Cancelled or
+it. Amended 2026-12-26 (#1183): it still takes no clock; a silence reaches it
+only as a screen rules' Idle, for a CLI typed by hand (see the last
+amendment). Closing a tab is not Completed, a lost connection is not Cancelled or
 Interrupted, and a live process is not Working. Sending input to an Idle
 session still needs the user, since Idle only says the agent waits for a task.
 
@@ -69,8 +72,10 @@ stale; it does not change it.
    updatable and overridable per host.
 4. Process only: the session shows Unknown.
 
-A live hook source wins over screen rules; when the process exits, the hook
-loses its precedence. A report older than one already applied from the same
+Amended 2026-12-26: for the activity, a live OSC 7501 comes before the hooks
+(see the amendment on OSC 7501 below).
+A live hook source wins over screen rules, except over a prompt the screen
+shows; when the process exits, the hook loses its precedence. A report older than one already applied from the same
 source is ignored. Screen rules may set the activity but never a Completed
 result: a turn they see end is Unconfirmed. OSC 9, OSC 777 and BEL count as
 weak evidence for Needs input only.
@@ -83,7 +88,8 @@ current screen or stronger evidence, show Unknown. Sending input is governed
 separately by [ADR 0038](0038-agents-on-guarded-hosts.md#no-input-without-the-users-say).
 
 **Explain status** in Session info shows the source in use, the rule that
-matched and the evidence.
+matched and the evidence. Amended 2026-12-26 (#1183): the rule and the version
+of its set, never text of the screen.
 
 ### Hooks without editing the user's files
 
@@ -370,6 +376,9 @@ the guard.
 
 ### Precedence without a timer
 
+Amended 2026-12-26: a hook no longer keeps precedence over a live OSC 7501,
+so the denied permission below now reads Idle.
+
 No timer changes status. A hook keeps precedence until evidence ends it: a
 hook event, the end of the process, or the end of the session. A newer report
 from a lower source does not change the status. Explain status shows it as a
@@ -525,6 +534,129 @@ guarded. A host tagged `prod` follows the rules this ADR gives for other
 hosts: the Codex hook trust flag is passed after the user's yes for that host
 and project folder, and the guard hook and guard check of ADR 0038 do not run.
 The status hook and the journal stream are unchanged.
+
+## Amendment: OSC 7501 moves the activity (#1181)
+
+Amended 2026-12-26. On a real session with every hook, taking the activity
+from OSC 7501 was right 98.9 % of the time and the rule above 57.8 %
+([measurements](https://github.com/KKloudTarus/tauminus/blob/assets/agent-status-epic/MEASUREMENTS.md)).
+
+### The terminal answers
+
+Claude Code asks `OSC 7501 ; ? ST` when it starts and reports nothing until a
+terminal answers. A local terminal answers, on every platform, with one
+constant, `OSC 7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth ST`.
+Nothing from the program goes into it. It answers once for a batch of output
+that asks, never while old output is replayed or repainted. A terminal kept by
+a holder is answered by the holder. SSH is #1184; Telnet, Serial and Mosh are
+never answered. On Windows the built-in console host drops an answer, so
+reports of Claude Code need the console host Tauminus ships (#1181), in the
+app's own terminals and in those of a holder.
+
+### Records
+
+A pane keeps the root record of one program and at most 16 children that wait
+for the user. A child counts only while it is `blocked`; when the last one
+leaves, the root's own state shows again, and with no root record yet (Codex at
+its trust question) the program is `idle`. A root `clear` drops the children.
+In a pane the app observes, and in a holder, a report of a program outside the
+catalog is dropped.
+The same root state, kind and question again is no change. Every change is
+applied in order. At most 8 wait to be read; past that the first 8 and the
+latest are kept and the loss is marked as a gap.
+
+### Terminals in a holder
+
+A holder (ADR 0053) reads the raw output, since its screen model keeps only
+1,024 bytes of an OSC. It answers the query in live output, never in output it
+replays, and keeps its own records, which go to a newer holder with the rest
+of the session. A return to the shell's prompt withdraws them. Every screen it
+paints ends with them as OSC 7501 text: a root `clear`, then the waiting
+children and the root. The app takes a painted set in place of its own records
+and applies only a difference, so no result comes twice, a `clear` sent while
+the app was away stays, and nothing in a repaint is answered. A screen the
+holder can no longer paint carries no records, and a picture without the root
+`clear`, as an older holder paints, leaves the app's records as they are.
+
+On Windows a holder makes its terminal with the console host Tauminus ships,
+which lies beside it (ADR 0053). A holder of an earlier build, or one without
+the pinned files, uses the built-in one: an agent that asks before it reports,
+as Claude Code does, shows no OSC 7501 status there.
+
+### Rules
+
+1. While OSC 7501 is live it holds the status. A hook's Idle, Working or Needs
+   input is kept for Explain status and moves nothing. A hook's turn end,
+   cancel and session end still act. This holds on every platform.
+2. A prompt the screen shows wins over OSC 7501 and over a live hook, so a
+   printed report cannot open the send gate.
+3. Send text stays refused while the last hook said Needs input, until a later
+   hook or an OSC 7501 `working` received after it, also one that only repeats
+   what the records show. It also stays refused while OSC 7501 said `blocked`
+   and a hook's turn end or cancel then moved the status, until a later OSC 7501
+   report or a hook report received after the question. The automatic gate still
+   never opens on a report.
+
+   A hook report and an OSC 7501 report come by different paths, so the order
+   they are applied in says nothing. The hook's time is the clock of the host it
+   ran on, taken by the status hook. The OSC 7501 time is the clock of this
+   computer when the app read the report, also for a terminal in a holder. Only
+   a strictly later time answers. For a saved host the two clocks cannot be
+   compared, so there only a later hook report answers a hook's question, and
+   only a later OSC 7501 report answers its own. A `working` shown again, after
+   a repaint or after a child, has no time and answers nothing. The app does not
+   know when a program printed a report: one printed before a question and read
+   after it counts as later.
+4. A turn starts at Working. Idle, `clear` and a session end give Unconfirmed
+   only when a turn ran, so a trust question leaves no result and an exit there
+   is not an interrupted turn. `done` and `error` are always a result, and the
+   same state reported twice is one.
+
+The state still says which transition the last hook gave and which OSC 7501
+gave, apart from the activity (#1185 reads it).
+
+## Amendment: screen rules and silence
+
+Date: 2026-12-26, [#1183](https://github.com/KKloudTarus/tauminus/issues/1183).
+
+### Rules
+
+The screen rules are [herdr](https://github.com/herdrdev/herdr)'s (Apache-2.0),
+in its format, for the 13 products of the catalog it has rules for;
+`crates/tauminus-agents/rules/UPSTREAM.md` names the commit and each change. A
+rule reads a region of the visible screen, the title or the progress report
+(`OSC 9;4`), and gives Working, Needs input or Idle. It never gives Completed
+or Failed. A rule of state `unknown` leaves the last report standing. The
+matching rule of the highest priority wins. A host's override replaces a set;
+an empty one turns the rules off, and the screen then says nothing: Unknown,
+never Idle. Turning them off ends no turn and makes no result. A file past a
+limit (512 characters a pattern, a compile budget for each file) is refused
+and the set in force stays.
+
+### The waits
+
+Both run on a timer, not on new output.
+
+- **Idle** needs the same rule of the same loaded set to match for 0.3 s: a
+  redraw can show an idle screen for a moment. A new version or override
+  starts the wait over. Working and Needs input count at once.
+- **Silence**, for a CLI typed by hand only: 3 s in which no rule matches, on a
+  screen that is whole, while the CLI does not report itself with OSC 7501,
+  mean Idle. Outside a turn that is plain Idle; inside one, the turn ends
+  Unconfirmed. Only a match stops the clock, however much is printed. An agent
+  started from the app never uses it: silence proves nothing for the send gate.
+
+### What is read
+
+A CLI typed by hand is read while its run is confirmed and interactive (ADR
+0051). A one-shot command, such as `claude -p` or `codex exec`, is never a run
+and never read. While OSC 7501 is live the screen of a CLI typed by hand is not
+read: the report decides, and what the rules said before goes with the first
+report. An agent started from the app is always read, so that a prompt on its
+screen keeps the send gate closed (rule 8 of the status machine).
+
+A CLI without a positive Idle rule, such as Gemini or Copilot, shows Idle only
+after the 3 s.
 
 ## Amendment: the status hook and the journal are withdrawn
 

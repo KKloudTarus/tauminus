@@ -170,12 +170,12 @@ describe("Rail Agents button and badge", () => {
     const a = agents.openPlain(startRequest);
     agents.report(a, { activity: "needsInput", inputKind: "permission" });
     await waitFor(() => expect(badge()?.textContent).toBe("1"));
-    expect(agentsButton().element().getAttribute("aria-label")).toBe("Agents, 1 needs input");
+    expect(agentsButton().element().getAttribute("aria-label")).toBe("Agents, 1 needs attention");
 
     const b = agents.openPlain(startRequest);
     agents.report(b, { activity: "needsInput", inputKind: "question" });
     await waitFor(() => expect(badge()?.textContent).toBe("2"));
-    expect(agentsButton().element().getAttribute("aria-label")).toBe("Agents, 2 need input");
+    expect(agentsButton().element().getAttribute("aria-label")).toBe("Agents, 2 need attention");
 
     // Both stop needing input: the badge goes away.
     agents.report(a, { activity: "working" });
@@ -193,7 +193,7 @@ describe("Rail Agents button and badge", () => {
     await expect.element(flyout()).toBeVisible();
     expect(button.element().getAttribute("aria-expanded")).toBe("true");
     // The same group and row the sidebar region shows.
-    await expect.element(flyout().getByRole("region", { name: "In progress (1)" })).toBeVisible();
+    await expect.element(flyout().getByRole("region", { name: "Working (1)" })).toBeVisible();
     expect(focusedLabel()).not.toBe("");
     expect(document.activeElement?.closest(".tm-flyout")).not.toBeNull();
     await userEvent.keyboard("{Escape}");

@@ -461,45 +461,36 @@ fn ignored_sequences_change_nothing() {
     assert_eq!(s.row_text(0), "ab");
 }
 
+fn content(screen: &Screen) -> String {
+    let mut out = "stale".to_owned();
+    screen.content(&mut out);
+    out
+}
+
 #[test]
-fn tail_keeps_the_last_rows_with_text() {
+fn content_is_the_rows_down_to_the_last_with_text() {
     let s = screen(10, 6, b"one\r\n\r\ntwo\r\nthree\r\n\r\n");
-    let mut tail = Tail::default();
-    s.tail(24, &mut tail);
-    assert_eq!(tail.last(24), "one\ntwo\nthree");
-    assert_eq!(tail.rows(), 3);
-    assert_eq!(tail.last(2), "two\nthree");
-    assert_eq!(tail.last(1), "three");
-    s.tail(2, &mut tail);
-    assert_eq!(tail.last(24), "two\nthree");
+    assert_eq!(content(&s), "one\n\ntwo\nthree\n");
+    assert_eq!(content(&Screen::new(size(10, 3))), "");
 }
 
 #[test]
-fn no_rows_of_a_tail_is_empty() {
-    let s = screen(10, 2, b"one\r\ntwo");
-    let mut tail = Tail::default();
-    s.tail(24, &mut tail);
-    assert_eq!(tail.last(0), "");
-    s.tail(0, &mut tail);
-    assert_eq!(tail.last(0), "");
-    assert_eq!(tail.last(24), "");
-}
-
-#[test]
-fn tail_of_a_blank_screen_is_empty() {
-    let s = Screen::new(size(10, 3));
-    let mut tail = Tail::default();
-    s.tail(24, &mut tail);
-    assert_eq!(tail.last(24), "");
-    assert_eq!(tail.rows(), 0);
-}
-
-#[test]
-fn tail_drops_wide_tails_and_trailing_blanks() {
+fn content_drops_wide_tails_and_trailing_blanks() {
     let s = screen(10, 1, "漢 x   ".as_bytes());
-    let mut tail = Tail::default();
-    s.tail(1, &mut tail);
-    assert_eq!(tail.last(1), "漢 x");
+    assert_eq!(content(&s), "漢 x\n");
+}
+
+#[test]
+fn progress_is_the_last_osc_9_4_report() {
+    let mut s = Screen::new(size(10, 1));
+    assert_eq!(s.progress(), "");
+    s.feed(b"\x1b]9;4;3;\x07");
+    assert_eq!(s.progress(), "4;3;");
+    // A notification, a folder report and a title are not progress.
+    s.feed(b"\x1b]9;done\x07\x1b]9;9;C:\\\x07\x1b]2;t\x07");
+    assert_eq!((s.progress(), s.title()), ("4;3;", "t"));
+    s.feed(b"\x1b]9;4;0\x1b\\");
+    assert_eq!(s.progress(), "4;0");
 }
 
 #[test]

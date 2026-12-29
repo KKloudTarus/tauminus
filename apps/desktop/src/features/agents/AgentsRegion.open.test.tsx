@@ -268,7 +268,7 @@ describe("Needs input", () => {
       await expect
         .element(
           page.getByRole("option", {
-            name: state === "pending" ? /Nothing needs input/ : /Input status unavailable/,
+            name: state === "pending" ? /Nothing needs attention/ : /Input status unavailable/,
           }),
         )
         .toBeVisible();
@@ -282,7 +282,7 @@ describe("Needs input", () => {
     agents.report(key, { activity: "needsInput", inputKind: "permission", changedMs: 100 });
     agents.report(other, { activity: "needsInput", inputKind: "question", changedMs: 200 });
     await show(app);
-    const trigger = page.getByRole("button", { name: "2 need input", exact: true });
+    const trigger = page.getByRole("button", { name: "2 need attention", exact: true });
     await trigger.click();
     const dialog = page.getByRole("dialog", { name: "Needs input", exact: true });
     await expect.element(dialog.getByRole("button", { name: /permission/ })).toHaveFocus();
@@ -293,7 +293,7 @@ describe("Needs input", () => {
     await userEvent.keyboard("{Escape}");
     await expect.element(dialog).not.toBeInTheDocument();
     await expect
-      .element(page.getByRole("button", { name: "Nothing needs input", exact: true }))
+      .element(page.getByRole("button", { name: "Nothing needs attention", exact: true }))
       .toHaveFocus();
   });
 
@@ -305,7 +305,7 @@ describe("Needs input", () => {
     app.workspace.renameTab(terminalTab.id, "Build log");
     const terminal = app.workspace.terminal(terminalTab.focused)!;
     await allRunning(app, 1);
-    const trigger = page.getByRole("button", { name: "Nothing needs input", exact: true });
+    const trigger = page.getByRole("button", { name: "Nothing needs attention", exact: true });
     await trigger.click();
     const dialog = page.getByRole("dialog", { name: "Needs input", exact: true });
     await dialog
@@ -372,10 +372,8 @@ describe("Needs input", () => {
     await show(app);
     await expect
       .element(region().getByRole("button", { name: "Agents", exact: true }))
-      .toHaveAccessibleDescription(/3 need input/u);
-    await expect
-      .element(region().getByRole("heading", { name: "Need attention (4)" }))
-      .toBeVisible();
+      .toHaveAccessibleDescription(/4 need attention/u);
+    await expect.element(region().getByRole("heading", { name: "Needs input (4)" })).toBeVisible();
     await expect
       .poll(() =>
         region()
@@ -383,13 +381,14 @@ describe("Needs input", () => {
           .elements(),
       )
       .toHaveLength(3);
-    const trigger = page.getByRole("button", { name: "3 need input", exact: true });
+    const trigger = page.getByRole("button", { name: "4 need attention", exact: true });
     await trigger.click();
     const dialog = page.getByRole("dialog", { name: "Needs input", exact: true });
     const rows = dialog.getByRole("button");
     expect(rows.elements().map((row) => row.textContent?.split(" · ")[0])).toEqual([
       "Which branch?",
       "Codex",
+      "Custom",
       "Claude Code",
     ]);
     expect(rows.elements()[0]).toBe(document.activeElement);
@@ -408,10 +407,12 @@ describe("Needs input", () => {
     await expect.element(dialog).not.toBeInTheDocument();
     expect(document.activeElement).toBe(trigger.element());
     app.windowLayout.setSidebarForm("rail");
-    await expect.element(page.getByRole("button", { name: "Agents, 3 need input" })).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Agents, 4 need attention" }))
+      .toBeVisible();
     app.setPaletteOpen(true);
     await page.getByRole("combobox").fill("Needs input");
-    const command = page.getByRole("option", { name: /Needs input 3 need input/i });
+    const command = page.getByRole("option", { name: /Needs input 4 need attention/i });
     await expect.element(command).toBeVisible();
     await userEvent.keyboard("{Enter}");
     await expect.element(dialog).toBeVisible();
@@ -421,10 +422,10 @@ describe("Needs input", () => {
     await page.viewport(390, 844);
     try {
       const nav = page.getByRole("navigation", { name: "Workspace views" });
-      const badge = nav.getByRole("button", { name: "Agents, 3 need input" });
+      const badge = nav.getByRole("button", { name: "Agents, 4 need attention" });
       await expect.element(badge).toBeVisible();
-      expect(badge.element().querySelector(".tm-phone-count")?.textContent).toBe("3");
-      for (const key of [a, b, c]) agents.report(key, { activity: "working" });
+      expect(badge.element().querySelector(".tm-phone-count")?.textContent).toBe("4");
+      for (const key of [a, b, c, failed]) agents.report(key, { activity: "working" });
       const agentsTab = nav.getByRole("button", { name: "Agents", exact: true });
       await expect.element(agentsTab).toBeVisible();
       expect(agentsTab.element().querySelector(".tm-phone-count")).toBeNull();
@@ -441,7 +442,7 @@ describe("Needs input", () => {
     const session = await files.open(host.id, async () => ({ kind: "cancel" }));
     await files.download(session.id, "/home/ops/app.log", "/home/me", true);
     await show(app);
-    const trigger = page.getByRole("button", { name: "Nothing needs input" });
+    const trigger = page.getByRole("button", { name: "Nothing needs attention" });
     await trigger.click();
     const dialog = page.getByRole("dialog", { name: "Needs input", exact: true });
     const failed = dialog
@@ -516,7 +517,7 @@ describe("Needs input", () => {
     app.tabs.showTab(tab.id);
     await expect.poll(terminal.getActivity).toBe("idle");
     app.tabs.showTab(other.id);
-    agents.report(key, { activity: "idle", result: "interrupted" }, "interrupted");
+    agents.report(key, { activity: "idle", result: "interrupted" }, "failed");
     await expect.poll(terminal.getActivity).toBe("error");
     app.tabs.showTab(tab.id);
     await expect.poll(terminal.getActivity).toBe("idle");
@@ -544,7 +545,7 @@ describe("Needs input", () => {
       app.tree.collapseAll();
       const revealed: string[] = [];
       const off = app.tree.onReveal((id) => revealed.push(id));
-      await page.getByRole("button", { name: "1 needs input", exact: true }).click();
+      await page.getByRole("button", { name: "1 needs attention", exact: true }).click();
       const dialog = page.getByRole("dialog", { name: "Needs input", exact: true });
       const row = dialog.getByRole("button", { name: /Claude Code.*Ops on dev/ });
       await expect.element(row).toBeVisible();
@@ -566,7 +567,7 @@ describe("Needs input", () => {
       // Start covers an already active destination, so selecting the tab again cannot dismiss it.
       expect(app.commands.run("app.startScreen")).toEqual({ status: "ran" });
       await expect.element(page.getByRole("tree")).not.toBeInTheDocument();
-      await page.getByRole("button", { name: "1 needs input", exact: true }).click();
+      await page.getByRole("button", { name: "1 needs attention", exact: true }).click();
       await expect.element(row).toHaveFocus();
       await userEvent.keyboard("{Enter}");
       await expect.element(dialog).not.toBeInTheDocument();
@@ -635,7 +636,7 @@ describe("opening an Agents row", () => {
       release = resolve;
     });
     const noticePane = vi
-      .fn<(key: AgentKeyView | null) => Promise<void>>()
+      .fn<(key: AgentKeyView | null, session?: string) => Promise<void>>()
       .mockResolvedValue(undefined)
       .mockReturnValueOnce(pending);
     Object.assign(agents, { noticePane });
@@ -652,7 +653,11 @@ describe("opening an Agents row", () => {
       await settle();
       expect(noticePane.mock.calls).toEqual([[key]]);
       release();
-      await waitFor(() => expect(noticePane.mock.calls).toEqual([[key], [null]]));
+      // The new tab's pane runs no agent: its session is told instead.
+      const shell = () => app.workspace.terminal(app.workspace.activeTab!.focused)?.sessionId;
+      await waitFor(() => expect(noticePane.mock.calls.at(-1)).toEqual([null, shell()]));
+      expect(noticePane.mock.calls[0]).toEqual([key]);
+      expect(noticePane.mock.calls.slice(1).every(([agent]) => agent === null)).toBe(true);
     } finally {
       release();
       focused.mockRestore();
@@ -867,7 +872,7 @@ describe("opening a plain agent's row", () => {
     await expect.poll(() => app.tabNames.nameOf(agentTab)).toBe("cmd");
     await expectName("claude");
 
-    await page.getByRole("button", { name: "1 needs input", exact: true }).click();
+    await page.getByRole("button", { name: "1 needs attention", exact: true }).click();
     const flyout = page.getByRole("dialog", { name: "Needs input", exact: true });
     await expect.element(flyout.getByText("Claude Code · claude", { exact: true })).toBeVisible();
     app.workspace.terminal(pane)!.terminal.write("\u001b]0;Review parser\u0007");
@@ -955,7 +960,7 @@ describe("opening a plain agent's row", () => {
     await expect
       .element(region().getByRole("button", { name: "Actions for Release" }))
       .toBeInTheDocument();
-    await page.getByRole("button", { name: "1 needs input", exact: true }).click();
+    await page.getByRole("button", { name: "1 needs attention", exact: true }).click();
     const flyout = page.getByRole("dialog", { name: "Needs input", exact: true });
     await flyout.getByRole("button", { name: /Claude Code · Release/u }).click();
     await expect.element(flyout).not.toBeInTheDocument();
@@ -1055,9 +1060,7 @@ describe("the seen watcher", () => {
     agents.report(key, { activity: "needsInput", inputKind: "permission" });
     app.workspace.terminal(pane)!.type("drop\r");
     await waitFor(() =>
-      expect(tabMark(tabId)?.getAttribute("aria-label")).toBe(
-        "Needs input: permission (last known)",
-      ),
+      expect(tabMark(tabId)?.getAttribute("aria-label")).toBe("Unknown. Needs input (last known)"),
     );
     const cancel = await openCancel();
     await expect.element(cancel).toHaveAttribute("aria-disabled", "true");
@@ -1093,6 +1096,24 @@ describe("the seen watcher", () => {
     // It stays active: the result is not sent twice.
     await settle();
     expect(agents.seenCalls).toHaveLength(1);
+  });
+
+  it("shows a watched agent as Idle until a rejected seen restores its result", async () => {
+    const { app, agents, key } = await hostRow();
+    let fail!: (error: Error) => void;
+    const pending = new Promise<void>((_, reject) => {
+      fail = reject;
+    });
+    const seen = vi.spyOn(agents, "seen").mockReturnValueOnce(pending);
+    agents.report(key, { activity: "working" });
+    agents.report(key, { activity: "idle", result: "completed", unseen: true });
+    await waitFor(() => expect(seen).toHaveBeenCalledTimes(1));
+    const group = () => app.agentSessions!.getSnapshot().groups[0]?.id;
+    expect(group()).toBe("idle");
+    fail(new Error("offline"));
+    await waitFor(() => expect(group()).toBe("done"));
+    expect(seen).toHaveBeenCalledTimes(1);
+    seen.mockRestore();
   });
 
   it("marks a second result that arrives during a pending seen, with exactly two calls", async () => {
@@ -1337,12 +1358,12 @@ describe("the row menu", () => {
     await cancel.click();
     await settle();
     expect(agents.cancels).toEqual([key]);
-    await expect.element(region().getByRole("img", { name: "Cancelling…" })).toBeVisible();
+    await expect.element(region().getByRole("img", { name: "Working. Cancelling…" })).toBeVisible();
     await more.click();
     await expect.element(cancel).toHaveAttribute("aria-disabled", "true");
     await userEvent.keyboard("{Escape}");
     agents.report(key, { activity: "idle", result: "cancelled" });
-    await expect.element(region().getByRole("img", { name: "Cancelled" })).toBeVisible();
+    await expect.element(region().getByRole("img", { name: "Idle", exact: true })).toBeVisible();
   });
 
   it("disables Cancel task with a reason when idle and when not connected", async () => {
@@ -1387,7 +1408,7 @@ describe("the row menu", () => {
         confirmed: {
           source: "screen",
           rule: "working",
-          version: 3,
+          version: "3",
           observedMs: 100,
           text: "Été\u200e" + body + "suite",
         },
@@ -2825,7 +2846,7 @@ describe("what a session is called", () => {
     await expect.element(rowButton(/^Agent\./u)).toBeVisible();
     await expect.element(rowButton(/\bpty\b/u)).not.toBeInTheDocument();
 
-    await page.getByRole("button", { name: "1 needs input", exact: true }).click();
+    await page.getByRole("button", { name: "1 needs attention", exact: true }).click();
     const dialog = page.getByRole("dialog", { name: "Needs input", exact: true });
     await expect
       .element(dialog.getByRole("button", { name: /^Codex \u00b7 Codex Needs input/u }))
@@ -4199,7 +4220,7 @@ async function withFlyout() {
   return made;
 }
 
-const trigger = () => page.getByRole("button", { name: "1 needs input", exact: true });
+const trigger = () => page.getByRole("button", { name: "1 needs attention", exact: true });
 const flyout = () => page.getByRole("dialog", { name: "Needs input", exact: true });
 const shownFlyout = () => flyout().query();
 

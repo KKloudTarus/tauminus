@@ -96,6 +96,7 @@ const COMMANDS: &[&str] = &[
     "observed_agents_release",
     "observed_agents_capability",
     "observed_agents_detector",
+    "observed_agent_seen",
     "agent_cancel",
     "agent_answer",
     "agent_gate_input",
