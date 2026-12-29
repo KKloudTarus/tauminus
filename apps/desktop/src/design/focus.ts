@@ -119,7 +119,12 @@ let clock = 0;
 
 /** What the app gave the keyboard to last as the rest of a pick, when, and from what. */
 let handed:
-  | { readonly element: WeakRef<Element>; readonly at: number; readonly from?: WeakRef<Element> }
+  | {
+      readonly element: WeakRef<Element>;
+      readonly at: number;
+      readonly visits: number;
+      readonly from?: WeakRef<Element>;
+    }
   | undefined;
 
 /**
@@ -134,6 +139,7 @@ export function handKeyboard(move: () => void, from?: Element): void {
     handed = {
       element: new WeakRef(after),
       at: (clock += 1),
+      visits,
       ...(from && { from: new WeakRef(from) }),
     };
 }
@@ -184,6 +190,18 @@ export function stillAtPick(): () => boolean {
     if (now === there && visits === visitsThen) return true;
     const fromPick = !handed?.from || handed.from.deref() === there;
     if (handed && handed.at > at && handed.element.deref() === now && fromPick) return true;
+    // A restored shell can receive the app's initial focus and disappear as
+    // the requested agent mounts. That fallback completes the same pick only
+    // if focus visited nowhere else after the automatic handoff.
+    if (
+      handed &&
+      handed.at > at &&
+      fromPick &&
+      visits === handed.visits &&
+      gone(handed.element.deref()) &&
+      focusFellBack()
+    )
+      return true;
     return gone(there) && focusFellBack();
   };
 }

@@ -31,7 +31,7 @@ import {
   TerminalMark,
   Wrench,
 } from "@/design/icons.tsx";
-import { composing } from "@/design/focus.ts";
+import { composing, stillAtPick } from "@/design/focus.ts";
 import { useOpenRow } from "@/features/agents/AgentsRegion.tsx";
 import { displayChord } from "@/features/keymap/keymap.ts";
 
@@ -67,6 +67,11 @@ export function Palette({
           key={paletteScope}
           shell={shell}
           openAgent={open}
+          showTab={(tabId) => {
+            const mayFocus = stillAtPick();
+            shell.tabs.showTabFromPalette(tabId);
+            if (shell.workspace.activeTab?.id === tabId) onShowWorkspace?.(mayFocus);
+          }}
           openTaskWorktrees={setTaskProject}
           scope={paletteScope}
           recent={recent}
@@ -90,6 +95,7 @@ export function Palette({
 function PaletteDialog({
   shell,
   openAgent,
+  showTab,
   openTaskWorktrees,
   scope,
   recent,
@@ -97,6 +103,7 @@ function PaletteDialog({
 }: {
   shell: Workbench;
   openAgent: (row: AgentRowView) => void;
+  showTab: (tabId: string) => void;
   openTaskWorktrees: (project: ProjectView) => void;
   scope: PaletteScope;
   recent: readonly string[];
@@ -148,6 +155,7 @@ function PaletteDialog({
     agentList,
     { selectedProject, open: openTaskWorktrees },
     agentNames,
+    showTab,
   );
   return <PaletteSearch {...{ shell, scoped, recent, noteRecent, commands, projectStatus }} />;
 }

@@ -1464,8 +1464,13 @@ describe("a terminal that shows a session already running", () => {
       </div>
     );
     const view = await render(pane(400));
+    await document.fonts.ready;
     await painted(controller);
     await vi.waitFor(() => expect(sessions.session.resize).toHaveBeenCalled());
+    await toldAgain();
+    const settled = { cols: controller.terminal.cols, rows: controller.terminal.rows };
+    await toldAgain();
+    expect({ cols: controller.terminal.cols, rows: controller.terminal.rows }).toEqual(settled);
     const size = sessions.session.resize.mock.lastCall![0];
     sessions.events.onGrid?.(size);
     await expect.poll(() => controller.terminal.rows).toBe(size.rows);

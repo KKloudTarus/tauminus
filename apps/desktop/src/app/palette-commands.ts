@@ -27,6 +27,7 @@ export function paletteCommands(
   agentList: AgentsSnapshot | undefined = shell.agentSessions?.getSnapshot(),
   worktrees?: { selectedProject: ProjectView | undefined; open: (project: ProjectView) => void },
   agentNames: ReadonlyMap<string, string> = shell.tabNames.getAgentNames(),
+  showTab?: (tabId: string) => void,
 ): Command[] {
   const hostNames = new Map(hosts.map((host) => [host.id, host.label]));
   const projectsById = new Map(projects.map((project) => [project.id, project]));
@@ -45,7 +46,7 @@ export function paletteCommands(
       label,
       target: folder ? `${folder} on ${host}` : host,
       keywords: ["tab", "session", `go to ${label}`, ...(tab.kind === "agent" ? ["agent"] : [])],
-      run: () => shell.tabs.showTabFromPalette(tab.id),
+      run: () => (showTab ? showTab(tab.id) : shell.tabs.showTabFromPalette(tab.id)),
     };
   });
   const savedProjects = projects.map((project): Command => {

@@ -153,7 +153,8 @@ async function homeNotes(): Promise<{ editor: EditorStore }> {
 async function paneless({
   agentIn = "Home",
   notes = false,
-}: { agentIn?: "Home" | "shop"; notes?: boolean } = {}) {
+  startupNotice = false,
+}: { agentIn?: "Home" | "shop"; notes?: boolean; startupNotice?: boolean } = {}) {
   const backend = new Listed();
   const hosts = fakeHosts();
   await hosts.saveHost({ label: "dev", address: "dev.test", tags: [] });
@@ -183,11 +184,35 @@ async function paneless({
   });
   shells.push(app);
   await app.hosts.load();
-  await app.savedWorkspaces.restoreWorkspace(fakeWorkspace());
-  await Promise.all([app.projects.load(), app.tree.load()]);
   const project = agentIn === "shop" ? shop.id : null;
-  const key = fakeAgents.openPlain({ ...codex, projectId: project });
-  backend.live.push(running("session-1", key, project));
+  const addAgent = () => {
+    const key = fakeAgents.openPlain({ ...codex, projectId: project });
+    backend.live.push(running("session-1", key, project));
+    return key;
+  };
+  const earlyKey = startupNotice ? addAgent() : undefined;
+  const savedLayout = fakeWorkspace();
+  if (startupNotice) {
+    await savedLayout.save({
+      tabs: [
+        {
+          id: "restored-shell",
+          title: "Saved shell",
+          hostId: null,
+          projectId: "home",
+          kind: "terminal",
+          tree: { kind: "pane", launch: { kind: "local", folder: null } },
+        },
+      ],
+      activeTab: "restored-shell",
+      selections: [],
+    });
+    savedLayout.relaunch();
+  }
+  if (earlyKey) lifecycle.openAgentNotice(earlyKey);
+  await app.savedWorkspaces.restoreWorkspace(savedLayout);
+  await Promise.all([app.projects.load(), app.tree.load()]);
+  const key = earlyKey ?? addAgent();
   const editor = notes ? (await homeNotes()).editor : undefined;
   await render(
     <div style={{ width: 1400, height: 700 }}>
@@ -238,6 +263,9 @@ async function openedWork(app: Workbench) {
   expect(app.tabs.openPlainAgent(startRequest, "work", "This computer").ok).toBe(true);
   const tabId = app.workspace.activeTab!.id;
   const pane = await plainAgentRunning(app, tabId);
+  await new Promise<void>((done) =>
+    app.workspace.terminal(pane)!.terminal.write("retained-open-agent-output\r\n", done),
+  );
   const spec = app.workspace.terminal(pane)?.spec;
   if (spec?.kind !== "plain-agent" || !spec.key) throw new Error("missing plain agent key");
   app.workspace.newTab(HOME_TERMINAL);
@@ -590,7 +618,9 @@ describe("Home's open file, with shop shown, when a Home agent is picked", () =>
       await waitFor(() => expect(paneView(pane)?.contains(document.activeElement)).toBe(true));
       await settle();
       expect(paneView(pane)?.checkVisibility()).toBe(true);
-      expect(screen(made.app, pane)).toContain(work ? "" : "Allow this command?");
+      expect(screen(made.app, pane)).toContain(
+        work ? "retained-open-agent-output" : "Allow this command?",
+      );
       expect(notesText().query()?.checkVisibility() ?? false).toBe(false);
       await userEvent.keyboard("j");
       await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
@@ -793,6 +823,48 @@ function holdFirstList(): () => void {
 }
 
 describe("another place gone to while a notice waits for the first list of agents", () => {
+  it.each([false, true])(
+    "delivers the first key after a startup notice (list held: %s)",
+    async (held) => {
+      const release = held ? holdFirstList() : () => {};
+      const made = await paneless({ startupNotice: true });
+      release();
+      await waitFor(() => expect(made.backend.attached).toEqual(["session-1"]));
+      await waitFor(() => expect(made.app.workspace.activeTab?.kind).toBe("agent"));
+      await settle();
+      await settle();
+      await userEvent.keyboard("j");
+      await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
+      expect(screen(made.app, made.app.workspace.activeTab!.focused)).toContain(
+        "Allow this command?",
+      );
+    },
+  );
+
+  it("keeps a shell typed in while the startup notification waits", async () => {
+    const release = holdFirstList();
+    const made = await paneless({ startupNotice: true });
+    const tab = made.app.workspace.activeTab!;
+    await waitFor(() => expect(paneView(tab.focused)?.contains(document.activeElement)).toBe(true));
+    await userEvent.keyboard("x");
+    release();
+    await waitFor(() => expect(made.app.getState().notificationTarget).toBeUndefined());
+    await settle();
+    expect(made.app.workspace.activeTab?.id).toBe(tab.id);
+    await userEvent.keyboard("j");
+    await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["x", "j"]));
+    expect(made.backend.written).toEqual([]);
+  });
+
+  it("keeps a field chosen while the startup notification waits", async () => {
+    const release = holdFirstList();
+    const made = await paneless({ startupNotice: true });
+    const went = await goBy("a screen reader to a contenteditable");
+    release();
+    await waitFor(() => expect(made.app.getState().notificationTarget).toBeUndefined());
+    await enterStaysAt(made.backend, went);
+  });
+
   it.each(WAYS)("keeps the next Enter there, gone to by %s", async (way) => {
     const listAgents = holdFirstList();
     const made = await paneless();
@@ -1102,6 +1174,25 @@ async function paletteOnPhone(where: Where) {
 }
 
 describe("an agent picked in the palette from the phone's Agents", () => {
+  it("reveals the phone terminal when its named tab result is chosen", async () => {
+    const made = await askOnPhone("its row", "a pane");
+    const work = made.work!;
+    made.app.workspace.renameTab(work.tabId, "Release review");
+    const terminal = made.app.workspace.terminal(work.pane)!.terminal;
+    await new Promise<void>((done) => terminal.write("retained-release-output\r\n", done));
+    const tabsBefore = made.app.workspace.getSnapshot().tabs.length;
+    made.app.setPaletteOpen(true);
+    await page.getByRole("combobox").fill("Release review");
+    await page.getByRole("option").first().click();
+    await waitFor(() => expect(made.app.agentActivity.phoneTerminalVisible).toBe(true));
+    await waitFor(() => expect(paneView(work.pane)?.contains(document.activeElement)).toBe(true));
+    expect(screen(made.app, work.pane)).toContain("retained-release-output");
+    expect(made.app.workspace.getSnapshot().tabs).toHaveLength(tabsBefore);
+    window.tauminusSentToHost = [];
+    await userEvent.keyboard("j");
+    await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
+  });
+
   it.each(["no pane", "a pane"] as const)(
     "shows it on Terminal with the keyboard right after the lookup, with %s",
     async (where) => {
@@ -1115,7 +1206,9 @@ describe("an agent picked in the palette from the phone's Agents", () => {
       await waitFor(() => expect(paneView(pane)?.contains(document.activeElement)).toBe(true));
       expect(made.app.agentActivity.phoneTerminalVisible).toBe(true);
       expect(paneView(pane)?.checkVisibility()).toBe(true);
-      expect(screen(made.app, pane)).toContain(where === "a pane" ? "" : "Allow this command?");
+      expect(screen(made.app, pane)).toContain(
+        where === "a pane" ? "retained-open-agent-output" : "Allow this command?",
+      );
       await settle();
       await userEvent.keyboard("j");
       await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
