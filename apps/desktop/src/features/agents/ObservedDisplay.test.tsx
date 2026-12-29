@@ -615,6 +615,39 @@ it("lists the working agents of both sources in Running sessions with their mark
   expect(shell.workspace.activeTab?.id).toBe(agentTab.id);
 });
 
+it("keeps both running actions while Codex cancellation waits for confirmation", async () => {
+  const shell = await boot();
+  plain(shell);
+  const managed = shell.workspace.activeTab!;
+  shell.workspace.newTab(HOME_TERMINAL);
+  const typed = shell.workspace.activeTab!;
+  shell.workspace.newTab(HOME_TERMINAL);
+  const [, found] = await sessions(shell, 3);
+  const { key } = fakeAgents.rows()[0]!;
+  fakeAgents.report(key, { activity: "working" });
+  source.put(observed({ sessionId: found!, cliId: "opencode", activity: "working" }));
+  await expect.element(agents().getByRole("heading", { name: "Working (2)" })).toBeVisible();
+  await agents().getByRole("button", { name: /^Actions for/ }).click();
+  await page.getByRole("menuitem", { name: "Cancel task" }).click();
+  await expect.element(agents().getByRole("img", { name: "Working. Cancelling…" })).toBeVisible();
+  await expect.element(agents().getByRole("heading", { name: "Working (2)" })).toBeVisible();
+
+  const running = await runningSessions();
+  await expect.element(running.getByRole("button")).toHaveLength(2);
+  await expect
+    .element(page.getByRole("heading", { name: "Nothing needs attention" }))
+    .toBeVisible();
+  await running.getByRole("button", { name: /OpenCode.*found in terminal/ }).click();
+  expect(shell.workspace.activeTab?.id).toBe(typed.id);
+  const reopened = await runningSessions();
+  await reopened.getByRole("button", { name: /Codex.*Cancelling…/ }).click();
+  expect(shell.workspace.activeTab?.id).toBe(managed.id);
+  fakeAgents.report(key, { activity: "idle", result: "cancelled" });
+  const remaining = await runningSessions();
+  await expect.element(remaining.getByRole("button")).toHaveLength(1);
+  await expect.element(remaining.getByRole("button", { name: /OpenCode/ })).toBeVisible();
+});
+
 it("shows the kind of a found run's request on a touch row", async () => {
   const shell = await boot();
   shell.workspace.newTab(HOME_TERMINAL);

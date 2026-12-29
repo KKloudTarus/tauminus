@@ -130,11 +130,7 @@ function NeedsInputPopover({ shell, opener }: { shell: Workbench; opener: HTMLEl
     shell.workspace.subscribe,
     shell.workspace.getSnapshot,
   );
-  // Working by the one table, from both sources; a cancel has its own word
-  // on its row in Agents. Neither adds to attention.
-  const running = (snapshot?.rows ?? []).filter(
-    (row) => !row.cancelling && displayStatus(row).group === "working",
-  );
+  const running = (snapshot?.rows ?? []).filter((row) => displayStatus(row).group === "working");
   const runningFound = runs.filter((run) => displayStatus(run.row).group === "working");
   const describe = (row: ListedAgent) => {
     const session = agentSessionName(row, plainNames);
