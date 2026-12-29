@@ -805,7 +805,7 @@ fn recheck_choice(dir: &Path, expected: &StateError) -> Result<(), StateError> {
                 && let Err(current) = check_creating_sidecars(dir)
             {
                 return if &current == expected {
-                    Ok(())
+                    Err(current)
                 } else {
                     Err(StateError::Unavailable(
                         "the recovery condition changed; quit and restart Tauminus to review it before choosing Start empty again".into(),
@@ -829,7 +829,14 @@ fn recheck_choice(dir: &Path, expected: &StateError) -> Result<(), StateError> {
             if !files::main_path(dir).exists() {
                 match files::check_pending(dir, &record) {
                     Ok(()) => return Ok(()),
-                    Err(current) if &current == expected => return Ok(()),
+                    Err(current) if &current == expected => {
+                        // Do not offer a phase 2 choice that the same pending
+                        // check would refuse when it is applied.
+                        if record.phase == Phase::Creating {
+                            files::check_choice(dir, &record)?;
+                        }
+                        return Ok(());
+                    }
                     Err(_) => return Err(StateError::Unavailable(
                         "the recovery condition changed; quit and restart Tauminus to review it before choosing Start empty again".into(),
                     )),
@@ -887,8 +894,10 @@ fn advance(dir: &Path, now_secs: u64, mut record: Record) -> Result<(Record, boo
     let mut made = false;
     // Once the fresh database is in place only the notice is left to record.
     // Reading an archive may change it by then, which must not block a start.
-    if record.phase == Phase::Renaming || !files::main_path(dir).exists() {
+    if record.phase == Phase::Renaming {
         files::check_archive_groups(dir, &record)?;
+    } else if !files::main_path(dir).exists() {
+        files::check_pending(dir, &record)?;
     }
     if record.phase == Phase::Renaming {
         record = files::finish_renames(dir, record)?;
@@ -906,7 +915,7 @@ fn advance(dir: &Path, now_secs: u64, mut record: Record) -> Result<(Record, boo
         // The phase 2 record must be durable before a fresh state.db can
         // appear beside the moved files, with its warnings already saved.
         let warnings = files::record_warnings(dir, &record)?;
-        files::merge_saved_warnings(&mut record.warnings, &warnings, true);
+        files::merge_saved_warnings(dir, &mut record.warnings, &warnings, true);
         files::save_record(dir, &mut record)?;
         files::sync_dir(dir)?;
         made = create_fresh(dir)?;

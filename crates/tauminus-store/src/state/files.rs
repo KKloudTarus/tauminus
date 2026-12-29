@@ -397,6 +397,120 @@ pub(super) struct ArchiveMember {
 type ArchiveGroup = [Option<ArchiveMember>; 3];
 type ArchiveGroups = std::collections::BTreeMap<String, ArchiveGroup>;
 
+/// The recorded proof of an expected member that was missing when its
+/// warning was saved. An older group may have no proof for that member.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct MissingProof {
+    pub(super) index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) proof: Option<String>,
+}
+
+/// A warning kept in the journal. Missing warnings carry the expected
+/// member proofs so a restored file can be verified; old text-only entries
+/// read as other warnings that stay until dismissal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SavedWarning {
+    pub(super) text: String,
+    pub(super) missing: Vec<MissingProof>,
+}
+
+impl From<&str> for SavedWarning {
+    fn from(text: &str) -> Self {
+        Self::other(text.to_owned())
+    }
+}
+
+impl SavedWarning {
+    pub(super) fn other(text: String) -> Self {
+        Self {
+            text,
+            missing: Vec::new(),
+        }
+    }
+
+    pub(super) fn missing(text: String, missing: Vec<MissingProof>) -> Self {
+        Self { text, missing }
+    }
+
+    fn still_missing(&mut self, dir: &Path, stamp: &str) -> bool {
+        if self.missing.is_empty() {
+            return true;
+        }
+        let before = self.missing.len();
+        let tail = missing_tail(&self.text).to_owned();
+        self.missing.retain(|proof| {
+            let (Some(identity), Some(proof_text)) = (&proof.identity, &proof.proof) else {
+                return true;
+            };
+            let expected = ArchiveMember {
+                identity: identity.clone(),
+                proof: proof_text.clone(),
+                origin: None,
+                checkpoint: None,
+                incomplete: None,
+            };
+            !archive_member_matches(
+                &target(dir, stamp, SUFFIXES[proof.index]),
+                &expected,
+                proof.index,
+            )
+        });
+        if self.missing.is_empty() {
+            return false;
+        }
+        if self.missing.len() != before
+            && let Some(text) = missing_warning_text(dir, stamp, &self.missing)
+        {
+            self.text = format!("{text}{tail}");
+        }
+        true
+    }
+}
+
+impl serde::Serialize for SavedWarning {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.missing.is_empty() {
+            serializer.serialize_str(&self.text)
+        } else {
+            use serde::ser::SerializeMap as _;
+            let mut map = serializer.serialize_map(Some(2))?;
+            map.serialize_entry("text", &self.text)?;
+            map.serialize_entry("missing", &self.missing)?;
+            map.end()
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for SavedWarning {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        match value {
+            serde_json::Value::String(text) => Ok(Self::other(text)),
+            serde_json::Value::Object(map) => {
+                let text = map
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| serde::de::Error::custom("warning text is missing"))?
+                    .to_owned();
+                let missing: Vec<MissingProof> = serde_json::from_value(
+                    map.get("missing")
+                        .cloned()
+                        .ok_or_else(|| serde::de::Error::custom("warning proof is missing"))?,
+                )
+                .map_err(serde::de::Error::custom)?;
+                if missing.is_empty() {
+                    return Err(serde::de::Error::custom("warning proof is empty"));
+                }
+                Ok(Self::missing(text, missing))
+            }
+            _ => Err(serde::de::Error::custom("unknown warning entry")),
+        }
+    }
+}
+
 /// Where a quarantine stands (ADR 0042). The record file holds it, so a
 /// restart in any phase resumes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -418,7 +532,10 @@ pub(super) struct Record {
     /// All three expected members, including absences, of every pending group.
     pub groups: ArchiveGroups,
     /// Warnings already shown for a group, kept until the notice is dismissed.
-    pub warnings: std::collections::BTreeMap<String, String>,
+    pub warnings: std::collections::BTreeMap<String, SavedWarning>,
+    /// Unlisted WALs that were left uncopied, with the reason. Bound like
+    /// the other journal lists; a retry never copies the same file again.
+    pub unlisted_skipped: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -443,6 +560,7 @@ impl Record {
             "destinations": self.destinations,
             "groups": self.groups,
             "warnings": self.warnings,
+            "unlisted_skipped": self.unlisted_skipped,
         })
         .to_string()
     }
@@ -507,7 +625,7 @@ impl Record {
                 Some(digest.to_owned())
             }
         };
-        let warnings: std::collections::BTreeMap<String, String> = serde_json::from_value(
+        let warnings: std::collections::BTreeMap<String, SavedWarning> = serde_json::from_value(
             value
                 .get("warnings")
                 .cloned()
@@ -517,10 +635,11 @@ impl Record {
         if warnings.len() > MAX_RECORD_PATHS
             || warnings
                 .iter()
-                .any(|(stamp, text)| !valid_stamp(stamp) || text.len() > 4096)
+                .any(|(stamp, warning)| !valid_stamp(stamp) || !valid_saved_warning(warning))
         {
             return None;
         }
+        let unlisted_skipped = decode_unlisted_skipped(value.get("unlisted_skipped"))?;
         Some(Self {
             phase,
             stamp,
@@ -534,6 +653,7 @@ impl Record {
             destinations,
             groups: decode_archive_groups(value.get("groups"))?,
             warnings,
+            unlisted_skipped,
         })
     }
 
@@ -620,16 +740,18 @@ pub(super) fn prepare_notice_archives(
     now_secs: u64,
     mut record: Record,
 ) -> Result<Record, StateError> {
-    let verified = VerifiedGroups::read(dir, &record)?;
+    let mut verified = VerifiedGroups::read(dir, &record)?;
     let groups = verified.groups().clone();
     let previous = verified.record(&record);
+    let mut unlisted_skipped = record.unlisted_skipped.clone();
     let mut plan = ArchivePlan {
         paths: record.paths.clone(),
         reserved: groups.keys().cloned().collect(),
         groups: previous.groups.clone(),
         ..ArchivePlan::default()
     };
-    let mut extra_warnings = std::collections::BTreeMap::new();
+    let mut extra_warnings: std::collections::BTreeMap<String, SavedWarning> =
+        std::collections::BTreeMap::new();
     for (stamp, members) in &groups {
         if !verified.can_rebuild(stamp) {
             continue;
@@ -644,35 +766,48 @@ pub(super) fn prepare_notice_archives(
                 }
                 Ok(None) => {}
                 Err(_) => {
-                    let names: Vec<_> = (0..SUFFIXES.len())
-                        .filter(|index| members[*index].is_some())
-                        .map(|index| short_name(&target(dir, stamp, SUFFIXES[index])))
-                        .collect();
-                    let names = if names.is_empty() {
-                        vec![short_name(&target(dir, stamp, ""))]
-                    } else {
-                        names
-                    };
                     extra_warnings.insert(
                         stamp.clone(),
-                        format!(
-                            "Committed changes may be missing: {} could not be verified. Keep the surviving files together for recovery.",
-                            names.join(" with ")
-                        ),
+                        SavedWarning::other(groups::verification_warning(dir, stamp, members)),
                     );
                 }
             }
         }
     }
-    for (original, path) in verified.unlisted_wals() {
-        let _ = copy_unlisted_wal(dir, path, original, now_secs, &mut plan);
-    }
+    copy_unlisted_wals(
+        dir,
+        now_secs,
+        &mut verified,
+        &mut plan,
+        &mut unlisted_skipped,
+    );
     let current_warnings = verified.warning_map(dir);
     let mut warnings = record.warnings.clone();
     for (stamp, warning) in extra_warnings {
         warnings.entry(stamp).or_insert(warning);
     }
-    merge_saved_warnings(&mut warnings, &current_warnings, false);
+    merge_saved_warnings(dir, &mut warnings, &current_warnings, false);
+    // A legacy pair without a checkpoint proof saves its missing state the
+    // first time it is seen, so a later foreign file cannot turn it into a
+    // silently paired archive.
+    let legacy_missing: std::collections::BTreeMap<String, SavedWarning> = current_warnings
+        .iter()
+        .filter(|(stamp, warning)| {
+            if warning.missing.is_empty() {
+                return false;
+            }
+            if warning.missing.iter().any(|proof| proof.proof.is_none()) {
+                return true;
+            }
+            !main_path(dir).exists()
+                && groups
+                    .get(*stamp)
+                    .and_then(|members| members[0].as_ref())
+                    .is_none_or(|database| database.checkpoint.is_none())
+        })
+        .map(|(stamp, warning)| (stamp.clone(), warning.clone()))
+        .collect();
+    merge_saved_warnings(dir, &mut warnings, &legacy_missing, true);
     for (old, new) in &plan.warning_moves {
         if let Some(text) = warnings.remove(old) {
             warnings.entry(new.clone()).or_insert(text);
@@ -682,12 +817,14 @@ pub(super) fn prepare_notice_archives(
         || record.groups != plan.groups
         || record.paths != plan.paths
         || record.warnings != warnings
+        || record.unlisted_skipped != unlisted_skipped
     {
         record.planned.clone_from(&previous.planned);
         record.wal_digest.clone_from(&previous.wal_digest);
         record.groups = plan.groups;
         record.paths = plan.paths;
         record.warnings = warnings;
+        record.unlisted_skipped = unlisted_skipped;
         groups::trim_record(&mut record)?;
         sync_dir(dir)?;
         publish_record(dir, &record, Some(&mut plan.copies))?;
@@ -882,7 +1019,7 @@ pub(super) fn begin(dir: &Path, now_secs: u64, earlier: Vec<String>) -> Result<R
     let mut groups = ArchiveGroups::new();
     if let Some(previous) = previous.as_ref() {
         let carried = VerifiedGroups::carried(dir, previous)?;
-        merge_saved_warnings(&mut warnings, &carried.warnings, true);
+        merge_saved_warnings(dir, &mut warnings, &carried.warnings, true);
         groups = carried.groups;
     }
     let stamp = free_stamp_avoiding(dir, now_secs, &groups.keys().cloned().collect())?;
@@ -897,6 +1034,10 @@ pub(super) fn begin(dir: &Path, now_secs: u64, earlier: Vec<String>) -> Result<R
         frozen: true,
         destinations: std::collections::BTreeMap::default(),
         warnings,
+        unlisted_skipped: previous
+            .as_ref()
+            .map(|record| record.unlisted_skipped.clone())
+            .unwrap_or_default(),
     };
     groups::trim_record(&mut record)?;
     write_record(dir, &mut record)?;
@@ -932,8 +1073,9 @@ pub(super) fn retarget(
     previous: &Record,
     earlier: Vec<String>,
 ) -> Result<Record, StateError> {
-    let verified = VerifiedGroups::read_for_choice(dir, previous)?;
+    let mut verified = VerifiedGroups::read_for_choice(dir, previous)?;
     let previous = &verified.record(previous);
+    let mut unlisted_skipped = previous.unlisted_skipped.clone();
     // Finish only proven interrupted hard links under the existing durable
     // journal. Copies below must not retain an alias of an original inode.
     let mut unlinked = false;
@@ -966,9 +1108,13 @@ pub(super) fn retarget(
             plan.warning_moves.push((group.clone(), new_stamp));
         }
     }
-    for (original, path) in verified.unlisted_wals() {
-        copy_unlisted_wal(dir, path, original, now_secs, &mut plan)?;
-    }
+    copy_unlisted_wals(
+        dir,
+        now_secs,
+        &mut verified,
+        &mut plan,
+        &mut unlisted_skipped,
+    );
     for suffix in planned.keys() {
         if plan.destinations.contains_key(suffix) {
             continue;
@@ -1009,7 +1155,7 @@ pub(super) fn retarget(
         }
     }
     let current_warnings = verified.warning_map(dir);
-    merge_saved_warnings(&mut warnings, &current_warnings, true);
+    merge_saved_warnings(dir, &mut warnings, &current_warnings, true);
     let mut record = Record {
         phase: Phase::Renaming,
         stamp,
@@ -1020,6 +1166,7 @@ pub(super) fn retarget(
         destinations: plan.destinations,
         groups: plan.groups,
         warnings,
+        unlisted_skipped,
     };
     groups::trim_record(&mut record)?;
     publish_record(dir, &record, Some(&mut plan.copies))?;
@@ -1108,12 +1255,14 @@ fn rebuild_archive_group(
                 });
             }
             let copy = target(dir, &stamp, suffix);
-            copy_no_replace(&source, &copy, &mut local.copies).map_err(|_| {
-                StateError::Unavailable(
-                    "the partially moved workspace could not be copied under an independent name"
-                        .into(),
-                )
-            })?;
+            copy_no_replace(&source, &copy, &mut local.copies, COPY_BUDGETS[index].1)
+                .map_err(|error| {
+                    copy_error(
+                        &source,
+                        error,
+                        "the partially moved workspace could not be copied under an independent name",
+                    )
+                })?;
             let mut copied = observe_archive_member(&copy, index)?;
             copied.checkpoint.clone_from(&before.checkpoint);
             copied.incomplete.clone_from(&before.incomplete);
@@ -1162,12 +1311,25 @@ fn copy_unlisted_wal(
     now_secs: u64,
     plan: &mut ArchivePlan,
 ) -> Result<(), StateError> {
-    let stamp = reserve_archive_group(dir, now_secs, plan)?;
     let before = observe_archive_member(source, 1)?;
+    if let Some(size) = before
+        .proof
+        .strip_prefix("oversize:")
+        .and_then(|size| size.parse::<u64>().ok())
+    {
+        return Err(StateError::TooLarge {
+            file: short_name(source),
+            bytes: size,
+            max: MAX_COPY_WAL_BYTES,
+        });
+    }
+    let stamp = reserve_archive_group(dir, now_secs, plan)?;
     let copy = target(dir, &stamp, "-wal");
-    copy_no_replace(source, &copy, &mut plan.copies).map_err(|_| {
-        StateError::Unavailable(
-            "the separately kept WAL could not be copied under an independent name".into(),
+    copy_no_replace(source, &copy, &mut plan.copies, MAX_COPY_WAL_BYTES).map_err(|error| {
+        copy_error(
+            source,
+            error,
+            "the separately kept WAL could not be copied under an independent name",
         )
     })?;
     let mut copied = observe_archive_member(&copy, 1)?;
@@ -1190,18 +1352,86 @@ fn copy_unlisted_wal(
     Ok(())
 }
 
+fn copy_unlisted_wals(
+    dir: &Path,
+    now_secs: u64,
+    verified: &mut VerifiedGroups,
+    plan: &mut ArchivePlan,
+    unlisted_skipped: &mut std::collections::BTreeMap<String, String>,
+) {
+    let installed = main_path(dir).exists();
+    for (original, path) in verified.unlisted_wals().to_vec() {
+        let name = short_name(&path);
+        if verified.is_unlisted_skipped(&name) {
+            continue;
+        }
+        let outcome = if installed {
+            match observe_archive_member(&path, 1) {
+                Ok(member) if member.proof.starts_with("oversize:") => Err("over the copy limit"),
+                Err(_) => Err("copy failed"),
+                Ok(_) => continue,
+            }
+        } else {
+            copy_unlisted_wal(dir, &path, &original, now_secs, plan).map_err(|error| match error {
+                StateError::TooLarge { .. } => "over the copy limit",
+                _ => "copy failed",
+            })
+        };
+        if let Err(reason) = outcome {
+            unlisted_skipped.insert(name.clone(), reason.to_owned());
+            verified.mark_unlisted_skipped(&name, reason);
+        }
+    }
+}
+
+fn copy_error(source: &Path, error: CopyError, unavailable: &str) -> StateError {
+    match error {
+        CopyError::TooLarge { bytes, max } => StateError::TooLarge {
+            file: short_name(source),
+            bytes,
+            max,
+        },
+        CopyError::Io => StateError::Unavailable(unavailable.into()),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CopyError {
+    TooLarge { bytes: u64, max: u64 },
+    Io,
+}
+
+impl From<std::io::Error> for CopyError {
+    fn from(_error: std::io::Error) -> Self {
+        Self::Io
+    }
+}
+
 /// Make an independent file: opening SQLite on an old DB/WAL pair must not
 /// write through to the replacement archive. A failed copy leaves the old
 /// journal and originals intact; retries reserve another free stamp.
-fn copy_no_replace(from: &Path, to: &Path, copies: &mut staged::Copies) -> std::io::Result<()> {
+fn copy_no_replace(
+    from: &Path,
+    to: &Path,
+    copies: &mut staged::Copies,
+    max: u64,
+) -> Result<(), CopyError> {
+    use std::io::Read as _;
     if !fs::symlink_metadata(from)?.is_file() {
-        return Err(std::io::ErrorKind::InvalidInput.into());
+        return Err(CopyError::Io);
     }
     let mut source = fs::File::open(from)?;
     let mut destination = create_new_private(to)?;
     copies.remember(to)?;
-    std::io::copy(&mut source, &mut destination)?;
-    destination.sync_all()
+    let written = std::io::copy(&mut (&mut source).take(max + 1), &mut destination)?;
+    if written > max {
+        return Err(CopyError::TooLarge {
+            bytes: written,
+            max,
+        });
+    }
+    destination.sync_all()?;
+    Ok(())
 }
 
 /// Phase 1: runs the renames that remain, then records phase 2 with the full
@@ -1286,45 +1516,102 @@ pub(super) fn check_members(dir: &Path, record: &Record) -> Result<(), StateErro
     VerifiedGroups::read(dir, record).map(drop)
 }
 
+/// Check that a fresh choice could still use this record. Open and choice
+/// revalidation both refuse through the same pending check.
+pub(super) fn check_choice(dir: &Path, record: &Record) -> Result<(), StateError> {
+    VerifiedGroups::read_for_choice(dir, record).map(drop)
+}
+
 /// Warnings for the verified groups of `record`, keyed by group stamp.
 pub(super) fn record_warnings(
     dir: &Path,
     record: &Record,
-) -> Result<std::collections::BTreeMap<String, String>, StateError> {
+) -> Result<std::collections::BTreeMap<String, SavedWarning>, StateError> {
     Ok(VerifiedGroups::read(dir, record)?.warning_map(dir))
 }
 
-fn is_missing_warning(text: &str) -> bool {
-    text.contains("is missing at this path")
+pub(super) fn missing_warning_text(
+    dir: &Path,
+    stamp: &str,
+    missing: &[MissingProof],
+) -> Option<String> {
+    let names: Vec<String> = missing
+        .iter()
+        .filter_map(|proof| {
+            SUFFIXES
+                .get(proof.index)
+                .map(|suffix| short_name(&target(dir, stamp, suffix)))
+        })
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Committed changes may be missing: the preserved file {} is missing at this path. Keep the surviving files together for recovery.",
+        names.join(" and ")
+    ))
 }
 
-/// Saved warnings are only added to. A stale missing warning goes when its
-/// file is back, and a rebuild keeps the warning under its new stamp.
+fn missing_tail(text: &str) -> &str {
+    text.find(" These WAL files were kept separately")
+        .map_or("", |index| &text[index..])
+}
+
+/// Saved warnings are only added to. A saved missing warning leaves when
+/// every missing member verifies against its recorded proof, and a rebuild
+/// keeps the warning under its new stamp.
 pub(super) fn merge_saved_warnings(
-    saved: &mut std::collections::BTreeMap<String, String>,
-    current: &std::collections::BTreeMap<String, String>,
+    dir: &Path,
+    saved: &mut std::collections::BTreeMap<String, SavedWarning>,
+    current: &std::collections::BTreeMap<String, SavedWarning>,
     add_new: bool,
 ) {
-    saved.retain(|stamp, text| {
-        !is_missing_warning(text)
-            || current
-                .get(stamp)
-                .is_some_and(|now| is_missing_warning(now))
-    });
+    let stamps: Vec<String> = saved.keys().cloned().collect();
+    for stamp in stamps {
+        let keep = saved
+            .get_mut(&stamp)
+            .is_some_and(|warning| warning.still_missing(dir, &stamp));
+        if !keep {
+            saved.remove(&stamp);
+        }
+    }
     if !add_new {
         return;
     }
-    for (stamp, text) in current {
-        if is_missing_warning(text) {
-            match saved.get_mut(stamp) {
-                Some(existing) if is_missing_warning(existing) => existing.clone_from(text),
-                Some(_) => {}
-                None => {
-                    saved.insert(stamp.clone(), text.clone());
+    for (stamp, warning) in current {
+        match saved.get_mut(stamp) {
+            Some(existing) => {
+                if existing.missing.is_empty() || warning.missing.is_empty() {
+                    continue;
+                }
+                let mut changed = false;
+                for proof in &warning.missing {
+                    if let Some(slot) = existing
+                        .missing
+                        .iter_mut()
+                        .find(|old| old.index == proof.index)
+                    {
+                        if slot.identity.is_none() && proof.identity.is_some() {
+                            slot.identity.clone_from(&proof.identity);
+                            slot.proof.clone_from(&proof.proof);
+                            changed = true;
+                        }
+                    } else {
+                        existing.missing.push(proof.clone());
+                        changed = true;
+                    }
+                }
+                if changed {
+                    existing.missing.sort_by_key(|proof| proof.index);
+                    let tail = missing_tail(&existing.text).to_owned();
+                    if let Some(text) = missing_warning_text(dir, stamp, &existing.missing) {
+                        existing.text = format!("{text}{tail}");
+                    }
                 }
             }
-        } else {
-            saved.entry(stamp.clone()).or_insert_with(|| text.clone());
+            None => {
+                saved.insert(stamp.clone(), warning.clone());
+            }
         }
     }
 }
@@ -1511,6 +1798,7 @@ pub(super) fn recovery_generation(dir: &Path) -> Result<String, StateError> {
     use std::fmt::Write as _;
     let mut digest = Sha256::new();
     for (name, max) in recovery_candidates(dir) {
+        let active = name == DB || name == "state.db-wal" || name == "state.db-shm";
         digest.update(name.as_bytes());
         digest.update([0]);
         let path = dir.join(&name);
@@ -1520,28 +1808,55 @@ pub(super) fn recovery_generation(dir: &Path) -> Result<String, StateError> {
                 digest.update(b"absent");
                 continue;
             }
-            Err(error) => {
+            Err(error) if active => {
                 return Err(StateError::Unavailable(format!(
                     "{name} cannot be observed for recovery: {error}"
                 )));
             }
+            Err(_) => {
+                digest.update(b"unreadable");
+                continue;
+            }
         };
-        let identity = native_identity(&path).map_err(|_| {
-            StateError::Unavailable(format!("{name} cannot be identified for recovery"))
-        })?;
-        digest.update(identity.as_bytes());
+        digest.update([u8::from(metadata.is_file())
+            | u8::from(metadata.file_type().is_symlink()) << 1
+            | u8::from(metadata.is_dir()) << 2]);
         digest.update(metadata.len().to_le_bytes());
-        let modified = metadata.modified().map_err(|_| {
-            StateError::Unavailable(format!("{name} cannot be observed for recovery"))
-        })?;
-        digest.update(format!("{modified:?}").as_bytes());
-        // Oversized sources remain unread, as in diagnosis. Their identity,
-        // length and modification time still bind the displayed choice.
-        if metadata.len() <= max {
-            let contents = content_digest_bounded(&path, max).map_err(|_| {
-                StateError::Unavailable(format!("{name} changed or could not be read for recovery"))
-            })?;
-            digest.update(contents.as_bytes());
+        match metadata.modified() {
+            Ok(modified) => digest.update(format!("{modified:?}").as_bytes()),
+            Err(_) if active => {
+                return Err(StateError::Unavailable(format!(
+                    "{name} cannot be observed for recovery"
+                )));
+            }
+            Err(_) => digest.update(b"unreadable"),
+        }
+        // Only the active database files may stop recovery. A finished
+        // archive that cannot be identified or read is part of the observed
+        // generation as unreadable.
+        match native_identity(&path) {
+            Ok(identity) => {
+                digest.update(identity.as_bytes());
+                // Oversized sources remain unread, as in diagnosis. Their
+                // identity, length and modification time still bind the choice.
+                if metadata.len() <= max {
+                    match content_digest_bounded(&path, max) {
+                        Ok(contents) => digest.update(contents.as_bytes()),
+                        Err(_) if active => {
+                            return Err(StateError::Unavailable(format!(
+                                "{name} changed or could not be read for recovery"
+                            )));
+                        }
+                        Err(_) => digest.update(b"unreadable"),
+                    }
+                }
+            }
+            Err(_) if active => {
+                return Err(StateError::Unavailable(format!(
+                    "{name} cannot be identified for recovery"
+                )));
+            }
+            Err(_) => digest.update(b"unreadable"),
         }
         digest.update([0]);
     }
@@ -1665,6 +1980,42 @@ fn valid_archive_identity(identity: &str, proof: &str, index: usize) -> bool {
                 size.parse::<u64>()
                     .is_ok_and(|size| size > COPY_BUDGETS[index].1)
             }))
+}
+
+fn decode_unlisted_skipped(
+    value: Option<&serde_json::Value>,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    let skipped: std::collections::BTreeMap<String, String> =
+        serde_json::from_value(value.cloned().unwrap_or_else(|| serde_json::json!({}))).ok()?;
+    if skipped.len() > MAX_RECORD_PATHS
+        || skipped.iter().any(|(name, reason)| {
+            name.is_empty()
+                || name.len() > 128
+                || name.contains(['/', '\\', '\0'])
+                || reason.len() > 256
+        })
+    {
+        return None;
+    }
+    Some(skipped)
+}
+
+fn valid_saved_warning(warning: &SavedWarning) -> bool {
+    if warning.text.len() > 4096 || warning.missing.len() > SUFFIXES.len() {
+        return false;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    warning.missing.iter().all(|proof| {
+        proof.index < SUFFIXES.len()
+            && seen.insert(proof.index)
+            && match (&proof.identity, &proof.proof) {
+                (Some(identity), Some(content)) => {
+                    valid_archive_identity(identity, content, proof.index)
+                }
+                (None, None) => true,
+                _ => false,
+            }
+    })
 }
 
 fn available_identities(dir: &Path) -> std::collections::BTreeMap<String, String> {

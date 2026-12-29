@@ -125,7 +125,19 @@ pub(super) mod checkpoint_policy {
                     "{journal:?}/{phase}: {notice:?}"
                 );
                 if phase == 3 {
-                    assert_eq!(fs::read(&path).unwrap(), journal_before);
+                    if matches!(journal, Journal::Main) {
+                        // A legacy missing state is saved the first time it is seen.
+                        let after: serde_json::Value =
+                            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                        assert!(
+                            after["warnings"]
+                                .as_object()
+                                .is_some_and(|warnings| !warnings.is_empty()),
+                            "{journal:?}/{phase}: missing state was not saved: {after}"
+                        );
+                    } else {
+                        assert_eq!(fs::read(&path).unwrap(), journal_before);
+                    }
                 }
                 futures_block(opened.store.dismiss_notice(notice.generation)).unwrap();
                 drop(opened.store);
@@ -149,6 +161,38 @@ pub(super) mod checkpoint_policy {
                 }
                 fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
                 let before = unchanged_files(&dir);
+                if phase == 3 {
+                    // A finished archive in phase 3 gives a warning, never an error.
+                    let opened = SqliteStateStore::open_at(&dir.0, NOW + 10)
+                        .unwrap_or_else(|error| panic!("{journal:?}/{phase}: {error:?}"));
+                    let notice = opened.notice.expect("undismissed recovery notice");
+                    assert!(
+                        notice.warnings.iter().any(|warning| {
+                            warning.contains(&format!("state.db.broken-{STAMP}-wal"))
+                        }),
+                        "{journal:?}/{phase}: {notice:?}"
+                    );
+                    futures_block(opened.store.put_setting("theme".into(), "light".into()))
+                        .unwrap();
+                    for (name, bytes) in &before {
+                        if name.starts_with("state.db.broken-") {
+                            assert_eq!(
+                                fs::read(dir.0.join(name)).unwrap(),
+                                *bytes,
+                                "{journal:?}/{phase}: {name}"
+                            );
+                        }
+                    }
+                    futures_block(opened.store.dismiss_notice(notice.generation)).unwrap();
+                    drop(opened.store);
+                    assert!(
+                        SqliteStateStore::open_at(&dir.0, NOW + 20)
+                            .unwrap()
+                            .notice
+                            .is_none()
+                    );
+                    continue;
+                }
                 let refusal = open_err(&dir);
                 assert!(
                     SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &refusal).is_err(),

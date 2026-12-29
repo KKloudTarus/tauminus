@@ -8,9 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use super::{
-    ArchiveGroup, ArchiveGroups, ArchiveMember, DB, Phase, Record, SUFFIXES, StateError,
-    archive_proof, destination, lexists, main_path, matches_wal_digest, native_identity, recorded,
-    same_file, short_name, suffix_index, target, valid_stamp,
+    ArchiveGroup, ArchiveGroups, ArchiveMember, DB, MissingProof, Phase, Record, SUFFIXES,
+    SavedWarning, StateError, archive_proof, destination, lexists, main_path, matches_wal_digest,
+    missing_warning_text, native_identity, recorded, same_file, short_name, suffix_index, target,
+    valid_stamp,
 };
 
 #[derive(Debug)]
@@ -28,14 +29,13 @@ pub(super) struct VerifiedGroups {
     /// Finished archives that could not be verified, with their warning.
     failed: BTreeMap<String, String>,
     /// Groups that decide the recovery now; all others give warnings.
-    strict_all: bool,
     strict_stamps: BTreeSet<String>,
-    /// WAL files of the whole record that were kept apart from any database.
-    separate: Vec<String>,
     /// Archived WALs the journal did not name beside a listed database.
     unlisted_wals: Vec<(String, PathBuf)>,
     /// WAL members absorbed into a checkpointed database.
     retired: BTreeMap<String, BTreeSet<usize>>,
+    /// Unlisted WALs that were left uncopied, with the reason.
+    unlisted_skipped: BTreeMap<String, String>,
 }
 
 impl VerifiedGroups {
@@ -54,7 +54,6 @@ impl VerifiedGroups {
         lenient: bool,
     ) -> Result<Self, StateError> {
         check_legacy_pair(dir, record)?;
-        let strict_all = false;
         let strict_stamps: BTreeSet<String> = if !lenient
             && (record.phase == Phase::Renaming
                 || (record.phase == Phase::Creating && !main_path(dir).exists()))
@@ -66,20 +65,20 @@ impl VerifiedGroups {
             BTreeSet::new()
         };
         let (mut members, mut failed, listed_missing) =
-            recorded_groups(dir, record, strict_all, &strict_stamps)?;
+            recorded_groups(dir, record, &strict_stamps)?;
         if record.phase == Phase::Renaming && record.groups.is_empty() {
             let mut frozen = members.clone();
             match freeze_legacy_locations(dir, record, &mut frozen) {
                 Ok(()) => members = frozen,
                 Err(error) => {
-                    if strict_all || strict_stamps.contains(&record.stamp) {
+                    if strict_stamps.contains(&record.stamp) {
                         return Err(error);
                     }
                     let group = frozen
                         .get(&record.stamp)
                         .cloned()
                         .unwrap_or([None, None, None]);
-                    let warning = failed_warning(dir, &record.stamp, &group, &error);
+                    let warning = verification_warning(dir, &record.stamp, &group);
                     failed.entry(record.stamp.clone()).or_insert(warning);
                     members = frozen;
                 }
@@ -91,11 +90,10 @@ impl VerifiedGroups {
             unverified: BTreeSet::new(),
             missing: BTreeMap::new(),
             failed,
-            strict_all,
             strict_stamps,
-            separate: Vec::new(),
             unlisted_wals: Vec::new(),
             retired: BTreeMap::new(),
+            unlisted_skipped: record.unlisted_skipped.clone(),
         };
         verified.mark_unlisted_wals(dir, record)?;
         verified.normalize_members(dir, record, chosen)?;
@@ -104,29 +102,13 @@ impl VerifiedGroups {
         }
         verified.release_unavailable_indexes(dir, record)?;
         verified.verify_sources(dir, record)?;
-        verified.apply_listed_missing(dir, record, listed_missing)?;
+        verified.apply_listed_missing(dir, record, listed_missing);
         verified.freeze_checkpoints(dir, record)?;
-        verified.finish_separate(dir);
         Ok(verified)
     }
 
-    fn finish_separate(&mut self, dir: &Path) {
-        self.separate = self
-            .members
-            .iter()
-            .filter(|(_, group)| group[0].is_none() && group[1].is_some())
-            .map(|(stamp, _)| short_name(&target(dir, stamp, "-wal")))
-            .collect();
-        for (_, path) in &self.unlisted_wals {
-            let name = short_name(path);
-            if !self.separate.contains(&name) {
-                self.separate.push(name);
-            }
-        }
-    }
-
     fn mark_unlisted_wals(&mut self, dir: &Path, record: &Record) -> Result<(), StateError> {
-        if record.phase == Phase::Renaming && record.groups.is_empty() {
+        if matches!(record.phase, Phase::Renaming | Phase::Creating) && record.groups.is_empty() {
             let stamps: Vec<String> = self.members.keys().cloned().collect();
             for stamp in &stamps {
                 let db_listed = recorded(record, &target(dir, stamp, ""));
@@ -233,7 +215,7 @@ impl VerifiedGroups {
                     if self.is_strict(stamp) {
                         return Err(error);
                     }
-                    let warning = failed_warning(dir, stamp, &group, &error);
+                    let warning = verification_warning(dir, stamp, &group);
                     self.failed.insert(stamp.clone(), warning);
                     self.members.insert(stamp.clone(), group);
                 }
@@ -263,7 +245,7 @@ impl VerifiedGroups {
                 if self.is_strict(stamp) {
                     return Err(error);
                 }
-                let warning = failed_warning(dir, stamp, &group, &error);
+                let warning = verification_warning(dir, stamp, &group);
                 self.failed.insert(stamp.clone(), warning);
             }
         }
@@ -275,7 +257,7 @@ impl VerifiedGroups {
         dir: &Path,
         record: &Record,
         listed_missing: BTreeMap<String, Vec<String>>,
-    ) -> Result<(), StateError> {
+    ) {
         for (stamp, names) in listed_missing {
             let group = self.members.get(&stamp).cloned();
             for name in names {
@@ -312,28 +294,25 @@ impl VerifiedGroups {
                 if recoverable {
                     continue;
                 }
-                if index == 1
-                    && record.phase == Phase::NoticePending
-                    && !main_path(dir).exists()
-                    && !lexists(&target(dir, &stamp, "-shm"))
-                {
-                    return Err(conflict(
-                        dir,
-                        record,
-                        "the legacy journal names a missing WAL without a checkpoint proof",
-                    ));
-                }
                 let entry = self.missing.entry(stamp.clone()).or_default();
                 if !entry.iter().any(|existing| existing == &name) {
                     entry.push(name);
                 }
             }
         }
-        Ok(())
     }
 
     fn is_strict(&self, stamp: &str) -> bool {
-        self.strict_all || self.strict_stamps.contains(stamp)
+        self.strict_stamps.contains(stamp)
+    }
+
+    pub(super) fn is_unlisted_skipped(&self, name: &str) -> bool {
+        self.unlisted_skipped.contains_key(name)
+    }
+
+    pub(super) fn mark_unlisted_skipped(&mut self, name: &str, reason: &str) {
+        self.unlisted_skipped
+            .insert(name.to_owned(), reason.to_owned());
     }
 
     pub(super) fn groups(&self) -> &ArchiveGroups {
@@ -377,33 +356,43 @@ impl VerifiedGroups {
             if self.can_rebuild(stamp) && is_complete(dir, stamp, group) {
                 carried.groups.insert(stamp.clone(), group.clone());
             } else {
-                carried
-                    .warnings
-                    .entry(stamp.clone())
-                    .or_insert_with(|| unverified_warning(dir, stamp, group));
+                carried.warnings.entry(stamp.clone()).or_insert_with(|| {
+                    SavedWarning::other(verification_warning(dir, stamp, group))
+                });
             }
         }
         carried
     }
 
-    pub(super) fn warning_map(&self, dir: &Path) -> BTreeMap<String, String> {
-        let separate = if self.separate.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " These WAL files were kept separately and were not paired with this database: {}.",
-                self.separate.join(", ")
-            )
-        };
+    pub(super) fn warning_map(&self, dir: &Path) -> BTreeMap<String, SavedWarning> {
         self.members
             .iter()
             .filter_map(|(stamp, group)| {
-                let warning = if let Some(names) = self.missing.get(stamp) {
-                    format!(
-                        "Committed changes may be missing: the preserved file {} is missing at this path. Keep the surviving files together for recovery.",
-                        names.join(" and ")
-                    )
-                } else if let Some(warning) = self.failed.get(stamp) {
+                if let Some(names) = self.missing.get(stamp) {
+                    let mut missing = Vec::new();
+                    for name in names {
+                        let Some(index) = SUFFIXES
+                            .iter()
+                            .position(|suffix| short_name(&target(dir, stamp, suffix)) == *name)
+                        else {
+                            continue;
+                        };
+                        let (identity, proof) = match group[index].as_ref() {
+                            Some(member) => (Some(member.identity.clone()), Some(member.proof.clone())),
+                            None => (None, None),
+                        };
+                        missing.push(MissingProof {
+                            index,
+                            identity,
+                            proof,
+                        });
+                    }
+                    let base = missing_warning_text(dir, stamp, &missing)?;
+                    let warning = self.with_separate(dir, stamp, base);
+                    let warning = self.with_skipped(stamp, group, warning);
+                    return Some((stamp.clone(), SavedWarning::missing(warning, missing)));
+                }
+                let warning = if let Some(warning) = self.failed.get(stamp) {
                     warning.clone()
                 } else {
                     let missing = if self.unverified.contains(stamp) {
@@ -416,14 +405,110 @@ impl VerifiedGroups {
                         short_name(&target(dir, stamp, ""))
                     )
                 };
-                let warning = if separate.is_empty() || warning.contains("kept separately") {
-                    warning
-                } else {
-                    format!("{warning}{separate}")
-                };
-                Some((stamp.clone(), warning))
+                let warning = self.with_separate(dir, stamp, warning);
+                let warning = self.with_skipped(stamp, group, warning);
+                Some((stamp.clone(), SavedWarning::other(warning)))
             })
             .collect()
+    }
+
+    /// The WAL files kept apart from this archive, not those of another one.
+    fn with_separate(&self, dir: &Path, stamp: &str, warning: String) -> String {
+        if warning.contains("These WAL files were kept separately") {
+            return warning;
+        }
+        let incomplete = self
+            .members
+            .get(stamp)
+            .and_then(|group| group[0].as_ref())
+            .and_then(|database| database.incomplete.as_ref());
+        if incomplete.is_none() {
+            return warning;
+        }
+        let partial: Vec<&String> = self
+            .members
+            .iter()
+            .filter(|(_, group)| {
+                group[0]
+                    .as_ref()
+                    .is_some_and(|database| database.incomplete.is_some())
+            })
+            .map(|(stamp, _)| stamp)
+            .collect();
+        let mut names = BTreeSet::new();
+        for (wal_stamp, group) in &self.members {
+            if group[0].is_some() || group[1].is_none() {
+                continue;
+            }
+            let origin = group[1].as_ref().and_then(|member| member.origin.as_ref());
+            let concerns = match origin {
+                Some(origin) => {
+                    let origin_wal = short_name(&target(dir, &origin.stamp, "-wal"));
+                    origin.stamp == stamp || incomplete.is_some_and(|name| *name == origin_wal)
+                }
+                None => partial
+                    .iter()
+                    .filter(|candidate| candidate.as_str() <= wal_stamp.as_str())
+                    .max()
+                    .is_some_and(|candidate| candidate.as_str() == stamp),
+            };
+            if concerns {
+                names.insert(short_name(&target(dir, wal_stamp, "-wal")));
+            }
+        }
+        for (listed, path) in &self.unlisted_wals {
+            let name = short_name(path);
+            let concerns =
+                listed == stamp || incomplete.is_some_and(|incomplete| *incomplete == name);
+            if concerns {
+                names.insert(name);
+            }
+        }
+        if names.is_empty() {
+            return warning;
+        }
+        format!(
+            "{warning} These WAL files were kept separately and were not paired with this database: {}.",
+            names.into_iter().collect::<Vec<_>>().join(", ")
+        )
+    }
+
+    /// Say when an unlisted WAL was not copied, naming the file.
+    fn with_skipped(&self, stamp: &str, group: &ArchiveGroup, warning: String) -> String {
+        if warning.contains("could not be copied") {
+            return warning;
+        }
+        let mut names = BTreeSet::new();
+        for (listed, path) in &self.unlisted_wals {
+            if listed == stamp {
+                let name = short_name(path);
+                if self.unlisted_skipped.contains_key(&name) {
+                    names.insert(name);
+                }
+            }
+        }
+        if let Some(name) = group[0]
+            .as_ref()
+            .and_then(|database| database.incomplete.as_ref())
+            && self.unlisted_skipped.contains_key(name)
+        {
+            names.insert(name.clone());
+        }
+        let parts: Vec<String> = names
+            .into_iter()
+            .filter_map(|name| {
+                self.unlisted_skipped.get(&name).map(|reason| {
+                    format!(
+                        "The WAL {name} was left at its path and could not be copied ({reason})."
+                    )
+                })
+            })
+            .collect();
+        if parts.is_empty() {
+            warning
+        } else {
+            format!("{warning} {}", parts.join(" "))
+        }
     }
 
     /// What the notice warns of, and the expected names that are missing.
@@ -432,12 +517,14 @@ impl VerifiedGroups {
         dir: &Path,
         record: &Record,
     ) -> (Vec<String>, BTreeSet<String>, Vec<String>) {
-        let mut warnings: Vec<String> = record.warnings.values().cloned().collect();
+        let mut saved = record.warnings.clone();
+        super::merge_saved_warnings(dir, &mut saved, &BTreeMap::new(), false);
+        let mut warnings: Vec<String> = saved.into_values().map(|warning| warning.text).collect();
         match Self::carried(dir, record) {
             Ok(current) => {
                 for warning in current.warnings.into_values() {
-                    if !warnings.contains(&warning) {
-                        warnings.push(warning);
+                    if !warnings.contains(&warning.text) {
+                        warnings.push(warning.text);
                     }
                 }
                 (
@@ -465,7 +552,7 @@ impl VerifiedGroups {
         if self.is_strict(stamp) {
             return Err(error);
         }
-        let warning = failed_warning(dir, stamp, group, &error);
+        let warning = verification_warning(dir, stamp, group);
         self.failed.entry(stamp.to_owned()).or_insert(warning);
         Ok(())
     }
@@ -496,12 +583,16 @@ impl VerifiedGroups {
             })();
             match image {
                 Ok(Some(proof)) => {
+                    let unprovable = proof.is_empty();
                     if let Some(database) = self
                         .members
                         .get_mut(&stamp)
                         .and_then(|group| group[0].as_mut())
                     {
                         database.checkpoint = Some(proof);
+                    }
+                    if unprovable && !self.is_strict(&stamp) {
+                        self.unverified.insert(stamp);
                     }
                 }
                 Ok(None) => {}
@@ -737,38 +828,25 @@ impl VerifiedGroups {
 #[derive(Default)]
 pub(super) struct Carried {
     pub groups: ArchiveGroups,
-    pub warnings: BTreeMap<String, String>,
+    pub warnings: BTreeMap<String, SavedWarning>,
     /// Expected names that are no longer at their path.
     pub missing: BTreeSet<String>,
     /// Verified archive members that the journal did not list.
     pub files: BTreeSet<String>,
 }
 
-fn unverified_warning(dir: &Path, stamp: &str, group: &ArchiveGroup) -> String {
+pub(super) fn verification_warning(dir: &Path, stamp: &str, group: &ArchiveGroup) -> String {
     // The index holds no committed data.
-    let names: Vec<_> = (0..2)
+    let mut names: Vec<_> = (0..2)
         .filter(|index| group[*index].is_some())
         .map(|index| short_name(&target(dir, stamp, SUFFIXES[index])))
         .collect();
-    format!(
-        "Committed changes may be missing: {} could not be verified. Keep the surviving files together for recovery.",
-        names.join(" with ")
-    )
-}
-
-fn failed_warning(dir: &Path, stamp: &str, group: &ArchiveGroup, _error: &StateError) -> String {
-    let names: Vec<_> = (0..2)
-        .filter(|index| group[*index].is_some())
-        .map(|index| short_name(&target(dir, stamp, SUFFIXES[index])))
-        .collect();
-    let names = if names.is_empty() {
-        vec![
+    if names.is_empty() {
+        names = vec![
             short_name(&target(dir, stamp, "")),
             short_name(&target(dir, stamp, "-wal")),
-        ]
-    } else {
-        names
-    };
+        ];
+    }
     format!(
         "Committed changes may be missing: {} could not be verified. Keep the surviving files together for recovery.",
         names.join(" with ")
@@ -813,7 +891,6 @@ type RecordedGroups = (
 fn recorded_groups(
     dir: &Path,
     record: &Record,
-    strict_all: bool,
     strict_stamps: &BTreeSet<String>,
 ) -> Result<RecordedGroups, StateError> {
     let mut groups = record.groups.clone();
@@ -854,11 +931,11 @@ fn recorded_groups(
                     group[index] = Some(member);
                 }
                 Err(error) => {
-                    if strict_all || strict_stamps.contains(stamp) {
+                    if strict_stamps.contains(stamp) {
                         return Err(error);
                     }
                     let g = [None, None, None];
-                    let warning = failed_warning(dir, stamp, &g, &error);
+                    let warning = verification_warning(dir, stamp, &g);
                     failed.entry(stamp.to_owned()).or_insert(warning);
                     groups.entry(stamp.to_owned()).or_insert([None, None, None]);
                 }
@@ -1427,6 +1504,7 @@ pub(super) fn trim_record(record: &mut Record) -> Result<(), StateError> {
             return Err(StateError::Unavailable("the unfinished recovery exceeds the bounded notice; all files and its journal were kept".into()));
         }
     }
+    trim_skipped(&mut record.unlisted_skipped);
     // A warning goes with the last file it is about, which bounds them too.
     let Record {
         warnings,
@@ -1440,7 +1518,8 @@ pub(super) fn trim_record(record: &mut Record) -> Result<(), StateError> {
     while warnings.len() > super::MAX_RECORD_PATHS {
         warnings.pop_first();
     }
-    for text in warnings.values_mut() {
+    for warning in warnings.values_mut() {
+        let text = &mut warning.text;
         let mut end = text.len().min(4096);
         while !text.is_char_boundary(end) {
             end -= 1;
@@ -1448,6 +1527,12 @@ pub(super) fn trim_record(record: &mut Record) -> Result<(), StateError> {
         text.truncate(end);
     }
     Ok(())
+}
+
+fn trim_skipped(skipped: &mut BTreeMap<String, String>) {
+    while skipped.len() > super::MAX_RECORD_PATHS {
+        skipped.pop_first();
+    }
 }
 
 fn group_path(path: &str, stamp: &str) -> bool {

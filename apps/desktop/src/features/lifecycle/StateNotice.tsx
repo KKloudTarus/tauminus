@@ -42,7 +42,7 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
   // keyboard focus on the new action instead of the button that was removed.
   useLayoutEffect(() => {
     if (screen) (hasWarnings ? contentRef.current : primary.current)?.focus();
-  }, [screen, hasWarnings]);
+  }, [screen, hasWarnings, generation]);
 
   useLayoutEffect(() => {
     if (error !== undefined) alertRef.current?.scrollIntoView({ block: "nearest" });

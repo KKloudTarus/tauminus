@@ -195,17 +195,21 @@ rewrite, so an older device never erases a value that a newer one saved.
   Older groups without checkpoint-image proof are treated separately. If
   the WAL is missing and its committed contents cannot be established, the
   surviving files and the journal stay listed with a dismissible warning
-  that names the database and missing WAL. A finished archive never decides
-  whether the active workspace can be opened or recovered: every archive
-  other than the group being moved now (phase 1) or whose fresh database is
-  not installed yet yields a group or a saved warning, never an error. An
-  ordinary SQLite read and close therefore does not disable saving or
-  recovery. Strict checks apply only to that active group. A listed path
+  that names the database and missing WAL. Except for the group being moved
+  now (phase 1) or whose fresh database is not installed yet, a finished
+  archive yields a group or a saved warning, never an error; strict checks
+  apply only to that active group. A change to that active group while its
+  fresh database is not installed is refused, and no Start empty choice is
+  offered that the same check would refuse. An unreadable or non-file
+  finished archive is recorded in the recovery observation as unreadable
+  instead of stopping recovery; only the active database files may stop it.
+  A changed observation makes an earlier choice stale. An ordinary SQLite
+  read and close therefore does not disable saving or recovery. A listed path
   that does not exist is an expected member that is missing for every
   journal format and phase; it stays listed with a warning until it is
-  restored or the notice is dismissed. A finished archive that cannot be
-  verified gives a saved warning, and only the database/WAL pair decides
-  membership.
+  restored and verified against its recorded proof, or the notice is
+  dismissed. A finished archive that cannot be verified gives a saved
+  warning, and only the database/WAL pair decides membership.
   A changed standalone database from a group that never had sidecars remains
   unverified and cannot authorize recovery. Restoring an originally standalone archive
   from a backup may give it a new native identity: an exact bounded digest
@@ -228,8 +232,10 @@ rewrite, so an older device never erases a value that a newer one saved.
   only when the original WAL is missing or replaced at every recorded
   location: the verified database is preserved independently and any
   replacement gets a separate basename. A warning that committed changes may
-  be missing is shown before consent and stays until dismissal, naming the
-  affected database, missing original WAL and separately kept unrelated WALs.
+  be missing is shown before consent and names the affected database, missing
+  original WAL and separately kept unrelated WALs. It stays until its missing
+  members verify, dismissal, or the oldest warned entry is evicted at the
+  64-entry bound.
   Observation and confirmation cover the
   exact active files, archived candidates and journal; a change requires a
   new informed choice. This does not let ordinary startup present a partial
@@ -241,14 +247,19 @@ rewrite, so an older device never erases a value that a newer one saved.
   eligible entry across journal-only names and complete groups; it removes
   a group's metadata and paths together and keeps the newest group.
   Saved warnings are kept per archive stamp, are only added to, move with
-  their stamp on a rebuild, and protect that stamp from rotation. The
-  "kept separately" list is computed from the whole record. The 64-entry
-  and 4096-byte bounds are applied when writing, before the fresh database
-  is created, so the journal stays readable. Partial archive warnings and
-  their separately kept WAL evidence remain until dismissal, instead of
-  disappearing as ordinary history rotates. Rotation never removes archived
-  files from disk. A recovery therefore still works after 64 undismissed
-  single-file quarantines.
+  their stamp on a rebuild, and protect that stamp from rotation. A saved
+  missing warning records the expected member proofs and leaves only when
+  every missing member verifies against them or on dismissal; old text-only
+  entries stay until dismissal. The "kept separately" list names only the
+  archives it concerns. The 64-entry and 4096-byte bounds are applied when
+  writing, before the fresh database is created, so the journal stays
+  readable. An unlisted WAL whose copy is over the limit or failed is named
+  in a warning and is not copied again on later starts. Partial archive
+  warnings and their separately kept WAL evidence remain until dismissal,
+  instead of disappearing as ordinary history rotates; when all 64 displayed
+  entries have warnings, adding another evicts the oldest warned entry with
+  its warning. Rotation never removes archived files from disk. A recovery
+  therefore still works after 64 undismissed single-file quarantines.
   An attempt owns each recovery copy until a journal rename publishes it.
   If publication fails, only unchanged copies made by that attempt are
   removed. Originals, foreign members and copies already referenced by the
@@ -272,7 +283,9 @@ rewrite, so an older device never erases a value that a newer one saved.
   the visible dialog body while focus remains inside the dialog. Dismissal
   remains blocked while a command runs. Reading a changed generation resets
   the dialog body to the beginning before further keyboard input, showing
-  the folder and changed first name at both supported narrow and wide sizes.
+  the folder and changed first name at both supported narrow and wide sizes;
+  when it has warnings, focus moves to the content so Enter cannot dismiss
+  them unseen.
 - A JSON document that does not parse, or has a newer version, is reported and
   never overwritten ([ADR 0005](0005-saved-hosts.md)).
 
