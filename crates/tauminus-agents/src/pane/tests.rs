@@ -5,7 +5,7 @@ use std::ops::{Deref, DerefMut};
 
 use tauminus_app::pane_status::PaneStatus;
 use tauminus_domain::agent_status::InputKind;
-use tauminus_domain::osc_status::{MAX_CHANGES, StatusState};
+use tauminus_domain::osc_status::{MAX_CHANGES, StatusReport, StatusState};
 
 use super::*;
 
@@ -425,6 +425,7 @@ fn stamps_increase_across_sources_and_panes() {
         PaneSignal::Gap
         | PaneSignal::ReportsLost
         | PaneSignal::Redrawn
+        | PaneSignal::Restore(_)
         | PaneSignal::StillWorking(_) => {
             panic!("gap")
         }
@@ -722,4 +723,41 @@ fn the_same_output_gives_the_same_state_however_it_is_cut() {
         assert_eq!(read(&at_reports), whole, "cut at each report: {parts:?}");
         assert_eq!(read(&every_byte), whole, "cut at every byte: {parts:?}");
     }
+}
+
+/// A change of a restore reaches the record between restore marks, so it
+/// shows and is told to nobody; one after it does not.
+#[test]
+fn a_restored_change_comes_between_restore_marks() {
+    let mut one = pane();
+    let report = |state, restored| StatusChange::Report {
+        report: StatusReport {
+            state,
+            question: None,
+            app: Some("demo".to_owned()),
+            id: None,
+        },
+        at: AT,
+        restored,
+    };
+    let mut out = Vec::new();
+    one.report(
+        vec![
+            report(StatusState::Done, true),
+            report(StatusState::Working, false),
+        ],
+        &mut out,
+    );
+    let shape: Vec<_> = out
+        .iter()
+        .map(|signal| match signal {
+            PaneSignal::Restore(on) => format!("restore {on}"),
+            PaneSignal::Evidence {
+                evidence: Evidence::Osc7501(_, state),
+                ..
+            } => format!("{state:?}"),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(shape, ["restore true", "Done", "restore false", "Working"]);
 }

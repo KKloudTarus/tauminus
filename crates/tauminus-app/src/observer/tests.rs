@@ -4,8 +4,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use tauminus_domain::agent_status::{Activity, InputKind, Source, TurnResult};
-use tauminus_domain::osc_status::{OscScanner, OscSignal, StatusReport, StatusState};
+use tauminus_domain::agent_status::{Activity, HostTime, InputKind, Source, TurnResult};
+use tauminus_domain::osc_status::{
+    OscScanner, OscSignal, StatusChange, StatusRecords, StatusReport, StatusState,
+};
 use tauminus_domain::{HostId, HostRef, SessionId};
 
 use super::fake::{
@@ -1656,5 +1658,153 @@ fn only_a_root_report_for_the_product_reaches_the_run_from_raw_output() {
             (Activity::NeedsInput, Some(InputKind::Question)),
             "{chunk}-byte chunks"
         );
+    }
+}
+
+/// A turn of the found run in `session`, ending in `end`; `seq` numbers its
+/// two reports.
+fn turn(producer: &FakeProducer, generation: RunGeneration, seq: u64, end: StatusState) {
+    for (seq, state) in [(seq, StatusState::Working), (seq + 1, end)] {
+        producer
+            .status_report(1, generation, 7, &report("codex", state), seq)
+            .unwrap();
+    }
+}
+
+fn mark(hub: &ObservationHub) -> (u64, u64, bool) {
+    let row = &hub.snapshot().rows[0];
+    (row.status.result_serial, row.seen_serial, row.unseen())
+}
+
+#[test]
+fn a_seen_mark_takes_only_the_serial_on_show() {
+    let producer = FakeProducer::new();
+    let hub = Arc::clone(&producer.hub);
+    let generation = producer.attach(1);
+    let id = producer.found(1, generation, "codex", 7).unwrap();
+    turn(&producer, generation, 1, StatusState::Done);
+    assert_eq!(mark(&hub), (1, 0, true));
+    let mut stream = hub.subscribe();
+    for serial in [0, 2] {
+        assert_eq!(hub.seen(id, serial), None, "serial {serial}");
+    }
+    assert_eq!(changes(&mut stream), []);
+    // A change of the mark alone is published.
+    assert_eq!(hub.seen(id, 1), Some(sid(1)));
+    assert_eq!(changes(&mut stream).len(), 1);
+    assert_eq!(mark(&hub), (1, 1, false));
+    assert_eq!(hub.seen(id, 1), Some(sid(1)));
+    assert_eq!(changes(&mut stream), []);
+    // The next result is new, and the old serial no longer counts.
+    turn(&producer, generation, 3, StatusState::Error);
+    assert_eq!(mark(&hub), (2, 1, true));
+    assert_eq!(hub.seen(id, 1), None);
+    assert_eq!(mark(&hub), (2, 1, true));
+    producer.exited(1, generation, 7).unwrap();
+    assert_eq!(hub.seen(id, 2), None, "the run ended");
+}
+
+/// A late turn end repeats everything but the serial.
+#[test]
+fn a_new_result_that_reads_as_the_last_one_is_published() {
+    let producer = FakeProducer::new();
+    let hub = Arc::clone(&producer.hub);
+    let generation = producer.attach(1);
+    producer.found(1, generation, "codex", 7).unwrap();
+    turn(&producer, generation, 1, StatusState::Done);
+    hub.batch(|b| b.status_gap(sid(1), generation, identity(7)))
+        .unwrap();
+    let mut stream = hub.subscribe();
+    assert_eq!(
+        producer.status_report(1, generation, 7, &report("codex", StatusState::Done), 3),
+        Ok(true)
+    );
+    assert_eq!(changes(&mut stream).len(), 1);
+    assert_eq!(mark(&hub).0, 2);
+}
+
+#[test]
+fn a_run_on_a_new_session_keeps_its_result_serial_and_seen_mark() {
+    let producer = FakeProducer::new();
+    let hub = Arc::clone(&producer.hub);
+    let generation = producer.attach_as(in_pane(1, 1));
+    let id = producer.found(1, generation, "codex", 7).unwrap();
+    turn(&producer, generation, 1, StatusState::Done);
+    hub.seen(id, 1).unwrap();
+    producer.rebind_to(1, in_pane(2, 1)).unwrap();
+    assert_eq!(hub.snapshot().rows[0].session, sid(2));
+    assert_eq!(mark(&hub), (1, 1, false));
+}
+
+/// The records three real CLIs sent leave the rows the view reads: the same
+/// file drives the words in `agents-list.test.ts`.
+#[test]
+fn the_recorded_cli_sequences_leave_the_listed_rows() {
+    let sequences: serde_json::Value =
+        serde_json::from_str(include_str!("cli-sequences.json")).unwrap();
+    for sequence in sequences.as_array().unwrap() {
+        let cli = sequence["cli"].as_str().unwrap();
+        let producer = FakeProducer::new();
+        let generation = producer.attach(1);
+        let id = producer.found(1, generation, cli, 7).unwrap();
+        let mut records = StatusRecords::default();
+        records.expect(cli);
+        let mut seq = 0;
+        for (at, step) in (1..).zip(sequence["steps"].as_array().unwrap()) {
+            let record = &step["record"];
+            let kind = match record["kind"].as_str() {
+                Some("permission") => Some(InputKind::Permission),
+                Some(other) => panic!("kind {other}"),
+                None => None,
+            };
+            let state = match record["state"].as_str().unwrap() {
+                "idle" => StatusState::Idle,
+                "working" => StatusState::Working,
+                "done" => StatusState::Done,
+                "blocked" => StatusState::Blocked(kind),
+                "clear" => StatusState::Clear,
+                other => panic!("state {other}"),
+            };
+            let report = StatusReport {
+                id: record["id"].as_str().map(str::to_owned),
+                ..report(cli, state)
+            };
+            records.apply(report, HostTime(at));
+            for change in records.drain() {
+                if let StatusChange::Report { report, .. } = change {
+                    seq += 1;
+                    producer
+                        .status_report(1, generation, 7, &report, seq)
+                        .unwrap();
+                }
+            }
+            let shown = &producer.hub.snapshot().rows[0];
+            let row = serde_json::json!({
+                "activity": match shown.status.activity {
+                    Activity::Starting => "starting",
+                    Activity::Working => "working",
+                    Activity::NeedsInput => "needsInput",
+                    Activity::Idle => "idle",
+                    Activity::Unknown => "unknown",
+                },
+                "inputKind": shown.status.input_kind.map(|kind| match kind {
+                    InputKind::Permission => "permission",
+                    InputKind::Question => "question",
+                    InputKind::SignIn => "signIn",
+                }),
+                "result": shown.status.result.map(|result| match result {
+                    TurnResult::Completed => "completed",
+                    TurnResult::Failed => "failed",
+                    TurnResult::Cancelled => "cancelled",
+                    TurnResult::Interrupted => "interrupted",
+                    TurnResult::Unconfirmed => "unconfirmed",
+                }),
+                "unseen": shown.unseen(),
+            });
+            assert_eq!(row, step["row"], "{cli} step {at}: {}", step["note"]);
+        }
+        let row = &producer.hub.snapshot().rows[0];
+        producer.hub.seen(id, row.status.result_serial).unwrap();
+        assert!(!producer.hub.snapshot().rows[0].unseen(), "{cli} viewed");
     }
 }

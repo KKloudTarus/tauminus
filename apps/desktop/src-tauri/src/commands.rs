@@ -116,6 +116,8 @@ pub(crate) async fn session_open<R: tauri::Runtime>(
     })
     .await
     .map_err(|e| CommandError::new(ErrorCode::Internal, e.to_string()))??;
+    // A run found in this terminal is told under its project (#1182).
+    app.state::<Arc<SessionManager>>().set_project(id, project);
     Ok(id.into())
 }
 

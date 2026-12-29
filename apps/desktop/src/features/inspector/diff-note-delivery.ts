@@ -5,7 +5,7 @@ import type { TaskCheckoutSelection } from "@/ipc/projects.ts";
 import { TaskLineDrafts } from "../hosts/task-line-drafts.ts";
 import type { Workbench } from "@/app/workbench.ts";
 import type { WorkbenchOptions } from "@/app/window-state.ts";
-import { statusWord, type ListedAgent } from "@/features/agents/agents-list.ts";
+import { displayStatus, type ListedAgent } from "@/features/agents/agents-list.ts";
 import { paneAgent } from "@/features/agents/pane-agent.ts";
 import { AUTHENTICATION_PROMPT, type UserSendOutcome } from "@/features/terminal/auto-input.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
@@ -303,7 +303,7 @@ export class DiffNoteDelivery {
 
   #agentStatusLabel(controller: TerminalController, row: ListedAgent | undefined): string {
     if (row) {
-      const base = statusWord(row);
+      const base = displayStatus(row).word;
       return row.stale ? `${base} (cached)` : base;
     }
     const status = controller.getStatus().kind;

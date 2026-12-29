@@ -38,8 +38,8 @@
   --color-pressed: var(--tm-pressed);
   --color-off: var(--tm-off);
   --color-status-attention: var(--tm-status-attention);
-  --color-status-progress: var(--tm-status-progress);
-  --color-status-completed: var(--tm-status-completed);
+  --color-status-done: var(--tm-status-done);
+  --color-status-working: var(--tm-status-working);
   --color-status-idle: var(--tm-status-idle);
   --shadow-elev-2: var(--tm-elev-2);
   --shadow-elev-3: var(--tm-elev-3);
@@ -287,7 +287,7 @@
   .tm-rail.no-labels .tm-rail-name {
     display: none;
   }
-  /* The Agents button's Needs input count: out of the way, so it never
+  /* The Agents button's attention count: out of the way, so it never
      moves the icon or grows the button, and legible in light and dark. */
   .tm-rail-badge {
     position: absolute;

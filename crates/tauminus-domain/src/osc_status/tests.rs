@@ -984,6 +984,31 @@ fn replacing_records_gives_only_a_difference() {
     assert!(!fresh.replace(holder(&["app=other:state=blocked"]), HostTime(5)));
 }
 
+/// The change a restore makes says so; one replaced or reported later does not.
+#[test]
+fn only_the_change_of_a_restore_is_restored() {
+    let restored = |records: &mut StatusRecords| {
+        records
+            .drain()
+            .into_iter()
+            .map(|change| match change {
+                StatusChange::Report { restored, .. } => restored,
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut done = StatusRecords::default();
+    apply_pairs(&mut done, "app=codex:state=done");
+    let done = read_back(&done.encode());
+    let mut records = StatusRecords::default();
+    assert!(records.restore(done.clone(), HostTime(1)));
+    assert_eq!(restored(&mut records), [true]);
+    apply_pairs(&mut records, "app=codex:state=working");
+    assert_eq!(restored(&mut records), [false]);
+    assert!(records.replace(done, HostTime(2)));
+    assert_eq!(restored(&mut records), [false]);
+}
+
 /// The spelled-out ranges are the category, over every character.
 #[test]
 fn a_format_character_is_one_of_the_unicode_category() {
@@ -1111,7 +1136,7 @@ fn a_working_shown_again_has_no_time() {
             .drain()
             .into_iter()
             .map(|change| match change {
-                StatusChange::Report { report, at } => (report.state, at.0),
+                StatusChange::Report { report, at, .. } => (report.state, at.0),
                 other => panic!("{other:?}"),
             })
             .collect::<Vec<_>>()
@@ -1235,7 +1260,7 @@ fn a_repeated_working_keeps_its_time_while_the_change_waits() {
     assert!(check_user_send(&state).is_err());
     assert!(!apply_at(&mut records, working, 150));
     let changes = records.drain();
-    let [StatusChange::Report { report, at }] = changes.as_slice() else {
+    let [StatusChange::Report { report, at, .. }] = changes.as_slice() else {
         panic!("{changes:?}");
     };
     assert_eq!(*at, HostTime(150));

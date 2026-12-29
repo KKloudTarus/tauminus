@@ -168,8 +168,10 @@ impl AgentScreens {
 enum Message {
     Output(Vec<u8>),
     Resize(TerminalSize),
-    /// The whole screen, as a restore paints it.
-    Picture(Vec<u8>),
+    /// The whole screen, as a restore paints it. `true` for the picture that
+    /// restores a terminal from before this run of the app: what it shows is
+    /// old news.
+    Picture(Vec<u8>, bool),
 }
 
 /// One message in the queue.
@@ -341,7 +343,7 @@ impl PaneTap {
         let gap = std::mem::take(&mut inlet.lost).then_some(inlet.size);
         let message = make();
         // A resize comes between batches, and carries none.
-        let changes = if matches!(message, Message::Output(_) | Message::Picture(_)) {
+        let changes = if matches!(message, Message::Output(_) | Message::Picture(..)) {
             owe(&mut inlet.owed, self.status.records().drain_at());
             std::mem::take(&mut inlet.owed)
         } else {
@@ -414,7 +416,8 @@ impl OutputTap for PaneTap {
             }
         };
         if let Some(picture) = picture {
-            self.offer(picture.len(), || Message::Picture(picture));
+            let restore = self.status.restored();
+            self.offer(picture.len(), || Message::Picture(picture, restore));
         }
     }
 
@@ -563,13 +566,19 @@ impl Worker {
                 self.take(&bytes, queued.changes, out);
             }
             Message::Resize(size) => self.pane.resize(size),
-            Message::Picture(bytes) => {
+            Message::Picture(bytes, restore) => {
                 self.shared.queued.fetch_sub(bytes.len(), Ordering::Relaxed);
                 let rules = read(&self.book).rules_for(&self.host, &self.agent);
                 let times = (Instant::now(), now());
                 let changes = queued.changes.into_iter().map(|(_, change)| change);
+                let start = out.len();
                 self.pane
                     .picture(&bytes, changes.collect(), times, rules.as_ref(), out);
+                // A prompt the restored screen shows is old news too.
+                if restore {
+                    out.insert(start, PaneSignal::Restore(true));
+                    out.push(PaneSignal::Restore(false));
+                }
             }
         }
     }

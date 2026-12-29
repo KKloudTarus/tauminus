@@ -1125,7 +1125,10 @@ impl Driver {
     /// Reports the end, and lets the holder go once the session has it.
     async fn finish(&mut self, exit: Exit) {
         let code = exit.code.map(i32::cast_unsigned);
-        self.ends.events.give(TerminalEvent::Exited { code });
+        let signal = exit.signal;
+        self.ends
+            .events
+            .give(TerminalEvent::Exited { code, signal });
         if !self.ends.events.flush().await && !self.ends.ended() {
             return;
         }

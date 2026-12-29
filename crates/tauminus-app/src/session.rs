@@ -11,8 +11,8 @@ use std::time::Duration;
 use tauminus_domain::agent_gate::Refusal;
 use tauminus_domain::osc_status::QUERY_ANSWER;
 use tauminus_domain::{
-    FlowControl, FlowSignal, OutputBatcher, PROMPT_TAIL, SessionId, SessionMeta, TerminalSize,
-    Wants, Watermarks, at_secret_prompt,
+    FlowControl, FlowSignal, OutputBatcher, PROMPT_TAIL, ProjectId, SessionId, SessionMeta,
+    TerminalSize, Wants, Watermarks, at_secret_prompt,
 };
 use thiserror::Error;
 use tokio::sync::mpsc::error::TryRecvError;
@@ -215,6 +215,7 @@ struct SessionEntry {
     input: mpsc::Sender<TerminalInput>,
     control: Arc<SessionControl>,
     meta: SessionMeta,
+    project: SessionProject,
     /// The pump owns the terminator; this only reads what runs in front of
     /// the shell, and never keeps a session's stream from ending.
     terminator: Weak<dyn Terminator>,
@@ -228,6 +229,22 @@ impl SessionEntry {
                 .terminator
                 .upgrade()
                 .is_some_and(|terminator| terminator.unpainted())
+    }
+}
+
+#[derive(Debug)]
+enum SessionProject {
+    AwaitingTab(watch::Sender<Option<ProjectId>>),
+    Known(Option<ProjectId>),
+}
+
+impl SessionProject {
+    fn new(meta: &SessionMeta, kept: bool) -> Self {
+        if kept && !meta.agent && meta.kind == tauminus_domain::SessionKind::Local {
+            Self::AwaitingTab(watch::channel(None).0)
+        } else {
+            Self::Known(None)
+        }
     }
 }
 
@@ -698,6 +715,7 @@ struct TapSlot(Mutex<Taps>);
 struct Taps {
     recording: Option<Arc<dyn OutputTap>>,
     agent: Option<Arc<dyn OutputTap>>,
+    agent_reader: Option<tokio::task::JoinHandle<()>>,
     outputs: Option<Arc<dyn OutputTap>>,
     ended: bool,
 }
@@ -912,7 +930,7 @@ impl SessionManager {
             .as_ref()
             .and_then(|feed| feed.attach(id, &meta, terminator.probe_root()));
         let control = Arc::new(SessionControl {
-            status: status_of(observed.as_deref()),
+            status: status_of(observed.as_deref(), kept),
             observed,
             screen: Mutex::new(screen::ScreenHistory::new(size)),
             desktop: Mutex::new(DesktopControl {
@@ -947,6 +965,7 @@ impl SessionManager {
                         input,
                         control: Arc::clone(&control),
                         meta: meta.clone(),
+                        project: SessionProject::new(&meta, kept),
                         terminator: Arc::downgrade(&terminator),
                     },
                 );
@@ -1405,6 +1424,16 @@ impl SessionManager {
         kind: TapKind,
         tap: Option<Arc<dyn OutputTap>>,
     ) -> Result<Option<Arc<dyn OutputTap>>, SessionError> {
+        self.install_tap(id, kind, tap, None)
+    }
+
+    pub(crate) fn install_tap(
+        &self,
+        id: SessionId,
+        kind: TapKind,
+        tap: Option<Arc<dyn OutputTap>>,
+        reader: Option<tokio::task::JoinHandle<()>>,
+    ) -> Result<Option<Arc<dyn OutputTap>>, SessionError> {
         let control = self.control(id)?;
         let mut taps = lock(&control.tap.0);
         if taps.ended {
@@ -1412,6 +1441,7 @@ impl SessionManager {
         }
         let replaced = std::mem::replace(taps.slot(kind), tap);
         if matches!(kind, TapKind::Agent) {
+            taps.agent_reader = reader;
             // After the tap is in place, under the lock, so what the pump
             // reads next is tapped from its first byte.
             control.agent_tap_set.notify_one();
@@ -1466,6 +1496,28 @@ impl SessionManager {
         let _ = tokio::time::timeout(RELEASE_WAIT, ended).await;
     }
 
+    /// Ends the sessions opened from saved host `host`, and waits as
+    /// [`close_and_wait`](Self::close_and_wait) does. Before the host's
+    /// holders are told to end what they keep there, so that each session
+    /// knows its end was asked for. They stay listed until their tabs close.
+    pub async fn close_opened_from(&self, host: &tauminus_domain::HostId) {
+        let ending: Vec<_> = {
+            let sessions = lock(&self.sessions);
+            let from = |entry: &&SessionEntry| entry.meta.opened_from.as_ref() == Some(host);
+            let controls = sessions.values().filter(from);
+            controls.map(|entry| Arc::clone(&entry.control)).collect()
+        };
+        for control in &ending {
+            control.closed.notify_one();
+        }
+        let ended = async {
+            for control in &ending {
+                control.released().await;
+            }
+        };
+        let _ = tokio::time::timeout(RELEASE_WAIT, ended).await;
+    }
+
     /// Ends the session and waits up to [`RELEASE_WAIT`] for its pump to finish.
     ///
     /// # Errors
@@ -1495,6 +1547,47 @@ impl SessionManager {
             .get(&id)
             .map(|entry| entry.meta.clone())
             .ok_or(SessionError::NotFound(id))
+    }
+
+    /// Remember where the terminal was opened for as long as it runs.
+    pub fn set_project(&self, id: SessionId, project: impl Into<Option<ProjectId>>) {
+        if let Some(entry) = lock(&self.sessions).get_mut(&id) {
+            let project = project.into();
+            if let SessionProject::AwaitingTab(waiting) = &entry.project {
+                let _ = waiting.send(project.clone());
+            } else if project.is_none() {
+                return;
+            }
+            entry.project = SessionProject::Known(project);
+        }
+    }
+
+    /// A kept shell learns its project from its tab. Closing the shell
+    /// while the tab is still missing ends the wait with an error.
+    pub async fn notice_project(&self, id: SessionId) -> Result<Option<ProjectId>, SessionError> {
+        let mut pending = {
+            let sessions = lock(&self.sessions);
+            let Some(entry) = sessions.get(&id) else {
+                return Ok(None);
+            };
+            match &entry.project {
+                SessionProject::Known(project) => return Ok(project.clone()),
+                SessionProject::AwaitingTab(pending) => pending.subscribe(),
+            }
+        };
+        pending
+            .changed()
+            .await
+            .map_err(|_| SessionError::NotFound(id))?;
+        Ok(pending.borrow().clone())
+    }
+
+    #[must_use]
+    pub fn project(&self, id: SessionId) -> Option<ProjectId> {
+        match &lock(&self.sessions).get(&id)?.project {
+            SessionProject::Known(project) => project.clone(),
+            SessionProject::AwaitingTab(_) => None,
+        }
     }
 
     pub fn open_count(&self) -> usize {
@@ -1703,8 +1796,12 @@ fn new_id() -> SessionId {
 
 /// The observed pane's records, which its feed fills, else records of the
 /// session's own.
-fn status_of(observed: Option<&crate::observer::feed::PaneFeed>) -> Arc<PaneStatus> {
-    observed.map_or_else(Arc::default, |feed| Arc::clone(feed.status()))
+/// `kept`: a session from before this run of the app, which its first
+/// picture restores.
+fn status_of(observed: Option<&crate::observer::feed::PaneFeed>, kept: bool) -> Arc<PaneStatus> {
+    let status = observed.map_or_else(Arc::default, |feed| Arc::clone(feed.status()));
+    status.await_restore(kept);
+    status
 }
 
 /// Where the status query of a session is answered: a local terminal, which
@@ -1735,6 +1832,13 @@ impl Close {
         let id = pump.id;
         // Whoever follows the stream hears of its end even when no view does.
         if let Some(follower) = &self.follower {
+            if !pump.closing && !end.lost {
+                pump.drain_agent().await;
+            }
+            // Only a failure nobody asked for: not a close, not a lost link.
+            if let Some(cause) = end.failure().filter(|_| !pump.closing) {
+                follower.failed(cause);
+            }
             follower.ended(end.lost);
         }
         // Taken out first: `end` may take a while to write its last lines.
@@ -1876,6 +1980,17 @@ impl Pump {
         }
     }
 
+    fn begin_close(&mut self) {
+        self.closing = true;
+        if self.agent_tap == AgentTap::Awaited {
+            self.agent_tap = AgentTap::Ready;
+        }
+        if let Some(reader) = lock(&self.control.tap.0).agent_reader.take() {
+            reader.abort();
+        }
+        self.terminator.terminate();
+    }
+
     /// Runs until the stream ends, and says how it did.
     async fn run(&mut self) -> SessionEnd {
         // One timer, re-armed with `reset`, instead of a new future per loop.
@@ -1895,11 +2010,7 @@ impl Pump {
             let step = tokio::select! {
                 biased;
                 () = self.control.closed.notified(), if !self.closing => {
-                    self.closing = true;
-                    if self.agent_tap == AgentTap::Awaited {
-                        self.agent_tap = AgentTap::Ready;
-                    }
-                    self.terminator.terminate();
+                    self.begin_close();
                     grace.as_mut().reset(Instant::now() + self.closing_wait());
                     Step::Continue
                 }
@@ -2086,15 +2197,32 @@ impl Pump {
             match next {
                 Some(TerminalEvent::Output(chunk)) => {
                     left = left.saturating_sub(chunk.len());
+                    self.control.status.live_output();
                     self.absorb_output(chunk);
                 }
-                Some(TerminalEvent::Exited { code }) => {
-                    break SessionEnd { code, lost: false };
+                Some(TerminalEvent::Exited { code, signal }) => {
+                    // A process wait and its final read can queue in either order.
+                    if self.meta.agent && !self.closing {
+                        self.events.close();
+                        while let Ok(event) = self.events.try_recv() {
+                            self.terminator.taken();
+                            let TerminalEvent::Output(chunk) = event else {
+                                break;
+                            };
+                            self.control.status.live_output();
+                            self.absorb_output(chunk);
+                        }
+                    }
+                    break SessionEnd {
+                        code,
+                        signal,
+                        lost: false,
+                    };
                 }
                 Some(TerminalEvent::Lost) => {
                     break SessionEnd {
-                        code: None,
                         lost: true,
+                        ..SessionEnd::default()
                     };
                 }
                 // In order with the output: the screen before it goes first.
@@ -2558,6 +2686,25 @@ impl Pump {
         if self.flow.record_sent(len) == FlowSignal::Pause {
             debug!(id = %self.id, in_flight = self.flow.in_flight(), "output paused");
         }
+    }
+
+    async fn drain_agent(&mut self) {
+        let (agent, reader) = {
+            let mut taps = lock(&self.control.tap.0);
+            let Some(reader) = taps.agent_reader.take() else {
+                return;
+            };
+            (taps.agent.take(), reader)
+        };
+        // Ending the tap closes its worker's queue. Only the worker can
+        // close the signal channel, after its last send has room.
+        if let Some(agent) = agent {
+            if self.control.status.records().has_pending() {
+                agent.reported();
+            }
+            agent.end();
+        }
+        let _ = reader.await;
     }
 
     /// The stream ended: the view gets the rest of the output and how.

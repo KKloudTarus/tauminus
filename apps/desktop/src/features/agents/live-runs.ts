@@ -15,7 +15,7 @@
 import type { ObservedAgentView } from "@/ipc/observed-agents.ts";
 import type { AgentKeyView } from "@/ipc/agents.ts";
 import type { PaneId } from "@/features/workspace/layout.ts";
-import { type AgentGroupId, type ListedAgent, groupOf, waitingForInput } from "./agents-list.ts";
+import { displayStatus, type ListedAgent, type StatusRow } from "./agents-list.ts";
 
 /** What the selector needs to know of one pane, in tab order then pane order. */
 export interface PaneBinding {
@@ -125,27 +125,20 @@ export function needsAttention(row: Pick<ObservedAgentView, "activity" | "stale"
 }
 
 /**
- * The one number every surface shows: the agents that wait for input,
- * started from the app or found in a terminal, each once. A managed pane
- * holds no observed run, so the two never overlap. O(n).
+ * The one number every surface shows: the agents in the Needs input group,
+ * Failed included, started from the app or found in a terminal, each once.
+ * A managed pane holds no observed run, so the two never overlap. O(n).
  */
 export function attentionCount(
   managed: readonly ListedAgent[],
   observed: readonly ObservedRun[],
 ): number {
-  return (
-    managed.filter(waitingForInput).length +
-    observed.filter((run) => needsAttention(run.row)).length
-  );
+  return managed.filter(needsUser).length + observed.filter((run) => needsUser(run.row)).length;
 }
 
-/**
- * The Agents group of an observed run. A stale run that last asked for
- * input is silenced into Unknown; otherwise as a managed row.
- */
-export function observedGroup(row: ObservedAgentView): AgentGroupId {
-  const group = groupOf(row);
-  return group === "attention" && row.stale ? "unknown" : group;
+/** The run is in the Needs input group of the status table. */
+export function needsUser(row: StatusRow): boolean {
+  return displayStatus(row).group === "attention";
 }
 
 /** The readable name of an evidence source, as Session info shows it. */

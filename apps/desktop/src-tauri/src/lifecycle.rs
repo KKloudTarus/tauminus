@@ -891,6 +891,11 @@ pub(crate) enum LifecycleEvent {
     QuitRequested,
     /// The user clicked the native notification for this agent session.
     AgentNoticeOpened { key: crate::agents::AgentKeyView },
+    /// The user clicked the native notification for a run found in a terminal.
+    ObservedNoticeOpened {
+        observation_id: String,
+        generation: u32,
+    },
     /// The main window was hidden into the tray.
     HiddenToTray,
     /// The main window was restored from the tray.
@@ -2355,14 +2360,14 @@ plugin=org.kde.plasma.digitalclock
 
     #[test]
     fn agent_notice_restores_its_session_and_discards_pending_close_probes() {
-        use crate::agents::AgentKeyView;
+        use crate::agents::{AgentKeyView, AgentsState, Quiet, open_agent};
         use crate::notices::agents::activate_session;
-        use tauri::test::{mock_builder, mock_context, noop_assets};
+        use tauminus_domain::agent_launch::AgentCli;
+        use tauminus_domain::{HostId, HostRef};
 
-        let app = mock_builder()
-            .manage(LifecycleState::default())
-            .build(mock_context(noop_assets()))
-            .unwrap();
+        let (app, _scratch) = crate::ipc_tests::app("notice-managed-click");
+        let host = HostRef::Saved(HostId::parse("web").unwrap());
+        let agent = open_agent(&app, &host, AgentCli::ClaudeCode, None, Quiet);
         let window = tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
             .build()
             .unwrap();
@@ -2370,11 +2375,7 @@ plugin=org.kde.plasma.digitalclock
         let (channel, seen) = capture_channel();
         state.set_tray_status(true, false);
         state.set_channel(channel);
-        let key = AgentKeyView {
-            host_id: Some("web".into()),
-            instance: "plain:0123456789abcdef0123456789abcdef".into(),
-            runtime_id: "pty".into(),
-        };
+        let key = AgentKeyView::from(&agent.key);
         let opened = LifecycleEvent::AgentNoticeOpened { key: key.clone() };
         for available in [true, false] {
             let close = state.begin_hide_probe().unwrap();
@@ -2392,18 +2393,35 @@ plugin=org.kde.plasma.digitalclock
             );
         }
 
+        let expect_open = || {
+            hide_to_tray(app.handle(), &window);
+            assert!(state.in_tray());
+            activate_session(app.handle(), key.clone());
+            assert!(!state.in_tray());
+            assert_eq!(
+                std::mem::take(&mut *seen.lock().unwrap()),
+                [
+                    LifecycleEvent::HiddenToTray,
+                    LifecycleEvent::RestoredFromTray,
+                    opened.clone()
+                ]
+            );
+        };
+        expect_open();
+
+        let sessions = &app.state::<AgentsState>().sessions;
+        sessions.stream_lost(agent.session);
+        let detached = sessions.row(&agent.key).unwrap();
+        assert!(detached.attached.is_none());
+        assert!(detached.state.is_stale());
+        expect_open();
+
+        sessions.remove(&agent.key).unwrap();
         hide_to_tray(app.handle(), &window);
-        assert!(state.in_tray());
+        seen.lock().unwrap().clear();
         activate_session(app.handle(), key);
-        assert!(!state.in_tray());
-        assert_eq!(
-            *seen.lock().unwrap(),
-            [
-                LifecycleEvent::HiddenToTray,
-                LifecycleEvent::RestoredFromTray,
-                opened
-            ]
-        );
+        assert!(state.in_tray());
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     #[test]

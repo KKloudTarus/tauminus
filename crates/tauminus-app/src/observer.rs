@@ -26,7 +26,7 @@
 //! Rows are ephemeral and never stored.
 //!
 //! An observation id is not a managed agent key and grants nothing: a run
-//! supports focus and the explanation of its source only (ADR 0051).
+//! supports focus, a seen mark and the explanation of its source only (ADR 0051).
 //!
 //! # Generations
 //!
@@ -128,9 +128,9 @@ use std::fmt;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use tauminus_domain::agent_status::{
-    Activity, AgentState, Evidence, InputKind, Source, Stamp, TurnResult,
+    Activity, AgentState, Evidence, InputKind, Source, Stamp, TurnResult, result_unseen,
 };
-use tauminus_domain::osc_status::{StatusReport, StatusState};
+use tauminus_domain::osc_status::{AgentQuestion, StatusReport, StatusState};
 use tauminus_domain::{HostRef, SessionId};
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
@@ -195,6 +195,11 @@ pub struct PaneAttach {
 pub struct ObservationId(u64);
 
 impl ObservationId {
+    /// The id the view names back; a number no run has names nothing.
+    pub const fn new(id: u64) -> Self {
+        Self(id)
+    }
+
     pub const fn get(self) -> u64 {
         self.0
     }
@@ -207,6 +212,9 @@ pub struct RunStatus {
     pub activity: Activity,
     pub input_kind: Option<InputKind>,
     pub result: Option<TurnResult>,
+    /// Counts the turn ends that changed the status, as
+    /// [`AgentState::result_serial`].
+    pub result_serial: u64,
     pub source: Option<Source>,
     /// The run is kept through a transient read failure, a failed exit
     /// registration or a disconnect, and may have ended.
@@ -221,6 +229,7 @@ impl RunStatus {
             activity: Activity::Unknown,
             input_kind: None,
             result: None,
+            result_serial: 0,
             source: None,
             stale: false,
         }
@@ -234,7 +243,27 @@ pub struct Observation {
     pub session: SessionId,
     pub generation: RunGeneration,
     pub status: RunStatus,
+    /// The result serial this device last showed.
+    pub seen_serial: u64,
+    /// Counts the requests the run reported, so two of one kind read apart.
+    /// No view carries it.
+    pub request: u64,
+    /// The request and result serial the run showed when the restore of its
+    /// terminal from before this run of the app ended: old news, which no
+    /// notice tells. No view carries it.
+    pub restored: Option<(u64, u64)>,
     pub revision: u64,
+}
+
+impl Observation {
+    /// Whether this device has not seen the run's result.
+    pub fn unseen(&self) -> bool {
+        result_unseen(
+            self.status.result,
+            self.status.result_serial,
+            self.seen_serial,
+        )
+    }
 }
 
 /// One numbered change.
@@ -305,9 +334,9 @@ impl ObservationStream {
     }
 }
 
-/// The application port the desktop's IPC and store read (ADR 0051): read
-/// only. [`ObservationHub`] implements it; the producer (#1046) drives the
-/// hub through its own methods.
+/// The application port the desktop's IPC and store read (ADR 0051). The one
+/// thing a consumer writes is a seen mark. [`ObservationHub`] implements it;
+/// the producer (#1046) drives the hub through its own methods.
 pub trait Observations: Send + Sync + 'static {
     /// Whether runs on `host` can be observed at all. Never a row.
     fn capability(&self, host: &HostRef) -> ObserverCapability;
@@ -325,6 +354,10 @@ pub trait Observations: Send + Sync + 'static {
     fn subscribe(&self) -> ObservationStream;
 
     fn snapshot(&self) -> ObservationSnapshot;
+
+    /// This device showed the result numbered `serial` of run `id`; see
+    /// [`Batch::seen`].
+    fn seen(&self, id: ObservationId, serial: u64) -> Option<SessionId>;
 }
 
 /// A shared hub is read the same way.
@@ -343,6 +376,10 @@ impl<T: Observations + ?Sized> Observations for std::sync::Arc<T> {
 
     fn snapshot(&self) -> ObservationSnapshot {
         (**self).snapshot()
+    }
+
+    fn seen(&self, id: ObservationId, serial: u64) -> Option<SessionId> {
+        (**self).seen(id, serial)
     }
 }
 
@@ -415,9 +452,17 @@ struct Run {
     id: ObservationId,
     process: ProcessIdentity,
     status: RunStatus,
+    /// The result serial this device last showed; 0 until it showed one.
+    seen: u64,
     /// The status machine its activity evidence went through; `None` until
     /// the first report.
     state: Option<AgentState>,
+    /// See [`Observation::request`].
+    request: u64,
+    /// See [`Observation::restored`].
+    restored: Option<(u64, u64)>,
+    /// Stands for the last question asked; the feed keeps no text of it.
+    question: Option<AgentQuestion>,
 }
 
 impl ObservationHub {
@@ -609,6 +654,10 @@ impl Observations for ObservationHub {
         self.lock().recorded(session)
     }
 
+    fn seen(&self, id: ObservationId, serial: u64) -> Option<SessionId> {
+        self.batch(|batch| batch.seen(id, serial))
+    }
+
     fn subscribe(&self) -> ObservationStream {
         // Under the lock, so the subscription and a later snapshot agree.
         let _state = self.lock();
@@ -688,7 +737,11 @@ impl Batch<'_> {
                     id,
                     process,
                     status,
+                    seen: 0,
                     state: None,
+                    request: 0,
+                    restored: None,
+                    question: None,
                 });
                 state.runs.insert(id, session);
                 id
@@ -761,24 +814,82 @@ impl Batch<'_> {
         {
             return Err(Rejected::Unbound);
         }
-        let next = run
+        let last = run
             .state
-            .unwrap_or_else(|| AgentState::discovered(stamp.at))
-            .apply(Evidence::Osc7501(stamp, report.state));
+            .unwrap_or_else(|| AgentState::discovered(stamp.at));
+        let next = last.apply(Evidence::Osc7501(stamp, report.state));
         run.state = Some(next);
+        let taken = next.confirmation_revision() != last.confirmation_revision();
+        let new_question = report
+            .question
+            .as_ref()
+            .filter(|&question| taken && run.question.as_ref() != Some(question));
+        let asked = taken
+            && next.activity().needs_input()
+            && (new_question.is_some()
+                || !run.status.activity.needs_input()
+                || run.status.input_kind != next.input_kind());
+        if new_question.is_some() {
+            run.question.clone_from(&report.question);
+        }
+        if asked {
+            run.request += 1;
+        }
         let status = RunStatus {
             activity: next.activity(),
             input_kind: next.input_kind(),
             result: next.result(),
+            result_serial: next.result_serial(),
             source: next.source(),
             ..run.status.clone()
         };
-        if status == run.status {
+        if status == run.status && !asked {
             return Ok(false);
         }
         run.status = status;
         self.touched.insert(run.id);
         Ok(true)
+    }
+
+    /// What the run shows now came with the restore of its terminal from
+    /// before this run of the app ([`Observation::restored`]).
+    ///
+    /// # Errors
+    /// [`Rejected`] as for [`Batch::status_report`].
+    pub fn restored(
+        &mut self,
+        session: SessionId,
+        generation: RunGeneration,
+        process: ProcessIdentity,
+    ) -> Result<(), Rejected> {
+        let state = &mut *self.state;
+        let pane = current(&mut state.panes, &state.managed, session, generation)?;
+        let run = pane.run.as_mut().ok_or(Rejected::NoRun)?;
+        if run.process != process {
+            return Err(Rejected::IdentityChanged);
+        }
+        let shown = Some((run.request, run.status.result_serial));
+        if run.restored != shown {
+            run.restored = shown;
+            self.touched.insert(run.id);
+        }
+        Ok(())
+    }
+
+    /// This device showed the result numbered `serial` of run `id`. Only the
+    /// serial on show counts: an older or a later one changes nothing.
+    /// Returns the run's session when the mark holds.
+    pub fn seen(&mut self, id: ObservationId, serial: u64) -> Option<SessionId> {
+        let session = *self.state.runs.get(&id)?;
+        let run = self.state.panes.get_mut(&session)?.run.as_mut()?;
+        if run.status.result_serial != serial {
+            return None;
+        }
+        if run.seen != serial {
+            run.seen = serial;
+            self.touched.insert(id);
+        }
+        Some(session)
     }
 
     /// Changes of the run's OSC 7501 records were lost before the next one:
@@ -1048,6 +1159,9 @@ fn publish(
                     old.session == pane.binding.session
                         && old.generation == pane.generation
                         && old.status == run.status
+                        && old.seen_serial == run.seen
+                        && old.request == run.request
+                        && old.restored == run.restored
                 });
                 if !unchanged {
                     upserts.push(Observation {
@@ -1055,6 +1169,9 @@ fn publish(
                         session: pane.binding.session,
                         generation: pane.generation,
                         status: run.status.clone(),
+                        seen_serial: run.seen,
+                        request: run.request,
+                        restored: run.restored,
                         revision: old.map_or(1, |old| old.revision + 1),
                     });
                 }

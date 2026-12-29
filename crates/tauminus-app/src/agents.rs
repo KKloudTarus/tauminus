@@ -62,15 +62,17 @@ mod kept;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher as _;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use tauminus_domain::agent_gate::{self, Refusal};
 use tauminus_domain::agent_launch::{AgentCli, AgentMode, LaunchToken};
-use tauminus_domain::agent_status::{AgentState, Evidence, HostTime, Source};
-use tauminus_domain::notify_gate::Notice;
+use tauminus_domain::agent_status::{
+    AgentState, Evidence, ExitCause, HostTime, ProcessReport, Source, Stamp,
+};
+use tauminus_domain::notify_gate::{Notice, result_notice};
 use tauminus_domain::{AgentRef, HostRef, ProjectId, SessionId, SessionKey, TerminalSize};
 use thiserror::Error;
 use tokio::sync::broadcast;
@@ -156,9 +158,11 @@ pub struct AgentRow {
     pub outranked_rule: Option<crate::ports::RuleRef>,
     /// The current request's text and first observation, held only in memory.
     pub question: Option<(HostTime, tauminus_domain::osc_status::AgentQuestion)>,
+    /// The request number survives a repeat without display text or answer keys.
+    pub request: u64,
     /// The stream that shows the session now, `None` while detached.
     pub attached: Option<SessionId>,
-    /// The result is Completed or Failed and this device has not shown it.
+    /// There is a result, not Cancelled, and this device has not shown it.
     pub unseen: bool,
     /// The same result against the phone layout's seen mark.
     pub phone_unseen: bool,
@@ -173,14 +177,13 @@ pub struct AgentRow {
     pub order: String,
 }
 
-/// The last published input request and result for a session. Attention belongs
+/// The last request and result published while current. Attention belongs
 /// to a row change; a snapshot supplies current state without replaying it.
 #[derive(Debug, PartialEq, Eq)]
 struct AttentionObservation {
     activity: tauminus_domain::agent_status::Activity,
     serial: u64,
-    input: Option<tauminus_domain::agent_status::InputKind>,
-    question: Option<(HostTime, tauminus_domain::osc_status::AgentQuestion)>,
+    request: u64,
 }
 
 impl From<&AgentRow> for AttentionObservation {
@@ -188,36 +191,24 @@ impl From<&AgentRow> for AttentionObservation {
         Self {
             activity: row.state.activity(),
             serial: row.state.result_serial(),
-            input: row.state.input_kind(),
-            question: row.question.clone(),
+            request: row.request,
         }
     }
 }
 
 impl AttentionObservation {
     fn edge(&self, previous: Option<&Self>, row: &AgentRow) -> Option<Notice> {
-        use tauminus_domain::agent_status::TurnResult;
         if row.state.is_stale() {
             return None;
         }
-        if self.activity.needs_input()
-            && previous.is_none_or(|old| {
-                old.activity != self.activity
-                    || old.input != self.input
-                    || old.question != self.question
-            })
-        {
+        if self.activity.needs_input() && previous.is_none_or(|old| old.request != self.request) {
             return Some(Notice::NeedsInput);
         }
         if self.activity.is_working() || self.serial == previous.map_or(0, |old| old.serial) {
             return None;
         }
-        match row.state.result()? {
-            TurnResult::Failed if row.unseen || row.phone_unseen => Some(Notice::Failed),
-            TurnResult::Completed if row.unseen || row.phone_unseen => Some(Notice::Completed),
-            TurnResult::Interrupted => Some(Notice::Interrupted),
-            _ => None,
-        }
+        let notice = result_notice(row.state.result()?)?;
+        (row.unseen || row.phone_unseen).then_some(notice)
     }
 }
 
@@ -428,6 +419,8 @@ struct Record {
     // transitions invalidate it even when another question has the same kind.
     question: Option<(u64, HostTime, tauminus_domain::osc_status::AgentQuestion)>,
     answered_revision: Option<u64>,
+    /// Counts the requests reported. A gap or a redraw makes none.
+    request: u64,
     // A dead link can hold a refused delivery long after its caller timed out.
     queued_cancel: Weak<OnceLock<bool>>,
     cancelled_at: Option<Instant>,
@@ -473,6 +466,9 @@ struct Book {
     attention: HashMap<SessionKey, AttentionObservation>,
     by_agent: HashMap<LaunchToken, SessionKey>,
     by_stream: HashMap<SessionId, SessionKey>,
+    /// Streams between [`PaneSignal::Restore`] marks: what they show is old
+    /// news, published with no notice.
+    restoring: HashSet<SessionId>,
     prompt_tickets: HashMap<SessionId, PromptTicket>,
     next_ticket: u64,
     /// The newest input epoch the view told or a write carried, per
@@ -538,6 +534,7 @@ impl Book {
         record.state = record.state.mark_stale();
         self.prompt_tickets.remove(&session);
         self.by_stream.remove(&session);
+        self.restoring.remove(&session);
         Some(key)
     }
 
@@ -554,8 +551,17 @@ impl Book {
         if let Some(record) = self.records.get(key) {
             let row = Self::row(key, record);
             let current = AttentionObservation::from(&row);
-            let edge = current.edge(self.attention.get(key), &row);
-            self.attention.insert(key.clone(), current);
+            let restoring = record
+                .attached
+                .is_some_and(|stream| self.restoring.contains(&stream));
+            let edge = current
+                .edge(self.attention.get(key), &row)
+                .filter(|_| !restoring);
+            // A stale row is told nothing, so the next fresh one is compared
+            // with what was said before it.
+            if !row.state.is_stale() {
+                self.attention.insert(key.clone(), current);
+            }
             let _ = changes.send(AgentChange::Row(Box::new(row), edge));
         }
     }
@@ -586,6 +592,7 @@ impl Book {
                         .then(|| (*asked, text.clone()))
                 }),
             attached: record.attached,
+            request: record.request,
             unseen: record.state.is_unseen(record.seen_serial[0]),
             phone_unseen: record.state.is_unseen(record.seen_serial[1]),
             cancel_report: record.cancel_report,
@@ -666,6 +673,7 @@ impl AgentSessions {
         if let Some(id) = record.attached {
             book.prompt_tickets.remove(&id);
             book.by_stream.remove(&id);
+            book.restoring.remove(&id);
         }
         book.attention.remove(key);
         let _ = self.changes.send(AgentChange::Removed(key.clone()));
@@ -677,8 +685,8 @@ impl AgentSessions {
     ///
     /// The invariant: a report from a stream changes its record only while
     /// that stream is the one the record shows, and the check and the change
-    /// are one step under the book's lock. A report that was queued before its
-    /// stream ended is dropped: it cannot clear the staleness a loss set.
+    /// are one step under the book's lock. A report queued before a loss
+    /// cannot clear the staleness the loss set.
     ///
     /// # Errors
     /// [`AgentError::NotFound`] when the stream is not the record's current
@@ -688,6 +696,14 @@ impl AgentSessions {
         let key = book
             .current_stream_key(session)
             .ok_or(AgentError::NotFound)?;
+        if let PaneSignal::Restore(on) = signal {
+            if *on {
+                book.restoring.insert(session);
+            } else {
+                book.restoring.remove(&session);
+            }
+            return Ok(());
+        }
         if let Some(record) = book.records.get_mut(&key) {
             if let PaneSignal::StillWorking(evidence) = signal {
                 // It can open the send gate; the row is published only if it
@@ -722,7 +738,7 @@ impl AgentSessions {
                 PaneSignal::ReportsLost => record.state.mark_gap(Source::Osc7501),
                 PaneSignal::Redrawn => record.state.screen_redrawn(),
                 // Taken above.
-                PaneSignal::StillWorking(_) => record.state,
+                PaneSignal::StillWorking(_) | PaneSignal::Restore(_) => record.state,
             };
             if record
                 .question
@@ -731,6 +747,7 @@ impl AgentSessions {
             {
                 record.question = None;
             }
+            let mut new_question = false;
             if state.confirmation_revision() != record.state.confirmation_revision()
                 && state.source() == Some(Source::Osc7501)
             {
@@ -745,12 +762,20 @@ impl AgentSessions {
                 };
                 let previous = record.question.as_ref().map(|(_, _, question)| question);
                 if previous != question {
+                    new_question = question.is_some();
                     if state.prompt_revision() == record.state.prompt_revision() {
                         state = state.question_changed();
                     }
                     record.question = question
                         .map(|q| (state.prompt_revision(), state.confirmed_at(), q.clone()));
                 }
+            }
+            if state.activity().needs_input()
+                && (new_question
+                    || !record.state.activity().needs_input()
+                    || state.input_kind() != record.state.input_kind())
+            {
+                record.request += 1;
             }
             record.accept_evidence(state);
         }
@@ -824,6 +849,7 @@ impl AgentSessions {
             seen_serial: [0; 2],
             question: None,
             answered_revision: None,
+            request: 0,
             queued_cancel: Weak::new(),
             cancelled_at: None,
             cancel_report: 0,
@@ -1423,16 +1449,8 @@ impl AgentSessions {
             return Err(AgentError::NotFound);
         };
         let tap = screens.watch(&key.host, agent, size, signals, status);
-        if self
-            .sessions
-            .set_tap(session, TapKind::Agent, Some(tap))
-            .is_err()
-        {
-            self.stream_ended(session);
-            return Err(AgentError::NotFound);
-        }
         let weak = Arc::downgrade(self);
-        tokio::spawn(async move {
+        let reader = tokio::spawn(async move {
             while let Some(signal) = heard.recv().await {
                 let Some(sessions) = weak.upgrade() else {
                     return;
@@ -1442,6 +1460,14 @@ impl AgentSessions {
                 }
             }
         });
+        if self
+            .sessions
+            .install_tap(session, TapKind::Agent, Some(tap), Some(reader))
+            .is_err()
+        {
+            self.stream_ended(session);
+            return Err(AgentError::NotFound);
+        }
         Ok(())
     }
 
@@ -1449,6 +1475,32 @@ impl AgentSessions {
     /// record goes.
     pub fn stream_ended(&self, session: SessionId) {
         self.stream_closed(session, false);
+    }
+
+    /// The agent's process in stream `session` exited by itself, as its
+    /// terminal reported: the turn it ended gets its result, and the row is
+    /// told once, before the end removes it.
+    pub fn stream_exited(&self, session: SessionId, cause: ExitCause) {
+        let mut book = self.book();
+        let Some(key) = book.current_stream_key(session) else {
+            return;
+        };
+        let Some(record) = book.records.get_mut(&key) else {
+            return;
+        };
+        // The process's last report: nothing of it comes after.
+        let stamp = Stamp {
+            seq: u64::MAX,
+            at: (self.clock)(),
+        };
+        let state = record
+            .state
+            .apply(Evidence::Process(stamp, ProcessReport::Exited(cause)));
+        if state == record.state {
+            return;
+        }
+        record.accept_evidence(state);
+        self.publish(&mut book, &key);
     }
 
     /// The connection of stream `session` was lost. The record stays, detached
@@ -1553,6 +1605,14 @@ impl StreamHandle {
 }
 
 impl crate::ports::StreamFollower for StreamEnd {
+    fn failed(&self, cause: ExitCause) {
+        if let (Some(sessions), Some(session)) =
+            (self.sessions.upgrade(), self.handle.session.get())
+        {
+            sessions.stream_exited(*session, cause);
+        }
+    }
+
     fn ended(&self, lost: bool) {
         // The flags first: a stream that is registered after this point
         // reads them, and one registered before is found below.

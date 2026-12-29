@@ -184,7 +184,7 @@ fn a_screen_rule_turn_end_is_unconfirmed_never_completed() {
     assert_eq!(ended.activity(), Activity::Idle);
     assert_eq!(ended.result(), Some(TurnResult::Unconfirmed));
     assert_eq!(ended.source(), Some(Source::Screen));
-    assert!(!ended.is_unseen(0));
+    assert!(ended.is_unseen(0));
 
     // Working to Idle without a result is a turn end with no evidence.
     let idle = apply(working, screen(2, ScreenReport::Idle));
@@ -688,6 +688,26 @@ fn a_result_stays_unseen_until_the_device_saw_its_serial() {
 }
 
 #[test]
+fn every_result_but_a_cancel_is_unseen() {
+    use TurnResult::{Cancelled, Completed, Failed, Interrupted, Unconfirmed};
+    for result in [Completed, Failed, Interrupted, Unconfirmed, Cancelled] {
+        let unseen = result != Cancelled;
+        assert_eq!(result_unseen(Some(result), 2, 1), unseen, "{result:?}");
+        assert!(!result_unseen(Some(result), 2, 2), "{result:?} seen");
+    }
+    assert!(!result_unseen(None, 2, 1));
+    let stopped = run(
+        start(),
+        &[
+            hook(1, HookReport::Working),
+            process(1, ProcessReport::Exited(ExitCause::Signal { signal: 9 })),
+        ],
+    );
+    assert_eq!(stopped.result(), Some(Interrupted));
+    assert!(stopped.is_unseen(0));
+}
+
+#[test]
 fn an_osc_clear_in_a_turn_ends_it_unconfirmed() {
     let state = run(
         start(),
@@ -703,7 +723,7 @@ fn an_osc_clear_in_a_turn_ends_it_unconfirmed() {
     let idle = apply(state, osc(5, StatusState::Idle));
     assert_eq!(idle.activity(), Activity::Idle);
     assert_eq!(idle.result(), Some(TurnResult::Unconfirmed));
-    assert!(!idle.is_unseen(0));
+    assert!(idle.is_unseen(0));
 }
 
 /// Lost screen output may have drawn a prompt: no OSC 7501 or hook report

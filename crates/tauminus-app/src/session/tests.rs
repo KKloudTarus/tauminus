@@ -266,6 +266,28 @@ async fn open_assigns_unique_ids() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_project_belongs_only_to_a_live_terminal() {
+    let h = Harness::new(config());
+    let (id, remote) = h.open_ok();
+    let project = ProjectId::parse("home").unwrap();
+    h.sessions.set_project(id, project.clone());
+    assert_eq!(h.sessions.project(id).as_ref(), Some(&project));
+    remote
+        .events
+        .send(TerminalEvent::Exited {
+            code: Some(0),
+            signal: None,
+        })
+        .await
+        .unwrap();
+    settle().await;
+    assert_eq!(h.sessions.project(id), None);
+    // The shell can exit before its open command returns.
+    h.sessions.set_project(id, project);
+    assert_eq!(h.sessions.project(id), None);
+}
+
+#[tokio::test(start_paused = true)]
 async fn echo_after_quiet_period_is_sent_without_waiting() {
     let h = Harness::new(config());
     let (_, remote) = h.open_ok();
@@ -349,7 +371,10 @@ async fn output_order_is_preserved_across_batches() {
     }
     remote
         .events
-        .send(TerminalEvent::Exited { code: Some(0) })
+        .send(TerminalEvent::Exited {
+            code: Some(0),
+            signal: None,
+        })
         .await
         .unwrap();
     settle().await;
@@ -364,7 +389,10 @@ async fn exit_flushes_pending_output_then_reports_code() {
     output(&remote, b"e").await;
     remote
         .events
-        .send(TerminalEvent::Exited { code: Some(3) })
+        .send(TerminalEvent::Exited {
+            code: Some(3),
+            signal: None,
+        })
         .await
         .unwrap();
     settle().await;
@@ -1604,7 +1632,10 @@ async fn closing_a_paused_session_terminates_it() {
         .unwrap();
     remote
         .events
-        .send(TerminalEvent::Exited { code: None })
+        .send(TerminalEvent::Exited {
+            code: None,
+            signal: None,
+        })
         .await
         .unwrap();
     settle().await;
@@ -1642,7 +1673,10 @@ async fn close_terminates_and_still_delivers_the_exit() {
 
     remote
         .events
-        .send(TerminalEvent::Exited { code: None })
+        .send(TerminalEvent::Exited {
+            code: None,
+            signal: None,
+        })
         .await
         .unwrap();
     settle().await;
@@ -1693,7 +1727,10 @@ async fn closing_while_behind_discards_output_instead_of_flooding_the_view() {
     }
     remote
         .events
-        .send(TerminalEvent::Exited { code: None })
+        .send(TerminalEvent::Exited {
+            code: None,
+            signal: None,
+        })
         .await
         .unwrap();
     settle().await;
@@ -1791,7 +1828,10 @@ async fn a_tap_hears_what_the_view_gets_and_the_end() {
     remote.expect_inputs(&[TerminalInput::Resize(size)]).await;
     remote
         .events
-        .send(TerminalEvent::Exited { code: Some(0) })
+        .send(TerminalEvent::Exited {
+            code: Some(0),
+            signal: None,
+        })
         .await
         .unwrap();
     settle().await;
@@ -3739,7 +3779,10 @@ mod live_sz {
                 }
             }
             let _ = events_tx
-                .send(TerminalEvent::Exited { code: Some(0) })
+                .send(TerminalEvent::Exited {
+                    code: Some(0),
+                    signal: None,
+                })
                 .await;
         });
         tokio::spawn(async move {
@@ -3870,7 +3913,12 @@ async fn only_the_last_close_waits_longer_than_the_grace_for_a_kept_session() {
     let began = Instant::now();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(5)).await;
-        let _ = slow.send(TerminalEvent::Exited { code: Some(0) }).await;
+        let _ = slow
+            .send(TerminalEvent::Exited {
+                code: Some(0),
+                signal: None,
+            })
+            .await;
     });
     h.sessions.close_outliving(&[id]).await;
     near(began, 5);
@@ -4135,7 +4183,10 @@ async fn foreground_reads_what_runs_in_the_shell_until_the_session_ends() {
         Foreground::Agent(crate::ports::ForegroundAgent::ClaudeCode)
     );
     events_tx
-        .send(TerminalEvent::Exited { code: Some(0) })
+        .send(TerminalEvent::Exited {
+            code: Some(0),
+            signal: None,
+        })
         .await
         .unwrap();
     drop(events_tx);
@@ -4565,7 +4616,12 @@ async fn an_observed_pane_tells_the_observer_of_a_repaint() {
     let [StatusChange::Report { report, .. }] = changes.as_slice() else {
         panic!("{changes:?}");
     };
-    assert_eq!(report.question, None);
+    // The message is "Hi".
+    let question = report.question.as_ref().expect("what stands for it");
+    assert!(
+        question.text != "Hi" && question.keys.is_empty(),
+        "{question:?}"
+    );
 }
 
 /// Whether a write to another pane goes out when the source, `cols` wide,
@@ -5122,6 +5178,32 @@ async fn a_tap_set_as_the_stream_ends_hears_what_waited() {
         *lock(&tap.seen),
         [("repaint", vec![StatusState::Blocked(None)])]
     );
+}
+
+/// Only the first picture of a terminal from before this run restores it,
+/// and only before any output: what a later one shows is news.
+#[tokio::test(start_paused = true)]
+async fn only_the_first_picture_of_a_kept_terminal_restores_it() {
+    const DONE_PICTURE: &[u8] = b"\x1b]7501;state=clear\x1b\\\x1b]7501;state=done:app=codex\x1b\\";
+    let restored = |manager: &SessionManager, id| {
+        let status = manager.status(id).unwrap();
+        let changes = status.records().drain();
+        changes
+            .into_iter()
+            .map(|change| matches!(change, StatusChange::Report { restored: true, .. }))
+            .collect::<Vec<_>>()
+    };
+    let manager = SessionManager::new(config());
+    let (id, events, _) = kept_agent(&manager);
+    paint(&events, BLOCKED_PICTURE).await;
+    assert_eq!(restored(&manager, id), [true]);
+    paint(&events, DONE_PICTURE).await;
+    assert_eq!(restored(&manager, id), [false]);
+
+    let (id, events, _) = kept_agent(&manager);
+    send(&events, TerminalEvent::Output(b"$ ".to_vec())).await;
+    paint(&events, BLOCKED_PICTURE).await;
+    assert_eq!(restored(&manager, id), [false]);
 }
 
 /// What a tap hears of a picture, in order.

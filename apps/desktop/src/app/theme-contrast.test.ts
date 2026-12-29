@@ -26,9 +26,10 @@ function block(selector: string): Map<string, string> {
 
 type Rgba = [number, number, number, number];
 
+/** In the 8 bits a screen paints: a ratio of fractions can pass where the pixels miss. */
 function toSrgb(linear: number): number {
   const v = Math.min(1, Math.max(0, linear));
-  return (v <= 0.003_130_8 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055) * 255;
+  return Math.round((v <= 0.003_130_8 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055) * 255);
 }
 
 /** oklch to sRGB, 0 to 255, using Bjorn Ottosson's matrices. */
@@ -58,9 +59,12 @@ function parse(color: string): Rgba {
   throw new Error(`unsupported color ${color}`);
 }
 
-/** A translucent color painted over an opaque one. */
+/** A translucent color painted over an opaque one, with Chromium's 8-bit rounding. */
 function over([r, g, b, a]: Rgba, [br, bg, bb]: Rgba): Rgba {
-  return [r * a + br * (1 - a), g * a + bg * (1 - a), b * a + bb * (1 - a), 1];
+  const alpha = Math.round(a * 255);
+  const paint = (top: number, under: number) =>
+    Math.round((top * alpha) / 255) + Math.floor((under * (255 - alpha)) / 255);
+  return [paint(r, br), paint(g, bg), paint(b, bb), 1];
 }
 
 function channel(v: number): number {
@@ -100,6 +104,20 @@ test("each theme's two copies match", () => {
   expect([...dark.keys()].toSorted()).toEqual([...light.keys()].toSorted());
 });
 
+// Keep the specified Done and Idle colours. The light hover tint is just
+// faint enough for Idle to read at 4.5:1 on the rail (0.038 paints #e8ebee, 4.496).
+test.each([":root", ".light"])("%s uses the light Done and Idle colors", (selector) => {
+  const vars = block(selector);
+  for (const [name, expected] of [
+    ["done", [15, 118, 110]],
+    ["idle", [31, 122, 58]],
+  ] as const) {
+    const value = vars.get(`--tm-status-${name}`) ?? "";
+    expect(value).toMatch(/^oklch\(/u);
+    expect(parse(value).map(Math.round)).toEqual([...expected, 1]);
+  }
+});
+
 describe.each([".dark", ".light"])("%s", (selector) => {
   const vars = block(selector);
   const color = (name: string): Rgba => {
@@ -126,10 +144,41 @@ describe.each([".dark", ".light"])("%s", (selector) => {
     expect(below(states, color(surface), 4.5)).toEqual([]);
     const git = ["--tm-git-m", "--tm-git-a", "--tm-git-d", "--tm-git-new"];
     expect(below(git, color(surface), 4.5)).toEqual([]);
-    const status = ["attention", "progress", "completed", "idle", "unknown"].map(
-      (n) => `--tm-status-${n}`,
+  });
+
+  // The status marks and group headings stand on every surface, on a hovered
+  // row of each, and on a selected one (spec 9.2).
+  const STATUS = ["attention", "done", "working", "idle", "unknown"].map((n) => `--tm-status-${n}`);
+  const BENEATH = [...SURFACES, "--tm-dialog-surface"];
+
+  test.each(BENEATH)("status colors read on %s, also hovered", (surface) => {
+    expect(below(STATUS, color(surface), 4.5)).toEqual([]);
+    expect(below(STATUS, solid("--tm-hover", surface), 4.5)).toEqual([]);
+  });
+
+  test("status colors read on a selected surface", () => {
+    expect(below(STATUS, color("--tm-select"), 4.5)).toEqual([]);
+  });
+
+  // The phone header's chips: the colour on its own tint (phone-header.css).
+  test.each([
+    ["attention", 0.14],
+    ["working", 0.12],
+  ] as const)("the %s chip reads on its tint", (name, share) => {
+    const ink = color(`--tm-status-${name}`);
+    const [r, g, b] = ink;
+    for (const surface of ["--tm-bg", "--tm-pane"]) {
+      expect(contrast(ink, over([r, g, b, share], color(surface)))).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  test("the attention count reads on the rail's and the phone's badge", () => {
+    expect(contrast(color("--tm-rail"), color("--tm-status-attention"))).toBeGreaterThanOrEqual(
+      4.5,
     );
-    expect(below(status, color(surface), 4.5)).toEqual([]);
+    expect(
+      contrast(color("--tm-on-accent"), color("--tm-status-attention")),
+    ).toBeGreaterThanOrEqual(4.5);
   });
 
   test("selection keeps text readable", () => {

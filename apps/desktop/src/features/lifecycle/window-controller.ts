@@ -324,6 +324,9 @@ export class WindowLifecycle {
       this.#stopLifecycle = options.lifecycle.watch((event) => {
         if (event.kind === "agentNoticeOpened") {
           this.#app.agentActivity.queueNotification(event.key);
+        } else if (event.kind === "observedNoticeOpened") {
+          const { observationId, generation } = event;
+          this.#app.agentActivity.openObservedNotice({ observationId, generation });
         } else if (event.kind === "quitRequested") {
           this.openQuitDialog();
         } else if (event.kind === "maximizedChanged") {

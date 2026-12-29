@@ -40,6 +40,14 @@ export class FakeObservedAgents implements ObservedAgentSource {
       this.#set(this.#rows.with(at, change.row));
   }
 
+  /** As the backend: only the serial on show is marked. */
+  seen = (observationId: string, serial: string): Promise<void> => {
+    const row = this.#rows.find((item) => item.observationId === observationId);
+    if (row?.unseen && row.resultSerial === serial)
+      this.put({ ...row, unseen: false, revision: row.revision + 1 });
+    return Promise.resolve();
+  };
+
   /** Puts `row` in, whatever revision it had: a test's direct state. */
   put(row: ObservedAgentView): void {
     const at = this.#rows.findIndex((item) => item.observationId === row.observationId);

@@ -237,7 +237,7 @@ fn spawn(
             let Ok(child) = waiting.recv() else { return };
             let code = process::wait_for_exit(child, &waiting_guard);
             let _ = reader_done_rx.recv_timeout(EXIT_DRAIN);
-            let _ = events_tx.blocking_send(TerminalEvent::Exited { code });
+            let _ = events_tx.blocking_send(TerminalEvent::Exited { code, signal: None });
         })?;
 
     let child = pair.slave.spawn_command(command).map_err(|error| {

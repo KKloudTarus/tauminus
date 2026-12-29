@@ -1711,6 +1711,81 @@ async fn attention_edges_travel_with_the_published_row_and_never_replay_on_subsc
     assert_eq!(next_edge(&mut stream).await, None);
 }
 
+/// What is reported during a screen gap is told once the screen is read
+/// again, and a redraw alone tells nothing.
+#[tokio::test]
+async fn a_report_made_during_a_screen_gap_is_told_once_the_screen_is_read() {
+    async fn edge(list: &mut AgentList) -> Option<Notice> {
+        let Some(ListEvent::Change(AgentChange::Row(_, edge))) = list.next().await else {
+            panic!("expected a live row");
+        };
+        edge
+    }
+
+    let world = world();
+    let web = host("web");
+    let asks = StatusState::Blocked(Some(InputKind::Permission));
+    let mut list = world.agents.subscribe();
+    assert!(matches!(list.next().await, Some(ListEvent::Rows(_))));
+
+    for (id, end, told) in [
+        (1, asks, Notice::NeedsInput),
+        (2, StatusState::Error, Notice::Failed),
+        (3, StatusState::Done, Notice::Completed),
+    ] {
+        started(&world, &web, id);
+        // The record and its stream are two changes.
+        assert_eq!(edge(&mut list).await, None);
+        assert_eq!(edge(&mut list).await, None);
+        reports(&world, id, 1, StatusState::Working);
+        assert_eq!(edge(&mut list).await, None);
+        lost_output(&world, id);
+        assert_eq!(edge(&mut list).await, None, "{end:?}");
+        reports(&world, id, 2, end);
+        assert_eq!(edge(&mut list).await, None, "{end:?} while stale");
+        let redraw = || {
+            world
+                .agents
+                .pane(SessionId::new(id), &PaneSignal::Redrawn)
+                .unwrap();
+        };
+        redraw();
+        assert_eq!(edge(&mut list).await, Some(told), "{end:?}");
+        lost_output(&world, id);
+        assert_eq!(edge(&mut list).await, None, "{end:?}");
+        redraw();
+        assert_eq!(edge(&mut list).await, None, "{end:?} redrawn again");
+    }
+
+    // A redraw drops the question's text, which makes no new request of it.
+    // A later turn's request made during a gap is one, with or without text.
+    let stream = SessionId::new(4);
+    started(&world, &web, 4);
+    assert_eq!(edge(&mut list).await, None);
+    assert_eq!(edge(&mut list).await, None);
+    let signal = |signal: PaneSignal| world.agents.pane(stream, &signal).unwrap();
+    signal(PaneSignal::Question {
+        evidence: Evidence::Osc7501(stamp(1), asks),
+        question: tauminus_domain::osc_status::AgentQuestion {
+            text: "Run?".into(),
+            keys: vec![],
+        },
+    });
+    assert_eq!(edge(&mut list).await, Some(Notice::NeedsInput));
+    signal(PaneSignal::Gap);
+    assert_eq!(edge(&mut list).await, None);
+    signal(PaneSignal::Redrawn);
+    assert_eq!(edge(&mut list).await, None, "the same question");
+    signal(PaneSignal::Gap);
+    assert_eq!(edge(&mut list).await, None);
+    for (seq, state) in [(2, StatusState::Working), (3, asks)] {
+        reports(&world, 4, seq, state);
+        assert_eq!(edge(&mut list).await, None);
+    }
+    signal(PaneSignal::Redrawn);
+    assert_eq!(edge(&mut list).await, Some(Notice::NeedsInput), "a new one");
+}
+
 #[tokio::test]
 async fn a_question_changed_at_the_same_host_time_has_a_new_attention_edge() {
     let world = world();
@@ -2427,7 +2502,7 @@ mod streams {
             };
             records.apply(report, HostTime(100));
             for change in records.drain() {
-                let StatusChange::Report { report, at } = change else {
+                let StatusChange::Report { report, at, .. } = change else {
                     panic!("{change:?}");
                 };
                 seq += 1;

@@ -570,8 +570,8 @@ impl HostShells {
                     warn!(%id, why, "a session on a host cannot be reached");
                     let words = "This session cannot be reached. It may still run on its host.";
                     let end = SessionEnd {
-                        code: None,
                         lost: true,
+                        ..SessionEnd::default()
                     };
                     sessions.keep_ended(slot, meta, words, end);
                     continue;

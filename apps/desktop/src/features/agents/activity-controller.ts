@@ -8,6 +8,8 @@ import { isLive } from "@/features/workspace/close-tab.ts";
 import { type PaneId, paneIds } from "@/features/workspace/layout.ts";
 import type { Tab } from "@/features/workspace/workspace.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
+import type { ObservedRun, ObservedRunRef } from "./live-runs.ts";
+import { activateRun } from "./run-activation.ts";
 import { rememberPaneConversation } from "@/app/agent-conversation.ts";
 import { agentKeyId, type AgentAttentionView } from "@/ipc/agents.ts";
 import type { WindowState } from "@/app/window-state.ts";
@@ -16,9 +18,15 @@ import type { Workbench } from "@/app/workbench.ts";
 const PANE_MARK = {
   needsInput: "waiting",
   failed: "error",
-  interrupted: "error",
   completed: "unread",
 } satisfies Record<AgentAttentionView, Exclude<PaneAttention, "idle">>;
+
+/** An agent a pane has on show: started from the app, or found in its terminal. */
+type OnShow = { readonly key: AgentKeyView } | { readonly run: ObservedRun };
+
+function showId(shown: OnShow): string {
+  return "key" in shown ? agentKeyId(shown.key) : shown.run.row.observationId;
+}
 
 /** Follows live agent sessions and marks the results shown in this window. */
 export class AgentActivityController {
@@ -72,6 +80,29 @@ export class AgentActivityController {
     return true;
   }
 
+  #showPhoneTerminal: (() => void) | undefined;
+
+  onPhoneNotice(showTerminal: () => void): () => void {
+    this.#showPhoneTerminal = showTerminal;
+    return () => {
+      this.#showPhoneTerminal = undefined;
+    };
+  }
+
+  showNoticePane(): void {
+    if (this.#showPhoneTerminal) this.#showPhoneTerminal();
+    else {
+      this.#app.savedWorkspaces.closeStart(false);
+      this.#app.focusShownPane();
+    }
+  }
+
+  /** A click on the notice of a found run: its pane, while that run is in it. */
+  openObservedNotice(ref: ObservedRunRef): void {
+    if (!this.#app.observedRuns.resolve(ref)?.live) return;
+    if (activateRun(this.#app, { kind: "observed", ref })) this.showNoticePane();
+  }
+
   setNeedsInputOpen(open: boolean): void {
     if (this.#state.needsInputOpen !== open)
       this.#app.setState({ ...this.#state, needsInputOpen: open });
@@ -107,12 +138,58 @@ export class AgentActivityController {
     return held && this.#livePlainAgentKey(held.pane) ? held : undefined;
   }
 
+  /** The live agent `pane` runs, else the run found in its running terminal. */
+  #agentIn(pane: PaneId): OnShow | undefined {
+    const key = this.#livePlainAgentKey(pane);
+    if (key) return { key };
+    const run = this.#app.observedRuns.getSnapshot().byPane.get(pane);
+    return run?.live ? { run } : undefined;
+  }
+
   /**
-   * Marks a finished result seen once the user is shown it: its tab is the
-   * active tab with a live attached client and the window is visible. One
-   * watcher for the whole app; a result already in flight is not sent twice,
-   * and a failed attach marks nothing (there is no live client then). A
-   * rejection is reported through the existing notify.
+   * Marks the result of what is on show as seen, for a managed agent and for
+   * a found run alike. A result already in flight is not sent twice. A
+   * rejection is reported through the existing notify. `again` runs when a
+   * new result arrived while the mark was in flight.
+   */
+  #markShownSeen(shown: OnShow, again: () => void): void {
+    const agents = this.#app.agentSessions;
+    if (!agents) return;
+    const id = showId(shown);
+    const read = () => {
+      if ("key" in shown) return agents.backendRows().find((row) => agentKeyId(row.key) === id);
+      return this.#app.observedRuns.getSnapshot().runs.find((run) => run.row.observationId === id)
+        ?.row;
+    };
+    const row = read();
+    if (!row?.unseen) return;
+    const mark = JSON.stringify([agents.device, id]);
+    const sent = row.resultSerial;
+    if (this.#seenPending.has(mark) || this.#seenBlocked.get(mark) === sent) return;
+    this.#seenPending.add(mark);
+    const marked =
+      "key" in shown
+        ? agents.markShown(shown.key, sent)
+        : (this.#app.observedRuns.source.seen?.(id, sent) ?? Promise.resolve());
+    void marked
+      .catch((error: unknown) => {
+        this.#seenBlocked.set(mark, sent);
+        this.#app.hosts.notify(`Could not mark the result seen: ${messageOf(error)}`);
+      })
+      .finally(() => {
+        this.#seenPending.delete(mark);
+        // A new result that arrived while the mark was in flight was skipped
+        // above, so check again. Only when the serial moved on from the one
+        // sent, so it does not loop when nothing changed.
+        const now = read();
+        if (now && now.resultSerial !== sent) again();
+      });
+  }
+
+  /**
+   * Marks a result seen once the user is shown it: its tab is the active tab
+   * with a live attached client and the window is visible. One watcher for the
+   * whole app; a failed attach marks nothing (there is no live client then).
    */
   #startSeenWatch(): void {
     const agents = this.#app.agentSessions;
@@ -123,25 +200,25 @@ export class AgentActivityController {
     let checking = false;
     let noticePane: string | null | undefined = null;
     let focusUpdate = Promise.resolve();
-    /** The canonical key text of the live session the active tab shows, or `undefined`. */
-    const shownKey = (focusedOnly = false): AgentKeyView | undefined => {
+    /** The agent the active tab shows, or `undefined`. */
+    const onShow = (focusedOnly = false): OnShow | undefined => {
       const tab = this.#app.workspace.activeTab;
       if (!tab) return undefined;
       // The focused pane first; a tab that shows several panes falls back to
-      // the others when the focused one holds no session.
+      // the others when the focused one holds no agent.
       const focused = tab.focused;
-      const focusedKey = this.#livePlainAgentKey(focused);
+      const first = this.#agentIn(focused);
       if (
         focusedOnly ||
         this.#app.windowLayout.isPhone ||
-        focusedKey !== undefined ||
+        first !== undefined ||
         this.#state.maximized === tab.id
       )
-        return focusedKey;
+        return first;
       for (const pane of paneIds(tab.root)) {
         if (pane === focused) continue;
-        const text = this.#livePlainAgentKey(pane);
-        if (text !== undefined) return text;
+        const other = this.#agentIn(pane);
+        if (other !== undefined) return other;
       }
       return undefined;
     };
@@ -180,60 +257,38 @@ export class AgentActivityController {
           this.#phoneTerminalVisible &&
           !this.#app.start.getSnapshot().open &&
           !(typeof document !== "undefined" && document.hidden);
-        const selected = visible ? shownKey(true) : undefined;
-        const selectedId = selected && agentKeyId(selected);
+        const focused = visible ? onShow(true) : undefined;
+        const selected = focused && "key" in focused ? focused.key : undefined;
+        // Without an agent of its own, the session: a run found in it is on show.
+        const tab = visible && !selected ? this.#app.workspace.activeTab : undefined;
+        const session = tab && this.#app.workspace.terminal(tab.focused)?.sessionId;
+        const selectedId = selected ? agentKeyId(selected) : session;
         if (selectedId !== noticePane) {
           noticePane = selectedId;
           focusUpdate = focusUpdate
-            .then(() => agents.client.noticePane?.(selected ?? null))
+            .then(() =>
+              session === undefined
+                ? agents.client.noticePane?.(selected ?? null)
+                : agents.client.noticePane?.(null, session),
+            )
             .catch((error: unknown) =>
               console.warn("Agent notification focus update failed", error),
             );
         }
-        const shown =
-          visible && (typeof document === "undefined" || document.hasFocus())
-            ? (selected ?? shownKey())
-            : undefined;
-        const text = shown && agentKeyId(shown);
+        const looking = visible && (typeof document === "undefined" || document.hasFocus());
+        const shown = looking ? (focused ?? onShow()) : undefined;
+        const text = shown && showId(shown);
         // A different session became the shown one: retry blocked results, and
         // drop the memory-only unread override for the session now shown.
         if (text !== this.shownAgent) {
           this.shownAgent = text;
           this.#seenBlocked.clear();
-          if (text !== undefined) {
+          if (shown && "key" in shown) {
             const row = agents.backendRows().find((r) => agentKeyId(r.key) === text);
             if (row) agents.clearUnread(row.key);
           }
         }
-        if (text === undefined) return;
-        for (const row of agents.backendRows()) {
-          if (!row.unseen || (row.result !== "completed" && row.result !== "failed")) continue;
-          const id = agentKeyId(row.key);
-          if (id !== text) continue;
-          const mark = JSON.stringify([agents.device, id]);
-          if (
-            this.#seenPending.has(mark) ||
-            (this.#seenBlocked.has(mark) && this.#seenBlocked.get(mark) === row.resultSerial)
-          )
-            continue;
-          const sent = row.resultSerial;
-          this.#seenPending.add(mark);
-          void agents
-            .markShown(row.key, sent)
-            .catch((error: unknown) => {
-              this.#seenBlocked.set(mark, sent);
-              this.#app.hosts.notify(`Could not mark the result seen: ${messageOf(error)}`);
-            })
-            .finally(() => {
-              this.#seenPending.delete(mark);
-              // A new result that arrived while this `seen` was in flight was
-              // skipped above, so check again. Only check when the row's
-              // result serial moved on from the one sent, so it does not loop
-              // when nothing changed.
-              const now = agents.backendRows().find((r) => agentKeyId(r.key) === id);
-              if (now && now.resultSerial !== sent) check();
-            });
-        }
+        if (shown) this.#markShownSeen(shown, check);
       } finally {
         checking = false;
       }
@@ -248,6 +303,7 @@ export class AgentActivityController {
       if (plain) this.#app.workspace.terminal(plain.pane)?.markAgentActivity(PANE_MARK[edge]);
     });
     const unsubStore = agents.subscribe(check);
+    const unsubRuns = this.#app.observedRuns.subscribe(check);
     const unsubWorkspace = this.#app.workspace.subscribe(check);
     const unsubShell = this.#app.subscribe(check);
     if (typeof document !== "undefined") {
@@ -258,6 +314,7 @@ export class AgentActivityController {
       unsubStart();
       unsubAttention();
       unsubStore();
+      unsubRuns();
       unsubWorkspace();
       unsubShell();
       for (const unsub of terminalSubs.values()) unsub();

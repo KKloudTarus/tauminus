@@ -942,7 +942,7 @@ fn nothing_is_lost_or_doubled_over_broken_connections() {
         loop {
             match tokio::time::timeout(SOON, events.recv()).await.unwrap() {
                 Some(TerminalEvent::Output(bytes)) => text.extend_from_slice(&bytes),
-                Some(TerminalEvent::Exited { code }) => {
+                Some(TerminalEvent::Exited { code, .. }) => {
                     assert_eq!(code, Some(0));
                     return text;
                 }
@@ -975,6 +975,38 @@ fn nothing_is_lost_or_doubled_over_broken_connections() {
 }
 
 /// The app runs, and its page takes nothing any more: no agent waits for it.
+/// A program killed by a signal ends its stream with the signal's number and
+/// no status, as its holder saw it.
+#[test]
+fn a_killed_program_says_its_signal() {
+    let home = Home::new();
+    let app = App::start(&home);
+    let (id, view) = app.open("stty -echo; echo ready; read a; kill -KILL $$");
+    view.wait("ready");
+    drop(app);
+    let dial = Breaking::new(&home, id, usize::MAX);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let end = runtime.block_on(async {
+        let mut held = attach(dial, session_of(id)).await.unwrap();
+        let go = TerminalInput::Data(b"go\n".to_vec());
+        held.stream.input.send(go).await.unwrap();
+        loop {
+            match tokio::time::timeout(SOON, held.stream.events.recv()).await {
+                Ok(Some(end @ TerminalEvent::Exited { .. })) => return end,
+                Ok(Some(_)) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+    });
+    assert_eq!(
+        end,
+        TerminalEvent::Exited {
+            code: None,
+            signal: Some(9)
+        }
+    );
+}
+
 #[test]
 fn a_page_that_hangs_holds_a_program_up_only_for_a_moment() {
     let home = Home::new();
@@ -1033,7 +1065,7 @@ fn a_hundred_megabytes_arrive_whole() {
         loop {
             match tokio::time::timeout(SOON, held.stream.events.recv()).await {
                 Ok(Some(TerminalEvent::Output(bytes))) => text.extend_from_slice(&bytes),
-                Ok(Some(TerminalEvent::Exited { code })) => {
+                Ok(Some(TerminalEvent::Exited { code, .. })) => {
                     assert_eq!(code, Some(0));
                     return (next, text);
                 }

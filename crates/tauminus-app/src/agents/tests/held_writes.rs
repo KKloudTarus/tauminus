@@ -312,7 +312,10 @@ async fn a_write_after_two_absences_waits_for_the_last_output() {
 #[tokio::test(start_paused = true)]
 async fn the_session_counts_the_last_event_too() {
     for end in [
-        TerminalEvent::Exited { code: Some(0) },
+        TerminalEvent::Exited {
+            code: Some(0),
+            signal: None,
+        },
         TerminalEvent::Lost,
         TerminalEvent::Closed,
     ] {

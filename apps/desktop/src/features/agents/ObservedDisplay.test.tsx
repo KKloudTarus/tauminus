@@ -13,11 +13,13 @@ import { fakeSessions } from "@/ipc/fake.ts";
 import { fakeAgents } from "@/ipc/fake-agents.ts";
 import type { AgentsClient } from "@/ipc/agents.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
+import { FakeLifecycle } from "@/ipc/fake-lifecycle.ts";
 import { FakeObservedAgents } from "@/ipc/fake-observed-agents.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import type { ObservedAgentView } from "@/ipc/observed-agents.ts";
 import { paneIds } from "@/features/workspace/layout.ts";
 import { HOME_TERMINAL } from "@/features/workspace/workspace.ts";
+import { ObservedAgentRow } from "./ObservedAgentRow.tsx";
 import { RUN_GONE } from "./run-activation.ts";
 
 let source: FakeObservedAgents;
@@ -39,6 +41,8 @@ function observed(patch: Partial<ObservedAgentView> & { sessionId: string }): Ob
     activity: "unknown",
     inputKind: null,
     result: null,
+    resultSerial: "0",
+    unseen: false,
     source: null,
     stale: false,
     revision: 1,
@@ -46,13 +50,14 @@ function observed(patch: Partial<ObservedAgentView> & { sessionId: string }): Ob
   };
 }
 
-async function boot(agentSessions: AgentsClient = fakeAgents) {
+async function boot(agentSessions: AgentsClient = fakeAgents, lifecycle?: FakeLifecycle) {
   const shell = new Workbench({
     sessions: fakeSessions,
     hosts: fakeHosts(),
     vault: fakeVault(),
     agentSessions,
     observedAgents: source,
+    ...(lifecycle ? { lifecycle } : {}),
     userAgent: "test",
     storage: undefined,
     root: document.documentElement,
@@ -307,7 +312,7 @@ it("silences stale attention and clears indicators on removal and replacement", 
   shell.workspace.focusPane(paneIds(tab.root)[0]!);
   source.put(observed({ sessionId: b!, activity: "needsInput", stale: true }));
   const row = agents().getByRole("button", { name: /found in terminal/ });
-  await expect.element(row).toHaveAccessibleName(/Needs input\. Last known$/);
+  await expect.element(row).toHaveAccessibleName(/Unknown\. Last known$/);
   // Stale: grouped as Unknown, and no way to it from the tab as attention.
   await expect.element(agents().getByRole("heading", { name: "Unknown (1)" })).toBeVisible();
   expect(page.getByRole("button", { name: /^Go to / }).elements()).toHaveLength(0);
@@ -418,16 +423,16 @@ it("counts a found run that waits once in Needs input, and only focuses it", asy
   shell.workspace.newTab(HOME_TERMINAL);
   const [behind] = await sessions(shell, 2);
   const front = shell.workspace.activeTab!.id;
-  await expect.element(footer("Nothing needs input")).toBeVisible();
+  await expect.element(footer("Nothing needs attention")).toBeVisible();
 
   source.put(observed({ sessionId: behind!, activity: "needsInput", inputKind: "permission" }));
-  await expect.element(footer("1 needs input")).toBeVisible();
+  await expect.element(footer("1 needs attention")).toBeVisible();
   await expect
-    .element(agents().getByRole("img", { name: "1 needs input", exact: true }))
+    .element(agents().getByRole("img", { name: "1 needs attention", exact: true }))
     .toBeInTheDocument();
-  await footer("1 needs input").click();
+  await footer("1 needs attention").click();
   const popover = page.getByRole("dialog", { name: "Needs input" });
-  await expect.element(popover.getByRole("heading", { name: "Needs input 1" })).toBeVisible();
+  await expect.element(popover.getByRole("heading", { name: "1 needs attention" })).toBeVisible();
   const entry = popover.getByRole("button", { name: /Claude Code/ });
   await expect.element(entry).toHaveLength(1);
   expect(entry.element().textContent).toContain("Needs input: permission · found in terminal");
@@ -441,12 +446,12 @@ it("counts a found run that waits once in Needs input, and only focuses it", asy
 
   // Stale or gone, it counts no more.
   source.put(observed({ sessionId: behind!, activity: "needsInput", stale: true, revision: 2 }));
-  await expect.element(footer("Nothing needs input")).toBeVisible();
+  await expect.element(footer("Nothing needs attention")).toBeVisible();
   source.put(observed({ sessionId: behind!, activity: "needsInput", revision: 3 }));
-  await expect.element(footer("1 needs input")).toBeVisible();
+  await expect.element(footer("1 needs attention")).toBeVisible();
   source.remove(`o${behind}`);
-  await expect.element(footer("Nothing needs input")).toBeVisible();
-  await footer("Nothing needs input").click();
+  await expect.element(footer("Nothing needs attention")).toBeVisible();
+  await footer("Nothing needs attention").click();
   await expect
     .element(
       page
@@ -454,4 +459,258 @@ it("counts a found run that waits once in Needs input, and only focuses it", asy
         .getByRole("button", { name: /Claude Code/ }),
     )
     .toHaveLength(0);
+});
+
+it("marks a found run's result seen once its pane is on show, and not before", async () => {
+  const shell = await boot();
+  shell.workspace.newTab(HOME_TERMINAL);
+  shell.workspace.newTab(HOME_TERMINAL);
+  const [behind, front] = await sessions(shell, 2);
+  const seen = vi.spyOn(source, "seen");
+  const done = { activity: "idle", result: "completed", resultSerial: "1", unseen: true } as const;
+  source.put(observed({ sessionId: behind!, ...done }));
+  const row = agents().getByRole("button", { name: /found in terminal/ });
+  await expect.element(row).toHaveAccessibleName(/\. Done\. Not opened yet$/);
+  await expect.element(agents().getByRole("heading", { name: "Done (1)" })).toBeVisible();
+  expect(seen).not.toHaveBeenCalled();
+
+  await row.click();
+  await expect.element(row).toHaveAccessibleName(/\. Idle$/);
+  expect(seen.mock.calls).toEqual([[`o${behind}`, "1"]]);
+
+  // A result that ends in the pane on show is seen at once.
+  source.put(observed({ sessionId: behind!, ...done, resultSerial: "2", revision: 3 }));
+  await expect.element(row).toHaveAccessibleName(/\. Idle$/);
+  expect(seen.mock.calls.at(-1)).toEqual([`o${behind}`, "2"]);
+  expect(front).not.toBe(behind);
+});
+
+it("focuses the pane of a found run's notice, and nothing once the run is replaced", async () => {
+  const lifecycle = new FakeLifecycle();
+  const shell = await boot(fakeAgents, lifecycle);
+  shell.workspace.newTab(HOME_TERMINAL);
+  shell.workspace.newTab(HOME_TERMINAL);
+  const [behind] = await sessions(shell, 2);
+  const front = shell.workspace.activeTab!.id;
+  const toasts: string[] = [];
+  shell.onToast((message) => toasts.push(message));
+  source.put(observed({ sessionId: behind!, observationId: "o9", generation: 2 }));
+  await expect.element(observedRows()).toBeVisible();
+
+  lifecycle.openObservedNotice("o8", 2);
+  lifecycle.openObservedNotice("o9", 3);
+  expect(shell.workspace.activeTab?.id).toBe(front);
+  expect(toasts).toEqual([]);
+
+  lifecycle.openObservedNotice("o9", 2);
+  expect(shell.workspace.activeTab?.id).not.toBe(front);
+});
+
+it("leads its group with an unseen found run and marks it not opened yet, until seen", async () => {
+  const shell = await boot();
+  expect(
+    shell.tabs.openPlainAgent(
+      { cli: "codex", hostId: null, projectId: null, folder: null, executable: null, args: [] },
+      "Codex",
+      "This computer",
+    ).ok,
+  ).toBe(true);
+  shell.workspace.newTab(HOME_TERMINAL);
+  shell.workspace.newTab(HOME_TERMINAL);
+  const [, behind] = await sessions(shell, 3);
+  fakeAgents.report(fakeAgents.rows()[0]!.key, {
+    activity: "needsInput",
+    inputKind: "permission",
+  });
+  const failed = { activity: "idle", result: "failed", resultSerial: "1", unseen: true } as const;
+  source.put(observed({ sessionId: behind!, ...failed }));
+
+  const found = () =>
+    [...agents().element().querySelectorAll("button[data-flyout-row]")].map((row) =>
+      row.hasAttribute("data-observed-row"),
+    );
+  const row = observedRows();
+  const weight = () => getComputedStyle(row.element().querySelector(".truncate")!).fontWeight;
+  await expect.element(agents().getByRole("heading", { name: "Needs input (2)" })).toBeVisible();
+  await expect.element(row).toHaveAccessibleName(/\. Failed\. Not opened yet$/);
+  expect(weight()).toBe("600");
+  expect(found()).toEqual([true, false]);
+  await agents().getByRole("button", { name: "Group agents by host" }).click();
+  await vi.waitFor(() => expect(found()).toEqual([true, false]));
+  await agents().getByRole("button", { name: "Group agents by status" }).click();
+
+  // Seen rows keep the managed one first.
+  source.put(
+    observed({ sessionId: behind!, ...failed, activity: "needsInput", unseen: false, revision: 2 }),
+  );
+  await expect.element(row).not.toHaveAccessibleName(/Not opened yet/);
+  expect(weight()).toBe("500");
+  expect(found()).toEqual([false, true]);
+});
+
+const plain = (shell: Workbench) =>
+  expect(
+    shell.tabs.openPlainAgent(
+      { cli: "codex", hostId: null, projectId: null, folder: null, executable: null, args: [] },
+      "Codex",
+      "This computer",
+    ).ok,
+  ).toBe(true);
+
+it("keeps the count in the open palette in step with observed runs", async () => {
+  const shell = await boot();
+  plain(shell);
+  shell.workspace.newTab(HOME_TERMINAL);
+  const [, found] = await sessions(shell, 2);
+  fakeAgents.report(fakeAgents.rows()[0]!.key, {
+    activity: "needsInput",
+    inputKind: "permission",
+  });
+  source.put(observed({ sessionId: found!, activity: "needsInput", inputKind: "permission" }));
+  shell.setPaletteOpen(true);
+  await page.getByRole("combobox", { name: "Search commands" }).fill("Needs input");
+  const option = page.getByRole("option", { name: /^Needs input/ });
+  await expect.poll(() => option.element().textContent).toBe("Needs input2 need attention");
+  source.put(observed({ sessionId: found!, activity: "working", revision: 2 }));
+  await expect.poll(() => option.element().textContent).toBe("Needs input1 needs attention");
+  source.put(observed({ sessionId: found!, activity: "needsInput", revision: 3 }));
+  await expect.poll(() => option.element().textContent).toBe("Needs input2 need attention");
+});
+
+/** The size and fill of each request's status mark in `within`. */
+const marks = (within: Element) =>
+  ["Needs input: permission", "Failed", "Needs input: question"].map((name) => {
+    const svg = within.querySelector(`[role="img"][aria-label="${name}"] svg`);
+    // Layout size: the popover may still be scaling in.
+    const box = svg && getComputedStyle(svg);
+    return box && [parseFloat(box.width), parseFloat(box.height), svg.getAttribute("fill")];
+  });
+
+it("marks the status of both sources in Needs input as the list does", async () => {
+  const shell = await boot();
+  plain(shell);
+  plain(shell);
+  shell.workspace.newTab(HOME_TERMINAL);
+  const [, , found] = await sessions(shell, 3);
+  const [asks, failed] = fakeAgents.rows().map((row) => row.key);
+  fakeAgents.report(asks!, { activity: "needsInput", inputKind: "permission" });
+  fakeAgents.report(failed!, { activity: "idle", result: "failed" });
+  source.put(observed({ sessionId: found!, activity: "needsInput", inputKind: "question" }));
+
+  const expected = [
+    [8, 8, "currentColor"],
+    [12, 12, "currentColor"],
+    [8, 8, "currentColor"],
+  ];
+  await expect.element(agents().getByRole("heading", { name: "Needs input (3)" })).toBeVisible();
+  expect(marks(agents().element())).toEqual(expected);
+  await page.getByRole("button", { name: "3 need attention" }).click();
+  const popover = page.getByRole("dialog", { name: "Needs input" });
+  await expect.element(popover).toBeVisible();
+  expect(marks(popover.element())).toEqual(expected);
+});
+
+/** Opens Needs input from the status bar and gives its Running sessions. */
+async function runningSessions() {
+  await page.getByRole("button", { name: "Nothing needs attention" }).click();
+  return page
+    .getByRole("dialog", { name: "Needs input" })
+    .getByRole("region", { name: "Running sessions" });
+}
+it("lists the working agents of both sources in Running sessions with their marks", async () => {
+  const shell = await boot();
+  plain(shell);
+  const agentTab = shell.workspace.getSnapshot().tabs[0]!;
+  shell.workspace.newTab(HOME_TERMINAL);
+  const typed = shell.workspace.activeTab!;
+  shell.workspace.newTab(HOME_TERMINAL);
+  const front = shell.workspace.activeTab!;
+  const [, found] = await sessions(shell, 3);
+  fakeAgents.report(fakeAgents.rows()[0]!.key, { activity: "working" });
+  source.put(observed({ sessionId: found!, cliId: "codex", activity: "working" }));
+  await expect.element(page.getByRole("button", { name: "Nothing needs attention" })).toBeVisible();
+
+  let running = await runningSessions();
+  const rows = running.getByRole("button");
+  await vi.waitFor(() => expect(rows.elements()).toHaveLength(2));
+  const working = () => running.element().querySelectorAll('[role="img"][aria-label="Working"]');
+  expect(working()).toHaveLength(2);
+  expect(running.element().querySelectorAll(".tm-spinner")).toHaveLength(2);
+  // Neither counts as attention.
+  await expect
+    .element(page.getByRole("heading", { name: "Nothing needs attention" }))
+    .toBeVisible();
+
+  // Reduced motion keeps both marks, still.
+  document.documentElement.setAttribute("data-motion", "reduced");
+  for (const mark of running.element().querySelectorAll(".tm-spinner")) {
+    expect(getComputedStyle(mark.querySelector(".tm-spinner-mark")!).display).toBe("block");
+    expect(getComputedStyle(mark.querySelector(".tm-spinner-arc")!).display).toBe("none");
+  }
+  document.documentElement.removeAttribute("data-motion");
+
+  // Each row opens its own pane.
+  await running.getByRole("button", { name: /found in terminal/ }).click();
+  expect(shell.workspace.activeTab?.id).toBe(typed.id);
+  shell.workspace.activateTab(front.id);
+  running = await runningSessions();
+  const managed = running
+    .getByRole("button")
+    .elements()
+    .find((row) => !/found in terminal/.test(row.textContent ?? ""));
+  await userEvent.click(managed!);
+  expect(shell.workspace.activeTab?.id).toBe(agentTab.id);
+});
+
+it("keeps both running actions while Codex cancellation waits for confirmation", async () => {
+  const shell = await boot();
+  plain(shell);
+  const managed = shell.workspace.activeTab!;
+  shell.workspace.newTab(HOME_TERMINAL);
+  const typed = shell.workspace.activeTab!;
+  shell.workspace.newTab(HOME_TERMINAL);
+  const [, found] = await sessions(shell, 3);
+  const { key } = fakeAgents.rows()[0]!;
+  fakeAgents.report(key, { activity: "working" });
+  source.put(observed({ sessionId: found!, cliId: "opencode", activity: "working" }));
+  await expect.element(agents().getByRole("heading", { name: "Working (2)" })).toBeVisible();
+  await agents().getByRole("button", { name: /^Actions for/ }).click();
+  await page.getByRole("menuitem", { name: "Cancel task" }).click();
+  await expect.element(agents().getByRole("img", { name: "Working. Cancelling…" })).toBeVisible();
+  await expect.element(agents().getByRole("heading", { name: "Working (2)" })).toBeVisible();
+
+  const running = await runningSessions();
+  await expect.element(running.getByRole("button")).toHaveLength(2);
+  await expect
+    .element(page.getByRole("heading", { name: "Nothing needs attention" }))
+    .toBeVisible();
+  await running.getByRole("button", { name: /OpenCode.*found in terminal/ }).click();
+  expect(shell.workspace.activeTab?.id).toBe(typed.id);
+  const reopened = await runningSessions();
+  await reopened.getByRole("button", { name: /Codex.*Cancelling…/ }).click();
+  expect(shell.workspace.activeTab?.id).toBe(managed.id);
+  fakeAgents.report(key, { activity: "idle", result: "cancelled" });
+  const remaining = await runningSessions();
+  await expect.element(remaining.getByRole("button")).toHaveLength(1);
+  await expect.element(remaining.getByRole("button", { name: /OpenCode/ })).toBeVisible();
+});
+
+it("shows the kind of a found run's request on a touch row", async () => {
+  const shell = await boot();
+  shell.workspace.newTab(HOME_TERMINAL);
+  const [found] = await sessions(shell, 1);
+  source.put(observed({ sessionId: found!, activity: "needsInput", inputKind: "permission" }));
+  await expect.element(observedRows()).toBeVisible();
+  await render(
+    <ul>
+      <ObservedAgentRow
+        run={shell.observedRuns.getSnapshot().runs[0]!}
+        rowId="touch"
+        shell={shell}
+        phone
+      />
+    </ul>,
+  );
+  const row = document.getElementById("touch")!;
+  await expect.element(page.elementLocator(row).getByText("permission")).toBeVisible();
 });

@@ -216,11 +216,16 @@ impl PaneScreen {
     /// A change whose `app` is missing or names another agent is dropped.
     /// Any program in the pane can write the sequence, such as a file the
     /// agent prints or a command it runs; both built-in agents send their
-    /// own id. Output that copies the agent's own id still passes. O(n).
+    /// own id. Output that copies the agent's own id still passes. A change
+    /// of a restore goes between [`PaneSignal::Restore`] marks. O(n).
     pub fn report(&mut self, changes: Vec<StatusChange>, out: &mut Vec<PaneSignal>) {
         for change in changes {
-            let (report, at) = match change {
-                StatusChange::Report { report, at } => (report, at),
+            let (report, at, restored) = match change {
+                StatusChange::Report {
+                    report,
+                    at,
+                    restored,
+                } => (report, at, restored),
                 StatusChange::Gap => {
                     out.push(PaneSignal::ReportsLost);
                     continue;
@@ -235,13 +240,22 @@ impl PaneScreen {
                 continue;
             }
             let evidence = Evidence::Osc7501(self.stamp(at), report.state);
-            out.push(match report.question {
+            let signal = match report.question {
                 Some(question) => PaneSignal::Question { evidence, question },
                 None => PaneSignal::Evidence {
                     evidence,
                     rule: None,
                 },
-            });
+            };
+            if restored {
+                out.extend([
+                    PaneSignal::Restore(true),
+                    signal,
+                    PaneSignal::Restore(false),
+                ]);
+            } else {
+                out.push(signal);
+            }
         }
     }
 

@@ -669,7 +669,10 @@ fn applied(state: AgentState, signals: &[PaneSignal]) -> AgentState {
             state.apply(*evidence)
         }
         PaneSignal::StillWorking(evidence) => state.apply(*evidence),
-        PaneSignal::Gap | PaneSignal::ReportsLost | PaneSignal::Redrawn => state,
+        PaneSignal::Gap
+        | PaneSignal::ReportsLost
+        | PaneSignal::Redrawn
+        | PaneSignal::Restore(_) => state,
     })
 }
 

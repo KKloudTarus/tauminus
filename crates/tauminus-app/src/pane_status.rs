@@ -15,15 +15,19 @@
 //! with them, after a root `clear`. That picture replaces these records: it
 //! is read apart from them, and only a difference becomes a change. A picture
 //! with no `clear`, from a holder that keeps none, leaves them as they are.
+//! The first picture of a terminal from before this run of the app restores
+//! them: what it shows is old news, which no notice tells.
 //! A picture of output the session did not have also drops what the live
 //! scanner had half read: the rest of that sequence was lost.
 
+use std::hash::{BuildHasher as _, BuildHasherDefault, DefaultHasher};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tauminus_domain::agent_status::HostTime;
 use tauminus_domain::osc_status::{
-    OscScanner, OscSignal, StatusRecords, StatusReport, StatusState,
+    AgentQuestion, OscScanner, OscSignal, StatusRecords, StatusReport, StatusState,
 };
 
 /// The scanner and records of one session.
@@ -33,6 +37,11 @@ pub struct PaneStatus {
     records: Mutex<StatusRecords>,
     /// The holder's records in the picture being painted.
     painted: Mutex<Option<Painted>>,
+    /// The last picture to end restored a terminal from before this run.
+    restored: AtomicBool,
+    /// No picture and no output came yet of a terminal from before this run:
+    /// its first picture restores it.
+    awaiting_restore: AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -90,7 +99,7 @@ impl PaneStatus {
 
     /// Reads a piece of the picture. A query in it is not answered, and its
     /// reports touch no record yet. A question's text is kept only with
-    /// `text`. O(n).
+    /// `text`, else what [`unread`] leaves of it. O(n).
     pub(crate) fn repaint(&self, bytes: &[u8], text: bool) {
         let mut painted = lock(&self.painted);
         let Some(painted) = painted.as_mut() else {
@@ -102,19 +111,47 @@ impl PaneStatus {
             };
             painted.cleared |= report.state == StatusState::Clear && report.id.is_none();
             if !text {
-                report.question = None;
+                report.question = report.question.as_ref().map(unread);
             }
             painted.records.apply(report, HostTime(0));
         }
     }
 
-    /// The picture is whole: its records replace these. Returns whether a
-    /// change now waits that did not before.
+    /// The picture is whole: its records replace these. The first picture of
+    /// a terminal from before this run of the app restores them: what it
+    /// shows is old news. Returns whether a change now waits that did not
+    /// before.
     pub(crate) fn repaint_end(&self) -> bool {
+        let restore = self.awaiting_restore.swap(false, Ordering::Relaxed);
+        self.restored.store(restore, Ordering::Relaxed);
         let Some(painted) = lock(&self.painted).take().filter(|one| one.cleared) else {
             return false;
         };
-        lock(&self.records).replace(painted.records, now())
+        let mut records = lock(&self.records);
+        if restore {
+            records.restore(painted.records, now())
+        } else {
+            records.replace(painted.records, now())
+        }
+    }
+
+    /// `kept`: the session is from before this run of the app, so its first
+    /// picture, before any output, restores it.
+    pub(crate) fn await_restore(&self, kept: bool) {
+        self.awaiting_restore.store(kept, Ordering::Relaxed);
+    }
+
+    /// The session printed: a picture after this is no restore, and the
+    /// screen is no longer only the restored one.
+    pub(crate) fn live_output(&self) {
+        self.awaiting_restore.store(false, Ordering::Relaxed);
+        self.restored.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether the screen is what the last picture restored ([`Self::repaint_end`]).
+    /// Read by the pump's taps as it ends.
+    pub fn restored(&self) -> bool {
+        self.restored.load(Ordering::Relaxed)
     }
 
     /// The records. Hold the guard only to read or change them.
@@ -126,6 +163,16 @@ impl PaneStatus {
     /// sequence it broke off in is not finished by what comes next.
     pub(crate) fn output_resumed(&self) {
         *lock(&self.scanner) = OscScanner::new();
+    }
+}
+
+/// Stands for a question where no text is kept: it holds none of its text or
+/// keys, and is equal only for the same question.
+pub(crate) fn unread(question: &AgentQuestion) -> AgentQuestion {
+    let digest = BuildHasherDefault::<DefaultHasher>::default().hash_one(question);
+    AgentQuestion {
+        text: format!("{digest:016x}"),
+        keys: Vec::new(),
     }
 }
 

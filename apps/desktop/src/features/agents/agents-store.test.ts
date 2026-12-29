@@ -7,7 +7,13 @@ import type { AgentListEventView, AgentRowView } from "@/ipc/agents.ts";
 import { FakeAgents, fakeStartOrder } from "@/ipc/fake-agents.ts";
 import { agentKeyId } from "@/ipc/agents.ts";
 
-import { AgentsStore } from "./agents-store.ts";
+import { AgentsStore, type AgentsSnapshot } from "./agents-store.ts";
+import { attentionCount } from "./live-runs.ts";
+
+/** The count every surface shows, of the store's rows alone. */
+function waiting(snapshot: AgentsSnapshot): number {
+  return attentionCount(snapshot.rows, []);
+}
 
 /** A client whose `list` waits for {@link resolveList} before it settles. */
 class DeferredListAgents extends FakeAgents {
@@ -166,15 +172,15 @@ describe("AgentsStore", () => {
     expect(desktop.getSnapshot().rows[0]?.cancelling).toBe(true);
     expect(phone.getSnapshot().rows[0]?.cancelling).toBeUndefined();
     expect(desktop.isCancelling(id)).toBe(true);
-    expect(desktop.getSnapshot().needsInput).toBe(1);
+    expect(waiting(desktop.getSnapshot())).toBe(1);
     expect(phone.isCancelling(id)).toBe(false);
-    expect(phone.getSnapshot().needsInput).toBe(1);
+    expect(waiting(phone.getSnapshot())).toBe(1);
     // A fresh confirmation can repeat the permission prompt at the same timestamp.
     client.report(key, { activity: "needsInput", inputKind: "permission" });
     expect(desktop.isCancelling(id)).toBe(false);
     delivered();
     await pending;
-    expect(desktop.getSnapshot().needsInput).toBe(1);
+    expect(waiting(desktop.getSnapshot())).toBe(1);
     expect(error).not.toHaveBeenCalled();
     desktop.dispose();
     phone.dispose();
@@ -261,8 +267,8 @@ describe("AgentsStore", () => {
 
     const snap = store.getSnapshot();
     expect(snap.rows).toHaveLength(2);
-    expect(snap.groups.map((group) => group.id)).toEqual(["attention", "progress"]);
-    expect(snap.needsInput).toBe(1);
+    expect(snap.groups.map((group) => group.id)).toEqual(["attention", "working"]);
+    expect(waiting(snap)).toBe(1);
   });
 
   it("keeps a row's place when it changes only changedMs or stale", async () => {
@@ -318,13 +324,13 @@ describe("AgentsStore", () => {
       folder: null,
       executable: null,
     });
-    expect(store.getSnapshot().needsInput).toBe(0);
+    expect(waiting(store.getSnapshot())).toBe(0);
     fake.report(a, { activity: "needsInput", inputKind: "question" });
     await settle();
-    expect(store.getSnapshot().needsInput).toBe(1);
+    expect(waiting(store.getSnapshot())).toBe(1);
     fake.report(a, { activity: "working", inputKind: null });
     await settle();
-    expect(store.getSnapshot().needsInput).toBe(0);
+    expect(waiting(store.getSnapshot())).toBe(0);
   });
 
   it("stops the listener on dispose", async () => {
@@ -459,3 +465,26 @@ describe("AgentsStore", () => {
     store.dispose();
   });
 });
+
+it.each(["interrupted", "unconfirmed", "cancelled"] as const)(
+  "marks a seen %s result unread unless the user cancelled it",
+  async (result) => {
+    const fake = new FakeAgents();
+    const store = new AgentsStore(fake);
+    store.start();
+    await settle();
+    const key = fake.openPlain({
+      hostId: null,
+      cli: "codex",
+      args: [],
+      projectId: null,
+      folder: null,
+      executable: null,
+    });
+    fake.report(key, { activity: "idle", result, unseen: false });
+    await settle();
+    store.markUnread(key);
+    expect(store.getSnapshot().rows[0]?.unseen).toBe(result !== "cancelled");
+    store.dispose();
+  },
+);

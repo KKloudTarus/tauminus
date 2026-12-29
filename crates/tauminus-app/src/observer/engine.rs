@@ -849,7 +849,11 @@ impl RunTracker {
         };
         let generation = pane.generation;
         let _ = match change {
-            StatusChange::Report { report, at } => {
+            StatusChange::Report {
+                report,
+                at,
+                restored,
+            } => {
                 self.reports += 1;
                 let stamp = Stamp {
                     seq: self.reports,
@@ -857,7 +861,12 @@ impl RunTracker {
                 };
                 batch
                     .status_report(session, generation, process, &report, stamp)
-                    .map(|_| ())
+                    .and_then(|_| {
+                        if restored {
+                            batch.restored(session, generation, process)?;
+                        }
+                        Ok(())
+                    })
             }
             StatusChange::Gap => batch.status_gap(session, generation, process),
             // An observed run has no hook whose question it would answer.
