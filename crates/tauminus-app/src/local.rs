@@ -530,9 +530,10 @@ mod tests {
                 *self.0.lock().unwrap() = Some(warning.to_owned());
             }
         }
+        for pid in [Some(4711), None] {
         let record: Arc<dyn KeptShells> = Arc::new(DurableLost(
             std::sync::atomic::AtomicBool::new(true),
-            KeptState::Orphaned { pid: Some(4711) },
+            KeptState::Orphaned { pid },
         ));
         let app = shells();
         assert!(app.restore(&record, None));
@@ -543,9 +544,14 @@ mod tests {
             .unwrap();
         let words = words.lock().unwrap();
         let words = words.as_deref().expect("generated recovery warning");
-        assert!(words.contains("still runs"));
-        assert!(words.contains("4711"));
+        if pid.is_some() {
+            assert!(words.contains("still runs (process 4711)"));
+        } else {
+            assert!(words.contains("may still run"));
+            assert!(!words.contains("process "));
+        }
         assert_eq!(record.list().unwrap().len(), 1);
+        }
     }
 
     #[tokio::test]

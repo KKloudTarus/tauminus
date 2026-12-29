@@ -551,11 +551,14 @@ describe("a terminal that shows a session already running", () => {
     { renderer: "dom", host: true, restored: true },
     { renderer: "webgl", host: true, restored: false },
     { renderer: "webgl", host: true, restored: true },
-  ] as const)(
-    "exposes the generated surviving-program warning in the accessible status with $renderer, host $host, restored $restored",
-    async ({ renderer, host, restored }) => {
+  ].flatMap((one) =>
+    (one.restored ? [RECOVERY_WARNING, "This session was lost. Its program may still run, without a terminal."] : [RECOVERY_WARNING])
+      .map((warning) => ({ ...one, warning })),
+  ))(
+    "exposes the generated surviving-program warning in the accessible status with $renderer, host $host, restored $restored, $warning",
+    async ({ renderer, host, restored, warning }) => {
       const sessions = restored
-        ? lostSession(SIZE, true, RECOVERY_WARNING)
+        ? lostSession(SIZE, true, warning)
         : new LiveSession("private-terminal-output");
       const controller = adopt(sessions, {
         renderer,
@@ -568,10 +571,15 @@ describe("a terminal that shows a session already running", () => {
       );
       await painted(controller);
       await expect.poll(() => controller.rendererKind).toBe(renderer);
-      if (!restored) await print(controller, sessions, `\r\n${RECOVERY_WARNING}\r\n`);
-      sessions.events.onExit(null, true, sessions.at, RECOVERY_WARNING);
+      if (!restored) await print(controller, sessions, `\r\n${warning}\r\n`);
+      const status = view.getByRole("status").filter({ hasText: warning });
+      sessions.session.shown.mockImplementation(async () => {
+        expect(status.element().textContent).toContain(warning);
+        if (!warning.includes("process "))
+          expect(status.element().textContent).not.toContain("process ");
+      });
+      sessions.events.onExit(null, true, sessions.at, warning);
       await vi.waitFor(() => expect(sessions.session.shown).toHaveBeenCalledTimes(1));
-      const status = view.getByRole("status").filter({ hasText: RECOVERY_WARNING });
       await expect.element(status).toBeInTheDocument();
       expect(status.element().textContent).not.toContain("private-terminal-output");
       await frames();
