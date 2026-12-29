@@ -597,8 +597,12 @@ export class Workbench {
    */
   coverWorkArea(focus: () => boolean): () => void {
     this.#cover = focus;
+    this.agentActivity.coverChanged();
     return () => {
-      if (this.#cover === focus) this.#cover = undefined;
+      if (this.#cover !== focus) return;
+      this.#cover = undefined;
+      // Switching projects can put another editor over the pane in the same render.
+      queueMicrotask(() => this.agentActivity.coverChanged());
     };
   }
 

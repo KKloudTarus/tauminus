@@ -45,6 +45,11 @@ export class AgentActivityController {
 
   /** Stops the Agents seen watcher. */
   #stopSeenWatch: (() => void) | undefined;
+  #checkShown: (() => void) | undefined;
+
+  coverChanged(): void {
+    this.#checkShown?.();
+  }
 
   /** The result keys a `seen` call is already in flight for, so none repeats. */
   readonly #seenPending = new Set<string>();
@@ -158,10 +163,7 @@ export class AgentActivityController {
 
   showNoticePane(): void {
     if (this.#showPhoneTerminal) this.#showPhoneTerminal();
-    else {
-      this.#app.savedWorkspaces.closeStart(false);
-      this.#app.focusShownPane();
-    }
+    else this.#app.savedWorkspaces.closeStart(false);
   }
 
   /** A click on the notice of a found run: its pane, while that run is in it. */
@@ -322,6 +324,7 @@ export class AgentActivityController {
         followTerminals();
         const visible =
           this.#phoneTerminalVisible &&
+          !this.#app.workAreaCovered() &&
           !this.#app.start.getSnapshot().open &&
           !(typeof document !== "undefined" && document.hidden);
         const focused = visible ? onShow(true) : undefined;
@@ -364,6 +367,7 @@ export class AgentActivityController {
       this.#seenBlocked.clear();
       check();
     };
+    this.#checkShown = check;
     const unsubStart = this.#app.start.subscribe(check);
     const unsubAttention = agents.onAttention((row, edge) => {
       const plain = this.plainAgentPane(row.key);
@@ -378,6 +382,7 @@ export class AgentActivityController {
       window.addEventListener("focus", onVisibility);
     }
     this.#stopSeenWatch = () => {
+      this.#checkShown = undefined;
       unsubStart();
       unsubAttention();
       unsubStore();
