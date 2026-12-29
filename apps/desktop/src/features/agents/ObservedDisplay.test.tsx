@@ -10,13 +10,18 @@ import { render } from "vitest-browser-react";
 import { Root } from "@/app/Root.tsx";
 import { Workbench } from "@/app/workbench.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
-import { fakeAgents } from "@/ipc/fake-agents.ts";
-import type { AgentsClient } from "@/ipc/agents.ts";
+import { fakeAgents, fakeStartOrder } from "@/ipc/fake-agents.ts";
+import {
+  type AgentListEventView,
+  type AgentRowView,
+  agentKeyId,
+  type AgentsClient,
+} from "@/ipc/agents.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { FakeLifecycle } from "@/ipc/fake-lifecycle.ts";
 import { FakeObservedAgents } from "@/ipc/fake-observed-agents.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
-import type { ObservedAgentView } from "@/ipc/observed-agents.ts";
+import type { ObservedAgentSource, ObservedAgentView } from "@/ipc/observed-agents.ts";
 import { paneIds } from "@/features/workspace/layout.ts";
 import { HOME_TERMINAL } from "@/features/workspace/workspace.ts";
 import { ObservedAgentRow } from "./ObservedAgentRow.tsx";
@@ -47,7 +52,46 @@ function observed(patch: Partial<ObservedAgentView> & { sessionId: string }): Ob
     rule: null,
     stale: false,
     revision: 1,
+    startOrder: fakeStartOrder(0, fakeAgents.now + 1_000),
     ...patch,
+  };
+}
+
+/** A client whose row snapshots arrive in reverse, as a map can hand them out. */
+function reversedSnapshots(client: AgentsClient): AgentsClient {
+  return new Proxy(client, {
+    get(target, key) {
+      if (key === "list") {
+        return (onEvent: (event: AgentListEventView) => void) => {
+          const rows = new Map<string, AgentRowView>();
+          const snapshot = (): AgentListEventView => ({
+            kind: "rows",
+            rows: [...rows.values()].toReversed(),
+          });
+          return target.list((event) => {
+            if (event.kind === "rows") {
+              rows.clear();
+              for (const row of event.rows) rows.set(agentKeyId(row.key), row);
+            } else if (event.kind === "row") {
+              rows.set(agentKeyId(event.row.key), event.row);
+            } else {
+              rows.delete(agentKeyId(event.key));
+            }
+            onEvent(snapshot());
+          });
+        };
+      }
+      const value: unknown = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+function reversedSource(): ObservedAgentSource {
+  return {
+    getRows: () => source.getRows().toReversed(),
+    subscribe: source.subscribe,
+    seen: (id, serial) => source.seen(id, serial),
   };
 }
 
@@ -55,13 +99,14 @@ async function boot(
   agentSessions: AgentsClient = fakeAgents,
   lifecycle?: FakeLifecycle,
   width = 1400,
+  observedSource: ObservedAgentSource = source,
 ) {
   const shell = new Workbench({
     sessions: fakeSessions,
     hosts: fakeHosts(),
     vault: fakeVault(),
     agentSessions,
-    observedAgents: source,
+    observedAgents: observedSource,
     ...(lifecycle ? { lifecycle } : {}),
     userAgent: "test",
     storage: undefined,
@@ -112,6 +157,221 @@ async function sessions(shell: Workbench, count: number): Promise<string[]> {
 
 const agents = () => page.getByRole("region", { name: "Agents" });
 const observedRows = () => agents().getByRole("button", { name: /found in terminal/ });
+const mixedRunOrder = () =>
+  Array.from(agents().element().querySelectorAll("button[data-flyout-row]")).map((row) =>
+    row.hasAttribute("data-observed-row")
+      ? `observed:${row.getAttribute("data-observed-row")}`
+      : `managed:${(row.getAttribute("aria-label") ?? "").split(".")[0]}`,
+  );
+
+it.each(["observed", "managed"] as const)(
+  "keeps mixed working runs in start order when %s starts first, including after output",
+  async (first) => {
+    const shell = await boot();
+    const at =
+      first === "observed" ? { observed: 1000, managed: 2000 } : { observed: 2000, managed: 1000 };
+    let found: ObservedAgentView | undefined;
+    const startObserved = async () => {
+      shell.workspace.newTab(HOME_TERMINAL);
+      const tab = shell.workspace.activeTab!;
+      await sessions(shell, shell.workspace.getSnapshot().tabs.length);
+      found = observed({
+        sessionId: shell.workspace.terminal(tab.focused)!.sessionId!,
+        observationId: "obs",
+        cliId: "codex",
+        activity: "working",
+        startOrder: fakeStartOrder(1, at.observed),
+      });
+      source.put(found);
+      await expect.element(observedRows()).toHaveLength(1);
+    };
+    const startManaged = async () => {
+      fakeAgents.now = at.managed;
+      const opened = shell.tabs.openPlainAgent(
+        {
+          cli: "claude-code",
+          hostId: null,
+          projectId: null,
+          folder: null,
+          executable: null,
+          args: [],
+        },
+        "Managed",
+        "This computer",
+      );
+      if (!opened.ok) throw new Error("managed run did not open");
+      await sessions(shell, shell.workspace.getSnapshot().tabs.length);
+      const row = fakeAgents.rows().at(-1)!;
+      fakeAgents.report(row.key, { activity: "working" });
+    };
+    const starts =
+      first === "observed"
+        ? ([startObserved, startManaged] as const)
+        : ([startManaged, startObserved] as const);
+    await starts[0]();
+    await starts[1]();
+    const expected =
+      first === "observed"
+        ? ["observed:obs", "managed:Managed"]
+        : ["managed:Managed", "observed:obs"];
+    await vi.waitFor(() => expect(mixedRunOrder()).toEqual(expected));
+    const managed = fakeAgents.rows().at(-1)!;
+    fakeAgents.report(managed.key, { activity: "working", confirmedMs: fakeAgents.now + 1000 });
+    source.put({ ...found!, revision: found!.revision + 1 });
+    await vi.waitFor(() => expect(mixedRunOrder()).toEqual(expected));
+  },
+);
+
+it.each([false, true])(
+  "orders mixed working runs by known start time across reversed snapshots and stable ties (%s)",
+  async (reversed) => {
+    fakeAgents.now = 1000;
+    const shell = await boot(
+      reversed ? reversedSnapshots(fakeAgents) : fakeAgents,
+      undefined,
+      1400,
+      reversed ? reversedSource() : source,
+    );
+    const startObserved = async (id: string, label: string, at: number, sequence: number) => {
+      shell.workspace.newTab(HOME_TERMINAL);
+      const tab = shell.workspace.activeTab!;
+      shell.workspace.renameTab(tab.id, label);
+      await sessions(shell, shell.workspace.getSnapshot().tabs.length);
+      source.put(
+        observed({
+          sessionId: shell.workspace.terminal(tab.focused)!.sessionId!,
+          observationId: id,
+          cliId: "codex",
+          activity: "working",
+          startOrder: fakeStartOrder(sequence, at),
+        }),
+      );
+      await vi.waitFor(() => expect(mixedRunOrder()).toContain(`observed:${id}`));
+    };
+    const startManaged = async (label: string, at: number) => {
+      fakeAgents.now = at;
+      const opened = shell.tabs.openPlainAgent(
+        {
+          cli: "claude-code",
+          hostId: null,
+          projectId: null,
+          folder: null,
+          executable: null,
+          args: [],
+        },
+        label,
+        "This computer",
+      );
+      if (!opened.ok) throw new Error("managed run did not open");
+      await sessions(shell, shell.workspace.getSnapshot().tabs.length);
+      const row = fakeAgents.rows().at(-1)!;
+      fakeAgents.report(row.key, { activity: "working" });
+      return row;
+    };
+    await startObserved("obs-a", "Obs A", 1000, 1);
+    const managedA = await startManaged("Managed A", 1000);
+    await startObserved("obs-b", "Obs B", 2000, 2);
+    const managedB = await startManaged("Managed B", 2000);
+    const expected = ["managed:Managed A", "observed:obs-a", "managed:Managed B", "observed:obs-b"];
+    await vi.waitFor(() => expect(mixedRunOrder()).toEqual(expected));
+
+    // Output and confirmations leave the order alone.
+    fakeAgents.report(managedA.key, { activity: "working", confirmedMs: fakeAgents.now + 1000 });
+    fakeAgents.report(managedB.key, { activity: "working", confirmedMs: fakeAgents.now + 2000 });
+    for (const id of ["obs-a", "obs-b"]) {
+      const row = source.getRows().find((run) => run.observationId === id)!;
+      source.put({ ...row, revision: row.revision + 1 });
+    }
+    await vi.waitFor(() => expect(mixedRunOrder()).toEqual(expected));
+  },
+);
+
+it.each(["managed", "observed"] as const)(
+  "puts the newer %s result first while unread and restores order when read",
+  async (newer) => {
+    const shell = await boot();
+    let found: ObservedAgentView | undefined;
+    let managedTab: string | undefined;
+    const startObserved = async (id: string, label: string, at: number) => {
+      shell.workspace.newTab(HOME_TERMINAL);
+      const tab = shell.workspace.activeTab!;
+      shell.workspace.renameTab(tab.id, label);
+      await sessions(shell, shell.workspace.getSnapshot().tabs.length);
+      found = observed({
+        sessionId: shell.workspace.terminal(tab.focused)!.sessionId!,
+        observationId: id,
+        cliId: "codex",
+        activity: "needsInput",
+        inputKind: "permission",
+        result: "failed",
+        resultSerial: "1",
+        unseen: false,
+        startOrder: fakeStartOrder(1, at),
+      });
+      source.put(found);
+      await vi.waitFor(() => expect(mixedRunOrder()).toContain(`observed:${id}`));
+    };
+    const startManaged = async (label: string, at: number) => {
+      fakeAgents.now = at;
+      const opened = shell.tabs.openPlainAgent(
+        {
+          cli: "claude-code",
+          hostId: null,
+          projectId: null,
+          folder: null,
+          executable: null,
+          args: [],
+        },
+        label,
+        "This computer",
+      );
+      if (!opened.ok) throw new Error("managed run did not open");
+      managedTab = shell.workspace.activeTab!.id;
+      await sessions(shell, shell.workspace.getSnapshot().tabs.length);
+      const row = fakeAgents.rows().at(-1)!;
+      fakeAgents.report(row.key, { activity: "working" });
+      fakeAgents.report(row.key, {
+        activity: "needsInput",
+        inputKind: "permission",
+        result: "failed",
+        unseen: false,
+      });
+    };
+    let original: string[];
+    let unread: string[];
+    if (newer === "managed") {
+      await startObserved("obs-old", "Obs Old", 1000);
+      await startManaged("Managed New", 2000);
+      original = ["observed:obs-old", "managed:Managed New"];
+      unread = ["managed:Managed New", "observed:obs-old"];
+    } else {
+      await startManaged("Managed Old", 1000);
+      await startObserved("obs-new", "Obs New", 2000);
+      original = ["managed:Managed Old", "observed:obs-new"];
+      unread = ["observed:obs-new", "managed:Managed Old"];
+    }
+    await vi.waitFor(() => expect(mixedRunOrder()).toEqual(original));
+    // An unseen result in a background pane stays unseen, as #1206 decides it.
+    shell.workspace.activateTab(managedTab!);
+    if (newer === "managed") {
+      await agents().getByRole("button", { name: "Actions for Managed New", exact: true }).click();
+      await page.getByRole("menuitem", { name: "Mark as unread" }).click();
+    } else {
+      source.put({ ...found!, unseen: true, revision: found!.revision + 1 });
+    }
+    await vi.waitFor(() => expect(mixedRunOrder()).toEqual(unread));
+
+    if (newer === "managed") {
+      await agents().getByRole("button", { name: "Actions for Managed New", exact: true }).click();
+      await page.getByRole("menuitem", { name: "Mark as read" }).click();
+    } else {
+      await agents()
+        .getByRole("button", { name: /^Obs New\. / })
+        .click();
+    }
+    await vi.waitFor(() => expect(mixedRunOrder()).toEqual(original));
+  },
+);
 
 it("lists a run in a background tab once, under the name the user gave the tab, and focuses it on click", async () => {
   const shell = await boot();

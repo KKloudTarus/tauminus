@@ -992,8 +992,9 @@ fn manage_agents<R: tauri::Runtime>(
     // and the producer then stays off rather than feed a hub nobody reads.
     // Both happen in setup, before any session attaches: also before those of
     // the last run are looked for, since a pane is observed from its attach on.
-    let hub = Arc::new(tauminus_app::observer::ObservationHub::new(
+    let hub = Arc::new(tauminus_app::observer::ObservationHub::with_clock(
         observed_agents::OBSERVER_MODE,
+        agents::now,
     ));
     if app.manage(observed_agents::ObservedAgents::new(hub.clone())) {
         let probe = tauminus_pty::local_probe();

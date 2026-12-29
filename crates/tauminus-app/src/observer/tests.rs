@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use tauminus_domain::agent_launch::{AgentCli, AgentMode, LaunchToken};
 use tauminus_domain::agent_status::{
     Activity, HostTime, InputKind, ScreenReport, Source, Stamp, TurnResult,
 };
@@ -17,11 +18,13 @@ use super::fake::{
     status,
 };
 use super::*;
+use crate::agents::{AgentRow, AgentSessions, StartRequest};
 use crate::ports::{
     Candidate, CliId, ConnectionInstance, ExitWatchError, ForegroundProbe, ForegroundRead,
     ObserverCapability, PaneBinding, ProbeRoot, ReadFailure, RunGeneration, StablePane,
     Unavailable, UnsupportedReason,
 };
+use crate::{SessionConfig, SessionManager};
 
 fn sid(n: u64) -> SessionId {
     SessionId::new(n.into())
@@ -2022,4 +2025,175 @@ fn a_report_only_run_counts_each_request() {
     assert_eq!(p.hub.snapshot().rows[0].status.activity, Activity::Unknown);
     followed(&p.hub, 1, g, &blocked, 7).unwrap();
     assert_eq!(request(), 4, "asked after a clear");
+}
+
+/// A hub on a test's clock, with the local probe supported.
+fn producer_at(clock: &Arc<AtomicU64>) -> FakeProducer {
+    let clock = Arc::clone(clock);
+    let hub = ObservationHub::with_clock(ObserverMode::Passive, move || {
+        HostTime(clock.load(Ordering::SeqCst))
+    });
+    hub.register_backend(HostRef::Local, ObserverCapability::Supported);
+    FakeProducer::over(Arc::new(hub))
+}
+
+/// A managed record made now, with launch key `n`.
+fn managed_now(agents: &AgentSessions, n: u8) -> AgentRow {
+    let launch = LaunchToken::from_bytes([n; 16]);
+    let key = agents.reserve_plain(&HostRef::Local, &launch);
+    let request = StartRequest {
+        host: HostRef::Local,
+        cli: AgentCli::ClaudeCode,
+        mode: AgentMode::Normal,
+        args: Vec::new(),
+        project: None,
+        folder: None,
+        executable: None,
+    };
+    let key = agents
+        .record_plain(request, key, launch, None, None)
+        .unwrap();
+    agents.row(&key).unwrap()
+}
+
+#[test]
+fn an_observed_run_takes_its_start_order_from_the_host_clock_and_keeps_it() {
+    let clock = Arc::new(AtomicU64::new(0));
+    let p = producer_at(&clock);
+    let g = p.attach_as(in_pane(1, 1));
+    clock.store(1000, Ordering::SeqCst);
+    p.found(1, g, "claude-code", 10).unwrap();
+    let first = p.hub.snapshot().rows[0].clone();
+
+    // Output and status updates change the row and its revision, not its order.
+    clock.store(1500, Ordering::SeqCst);
+    let working = said(StatusState::Working, Some("claude-code"));
+    let stamp = Stamp {
+        seq: 1,
+        at: HostTime(9),
+    };
+    p.hub
+        .batch(|b| b.status_report(sid(1), g, identity(10), &working, stamp))
+        .unwrap();
+    p.stale(1, g).unwrap();
+    let changed = p.hub.snapshot().rows[0].clone();
+    assert_eq!(changed.id, first.id);
+    assert!(changed.revision > first.revision);
+    assert_eq!(changed.start_order, first.start_order);
+
+    // Reattachment to the same run keeps its value.
+    clock.store(2500, Ordering::SeqCst);
+    let rebound = p.rebind_to(1, in_pane(2, 1)).unwrap();
+    let reattached = p.hub.snapshot().rows[0].clone();
+    assert_eq!((reattached.id, reattached.session), (first.id, sid(2)));
+    assert_eq!(reattached.start_order, first.start_order);
+    clock.store(3000, Ordering::SeqCst);
+    p.found(2, rebound, "claude-code", 10).unwrap();
+    assert_eq!(p.hub.snapshot().rows[0].start_order, first.start_order);
+
+    // A replacement gets a new value. Its process started earlier than the
+    // first one, so the order cannot be sorting on the process's own time.
+    clock.store(4000, Ordering::SeqCst);
+    let next = p.exited(2, rebound, 10).unwrap();
+    p.found(2, next, "codex", 2).unwrap();
+    let replaced = p.hub.snapshot().rows[0].clone();
+    assert_ne!(replaced.id, first.id);
+    assert!(replaced.start_order > first.start_order);
+    assert!(identity(2).started() < identity(10).started());
+}
+
+#[test]
+fn a_report_only_run_keeps_its_start_order_and_a_replacement_gets_a_new_one() {
+    let clock = Arc::new(AtomicU64::new(0));
+    let p = producer_at(&clock);
+    let g = p.hub.claim_reports(ssh(1).binding, false).unwrap();
+    clock.store(1000, Ordering::SeqCst);
+    let working = said(StatusState::Working, Some("claude-code"));
+    let stamp = Stamp {
+        seq: 1,
+        at: HostTime(9_000_000),
+    };
+    p.hub
+        .batch(|b| b.followed_report(sid(1), g, &working, stamp, false))
+        .unwrap();
+    let first = p.hub.snapshot().rows[0].clone();
+
+    clock.store(1500, Ordering::SeqCst);
+    let done = said(StatusState::Done, Some("claude-code"));
+    followed(&p.hub, 1, g, &done, 2).unwrap();
+    p.hub.batch(|b| b.mark_stale(sid(1), g)).unwrap();
+    p.hub.batch(|b| b.reports_back(sid(1), g)).unwrap();
+    let updated = p.hub.snapshot().rows[0].clone();
+    assert_eq!(updated.id, first.id);
+    assert!(updated.revision > first.revision);
+    assert_eq!(updated.start_order, first.start_order);
+
+    clock.store(2000, Ordering::SeqCst);
+    let codex = said(StatusState::Working, Some("codex"));
+    let next = followed(&p.hub, 1, g, &codex, 3).unwrap();
+    assert_ne!(next, g);
+    let replaced = p.hub.snapshot().rows[0].clone();
+    assert_ne!(replaced.id, first.id);
+    assert!(replaced.start_order > first.start_order);
+}
+
+#[test]
+fn managed_and_observed_start_orders_share_the_host_clock_and_format() {
+    let clock = Arc::new(AtomicU64::new(0));
+    let tick = {
+        let clock = Arc::clone(&clock);
+        move || HostTime(clock.load(Ordering::SeqCst))
+    };
+    let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
+    let agents = AgentSessions::new(Arc::clone(&sessions), tick.clone());
+    let hub = ObservationHub::with_clock(ObserverMode::Passive, tick);
+    assert!(hub.register_backend(HostRef::Local, ObserverCapability::Supported));
+    let p = FakeProducer::over(Arc::new(hub));
+
+    clock.store(1000, Ordering::SeqCst);
+    let managed = managed_now(&agents, 1);
+    clock.store(2000, Ordering::SeqCst);
+    let g = p.attach_as(in_pane(1, 1));
+    p.found(1, g, "codex", 10).unwrap();
+    let observed = p.hub.snapshot().rows[0].clone();
+
+    // A report-only run at 3000 ms, even though its own report stamp says 1.
+    clock.store(3000, Ordering::SeqCst);
+    let g = p.hub.claim_reports(ssh(2).binding, false).unwrap();
+    let report = said(StatusState::Working, Some("claude-code"));
+    let stamp = Stamp {
+        seq: 1,
+        at: HostTime(1),
+    };
+    p.hub
+        .batch(|b| b.followed_report(sid(2), g, &report, stamp, false))
+        .unwrap();
+    let report_only = p
+        .hub
+        .snapshot()
+        .rows
+        .into_iter()
+        .find(|r| r.session == sid(2))
+        .unwrap();
+
+    clock.store(4000, Ordering::SeqCst);
+    let managed_after = managed_now(&agents, 2);
+
+    assert!(managed.order < observed.start_order);
+    assert!(observed.start_order < report_only.start_order);
+    assert!(report_only.start_order < managed_after.order);
+
+    clock.store(5000, Ordering::SeqCst);
+    let found = p.attach_as(in_pane(3, 1));
+    p.found(3, found, "claude-code", 11).unwrap();
+    let observed_first = p
+        .hub
+        .snapshot()
+        .rows
+        .into_iter()
+        .find(|r| r.session == sid(3))
+        .unwrap();
+    clock.store(6000, Ordering::SeqCst);
+    let managed_last = managed_now(&agents, 3);
+    assert!(observed_first.start_order < managed_last.order);
 }
