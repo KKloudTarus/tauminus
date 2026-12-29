@@ -3028,6 +3028,54 @@ describe("another place that takes the keyboard while an agent is looked for", (
   );
 
   it.each([
+    ["the dev row", "sessions"],
+    ["the dev row", "agents"],
+    ["More host actions", "sessions"],
+    ["More host actions", "agents"],
+  ] as const)(
+    "leaves Enter to Search hosts, left for %s and gone back to without a click while a notice waits for the %s",
+    async (via, list) => {
+      let listAgents: (() => void) | undefined;
+      if (list === "agents") {
+        const held = new Promise<void>((resolve) => (listAgents = resolve));
+        const all = fakeAgents.list.bind(fakeAgents);
+        const spy = vi.spyOn(fakeAgents, "list").mockImplementation(async (onEvent) => {
+          await held;
+          return all(onEvent);
+        });
+        onTestFinished(() => spy.mockRestore());
+      }
+      const { app, backend, key, lifecycle } = await paneless();
+      const connected = await searchedDev(app);
+      const release = listAgents ?? backend.hold();
+      lifecycle.openAgentNotice(key);
+      if (list === "sessions") await vi.waitUntil(() => backend.lists === 1);
+      else await settle();
+      const field = searchHosts().element();
+      const other = (
+        via === "the dev row"
+          ? page.getByRole("treeitem", { name: /^dev/u })
+          : page.getByRole("button", { name: "More host actions" })
+      ).element();
+      if (!(field instanceof HTMLElement && other instanceof HTMLElement))
+        throw new Error("not on the page");
+      other.focus();
+      field.focus();
+      window.tauminusSentToHost = [];
+      release();
+      await waitFor(() => expect(app.getState().notificationTarget).toBeUndefined());
+      await settle();
+      await settle();
+      await expect.element(searchHosts()).toHaveFocus();
+      await expect.element(searchHosts()).toHaveValue("dev");
+      await userEvent.keyboard("{Enter}");
+      await settle();
+      expect(connected).toEqual(["dev"]);
+      expect([...backend.written, ...window.tauminusSentToHost]).toEqual([]);
+    },
+  );
+
+  it.each([
     ["its row", "no pane", "a click"],
     ["its row", "no pane", "a screen reader"],
     ["its row", "a pane", "a click"],

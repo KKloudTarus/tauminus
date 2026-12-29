@@ -494,6 +494,47 @@ describe("Find in Home's editor, gone back to while an agent is opened", () => {
   );
 });
 
+describe("Find or the editor, left and gone back to without a click while a notice's agent is looked for", () => {
+  it.each([
+    ["Find", "shop", "agents"],
+    ["Find", "shop", "sessions"],
+    ["Find", "Home", "agents"],
+    ["Find", "Home", "sessions"],
+    ["the editor", "shop", "agents"],
+    ["the editor", "shop", "sessions"],
+    ["the editor", "Home", "agents"],
+    ["the editor", "Home", "sessions"],
+  ] as const)(
+    "keeps the next Enter in %s, for an agent in %s, while the list of %s is on its way",
+    async (place, agentIn, list) => {
+      const listAgents = list === "agents" ? holdFirstList() : undefined;
+      const { backend, key, lifecycle, view } = await findingList(agentIn);
+      const at = place === "Find" ? find().element() : view.contentDOM;
+      moveTo(at);
+      const [text, before] = [view.state.doc.toString(), view.state.selection.main];
+      const release = listAgents ?? backend.hold();
+      lifecycle.openAgentNotice(key);
+      await vi.waitUntil(() => list === "agents" || backend.lists === 1);
+      await settle();
+      moveTo(devRow().element());
+      moveTo(at);
+      release();
+      await settle();
+      await settle();
+      await settle();
+      expect(keyboardAt(() => at)).toBe("there");
+      await userEvent.keyboard("{Enter}");
+      // Find selects the next "list"; the editor takes a new line.
+      const took = () =>
+        place === "Find"
+          ? !view.state.selection.main.eq(before) && selected(view) === "list"
+          : view.state.doc.length === text.length + 1;
+      await waitFor(() => expect(took()).toBe(true));
+      expect(sentToTerminals(backend)).toEqual([]);
+    },
+  );
+});
+
 /** A place outside the panes and dialogs, over the pane, that the person may go to. */
 function placeOutside(kind: "button" | "contenteditable" | "select") {
   const made: HTMLElement =
@@ -962,6 +1003,7 @@ describe("an agent shown on the phone's Terminal", () => {
     },
   );
 });
+
 describe("a terminal turned inert behind its repair field while a notice waits", () => {
   // The keyboard falls to the page with nothing done: the person is still at the notice.
   it("gives the agent the keyboard", async () => {

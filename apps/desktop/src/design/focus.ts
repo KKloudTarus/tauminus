@@ -138,6 +138,26 @@ export function handKeyboard(move: () => void, from?: Element): void {
     };
 }
 
+/** Counts the moves of the keyboard from one element to another, however they came. */
+let visits = 0;
+
+/** What the last of those moves went to. */
+let visited: WeakRef<Element> | undefined;
+
+function countVisits(): void {
+  if (visited) return;
+  visited = new WeakRef(document.activeElement ?? document.body);
+  window.addEventListener(
+    "focusin",
+    ({ target }) => {
+      if (!(target instanceof Element) || target === visited?.deref()) return;
+      visited = new WeakRef(target);
+      visits += 1;
+    },
+    true,
+  );
+}
+
 /** Whether `element` can no longer have the keyboard: it left the page, or it is hidden. */
 const gone = (element: Element | undefined) =>
   !element?.isConnected ||
@@ -145,11 +165,13 @@ const gone = (element: Element | undefined) =>
 
 /**
  * Whether the person is still at the pick: no input or new layer since, and the keyboard where it
- * was or where the app handed it. A pick whose element left the page still counts after a fallback.
+ * was, never gone elsewhere meanwhile, or where the app handed it. A pick whose element left the
+ * page still counts after a fallback.
  */
 export function stillAtPick(): () => boolean {
   if (typeof document === "undefined") return () => true;
-  const [inputsThen, at] = [inputs, (clock += 1)];
+  countVisits();
+  const [inputsThen, at, visitsThen] = [inputs, (clock += 1), visits];
   // Weak, as the answer may be kept for long: a dialog that closes meanwhile goes, with what was typed.
   const then = new WeakSet(openOverlays());
   const active = document.activeElement;
@@ -158,7 +180,8 @@ export function stillAtPick(): () => boolean {
     if (inputs !== inputsThen || !openOverlays().every((one) => then.has(one))) return false;
     const now = document.activeElement;
     const there = pick?.deref();
-    if (now === there) return true;
+    // Back from elsewhere is a newer choice; the same element again, as with the window, is not.
+    if (now === there && visits === visitsThen) return true;
     const fromPick = !handed?.from || handed.from.deref() === there;
     if (handed && handed.at > at && handed.element.deref() === now && fromPick) return true;
     return gone(there) && focusFellBack();
