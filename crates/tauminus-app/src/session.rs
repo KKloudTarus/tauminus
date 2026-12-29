@@ -2083,7 +2083,7 @@ impl Pump {
     fn absorb_burst(&mut self, first: Option<TerminalEvent>) -> Step {
         let mut next = first;
         let mut left = MAX_BURST;
-        loop {
+        let end = loop {
             left = left.saturating_sub(MIN_BURST_STEP);
             match next {
                 Some(TerminalEvent::Output(chunk)) => {
@@ -2091,13 +2091,13 @@ impl Pump {
                     self.absorb_output(chunk);
                 }
                 Some(TerminalEvent::Exited { code }) => {
-                    return self.finish(SessionEnd { code, lost: false });
+                    break SessionEnd { code, lost: false };
                 }
                 Some(TerminalEvent::Lost) => {
-                    return self.finish(SessionEnd {
+                    break SessionEnd {
                         code: None,
                         lost: true,
-                    });
+                    };
                 }
                 // In order with the output: the screen before it goes first.
                 Some(TerminalEvent::Resized(size)) => self.screen_boundary(size),
@@ -2114,7 +2114,8 @@ impl Pump {
                 }
                 // No exit report (a close, or the stream is gone): the pane shows the session
                 // as closed, as it did for an exit without a status.
-                Some(TerminalEvent::Closed) | None => return self.finish(SessionEnd::default()),
+                Some(TerminalEvent::Closed) => break SessionEnd::default(),
+                None => return self.finish(SessionEnd::default()),
             }
             self.terminator.taken();
             if !self.accepting() {
@@ -2128,7 +2129,10 @@ impl Pump {
                 Err(TryRecvError::Empty) => return Step::Continue,
                 Err(TryRecvError::Disconnected) => None,
             };
-        }
+        };
+        let step = self.finish(end);
+        self.terminator.taken();
+        step
     }
 
     /// Paints the screen model alone, and then the view from it. What a held

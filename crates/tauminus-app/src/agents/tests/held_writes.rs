@@ -23,13 +23,13 @@ const SECRET: [u8; 32] = [2; 32];
 #[derive(Default)]
 struct Script {
     dials: AtomicU32,
-    /// The first link breaks.
+    /// The current link breaks.
     cut: Notify,
-    /// The second dial gets through.
+    /// The next dial gets through.
     open: Notify,
     /// What the holder's program was given.
     typed: Mutex<Vec<u8>>,
-    /// What the second link sends, `ATTACHED` first, in one piece.
+    /// What the next link sends, `ATTACHED` first, in one piece.
     back: Mutex<Vec<Frame>>,
 }
 
@@ -104,7 +104,7 @@ async fn holder(mut stream: DuplexStream, n: u32, script: Arc<Script>) {
     stream.write_all(&bytes).await.unwrap();
     loop {
         let frame = tokio::select! {
-            () = script.cut.notified(), if n == 1 => return,
+            () = script.cut.notified() => return,
             frame = next(&mut stream, &mut frames) => frame,
         };
         match frame {
@@ -248,8 +248,7 @@ async fn a_write_queued_while_away_is_decided_on_the_output_that_came_back() {
     }
 }
 
-/// A kept session that `script` holds, shown with `meta`.
-async fn held_by(world: &World, script: &Arc<Script>, meta: SessionMeta) -> SessionId {
+async fn scripted_stream(script: &Arc<Script>) -> TerminalStream {
     let dial: Arc<dyn HolderDial> = Arc::new(Scripted(Arc::clone(script)));
     let session = HeldSession {
         id: HeldId::from_bytes(ID),
@@ -258,10 +257,78 @@ async fn held_by(world: &World, script: &Arc<Script>, meta: SessionMeta) -> Sess
         client: [3; 16],
         profile: None,
     };
-    let held = crate::held::attach(dial, session).await.unwrap();
+    crate::held::attach(dial, session).await.unwrap().stream
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_after_two_absences_waits_for_the_last_output() {
+    use crate::ports::{BeginWrite, InputDelivery, TerminalInput};
+    let script = Arc::new(Script::default());
+    let mut stream = scripted_stream(&script).await;
+    let mut take = async |expected| {
+        let event = tokio::time::timeout(Duration::from_secs(2), stream.events.recv())
+            .await
+            .expect("an event");
+        assert_eq!(event, Some(expected));
+        stream.terminator.taken();
+    };
+    take(TerminalEvent::Output(b"$ ec".to_vec())).await;
+    for prompt in [&b""[..], b"\r\nPassword: "] {
+        script.cut.notify_one();
+        take(TerminalEvent::Away(true)).await;
+        *script.back.lock().unwrap() = coming_back(Resume::Exact, prompt);
+        script.open.notify_one();
+        take(TerminalEvent::Away(false)).await;
+    }
+    let output = tokio::time::timeout(Duration::from_secs(2), stream.events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(output, TerminalEvent::Output(b"\r\nPassword: ".to_vec()));
+    let (tell, mut decided) = tokio::sync::oneshot::channel();
+    let check: BeginWrite = Box::new(move |_| {
+        tell.send(()).unwrap();
+        false
+    });
+    let delivery = InputDelivery::reserve_with_completion(
+        &Arc::default(),
+        Some((check, Box::new(|_| {}))),
+        None,
+    )
+    .unwrap();
+    let write = TerminalInput::Text("ho ".into()).with_delivery(Some(delivery));
+    stream.input.send(write).await.unwrap();
+    let early = tokio::time::timeout(HANDOFF / 2, &mut decided).await;
+    assert!(early.is_err(), "decided before the session took the prompt");
+    assert!(stream.terminator.unpainted());
+    stream.terminator.taken();
+    assert!(!stream.terminator.unpainted());
+    tokio::time::timeout(HANDOFF / 4, decided)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_session_counts_the_last_event_too() {
+    for end in [
+        TerminalEvent::Exited { code: Some(0) },
+        TerminalEvent::Lost,
+        TerminalEvent::Closed,
+    ] {
+        let world = world();
+        let (_, mut pane) = Pane::held(&world).await;
+        pane.link().give(end);
+        pane.link().flush().await;
+    }
+}
+
+/// A kept session that `script` holds, shown with `meta`.
+async fn held_by(world: &World, script: &Arc<Script>, meta: SessionMeta) -> SessionId {
+    let stream = scripted_stream(script).await;
     world
         .sessions
-        .attach(world.sessions.reserve().unwrap(), held.stream, Quiet, meta)
+        .attach(world.sessions.reserve().unwrap(), stream, Quiet, meta)
 }
 
 /// Esc asked for to stop an agent goes at once, also while the session takes

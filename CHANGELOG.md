@@ -83,6 +83,9 @@ and this project adheres to
 
 ### Fixed
 
+- After a kept terminal reconnects, automatic input waits for the terminal to
+  show the output that came back with the connection
+  ([#1181](https://github.com/KKloudTarus/tauminus/issues/1181)).
 - An agent's question is not answered from its row while a kept terminal is
   being painted again: the picture may show another question or a shell
   ([#1181](https://github.com/KKloudTarus/tauminus/issues/1181)).

@@ -722,6 +722,14 @@ pub(super) fn task_start_receipt(
 }
 
 #[cfg(windows)]
+fn took_startup(terminator: &dyn Terminator, received: usize, prefix: &[u8]) {
+    // The pump counts the combined prefix once, unless the cursor query used it all.
+    for _ in usize::from(!prefix.is_empty())..received {
+        terminator.taken();
+    }
+}
+
+#[cfg(windows)]
 pub(super) async fn confirm_task_start(
     mut receipt: tokio::net::windows::named_pipe::NamedPipeServer,
     mut stream: tauminus_app::ports::TerminalStream,
@@ -731,6 +739,7 @@ pub(super) async fn confirm_task_start(
     use tauminus_app::ports::{TerminalEvent, TerminalInput};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let mut prefix = Vec::new();
+    let mut received = 0;
     let mut exited = false;
     let acknowledgment =
         tokio::time::timeout(Duration::from_millis(PIPE_TIMEOUT_MS.into()), async {
@@ -744,6 +753,7 @@ pub(super) async fn confirm_task_start(
                         biased;
                         result = &mut connected => { result?; break; }
                         event = stream.events.recv() => {
+                            received += 1;
                             let chunk = match event {
                                 Some(TerminalEvent::Output(chunk)) => chunk,
                                 Some(TerminalEvent::Exited { .. }) | None => {
@@ -786,6 +796,7 @@ pub(super) async fn confirm_task_start(
         })
         .await;
     if matches!(acknowledgment, Ok(Ok(1))) {
+        took_startup(&*stream.terminator, received, &prefix);
         if !prefix.is_empty() {
             let (send, events) = tokio::sync::mpsc::channel(stream.events.max_capacity());
             let mut remaining = std::mem::replace(&mut stream.events, events);
@@ -996,6 +1007,14 @@ impl Terminator for StopFirst {
     fn kill(&self) {
         self.inner.kill();
     }
+
+    fn unpainted(&self) -> bool {
+        self.inner.unpainted()
+    }
+
+    fn taken(&self) {
+        self.inner.taken();
+    }
 }
 
 /// Keeps the files of a launch held until its session ends (#1144): an
@@ -1024,6 +1043,14 @@ impl Terminator for Holding {
 
     fn kill(&self) {
         self.inner.kill();
+    }
+
+    fn unpainted(&self) -> bool {
+        self.inner.unpainted()
+    }
+
+    fn taken(&self) {
+        self.inner.taken();
     }
 
     fn foreground(&self) -> tauminus_app::ports::Foreground {
@@ -1887,6 +1914,32 @@ mod tests {
 
         fn kill(&self) {
             self.0.lock().unwrap().push("kill");
+        }
+
+        fn taken(&self) {
+            self.0.lock().unwrap().push("taken");
+        }
+
+        fn unpainted(&self) -> bool {
+            self.0.lock().unwrap().len() < 3
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_launcher_and_the_pump_count_each_startup_event_once() {
+        for prefix in [&b""[..], b"prompt"] {
+            let calls = std::sync::Arc::default();
+            let inner = Recorded(std::sync::Arc::clone(&calls));
+            took_startup(&inner, 3, prefix);
+            let held = Holding::new(Vec::new(), Box::new(inner));
+            let stop = StopFirst::new(String::new(), Box::new(held));
+            assert_eq!(stop.unpainted(), !prefix.is_empty());
+            if !prefix.is_empty() {
+                stop.taken();
+            }
+            assert!(!stop.unpainted());
+            assert_eq!(*calls.lock().unwrap(), ["taken"; 3]);
         }
     }
 
