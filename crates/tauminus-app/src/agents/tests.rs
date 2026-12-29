@@ -3185,4 +3185,5 @@ async fn a_saved_hosts_hook_question_is_answered_by_its_hooks_only() {
     assert!(world.agents.gate_user_send(id).is_ok());
 }
 
+mod b1206;
 mod held_writes;

@@ -64,7 +64,7 @@ mod tests;
 
 use std::collections::HashMap;
 use std::hash::BuildHasher as _;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use tauminus_domain::agent_gate::{self, Refusal};
@@ -428,7 +428,9 @@ struct Record {
     // transitions invalidate it even when another question has the same kind.
     question: Option<(u64, HostTime, tauminus_domain::osc_status::AgentQuestion)>,
     answered_revision: Option<u64>,
-    report_after_cancel: bool,
+    // A dead link can hold a refused delivery long after its caller timed out.
+    queued_cancel: Weak<OnceLock<bool>>,
+    cancelled_at: Option<Instant>,
     cancel_report: u32,
     /// The record's place in the start order (see `order_of`), set once when it
     /// is inserted and never changed.
@@ -450,10 +452,10 @@ impl Record {
     /// Publish one fresh confirmation to the requester even when it repeats the
     /// current status.
     fn accept_evidence(&mut self, state: AgentState) {
-        if self.report_after_cancel
+        if self.cancelled_at.is_some()
             && state.confirmation_revision() != self.state.confirmation_revision()
         {
-            self.report_after_cancel = false;
+            self.cancelled_at = None;
             self.cancel_report = self.cancel_report.wrapping_add(1);
         }
         self.state = state;
@@ -822,7 +824,8 @@ impl AgentSessions {
             seen_serial: [0; 2],
             question: None,
             answered_revision: None,
-            report_after_cancel: false,
+            queued_cancel: Weak::new(),
+            cancelled_at: None,
             cancel_report: 0,
             order: order_of(at, book.made),
             confirmed_rule: None,
@@ -1198,12 +1201,25 @@ impl AgentSessions {
     /// is gone or busy.
     pub async fn cancel(&self, key: &SessionKey) -> Result<(), AgentError> {
         let unavailable = |why: &str| AgentRuntimeError::Unavailable(why.to_owned());
+        let queued = Arc::new(OnceLock::new());
         let (id, interrupt) = {
-            let book = self.book();
-            let record = book.records.get(key).ok_or(AgentError::NotFound)?;
+            let mut book = self.book();
+            let record = book.records.get_mut(key).ok_or(AgentError::NotFound)?;
             let id = record
                 .attached
                 .ok_or_else(|| unavailable("the agent's terminal is no longer attached"))?;
+            // A silent agent must still allow a later retry.
+            if record
+                .queued_cancel
+                .upgrade()
+                .is_some_and(|decision| decision.get().is_none())
+                || record
+                    .cancelled_at
+                    .is_some_and(|at| at.elapsed() <= HANDOFF)
+            {
+                return Err(unavailable("the agent's terminal is busy or has changed").into());
+            }
+            record.queued_cancel = Arc::downgrade(&queued);
             (id, cancel_key(record.cli)?)
         };
         let key = key.clone();
@@ -1218,7 +1234,7 @@ impl AgentSessions {
                 return false;
             }
             if write() == std::task::Poll::Ready(true) {
-                record.report_after_cancel = true;
+                record.cancelled_at = Some(Instant::now());
                 return true;
             }
             false
@@ -1228,7 +1244,7 @@ impl AgentSessions {
             CancelKey::CtrlC => '\u{3}',
         };
         // Asked for, as a key typed by hand: never decided on output.
-        self.write_agent_key(id, byte, check, true).await
+        self.write_agent_key(id, byte, check, Some(queued)).await
     }
 
     /// Writes a source-supplied answer only while that exact question is current.
@@ -1283,7 +1299,7 @@ impl AgentSessions {
             record.answered_revision = Some(revision);
             true
         });
-        self.write_agent_key(id, hotkey, check, false).await
+        self.write_agent_key(id, hotkey, check, None).await
     }
 
     async fn write_agent_key(
@@ -1291,7 +1307,7 @@ impl AgentSessions {
         id: SessionId,
         byte: char,
         check: crate::ports::BeginWrite,
-        at_once: bool,
+        cancel: Option<Arc<OnceLock<bool>>>,
     ) -> Result<(), AgentError> {
         let unavailable = |why: &str| AgentRuntimeError::Unavailable(why.to_owned());
         let busy = || unavailable("the agent's terminal is busy or has changed");
@@ -1301,6 +1317,12 @@ impl AgentSessions {
             .try_reserve_input(id)
             .map_err(failed)?
             .ok_or_else(busy)?;
+        // A held writer can replay a key after handoff, even if its acknowledgement is late.
+        let at_once = cancel.is_some();
+        let handed = cancel.unwrap_or_default();
+        let decision = Arc::clone(&handed);
+        let check: crate::ports::BeginWrite =
+            Box::new(move |write| *decision.get_or_init(|| check(write)));
         let (report, written) = tokio::sync::oneshot::channel();
         let report = Box::new(move |sent| {
             let _ = report.send(sent);
@@ -1312,10 +1334,11 @@ impl AgentSessions {
         {
             return Err(busy().into());
         }
-        match tokio::time::timeout(HANDOFF, written).await {
-            Ok(Ok(true)) => Ok(()),
-            _ => Err(busy().into()),
-        }
+        let sent = match tokio::time::timeout(HANDOFF, written).await {
+            Ok(result) => result.unwrap_or(false),
+            Err(_) => *handed.get_or_init(|| false),
+        };
+        if sent { Ok(()) } else { Err(busy().into()) }
     }
 
     /// This device showed `key`'s result to the user.
@@ -1503,7 +1526,7 @@ struct StreamEnd {
 /// after registering the stream.
 #[derive(Debug, Default)]
 pub struct StreamHandle {
-    session: std::sync::OnceLock<SessionId>,
+    session: OnceLock<SessionId>,
     ended: std::sync::atomic::AtomicBool,
     /// The end was a lost connection.
     lost: std::sync::atomic::AtomicBool,

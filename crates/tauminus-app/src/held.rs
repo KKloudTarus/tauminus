@@ -1164,6 +1164,10 @@ impl Driver {
                 }
             }
         }
+        // A peer can check this pane while the full queue waits for room.
+        if self.brought {
+            self.ends.events.mark();
+        }
         Ok(false)
     }
 
