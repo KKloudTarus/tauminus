@@ -1,0 +1,9 @@
+10:05:09 Failed after s 181.3 180032 | Claude row Claude Code (19). Claude Code, found in terminal. Failed. Not opened yet
+10:05:16 scale 1.5 outputs [('HEADLESS-1', 1.5, 2100, 1350, {'x': 0, 'y': 0, 'width': 1400, 'height': 900})] window [('tauminus-desktop', 'Tauminus', {'x': 0, 'y': 0, 'width': 1200, 'height': 760})]
+10:05:16   page dpr | inner | css zoom | class 2 | 1192x752 | 1 | dark | zoom setting [{'int': 100}]
+10:05:16   marks ['1 needs attention 14x14 css px', 'Failed 12x12 css px', 'Claude Code -', 'Done 12x12 css px', 'Done 12x12 css px', 'Claude Code -', 'Idle 12x12 css px', 'Idle 12x12 css px', 'Idle 12x12 css px', 'Idle 12x12 css px', 'Idle 12x12 css px']
+10:05:17   picture /dev/shm/shots/l8-r8-dark-scale15.png 2100x1350
+10:05:21 scale 1 outputs [('HEADLESS-1', 1.0, 2100, 1350, {'x': 0, 'y': 0, 'width': 2100, 'height': 1350})] window [('tauminus-desktop', 'Tauminus', {'x': 0, 'y': 0, 'width': 1200, 'height': 760})]
+10:05:21   page dpr | inner | css zoom | class 1 | 1192x752 | 1 | dark | zoom setting [{'int': 100}]
+10:05:21   marks ['1 needs attention 14x14 css px', 'Failed 12x12 css px', 'Claude Code -', 'Done 12x12 css px', 'Done 12x12 css px', 'Claude Code -', 'Idle 12x12 css px', 'Idle 12x12 css px', 'Idle 12x12 css px', 'Idle 12x12 css px', 'Idle 12x12 css px']
+10:05:21   picture /dev/shm/shots/l8-r8-dark-scale1.png 2100x1350
