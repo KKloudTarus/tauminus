@@ -195,6 +195,8 @@ pub const CLEAR_ENDS_MS: u64 = 3000;
 #[derive(Debug)]
 struct Followed {
     generation: RunGeneration,
+    /// The feed keeps only the latest prompt return between drains.
+    command: Option<u64>,
     /// The session's OSC 7501 records.
     status: Arc<PaneStatus>,
     /// When the run that said `clear` ends, while the link is up.
@@ -863,6 +865,7 @@ impl RunTracker {
     ) {
         let pane = Followed {
             generation,
+            command: None,
             status,
             ends: None,
             down: None,
@@ -881,16 +884,15 @@ impl RunTracker {
         &mut self,
         batch: &mut Batch<'_>,
         session: SessionId,
+        command: u64,
         change: StatusChange,
         painted: bool,
         now: u64,
     ) {
-        if matches!(change, StatusChange::Report { .. })
-            && self
-                .followed
-                .get(&session)
-                .is_some_and(|pane| pane.due(now))
-        {
+        if self.followed.get(&session).is_some_and(|pane| {
+            pane.command.is_some_and(|last| last != command)
+                || (matches!(change, StatusChange::Report { .. }) && pane.due(now))
+        }) {
             self.end_followed(batch, session);
         }
         let Some(pane) = self.followed.get_mut(&session) else {
@@ -916,6 +918,7 @@ impl RunTracker {
                         painted || restored,
                     )
                     .and_then(|generation| {
+                        pane.command = Some(command);
                         if generation != pane.generation {
                             (pane.generation, pane.ends) = (generation, None);
                         }
@@ -973,6 +976,7 @@ impl RunTracker {
         let Some(pane) = self.followed.get_mut(&session) else {
             return;
         };
+        pane.command = None;
         pane.ends = None;
         match batch.advance(session, pane.generation) {
             Ok(next) => pane.generation = next,

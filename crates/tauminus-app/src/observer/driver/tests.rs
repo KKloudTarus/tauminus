@@ -1765,6 +1765,53 @@ async fn a_return_queued_behind_a_notice_keeps_the_next_commands_run() {
     assert_eq!(world.shown(1).as_deref(), Some("codex"));
 }
 
+#[test]
+fn two_prompt_returns_keep_each_commands_reports_with_its_own_run() {
+    use crate::observer::{ChangeKind, StreamItem};
+
+    for drain_between in [false, true] {
+        let mut steps = Steps::new(8);
+        let pane = steps
+            .feed
+            .attach(SessionId::new(2), &SessionMeta::of(SessionKind::Ssh), None)
+            .unwrap();
+        says(&pane, "state=blocked:kind=permission:app=codex");
+        steps.driver.catch_up(None);
+        let first = steps.hub.snapshot().rows[0].clone();
+        assert_eq!(first.status.activity, Activity::NeedsInput);
+        let mut changes = steps.hub.subscribe();
+
+        says(&pane, "state=working:app=codex");
+        pane.output(b"\x1b]133;D\x07");
+        if drain_between {
+            steps.driver.catch_up(None);
+        }
+        says(&pane, "state=idle:app=codex");
+        pane.output(b"\x1b]133;D\x07");
+        steps.driver.catch_up(None);
+
+        let mut rows = Vec::new();
+        let mut removed = Vec::new();
+        while let Some(StreamItem::Change(change)) = changes.try_next() {
+            match change.kind {
+                ChangeKind::Upsert(row) => {
+                    assert_eq!(row.status.result, None);
+                    rows.push((row.id, row.status.activity));
+                }
+                ChangeKind::Removed(id) => removed.push(id),
+                ChangeKind::Badge { .. } => {}
+            }
+        }
+        assert_eq!(removed.len(), 2);
+        assert_eq!(removed[0], first.id);
+        assert_ne!(removed[1], first.id);
+        assert_eq!(
+            rows,
+            [(first.id, Activity::Working), (removed[1], Activity::Idle)]
+        );
+    }
+}
+
 /// The queue was full at the return to the prompt: the return and the notice
 /// wait beside it, so the next command starts a new run even for the same
 /// product, and a later report still reaches it.
@@ -2007,6 +2054,39 @@ async fn the_clock_of_a_clear_stands_still_while_the_link_is_down() {
     assert_eq!(world.shown(1).as_deref(), Some("claude-code"));
     wait(200).await;
     assert_eq!(world.shown(1), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_clear_counts_only_connected_time_across_recovery() {
+    for before_loss in [0, 1000] {
+        let mut steps = Steps::new(8);
+        let pane = steps
+            .feed
+            .attach(SessionId::new(2), &SessionMeta::of(SessionKind::Ssh), None)
+            .unwrap();
+        says(&pane, "state=working:app=codex");
+        steps.driver.catch_up(None);
+        let id = steps.hub.snapshot().rows[0].id;
+
+        says(&pane, "state=clear");
+        tokio::time::advance(Duration::from_millis(before_loss)).await;
+        link(&pane, false);
+        tokio::time::advance(Duration::from_secs(12)).await;
+        link(&pane, true);
+        tokio::time::advance(Duration::from_millis(10)).await;
+        steps.driver.end_due();
+        let back = steps.hub.snapshot();
+        assert_eq!(back.rows.len(), 1);
+        assert_eq!(back.rows[0].id, id);
+        assert!(!back.rows[0].status.stale);
+
+        tokio::time::advance(Duration::from_millis(2989 - before_loss)).await;
+        steps.driver.end_due();
+        assert_eq!(steps.hub.snapshot().rows[0].id, id);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        steps.driver.end_due();
+        assert_eq!(steps.hub.snapshot().rows, []);
+    }
 }
 
 /// A report still queued when the link dropped: what it shows is last known.

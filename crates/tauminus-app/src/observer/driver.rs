@@ -114,6 +114,8 @@ pub struct Driver {
     /// The number of each tracked pane's last resync, 0 for a followed one.
     /// Older evidence of the pane counts no more, and a pane not here has ended.
     resynced: HashMap<SessionId, u64>,
+    /// Link changes to apply in arrival order with each pane's reports.
+    links: HashMap<SessionId, VecDeque<(Instant, bool)>>,
     /// Sessions that ended, forgotten once what they queued before is applied.
     ending: Vec<SessionId>,
 }
@@ -158,6 +160,7 @@ impl Driver {
             readers_made: 0,
             heard: mpsc::channel(SIGNALS),
             resynced: HashMap::new(),
+            links: HashMap::new(),
             ending: Vec::new(),
         }
     }
@@ -202,7 +205,7 @@ impl Driver {
                 item = self.queues.lifecycle.recv() => match item {
                     Some(item) => {
                         self.lifecycle(item);
-                        if !self.ending.is_empty() {
+                        if !self.ending.is_empty() || !self.links.is_empty() {
                             self.catch_up(None);
                         }
                     }
@@ -275,9 +278,7 @@ impl Driver {
                 self.tracker.follow(session, generation, status);
             }
             Lifecycle::Link { session, up, at } => {
-                let at = self.ms(at);
-                let tracker = &mut self.tracker;
-                self.hub.batch(|batch| tracker.link(batch, session, up, at));
+                self.links.entry(session).or_default().push_back((at, up));
             }
             // What its last output said comes first, such as the `done` of a
             // run whose terminal closed with it.
@@ -285,8 +286,29 @@ impl Driver {
         }
     }
 
-    /// Forgets the sessions that ended.
-    fn forget_ended(&mut self) {
+    fn apply_link(&mut self, session: SessionId, at: Instant, up: bool) {
+        let at = self.ms(at);
+        let tracker = &mut self.tracker;
+        self.hub.batch(|batch| tracker.link(batch, session, up, at));
+    }
+
+    fn apply_links_through(&mut self, session: SessionId, at: Instant) {
+        while let Some(links) = self.links.get_mut(&session)
+            && let Some(&(when, up)) = links.front()
+            && when <= at
+        {
+            links.pop_front();
+            self.apply_link(session, when, up);
+        }
+    }
+
+    /// Applies link changes after the last report and forgets sessions that ended.
+    fn finish_drain(&mut self) {
+        for (session, links) in std::mem::take(&mut self.links) {
+            for (at, up) in links {
+                self.apply_link(session, at, up);
+            }
+        }
         for session in std::mem::take(&mut self.ending) {
             self.resynced.remove(&session);
             let actions = self.tracker.forget(session);
@@ -303,7 +325,7 @@ impl Driver {
         for item in self.waiting(first) {
             self.observed(item);
         }
-        self.forget_ended();
+        self.finish_drain();
     }
 
     /// Takes everything there is by now, in the order to apply it: `first`,
@@ -397,7 +419,7 @@ impl Driver {
             } => {
                 let at = self.ms(at);
                 let (changes, arrivals) = self.tracker.drain_reports(session, command, at);
-                self.apply_reports(session, changes, arrivals);
+                self.apply_reports(session, command, changes, arrivals);
             }
             Observed::Cleared {
                 session,
@@ -408,7 +430,7 @@ impl Driver {
             } => {
                 // Only to a run of the command that ended, or a followed pane.
                 if self.tracker.runs(session, command) || self.tracker.follows(session) {
-                    self.apply_reports(session, changes, arrivals);
+                    self.apply_reports(session, command, changes, arrivals);
                 }
             }
         }
@@ -504,22 +526,24 @@ impl Driver {
     fn apply_reports(
         &mut self,
         session: SessionId,
+        command: u64,
         changes: Vec<StatusChange>,
         arrivals: Arrivals,
     ) {
         let mut arrivals = arrivals.into_iter();
         for change in changes {
             let (at, painted) = if matches!(change, StatusChange::Report { .. }) {
-                arrivals
-                    .next()
-                    .map_or((0, false), |(at, painted)| (self.ms(at), painted))
+                arrivals.next().map_or((0, false), |(at, painted)| {
+                    self.apply_links_through(session, at);
+                    (self.ms(at), painted)
+                })
             } else {
                 (0, false)
             };
             let tracker = &mut self.tracker;
             self.hub.batch(|batch| {
                 if tracker.follows(session) {
-                    tracker.follow_report(batch, session, change, painted, at);
+                    tracker.follow_report(batch, session, command, change, painted, at);
                 } else {
                     tracker.apply_report(batch, session, change);
                 }
@@ -618,7 +642,7 @@ impl Driver {
         for item in rest {
             self.observed(item);
         }
-        self.forget_ended();
+        self.finish_drain();
     }
 
     /// Registers and drops exit waits, outside any hub batch. A failed
@@ -679,7 +703,7 @@ impl Driver {
     /// The feed is gone: every wait goes, and every pane it tracked is
     /// released, so no claim outlives the task.
     fn shutdown(&mut self) {
-        self.forget_ended();
+        self.finish_drain();
         let actions = self.tracker.shutdown();
         let sessions: Vec<SessionId> = actions
             .iter()
