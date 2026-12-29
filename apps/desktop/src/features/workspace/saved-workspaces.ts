@@ -8,7 +8,7 @@ import { type PaneId, paneIds } from "@/features/workspace/layout.ts";
 import { HOME_PROJECT, HOME_TERMINAL, type Placement } from "@/features/workspace/workspace.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import { cliName } from "@/features/agents/agents-list.ts";
-import { watchNewerInput } from "@/features/agents/newer-input.ts";
+import { dismissFloating, overlayHasFocus } from "@/design/focus.ts";
 import { agentKeyId } from "@/ipc/agents.ts";
 import { SessionCommandError } from "@/ipc/index.ts";
 import type {
@@ -151,47 +151,6 @@ export class SavedWorkspaces {
   /** The sessions could not be listed, so those without a tab are not shown yet. */
   #unlisted = false;
 
-  /** Whether sessions may run that no tab shows, since they could not be listed. */
-  get unlisted(): boolean {
-    return this.#unlisted;
-  }
-
-  /** The looks for sessions without a tab that go on, see `#lookAgain`. */
-  readonly #looks = new Set<() => boolean>();
-  /** How many calls of `#asLook` go on. */
-  #restoring = 0;
-  readonly #lookListeners = new Set<() => void>();
-
-  /**
-   * Whether a session without a tab may still get one before the person does
-   * something. Each terminal's state counts too, see `#lookAgain`. O(panes).
-   */
-  get looksForSessions(): boolean {
-    return this.#restoring > 0 || [...this.#looks].some((goesOn) => goesOn());
-  }
-
-  /** Tells `listener` when {@link looksForSessions} may have changed. */
-  subscribeLook = (listener: () => void): (() => void) => {
-    this.#lookListeners.add(listener);
-    return () => this.#lookListeners.delete(listener);
-  };
-
-  #lookChanged(): void {
-    for (const listener of this.#lookListeners) listener();
-  }
-
-  /** Counts `work`, which may open tabs for sessions, as such a look. */
-  async #asLook(work: Promise<void>): Promise<void> {
-    this.#restoring += 1;
-    this.#lookChanged();
-    try {
-      await work;
-    } finally {
-      this.#restoring -= 1;
-      this.#lookChanged();
-    }
-  }
-
   readonly #recents: RecentsClient | undefined;
 
   /**
@@ -201,15 +160,20 @@ export class SavedWorkspaces {
   openStart(): void {
     if (this.#app.start.getSnapshot().open) return;
     if (this.#state.navSheet) this.#app.setState({ ...this.#state, navSheet: false });
+    // An agent still looked for would close it again.
+    this.#app.workspace.noteChoice();
     this.#app.start.setOpen(true);
     void this.#readRecents();
   }
 
-  /** Puts Start away and, with `focus`, hands the keyboard to the active pane. */
+  /**
+   * Puts Start away and, with `focus`, hands the keyboard to the active pane,
+   * unless a menu or dialog over Start has it.
+   */
   closeStart(focus = true): void {
     if (!this.#app.start.getSnapshot().open) return;
     this.#app.start.setOpen(false);
-    if (focus) this.#app.focusActivePane();
+    if (focus) this.#app.focusActivePane(() => !overlayHasFocus());
   }
 
   async #readRecents(): Promise<void> {
@@ -262,6 +226,22 @@ export class SavedWorkspaces {
    * Home; see `#openSaved` for how the kept tabs open.
    */
   async restoreWorkspace(client: WorkspacesClient, restore = true): Promise<void> {
+    this.#restoringPage = true;
+    try {
+      await this.#restoreWorkspace(client, restore);
+    } finally {
+      this.#restoringPage = false;
+      this.#app.agentActivity.keepNotice();
+    }
+  }
+
+  #restoringPage = false;
+  /** Whether the page opens its tabs by itself, which counts as picks of nobody. */
+  get restoringPage(): boolean {
+    return this.#restoringPage;
+  }
+
+  async #restoreWorkspace(client: WorkspacesClient, restore: boolean): Promise<void> {
     this.#workspaceClient = client;
     // An empty list while it loads would read every saved host as deleted.
     if (this.#app.hosts.getSnapshot().status === "loading") await this.#app.hosts.load();
@@ -425,45 +405,32 @@ export class SavedWorkspaces {
    * Restore session: opens the workspace held at launch next to the tabs
    * open now, shows its active tab unless the person picked another or typed
    * meanwhile, and from then on saves the open tabs as a restore at launch
-   * does. Does nothing when no workspace is held.
+   * does. Does nothing when no workspace is held. False when they did.
    */
-  restoreSession(): Promise<void> {
-    return this.#asLook(this.#restoreHeld());
-  }
-
-  async #restoreHeld(): Promise<void> {
+  async restoreSession(): Promise<boolean> {
+    const { workspace } = this.#app;
     const held = this.#heldWorkspace;
-    if (!held) return;
-    let chosen = false;
-    const stopInput = watchNewerInput(this.#app, () => {
-      chosen = true;
-    });
-    try {
-      await this.#openHeld(held, () =>
-        chosen ? this.#app.workspace.getSnapshot().activeTabId : undefined,
-      );
-    } finally {
-      stopInput();
-    }
-  }
-
-  /** `chosen` says which tab the person went on with while it loads. */
-  async #openHeld(held: HeldWorkspace, chosen: () => string | undefined): Promise<void> {
+    if (!held) return true;
+    // Counted now, as it takes a while, and again once it is done.
+    workspace.noteChoice();
+    const { choices } = workspace;
     if (this.#app.hosts.getSnapshot().status === "loading") await this.#app.hosts.load();
     // The workspace is read again: a retry finds what was repaired since.
     let loaded: LoadedWorkspaceView;
     try {
       loaded = await held.client.load();
     } catch (error) {
-      if (this.#heldWorkspace !== held) return;
-      this.#app.start.setRestore({ kind: "failed", message: messageOf(error) });
-      return;
+      if (this.#heldWorkspace === held)
+        this.#app.start.setRestore({ kind: "failed", message: messageOf(error) });
+      return workspace.choices === choices;
     }
     const live = await this.#liveSessions();
     // A second press while the workspace loaded found it taken already.
-    if (this.#heldWorkspace !== held) return;
+    const stayed = workspace.choices === choices;
+    if (this.#heldWorkspace !== held) return stayed;
     this.#heldWorkspace = undefined;
-    const front = chosen();
+    const front = stayed ? undefined : workspace.getSnapshot().activeTabId;
+    workspace.noteChoice();
     // Start stays up while the tabs open, so a restore that opens nothing
     // usable can say why on the screen the person clicked Restore on.
     this.#keepStart = true;
@@ -471,7 +438,8 @@ export class SavedWorkspaces {
     let result: OpenedSaved;
     let closed: Promise<void> | undefined;
     try {
-      if (held.launched !== front) closed = this.#closeUnusedLaunchTab(held.launched);
+      if (front === undefined || held.launched !== front)
+        closed = this.#closeUnusedLaunchTab(held.launched);
       // Sessions no tab has were shown when this page came, or come below.
       result = this.#openSaved(loaded, undefined, live, false);
       void this.#app.terminalTools.resumeRecordings();
@@ -481,15 +449,16 @@ export class SavedWorkspaces {
         result,
         result.fallback ?? held.launched,
       );
-      if (front !== undefined) this.#app.workspace.activateTab(front);
+      if (front !== undefined) workspace.activateTab(front);
     } finally {
       this.#keepStart = false;
     }
     if (usable) {
       if (result.saving) this.#startSaving(held.client);
       this.closeStart();
-      if (this.#unlisted) void this.#asLook(this.#openLeft(closed));
+      if (this.#unlisted) void this.#openLeft(closed);
     }
+    return stayed;
   }
 
   /** Start stays open while Restore session opens tabs and decides its outcome. */
@@ -884,6 +853,17 @@ export class SavedWorkspaces {
     return this.#terminals().filter((terminal) => terminal.creating && !terminal.getPrompt());
   }
 
+  /**
+   * What a pane is that was saved as `label`, one that cannot be opened again, once its session
+   * says that it runs an agent, or ran one, on `hostId`.
+   */
+  foundAgent(pane: PaneId, hostId: string | null, label: string): PlainAgentSpec {
+    const tabs = this.#app.workspace.getSharedSnapshot().tabs;
+    const tab = tabs.find((one) => paneIds(one.root).includes(pane));
+    const saved = { kind: "unavailable", label, reason: "notRestorable" } as const;
+    return this.#liveAgent({ agent: null, hostId }, tab, saved);
+  }
+
   /** What the pane of a running agent opens: nothing new, since the agent runs. */
   #liveAgent(
     live: Pick<LiveSessionView, "agent" | "hostId">,
@@ -905,18 +885,6 @@ export class SavedWorkspaces {
       project: agent?.project ?? placement?.project ?? HOME_PROJECT,
       ...(agent ? { key: agent.key } : {}),
       ...(conversation ? { conversation } : {}),
-    };
-  }
-
-  /** What the pane `paneId` holds once its session turned out to be the agent `key`. */
-  adoptedAgent(paneId: PaneId, key: AgentKeyView, label: string): PlainAgentSpec {
-    const tab = this.#app.workspace
-      .getSnapshot()
-      .tabs.find(({ root }) => paneIds(root).includes(paneId));
-    return {
-      ...this.#liveAgent({ agent: null, hostId: key.hostId }, tab),
-      label,
-      key,
     };
   }
 
@@ -954,29 +922,12 @@ export class SavedWorkspaces {
   #lookAgain(): void {
     const asking = new Map<TerminalController, () => void>();
     let shownAll = false;
-    let running = 0;
-    // A pane that failed answers only once the person retries it.
-    const goesOn = () => running > 0 || [...asking.keys()].some((terminal) => terminal.seeking);
-    this.#looks.add(goesOn);
-    const settle = () => {
-      if (asking.size === 0 && running === 0) this.#looks.delete(goesOn);
-      this.#lookChanged();
-    };
     // The person had a tab for each of these. One they closed stays closed.
     const named = this.#terminals().map((terminal) => terminal.keptSession);
     const look = async (answered: TerminalController): Promise<void> => {
       // Each pane is a reason to look once.
       asking.get(answered)?.();
       asking.delete(answered);
-      running += 1;
-      try {
-        await show(answered);
-      } finally {
-        running -= 1;
-        settle();
-      }
-    };
-    const show = async (answered: TerminalController): Promise<void> => {
       if (asking.size === 0) stopWatching();
       // The session of a closed pane is listed until it ended.
       await answered.closed;
@@ -1020,7 +971,6 @@ export class SavedWorkspaces {
     else if (asking.size === 0) {
       stopWatching();
       this.#sayUnlisted();
-      settle();
     }
   }
 
@@ -1043,7 +993,7 @@ export class SavedWorkspaces {
     this.#keepStart = true;
     try {
       this.#openUnclaimed(live);
-      if (shown !== undefined) this.#app.workspace.activateTab(shown);
+      if (shown !== undefined) this.#app.workspace.activateTab(shown, { chosen: false });
     } finally {
       this.openingSaved = false;
       this.#keepStart = false;
@@ -1169,6 +1119,9 @@ export class SavedWorkspaces {
       this.#stopSaving?.();
       const held = this.#heldWorkspace !== undefined;
       this.#heldWorkspace = undefined;
+      this.#layout += 1;
+      // Counted here, as the workspace may have no tab it showed last.
+      this.#app.workspace.noteChoice();
       this.#app.workspace.leaveLayout(keepTerminalOnSwitch);
       this.#app.workspace.restoreNamedRatios(loaded.workspace.tabs);
       // A named workspace starts its own sessions.
@@ -1178,7 +1131,7 @@ export class SavedWorkspaces {
       this.closeStart(false);
       // The held workspace is gone, and with it the way to what it had running.
       // Not waited for: a host that does not answer would hold the dialog.
-      if (held) void this.#asLook(this.#openLeft());
+      if (held) void this.#openLeft();
       return true;
     } finally {
       this.#switchingNamed = false;
@@ -1239,7 +1192,182 @@ export class SavedWorkspaces {
     return reuse;
   }
 
+  /** Shows the tab of the pane that holds the agent `key`. False when no tab has it. O(P). */
+  showAgent(key: AgentKeyView, mayFocus: () => boolean = () => true): boolean {
+    const held = this.#app.agentActivity.agentPane(key);
+    if (held) this.#showPane(held.tab.id, held.pane, mayFocus);
+    return held !== undefined;
+  }
+
+  /**
+   * Shows `pane` with the keyboard, if the person is still at the pick: else a tab shown now would
+   * hide the place they went to, or take its keys.
+   */
+  #showPane(tabId: string, pane: PaneId, mayFocus: () => boolean): void {
+    if (!mayFocus()) return;
+    // One that was open before would stay in front while the agent gets its keys.
+    dismissFloating();
+    this.#app.tabs.showTab(tabId, mayFocus);
+    const tab = this.#app.workspace.activeTab;
+    // Its project's open file would cover it, also when the tab was the selected one.
+    const { project } = tab?.id === tabId ? this.#app.tabs.tabPlace(tab) : { project: null };
+    if (project !== null) this.#app.tabs.setFileBehind(project, true);
+    this.#app.finishPick(() => this.#app.workspace.focusPane(pane));
+  }
+
+  /** The agents being given a tab, so a second click waits for the first. */
+  readonly #reopening = new Map<string, Promise<boolean | undefined>>();
+
+  /** Counts the layouts given up: one switched away from or closed takes no late tab. */
+  #layout = 0;
+
+  /** The request the person asked for last, until something else is picked. */
+  #wanted: string | undefined;
+
+  /** The workspace's count of picks when that request was made. */
+  #choicesThen = 0;
+
+  /** The question that had the keyboard when that request was made. */
+  #questionThen: WeakRef<Element> | undefined;
+
+  /** Whether that request's session may still take the keyboard. */
+  #mayFocus: () => boolean = () => true;
+
+  /** Something else was picked to be shown: an agent still looked for gives way, unless it is `picked`. */
+  supersede(picked?: AgentKeyView): void {
+    if (picked && this.#wanted === this.#request(picked)) return;
+    this.#wanted = undefined;
+  }
+
+  /** A request belongs to its layout: a pick after a switch does not join it. */
+  #request(key: AgentKeyView): string {
+    return `${this.#layout} ${agentKeyId(key)}`;
+  }
+
+  /**
+   * Shows the agent `key`, which no tab has, on the session it runs. Never
+   * starts a process. False when it could not, with a toast that says why, or
+   * silently when a newer pick, also of a tab or pane, or any input replaced it.
+   * While `mayFocus` is false nothing is shown: a session no tab has opens in a tab behind.
+   * It does not show at all when a question took the keyboard since. `undefined`,
+   * also with a toast, when the sessions could not be listed: it may still run.
+   */
+  reopenAgent(
+    key: AgentKeyView,
+    mayFocus: () => boolean = () => true,
+  ): Promise<boolean | undefined> {
+    const id = this.#request(key);
+    this.#wanted = id;
+    this.#choicesThen = this.#app.workspace.choices;
+    this.#questionThen = this.#app.openQuestion();
+    this.#mayFocus = mayFocus;
+    let opening = this.#reopening.get(id);
+    if (!opening) {
+      opening = this.#reopenAgent(key, id).finally(() => this.#reopening.delete(id));
+      this.#reopening.set(id, opening);
+    }
+    return opening;
+  }
+
+  async #reopenAgent(key: AgentKeyView, request: string): Promise<boolean | undefined> {
+    const layout = this.#layout;
+    // Asked before anything moves: a replaced request opens and attaches nothing.
+    const wanted = () =>
+      layout === this.#layout &&
+      this.#wanted === request &&
+      this.#app.workspace.choices === this.#choicesThen;
+    let list: readonly LiveSessionView[] = [];
+    // Said only if no pane took the agent meanwhile.
+    let failed: { readonly error: unknown } | undefined;
+    try {
+      // A pane still opening an agent there does not know its key yet. The list
+      // is read after it, so an agent that ended meanwhile is not taken to run.
+      await Promise.all(
+        this.#creating()
+          .filter(({ spec }) => {
+            return spec.kind === "plain-agent" && !spec.key && spec.hostId === key.hostId;
+          })
+          .map((terminal) => terminal.waitForOpenOrPrompt()),
+      );
+      list = (await this.#sessions.list?.()) ?? [];
+    } catch (error) {
+      failed = { error };
+    }
+    if (!wanted()) return false;
+    const id = agentKeyId(key);
+    const own = list.filter((s) => s.agent && agentKeyId(s.agent.key) === id);
+    const one = own.find((s) => s.end === null);
+    // Another tab would get the keys meant for the question.
+    if (
+      (one || this.#app.agentActivity.agentPane(key)) &&
+      this.#app.questionCame(this.#questionThen)
+    )
+      return false;
+    if (this.showAgent(key, this.#mayFocus)) return true;
+    if (failed) {
+      this.#app.toast(messageOf(failed.error), { kind: "error" });
+      return undefined;
+    }
+    if (!one) {
+      // A lost link says nothing of the process. The list can say so before the row turns stale.
+      const stale = this.#app.agentSessions
+        ?.backendRows()
+        .find((row) => agentKeyId(row.key) === id)?.stale;
+      const lost = stale || own.some((s) => s.end?.lost);
+      // "Closed" is said only of an end the list confirms.
+      const over = own.some((s) => s.end && !s.end.lost);
+      this.#app.toast(
+        over
+          ? "This agent's terminal is closed."
+          : lost
+            ? "The connection to this agent was lost and it may still run."
+            : "No running terminal was found for this agent.",
+      );
+      return false;
+    }
+    // A second pane on a session takes it from the first.
+    const { workspace } = this.#app;
+    for (const tab of workspace.getSnapshot().tabs) {
+      const pane = paneIds(tab.root).find((p) => workspace.terminal(p)?.keptSession === one.id);
+      if (pane === undefined) continue;
+      this.#showPane(tab.id, pane, this.#mayFocus);
+      return true;
+    }
+    // Another workspace may have left its pane running.
+    const kept = workspace
+      .getRetainedTerminals()
+      .find(({ terminal }) => terminal.keptSession === one.id);
+    const name = kept && workspace.paneName(kept.paneId);
+    // A terminal tab's name is not the agent's.
+    const tabName = kept?.tab.kind === "agent" ? kept.tab.name : undefined;
+    const behind = !this.#mayFocus();
+    const opened = workspace.openTemplate(
+      {
+        kind: "pane",
+        spec: this.#liveAgent(one, undefined),
+        session: one.id,
+        ...(name && { name }),
+      },
+      { host: one.hostId, project: one.agent?.project ?? HOME_PROJECT, kind: "agent" },
+      {
+        ...(tabName !== undefined && { name: tabName }),
+        ...(kept?.tab.folder !== undefined && { folder: kept.tab.folder }),
+        ...(behind && { behind }),
+      },
+      kept && (() => kept.paneId),
+    );
+    if (behind && opened.ok) return false;
+    const tab = workspace.activeTab;
+    if (!opened.ok || !tab) {
+      this.#app.say(opened);
+      return false;
+    }
+    this.#showPane(tab.id, tab.focused, this.#mayFocus);
+    return true;
+  }
+
   dispose(): void {
+    this.#layout += 1;
     this.#workspaceClient = undefined;
     this.#stopSaving?.();
   }

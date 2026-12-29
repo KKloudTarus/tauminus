@@ -4,6 +4,7 @@
 import type { AgentKeyView } from "@/ipc/index.ts";
 import type { PaneAttention } from "@/features/terminal/activity.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
+import { isTextField, overlayHasFocus, stillAtPick } from "@/design/focus.ts";
 import { isLive } from "@/features/workspace/close-tab.ts";
 import { type PaneId, paneIds } from "@/features/workspace/layout.ts";
 import type { Tab } from "@/features/workspace/workspace.ts";
@@ -12,7 +13,6 @@ import { rememberPaneConversation } from "@/app/agent-conversation.ts";
 import { agentKeyId, type AgentAttentionView } from "@/ipc/agents.ts";
 import type { WindowState } from "@/app/window-state.ts";
 import type { Workbench } from "@/app/workbench.ts";
-import { watchNewerInput } from "./newer-input.ts";
 
 const PANE_MARK = {
   needsInput: "waiting",
@@ -58,29 +58,82 @@ export class AgentActivityController {
     this.#app.setState({ ...this.#state });
   }
 
-  /** Ends the wait of the clicked notification. */
-  #endNotification: (() => void) | undefined;
-  #stopInput: (() => void) | undefined;
-
   /**
-   * Opens the session of a clicked notification once its pane is there. Only
-   * the last click counts, and what the person does elsewhere meanwhile drops
-   * it. `done` is called once it was opened or dropped.
+   * At the last notice: the workspace's count of picks and the question with the keyboard. Since:
+   * whether the person is still where they were, as {@link stillAtPick} says, and went to no other
+   * screen of the phone.
    */
-  openNotification(key: AgentKeyView, done?: () => void): void {
-    this.#endNotification?.();
-    this.#endNotification = () => {
-      this.#stopInput?.();
-      done?.();
-    };
-    this.#awaitPane(key);
+  #atNotice: {
+    choices: number;
+    question?: WeakRef<Element> | undefined;
+    noneNewer: () => boolean;
+    /** Retry was pressed for it. */
+    retried?: boolean;
+  } = { choices: 0, noneNewer: () => true };
+
+  /** Whether the person is still where they were when the last notice came. */
+  get noneSinceNotice(): () => boolean {
+    return this.#atNotice.noneNewer;
   }
 
-  #awaitPane(key: AgentKeyView): void {
-    this.#stopInput?.();
-    this.#stopInput = watchNewerInput(this.#app, () => this.dropNotification());
-    // A key of its own, so a second click on the same session is another target.
-    this.#app.setState({ ...this.#state, notificationTarget: { ...key } });
+  /** The last clicked notice, until its agent was shown, it ended or the person chose something newer. */
+  #click:
+    | {
+        readonly target: AgentKeyView;
+        readonly end: () => void;
+        /**
+         * The sessions could not be listed: only a pane that turns up shows the agent. Ends the
+         * watch for a press or a field the person goes to meanwhile.
+         */
+        waitsForPane?: () => void;
+        /** The person accepted Restore session for it. */
+        restoring?: boolean;
+      }
+    | undefined;
+
+  /**
+   * A newer notice replaces one still waiting, as a newer pick does, and another agent still looked
+   * for. `done` is called once, when nothing is left to do for this one: until then a page that
+   * reloads needs it again.
+   */
+  queueNotification(key: AgentKeyView, done?: () => void): void {
+    this.#startClick(key, done);
+    this.#awaitAgent();
+  }
+
+  #startClick(key: AgentKeyView, done?: () => void): void {
+    this.#app.savedWorkspaces.supersede(key);
+    this.#endClick();
+    const stop = this.#app.workspace.onChoice(() => {
+      if (!this.#click?.restoring && !this.#app.savedWorkspaces.restoringPage) this.#endClick();
+    });
+    this.#click = {
+      // A key of its own, so a second click on the same agent is another target.
+      target: { ...key },
+      end: () => {
+        stop();
+        done?.();
+      },
+    };
+  }
+
+  /** What the person did so far is not newer than the click. */
+  #awaitAgent(): void {
+    if (!this.#click) return;
+    this.#atNotice = {
+      choices: this.#app.workspace.choices,
+      question: this.#app.openQuestion(),
+      noneNewer: this.#noneFromNow(),
+    };
+    this.#app.setState({ ...this.#state, notificationTarget: this.#click.target });
+  }
+
+  #endClick(): void {
+    const click = this.#click;
+    this.#click = undefined;
+    this.#clearTarget();
+    click?.waitsForPane?.();
+    click?.end();
   }
 
   #clearTarget(): void {
@@ -88,42 +141,116 @@ export class AgentActivityController {
     if (target) this.#app.setState(rest);
   }
 
-  /** The click is done with: it was opened, or the person chose something else. */
-  dropNotification(): void {
-    this.#endNotification?.();
-    this.#endNotification = undefined;
-    this.#clearTarget();
-  }
-
-  takeNotificationTarget(expected: AgentKeyView): boolean {
-    if (this.#state.notificationTarget !== expected) return false;
-    this.dropNotification();
-    return true;
+  /** Whether the waiting notice needs a pane that turns up, as the sessions could not be listed. */
+  get waitsForPane(): boolean {
+    return this.#click?.waitsForPane !== undefined;
   }
 
   /**
-   * Puts the click on `key` aside while the person is asked something: `open`
-   * waits for its pane again, `decline` drops it, unless a later click took
-   * its place. It is not done until then, so a page that reloads meanwhile
-   * gets it again.
+   * The agent `key` was looked for: `found` is `undefined` when nobody could say where it is. Then
+   * a clicked notice for it goes on waiting, for its pane or for the next page.
    */
-  askFirst(key: AgentKeyView): { open: () => void; decline: () => void } {
-    const target = this.#state.notificationTarget;
-    if (!target || agentKeyId(target) !== agentKeyId(key))
-      return { open: () => this.openNotification(key), decline: () => {} };
-    const asked = this.#endNotification;
-    const isLast = () => asked !== undefined && this.#endNotification === asked;
-    this.#clearTarget();
+  lookedFor(key: AgentKeyView, found: boolean | undefined): void {
+    const click = this.#click;
+    if (!click || agentKeyId(click.target) !== agentKeyId(key)) return;
+    if (found !== undefined) return this.#endClick();
+    click.waitsForPane ??= this.#watchNewer();
+    this.#app.setState({ ...this.#state, notificationTarget: click.target });
+  }
+
+  /** Ends the click once the person presses something or goes to a field, which counts as no pick. */
+  #watchNewer(): () => void {
+    const check = ({ type }: Event) => {
+      const elsewhere = isTextField(document.activeElement) && !overlayHasFocus();
+      if ((type !== "focusin" || elsewhere) && !this.noneSinceNotice()) this.#endClick();
+    };
+    const events = ["pointerdown", "click", "focusin"] as const;
+    for (const event of events) window.addEventListener(event, check, true);
+    return () => {
+      for (const event of events) window.removeEventListener(event, check, true);
+    };
+  }
+
+  /**
+   * Puts the clicked notice for `key` aside while the person is asked whether to restore the
+   * workspace that has it. It is not done until then. `restore` shows the agent after it, unless
+   * the person chose something newer meanwhile, and `decline` drops the notice.
+   */
+  offerRestore(key: AgentKeyView): { restore: () => Promise<void>; decline: () => void } {
+    const waiting = this.#click;
+    let click = waiting && agentKeyId(waiting.target) === agentKeyId(key) ? waiting : undefined;
+    if (click) this.#clearTarget();
     return {
-      open: () => {
-        if (isLast()) this.#awaitPane(key);
-        // The person chose this one after the later click.
-        else this.openNotification(key);
+      restore: async () => {
+        if (!click || this.#click !== click) {
+          // Picked in a list, or after something newer than the notice.
+          this.#startClick(key);
+          click = this.#click;
+        }
+        if (!click) return;
+        click.restoring = true;
+        const stayed = await this.#app.savedWorkspaces.restoreSession();
+        click.restoring = false;
+        if (this.#click !== click) return;
+        if (stayed) this.#awaitAgent();
+        else this.#endClick();
       },
       decline: () => {
-        if (isLast()) this.dropNotification();
+        if (click && this.#click === click) this.#endClick();
       },
     };
+  }
+
+  #noneFromNow(): () => boolean {
+    const { windowLayout } = this.#app;
+    const { visits } = windowLayout;
+    const still = stillAtPick();
+    return () => still() && (this.#phoneTerminalVisible || windowLayout.visits === visits);
+  }
+
+  /** Lists the agents again. For a waiting notice the press on Retry is the pick now. */
+  retry(): void {
+    if (this.awaitsRetry)
+      this.#atNotice = { ...this.#atNotice, noneNewer: this.#noneFromNow(), retried: true };
+    this.#app.agentSessions?.retry();
+  }
+
+  /** The page opened its tabs by itself, before it took any input: a waiting notice is not older. */
+  keepNotice(): void {
+    this.#atNotice = { ...this.#atNotice, choices: this.#app.workspace.choices };
+  }
+
+  /**
+   * Takes the waiting notice off. False when it is not `expected`, or when it is stale: the person
+   * picked or typed something since, or a question asked since holds the keyboard. For an agent
+   * that has `ended` no question counts, as nothing opens.
+   */
+  takeNotificationTarget(expected: AgentKeyView, ended = false): boolean {
+    if (this.#state.notificationTarget !== expected) return false;
+    this.#clearTarget();
+    const current =
+      this.#app.workspace.choices === this.#atNotice.choices &&
+      (ended || !this.#app.questionCame(this.#atNotice.question));
+    if (!current || ended) this.#endClick();
+    return current;
+  }
+
+  /**
+   * Whether a notice waits for Retry, as the list of agents failed, or for the list that Retry asked
+   * for, and nothing newer was picked.
+   */
+  get awaitsRetry(): boolean {
+    return (
+      this.#state.notificationTarget !== undefined &&
+      (this.#atNotice.retried === true ||
+        this.#app.agentSessions?.getSnapshot().error !== undefined) &&
+      this.#app.workspace.choices === this.#atNotice.choices
+    );
+  }
+
+  /** Whether Retry is there for that notice now, so that keys may be on their way to it. */
+  get offersRetry(): boolean {
+    return this.awaitsRetry && this.#app.agentSessions?.getSnapshot().error !== undefined;
   }
 
   setNeedsInputOpen(open: boolean): void {
@@ -155,41 +282,7 @@ export class AgentActivityController {
     return undefined;
   }
 
-  /** The restored panes that may turn out to hold `key` once they attached. O(p). */
-  #unidentifiedPanes(key: AgentKeyView): TerminalController[] {
-    const found: TerminalController[] = [];
-    this.#app.workspace.forEachTerminal((terminal) => {
-      const { spec } = terminal;
-      const unidentified =
-        spec.kind === "plain-agent"
-          ? !spec.key && spec.hostId === key.hostId
-          : // An agent kept with no conversation, whose host is not saved either.
-            spec.kind === "unavailable" && spec.saved.kind === "unavailable";
-      if (unidentified && (terminal.seeking || terminal.mayStillRun)) found.push(terminal);
-    });
-    return found;
-  }
-
-  /**
-   * Whether a pane holds `key`: "searching" while one attaches or the sessions
-   * without a tab are looked for, "unknown" once that failed. O(p).
-   */
-  agentPaneState(key: AgentKeyView): "found" | "searching" | "unknown" | "none" {
-    if (this.agentPane(key)) return "found";
-    if (
-      this.#app.savedWorkspaces.looksForSessions ||
-      this.#unidentifiedPanes(key).some((pane) => pane.seeking)
-    )
-      return "searching";
-    return this.mayHoldAgent(key) ? "unknown" : "none";
-  }
-
-  /** Whether nobody can say that no terminal holds `key`: one did not attach, or none could be listed. O(p). */
-  mayHoldAgent(key: AgentKeyView): boolean {
-    return this.#app.savedWorkspaces.unlisted || this.#unidentifiedPanes(key).length > 0;
-  }
-
-  /** Follows the open panes, the state of each, and the look for sessions without one. */
+  /** Follows the open panes and what each holds. */
   subscribePanes = (listener: () => void): (() => void) => {
     let panes: (() => void)[] = [];
     const watchPanes = () => {
@@ -202,9 +295,7 @@ export class AgentActivityController {
       watchPanes();
       listener();
     });
-    const stopLook = this.#app.savedWorkspaces.subscribeLook(listener);
     return () => {
-      stopLook();
       stopWorkspace();
       for (const stop of panes) stop();
     };
@@ -389,9 +480,10 @@ export class AgentActivityController {
   }
 
   dispose(): void {
-    // Not done: the next page gets a click that still waits.
-    this.#stopInput?.();
     this.#stopConversations?.();
     this.#stopSeenWatch?.();
+    // The next page needs it again.
+    this.#click?.waitsForPane?.();
+    this.#click = undefined;
   }
 }

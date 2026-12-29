@@ -42,8 +42,8 @@ use tokio::sync::watch;
 use crate::connections::{Connections, Login};
 use crate::notify::{TransferEvents, TransferNotice, TransferNotices, transfer_notices};
 use crate::ports::{
-    ConnectError, Download, HostCopy, OWNER_ID_BITS, Prompter, SftpError, SftpPort, TransferJob,
-    TransferLocalPath, TransferProgress, Upload,
+    ConnectError, Download, HostCopy, OWNER_ID_BITS, Prompter, SftpError, SftpMoveMarkers,
+    SftpPort, TransferJob, TransferLocalPath, TransferProgress, Upload,
 };
 
 mod conflicts;
@@ -1139,6 +1139,24 @@ impl Files {
             .get(&id)
             .map(|s| Arc::clone(&s.sftp))
             .ok_or(FilesError::NoSession)
+    }
+
+    /// Check Replace using ownership receipts scoped to this saved login.
+    ///
+    /// # Errors
+    /// The browse session has closed.
+    pub async fn replacement_supported(&self, id: u64, parent: &str) -> Result<bool, FilesError> {
+        let (sftp, markers) = {
+            let state = self.inner.lock();
+            let session = state.sessions.get(&id).ok_or(FilesError::NoSession)?;
+            let markers = self.inner.recovery.get().map(|directory| SftpMoveMarkers {
+                state: directory.clone(),
+                host: session.host.to_string(),
+                login: login_fingerprint(&session.login),
+            });
+            (Arc::clone(&session.sftp), markers)
+        };
+        Ok(sftp.replacement_supported(parent, markers.as_ref()).await)
     }
 
     /// Queues `remote` to be copied into the local folder `into`, under its
@@ -2962,7 +2980,12 @@ async fn fingerprint_worker_conflict(
         conflicts::PathOrRemote::Local(job.local.clone())
     } else {
         let Some(session) = last else { return };
-        conflicts::PathOrRemote::Remote(session, conflicts::destination_of(&run.target))
+        let markers = match &run.target.job {
+            TransferJob::Upload(job) => SftpMoveMarkers::for_upload(job),
+            TransferJob::Copy(job) => SftpMoveMarkers::for_copy(job),
+            TransferJob::Download(_) => unreachable!("the local destination was handled above"),
+        };
+        conflicts::PathOrRemote::Remote(session, conflicts::destination_of(&run.target), markers)
     };
     conflicts::fingerprint(inner, run.id, revision, stop, target).await;
 }

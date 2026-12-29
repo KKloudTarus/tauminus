@@ -1482,6 +1482,10 @@ export type AttachedSessionView = {
 	shell: ShellStateView,
 	/**  The input epoch the page before had reached. */
 	inputEpoch: number,
+	/**  The saved host it runs on; `null` for this computer. */
+	hostId: string | null,
+	/**  Whether it runs an agent, also once that ended and `agent` is `null`. */
+	runsAgent: boolean,
 	agent: LiveAgentView | null,
 };
 
@@ -2998,8 +3002,14 @@ export type InventoryView_Serialize = {
 export type KeptReleaseView = {
 	version: string,
 	terminals: number,
-	/**  They can go on with the one this app has. */
+	/**  They run an earlier release than this app has. */
 	older: boolean,
+	/**
+	 *  They can go on with the one this app has while their programs run.
+	 *  A holder on Windows cannot, so one there keeps its release until its
+	 *  terminal ends.
+	 */
+	updatable: boolean,
 };
 
 export type KeptReleasesView = {

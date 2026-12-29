@@ -35,6 +35,8 @@ function runPlace(
  * replacement run in the same pane is never taken for the one picked.
  */
 export function activateRun(shell: Workbench, target: RunTarget): boolean {
+  // A run that is gone is still the newest pick.
+  shell.savedWorkspaces.supersede();
   const place = runPlace(shell, target);
   if (!place?.live) {
     shell.toast(place ? RUN_RECONNECTING : RUN_GONE);

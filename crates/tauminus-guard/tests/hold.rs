@@ -401,7 +401,10 @@ impl Client {
     }
 
     fn until(&mut self, text: &str) {
-        while !self.sees(text) {
+        // Only what is new, and as much before it as `text` may begin in.
+        let mut from = 0;
+        while !String::from_utf8_lossy(&self.seen[from..]).contains(text) {
+            from = self.seen.len().saturating_sub(text.len());
             let frame = self.next();
             assert!(
                 frame.is_some(),
@@ -1525,7 +1528,8 @@ fn many_connections_do_not_shut_the_app_out_for_long() {
         .filter_map(|_| UnixStream::connect(&held.socket).ok())
         .collect();
     client.send(&Frame::InfoRequest);
-    while !matches!(client.next(), Some(Frame::Info(_))) {}
+    // A holder that closes the connection fails it here, not by a wait.
+    while !matches!(client.next().expect("the info"), Frame::Info(_)) {}
     drop(idle);
     let (_again, attached) = eventually("room again", || {
         std::panic::catch_unwind(|| held.attach()).ok()

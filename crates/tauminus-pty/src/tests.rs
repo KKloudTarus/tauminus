@@ -1168,27 +1168,161 @@ mod windows {
         assert_eq!(drain.join().unwrap(), b"tailend");
     }
 
+    /// A held launch is checked for what starts as this terminal finds it:
+    /// the `.cmd` in the second folder, through cmd.exe, past an empty
+    /// extension and a script beside it for other shells.
+    #[test]
+    fn a_held_launch_finds_the_program_as_this_terminal_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, bin) = (dir.path().join("first"), dir.path().join("bin"));
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(bin.join("tool"), "#!/bin/sh\n").unwrap();
+        std::fs::write(bin.join("tool.cmd"), "@echo off\r\n").unwrap();
+        let path = format!("{};{}", first.display(), bin.display());
+        let mut command = CommandBuilder::new("tool");
+        command.env("PATH", &path);
+        command.env("PATHEXT", ".EXE;.CMD;");
+        command.cwd(dir.path());
+        let starts = starts_as(&command).unwrap();
+        assert!(
+            tauminus_domain::windows_command::is_cmd(&starts.to_string_lossy()),
+            "{starts:?}"
+        );
+        // An executable is itself.
+        std::fs::copy(std::env::current_exe().unwrap(), bin.join("tool.exe")).unwrap();
+        let starts = starts_as(&command).unwrap();
+        assert!(
+            starts
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&bin.join("tool.exe").to_string_lossy()),
+            "{starts:?}"
+        );
+    }
+
+    /// [`prepare`] with folders on other machines made up: each is there and
+    /// none is reached. Gives what it said, and how many times it looked at
+    /// such a folder and read one.
+    fn prepare_offline(command: &mut CommandBuilder) -> (Result<(), LaunchError>, u32, u32) {
+        use std::cell::Cell;
+        let remote = |folder: &std::path::Path| folder.to_string_lossy().starts_with(r"\\");
+        let (looked, read) = (Cell::new(0), Cell::new(0));
+        let folders = Folders {
+            is_dir: &|folder| {
+                if remote(folder) {
+                    looked.set(looked.get() + 1);
+                    return true;
+                }
+                folder.is_dir()
+            },
+            read: &|folder| {
+                if remote(folder) {
+                    read.set(read.get() + 1);
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+                std::fs::read_dir(folder).map(drop)
+            },
+        };
+        let said = prepare_in(command, &folders);
+        (said, looked.get(), read.get())
+    }
+
+    /// Whether `said` is cmd.exe's refusal of a folder on another machine.
+    fn refused_as_unc(said: &Result<(), LaunchError>) -> bool {
+        matches!(said, Err(LaunchError::FolderUnavailable { source, .. })
+            if source.kind() == io::ErrorKind::Unsupported)
+    }
+
+    /// cmd.exe, also for a batch file however its name is spelled, is refused
+    /// a folder on another machine by its name alone: the folder is never
+    /// reached. From a folder on this one it starts.
     #[test]
     fn cmd_refuses_a_unc_working_directory_for_explicit_and_default_shells() {
+        let local = tempfile::tempdir().unwrap();
+        let script = local.path().join("sample.cmd");
+        std::fs::write(&script, "@echo off\r\n").unwrap();
+        let script = script.to_str().unwrap().to_owned();
+        let system = std::env::var("SystemRoot").unwrap();
+        let cmd = format!(r"{system}\System32\CMD.EXE");
+        let programs = [
+            cmd.clone(),
+            format!(r"{cmd}\."),
+            script.clone(),
+            format!(r"{script}\."),
+        ];
         for folder in [r"\\server\share\project", r"\\?\UNC\server\share\project"] {
-            let mut explicit = CommandBuilder::new(r"C:\Windows\System32\CMD.EXE");
-            explicit.cwd(folder);
-            assert!(matches!(
-                check_cmd_working_directory(&explicit),
-                Err(LaunchError::FolderUnavailable { .. })
-            ));
+            for program in &programs {
+                let mut explicit = CommandBuilder::new(program);
+                explicit.cwd(folder);
+                let (said, looked, read) = prepare_offline(&mut explicit);
+                assert!(refused_as_unc(&said), "{program} in {folder}: {said:?}");
+                assert_eq!((looked, read), (0, 0), "{program} in {folder}");
+                let mut here = CommandBuilder::new(program);
+                here.cwd(local.path());
+                assert!(prepare_offline(&mut here).0.is_ok(), "{program} here");
+            }
             let mut default = CommandBuilder::new_default_prog();
             default.cwd(folder);
             default.env("ComSpec", "cmd.exe");
-            assert!(matches!(
-                check_cmd_working_directory(&default),
-                Err(LaunchError::FolderUnavailable { .. })
-            ));
+            let (said, looked, read) = prepare_offline(&mut default);
+            assert!(refused_as_unc(&said), "{said:?}");
+            assert_eq!((looked, read), (0, 0));
             default.env("ComSpec", "pwsh.exe");
-            assert!(check_cmd_working_directory(&default).is_ok());
-            explicit.cwd(r"C:\local");
-            assert!(check_cmd_working_directory(&explicit).is_ok());
+            assert!(prepare_offline(&mut default).0.is_ok());
         }
+    }
+
+    /// The folder a launch starts in when none is named, the user's, is
+    /// checked as one that is named: cmd.exe cannot start in a share. Only
+    /// whether the profile is there is asked of it; it is never read.
+    #[test]
+    fn cmd_refuses_a_unc_profile_when_no_folder_is_named() {
+        let local = tempfile::tempdir().unwrap();
+        let script = local.path().join("sample.cmd");
+        std::fs::write(&script, "@echo off\r\n").unwrap();
+        let script = script.to_str().unwrap().to_owned();
+        let system = std::env::var("SystemRoot").unwrap();
+        let cmd = format!(r"{system}\System32\cmd.exe");
+        let programs = [cmd.clone(), script.clone(), format!(r"{script}\.")];
+        for profile in [r"\\server\share\home", r"\\?\UNC\server\share\home"] {
+            for program in &programs {
+                let mut unnamed = CommandBuilder::new(program);
+                unnamed.env("USERPROFILE", profile);
+                let (said, looked, read) = prepare_offline(&mut unnamed);
+                assert!(refused_as_unc(&said), "{program} from {profile}: {said:?}");
+                assert_eq!((looked, read), (1, 0), "{program} from {profile}");
+                let mut here = CommandBuilder::new(program);
+                here.env("USERPROFILE", profile);
+                here.cwd(local.path());
+                let (said, looked, read) = prepare_offline(&mut here);
+                assert!(said.is_ok(), "{program} here: {said:?}");
+                assert_eq!((looked, read), (0, 0), "{program} here");
+            }
+            let mut default = CommandBuilder::new_default_prog();
+            default.env("USERPROFILE", profile);
+            default.env("ComSpec", "cmd.exe");
+            assert!(refused_as_unc(&prepare_offline(&mut default).0));
+            default.env("ComSpec", "pwsh.exe");
+            assert!(prepare_offline(&mut default).0.is_ok());
+        }
+    }
+
+    /// A batch file whose folder is gone is told as a folder that is gone,
+    /// not as a program that is missing.
+    #[test]
+    fn a_batch_file_in_a_folder_that_is_gone_is_told_as_the_folder() {
+        let local = tempfile::tempdir().unwrap();
+        let folder = local.path().join("project");
+        std::fs::create_dir(&folder).unwrap();
+        let script = folder.join("sample.cmd");
+        std::fs::write(&script, "@echo off\r\n").unwrap();
+        let mut command = CommandBuilder::new(&script);
+        command.cwd(&folder);
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(matches!(
+            prepare(&mut command),
+            Err(LaunchError::FolderUnavailable { path, .. }) if path == folder
+        ));
     }
 
     /// `ConPTY` asks for the cursor position (`ESC[6n`) at startup and holds the
@@ -1226,6 +1360,175 @@ mod windows {
         .await
         .expect("process exits before timeout");
         (output, code)
+    }
+
+    /// A `PATH`, or a folder to start in, that is not text is no reason not
+    /// to find the program: the system's own search finds it, as before the
+    /// app looked for programs itself.
+    #[tokio::test]
+    async fn a_program_is_found_past_a_path_or_folder_that_is_not_text() {
+        use std::os::windows::ffi::OsStringExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let system = std::env::var("SystemRoot").unwrap();
+        std::fs::copy(
+            format!(r"{system}\System32\whoami.exe"),
+            bin.join("tool.exe"),
+        )
+        .unwrap();
+        // `x` and half of a surrogate pair: a name Windows keeps, but no text.
+        let odd = dir
+            .path()
+            .join(std::ffi::OsString::from_wide(&[u16::from(b'x'), 0xD800]));
+        std::fs::create_dir(&odd).unwrap();
+        let mut odd_path = odd.clone().into_os_string();
+        odd_path.push(";");
+        odd_path.push(&bin);
+        for (path, cwd) in [
+            (odd_path, dir.path().to_owned()),
+            (bin.clone().into_os_string(), odd.clone()),
+        ] {
+            let mut command = CommandBuilder::new("tool");
+            command.env("PATH", &path);
+            command.env("PATHEXT", ".EXE");
+            command.cwd(&cwd);
+            let mut stream = spawn(command, &LocalShell::default(), TerminalSize::default())
+                .unwrap_or_else(|error| panic!("{path:?} in {cwd:?}: {error}"));
+            let (_, code) = collect_answering_cursor_queries(&mut stream).await;
+            assert_eq!(code, Some(0), "{path:?} in {cwd:?}");
+        }
+    }
+
+    /// A batch file named from the root of the drive, or found in a `PATH`
+    /// folder named so, is on the drive of the folder it starts from.
+    #[tokio::test]
+    async fn a_batch_file_from_the_root_of_the_drive_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = dir.path().join("tools");
+        std::fs::create_dir(&tools).unwrap();
+        std::fs::write(
+            tools.join("sample.bat"),
+            "@echo off\r\n>\"%~dp0seen.txt\" echo [%*]\r\n",
+        )
+        .unwrap();
+        let full = tools.to_str().unwrap();
+        // The same folder without its drive: `\Users\...\tools`.
+        let rooted = &full[2..];
+        let system = std::env::var("SystemRoot").unwrap();
+        let named = format!(r"{rooted}\sample.bat");
+        let mut by_path = shell("sample", &["plain"]);
+        by_path.env = vec![
+            ("PATH".into(), format!(r"{rooted};{system}\System32")),
+            ("PATHEXT".into(), ".BAT".into()),
+        ];
+        for mut spec in [shell(&named, &["plain"]), by_path] {
+            spec.cwd = Some(dir.path().to_owned());
+            let mut handle = NativePtyLauncher
+                .launch(&spec, TerminalSize::default())
+                .unwrap();
+            let (_, code) = collect_answering_cursor_queries(&mut handle).await;
+            assert_eq!(code, Some(0), "{:?}", spec.program);
+            let seen = std::fs::read_to_string(tools.join("seen.txt")).unwrap();
+            assert_eq!(seen.trim_end(), "[plain]");
+            std::fs::remove_file(tools.join("seen.txt")).unwrap();
+        }
+    }
+
+    /// A batch file gets each argument as it is: nothing in one starts a
+    /// second command or names a variable.
+    #[tokio::test]
+    async fn a_batch_file_gets_its_arguments_as_they_are() {
+        const ARGS: &[&str] = &[
+            "plain",
+            "a b",
+            r#"x" & echo pwned>pwned.txt & ""#,
+            "100%",
+            "%PATH%",
+            "a&b|c<d>e^f",
+            "bang!",
+            "",
+            "--flag=1",
+        ];
+        const SEEN: &str = r#"[plain "a b" "x"" & echo pwned>pwned.txt & """ "100%" "%PATH%" "a&b|c<d>e^f" "bang!" "" "--flag=1"]"#;
+        let dir = tempfile::tempdir().unwrap();
+        // cmd.exe would read `%TEMP%` in the script's own path too.
+        let script = dir.path().join("show %TEMP% args.cmd");
+        std::fs::write(&script, "@echo off\r\n>\"%~dp0seen.txt\" echo [%*]\r\n").unwrap();
+        let script = script.to_str().unwrap();
+        // Windows reads `x.cmd\.` as `x.cmd`, and runs it as one.
+        for program in [script.to_owned(), format!(r"{script}\.")] {
+            let mut spec = shell(&program, ARGS);
+            spec.cwd = Some(dir.path().to_owned());
+            let mut handle = NativePtyLauncher
+                .launch(&spec, TerminalSize::default())
+                .unwrap();
+            let (_, code) = collect_answering_cursor_queries(&mut handle).await;
+            assert_eq!(code, Some(0));
+            let seen = std::fs::read_to_string(dir.path().join("seen.txt")).unwrap();
+            assert_eq!(seen.trim_end(), SEEN);
+            std::fs::remove_file(dir.path().join("seen.txt")).unwrap();
+            assert!(
+                !dir.path().join("pwned.txt").exists(),
+                "a second command ran"
+            );
+        }
+
+        // A bare name found on the `PATH` by `PATHEXT` is a batch file too,
+        // and a variable's name in an argument stays a name. The script for
+        // other shells beside it, as npm writes, is not what runs, and an
+        // empty extension in an earlier folder ends nothing.
+        let (first, bin) = (dir.path().join("first"), dir.path().join("bin"));
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(
+            bin.join("sample.cmd"),
+            "@echo off\r\n>\"%~dp0seen.txt\" echo [%*]\r\n",
+        )
+        .unwrap();
+        std::fs::write(bin.join("sample"), "#!/bin/sh\necho wrong\n").unwrap();
+        let mut spec = shell("sample", &["%TAUMINUS_SAMPLE%", ARGS[2]]);
+        spec.cwd = Some(dir.path().to_owned());
+        let system = std::env::var("SystemRoot").unwrap();
+        spec.env = vec![
+            (
+                "PATH".into(),
+                format!(
+                    r"{};{};{system}\System32",
+                    first.to_str().unwrap(),
+                    bin.to_str().unwrap()
+                ),
+            ),
+            ("PATHEXT".into(), ".COM;.EXE;.CMD;".into()),
+            ("TAUMINUS_SAMPLE".into(), "blue".into()),
+        ];
+        let mut handle = NativePtyLauncher
+            .launch(&spec, TerminalSize::default())
+            .unwrap();
+        let (_, code) = collect_answering_cursor_queries(&mut handle).await;
+        assert_eq!(code, Some(0));
+        let seen = std::fs::read_to_string(bin.join("seen.txt")).unwrap();
+        assert_eq!(
+            seen.trim_end(),
+            r#"["%TAUMINUS_SAMPLE%" "x"" & echo pwned>pwned.txt & """]"#
+        );
+        assert!(!bin.join("pwned.txt").exists() && !dir.path().join("pwned.txt").exists());
+
+        // cmd.exe would end the command at a line break.
+        let spec = shell(script, &["one\ntwo"]);
+        assert!(matches!(
+            NativePtyLauncher.launch(&spec, TerminalSize::default()),
+            Err(LaunchError::Spawn { .. })
+        ));
+        // cmd.exe would find a bare name in the project's folder first.
+        std::fs::write(dir.path().join("here.cmd"), "@echo pwned>pwned.txt\r\n").unwrap();
+        let mut spec = shell("here.cmd", &[]);
+        spec.cwd = Some(dir.path().to_owned());
+        assert!(matches!(
+            NativePtyLauncher.launch(&spec, TerminalSize::default()),
+            Err(LaunchError::Spawn { .. })
+        ));
+        assert!(!dir.path().join("pwned.txt").exists());
     }
 
     #[tokio::test]
@@ -1922,9 +2225,9 @@ fi
     /// of is drawn, and checks that the prompt, from its start (A) to its
     /// input's (B), reports that folder and no other, where the app takes it.
     /// zsh draws the line it accepts again first, which does not count.
-    async fn read_folder(handle: &mut TerminalStream, name: &str, shell: &str) {
+    /// `seen` is what came already.
+    async fn read_folder(handle: &mut TerminalStream, name: &str, shell: &str, mut seen: Vec<u8>) {
         let report = format!("/{name}\x07");
-        let mut seen = Vec::new();
         read_to(handle, report.as_bytes(), &mut seen).await;
         let at = find(&seen, report.as_bytes()).unwrap();
         let mut rest = seen.split_off(at);
@@ -2067,10 +2370,14 @@ fi
                     .send(TerminalInput::Data(line.as_bytes().to_vec()))
                     .await
                     .unwrap();
+                let mut seen = Vec::new();
                 if let Some(first) = first {
-                    read_to(&mut handle, first.as_bytes(), &mut Vec::new()).await;
+                    read_to(&mut handle, first.as_bytes(), &mut seen).await;
+                    // The prompt may have come with it.
+                    let end = find(&seen, first.as_bytes()).unwrap() + first.len();
+                    seen.drain(..end);
                 }
-                read_folder(&mut handle, name, &program).await;
+                read_folder(&mut handle, name, &program, seen).await;
             }
             // A prompt fish's user defines later has none of the marks, but
             // the folder is still reported, after the command's end.

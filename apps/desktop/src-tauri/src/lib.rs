@@ -306,7 +306,7 @@ macro_rules! registered_commands {
             files::transfer_existing_entries,
             files::local_entry,
             files::local_home,
-            files::transfer_sftp_file,
+            files::transfer_sftp_file::<tauri::Wry>,
             files::transfer_resolve,
             files::transfers_status,
             files::recovery::transfer_recovery,
@@ -988,6 +988,21 @@ fn manage_agents<R: tauri::Runtime>(
     let consent = app
         .try_state::<Arc<dyn agents::AgentConsent>>()
         .map_or(consent, |injected| Arc::clone(&injected));
+    // A test may have managed a passive hub first; managing again keeps it,
+    // and the producer then stays off rather than feed a hub nobody reads.
+    // Both happen in setup, before any session attaches: also before those of
+    // the last run are looked for, since a pane is observed from its attach on.
+    let hub = Arc::new(tauminus_app::observer::ObservationHub::new(
+        observed_agents::OBSERVER_MODE,
+    ));
+    if app.manage(observed_agents::ObservedAgents::new(hub.clone())) {
+        let probe = tauminus_pty::local_probe();
+        #[cfg(test)]
+        let probe = app
+            .try_state::<Arc<dyn tauminus_app::ports::ForegroundProbe>>()
+            .map_or(probe, |injected| Arc::clone(&injected));
+        observed_agents::start_observer(sessions, &hub, probe);
+    }
     app.state::<Arc<held::Kept>>().look(
         app.state::<LocalShells>().inner().clone(),
         Arc::clone(&agent_sessions),
@@ -998,15 +1013,6 @@ fn manage_agents<R: tauri::Runtime>(
             .with_consent(consent)
             .with_state_store(state_store),
     );
-    // A test may have managed a passive hub first; managing again keeps it,
-    // and the producer then stays off rather than feed a hub nobody reads.
-    // Both happen in setup, before any session attaches.
-    let hub = Arc::new(tauminus_app::observer::ObservationHub::new(
-        observed_agents::OBSERVER_MODE,
-    ));
-    if app.manage(observed_agents::ObservedAgents::new(hub.clone())) {
-        observed_agents::start_observer(sessions, &hub);
-    }
 }
 
 fn manage_clipboard_gate<R: tauri::Runtime>(app: &tauri::App<R>, sessions: Arc<SessionManager>) {
@@ -1420,6 +1426,8 @@ fn raise_file_limit() -> nix::Result<()> {
 }
 
 fn init_process() {
+    #[cfg(target_os = "macos")]
+    notices::mac::watch_launch();
     init_logging();
     #[cfg(unix)]
     if let Err(error) = raise_file_limit() {
@@ -1495,8 +1503,7 @@ pub fn run() -> anyhow::Result<()> {
             let notifier = app.handle().clone();
             app.state::<notices::Notices>()
                 .set_show(Box::new(move |title, body, sound| {
-                    notices::activity::native(&notifier, &title, &body, sound)
-                        .show()
+                    notices::activity::show(&notifier, &title, &body, sound, None)
                         .map_err(|e| e.to_string())
                 }));
             if let Some(window) = app.get_webview_window("main") {

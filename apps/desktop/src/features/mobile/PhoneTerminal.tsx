@@ -200,7 +200,6 @@ export function PhoneTerminalHeader({
   const title = active ? names.get(active.id) || "Terminal" : "Terminal";
   const Icon = icons[active?.kind ?? "terminal"];
   const choose = (tab: Tab, pane?: string) => {
-    shell.agentActivity.dropNotification();
     // Closing the sheet restores its opener. Focus the chosen pane after that cleanup.
     flushSync(() => {
       workspace.activateTab(tab.id);
@@ -420,24 +419,26 @@ export function PhoneTerminalBody({
         active &&
         (!lockReason || (watching && composer.session !== undefined && !composer.secret)) &&
         (active.kind === "terminal" || active.kind === "agent") && (
-          <PhoneInput
-            key={JSON.stringify([
-              active.focused,
-              composer.session,
-              composer.secret,
-              composer.secretGrant,
-            ])}
-            shell={shell}
-            terminal={terminal}
-            tab={active}
-            project={project?.name ?? (projectId === HOME_PROJECT ? "Home" : "No project")}
-            uploadProject={project?.path ? project.id : undefined}
-            host={inputHost ?? "This computer"}
-            branch={branch}
-            composing={composer.composing}
-            secret={composer.secret}
-            compose={composer.compose}
-          />
+          <div className="contents" data-pane-input>
+            <PhoneInput
+              key={JSON.stringify([
+                active.focused,
+                composer.session,
+                composer.secret,
+                composer.secretGrant,
+              ])}
+              shell={shell}
+              terminal={terminal}
+              tab={active}
+              project={project?.name ?? (projectId === HOME_PROJECT ? "Home" : "No project")}
+              uploadProject={project?.path ? project.id : undefined}
+              host={inputHost ?? "This computer"}
+              branch={branch}
+              composing={composer.composing}
+              secret={composer.secret}
+              compose={composer.compose}
+            />
+          </div>
         )}
       {lockReason && (!watching || composer.secret) && (
         <input

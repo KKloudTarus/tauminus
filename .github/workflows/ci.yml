@@ -145,13 +145,28 @@ jobs:
         if: runner.os != 'Linux'
         run: cargo test --workspace --locked
 
+      # Makes an SMB share, which needs the elevated session this runner has.
+      - name: Test what needs an elevated Windows session
+        if: runner.os == 'Windows'
+        run: cargo test --locked -p tauminus-desktop --lib agents::plain::windows::tests::a_share_whose_root_the_user_may_not_list_frees_its_letter_each_launch -- --ignored --exact
+
+      # Reaches a folder through this machine's administrative share, which
+      # the hosted Windows runner has.
+      - name: Test what needs an administrative share on Windows
+        if: runner.os == 'Windows'
+        run: cargo test --locked -p tauminus-guard --test hold_windows cmd_does_not_start_in_a_folder_on_another_machine -- --ignored --exact
+
       - name: Test Rust and verify the Linux secret-flow receivers
         id: receivers
         if: runner.os == 'Linux'
         shell: bash
+        # The tests sync their files some 26,000 times; memory does not wait.
+        # xtask runs as built: under cargo run, cargo test builds crates again,
+        # and so does the next plain cargo test.
         run: |
-          cargo test --workspace --locked -- --color never | tee "$RUNNER_TEMP/rust-tests.log"
-          cargo test --locked -p tauminus-desktop --lib ipc_tests::clipboard:: -- --ignored --test-threads=1 --color never | tee -a "$RUNNER_TEMP/rust-tests.log"
+          cargo build --locked -p xtask
+          target/debug/xtask with-test-folder cargo test --workspace --locked -- --color never | tee "$RUNNER_TEMP/rust-tests.log"
+          target/debug/xtask with-test-folder cargo test --locked -p tauminus-desktop --lib ipc_tests::clipboard:: -- --ignored --test-threads=1 --color never | tee -a "$RUNNER_TEMP/rust-tests.log"
           python3 ci/secret_flow.py native "$RUNNER_TEMP/rust-tests.log"
           echo 'verified=true' >> "$GITHUB_OUTPUT"
 

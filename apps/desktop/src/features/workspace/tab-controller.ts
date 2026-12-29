@@ -143,6 +143,8 @@ export class TabController {
       this.#show(tab.id);
       return;
     }
+    this.#app.savedWorkspaces.supersede();
+    this.#app.workspace.noteChoice();
     this.#app.savedWorkspaces.noteRecent(project.id);
     // Its strip is empty, so no tab of another project stays shown, or
     // takes the keys meant for the shown one.
@@ -151,28 +153,28 @@ export class TabController {
   }
 
   /**
-   * Shows a tab the user chose and focuses its pane. A picked project and a
-   * clicked notification that still waits give way, and so does a file open
-   * over the terminal, also when the tab was active already and the workspace
-   * sees no change. A preview or a diff covers the file by itself, so the
-   * file is in front again once that is closed.
+   * Shows a tab the user chose and focuses its pane. A picked project gives
+   * way, and so does a file open over the terminal, also when the tab was
+   * active already and the workspace sees no change. A preview or a diff
+   * covers the file by itself, so the file is in front again once that is
+   * closed. `mayFocus` false leaves the keyboard where it is.
    */
-  showTab(tabId: string): void {
+  showTab(tabId: string, mayFocus?: () => boolean): void {
     const tab = this.#app.workspace.getSnapshot().tabs.find((entry) => entry.id === tabId);
     const project = tab && this.tabPlace(tab).project;
     if (tab?.kind === "preview" || tab?.diff) this.setFileOverView(undefined);
     else if (project) this.setFileBehind(project, true);
-    this.#show(tabId);
+    this.#show(tabId, mayFocus);
   }
 
-  #show(tabId: string): void {
-    this.#app.agentActivity.dropNotification();
+  #show(tabId: string, mayFocus?: () => boolean): void {
+    this.#app.savedWorkspaces.supersede();
     this.#app.workspace.activateTab(tabId);
     if (this.#app.workspace.activeTab?.id !== tabId) return;
     if (this.#state.pickedProject !== undefined) {
       this.#app.setState({ ...this.#state, pickedProject: undefined });
     }
-    this.#app.focusActivePane();
+    this.#app.focusActivePane(mayFocus);
   }
 
   openPreview(project: Pick<ProjectView, "id" | "host">, rule?: string): void {
@@ -435,6 +437,8 @@ export class TabController {
    * tabs (`behind` true): the open file covers the work area or steps back.
    */
   setFileBehind(projectId: string, behind: boolean): void {
+    // A file tab is a tab too, though no tab of the workspace changes.
+    if (!behind) this.#app.workspace.noteChoice();
     const { filesBehind } = this.#state;
     if (filesBehind.has(projectId) === behind) return;
     const next = new Set(filesBehind);
@@ -592,6 +596,7 @@ export class TabController {
       fromStrip: !project,
       ...(checkFolder && { worktreeUnavailable: "Checking the saved project folder…" }),
     };
+    this.#app.windowLayout.noteVisit();
     this.#app.setState({
       ...this.#state,
       navSheet: this.#app.windowLayout.isPhone ? false : this.#state.navSheet,

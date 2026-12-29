@@ -324,7 +324,7 @@ export class WindowLifecycle {
     if (lifecycle) {
       this.#stopLifecycle = lifecycle.watch((event) => {
         if (event.kind === "agentNoticeOpened") {
-          this.#app.agentActivity.openNotification(event.key, () => {
+          this.#app.agentActivity.queueNotification(event.key, () => {
             lifecycle.agentNoticeDone(event.click).catch((error: unknown) => {
               console.warn("an agent notification could not be marked done", error);
             });

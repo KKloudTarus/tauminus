@@ -673,6 +673,50 @@ describe("a page that loads while sessions run", () => {
     expect(backend.started).toBe(1);
   });
 
+  it("opens a picked agent though tabs opened behind meanwhile", async () => {
+    const backend = new Backend();
+    const store = fakeWorkspace();
+    backend.run();
+    await load(backend, store);
+    await settle();
+    backend.listError = new Error("busy");
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    let answer!: () => void;
+    const answered = new Promise<void>((resolve) => (answer = resolve));
+    let listed: Promise<void> | undefined;
+    const page = backend.page.bind(backend);
+    backend.page = () => {
+      const made = page();
+      const attach = made.client.attach!.bind(made.client);
+      made.client.attach = async (...args) => {
+        await answered;
+        return attach(...args);
+      };
+      const list = made.client.list!.bind(made.client);
+      made.client.list = async () => {
+        const held = listed;
+        listed = undefined;
+        await held;
+        return list();
+      };
+      return made;
+    };
+    const app = await load(backend, store);
+    backend.listError = undefined;
+    const key = { hostId: null, instance: "plain:1", runtimeId: "pty" };
+    backend.run({
+      runsAgent: true,
+      agent: { key, cli: "codex", project: null, conversation: null },
+    });
+    let release!: () => void;
+    listed = new Promise<void>((resolve) => (release = resolve));
+    const opening = app.savedWorkspaces.reopenAgent(key);
+    answer();
+    await vi.waitFor(() => expect(terminals(app)).toHaveLength(2));
+    release();
+    expect(await opening).toBe(true);
+  });
+
   it("gives no second tab to a shell that a pane is just opening", async () => {
     const backend = new Backend();
     const store = fakeWorkspace();

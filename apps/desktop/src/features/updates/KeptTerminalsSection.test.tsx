@@ -16,13 +16,13 @@ const update = () => page.getByRole("button", { name: "Update terminals" });
 const old: KeptReleasesView = {
   current: "0.0.7",
   kept: [
-    { version: "0.0.6", terminals: 2, older: true },
-    { version: "0.0.7", terminals: 1, older: false },
+    { version: "0.0.6", terminals: 2, older: true, updatable: true },
+    { version: "0.0.7", terminals: 1, older: false, updatable: false },
   ],
 };
 const fresh: KeptReleasesView = {
   current: "0.0.7",
-  kept: [{ version: "0.0.7", terminals: 3, older: false }],
+  kept: [{ version: "0.0.7", terminals: 3, older: false, updatable: false }],
 };
 
 function client(views: KeptReleasesView[], renewed?: () => Promise<KeptRenewedView>) {
@@ -51,6 +51,7 @@ describe("the terminals that go on without the app", () => {
     expect(text()).toContain("2 terminals");
     expect(text()).toContain("Helper 0.0.6, available 0.0.7");
     expect(text()).toContain("1 terminal");
+    expect(text()).toContain("Updating them does not stop their programs.");
 
     await update().click();
     await expect.element(page.getByRole("button", { name: "Updating…" })).toBeDisabled();
@@ -75,6 +76,21 @@ describe("the terminals that go on without the app", () => {
         "1 terminal updated. 1 terminal not updated and still running: the new version is not installed",
       );
     await expect.element(update()).toBeEnabled();
+  });
+
+  it("offers no update for terminals that keep their release until they close", async () => {
+    const kept: KeptReleasesView = {
+      current: "0.0.7",
+      kept: [{ version: "0.0.6", terminals: 2, older: true, updatable: false }],
+    };
+    const { sessions, releases } = client([kept]);
+    await render(<KeptTerminalsSection client={sessions} host={null} />);
+    await expect.poll(text).toContain("Kept until closed");
+    expect(releases.mock.calls).toEqual([[null]]);
+    expect(text()).toContain("Helper 0.0.6, new terminals use 0.0.7");
+    expect(text()).not.toContain("Update available");
+    expect(text()).not.toContain("Updating them");
+    expect(update().query()).toBeNull();
   });
 
   it("says why nothing could be updated", async () => {

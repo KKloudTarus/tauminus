@@ -336,10 +336,10 @@ it.each([
     expect(selection.anchorNode).toBe(anchor.text);
     selection.extend(focus.text, focus.offset);
     expect(selection.toString().slice(0, 8)).toMatch(/^ew 0/);
-    await userEvent.keyboard("{Control>}c{/Control}");
+    await userEvent.keyboard("{ControlOrMeta>}c{/ControlOrMeta}");
     await paste.fill("");
     await paste.click();
-    await userEvent.keyboard("{Control>}v{/Control}");
+    await userEvent.keyboard("{ControlOrMeta>}v{/ControlOrMeta}");
     const full = hunks
       .flatMap((hunk) => {
         const lines =
@@ -496,10 +496,10 @@ it.each([
     expect(selection.anchorNode).toBe(anchor);
     expect(selection.focusNode).toBe(focus);
     expect(panel.querySelectorAll(".cm-line").length).toBeLessThan(tail.length);
-    await userEvent.keyboard("{Control>}c{/Control}");
+    await userEvent.keyboard("{ControlOrMeta>}c{/ControlOrMeta}");
     const paste = view.getByRole("textbox", { name: "Paste target" });
     await paste.click();
-    await userEvent.keyboard("{Control>}v{/Control}");
+    await userEvent.keyboard("{ControlOrMeta>}v{/ControlOrMeta}");
     await expect
       .element(paste)
       .toHaveValue(
@@ -792,10 +792,10 @@ it.each(
   expect([...panel.querySelectorAll(".cm-line")].some((el) => el.textContent === rows[120])).toBe(
     false,
   );
-  await userEvent.keyboard("{Control>}c{/Control}");
+  await userEvent.keyboard("{ControlOrMeta>}c{/ControlOrMeta}");
   const paste = view.getByRole("textbox", { name: "Paste target" });
   await paste.click();
-  await userEvent.keyboard("{Control>}v{/Control}");
+  await userEvent.keyboard("{ControlOrMeta>}v{/ControlOrMeta}");
   expect(pointerFocusInEditor).toBe(scenario.endsWith("pointer"));
   expect(contentFocus).toHaveBeenCalledTimes(scenario === "focused pointer" ? 1 : 0);
   const target = paste.element();

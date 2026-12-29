@@ -68,6 +68,15 @@ and this project adheres to
 
 ### Fixed
 
+- An agent with no tab, such as one left in another workspace, opens again from
+  its row, the command palette, Needs input or its notification, on the session
+  it already runs. Rows and palette entries show its CLI's name instead of
+  `pty`, and a notification names the CLI before the host and project. The agent
+  gets the keyboard only if you are still where you were when you picked it:
+  after a key, a click or a move of the keyboard elsewhere, it opens in a tab
+  behind or not at all, and a question from a pane that takes the keyboard
+  cancels the open
+  ([#1186](https://github.com/KKloudTarus/tauminus/issues/1186)).
 - On macOS Tauminus opened from Finder, the Dock or Launchpad finds the agent
   CLIs, shells and tools that a terminal finds
   ([ADR 0054](docs/adr/0054-path-from-the-login-shell.md),

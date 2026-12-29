@@ -1577,6 +1577,18 @@ it("keeps keyboard re-entry after filtering the last row out of a scrolled virtu
   expect(document.activeElement?.getAttribute("data-file-path")).not.toBe(before);
 });
 
+it("counts Filter files as a newer choice than an agent still looked for", async () => {
+  const f = await fixture();
+  const view = await render(<Inspector {...f} project={project} visible />);
+  const { workspace } = f.shell;
+  const button = view.getByRole("button", { name: "Filter files", exact: true });
+  await expect.element(button).toBeVisible();
+  const before = workspace.choices;
+  await button.click();
+  await expect.element(view.getByRole("textbox", { name: /^Filter files in / })).toHaveFocus();
+  expect(workspace.choices).toBeGreaterThan(before);
+});
+
 it("focuses and opens a nested filter match after its folder was collapsed", async () => {
   const f = await fixture();
   const view = await render(<Inspector {...f} project={project} visible />);

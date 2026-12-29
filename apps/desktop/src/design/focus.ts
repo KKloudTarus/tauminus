@@ -10,18 +10,30 @@ import {
   useState,
 } from "react";
 
-/** Text inputs match :focus-visible even after a pointer press, including through a label. */
+/** Follows the presses and the keyboard. Text inputs match :focus-visible even after one, including through a label. */
 export function useFieldFocus() {
   useEffect(() => {
     const root = document.documentElement;
     const keyboard = () => root.removeAttribute("data-pointer-focus");
-    const pointer = () => {
+    const pointer = ({ pointerType }: PointerEvent) => {
+      presses += 1;
+      // A finger may be about to scroll: its press counts once it is a tap, with the click.
+      if (pointerType !== "touch") noteInput();
       root.toggleAttribute("data-pointer-focus", true);
       window.addEventListener("keydown", keyboard, { capture: true, once: true });
     };
+    const moved = ({ target, relatedTarget: from }: FocusEvent) => {
+      if (!(target instanceof Element) || target.closest(OVERLAY)) return;
+      outside = new WeakRef(target);
+      if (from instanceof Element && !from.closest(OVERLAY) && isTextField(target)) moves += 1;
+    };
     window.addEventListener("pointerdown", pointer, true);
+    window.addEventListener("click", noteInput, true);
+    window.addEventListener("focusin", moved, true);
     return () => {
       window.removeEventListener("pointerdown", pointer, true);
+      window.removeEventListener("click", noteInput, true);
+      window.removeEventListener("focusin", moved, true);
       window.removeEventListener("keydown", keyboard, true);
       keyboard();
     };
@@ -32,34 +44,6 @@ export function useFieldFocus() {
 export const FOCUSABLE =
   'a[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
 
-/** What takes typed text. A terminal has one of these too. */
-export const EDITABLE = 'input,textarea,select,[contenteditable]:not([contenteditable="false"])';
-
-/**
- * Follows whether a key or a press moves the keyboard to a field other than a
- * terminal, or into a dialog or a menu, from now on. The returned call ends
- * that and gives the answer.
- */
-export function watchFocusMoved(): () => boolean {
-  if (typeof window === "undefined") return () => false;
-  const holds = `${EDITABLE},dialog,[${LAYER_ATTR}]`;
-  let acted = false;
-  let moved = false;
-  const input = () => (acted = true);
-  const focused = ({ target }: FocusEvent) => {
-    if (acted && target instanceof Element)
-      moved = target.closest(holds) !== null && target.closest(".xterm") === null;
-  };
-  const events = ["keydown", "pointerdown", "click"] as const;
-  for (const event of events) window.addEventListener(event, input, true);
-  window.addEventListener("focusin", focused, true);
-  return () => {
-    for (const event of events) window.removeEventListener(event, input, true);
-    window.removeEventListener("focusin", focused, true);
-    return moved;
-  };
-}
-
 /** Marks a control that focuses its own input when pressed, such as a terminal. */
 export const PRESS_FOCUS_ATTR = "data-tm-press-focus";
 
@@ -69,17 +53,167 @@ export const LAYER_ATTR = "data-tm-layer";
 /** A destructive dialog ignores Enter for this long after it opens, so the Enter that opened it cannot confirm. */
 export const ENTER_GUARD_MS = 300;
 
+/** What lies over the page and may have the keyboard: a dialog, flyout, sheet, menu or listbox. */
+const OVERLAY = `dialog, [role="dialog"], [${LAYER_ATTR}]`;
+
+/** Whether one of those has the keyboard. */
+export const overlayHasFocus = () => !!document.activeElement?.closest(OVERLAY);
+
+const onPage = (selector: string) =>
+  typeof document === "undefined" ? [] : Array.from(document.querySelectorAll(selector));
+
+const openOverlays = () => onPage(OVERLAY).filter((one) => !one.matches("dialog:not([open])"));
+
+/** A field that edits text, other than the terminal's own input. */
+export function isTextField(target: EventTarget | null | undefined): boolean {
+  if (!(target instanceof HTMLElement) || target.closest(".xterm")) return false;
+  return (
+    target instanceof HTMLTextAreaElement ||
+    (target instanceof HTMLInputElement &&
+      !["button", "checkbox", "radio"].includes(target.type)) ||
+    target.isContentEditable
+  );
+}
+
+/** Counts the presses of the pointer in this window. */
+let presses = 0;
+
+/** Counts the moves of the keyboard into a text field from another place on the page. */
+let moves = 0;
+
+/** What had the keyboard last, not counting what lies over the page. */
+let outside: WeakRef<Element> | undefined;
+
+/**
+ * Answers whether the person went to no text field after this call. After a press of the pointer any
+ * field with the keyboard counts, as a menu or a button may have moved it there. Without one only an
+ * input that was on the page counts: a screen reader moves the keyboard so. A new input may have
+ * taken it by itself. One that has it now, or gets it back from a dialog or with the window, is no
+ * newer choice, unless the keyboard went elsewhere on the page and came back. Nor is an editor,
+ * which takes it once its file is there.
+ */
+export function noFieldSince(): () => boolean {
+  if (typeof document === "undefined") return () => true;
+  const [pressesThen, movesThen] = [presses, moves];
+  // Weak, as the answer may be kept for long.
+  const inputs = new WeakSet(onPage("input, textarea"));
+  const own = new WeakSet([document.activeElement, outside?.deref()].filter((one) => !!one));
+  return () => {
+    const active = document.activeElement;
+    if (!active || !isTextField(active)) return true;
+    if (presses !== pressesThen) return false;
+    return !inputs.has(active) || (own.has(active) && moves === movesThen);
+  };
+}
+
+/** Counts the person's keys, typing and presses in this window: each is a choice of theirs. */
+let inputs = 0;
+
+/** Counts one of those, also where the keyboard already was. */
+export function noteInput(): void {
+  inputs += 1;
+}
+
+/** Orders the picks and what the app hands the keyboard to. */
+let clock = 0;
+
+/** What the app gave the keyboard to last as the rest of a pick, when, and from what. */
+let handed:
+  | { readonly element: WeakRef<Element>; readonly at: number; readonly from?: WeakRef<Element> }
+  | undefined;
+
+/**
+ * Runs `move`, the app's own handoff of the keyboard: where it lands is no newer place of the
+ * person's. With `from`, the element that lost the keyboard, it counts only for a pick made there.
+ */
+export function handKeyboard(move: () => void, from?: Element): void {
+  const before = typeof document === "undefined" ? null : document.activeElement;
+  move();
+  const after = typeof document === "undefined" ? null : document.activeElement;
+  if (after && after !== before && after !== document.body)
+    handed = {
+      element: new WeakRef(after),
+      at: (clock += 1),
+      ...(from && { from: new WeakRef(from) }),
+    };
+}
+
+/** Counts the moves of the keyboard from one element to another, however they came. */
+let visits = 0;
+
+/** What the last of those moves went to. */
+let visited: WeakRef<Element> | undefined;
+
+function countVisits(): void {
+  if (visited) return;
+  visited = new WeakRef(document.activeElement ?? document.body);
+  window.addEventListener(
+    "focusin",
+    ({ target }) => {
+      if (!(target instanceof Element) || target === visited?.deref()) return;
+      visited = new WeakRef(target);
+      visits += 1;
+    },
+    true,
+  );
+}
+
+/** Whether `element` can no longer have the keyboard: it left the page, or it is hidden. */
+const gone = (element: Element | undefined) =>
+  !element?.isConnected ||
+  (element instanceof HTMLElement && (!element.checkVisibility() || !!element.closest("[inert]")));
+
+/**
+ * Whether the person is still at the pick: no input or new layer since, and the keyboard where it
+ * was, never gone elsewhere meanwhile, or where the app handed it. A pick whose element left the
+ * page still counts after a fallback.
+ */
+export function stillAtPick(): () => boolean {
+  if (typeof document === "undefined") return () => true;
+  countVisits();
+  const [inputsThen, at, visitsThen] = [inputs, (clock += 1), visits];
+  // Weak, as the answer may be kept for long: a dialog that closes meanwhile goes, with what was typed.
+  const then = new WeakSet(openOverlays());
+  const active = document.activeElement;
+  const pick = active === null ? undefined : new WeakRef(active);
+  return () => {
+    if (inputs !== inputsThen || !openOverlays().every((one) => then.has(one))) return false;
+    const now = document.activeElement;
+    const there = pick?.deref();
+    // Back from elsewhere is a newer choice; the same element again, as with the window, is not.
+    if (now === there && visits === visitsThen) return true;
+    const fromPick = !handed?.from || handed.from.deref() === there;
+    if (handed && handed.at > at && handed.element.deref() === now && fromPick) return true;
+    return gone(there) && focusFellBack();
+  };
+}
+
+const DISMISS = "tm-dismiss";
+
+/**
+ * Closes every menu, listbox and flyout that is open, without a place for the keyboard: something
+ * else takes it now, and none of them may look as if it still had it.
+ */
+export function dismissFloating(): void {
+  window.dispatchEvent(new Event(DISMISS));
+}
+
+/**
+ * Runs `close` on {@link dismissFloating}. It listens without a gap from mount to unmount: an
+ * effect of another component may dismiss in the same commit that gives `close` a new value.
+ */
+export function useDismissal(close: () => void): void {
+  const dismissed = useEffectEvent(close);
+  useEffect(() => {
+    const listener = () => dismissed();
+    window.addEventListener(DISMISS, listener);
+    return () => window.removeEventListener(DISMISS, listener);
+  }, []);
+}
+
 /** True while a dialog, sheet, menu or listbox is open. Global shortcuts check it. */
 export function layerOpen(): boolean {
   return document.querySelector(`[${LAYER_ATTR}]`) !== null;
-}
-
-/** The box of an open menu or list of choices. */
-export const MENU = `[${LAYER_ATTR}]:is([role="menu"],[role="listbox"])`;
-
-/** Whether a menu, a list of choices or a popover is open. Each closes once the keyboard leaves it. */
-export function popupOpen(): boolean {
-  return document.querySelector(`${MENU},dialog.tm-flyout`) !== null;
 }
 
 /** An input method is composing: Escape and Enter belong to it, not to the layer. */

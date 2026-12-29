@@ -19,6 +19,7 @@ import "@/app/styles.css";
 
 import { type ConfigFeed, DEFAULT_TERMINAL_CONFIG, type TerminalConfig } from "./config.ts";
 import { TerminalController } from "./controller.ts";
+import { SIZE_APART_MS } from "./input-queue.ts";
 import { TerminalView } from "./TerminalView.tsx";
 
 /** A session client the test drives by hand. */
@@ -94,11 +95,17 @@ const write = (controller: TerminalController, text: string) =>
     controller.terminal.write(text, resolve);
   });
 
+/** Until every size and all input went out. */
+const settled = () => new Promise((resolve) => setTimeout(resolve, SIZE_APART_MS * 3));
+
 describe("the terminal follows its settings", () => {
   it("re-measures the cells and tells the session one new size for a font size change", async () => {
     const feed = new Feed();
     const { sessions, controller } = await start(feed);
     const resize = sessions.session.resize;
+    // No size goes out while the renderer is on its way.
+    await expect.poll(() => controller.rendererKind).toBe("webgl");
+    await settled();
     const first = { cols: controller.terminal.cols, rows: controller.terminal.rows };
     resize.mockClear();
 
@@ -106,6 +113,7 @@ describe("the terminal follows its settings", () => {
     expect(controller.terminal.options.fontSize).toBe(18);
     expect(controller.terminal.cols).toBeLessThan(first.cols);
     expect(controller.terminal.rows).toBeLessThan(first.rows);
+    await settled();
     expect(resize).toHaveBeenCalledTimes(1);
     expect(resize).toHaveBeenLastCalledWith({
       cols: controller.terminal.cols,
@@ -118,6 +126,7 @@ describe("the terminal follows its settings", () => {
     expect(controller.terminal.options.fontSize).toBe(11);
     expect(controller.terminal.options.lineHeight).toBe(1.6);
     expect(String(controller.terminal.options.fontFamily)).toContain("Fira Code");
+    await settled();
     expect(resize).toHaveBeenCalledTimes(1);
   });
 
@@ -253,7 +262,10 @@ describe("the terminal follows its settings", () => {
       expect(sessions.session.write).not.toHaveBeenCalled();
       if (!active) controller.focus();
       await userEvent.keyboard("k");
-      await expect.poll(() => sessions.session.write.mock.calls.flat()).toContain("k");
+      // One write with the focus report, when a size went out just before.
+      await expect
+        .poll(() => sessions.session.write.mock.calls.flat().join(""))
+        .toBe(active ? "k" : "\x1b[Ik");
     } finally {
       outside.remove();
       intervals.mockRestore();

@@ -15,23 +15,33 @@ use tauri::{AppHandle, Manager, Runtime};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
+use crate::agents::AgentKeyView;
+
 /// The least time between two transfer notices, and between two connection
 /// notices, about one host (spec 17).
 const INTERVAL: Duration = Duration::from_secs(5);
 
-pub(crate) fn native<R: Runtime>(
+/// Shows a native notice. A click on it opens `agent`, where it names one.
+pub(crate) fn show<R: Runtime>(
     app: &AppHandle<R>,
     title: &str,
     body: &str,
     sound: bool,
-) -> tauri_plugin_notification::NotificationBuilder<R> {
+    agent: Option<&AgentKeyView>,
+) -> tauri_plugin_notification::Result<()> {
     use tauri_plugin_notification::NotificationExt as _;
-    let item = app.notification().builder().title(title).body(body);
-    if sound {
-        item.sound(if cfg!(windows) { "Default" } else { "default" })
-    } else {
-        item
+    #[cfg(target_os = "macos")]
+    if super::mac::show(title, body, sound, agent) {
+        return Ok(());
     }
+    let mut item = app.notification().builder().title(title).body(body);
+    if sound {
+        item = item.sound(if cfg!(windows) { "Default" } else { "default" });
+    }
+    if let Some(key) = agent {
+        item = item.extra("agentSession", key);
+    }
+    item.show()
 }
 
 /// Whether the settings allow a notice about `host` now.
@@ -158,6 +168,14 @@ struct LinkChanges {
     state: Arc<Mutex<LinkState>>,
     wake: mpsc::Sender<()>,
     permitted: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl Drop for LinkChanges {
+    /// The saved host is gone, so a notice that still waits concerns nobody.
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.allowed = None;
+    }
 }
 
 struct LinkReader {
@@ -713,16 +731,26 @@ mod tests {
     fn a_host_muted_while_another_notice_is_shown_raises_none() {
         let (app, _dir) = crate::ipc_tests::app("activity-notice-muted-late");
         super::super::agents::tests::enable_os_notices(&app);
+        let set = |scope: Scope, id| {
+            tauri::async_runtime::block_on(
+                app.state::<crate::settings::Settings>()
+                    .book()
+                    .unwrap()
+                    .write(&scope, id, Value::Bool(true)),
+            )
+            .unwrap();
+        };
+        // Off by default on Windows.
+        set(Scope::App, "notify.transfer");
         let (shown, notices) = channel();
         let (release, held) = channel::<()>();
         let held = Mutex::new(held);
         app.state::<super::super::Notices>()
             .set_show(Box::new(move |title, _, _sound| {
                 shown.send(title).map_err(|error| error.to_string())?;
-                held.lock()
-                    .unwrap()
-                    .recv()
-                    .map_err(|error| error.to_string())
+                // Holds the first one. With nobody to hold it, the next ends at once.
+                let _ = held.lock().unwrap().recv();
+                Ok(())
             }));
         let host = |id| HostId::parse(id).unwrap();
         let show = |id, setting, title: &str| {
@@ -743,32 +771,28 @@ mod tests {
             show("b", "notify.connection", "Host disconnected"),
             show("b", "notify.transfer", "Transfer failed"),
         ];
-        // Both wait for the first one by now.
+        let other = show("c", "notify.transfer", "Transfer failed");
+        // They wait for the first one by now.
         tauri::async_runtime::block_on(async {
             tokio::time::sleep(Duration::from_millis(100)).await;
         });
-        tauri::async_runtime::block_on(
-            app.state::<crate::settings::Settings>()
-                .book()
-                .unwrap()
-                .write(&Scope::Host(host("b")), "notify.mute", Value::Bool(true)),
-        )
-        .unwrap();
-        // With nobody to hold it, a notice that is shown now ends at once.
-        release.send(()).unwrap();
+        set(Scope::Host(host("b")), "notify.mute");
         drop(release);
         assert!(tauri::async_runtime::block_on(first).unwrap());
         for notice in late {
             assert!(!tauri::async_runtime::block_on(notice).unwrap());
         }
-        assert_eq!(notices.try_iter().count(), 0);
+        // The host that is not muted gets its notice.
+        assert!(tauri::async_runtime::block_on(other).unwrap());
+        assert_eq!(notices.try_iter().collect::<Vec<_>>(), ["Transfer failed"]);
     }
 
     #[test]
-    fn a_drop_that_is_over_while_another_notice_is_shown_raises_none() {
-        for (name, back) in [
-            ("activity-notice-over", true),
-            ("activity-notice-lasting", false),
+    fn a_drop_that_is_over_or_of_a_deleted_host_raises_none_after_another_notice() {
+        for (name, back, deleted) in [
+            ("activity-notice-over", true, false),
+            ("activity-notice-lasting", false, false),
+            ("activity-notice-deleted", false, true),
         ] {
             let (app, _dir) = crate::ipc_tests::app(name);
             super::super::agents::tests::enable_os_notices(&app);
@@ -810,9 +834,14 @@ mod tests {
                 link.publish(&LinkStatus::Connected);
                 quiet.store(false, Relaxed);
             }
+            let link = (!deleted).then_some(link);
             drop(release);
             assert!(tauri::async_runtime::block_on(first).unwrap());
             let soon = Duration::from_secs(1);
+            let Some(link) = link else {
+                assert!(next(soon).is_err());
+                continue;
+            };
             if back {
                 assert!(next(soon).is_err());
                 // It started no wait, so the next drop is told at once.

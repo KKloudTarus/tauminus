@@ -5,9 +5,9 @@ import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } fr
 import { createPortal, flushSync } from "react-dom";
 
 import type { Workbench } from "@/app/workbench.ts";
-import { popupOpen } from "@/design/focus.ts";
 import { AgentMark, AsksInput } from "@/design/icons.tsx";
 import { AgentIcon } from "@/design/BrandMark.tsx";
+import { handKeyboard } from "@/design/focus.ts";
 import { connectionDetail, connectionOf, isLostConnection } from "@/features/hosts/host-status.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import { useFlyout } from "@/features/sidebar/Flyout.tsx";
@@ -17,8 +17,7 @@ import { agentKeyId, type FilesClient, type TransferView } from "@/ipc/index.ts"
 import type { Tab } from "@/features/workspace/workspace.ts";
 import { useTabActivity, TAB_ACTIVITY_LABEL } from "@/features/workspace/tab-activity.ts";
 import { reportedInputLabel } from "./agents-store.ts";
-import { agentSessionName, labelsOf, NO_KNOWN_TERMINAL, useOpenRow } from "./AgentsRegion.tsx";
-import { subscribePopups } from "./newer-input.ts";
+import { agentSessionName, labelsOf, useOpenRow } from "./AgentsRegion.tsx";
 import {
   cliName,
   inputRows,
@@ -37,52 +36,55 @@ export function NeedsInputButton({
 }: {
   shell: Workbench;
   phone?: boolean;
-  /** Shows the work area in place of what covers it, and focuses its pane. */
-  onShowWorkspace: () => void;
+  /** Puts away the navigation over the terminals. */
+  onShowWorkspace: (mayFocus: () => boolean) => void;
 }) {
   const [button, setButton] = useState<HTMLButtonElement | null>(null);
   const target = useSyncExternalStore(shell.subscribe, () => shell.getState().notificationTarget);
-  // A list that failed to load says nothing about the session, so the click waits for Retry.
-  const loaded = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () => {
-    const sessions = shell.agentSessions?.getSnapshot();
-    return sessions?.loaded && sessions.error === undefined;
-  });
-  // After a reload a pane may not know its agent yet, or have no tab yet.
-  const pane = useSyncExternalStore(
-    target ? shell.agentActivity.subscribePanes : noSubscribe,
-    () => target && shell.agentActivity.agentPaneState(target),
+  const loaded = useSyncExternalStore(
+    shell.agentSessions?.subscribe ?? noSubscribe,
+    () => shell.agentSessions?.getSnapshot().loaded,
   );
-  // An open popup keeps the keyboard, and the click waits until it closes.
-  const inPopup = useSyncExternalStore(
-    target ? subscribePopups : noSubscribe,
-    () => target !== undefined && popupOpen(),
+  const failed = useSyncExternalStore(
+    shell.agentSessions?.subscribe ?? noSubscribe,
+    () => shell.agentSessions?.getSnapshot().error !== undefined,
   );
-  const row = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () =>
-    target && loaded
-      ? shell.agentSessions
-          ?.backendRows()
-          .find((item) => agentKeyId(item.key) === agentKeyId(target))
-      : undefined,
-  );
-  const openNotice = useOpenRow(shell, () => {
+  const openNotice = useOpenRow(shell, (noneNewer) => {
     const tab = shell.workspace.activeTab;
-    onShowWorkspace();
+    onShowWorkspace(noneNewer);
     if (tab) shell.tabs.revealTab(tab.id);
   });
-  const toldUnknown = useRef<typeof target>(undefined);
+  const listed = useSyncExternalStore(
+    shell.agentSessions?.subscribe ?? noSubscribe,
+    () =>
+      target !== undefined &&
+      shell.agentSessions
+        ?.backendRows()
+        .some((item) => agentKeyId(item.key) === agentKeyId(target)) === true,
+  );
+  const hasPane = useSyncExternalStore(
+    target ? shell.agentActivity.subscribePanes : noSubscribe,
+    () => target !== undefined && shell.agentActivity.agentPane(target) !== undefined,
+  );
   useEffect(() => {
     if (!target || !loaded) return;
-    if (row) {
-      // A popup that opened just now is not in `inPopup` yet.
-      if (pane === "searching" || inPopup || popupOpen()) return;
-      // The click waits: its terminal may attach yet, or after a reload.
-      if (pane === "unknown" && shell.savedWorkspaces.holdsAgent(target) === "no") {
-        if (toldUnknown.current !== target) shell.toast(NO_KNOWN_TERMINAL);
-        toldUnknown.current = target;
-      } else openNotice(row, () => shell.agentActivity.takeNotificationTarget(target));
-    } else if (shell.agentActivity.takeNotificationTarget(target))
+    const { agentActivity } = shell;
+    // The pane of an agent that has ended keeps its last screen.
+    const known = listed || hasPane;
+    // A list that failed says nothing about other agents: the notice waits for Retry.
+    if (!known && failed) return;
+    if (known) {
+      if (!hasPane && agentActivity.waitsForPane) return;
+      openNotice(
+        { key: target },
+        () => agentActivity.takeNotificationTarget(target),
+        agentActivity.noneSinceNotice,
+      );
+    } else if (agentActivity.takeNotificationTarget(target, true)) {
+      shell.savedWorkspaces.supersede();
       shell.toast("This agent session has ended");
-  }, [inPopup, loaded, openNotice, pane, row, shell, target]);
+    }
+  }, [failed, hasPane, listed, loaded, openNotice, shell, target]);
   const open = useSyncExternalStore(shell.subscribe, () => shell.getState().needsInputOpen);
   const snapshot = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () =>
     shell.agentSessions?.getSnapshot(),
@@ -357,7 +359,8 @@ function AttentionPanel({
         !focused.current.isConnected &&
         document.activeElement === document.body
       ) {
-        (root.querySelector<HTMLElement>("[data-flyout-row]") ?? root).focus();
+        const row = root.querySelector<HTMLElement>("[data-flyout-row]") ?? root;
+        handKeyboard(() => row.focus(), focused.current);
       }
     });
     observer.observe(root, { childList: true, subtree: true });

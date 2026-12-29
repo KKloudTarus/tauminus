@@ -4,6 +4,7 @@
 import type { Action } from "@/features/keymap/keymap.ts";
 import { LAYOUT_CHOICES, layoutReason, neighbor, paneIds } from "@/features/workspace/layout.ts";
 import { splitReason } from "@/features/workspace/workspace.ts";
+import { isTextField } from "@/design/focus.ts";
 import type { ImportKind } from "@/ipc/index.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 
@@ -164,7 +165,6 @@ export function registerCommands(shell: Workbench): void {
   const refocus =
     (act: () => void): Command["run"] =>
     () => {
-      shell.agentActivity.dropNotification();
       act();
       shell.focusActivePane();
     };
@@ -765,16 +765,5 @@ export function registerCommands(shell: Workbench): void {
       );
     },
     () => missing(shell.updates, "Updates"),
-  );
-}
-
-/** A field that edits text, other than the terminal's own input. */
-function isTextField(target: EventTarget | null | undefined): boolean {
-  if (!(target instanceof HTMLElement) || target.closest(".xterm")) return false;
-  return (
-    target instanceof HTMLTextAreaElement ||
-    (target instanceof HTMLInputElement &&
-      !["button", "checkbox", "radio"].includes(target.type)) ||
-    target.isContentEditable
   );
 }
