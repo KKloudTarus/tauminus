@@ -105,8 +105,24 @@ pub(crate) fn transfers<R: Runtime>(app: AppHandle<R>) {
         .state::<Arc<Files>>()
         .notice_events(move |host| permitted(&device, "notify.transfer", host));
     tauri::async_runtime::spawn(group_transfers(events, move |host, title| {
-        event(app.clone(), "notify.transfer", host, title, || true)
+        transfer_event(app.clone(), host, title)
     }));
+}
+
+/// Shows a notice about transfers of `host`, unless that was deleted since
+/// they ended: only its internal id would be left to name it by.
+fn transfer_event<R: Runtime>(
+    app: AppHandle<R>,
+    host: Option<HostId>,
+    title: String,
+) -> impl Future<Output = bool> {
+    let (device, about) = (app.clone(), host.clone());
+    event(app, "notify.transfer", host, title, move || {
+        about.is_none_or(|id| {
+            let hosts = device.state::<crate::hosts::Hosts>();
+            hosts.book().is_ok_and(|book| book.label(&id).is_some())
+        })
+    })
 }
 
 /// One notice for all transfers of a host that end within [`INTERVAL`] of
@@ -690,6 +706,41 @@ mod tests {
                 ("Host disconnected".to_owned(), body.to_owned())
             );
         }
+    }
+
+    #[test]
+    fn a_transfer_of_a_host_deleted_since_raises_no_notice() {
+        let (app, _dir) = crate::ipc_tests::app("activity-notice-transfer-deleted");
+        super::super::agents::tests::enable_os_notices(&app);
+        // Off by default on Windows.
+        let settings = app.state::<crate::settings::Settings>();
+        let on = settings.book().unwrap();
+        tauri::async_runtime::block_on(on.write(&Scope::App, "notify.transfer", Value::Bool(true)))
+            .unwrap();
+        crate::ipc_tests::call(
+            &app,
+            "host_save",
+            serde_json::json!({"host": {"id": "h-1", "label": "Build host", "address": "127.0.0.1"}}),
+        )
+        .unwrap();
+        let (shown, notices) = channel();
+        app.state::<super::super::Notices>()
+            .set_show(Box::new(move |_title, body, _sound| {
+                shown.send(body).map_err(|error| error.to_string())
+            }));
+        let show = |host| {
+            let title = "Transfer failed".to_owned();
+            tauri::async_runtime::block_on(transfer_event(app.handle().clone(), host, title))
+        };
+        let host = || HostId::parse("h-1").ok();
+        assert!(show(host()));
+        crate::ipc_tests::call(&app, "host_delete", serde_json::json!({"id": "h-1"})).unwrap();
+        assert!(!show(host()));
+        assert!(show(None));
+        assert_eq!(
+            notices.try_iter().collect::<Vec<_>>(),
+            ["Build host", "This computer"]
+        );
     }
 
     #[test]
