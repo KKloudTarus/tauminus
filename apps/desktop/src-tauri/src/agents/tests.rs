@@ -32,6 +32,7 @@ fn separate_failed_turns_reach_the_view_with_distinct_result_serials() {
         project: None,
         state: AgentState::launched(HostTime(1)),
         question: None,
+        request: 0,
         confirmed_rule: None,
         outranked_rule: None,
         attached: None,

@@ -6,9 +6,167 @@ use std::time::Duration;
 
 use tauminus_app::pane_status::PaneStatus;
 use tauminus_domain::HostId;
-use tauminus_domain::agent_status::Evidence;
+use tauminus_domain::agent_status::{Evidence, TurnResult};
+use tauminus_domain::notify_gate::Notice;
+use tauminus_domain::osc_status::StatusState;
 
 use super::*;
+
+struct Backlogged(AgentScreens);
+
+impl ScreenModel for Backlogged {
+    fn watch(
+        &self,
+        host: &HostRef,
+        agent: &str,
+        size: TerminalSize,
+        signals: mpsc::Sender<PaneSignal>,
+        status: Arc<PaneStatus>,
+    ) -> Arc<dyn OutputTap> {
+        for _ in 0..signals.max_capacity() {
+            signals.try_send(PaneSignal::Restore(false)).unwrap();
+        }
+        self.0.watch(host, agent, size, signals, status)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_pump_hears_the_last_report_before_the_exit() {
+    use StatusState::{Idle, Working};
+    use TurnResult::{Completed, Failed, Interrupted};
+
+    let screens = Backlogged(AgentScreens::new(RuleBook::built_in(), Handle::current()));
+    let cases = [
+        (Working, "error", 0, false, Some((Failed, Notice::Failed))),
+        (
+            Idle,
+            "working",
+            1,
+            false,
+            Some((Interrupted, Notice::Failed)),
+        ),
+        (
+            Working,
+            "done",
+            7,
+            false,
+            Some((Completed, Notice::Completed)),
+        ),
+        (Working, "error", 1, true, None),
+    ];
+    let models: [&dyn ScreenModel; 2] = [&screens.0, &screens];
+    for (first, last, code, stop, expected) in cases {
+        for model in models {
+            for exit_first in [false, true] {
+                let run = final_report(model, first, last, code, stop, exit_first);
+                let told = tokio::time::timeout(Duration::from_secs(5), run)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    told,
+                    Vec::from_iter(expected),
+                    "{last}, exit first {exit_first}"
+                );
+            }
+        }
+    }
+}
+
+async fn final_report(
+    model: &dyn ScreenModel,
+    first: StatusState,
+    last: &str,
+    code: u32,
+    stop: bool,
+    exit_first: bool,
+) -> Vec<(TurnResult, Notice)> {
+    use tauminus_app::agents::{AgentChange, AgentSessions, ListEvent, StartRequest};
+    use tauminus_app::ports::{OutputSink, SinkClosed, TerminalEvent, TerminalStream, Terminator};
+    use tauminus_app::{SessionConfig, SessionManager};
+    use tauminus_domain::SessionMeta;
+    use tauminus_domain::agent_launch::{AgentCli, AgentMode, LaunchToken};
+    use tauminus_domain::agent_status::Stamp;
+
+    struct Quiet;
+    impl Terminator for Quiet {
+        fn terminate(&self) {}
+    }
+    impl OutputSink for Quiet {
+        fn send_output(&self, _: u64, _: Vec<u8>) -> Result<(), SinkClosed> {
+            Ok(())
+        }
+        fn send_exit(&self, _: Option<u32>) {}
+    }
+
+    let manager = Arc::new(SessionManager::new(SessionConfig::default()));
+    let agents = Arc::new(AgentSessions::new(Arc::clone(&manager), now));
+    let token = LaunchToken::from_bytes([1; 16]);
+    let key = agents.reserve_plain(&HostRef::Local, &token);
+    let request = StartRequest {
+        host: HostRef::Local,
+        cli: AgentCli::Codex,
+        mode: AgentMode::Normal,
+        args: vec![],
+        project: None,
+        folder: None,
+        executable: None,
+    };
+    let key = agents
+        .record_plain(request, key, token, None, None)
+        .unwrap();
+    let (sink, handle) = agents.sink(Quiet);
+    let (tx, events) = mpsc::channel(2);
+    let (input, _rx) = mpsc::channel(1);
+    let stream = TerminalStream {
+        input,
+        events,
+        terminator: Box::new(Quiet),
+    };
+    let meta = SessionMeta {
+        agent: true,
+        ..SessionMeta::local()
+    };
+    let id = manager.attach(manager.reserve().unwrap(), stream, sink, meta);
+    handle.set(id).unwrap();
+    agents
+        .stream_started(&key, id, &handle, model, size())
+        .unwrap();
+    let signal = PaneSignal::Evidence {
+        evidence: Evidence::Osc7501(Stamp { seq: 1, at: now() }, first),
+        rule: None,
+    };
+    agents.pane(id, &signal).unwrap();
+    let mut changes = agents.subscribe();
+    if stop {
+        manager.close(id).unwrap();
+    }
+    let bytes = format!("\x1b]7501;state={last}:app=codex\x07");
+    let output = TerminalEvent::Output(bytes.into_bytes());
+    let exit = TerminalEvent::Exited {
+        code: Some(code),
+        signal: None,
+    };
+    let mut batch = [output, exit];
+    if exit_first {
+        batch.reverse();
+    }
+    for event in batch {
+        tx.try_send(event).unwrap();
+    }
+    let mut told = Vec::new();
+    loop {
+        match changes.next().await.unwrap() {
+            ListEvent::Change(AgentChange::Removed(removed)) => {
+                assert_eq!(removed, key);
+                return told;
+            }
+            ListEvent::Change(AgentChange::Row(row, Some(kind))) => {
+                told.push((row.state.result().unwrap(), kind));
+            }
+            _ => {}
+        }
+    }
+}
 
 const SET: &str = r#"
 format = 1
@@ -783,7 +941,7 @@ async fn reports_the_full_queue_holds_back_keep_the_bound_of_one_batch() {
 /// one chunk or in one chunk each.
 #[tokio::test(start_paused = true)]
 async fn repeated_reports_do_not_count_against_the_bound() {
-    use tauminus_domain::agent_status::{AgentState, HostTime, Source, TurnResult};
+    use tauminus_domain::agent_status::{AgentState, HostTime, Source};
 
     let report = |state: &str| format!("\x1b]7501;app=demo:state={state}\x07");
     let eight = |state| std::iter::repeat_n(state, 8);

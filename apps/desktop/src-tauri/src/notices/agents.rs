@@ -6,12 +6,13 @@
 //! terminals (ADR 0051). One gate serves both.
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use tauminus_app::agents::{AgentChange, AgentRow, AgentSessions, ListEvent};
 use tauminus_app::observer::{
     ChangeKind, Observation as ObservedRun, ObservationId, Observations, StreamItem,
 };
-use tauminus_domain::agent_status::{Activity, InputKind};
+use tauminus_domain::agent_status::Activity;
 use tauminus_domain::notify_gate::{Notice, NoticeKey, NotifyGate, result_notice};
 use tauminus_domain::settings::Value;
 use tauminus_domain::{HostRef, ProjectId, SessionId, SessionKey};
@@ -34,8 +35,18 @@ pub(crate) struct AgentNotices {
 #[derive(Default)]
 struct Device {
     gate: NotifyGate,
+    /// The session can already hold another run when a final Failed goes out.
+    pending_runs: HashMap<SessionId, (ObservationId, Found)>,
     pane: Option<NoticeKey>,
     focused: bool,
+}
+
+impl Device {
+    fn pending_for_another_run(&self, session: SessionId, id: ObservationId) -> bool {
+        self.pending_runs
+            .get(&session)
+            .is_some_and(|(run, _)| *run != id)
+    }
 }
 
 impl Default for AgentNotices {
@@ -158,14 +169,46 @@ const fn settled(activity: Activity) -> Activity {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Observation {
     activity: Activity,
     serial: u64,
-    input: Option<InputKind>,
-    /// Identifies the question and offered keys observed by the pending delivery.
-    question: Option<(tauminus_domain::agent_status::HostTime, u64)>,
+    request: u64,
     stale: bool,
+}
+
+impl Observation {
+    fn deadline(
+        self,
+        last: Option<Self>,
+        gate: &mut NotifyGate,
+        now: Duration,
+        key: &NoticeKey,
+        kind: Option<Notice>,
+        unseen: bool,
+    ) -> Option<(Duration, Notice)> {
+        if self.activity.is_working() && last.is_none_or(|old| !old.activity.is_working()) {
+            gate.working(key);
+        }
+        if let Some(kind) = kind {
+            return gate.report(now, key, kind).map(|due| (due, kind));
+        }
+        let finished = self.serial != last.map_or(0, |old| old.serial);
+        let resolved = !self.activity.needs_input()
+            && (!unseen || last.is_some_and(|old| old.activity.needs_input()));
+        if finished || resolved {
+            gate.seen(key);
+            return None;
+        }
+        // Before the deadline the original timer still owns the delivery.
+        let recovered = last
+            == Some(Self {
+                stale: true,
+                ..self
+            });
+        gate.pending(key)
+            .filter(|(due, _)| recovered && *due <= now)
+    }
 }
 
 impl From<&AgentRow> for Observation {
@@ -173,11 +216,7 @@ impl From<&AgentRow> for Observation {
         Self {
             activity: settled(row.state.activity()),
             serial: row.state.result_serial(),
-            input: row.state.input_kind(),
-            question: row
-                .question
-                .as_ref()
-                .map(|(at, _)| (*at, row.state.prompt_revision())),
+            request: row.request,
             stale: row.state.is_stale(),
         }
     }
@@ -257,29 +296,19 @@ impl Watcher {
                     !matches!(notice, Notice::Completed | Notice::Failed) || row.unseen
                 });
                 let current = Observation::from(row.as_ref());
-                // Not recorded, and a held notice keeps its deadline: delivery
-                // reads the row again.
                 if current.stale {
+                    if let Some(last) = self.known.get_mut(&row.key) {
+                        last.stale = true;
+                    }
                     return;
                 }
-                let last = self.known.insert(row.key.clone(), current.clone());
-                let finished = last
-                    .as_ref()
-                    .map_or(current.serial != 0, |l| l.serial != current.serial);
+                let last = self.known.insert(row.key.clone(), current);
                 let notice = NoticeKey::Managed(row.key.clone());
                 let mut s = notices.lock();
-                if finished && kind.is_none() {
-                    s.gate.seen(&notice);
-                    return;
-                }
-                if current.activity.is_working() && last.is_none_or(|l| !l.activity.is_working()) {
-                    s.gate.working(&notice);
-                }
-                let Some(kind) = kind else {
-                    return;
-                };
                 let now = notices.started.elapsed();
-                let Some(due) = s.gate.report(now, &notice, kind) else {
+                let Some((due, kind)) =
+                    current.deadline(last, &mut s.gate, now, &notice, kind, row.unseen)
+                else {
                     return;
                 };
                 if let Some((t, _)) = self.timers.remove(&row.key) {
@@ -309,11 +338,7 @@ impl Watcher {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Found {
     session: SessionId,
-    activity: Activity,
-    serial: u64,
-    input: Option<InputKind>,
-    request: u64,
-    stale: bool,
+    status: Observation,
     /// The request and serial a restore showed ([`ObservedRun::restored`]).
     restored: Option<(u64, u64)>,
 }
@@ -322,11 +347,12 @@ impl From<&ObservedRun> for Found {
     fn from(row: &ObservedRun) -> Self {
         Self {
             session: row.session,
-            activity: settled(row.status.activity),
-            serial: row.status.result_serial,
-            input: row.status.input_kind,
-            request: row.request,
-            stale: row.status.stale,
+            status: Observation {
+                activity: settled(row.status.activity),
+                serial: row.status.result_serial,
+                request: row.request,
+                stale: row.status.stale,
+            },
             restored: row.restored,
         }
     }
@@ -358,6 +384,7 @@ impl ObservedWatcher {
             .collect();
         let notices = app.state::<AgentNotices>();
         let mut device = notices.lock();
+        device.pending_runs.clear();
         for (id, last) in &self.known {
             let notice = NoticeKey::Observed(last.session);
             if snapshot.contains_key(id) {
@@ -388,15 +415,23 @@ impl ObservedWatcher {
         match change.kind {
             ChangeKind::Upsert(row) => self.upsert(app, &row, show),
             ChangeKind::Removed(id) => {
-                if let Some(timer) = self.timers.remove(&id) {
-                    timer.abort();
-                }
                 if let Some(last) = self.known.remove(&id) {
                     let notices = app.state::<AgentNotices>();
-                    notices
-                        .lock()
-                        .gate
-                        .remove(&NoticeKey::Observed(last.session));
+                    let mut device = notices.lock();
+                    let key = NoticeKey::Observed(last.session);
+                    if let Some(timer) = self.timers.remove(&id) {
+                        if matches!(device.gate.pending(&key), Some((_, Notice::Failed)))
+                            && !timer.is_finished()
+                        {
+                            return;
+                        }
+                        timer.abort();
+                    }
+                    if device.pending_for_another_run(last.session, id) {
+                        return;
+                    }
+                    device.pending_runs.remove(&last.session);
+                    device.gate.remove(&key);
                 }
             }
             ChangeKind::Badge { .. } => {}
@@ -410,29 +445,33 @@ impl ObservedWatcher {
         show: impl FnOnce(&AppHandle<R>, &AgentNotification) + Send + 'static,
     ) {
         let notices = app.state::<AgentNotices>();
-        let current = Found::from(row);
-        // Not recorded: what a stale run says is told once it is current again.
-        // A held notice keeps its deadline: delivery reads the run again.
+        let found = Found::from(row);
+        let current = found.status;
         if current.stale {
+            if let Some(last) = self.known.get_mut(&row.id) {
+                last.status.stale = true;
+            }
             return;
         }
         let notice = NoticeKey::Observed(row.session);
         let mut s = notices.lock();
-        let last = self.known.insert(row.id, current);
+        let last = self.known.insert(row.id, found);
         if let Some(old) = last.filter(|old| old.session != row.session) {
+            s.pending_runs.remove(&old.session);
             s.gate.remove(&NoticeKey::Observed(old.session));
         }
         // A run can be found with a result: it starts at what the CLI said,
         // or at what the restore of its terminal showed, which is old news.
+        let last = last.map(|old| old.status);
         let (request, serial) = last
             .map(|l| (l.request, l.serial))
-            .or(current.restored)
+            .or(found.restored)
             .unwrap_or((0, 0));
-        let news = current.restored != Some((current.request, current.serial));
+        let news = found.restored != Some((current.request, current.serial));
         let finished = news && serial != current.serial;
         let asks = news
             && current.activity.needs_input()
-            && ((last.is_none() && current.restored.is_none()) || request != current.request);
+            && ((last.is_none() && found.restored.is_none()) || request != current.request);
         let kind = if asks {
             Some(Notice::NeedsInput)
         } else if finished && !current.activity.is_working() {
@@ -443,25 +482,22 @@ impl ObservedWatcher {
         } else {
             None
         };
-        if finished && kind.is_none() {
-            s.gate.seen(&notice);
+        if kind.is_none() && s.pending_for_another_run(row.session, row.id) {
             return;
         }
-        if current.activity.is_working() && last.is_none_or(|l| !l.activity.is_working()) {
-            s.gate.working(&notice);
-        }
-        let Some(kind) = kind else {
-            return;
-        };
         let now = notices.started.elapsed();
-        let Some(due) = s.gate.report(now, &notice, kind) else {
+        let Some((due, kind)) =
+            current.deadline(last, &mut s.gate, now, &notice, kind, row.unseen())
+        else {
             return;
         };
         let handle = app.clone();
         let id = row.id;
+        s.pending_runs.insert(row.session, (id, found));
+        let last = (kind == Notice::Failed).then(|| ObservedRunView::from(row));
         let task = tokio::spawn(async move {
             tokio::time::sleep(due.saturating_sub(now)).await;
-            deliver_observed(handle, id, current, show).await;
+            deliver_observed(handle, id, found, last, show).await;
         });
         if let Some(old) = self.timers.insert(id, task) {
             old.abort();
@@ -496,6 +532,12 @@ async fn deliver<R: Runtime>(
     show: impl FnOnce(&AppHandle<R>, &AgentNotification) + Send + 'static,
 ) {
     if let Err(error) = tokio::task::spawn_blocking(move || {
+        let settings = app.state::<Settings>();
+        let Ok(book) = settings.book() else {
+            return;
+        };
+        let notices = app.state::<AgentNotices>();
+        let mut device = notices.lock();
         let live = app.state::<AgentsState>().sessions.row(&key);
         let removed = live.is_none();
         let Some(row) = live.or(last) else {
@@ -508,14 +550,10 @@ async fn deliver<R: Runtime>(
             HostRef::Saved(id) => Some(id),
             HostRef::Local => None,
         };
-        let settings = app.state::<Settings>();
-        let Ok(book) = settings.book() else {
-            return;
-        };
-        let notices = app.state::<AgentNotices>();
-        let kind = notices.lock().gate.take(
+        let notice = NoticeKey::Managed(key.clone());
+        let kind = device.gate.take(
             notices.started.elapsed(),
-            &NoticeKey::Managed(key.clone()),
+            &notice,
             project_id.as_ref(),
             |kind| {
                 (!matches!(kind, Notice::Completed | Notice::Failed) || row.unseen)
@@ -524,8 +562,9 @@ async fn deliver<R: Runtime>(
         );
         // The removal left the session to this delivery.
         if removed {
-            notices.lock().gate.remove(&NoticeKey::Managed(key.clone()));
+            device.gate.remove(&notice);
         }
+        drop(device);
         let Some(kind) = kind else {
             return;
         };
@@ -550,30 +589,42 @@ async fn deliver_observed<R: Runtime>(
     app: AppHandle<R>,
     id: ObservationId,
     witness: Found,
+    last: Option<ObservedRunView>,
     show: impl FnOnce(&AppHandle<R>, &AgentNotification) + Send + 'static,
 ) {
+    let sessions = app.state::<Arc<tauminus_app::SessionManager>>();
+    let project = sessions.notice_project(witness.session).await;
     if let Err(error) = tokio::task::spawn_blocking(move || {
-        let Some(row) = observed_run(&app, id) else {
-            return;
-        };
-        if Found::from(&row) != witness {
-            return;
-        }
         let settings = app.state::<Settings>();
         let Ok(book) = settings.book() else {
             return;
         };
         let notices = app.state::<AgentNotices>();
-        let project = app
-            .state::<Arc<tauminus_app::SessionManager>>()
-            .project(row.session);
-        let key = NoticeKey::Observed(row.session);
+        let key = NoticeKey::Observed(witness.session);
         let mut device = notices.lock();
+        if device.pending_runs.get(&witness.session) != Some(&(id, witness)) {
+            return;
+        }
+        let Ok(project) = project else {
+            device.pending_runs.remove(&witness.session);
+            device.gate.remove(&key);
+            return;
+        };
+        let live = observed_run(&app, id);
+        let target = match (&live, last) {
+            (Some(row), _) if Found::from(row) == witness => ObservedRunView::from(row),
+            (None, Some(run)) => run,
+            _ => return,
+        };
+        device.pending_runs.remove(&witness.session);
         let now = notices.started.elapsed();
         let kind = device.gate.take(now, &key, project.as_ref(), |kind| {
-            (!matches!(kind, Notice::Completed | Notice::Failed) || row.unseen())
+            (kind == Notice::NeedsInput || live.as_ref().is_none_or(ObservedRun::unseen))
                 && tauminus_app::notify::permitted(book, kind.setting(), None)
         });
+        if live.is_none() {
+            device.gate.remove(&key);
+        }
         let Some(kind) = kind else {
             return;
         };
@@ -593,7 +644,7 @@ async fn deliver_observed<R: Runtime>(
         show(
             &app,
             &AgentNotification {
-                target: NoticeTarget::Observed(ObservedRunView::from(&row)),
+                target: NoticeTarget::Observed(target),
                 project,
                 kind,
                 sound,
@@ -758,14 +809,13 @@ fn activate<R: Runtime>(
 pub(crate) mod tests {
     use super::*;
     use std::sync::Arc;
-    use std::time::Duration;
     use tauminus_app::agents::AgentList;
     use tauminus_app::observer::ObservationStream;
     use tauminus_app::observer::fake::{FakeProducer, identity, status};
     use tauminus_app::ports::{PaneSignal, RunGeneration, TerminalEvent};
     use tauminus_domain::agent_launch::AgentCli;
     use tauminus_domain::agent_status::{
-        Evidence, ExitCause, HostTime, ProcessReport, Stamp, TurnResult,
+        Evidence, ExitCause, HostTime, InputKind, ProcessReport, Stamp, TurnResult,
     };
     use tauminus_domain::osc_status::{StatusReport, StatusState};
     use tauminus_domain::settings::Scope;
@@ -785,7 +835,6 @@ pub(crate) mod tests {
     #[test]
     fn a_delayed_notice_cannot_consume_a_replacement_questions_delivery() {
         use std::sync::mpsc;
-        use tauminus_domain::agent_status::InputKind;
         use tauminus_domain::osc_status::AgentQuestion;
 
         let (app, _scratch) = crate::ipc_tests::app("agent-notice-question-revision");
@@ -904,7 +953,6 @@ pub(crate) mod tests {
     #[test]
     fn quiet_mode_keeps_the_needs_input_mark_and_only_suppresses_native_display() {
         use std::sync::mpsc;
-        use tauminus_domain::agent_status::InputKind;
 
         let (app, _scratch) = crate::ipc_tests::app("quiet-agent-mark");
         enable_os_notices(&app);
@@ -1378,6 +1426,117 @@ pub(crate) mod tests {
         });
     }
 
+    #[test]
+    fn an_observed_failure_outlives_its_run_but_cannot_focus_a_replacement() {
+        use crate::lifecycle::LifecycleState;
+
+        #[derive(Debug, Clone, Copy)]
+        enum Case {
+            Exited,
+            Muted,
+            CoolingDown,
+            Seen,
+            Replaced,
+        }
+        use Case::{CoolingDown, Exited, Muted, Replaced, Seen};
+
+        let (mut desk, runtime) = desk("notice-exited-codex");
+        desk.app.state::<LifecycleState>().set_in_tray(true);
+        runtime.block_on(async {
+            for (session, case) in (1..).zip([Exited, Muted, CoolingDown, Seen, Replaced]) {
+                let (id, generation) = desk.find(session);
+                let target = desk.run(id);
+                let pid = u32::try_from(session).unwrap();
+                let key = NoticeKey::Observed(SessionId::new(session.into()));
+                if matches!(case, Muted) {
+                    desk.app
+                        .state::<AgentNotices>()
+                        .lock()
+                        .gate
+                        .mute(&key, true);
+                }
+                if matches!(case, CoolingDown) {
+                    desk.run_says(session, generation, 1, StatusState::Blocked(None));
+                    assert_eq!(
+                        desk.after(200).await,
+                        [(target.clone(), Notice::NeedsInput)]
+                    );
+                }
+                desk.run_says(session, generation, 2, StatusState::Working);
+                desk.run_says(session, generation, 3, StatusState::Error);
+                if matches!(case, Seen) {
+                    assert!(desk.producer.hub.seen(id, 1).is_some());
+                }
+                let next = desk.producer.exited(session, generation, pid).unwrap();
+                if matches!(case, Replaced) {
+                    desk.producer.found(session, next, "codex", pid).unwrap();
+                    desk.run_says(session, next, 1, StatusState::Working);
+                }
+                let expected =
+                    matches!(case, Exited | Replaced).then(|| (target.clone(), Notice::Failed));
+                assert_eq!(desk.after(1).await, Vec::from_iter(expected), "{case:?}");
+                let NoticeTarget::Observed(run) = target else {
+                    unreachable!()
+                };
+                activate_observed(desk.app.handle(), run.clone());
+                assert!(desk.app.state::<LifecycleState>().in_tray());
+                if !matches!(case, Replaced) {
+                    desk.producer.found(session, next, "codex", pid).unwrap();
+                }
+                activate_observed(desk.app.handle(), run);
+                assert!(desk.app.state::<LifecycleState>().in_tray());
+                if matches!(case, Exited | CoolingDown | Replaced) {
+                    desk.run_says(session, next, 2, StatusState::Blocked(None));
+                }
+                assert_eq!(desk.after(10_000).await, [], "mute or cooldown");
+            }
+        });
+    }
+
+    #[test]
+    fn a_question_repeated_without_text_keeps_its_notice() {
+        use tauminus_domain::osc_status::AgentQuestion;
+
+        let (mut desk, runtime) = desk("notice-question-no-text");
+        let agent = quiet_agent(&desk);
+        let sessions = Arc::clone(&desk.app.state::<AgentsState>().sessions);
+        let asks = StatusState::Blocked(Some(InputKind::Question));
+        let question = |seq, text: &str| {
+            let stamp = Stamp {
+                seq,
+                at: HostTime(seq),
+            };
+            sessions
+                .pane(
+                    agent.session,
+                    &PaneSignal::Question {
+                        evidence: Evidence::Osc7501(stamp, asks),
+                        question: AgentQuestion {
+                            text: text.into(),
+                            keys: vec![],
+                        },
+                    },
+                )
+                .unwrap();
+        };
+        runtime.block_on(async {
+            question(1, "Continue?");
+            desk.say(&agent, 2, asks);
+            assert!(sessions.row(&agent.key).unwrap().question.is_none());
+            assert_eq!(
+                desk.after(1).await,
+                [(agent_target(&agent), Notice::NeedsInput)]
+            );
+            assert_eq!(desk.after(10_000).await, []);
+            question(3, "Save?");
+            assert_eq!(
+                desk.after(1).await,
+                [(agent_target(&agent), Notice::NeedsInput)]
+            );
+            assert_eq!(desk.after(10_000).await, []);
+        });
+    }
+
     /// A request is told once, also when the row changes for another reason,
     /// and a repeated working report tells nothing.
     #[test]
@@ -1470,7 +1629,16 @@ pub(crate) mod tests {
 
     #[test]
     fn a_held_done_of_a_managed_agent_is_checked_again_after_a_screen_gap() {
-        let (mut desk, runtime) = desk("notice-managed-gap-done");
+        managed_gap(250);
+    }
+
+    #[test]
+    fn a_managed_done_waits_past_its_deadline_for_freshness() {
+        managed_gap(2_000);
+    }
+
+    fn managed_gap(gap: u64) {
+        let (mut desk, runtime) = desk(&format!("notice-managed-gap-done-{gap}"));
         let cases: Vec<_> = [StatusState::Done, StatusState::Idle]
             .into_iter()
             .flat_map(|end| MEANWHILE.map(|case| (end, case, quiet_agent(&desk))))
@@ -1484,7 +1652,7 @@ pub(crate) mod tests {
                 desk.say(agent, 2, *end);
                 assert_eq!(desk.after(500).await, []);
                 screen(PaneSignal::Gap);
-                assert_eq!(desk.after(250).await, []);
+                assert_eq!(desk.after(gap).await, []);
                 match case {
                     Meanwhile::Recovered | Meanwhile::StillStale => {}
                     Meanwhile::Viewed => crate::agents::agent_seen(
@@ -1501,7 +1669,9 @@ pub(crate) mod tests {
                 if !matches!(case, Meanwhile::StillStale | Meanwhile::Replaced) {
                     screen(PaneSignal::Redrawn);
                 }
-                assert_eq!(desk.after(749).await, [], "{end:?} {case:?}");
+                if gap == 250 {
+                    assert_eq!(desk.after(749).await, [], "{end:?} {case:?}");
+                }
                 let done = (*case == Meanwhile::Recovered)
                     .then(|| (agent_target(agent), Notice::Completed));
                 assert_eq!(
@@ -1516,7 +1686,16 @@ pub(crate) mod tests {
 
     #[test]
     fn a_held_done_of_an_observed_run_is_checked_again_after_it_was_stale() {
-        let (mut desk, runtime) = desk("notice-observed-stale-done");
+        observed_gap(250);
+    }
+
+    #[test]
+    fn an_observed_done_waits_past_its_deadline_for_freshness() {
+        observed_gap(2_000);
+    }
+
+    fn observed_gap(gap: u64) {
+        let (mut desk, runtime) = desk(&format!("notice-observed-stale-done-{gap}"));
         let cases = [StatusState::Done, StatusState::Idle]
             .into_iter()
             .flat_map(|end| MEANWHILE.map(|case| (end, case)));
@@ -1529,7 +1708,7 @@ pub(crate) mod tests {
                 desk.run_says(session, generation, 2, end);
                 assert_eq!(desk.after(500).await, []);
                 desk.producer.stale(session, generation).unwrap();
-                assert_eq!(desk.after(250).await, []);
+                assert_eq!(desk.after(gap).await, []);
                 match case {
                     Meanwhile::Recovered | Meanwhile::StillStale => {}
                     Meanwhile::Viewed => crate::observed_agents::observed_agent_seen(
@@ -1555,7 +1734,9 @@ pub(crate) mod tests {
                         })
                         .unwrap();
                 }
-                assert_eq!(desk.after(749).await, [], "{end:?} {case:?}");
+                if gap == 250 {
+                    assert_eq!(desk.after(749).await, [], "{end:?} {case:?}");
+                }
                 let done =
                     (case == Meanwhile::Recovered).then(|| (desk.run(id), Notice::Completed));
                 assert_eq!(
@@ -1991,11 +2172,23 @@ pub(crate) mod tests {
         });
     }
 
-    /// Kept terminals from before this run, shown again by the page in their
-    /// tabs' projects. Each pump runs on the app's runtime: the attach asks it.
+    fn attach_terminal(desk: &Desk, session: u64, project: &str) {
+        let id = SessionId::new(session.into());
+        let attached = crate::ipc_tests::call(
+            &desk.app,
+            "session_attach",
+            serde_json::json!({
+                "id": id.hex(), "project": project,
+                "onOutput": "__CHANNEL__:1", "onExit": "__CHANNEL__:2",
+            }),
+        );
+        assert!(attached.is_ok(), "{attached:?}");
+    }
+
+    /// Each pump runs on the app's runtime so the page can attach between reports.
     fn kept_terminals(
         desk: &Desk,
-        projects: &[(u64, &str)],
+        ids: &[u64],
     ) -> Vec<(
         tokio::sync::mpsc::Sender<TerminalEvent>,
         tokio::sync::mpsc::Receiver<tauminus_app::ports::TerminalInput>,
@@ -2008,9 +2201,8 @@ pub(crate) mod tests {
         }
 
         let sessions = Arc::clone(&desk.app.state::<Arc<tauminus_app::SessionManager>>());
-        projects
-            .iter()
-            .map(|&(session, project)| {
+        ids.iter()
+            .map(|&session| {
                 let id = SessionId::new(session.into());
                 let (input, receiver) = tokio::sync::mpsc::channel(1);
                 let (sender, events) = tokio::sync::mpsc::channel(1);
@@ -2027,18 +2219,48 @@ pub(crate) mod tests {
                     )
                 });
                 assert_eq!(sessions.project(id), None, "kept with no project");
-                let attached = crate::ipc_tests::call(
-                    &desk.app,
-                    "session_attach",
-                    serde_json::json!({
-                        "id": id.hex(), "project": project,
-                        "onOutput": "__CHANNEL__:1", "onExit": "__CHANNEL__:2",
-                    }),
-                );
-                assert!(attached.is_ok(), "{attached:?}");
                 (sender, receiver)
             })
             .collect()
+    }
+
+    #[test]
+    fn fresh_questions_before_attach_wait_for_the_kept_project() {
+        let (mut desk, runtime) = desk("notice-before-attach");
+        let _terminals = kept_terminals(&desk, &[1, 2, 3, 4]);
+        let asks = StatusState::Blocked(Some(InputKind::Question));
+        let [(first, one), (_, two), (third, three), _] = [1, 2, 3, 4].map(|session| {
+            let (id, generation) = desk.find(session);
+            desk.run_restores(session, generation, asks, None);
+            (id, generation)
+        });
+        runtime.block_on(async {
+            assert_eq!(desk.told(10_000).await, []);
+            for (session, generation) in [(1, one), (2, two), (3, three)] {
+                desk.run_says(session, generation, 2, StatusState::Working);
+                desk.run_says(session, generation, 3, asks);
+                assert_eq!(desk.told(200).await, [], "no unlabelled notice");
+            }
+        });
+        attach_terminal(&desk, 1, "home");
+        let home = ProjectId::parse("home").unwrap();
+        assert_eq!(
+            runtime.block_on(desk.told(1)),
+            [(desk.run(first), Notice::NeedsInput, Some(home))]
+        );
+        attach_terminal(&desk, 2, "home");
+        attach_terminal(&desk, 3, "other");
+        attach_terminal(&desk, 4, "quiet");
+        let other = ProjectId::parse("other").unwrap();
+        assert_eq!(
+            runtime.block_on(desk.told(1)),
+            [(desk.run(third), Notice::NeedsInput, Some(other))]
+        );
+        assert_eq!(
+            runtime.block_on(desk.told(10_000)),
+            [],
+            "cooldown and no replay"
+        );
     }
 
     /// Two kept terminals of one project shown again after a restart share
@@ -2050,7 +2272,10 @@ pub(crate) mod tests {
         let (mut desk, runtime) = desk("notice-restored-project");
         let home = ProjectId::parse("home").unwrap();
         let other = ProjectId::parse("other").unwrap();
-        let _terminals = kept_terminals(&desk, &[(1, "home"), (2, "home"), (3, "other")]);
+        let _terminals = kept_terminals(&desk, &[1, 2, 3]);
+        for (session, project) in [(1, "home"), (2, "home"), (3, "other")] {
+            attach_terminal(&desk, session, project);
+        }
         runtime.block_on(async {
             let runs = [1, 2, 3].map(|session| {
                 let (id, generation) = desk.find(session);

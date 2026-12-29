@@ -93,6 +93,10 @@ and this project adheres to
 
 ### Fixed
 
+- An agent's last status report before it exits decides its notification, a
+  late **Done** waits for fresh status, and a question repeated without its
+  text is told once
+  ([#1182](https://github.com/KKloudTarus/tauminus/issues/1182)).
 - A finished agent keeps its **Done** notification when its CLI then clears its
   status, and **Mark as read** no longer drops the notification of a question
   that arrived meanwhile

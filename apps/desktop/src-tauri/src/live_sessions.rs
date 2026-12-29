@@ -313,11 +313,7 @@ pub(crate) async fn session_attach(
         Err(SessionError::NotFound(_)) if !known => return Err(unlisted()),
         attached => attached?,
     };
-    // A run found in a terminal from before this run is told under the
-    // project it was opened in, as one opened now is (#1182).
-    if let Some(project) = project {
-        sessions.set_project(id, project);
-    }
+    sessions.set_project(id, project);
     // One that is kept on its host needs the way there. It asks nothing: a
     // host that needs an answer says so in the terminal.
     if attached.end.is_none()

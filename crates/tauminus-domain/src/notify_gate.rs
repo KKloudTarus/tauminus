@@ -171,6 +171,12 @@ impl NotifyGate {
         Some(due)
     }
 
+    /// A stale row can become current again after the original deadline.
+    #[must_use]
+    pub fn pending(&self, key: &NoticeKey) -> Option<(Duration, Notice)> {
+        self.sessions.get(key)?.pending
+    }
+
     /// Resolve the currently pending report, rechecking settings at dispatch.
     pub fn take(
         &mut self,

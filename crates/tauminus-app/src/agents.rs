@@ -158,6 +158,8 @@ pub struct AgentRow {
     pub outranked_rule: Option<crate::ports::RuleRef>,
     /// The current request's text and first observation, held only in memory.
     pub question: Option<(HostTime, tauminus_domain::osc_status::AgentQuestion)>,
+    /// The request number survives a repeat without display text or answer keys.
+    pub request: u64,
     /// The stream that shows the session now, `None` while detached.
     pub attached: Option<SessionId>,
     /// There is a result, not Cancelled, and this device has not shown it.
@@ -181,7 +183,6 @@ pub struct AgentRow {
 struct AttentionObservation {
     activity: tauminus_domain::agent_status::Activity,
     serial: u64,
-    /// [`Record::request`]; no row carries it.
     request: u64,
 }
 
@@ -190,7 +191,7 @@ impl From<&AgentRow> for AttentionObservation {
         Self {
             activity: row.state.activity(),
             serial: row.state.result_serial(),
-            request: 0,
+            request: row.request,
         }
     }
 }
@@ -547,10 +548,7 @@ impl Book {
     fn publish_row(&mut self, key: &SessionKey, changes: &broadcast::Sender<AgentChange>) {
         if let Some(record) = self.records.get(key) {
             let row = Self::row(key, record);
-            let current = AttentionObservation {
-                request: record.request,
-                ..AttentionObservation::from(&row)
-            };
+            let current = AttentionObservation::from(&row);
             let restoring = record
                 .attached
                 .is_some_and(|stream| self.restoring.contains(&stream));
@@ -592,6 +590,7 @@ impl Book {
                         .then(|| (*asked, text.clone()))
                 }),
             attached: record.attached,
+            request: record.request,
             unseen: record.state.is_unseen(record.seen_serial[0]),
             phone_unseen: record.state.is_unseen(record.seen_serial[1]),
             cancel_report: record.cancel_report,
@@ -684,8 +683,8 @@ impl AgentSessions {
     ///
     /// The invariant: a report from a stream changes its record only while
     /// that stream is the one the record shows, and the check and the change
-    /// are one step under the book's lock. A report that was queued before its
-    /// stream ended is dropped: it cannot clear the staleness a loss set.
+    /// are one step under the book's lock. A report queued before a loss
+    /// cannot clear the staleness the loss set.
     ///
     /// # Errors
     /// [`AgentError::NotFound`] when the stream is not the record's current
@@ -1416,16 +1415,8 @@ impl AgentSessions {
             return Err(AgentError::NotFound);
         };
         let tap = screens.watch(&key.host, agent, size, signals, status);
-        if self
-            .sessions
-            .set_tap(session, TapKind::Agent, Some(tap))
-            .is_err()
-        {
-            self.stream_ended(session);
-            return Err(AgentError::NotFound);
-        }
         let weak = Arc::downgrade(self);
-        tokio::spawn(async move {
+        let reader = tokio::spawn(async move {
             while let Some(signal) = heard.recv().await {
                 let Some(sessions) = weak.upgrade() else {
                     return;
@@ -1435,6 +1426,14 @@ impl AgentSessions {
                 }
             }
         });
+        if self
+            .sessions
+            .install_tap(session, TapKind::Agent, Some(tap), Some(reader))
+            .is_err()
+        {
+            self.stream_ended(session);
+            return Err(AgentError::NotFound);
+        }
         Ok(())
     }
 
