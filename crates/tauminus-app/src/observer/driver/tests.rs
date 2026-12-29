@@ -1648,6 +1648,68 @@ async fn a_silent_clear_ends_the_run_while_another_probe_never_returns() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_clear_after_a_gap_retires_the_replacement_product() {
+    let pair = concat!(
+        "\x1b]7501;state=working:app=claude-code\x07",
+        "\x1b]7501;state=blocked:app=claude-code\x07"
+    );
+    for kind in [SessionKind::Ssh, SessionKind::Local] {
+        for suffix in ["", ":app=codex"] {
+            let world = World::new();
+            let pane = world
+                .feed()
+                .attach(SessionId::new(1), &SessionMeta::of(kind), None)
+                .unwrap();
+            let burst = format!(
+                "{}\x1b]7501;state=working:app=codex\x07\x1b]7501;state=clear{suffix}\x07",
+                pair.repeat(4)
+            );
+            pane.output(burst.as_bytes());
+            wait(10).await;
+            assert_eq!(world.shown(1).as_deref(), Some("codex"));
+            assert_eq!(world.activity(1), Some(Activity::Unknown));
+            wait(3000).await;
+            assert_eq!(world.shown(1), None);
+
+            let stray = format!("{}\x1b]7501;state=clear:app=codex\x07", pair.repeat(5));
+            pane.output(stray.as_bytes());
+            wait(3100).await;
+            assert_eq!(world.shown(1).as_deref(), Some("claude-code"));
+            assert_eq!(world.activity(1), Some(Activity::NeedsInput));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_arrival_of_idle_decides_whether_a_cleared_result_survives() {
+    for kind in [SessionKind::Ssh, SessionKind::Local] {
+        for arrival in [2990, 3010] {
+            let mut steps = Steps::new(8);
+            let pane = steps
+                .feed
+                .attach(SessionId::new(2), &SessionMeta::of(kind), None)
+                .unwrap();
+            says(&pane, "state=done:app=claude-code");
+            says(&pane, "state=clear");
+            steps.driver.catch_up(None);
+            let before = steps.hub.snapshot().rows[0].clone();
+            assert!(before.unseen());
+
+            tokio::time::advance(Duration::from_millis(arrival)).await;
+            says(&pane, "state=idle:app=claude-code");
+            tokio::time::advance(Duration::from_millis(3010 - arrival)).await;
+            steps.driver.end_due();
+            steps.driver.catch_up(None);
+            let after = steps.hub.snapshot().rows[0].clone();
+            assert_eq!(after.status.activity, Activity::Idle);
+            assert_eq!(after.id == before.id, arrival < 3000);
+            assert_eq!(after.unseen(), arrival < 3000);
+            assert_eq!(after.status.result_serial, u64::from(arrival < 3000));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_report_after_a_clear_keeps_the_run_and_a_second_clear_adds_no_time() {
     let world = World::new();
     let pane = follows(&world, 1);
@@ -1753,6 +1815,39 @@ fn paints(pane: &PaneFeed, pairs: &str) {
     pane.status().repaint(picture.as_bytes(), false);
     if pane.status().repaint_end() {
         pane.reported();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn restored_done_stays_seen_when_live_idle_follows_immediately() {
+    for app in ["claude-code", "codex"] {
+        for delay in [0, 100] {
+            for restored in [true, false] {
+                let world = World::new();
+                let pane = follows(&world, 1);
+                pane.status().await_restore(restored);
+                let done = format!("state=done:app={app}");
+                paints(&pane, &done);
+                if delay != 0 {
+                    wait(delay).await;
+                }
+                says(&pane, &format!("state=idle:app={app}"));
+                wait(10).await;
+                let row = world.row(1).unwrap();
+                assert_eq!(row.status.activity, Activity::Idle);
+                assert_eq!(row.status.result_serial, 1);
+                assert!(!row.unseen(), "{row:?}");
+                assert_eq!(row.restored, restored.then_some((0, 1)));
+
+                says(&pane, &format!("state=working:app={app}"));
+                says(&pane, &done);
+                wait(10).await;
+                let next = world.row(1).unwrap();
+                assert_eq!(next.id, row.id);
+                assert_eq!(next.status.result_serial, 2);
+                assert!(next.unseen());
+            }
+        }
     }
 }
 
@@ -2016,6 +2111,42 @@ async fn a_screen_read_behind_a_queued_prompt_counts_for_nothing() {
     // No other reader is made before the read answers.
     pump(&pane);
     assert_eq!((readers.made(), readers.ended(0)), (1, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_typed_ctrl_z_discards_the_readers_queued_signals() {
+    let (world, readers, pane) = read_world().await;
+    readers.says(0, 1, ScreenReport::Working).await;
+    for bytes in [b"\x1b[200~".as_slice(), b"\x1a", b"\x1b[201~"] {
+        let (lines, suspend) = pane.scan_input(bytes);
+        pane.accepted_input(lines, suspend);
+    }
+    wait(10).await;
+    assert_eq!(readers.ended(0), 0);
+    let signal = PaneSignal::Evidence {
+        evidence: Evidence::Screen(
+            Stamp {
+                seq: 2,
+                at: HostTime(2),
+            },
+            ScreenReport::Idle,
+        ),
+        rule: None,
+    };
+    readers.0.lock().unwrap()[0]
+        .signals
+        .try_send(signal)
+        .unwrap();
+    let (lines, suspend) = pane.scan_input(b"\x1a");
+    pane.accepted_input(lines, suspend);
+    wait(10).await;
+    assert_eq!(readers.ended(0), 1);
+    assert_eq!(row(&world).result_serial, 0);
+    wait(500).await;
+    pump(&pane);
+    assert_eq!(readers.made(), 2);
+    readers.says(0, 3, ScreenReport::Idle).await;
+    assert_eq!(row(&world).activity, Activity::Working);
 }
 
 /// The driver reads both commands' notices after the second program starts.

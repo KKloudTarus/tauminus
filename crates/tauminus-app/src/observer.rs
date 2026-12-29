@@ -938,10 +938,19 @@ impl Batch<'_> {
         generation: RunGeneration,
         process: ProcessIdentity,
     ) -> Result<(), Rejected> {
+        self.mark_restored(session, generation, Some(process))
+    }
+
+    fn mark_restored(
+        &mut self,
+        session: SessionId,
+        generation: RunGeneration,
+        process: Option<ProcessIdentity>,
+    ) -> Result<(), Rejected> {
         let state = &mut *self.state;
         let pane = current(&mut state.panes, &state.managed, session, generation)?;
         let run = pane.run.as_mut().ok_or(Rejected::NoRun)?;
-        if run.process != Some(process) {
+        if run.process != process {
             return Err(Rejected::IdentityChanged);
         }
         let shown = Some((run.request, run.status.result_serial));
@@ -955,8 +964,8 @@ impl Batch<'_> {
     /// Takes a report of a pane claimed with
     /// [`ObservationHub::claim_reports`]. One whose `app` names a catalog
     /// product opens a run; the same product continues it, another replaces
-    /// it under a new generation. A `clear` makes the run Unknown and opens
-    /// none. `painted` marks a report out of a holder's picture: a run it
+    /// it under a new generation. A `clear` makes the run Unknown, even if
+    /// a gap hid the replacement. `painted` marks a holder's picture: a run it
     /// opens starts with its result seen. Returns the pane's generation.
     ///
     /// # Errors
@@ -991,7 +1000,13 @@ impl Batch<'_> {
             let app = report.app.as_deref().and_then(AgentProduct::from_id);
             let cli = app.and_then(|product| CliId::new(product.id()));
             let cli = cli.ok_or(Rejected::Unbound)?;
-            if clear {
+            // The records reject stray clears and name the product even on a bare clear.
+            let gap = pane
+                .run
+                .as_ref()
+                .and_then(|run| run.state)
+                .and_then(|state| state.stale_source());
+            if clear && gap != Some(Source::Osc7501) {
                 return Err(Rejected::NoRun);
             }
             Some(cli)

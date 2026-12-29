@@ -66,6 +66,7 @@ use tokio::time::Instant;
 use super::ObservationHub;
 use super::engine::{Action, Evidence, Probe, RunTracker};
 use super::feed::{FeedQueues, Lifecycle, Observed, ScreenSlot};
+use crate::pane_status::Arrivals;
 use crate::ports::{
     ExitWatch, ExitWatchError, ForegroundProbe, ForegroundRead, PaneSignal, ProcessIdentity,
     ReadFailure, ReaderHold, RunGeneration, ScreenModel, WaitEnd,
@@ -391,25 +392,23 @@ impl Driver {
             Observed::Status {
                 session,
                 command,
-                painted,
                 at,
+                ..
             } => {
                 let at = self.ms(at);
-                for change in self.tracker.reported(session, command, at) {
-                    self.apply_report(session, change, painted);
-                }
+                let (changes, arrivals) = self.tracker.drain_reports(session, command, at);
+                self.apply_reports(session, changes, arrivals);
             }
             Observed::Cleared {
                 session,
                 command,
                 changes,
+                arrivals,
                 ..
             } => {
                 // Only to a run of the command that ended, or a followed pane.
                 if self.tracker.runs(session, command) || self.tracker.follows(session) {
-                    for change in changes {
-                        self.apply_report(session, change, false);
-                    }
+                    self.apply_reports(session, changes, arrivals);
                 }
             }
         }
@@ -502,20 +501,35 @@ impl Driver {
         }
     }
 
-    fn apply_report(&mut self, session: SessionId, change: StatusChange, painted: bool) {
-        let now = self.now();
-        let tracker = &mut self.tracker;
-        self.hub.batch(|batch| {
-            if tracker.follows(session) {
-                tracker.follow_report(batch, session, change, painted, now);
+    fn apply_reports(
+        &mut self,
+        session: SessionId,
+        changes: Vec<StatusChange>,
+        arrivals: Arrivals,
+    ) {
+        let mut arrivals = arrivals.into_iter();
+        for change in changes {
+            let (at, painted) = if matches!(change, StatusChange::Report { .. }) {
+                arrivals
+                    .next()
+                    .map_or((0, false), |(at, painted)| (self.ms(at), painted))
             } else {
-                tracker.apply_report(batch, session, change);
-            }
-        });
+                (0, false)
+            };
+            let tracker = &mut self.tracker;
+            self.hub.batch(|batch| {
+                if tracker.follows(session) {
+                    tracker.follow_report(batch, session, change, painted, at);
+                } else {
+                    tracker.apply_report(batch, session, change);
+                }
+            });
+        }
     }
 
     fn end_due(&mut self) {
         let now = self.now();
+        self.catch_up(None);
         let tracker = &mut self.tracker;
         self.hub.batch(|batch| tracker.end_due(batch, now));
     }

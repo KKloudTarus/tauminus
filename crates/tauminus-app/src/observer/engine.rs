@@ -160,7 +160,7 @@ use tauminus_domain::agent_status::Stamp;
 use tauminus_domain::osc_status::StatusChange;
 
 use super::{Batch, Rebound, Rejected, RunStatus};
-use crate::pane_status::PaneStatus;
+use crate::pane_status::{Arrivals, PaneStatus};
 use crate::ports::{
     Candidate, CliId, ExitWatchError, ForegroundRead, ProbeRoot, ProcessIdentity, RunGeneration,
     Unavailable,
@@ -203,6 +203,12 @@ struct Followed {
     down: Option<u64>,
 }
 
+impl Followed {
+    fn due(&self, at: u64) -> bool {
+        self.down.is_none() && self.ends.is_some_and(|end| end <= at)
+    }
+}
+
 /// What the session path saw. The time comes with the call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Evidence {
@@ -222,6 +228,8 @@ pub enum Evidence {
     /// them; the Enter after it does. The feed leaves out lines that a resync
     /// stands for.
     Submit,
+    /// Ctrl+Z may have stopped the foreground job without a shell mark.
+    Suspend,
     /// The shell returned to its prompt: OSC 133 `D`, or a primary `A`.
     /// The command that ran has ended.
     ///
@@ -309,7 +317,7 @@ struct Pane {
     bound: Option<(ProcessIdentity, bool)>,
     /// The bound run's CLI.
     cli: Option<CliId>,
-    /// The run took a status report since its reader was last looked at.
+    /// A report or possible suspension invalidated the screen reader.
     reread: bool,
     /// The command the bound run is in: the records' when the latest read
     /// that found it was issued. It takes the changes of no other.
@@ -737,7 +745,7 @@ impl Pane {
     /// program in front. The prompt then counts as if it came after the read.
     fn found_again(&mut self, issued: u64, now: u64) {
         self.verified = issued;
-        let returned = self.returned.filter(|&at| at >= issued);
+        let returned = self.returned.max(self.prompted).filter(|&at| at >= issued);
         if returned.is_some() && self.window.is_some_and(|window| window.opened >= issued) {
             // A window has been opened since, by the prompt or what followed.
             return;
@@ -867,7 +875,7 @@ impl RunTracker {
         self.followed.contains_key(&session)
     }
 
-    /// One change of a followed pane's records, seen at `now`. `painted`
+    /// One change of a followed pane's records, received at `now`. `painted`
     /// when a holder's picture made it.
     pub fn follow_report(
         &mut self,
@@ -877,19 +885,37 @@ impl RunTracker {
         painted: bool,
         now: u64,
     ) {
+        if matches!(change, StatusChange::Report { .. })
+            && self
+                .followed
+                .get(&session)
+                .is_some_and(|pane| pane.due(now))
+        {
+            self.end_followed(batch, session);
+        }
         let Some(pane) = self.followed.get_mut(&session) else {
             return;
         };
         let result = match change {
-            StatusChange::Report { report, at, .. } => {
+            StatusChange::Report {
+                report,
+                at,
+                restored,
+            } => {
                 self.reports += 1;
                 let stamp = Stamp {
                     seq: self.reports,
                     at,
                 };
                 batch
-                    .followed_report(session, pane.generation, &report, stamp, painted)
-                    .map(|generation| {
+                    .followed_report(
+                        session,
+                        pane.generation,
+                        &report,
+                        stamp,
+                        painted || restored,
+                    )
+                    .and_then(|generation| {
                         if generation != pane.generation {
                             (pane.generation, pane.ends) = (generation, None);
                         }
@@ -901,6 +927,10 @@ impl RunTracker {
                         } else {
                             pane.ends = None;
                         }
+                        if restored {
+                            batch.mark_restored(session, pane.generation, None)?;
+                        }
+                        Ok(())
                     })
                     // Read after the link dropped: still last known.
                     .and_then(|()| match pane.down {
@@ -966,7 +996,7 @@ impl RunTracker {
         let due: Vec<_> = self
             .followed
             .iter()
-            .filter(|(_, pane)| pane.down.is_none() && pane.ends.is_some_and(|ends| ends <= now))
+            .filter(|(_, pane)| pane.due(now))
             .map(|(&session, _)| session)
             .collect();
         for session in due {
@@ -974,20 +1004,29 @@ impl RunTracker {
         }
     }
 
-    /// The pane's records have a change. For a bound run of the records'
-    /// command, the changes to [`apply_report`](Self::apply_report), one batch
-    /// each; for a followed pane, to [`follow_report`](Self::follow_report)
-    /// when the records are still on `command`. Otherwise they stay in the
-    /// records, and a window opens at `now` to find the run, or to see whether
-    /// the bound one is still in front.
+    /// Drains the command's changes if bound or followed, otherwise looks for its run.
     pub fn reported(&mut self, session: SessionId, command: u64, now: u64) -> Vec<StatusChange> {
+        self.drain_reports(session, command, now).0
+    }
+
+    /// A followed pane's changes and their arrival times are taken together.
+    pub(super) fn drain_reports(
+        &mut self,
+        session: SessionId,
+        command: u64,
+        now: u64,
+    ) -> (Vec<StatusChange>, Arrivals) {
         if let Some(pane) = self.followed.get(&session) {
             let mut records = pane.status.records();
             if records.command() != command {
-                return Vec::new();
+                return (Vec::new(), Vec::new());
             }
-            return records.drain();
+            return (records.drain(), pane.status.take_arrivals());
         }
+        (self.tracked_reports(session, command, now), Vec::new())
+    }
+
+    fn tracked_reports(&mut self, session: SessionId, command: u64, now: u64) -> Vec<StatusChange> {
         let Some(pane) = self.panes.get_mut(&session) else {
             return Vec::new();
         };
@@ -1213,6 +1252,13 @@ impl RunTracker {
                 pane.submit(now);
             }
             Evidence::Reconnect => pane.open(now),
+            Evidence::Suspend => {
+                if pane.bound.is_some() {
+                    pane.prompted = Some(now);
+                    pane.reread = true;
+                    pane.open_spaced(now);
+                }
+            }
             Evidence::CommandStart => {
                 let earlier = pane.last_command.replace(seen);
                 if pane.fresh_run() {
@@ -1293,6 +1339,7 @@ impl RunTracker {
     /// what it stands for. One known already changes nothing.
     pub fn came_back(&mut self, session: SessionId, at: u64) {
         if let Some(pane) = self.panes.get_mut(&session) {
+            pane.reread |= pane.bound.is_some() && at >= pane.verified;
             pane.prompted = pane.prompted.max(Some(at));
         }
     }
@@ -1325,9 +1372,7 @@ impl RunTracker {
             .is_some_and(Pane::unverified_since_prompt)
     }
 
-    /// Whether the pane's run took a status report since the last call. It
-    /// forgot what its screen had said then, so a reader that told of it must
-    /// not keep it as told.
+    /// Whether the old reader and any signals it queued must be discarded.
     pub fn take_reread(&mut self, session: SessionId) -> bool {
         self.panes
             .get_mut(&session)

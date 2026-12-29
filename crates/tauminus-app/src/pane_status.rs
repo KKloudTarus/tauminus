@@ -27,14 +27,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tauminus_domain::agent_status::HostTime;
 use tauminus_domain::osc_status::{
-    AgentQuestion, OscScanner, OscSignal, StatusRecords, StatusReport, StatusState,
+    AgentQuestion, MAX_CHANGES, OscScanner, OscSignal, StatusRecords, StatusReport, StatusState,
 };
+use tokio::time::Instant;
+
+/// Arrival and picture origin of each followed report. Gaps have no entry.
+pub(crate) type Arrivals = Vec<(Instant, bool)>;
 
 /// The scanner and records of one session.
 #[derive(Debug, Default)]
 pub struct PaneStatus {
     scanner: Mutex<OscScanner>,
     records: Mutex<StatusRecords>,
+    /// Only accessed while holding the records lock.
+    arrivals: Option<Mutex<Arrivals>>,
     /// The holder's records in the picture being painted.
     painted: Mutex<Option<Painted>>,
     /// The last picture to end restored a terminal from before this run.
@@ -69,9 +75,10 @@ impl Eq for PaneStatus {}
 
 impl PaneStatus {
     /// The status of a pane the observer owns or follows.
-    pub(crate) fn observed() -> Self {
+    pub(crate) fn observed(followed: bool) -> Self {
         Self {
             listed_only: true,
+            arrivals: followed.then(Mutex::default),
             ..Self::default()
         }
     }
@@ -88,7 +95,31 @@ impl PaneStatus {
     /// Takes one report into the records. Returns whether a change now waits
     /// that did not before.
     pub(crate) fn report(&self, report: StatusReport) -> bool {
-        self.takes(&report) && lock(&self.records).apply(report, now())
+        if !self.takes(&report) {
+            return false;
+        }
+        let mut records = lock(&self.records);
+        let changed = records.apply(report, now());
+        if changed {
+            self.arrived(false);
+        }
+        changed
+    }
+
+    fn arrived(&self, painted: bool) {
+        if let Some(arrivals) = &self.arrivals {
+            let mut arrivals = lock(arrivals);
+            // The records keep the first MAX_CHANGES reports and the last.
+            arrivals.truncate(MAX_CHANGES);
+            arrivals.push((Instant::now(), painted));
+        }
+    }
+
+    pub(crate) fn take_arrivals(&self) -> Arrivals {
+        let Some(arrivals) = &self.arrivals else {
+            return Vec::new();
+        };
+        std::mem::take(&mut *lock(arrivals))
     }
 
     /// Scans a batch of a pane the observer does not own and takes its
@@ -150,11 +181,15 @@ impl PaneStatus {
             return false;
         };
         let mut records = lock(&self.records);
-        if restore {
+        let changed = if restore {
             records.restore(painted.records, now())
         } else {
             records.replace(painted.records, now())
+        };
+        if changed {
+            self.arrived(true);
         }
+        changed
     }
 
     /// `kept`: the session is from before this run of the app, so its first

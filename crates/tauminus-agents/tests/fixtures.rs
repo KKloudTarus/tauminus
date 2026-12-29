@@ -1511,6 +1511,64 @@ async fn a_dialog_printed_after_a_stopped_cli_changes_nothing() {
     }
 }
 
+async fn suspend_without_marks() -> Typed {
+    let typed = running("gemini-cli", GEMINI_WORKING).await;
+    assert_eq!(typed.activity(), Some(Activity::Working));
+    typed
+        .sessions
+        .write(typed.session, vec![0x1a])
+        .await
+        .unwrap();
+    typed.probe.set(
+        ProbeRoot::new(1),
+        ForegroundRead::Unavailable(Unavailable::Suspended),
+    );
+    typed
+        .output(b"\x1b[?1049l\x1b[?2004l\r\n[1]+  Stopped  gemini\r\n$ ")
+        .await;
+    typed
+}
+
+async fn resume_gemini(typed: &Typed) {
+    typed
+        .types(ForegroundRead::Candidate(candidate("gemini-cli")))
+        .await;
+    typed.shows(GEMINI_ASKS).await;
+    wait(3000).await;
+    let row = typed.row().unwrap();
+    assert_eq!((row.stale, row.activity), (false, Activity::NeedsInput));
+    assert_eq!(row.result_serial, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ctrl_z_without_marks_blocks_a_dialog_before_the_first_read() {
+    let claude = ForegroundRead::OneShot(Candidate {
+        cli: CliId::new("claude-code").unwrap(),
+        process: identity(PID + 1),
+    });
+    for read in [claude, ForegroundRead::OtherProcess] {
+        let typed = suspend_without_marks().await;
+        wait(20).await;
+        typed.types(read).await;
+        typed.shows(GEMINI_ASKS).await;
+        for _ in 0..100 {
+            wait(70).await;
+            let row = typed.row().unwrap();
+            assert_eq!((row.activity, row.result_serial), (Activity::Working, 0));
+        }
+        resume_gemini(&typed).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ctrl_z_without_marks_cannot_finish_a_turn_at_the_shell() {
+    let typed = suspend_without_marks().await;
+    wait(3300).await;
+    let row = typed.row().unwrap();
+    assert_eq!((row.activity, row.result_serial), (Activity::Working, 0));
+    resume_gemini(&typed).await;
+}
+
 /// The same in a shell that sends no marks: once a read found the job
 /// stopped at the prompt, a dialog the next command prints changes nothing.
 #[tokio::test(start_paused = true)]

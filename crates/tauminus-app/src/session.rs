@@ -1159,10 +1159,10 @@ impl SessionManager {
         let interrupt = text.contains(char::from(3));
         let line = text.bytes().any(|b| SUBMITS.contains(&b));
         // Scanned before the lock; reported once the text is admitted.
-        let lines = permit
+        let (lines, suspend) = permit
             .observed
             .as_ref()
-            .map_or(0, |feed| feed.submits(text.as_bytes()));
+            .map_or((0, false), |feed| feed.scan_input(text.as_bytes()));
         let sessions = lock(&self.sessions);
         let entry = sessions.get(&id).ok_or(SessionError::NotFound(id))?;
         entry.check_controller(InputSource::Desktop)?;
@@ -1189,14 +1189,13 @@ impl SessionManager {
             if line {
                 entry.control.line_sent.store(true, Ordering::Relaxed);
             }
-            let observed = permit.observed.filter(|_| lines > 0);
             permit
                 .permit
                 .send(TerminalInput::Text(text).with_delivery(Some(delivery)));
             // Not under the registry's lock.
             drop(sessions);
-            if let Some(observed) = observed {
-                observed.submitted_lines(lines);
+            if let Some(observed) = permit.observed {
+                observed.accepted_input(lines, suspend);
             }
         }
         Ok(true)
@@ -1692,16 +1691,15 @@ impl SessionManager {
             return Ok(());
         };
         // Scanned outside the registry's lock, and only for an observed pane.
-        let observed = observed.and_then(|feed| {
-            let lines = feed.submits(typed);
-            (lines > 0).then_some((feed, lines))
-        });
+        let (lines, suspend) = observed
+            .as_ref()
+            .map_or((0, false), |feed| feed.scan_input(typed));
         input
             .send(message.with_delivery(Some(delivery)))
             .await
             .map_err(|_| SessionError::NotFound(id))?;
-        if let Some((observed, lines)) = observed {
-            observed.submitted_lines(lines);
+        if let Some(observed) = observed {
+            observed.accepted_input(lines, suspend);
         }
         Ok(())
     }

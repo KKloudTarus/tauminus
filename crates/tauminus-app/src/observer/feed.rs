@@ -17,8 +17,7 @@
 //! same batches the taps hear, and with each write it accepts. It is not a
 //! reader of its own and keeps no text: two scanners whose state is a mode
 //! and a few bytes find OSC 133 marks ([`MarkScanner`]) and interactive
-//! mode switches ([`ModeScanner`]), and a write is only looked at for a
-//! line end.
+//! mode switches ([`ModeScanner`]). Writes are scanned for line ends and Ctrl+Z.
 //!
 //! OSC 7501 status reports come from the session's one scanner of them
 //! ([`PaneStatus`]), and the feed puts them into the session's records in
@@ -118,7 +117,7 @@ use tokio::time::Instant;
 
 use super::engine::Evidence;
 use super::{DetectorClaim, ObservationHub, Observations, PaneAttach};
-use crate::pane_status::PaneStatus;
+use crate::pane_status::{Arrivals, PaneStatus};
 use crate::ports::{
     ConnectionInstance, MakeReader, ObserverCapability, OutputTap, PaneBinding, ProbeRoot, Repaint,
     RunGeneration,
@@ -200,6 +199,7 @@ pub enum Observed {
         /// The number of the command that ended (`StatusRecords::command`).
         command: u64,
         changes: Vec<StatusChange>,
+        arrivals: Arrivals,
         at: Instant,
     },
 }
@@ -457,7 +457,7 @@ impl Feed {
             meta.kind == SessionKind::Local
                 && self.hub.capability(&HostRef::Local) == ObserverCapability::Supported
         });
-        let status = Arc::new(PaneStatus::observed());
+        let status = Arc::new(PaneStatus::observed(root.is_none()));
         let screen = Arc::<ScreenSlot>::default();
         let track = match root {
             Some(root) => {
@@ -525,6 +525,8 @@ struct Paste {
     /// The last byte outside a paste was a CR, so an LF after it, in this
     /// write or the next, ends the same line.
     after_cr: bool,
+    /// Ctrl+Z outside a paste in the latest write.
+    suspend: bool,
 }
 
 impl Paste {
@@ -535,6 +537,7 @@ impl Paste {
     /// CRLF counted once, also across two writes.
     fn submits(&mut self, bytes: &[u8]) -> usize {
         let mut lines = 0;
+        self.suspend = false;
         for &byte in bytes {
             self.bracket(byte);
             if self.inside {
@@ -542,6 +545,7 @@ impl Paste {
                 continue;
             }
             match byte {
+                0x1a => self.suspend = true,
                 b'\r' => lines += 1,
                 b'\n' if !self.after_cr => lines += 1,
                 _ => {}
@@ -869,17 +873,19 @@ impl PaneFeed {
     /// hears what waited, such as its `done`; with no such run it is lost.
     /// Returns whether the records named a program before clearing.
     fn clear(&self, at: Instant) -> bool {
-        let (named, command, changes) = {
+        let (named, command, changes, arrivals) = {
             let mut records = self.status.records();
             let named = records.app().is_some();
             let command = records.command();
-            (named, command, records.end_command())
+            let arrivals = self.status.take_arrivals();
+            (named, command, records.end_command(), arrivals)
         };
         if !changes.is_empty() {
             let item = Observed::Cleared {
                 session: self.session,
                 command,
                 changes,
+                arrivals,
                 at,
             };
             if let Some(item) = self.offer(item) {
@@ -957,15 +963,25 @@ impl PaneFeed {
         }
     }
 
-    /// How many lines input the session is about to write submits: each CR
-    /// or LF outside a bracketed paste, a CRLF once ([`Evidence::Submit`]).
-    /// A secret is never passed here. Called with the input, before
-    /// [`Self::submitted_lines`].
-    pub fn submits(&self, bytes: &[u8]) -> usize {
-        self.paste
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .submits(bytes)
+    /// Lines submitted and a possible suspension outside a paste. No secrets reach here.
+    pub(crate) fn scan_input(&self, bytes: &[u8]) -> (usize, bool) {
+        let mut paste = locked(&self.paste);
+        let lines = paste.submits(bytes);
+        (lines, paste.suspend)
+    }
+
+    pub(crate) fn accepted_input(&self, lines: usize, suspend: bool) {
+        if suspend && !self.reports_only {
+            let mut state = self.lock();
+            let at = Instant::now();
+            state.prompted = Some(at);
+            if !self.send(&mut state, Evidence::Suspend, at) {
+                self.resync(&mut state, at);
+            }
+        }
+        if lines > 0 {
+            self.submitted_lines(lines);
+        }
     }
 
     /// The session accepted a write that submits `lines` lines: one
