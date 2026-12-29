@@ -1173,10 +1173,8 @@ export class SavedWorkspaces {
     // One that was open before would stay in front while the agent gets its keys.
     dismissFloating();
     this.#app.tabs.showTab(tabId, mayFocus);
-    const tab = this.#app.workspace.activeTab;
     // Its project's open file would cover it, also when the tab was the selected one.
-    const { project } = tab?.id === tabId ? this.#app.tabs.tabPlace(tab) : { project: null };
-    if (project !== null) this.#app.tabs.setFileBehind(project, true);
+    this.#app.tabs.sendFileBehind(tabId);
     this.#app.finishPick(() => this.#app.workspace.focusPane(pane));
   }
 

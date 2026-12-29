@@ -175,9 +175,22 @@ export class TabController {
     }
   }
 
+  /**
+   * Sends the shown tab's open file behind it, also when the tab was selected
+   * already. A diff or preview tab covers the file by itself, so it leaves the
+   * file state as it is.
+   */
+  sendFileBehind(tabId: string): void {
+    const tab = this.#app.workspace.activeTab;
+    if (tab?.id !== tabId || tab.kind === "diff" || tab.kind === "preview") return;
+    const { project } = this.tabPlace(tab);
+    if (project !== null) this.setFileBehind(project, true);
+  }
+
   showTabFromPalette(tabId: string): void {
     this.showTab(tabId);
     if (this.#app.workspace.activeTab?.id !== tabId) return;
+    this.sendFileBehind(tabId);
     this.revealTab(tabId);
   }
 

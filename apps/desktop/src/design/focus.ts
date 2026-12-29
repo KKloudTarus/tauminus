@@ -124,8 +124,29 @@ let handed:
       readonly at: number;
       readonly visits: number;
       readonly from?: WeakRef<Element>;
+      left: boolean;
     }
   | undefined;
+
+let watcher: MutationObserver | undefined;
+
+/** Whether the handed element left the page since, even if a remount brought it back. */
+function handedLeft(records: MutationRecord[] = watcher?.takeRecords() ?? []): boolean {
+  const element = handed?.element.deref();
+  if (!handed || !element) return true;
+  handed.left ||= records.some(({ removedNodes }) =>
+    Array.from(removedNodes).some((node) => node.contains(element)),
+  );
+  return handed.left || gone(element);
+}
+
+/** Notes a removal of the handed element, as StrictMode detaches and reattaches it. */
+function watchHanded(element: Element): void {
+  watcher ??= new MutationObserver((records) => void handedLeft(records));
+  watcher.disconnect();
+  for (let node = element.parentNode; node; node = node.parentNode)
+    watcher.observe(node, { childList: true });
+}
 
 /**
  * Runs `move`, the app's own handoff of the keyboard: where it lands is no newer place of the
@@ -135,13 +156,16 @@ export function handKeyboard(move: () => void, from?: Element): void {
   const before = typeof document === "undefined" ? null : document.activeElement;
   move();
   const after = typeof document === "undefined" ? null : document.activeElement;
-  if (after && after !== before && after !== document.body)
+  if (after && after !== before && after !== document.body) {
     handed = {
       element: new WeakRef(after),
       at: (clock += 1),
       visits,
+      left: false,
       ...(from && { from: new WeakRef(from) }),
     };
+    watchHanded(after);
+  }
 }
 
 /** Counts the moves of the keyboard from one element to another, however they came. */
@@ -198,7 +222,7 @@ export function stillAtPick(): () => boolean {
       handed.at > at &&
       fromPick &&
       visits === handed.visits &&
-      gone(handed.element.deref()) &&
+      handedLeft() &&
       focusFellBack()
     )
       return true;

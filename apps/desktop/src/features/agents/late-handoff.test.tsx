@@ -6,6 +6,7 @@
 
 import "@/app/styles.css";
 
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
@@ -154,7 +155,13 @@ async function paneless({
   agentIn = "Home",
   notes = false,
   startupNotice = false,
-}: { agentIn?: "Home" | "shop"; notes?: boolean; startupNotice?: boolean } = {}) {
+  strict = false,
+}: {
+  agentIn?: "Home" | "shop";
+  notes?: boolean;
+  startupNotice?: boolean;
+  strict?: boolean;
+} = {}) {
   const backend = new Listed();
   const hosts = fakeHosts();
   await hosts.saveHost({ label: "dev", address: "dev.test", tags: [] });
@@ -214,11 +221,12 @@ async function paneless({
   await Promise.all([app.projects.load(), app.tree.load()]);
   const key = earlyKey ?? addAgent();
   const editor = notes ? (await homeNotes()).editor : undefined;
-  await render(
+  const content = (
     <div style={{ width: 1400, height: 700 }}>
       <Root shell={app} {...(editor ? { editor } : {})} />
-    </div>,
+    </div>
   );
+  await render(strict ? <StrictMode>{content}</StrictMode> : content);
   backend.lists = 0;
   window.tauminusSentToHost = [];
   return { app, backend, key, lifecycle, editor };
@@ -646,6 +654,84 @@ describe("Home's open file, with shop shown, when a Home agent is picked", () =>
   });
 });
 
+async function notesOverReleaseReview() {
+  const made = await paneless({ notes: true });
+  const work = await openedWork(made.app);
+  made.app.workspace.renameTab(work.tabId, "Release review");
+  made.app.tabs.showTab(work.tabId);
+  await waitFor(() => expect(made.app.workspace.activeTab?.id).toBe(work.tabId));
+  made.app.tabs.setFileBehind("home", false);
+  await expect.element(notesText()).toBeVisible();
+  const content = notesText().element();
+  const view = content instanceof HTMLElement ? EditorView.findFromDOM(content) : null;
+  if (!view) throw new Error("no editor view");
+  return { ...made, work, view, text: view.state.doc.toString() };
+}
+
+async function chooseReleaseReviewTab(app: Workbench) {
+  await page.getByRole("combobox").fill("Release review");
+  await page
+    .getByRole("option", { name: /^Release review.*\/home\/me on This computer$/u })
+    .click();
+  await waitFor(() => expect(app.getState().paletteOpen).toBe(false));
+  await settle();
+  await settle();
+}
+
+describe("a terminal tab chosen by name in the palette, with Home's notes.txt in front", () => {
+  it("puts the file behind the agent tab already selected", async () => {
+    const made = await notesOverReleaseReview();
+    made.app.setPaletteOpen(true);
+    await chooseReleaseReviewTab(made.app);
+    expect(notesText().query()?.checkVisibility() ?? false).toBe(false);
+    window.tauminusSentToHost = [];
+    await userEvent.keyboard("j");
+    await settle();
+    expect(made.view.state.doc.toString()).toBe(made.text);
+    await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
+  });
+
+  it("puts the file behind the agent tab after visiting another project", async () => {
+    const made = await notesOverReleaseReview();
+    await page.getByRole("treeitem", { name: /^shop/u }).click();
+    await expect.element(notesText()).not.toBeInTheDocument();
+    made.app.setPaletteOpen(true);
+    await chooseReleaseReviewTab(made.app);
+    await waitFor(() => expect(made.app.workspace.activeTab?.id).toBe(made.work.tabId));
+    expect(notesText().query()?.checkVisibility() ?? false).toBe(false);
+    window.tauminusSentToHost = [];
+    await userEvent.keyboard("j");
+    await settle();
+    expect(made.view.state.doc.toString()).toBe(made.text);
+    await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
+  });
+
+  it.each(["preview", "diff"] as const)(
+    "leaves the file state alone for a %s tab chosen by name",
+    async (kind) => {
+      const made = await paneless({ notes: true });
+      await expect.element(notesText()).toBeVisible();
+      const home = made.app.projects
+        .getSnapshot()
+        .projects.find((project) => project.id === "home")!;
+      const name = kind === "preview" ? "Review preview" : "Review diff";
+      const id =
+        kind === "preview"
+          ? made.app.workspace.openPreview(HOME_TERMINAL, undefined, { name })
+          : made.app.workspace.openDiff(home, "notes.txt", "head", undefined, { name });
+      expect(id).toBeDefined();
+      await waitFor(() => expect(made.app.workspace.activeTab?.id).toBe(id));
+      made.app.setPaletteOpen(true);
+      await page.getByRole("combobox").fill(name);
+      await page.getByRole("option", { name: new RegExp(`^${name}`, "u") }).click();
+      await waitFor(() => expect(made.app.getState().paletteOpen).toBe(false));
+      expect(made.app.workspace.activeTab?.id).toBe(id);
+      expect(made.app.workspace.activeTab?.kind).toBe(kind);
+      expect(made.app.getState().filesBehind.has("home")).toBe(false);
+    },
+  );
+});
+
 /** A place outside the panes and dialogs, over the pane, that the person may go to. */
 function placeOutside(kind: "button" | "contenteditable" | "select") {
   const made: HTMLElement =
@@ -891,6 +977,27 @@ describe("another place gone to while a notice waits for the first list of agent
   });
 });
 
+describe("Startup notice handoff under StrictMode", () => {
+  it.each([false, true])(
+    "delivers the first key after a startup notice under StrictMode (list held: %s)",
+    async (held) => {
+      const release = held ? holdFirstList() : () => {};
+      const made = await paneless({ startupNotice: true, strict: true });
+      release();
+      await waitFor(() => expect(made.backend.attached).toEqual(["session-1"]));
+      await waitFor(() => expect(made.app.workspace.activeTab?.kind).toBe("agent"));
+      await settle();
+      await settle();
+      await userEvent.keyboard("j");
+      await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
+      expect(made.backend.written).toEqual(["j"]);
+      expect(screen(made.app, made.app.workspace.activeTab!.focused)).toContain(
+        "Allow this command?",
+      );
+    },
+  );
+});
+
 /**
  * Runs each frame asked for from now on in the next task, the earliest it can come, and notes
  * whether the agent's pane was drawn by then.
@@ -1055,9 +1162,9 @@ const phoneView = (name: string) =>
     .getByRole("button", { name: new RegExp(`^${name}`, "u") });
 
 /** On the phone's Agents screen, the agent asked for from `from`; with `a pane` it runs in "work". */
-async function askOnPhone(from: From, where: Where) {
+async function askOnPhone(from: From, where: Where, strict = false) {
   await onPhone();
-  const made = await paneless();
+  const made = await paneless({ strict });
   const work = where === "a pane" ? await openedWork(made.app) : undefined;
   await phoneView("Agents").click();
   await waitFor(() => expect(made.app.agentActivity.phoneTerminalVisible).toBe(false));
@@ -1173,6 +1280,32 @@ async function paletteOnPhone(where: Where) {
   };
 }
 
+async function releaseReviewOnPhone() {
+  const made = await askOnPhone("its row", "a pane", true);
+  const work = made.work!;
+  made.app.workspace.renameTab(work.tabId, "Release review");
+  const terminal = made.app.workspace.terminal(work.pane)!.terminal;
+  await new Promise<void>((done) => terminal.write("retained-release-output\r\n", done));
+  made.app.setPaletteOpen(true);
+  await page.getByRole("combobox").fill("Release review");
+  return {
+    ...made,
+    work,
+    choose: async (what: "the tab" | "the agent") => {
+      if (what === "the tab")
+        await page
+          .getByRole("option", { name: /^Release review.*\/home\/me on This computer$/u })
+          .click();
+      else
+        await page
+          .getByRole("option", {
+            name: /^Release review(?!.* on This computer).*This computer$/u,
+          })
+          .click();
+    },
+  };
+}
+
 describe("an agent picked in the palette from the phone's Agents", () => {
   it("reveals the phone terminal when its named tab result is chosen", async () => {
     const made = await askOnPhone("its row", "a pane");
@@ -1191,6 +1324,43 @@ describe("an agent picked in the palette from the phone's Agents", () => {
     window.tauminusSentToHost = [];
     await userEvent.keyboard("j");
     await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
+  });
+
+  describe("under StrictMode, choosing Release review in the palette", () => {
+    it.each(["the tab", "the agent"] as const)(
+      "delivers one key to the chosen terminal, choosing %s",
+      async (what) => {
+        const made = await releaseReviewOnPhone();
+        await made.choose(what);
+        await waitFor(() => expect(made.app.workspace.activeTab?.id).toBe(made.work.tabId));
+        await waitFor(() =>
+          expect(paneView(made.work.pane)?.contains(document.activeElement)).toBe(true),
+        );
+        expect(made.app.agentActivity.phoneTerminalVisible).toBe(true);
+        expect(screen(made.app, made.work.pane)).toContain("retained-release-output");
+        window.tauminusSentToHost = [];
+        await userEvent.keyboard("j");
+        await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
+        expect(window.tauminusSentToHost).toEqual(["j"]);
+        expect(made.backend.written).toEqual([]);
+      },
+    );
+
+    it.each(["the tab", "the agent"] as const)(
+      "keeps Hosts, chosen after choosing %s",
+      async (what) => {
+        const made = await releaseReviewOnPhone();
+        const frames = holdFrames();
+        await made.choose(what);
+        await phoneView("Hosts").click();
+        frames();
+        await settle();
+        await settle();
+        expect(made.app.agentActivity.phoneTerminalVisible).toBe(false);
+        expect(made.app.getState().navSheet).toBe(true);
+        expect(paneWithKeyboard()).toBeUndefined();
+      },
+    );
   });
 
   it.each(["no pane", "a pane"] as const)(
