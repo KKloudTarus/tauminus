@@ -1726,6 +1726,62 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_restored_local_loss_with_an_inconclusive_lookup_reports_its_warning() {
+        struct Uncertain;
+        impl HolderDial for Uncertain {
+            fn dial(&self) -> BoxFuture<'_, Result<Dialled, DialError>> {
+                Box::pin(async { Err(DialError::Gone) })
+            }
+            fn patience(&self) -> Duration {
+                Duration::ZERO
+            }
+            fn nonce(&self) -> Result<Nonce, DialError> {
+                Err(DialError::Gone)
+            }
+            fn orphan(&self) -> BoxFuture<'_, Result<Option<u32>, String>> {
+                Box::pin(async { Err("the record cannot be read".into()) })
+            }
+        }
+        struct Warning(Arc<std::sync::Mutex<Option<String>>>);
+        impl crate::ports::OutputSink for Warning {
+            fn send_output(&self, _: u64, _: Vec<u8>) -> Result<(), crate::ports::SinkClosed> {
+                Ok(())
+            }
+            fn send_exit(&self, _: Option<u32>) {}
+            fn send_screen(&self, _: u64, _: crate::ScreenSnapshot) -> bool {
+                true
+            }
+            fn send_recovery_lost(&self, warning: &str) {
+                *self.0.lock().unwrap() = Some(warning.to_owned());
+            }
+        }
+        let dial: Arc<dyn HolderDial> = Arc::new(Uncertain);
+        let (stream, ends) = ends(&dial);
+        let sessions = crate::SessionManager::new(crate::SessionConfig::default());
+        let slot = sessions.reserve().unwrap();
+        let id = slot.id();
+        sessions.attach_kept(slot, stream, tauminus_domain::SessionMeta::local(), None);
+        ends.leave(&*dial, VecDeque::new(), &Stop::Gone).await;
+        timeout(Duration::from_secs(5), async {
+            while sessions.list().first().is_none_or(|one| one.end.is_none()) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let warning = Arc::new(std::sync::Mutex::new(None));
+        let attached = sessions
+            .attach_view(id, Warning(Arc::clone(&warning)))
+            .await
+            .unwrap();
+        assert!(attached.recovery);
+        let words = warning.lock().unwrap();
+        let words = words.as_deref().expect("generated uncertainty warning");
+        assert!(words.contains("may still run"));
+        assert!(!words.contains("(process "));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn closing_during_loss_retires_the_record_transferred_by_the_pump() {
         let record = Arc::new(Orphaned {
             cleared: std::sync::atomic::AtomicBool::new(false),

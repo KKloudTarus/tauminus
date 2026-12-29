@@ -546,19 +546,33 @@ describe("a terminal that shows a session already running", () => {
     },
   );
 
-  it.each([
-    { renderer: "dom", host: false, restored: false },
-    { renderer: "dom", host: false, restored: true },
-    { renderer: "webgl", host: false, restored: false },
-    { renderer: "webgl", host: false, restored: true },
-    { renderer: "dom", host: true, restored: false },
-    { renderer: "dom", host: true, restored: true },
-    { renderer: "webgl", host: true, restored: false },
-    { renderer: "webgl", host: true, restored: true },
-  ].flatMap((one) =>
-    (one.restored ? [RECOVERY_WARNING, "This session was lost. Its program may still run, without a terminal."] : [RECOVERY_WARNING])
-      .map((warning) => ({ ...one, warning })),
-  ))(
+  it.each(
+    (
+      [
+        { renderer: "dom", host: false, restored: false },
+        { renderer: "dom", host: false, restored: true },
+        { renderer: "webgl", host: false, restored: false },
+        { renderer: "webgl", host: false, restored: true },
+        { renderer: "dom", host: true, restored: false },
+        { renderer: "dom", host: true, restored: true },
+        { renderer: "webgl", host: true, restored: false },
+        { renderer: "webgl", host: true, restored: true },
+      ] as const
+    ).flatMap((one) =>
+      (one.restored
+        ? [
+            RECOVERY_WARNING,
+            "This session was lost. Its program may still run, without a terminal.",
+          ]
+        : [RECOVERY_WARNING]
+      ).map((warning) => ({
+        renderer: one.renderer,
+        host: one.host,
+        restored: one.restored,
+        warning,
+      })),
+    ),
+  )(
     "exposes the generated surviving-program warning in the accessible status with $renderer, host $host, restored $restored, $warning",
     async ({ renderer, host, restored, warning }) => {
       const sessions = restored
@@ -579,8 +593,10 @@ describe("a terminal that shows a session already running", () => {
       const status = view.getByRole("status").filter({ hasText: warning });
       sessions.session.shown.mockImplementation(async () => {
         expect(status.element().textContent).toContain(warning);
-        if (!warning.includes("process "))
-          expect(status.element().textContent).not.toContain("process ");
+        // A process is named only when the warning names it.
+        expect(status.element().textContent.includes("process ")).toBe(
+          warning.includes("process "),
+        );
       });
       sessions.events.onExit(null, true, sessions.at, warning);
       await vi.waitFor(() => expect(sessions.session.shown).toHaveBeenCalledTimes(1));

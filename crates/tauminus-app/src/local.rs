@@ -531,26 +531,26 @@ mod tests {
             }
         }
         for pid in [Some(4711), None] {
-        let record: Arc<dyn KeptShells> = Arc::new(DurableLost(
-            std::sync::atomic::AtomicBool::new(true),
-            KeptState::Orphaned { pid },
-        ));
-        let app = shells();
-        assert!(app.restore(&record, None));
-        let words = Arc::new(std::sync::Mutex::new(None));
-        app.sessions
-            .attach_view(SessionId::new(4711), WarningView(Arc::clone(&words)))
-            .await
-            .unwrap();
-        let words = words.lock().unwrap();
-        let words = words.as_deref().expect("generated recovery warning");
-        if pid.is_some() {
-            assert!(words.contains("still runs (process 4711)"));
-        } else {
-            assert!(words.contains("may still run"));
-            assert!(!words.contains("process "));
-        }
-        assert_eq!(record.list().unwrap().len(), 1);
+            let record: Arc<dyn KeptShells> = Arc::new(DurableLost(
+                std::sync::atomic::AtomicBool::new(true),
+                KeptState::Orphaned { pid },
+            ));
+            let app = shells();
+            assert!(app.restore(&record, None));
+            let words = Arc::new(std::sync::Mutex::new(None));
+            app.sessions
+                .attach_view(SessionId::new(4711), WarningView(Arc::clone(&words)))
+                .await
+                .unwrap();
+            let words = words.lock().unwrap();
+            let words = words.as_deref().expect("generated recovery warning");
+            if pid.is_some() {
+                assert!(words.contains("still runs (process 4711)"));
+            } else {
+                assert!(words.contains("still runs"));
+                assert!(!words.contains("(process "));
+            }
+            assert_eq!(record.list().unwrap().len(), 1);
         }
     }
 

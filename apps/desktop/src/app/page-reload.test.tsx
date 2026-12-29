@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { render } from "vitest-browser-react";
+import { TerminalView } from "@/features/terminal/TerminalView.tsx";
 
 import "@/app/styles.css";
 import { Workbench } from "@/app/workbench.ts";
@@ -689,6 +691,54 @@ describe("a page that loads while sessions run", () => {
     await vi.waitFor(() => expect(shown[1]!.status).toMatchObject({ kind: "exited", code: 2 }));
     expect([...backend.sessions.keys()]).toEqual([agent.view.id, failed.view.id]);
     expect(backend.started).toBe(4);
+  });
+
+  it.each(
+    (["dom", "webgl"] as const).flatMap((renderer) =>
+      (["reload", "Restore session"] as const).map((path) => ({ renderer, path })),
+    ),
+  )("exposes a restored local warning after $path in $renderer", async ({ renderer, path }) => {
+    const backend = new Backend();
+    const store = fakeWorkspace();
+    const kept = backend.run({ outlives: true });
+    await load(backend, store, true, { renderer });
+    await settle();
+    const words =
+      path === "reload"
+        ? "This session was lost. Its program still runs (process 4711)."
+        : "This session was lost. Its program may still run; its state could not be checked.";
+    kept.screen = words;
+    kept.warning = words;
+    kept.view.end = { exitCode: null, lost: true };
+    const page = backend.page.bind(backend);
+    backend.page = () => {
+      const made = page();
+      const attach = made.client.attach!.bind(made.client);
+      made.client.attach = (id, events, ...rest) =>
+        attach(
+          id,
+          { ...events, onExit: (code, lost, at) => events.onExit(code, lost, at, words) },
+          ...rest,
+        );
+      return made;
+    };
+    if (path === "Restore session") store.relaunch();
+    const app = await load(backend, store, path === "reload", { renderer });
+    if (path === "Restore session") await app.savedWorkspaces.restoreSession();
+    const controller = terminals(app).find((one) => one.keptSession === kept.view.id)!;
+    expect(controller).toBeDefined();
+    controller.setUnseen(false);
+    const view = await render(
+      <TerminalView controller={controller} className="h-[300px] w-[600px]" />,
+    );
+    await expect.poll(() => controller.rendererKind).toBe(renderer);
+    await vi.waitFor(() => expect(kept.shown).toBe(1));
+    const status = view.getByRole("status").filter({ hasText: words });
+    await expect.element(status).toBeInTheDocument();
+    expect(status.element().textContent.includes("(process ")).toBe(path === "reload");
+    await settle();
+    await expect.element(status).toBeInTheDocument();
+    expect(kept.shown).toBe(1);
   });
 
   it("keeps the unused launch tab's unread holder-loss warning through Restore session", async () => {
