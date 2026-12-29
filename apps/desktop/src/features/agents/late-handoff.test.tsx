@@ -1152,6 +1152,62 @@ describe("an agent picked in the palette from the phone's Agents", () => {
   });
 });
 
+/** On the phone's Agents screen, "work" shown before, and Codex's Actions open. */
+async function codexActionsOverWork() {
+  await onPhone();
+  const made = await paneless();
+  const work = await openedWork(made.app);
+  made.app.tabs.showTab(work.tabId);
+  await waitFor(() => expect(paneView(work.pane)?.contains(document.activeElement)).toBe(true));
+  await phoneView("Agents").click();
+  await waitFor(() => expect(made.app.agentActivity.phoneTerminalVisible).toBe(false));
+  window.tauminusSentToHost = [];
+  const agents = page.getByRole("main", { name: "Agents" });
+  const row = agents.getByRole("button", { name: /^Codex\./u });
+  await agents.getByRole("button", { name: /^Actions for Codex/u }).click();
+  const open = page
+    .getByRole("dialog", { name: /^Actions for Codex/u })
+    .getByRole("button", { name: /^Open/u });
+  return { ...made, work, open, row };
+}
+
+describe("Open in the phone's Actions for Codex, with another agent shown before", () => {
+  it.each(["Open", "control: its row"] as const)(
+    "shows Codex on Terminal with the keyboard, and sends the other agent nothing, by %s",
+    async (by) => {
+      const made = await codexActionsOverWork();
+      if (by === "Open") await made.open.click();
+      else {
+        await userEvent.keyboard("{Escape}");
+        await made.row.click();
+      }
+      await waitFor(() => expect(made.backend.attached).toEqual(["session-1"]));
+      await waitFor(() => expect(made.app.agentActivity.phoneTerminalVisible).toBe(true));
+      const pane = made.app.workspace.activeTab!.focused;
+      expect(pane).not.toBe(made.work.pane);
+      await waitFor(() => expect(paneView(pane)?.contains(document.activeElement)).toBe(true));
+      await settle();
+      await userEvent.keyboard("j");
+      await waitFor(() => expect(made.backend.written).toEqual(["j"]));
+      expect(window.tauminusSentToHost).toEqual([]);
+    },
+  );
+
+  it("keeps Hosts, chosen while Codex is looked for", async () => {
+    const made = await codexActionsOverWork();
+    const release = made.backend.hold();
+    await made.open.click();
+    await waitFor(() => expect(made.backend.lists).toBe(1));
+    await phoneView("Hosts").click();
+    release();
+    await waitFor(() => expect(made.backend.attached).toEqual(["session-1"]));
+    await settle();
+    await settle();
+    expect(made.app.agentActivity.phoneTerminalVisible).toBe(false);
+    expect(made.app.getState().navSheet).toBe(true);
+    expect(paneWithKeyboard()).toBeUndefined();
+  });
+});
 describe("a terminal turned inert behind its repair field while a notice waits", () => {
   // The keyboard falls to the page with nothing done: the person is still at the notice.
   it("gives the agent the keyboard", async () => {
