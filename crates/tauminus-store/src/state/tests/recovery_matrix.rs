@@ -7,6 +7,508 @@
 
 use super::*;
 
+mod checkpoint_policy {
+    use super::*;
+
+    pub(super) fn archived_pair(phase: u8, legacy: bool) -> Dir {
+        let dir = Dir::new("checkpoint-policy");
+        partial_archive_with_distinct_wals(&dir);
+        fs::remove_file(preserved(&dir, "-wal")).unwrap();
+        fs::rename(preserved(&dir, ""), dir.db()).unwrap();
+        let record = files::begin(&dir.0, NOW, vec![]).unwrap();
+        files::finish_renames(&dir.0, record).unwrap();
+        if phase == 3 {
+            drop(SqliteStateStore::open_at(&dir.0, NOW + 1).unwrap());
+        }
+        let path = dir.0.join("state.db.quarantine");
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        value["phase"] = serde_json::json!(phase);
+        if legacy {
+            for group in value["groups"].as_object_mut().unwrap().values_mut() {
+                for member in group
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .filter_map(serde_json::Value::as_object_mut)
+                {
+                    member.remove("checkpoint");
+                }
+            }
+        }
+        fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+        dir
+    }
+
+    #[test]
+    fn changed_same_identity_bytes_are_not_checkpoint_evidence() {
+        for phase in [1, 2, 3] {
+            let dir = archived_pair(phase, false);
+            let archive = preserved(&dir, "");
+            let conn = Connection::open(&archive).unwrap();
+            conn.execute("UPDATE quarantine_theme SET value='foreign'", [])
+                .unwrap();
+            drop(conn);
+            let before = unchanged_files(&dir);
+            let result = SqliteStateStore::open_at(&dir.0, NOW + 10);
+            if phase == 3 {
+                let opened = result.unwrap();
+                assert_ne!(opened.notice.unwrap().warnings, Vec::<String>::new());
+                drop(opened.store);
+            } else {
+                assert!(
+                    result.is_err(),
+                    "phase {phase}: arbitrary changed bytes cannot prove the committed image"
+                );
+            }
+            assert_eq!(unchanged_files(&dir), before);
+        }
+    }
+
+    #[test]
+    fn an_ordinary_read_and_close_still_leaves_a_complete_archive() {
+        for phase in [1, 2, 3] {
+            let dir = archived_pair(phase, false);
+            assert_eq!(number_and_theme(preserved(&dir, "")), (2, "dark".into()));
+            let opened = SqliteStateStore::open_at(&dir.0, NOW + 10).unwrap();
+            futures_block(opened.store.put_setting("theme".into(), "light".into())).unwrap();
+            assert!(!format!("{:?}", opened.notice).contains("Committed changes may be missing"));
+        }
+    }
+
+    #[test]
+    fn an_unverifiable_legacy_checkpoint_warns_without_blocking_an_installed_workspace() {
+        let dir = archived_pair(3, true);
+        assert_eq!(number_and_theme(preserved(&dir, "")), (2, "dark".into()));
+        let journal = dir.0.join("state.db.quarantine");
+        let before = fs::read(&journal).unwrap();
+        for _ in 0..2 {
+            let opened = SqliteStateStore::open_at(&dir.0, NOW + 10).unwrap();
+            futures_block(opened.store.put_setting("theme".into(), "light".into())).unwrap();
+            let notice = opened.notice.unwrap();
+            let shown = format!("{notice:?}");
+            assert!(
+                shown.contains("Committed changes may be missing"),
+                "{shown}"
+            );
+            assert!(
+                shown.contains(&format!("state.db.broken-{STAMP}-wal")),
+                "{shown}"
+            );
+            assert_eq!(fs::read(&journal).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn missing_legacy_wals_warn_only_after_a_workspace_is_installed() {
+        for journal in [Journal::Main, Journal::Current] {
+            for phase in [2, 3] {
+                let dir = archived_pair(3, true);
+                assert_eq!(number_and_theme(preserved(&dir, "")), (2, "dark".into()));
+                let path = dir.0.join("state.db.quarantine");
+                let mut value: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                value["phase"] = serde_json::json!(phase);
+                if matches!(journal, Journal::Main) {
+                    value = serde_json::json!({"phase":phase,"time":value["time"],"paths":value["paths"]});
+                }
+                fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+                let journal_before = fs::read(&path).unwrap();
+                let opened = SqliteStateStore::open_at(&dir.0, NOW + 10).unwrap();
+                futures_block(opened.store.put_setting("theme".into(), "light".into())).unwrap();
+                let notice = opened.notice.unwrap();
+                assert!(
+                    notice
+                        .warnings
+                        .iter()
+                        .any(|warning| warning.contains(&format!("state.db.broken-{STAMP}-wal"))),
+                    "{journal:?}/{phase}: {notice:?}"
+                );
+                if phase == 3 {
+                    assert_eq!(fs::read(&path).unwrap(), journal_before);
+                }
+                futures_block(opened.store.dismiss_notice(notice.generation)).unwrap();
+                drop(opened.store);
+                assert!(
+                    SqliteStateStore::open_at(&dir.0, NOW + 20)
+                        .unwrap()
+                        .notice
+                        .is_none()
+                );
+                assert!(PathBuf::from(preserved(&dir, "")).exists());
+            }
+            for phase in [1, 2, 3] {
+                let dir = archived_pair(2, true);
+                assert_eq!(number_and_theme(preserved(&dir, "")), (2, "dark".into()));
+                let path = dir.0.join("state.db.quarantine");
+                let mut value: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                value["phase"] = serde_json::json!(phase);
+                if matches!(journal, Journal::Main) {
+                    value = serde_json::json!({"phase":phase,"time":value["time"],"paths":value["paths"]});
+                }
+                fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+                let before = unchanged_files(&dir);
+                let refusal = open_err(&dir);
+                assert!(
+                    SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &refusal).is_err(),
+                    "{journal:?}/{phase}"
+                );
+                assert_eq!(unchanged_files(&dir), before);
+            }
+        }
+    }
+}
+
+mod review_6539113777 {
+    use super::*;
+
+    #[test]
+    fn unresolved_archives_do_not_disable_saving_in_an_installed_workspace() {
+        for restored_pair in [false, true] {
+            let dir = checkpoint_policy::archived_pair(3, false);
+            if restored_pair {
+                for suffix in ["", "-wal"] {
+                    let path = PathBuf::from(preserved(&dir, suffix));
+                    let backup = dir.0.join(format!("backup{suffix}"));
+                    fs::copy(&path, &backup).unwrap();
+                    fs::rename(&path, dir.0.join(format!("old-identity{suffix}"))).unwrap();
+                    fs::rename(backup, path).unwrap();
+                }
+            } else {
+                fs::rename(
+                    preserved(&dir, "-wal"),
+                    dir.0.join("wal-kept-outside-the-record"),
+                )
+                .unwrap();
+            }
+            let journal = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+            let archives: Vec<_> = unchanged_files(&dir)
+                .into_iter()
+                .filter(|(name, _)| name.starts_with("state.db.broken-"))
+                .collect();
+            for _ in 0..2 {
+                let opened = SqliteStateStore::open_at(&dir.0, NOW + 10).unwrap();
+                let notice = opened.notice.unwrap();
+                assert!(!notice.warnings.is_empty(), "{restored_pair}: {notice:?}");
+                futures_block(opened.store.put_setting("theme".into(), "light".into())).unwrap();
+                drop(opened.store);
+                assert_eq!(
+                    fs::read(dir.0.join("state.db.quarantine")).unwrap(),
+                    journal
+                );
+                let after: Vec<_> = unchanged_files(&dir)
+                    .into_iter()
+                    .filter(|(name, _)| name.starts_with("state.db.broken-"))
+                    .collect();
+                assert_eq!(after, archives);
+            }
+            let opened = SqliteStateStore::open_at(&dir.0, NOW + 20).unwrap();
+            futures_block(
+                opened
+                    .store
+                    .dismiss_notice(opened.notice.unwrap().generation),
+            )
+            .unwrap();
+            assert!(
+                futures_block(opened.store.pending_notice())
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn a_moved_shared_memory_index_is_rebuildable_without_losing_committed_data() {
+        let dir = checkpoint_policy::archived_pair(3, false);
+        fs::rename(
+            preserved(&dir, "-shm"),
+            dir.0.join("index-kept-outside-the-record"),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let opened = SqliteStateStore::open_at(&dir.0, NOW + 10).unwrap();
+            let notice = opened.notice.unwrap();
+            assert!(notice.warnings.is_empty(), "{notice:?}");
+            assert_eq!(read_kept_pairs(&dir, &notice.files), [(2, "dark".into())]);
+            futures_block(opened.store.put_setting("theme".into(), "light".into())).unwrap();
+        }
+    }
+
+    #[test]
+    fn rotation_keeps_the_newest_group_ahead_of_older_journal_only_entries() {
+        for earlier in [61, 62, 64] {
+            let dir = Dir::new("mixed-notice-rotation");
+            fs::create_dir_all(&dir.0).unwrap();
+            let mut paths = Vec::new();
+            for index in 0..earlier {
+                let name = format!("state.db.quarantine.broken-20261101T{index:06}Z");
+                fs::write(dir.0.join(&name), b"an older journal").unwrap();
+                paths.push(dir.0.join(name).display().to_string());
+            }
+            write_record(&dir, 3, &paths);
+            fs::write(dir.db(), garbage()).unwrap();
+            fs::write(dir.0.join("state.db-wal"), b"kept WAL").unwrap();
+            fs::write(dir.0.join("state.db-shm"), b"kept SHM").unwrap();
+            for _ in 0..2 {
+                let opened = SqliteStateStore::open_at(&dir.0, NOW).unwrap();
+                let notice = opened.notice.unwrap();
+                for suffix in ["", "-wal", "-shm"] {
+                    assert!(
+                        notice
+                            .files
+                            .contains(&format!("state.db.broken-{STAMP}{suffix}")),
+                        "{earlier}: {notice:?}"
+                    );
+                }
+                assert!(notice.files.len() <= 64);
+            }
+        }
+    }
+
+    #[test]
+    fn a_legacy_two_wal_choice_expires_when_an_archived_candidate_is_replaced() {
+        let dir = Dir::new("legacy-stale-archived-choice");
+        partial_archive_with_distinct_wals(&dir);
+        write_record(&dir, 1, &[]);
+        let refusal = open_err(&dir);
+        let choice = SqliteStateStore::recovery_choice(&dir.0, &refusal).unwrap();
+        fs::rename(
+            preserved(&dir, ""),
+            dir.0.join("original-database-outside-the-record"),
+        )
+        .unwrap();
+        fs::rename(
+            preserved(&dir, "-wal"),
+            dir.0.join("competitor-outside-the-record"),
+        )
+        .unwrap();
+        let replacement = Dir::new("legacy-stale-choice-replacement");
+        partial_archive_with_distinct_wals(&replacement);
+        let database = preserved(&replacement, "");
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .execute("UPDATE quarantine_theme SET value='foreign'", [])
+            .unwrap();
+        drop(connection);
+        fs::copy(database, preserved(&dir, "")).unwrap();
+        let before = unchanged_files(&dir);
+        assert!(SqliteStateStore::start_empty_for_choice(&dir.0, NOW + 10, &choice).is_err());
+        assert_eq!(unchanged_files(&dir), before);
+    }
+
+    #[test]
+    fn failed_journal_publication_reuses_only_a_verified_link_of_the_same_record() {
+        let dir = Dir::new("malformed-journal-retry-link");
+        fs::create_dir_all(&dir.0).unwrap();
+        fs::write(dir.db(), garbage()).unwrap();
+        fs::write(dir.0.join("state.db.quarantine"), b"malformed journal").unwrap();
+        fs::create_dir(dir.0.join("state.db.quarantine.tmp")).unwrap();
+        for index in 0..3 {
+            let refusal = open_err(&dir);
+            assert!(SqliteStateStore::start_empty_after(&dir.0, NOW + index, &refusal).is_err());
+            assert_eq!(
+                dir.names()
+                    .iter()
+                    .filter(|name| name.starts_with("state.db.quarantine.broken-"))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn partial_salvage_explains_missing_commits_before_consent_and_names_separate_wals_afterward() {
+        let dir = informed_partial_choice::pending_without_original_wal(Some(false));
+        let refusal = open_err(&dir);
+        let shown = refusal.to_string();
+        assert!(
+            shown
+                .to_ascii_lowercase()
+                .contains("committed changes may be missing"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains(&format!("state.db.broken-{STAMP}")),
+            "{shown}"
+        );
+        let choice = SqliteStateStore::recovery_choice(&dir.0, &refusal).unwrap();
+        let opened = SqliteStateStore::start_empty_for_choice(&dir.0, NOW + 10, &choice).unwrap();
+        let notice = opened.notice.unwrap();
+        let warnings = notice.warnings.join(" ");
+        for wal in notice.files.iter().filter(|name| name.ends_with("-wal")) {
+            assert!(
+                warnings.contains(wal) && warnings.contains("separate"),
+                "{notice:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_unresolved_warning_cannot_be_dismissed_with_an_older_success_notice() {
+        let dir = checkpoint_policy::archived_pair(3, false);
+        let opened = SqliteStateStore::open_at(&dir.0, NOW + 10).unwrap();
+        let old = opened.notice.unwrap();
+        assert_eq!(old.warnings, Vec::<String>::new());
+        fs::rename(
+            preserved(&dir, "-wal"),
+            dir.0.join("wal-moved-after-the-notice"),
+        )
+        .unwrap();
+        let current = futures_block(opened.store.pending_notice())
+            .unwrap()
+            .unwrap();
+        assert_ne!(current.warnings, Vec::<String>::new());
+        assert_ne!(current.generation, old.generation);
+        assert!(futures_block(opened.store.dismiss_notice(old.generation)).is_err());
+        assert!(dir.0.join("state.db.quarantine").exists());
+        futures_block(opened.store.dismiss_notice(current.generation)).unwrap();
+    }
+
+    #[test]
+    fn a_checkpoint_completed_before_archival_needs_no_database_byte_change_on_close() {
+        for phase in [1, 2, 3] {
+            let dir = Dir::new("unchanged-checkpoint-image");
+            partial_archive_with_distinct_wals(&dir);
+            fs::remove_file(preserved(&dir, "-wal")).unwrap();
+            fs::rename(preserved(&dir, ""), dir.db()).unwrap();
+            let source = Connection::open(dir.db()).unwrap();
+            source
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+                .unwrap();
+            let images: Vec<_> = ["", "-wal", "-shm"]
+                .into_iter()
+                .map(|suffix| {
+                    (
+                        suffix,
+                        fs::read(dir.0.join(format!("state.db{suffix}"))).unwrap(),
+                    )
+                })
+                .collect();
+            drop(source);
+            for (suffix, bytes) in images {
+                fs::write(dir.0.join(format!("state.db{suffix}")), bytes).unwrap();
+            }
+            let record = files::begin(&dir.0, NOW, vec![]).unwrap();
+            files::finish_renames(&dir.0, record).unwrap();
+            if phase == 3 {
+                drop(SqliteStateStore::open_at(&dir.0, NOW + 1).unwrap());
+            }
+            let path = dir.0.join("state.db.quarantine");
+            let mut record: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            record["phase"] = serde_json::json!(phase);
+            fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+            let before = fs::read(preserved(&dir, "")).unwrap();
+            assert_eq!(number_and_theme(preserved(&dir, "")), (2, "dark".into()));
+            assert_eq!(fs::read(preserved(&dir, "")).unwrap(), before);
+            let opened = SqliteStateStore::open_at(&dir.0, NOW + 20).unwrap();
+            assert_eq!(opened.notice.unwrap().warnings, Vec::<String>::new());
+            futures_block(opened.store.put_setting("theme".into(), "light".into())).unwrap();
+        }
+    }
+}
+
+mod informed_partial_choice {
+    use super::*;
+
+    pub(super) fn pending_without_original_wal(replacement: Option<bool>) -> Dir {
+        let dir = Dir::new("observed-partial-choice");
+        let (_, foreign) = partial_archive_with_distinct_wals(&dir);
+        fs::remove_file(preserved(&dir, "-wal")).unwrap();
+        fs::rename(preserved(&dir, ""), dir.db()).unwrap();
+        let record = files::begin(&dir.0, NOW, vec![]).unwrap();
+        files::MOVE_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|from, to| {
+                if from.file_name().unwrap() == "state.db-wal" {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+                fs::rename(from, to)
+            }));
+        });
+        let result = files::finish_renames(&dir.0, record);
+        files::MOVE_HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert!(matches!(result, Err(StateError::Unavailable(_))));
+        fs::rename(
+            dir.0.join("state.db-wal"),
+            dir.0.join("wal-outside-recorded-locations"),
+        )
+        .unwrap();
+        if let Some(archived) = replacement {
+            fs::write(
+                if archived {
+                    PathBuf::from(preserved(&dir, "-wal"))
+                } else {
+                    dir.0.join("state.db-wal")
+                },
+                foreign,
+            )
+            .unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn a_fresh_choice_warns_about_the_partial_database_after_every_wal_location_is_lost() {
+        for replacement in [None, Some(false), Some(true)] {
+            let dir = pending_without_original_wal(replacement);
+            let refusal = open_err(&dir);
+            let choice = SqliteStateStore::recovery_choice(&dir.0, &refusal).unwrap();
+            let opened =
+                SqliteStateStore::start_empty_for_choice(&dir.0, NOW + 10, &choice).unwrap();
+            let notice = opened.notice.unwrap();
+            assert!(
+                notice
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("Committed changes may be missing")),
+                "{replacement:?}: {notice:?}"
+            );
+            assert_eq!(read_kept_pairs(&dir, &notice.files), [(1, "dark".into())]);
+            drop(opened.store);
+            let reopened = SqliteStateStore::open_at(&dir.0, NOW + 20).unwrap();
+            assert_eq!(reopened.notice.unwrap().warnings, notice.warnings);
+            futures_block(reopened.store.put_setting("theme".into(), "light".into())).unwrap();
+        }
+    }
+
+    #[test]
+    fn removing_an_archived_candidate_after_observation_requires_a_new_choice() {
+        let dir = pending_without_original_wal(Some(false));
+        let refusal = open_err(&dir);
+        let choice = SqliteStateStore::recovery_choice(&dir.0, &refusal).unwrap();
+        fs::remove_file(preserved(&dir, "")).unwrap();
+        let before = unchanged_files(&dir);
+        assert!(SqliteStateStore::start_empty_for_choice(&dir.0, NOW + 10, &choice).is_err());
+        assert_eq!(unchanged_files(&dir), before);
+    }
+
+    #[test]
+    fn rotating_complete_groups_does_not_dismiss_a_partial_archive_warning() {
+        for replacement in [None, Some(false)] {
+            let dir = pending_without_original_wal(replacement);
+            let refusal = open_err(&dir);
+            let choice = SqliteStateStore::recovery_choice(&dir.0, &refusal).unwrap();
+            let opened =
+                SqliteStateStore::start_empty_for_choice(&dir.0, NOW + 10, &choice).unwrap();
+            let warnings = opened.notice.unwrap().warnings;
+            assert_ne!(warnings, Vec::<String>::new());
+            drop(opened.store);
+            for index in 0..65 {
+                fs::write(dir.db(), garbage()).unwrap();
+                let opened = SqliteStateStore::open_at(&dir.0, NOW + 20 + index).unwrap();
+                let notice = opened.notice.unwrap();
+                assert_eq!(
+                    notice.warnings, warnings,
+                    "recovery {index} dismissed the warning without permission"
+                );
+                assert!(notice.files.len() <= 64);
+                drop(opened.store);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Journal {
     Main,
@@ -391,18 +893,23 @@ fn later_recovery_keeps_the_verification_of_earlier_groups_in_both_completed_pha
         drop(recovered);
         fs::write(preserved(&dir, "-wal"), &foreign).unwrap();
         let before = unchanged_files(&dir);
-        let result = SqliteStateStore::open_at(&dir.0, NOW + 20);
+        let opened = SqliteStateStore::open_at(&dir.0, NOW + 20).unwrap();
+        let warning = opened.notice.unwrap().warnings.join(" ");
         assert!(
-            result.is_err(),
-            "phase {phase}: a later recovery forgot the original group's digest"
+            warning.contains(&format!("state.db.broken-{STAMP}-wal")),
+            "phase {phase}: {warning}"
         );
+        drop(opened.store);
         assert_eq!(unchanged_files(&dir), before);
     }
 }
 
 #[test]
 fn a_missing_copied_wal_is_rebuilt_from_its_verified_origin_in_both_completed_phases() {
-    for phase in [2, 3] {
+    for (phase, rewritten) in [2, 3]
+        .into_iter()
+        .flat_map(|phase| [false, true].map(|rewritten| (phase, rewritten)))
+    {
         let dir = Dir::new("matrix-missing-copy-wal");
         partial_archive_with_distinct_wals(&dir);
         fs::remove_file(preserved(&dir, "-wal")).unwrap();
@@ -427,6 +934,17 @@ fn a_missing_copied_wal_is_rebuilt_from_its_verified_origin_in_both_completed_ph
             .unwrap();
         let moved = dir.0.join("copy-wal-kept-elsewhere");
         fs::rename(dir.0.join(format!("{copy}-wal")), &moved).unwrap();
+        if rewritten {
+            let replacement = Dir::new("rewritten-recovery-copy");
+            fs::create_dir_all(&replacement.0).unwrap();
+            fs::copy(dir.0.join(copy), replacement.db()).unwrap();
+            let connection = Connection::open(replacement.db()).unwrap();
+            connection
+                .execute("UPDATE quarantine_theme SET value='foreign'", [])
+                .unwrap();
+            drop(connection);
+            fs::write(dir.0.join(copy), fs::read(replacement.db()).unwrap()).unwrap();
+        }
         let moved_bytes = fs::read(&moved).unwrap();
         let record = dir.0.join("state.db.quarantine");
         let mut value: serde_json::Value =
@@ -438,7 +956,7 @@ fn a_missing_copied_wal_is_rebuilt_from_its_verified_origin_in_both_completed_ph
         assert_eq!(
             values,
             [(2, "dark".into())],
-            "phase {phase}: the unchanged DB alone is not a checkpoint"
+            "phase {phase}, rewritten={rewritten}: only the verified committed image is complete"
         );
         assert_eq!(fs::read(preserved(&dir, "-shm")).unwrap(), foreign);
         assert_eq!(fs::read(moved).unwrap(), moved_bytes);
@@ -565,10 +1083,16 @@ fn a_changed_standalone_database_cannot_claim_to_be_a_checkpoint() {
             });
             let before = unchanged_files(&dir);
             let result = SqliteStateStore::open_at(&dir.0, NOW + 10);
-            assert!(
-                result.is_err(),
-                "{case:?}: this group never contained a WAL, so a changed digest cannot be a checkpoint"
-            );
+            if phase == 3 {
+                let opened = result.unwrap();
+                assert_ne!(opened.notice.unwrap().warnings, Vec::<String>::new());
+                drop(opened.store);
+            } else {
+                assert!(
+                    result.is_err(),
+                    "{case:?}: this group never contained a WAL, so a changed digest cannot be a checkpoint"
+                );
+            }
             assert_eq!(unchanged_files(&dir), before);
         }
     }

@@ -639,47 +639,71 @@ try {
   const partialForeignWal = fs.readFileSync(`${partialForeignPath}-wal`);
   partialForeign.close();
   partialSource.close();
-  const partialOldDb = path.join(partial.config, "state.db.broken-20261201T000000Z");
-  const partialOldWal = `${partialOldDb}-wal`;
-  fs.writeFileSync(partialDb, partialBase);
-  fs.writeFileSync(`${partialDb}-wal`, partialWal);
-  fs.writeFileSync(`${partialDb}-shm`, partialShm);
-  fs.renameSync(partialDb, partialOldDb);
-  fs.writeFileSync(partialOldWal, partialForeignWal);
-  fs.writeFileSync(path.join(partial.config, "state.db.quarantine"), pendingRecord);
-  app = await start(partial);
-  await app.page.getByRole("button", { name: "Start empty", exact: true }).click();
-  await focused(app.page.getByRole("button", { name: "Quit Tauminus", exact: true }));
-  await closeNative(app);
-  app = undefined;
-  app = await start(partial);
-  const partialList = app.page.getByRole("list", { name: "Files kept" });
-  await partialList.waitFor();
-  const partialNames = (await partialList.getByRole("listitem").allTextContents()).map((name) =>
-    name.trim(),
-  );
-  const partialReadings = [];
-  for (const name of partialNames) {
-    if (!/^state\.db\.broken-\d{8}T\d{6}Z$/.test(name)) continue;
-    const advertisedDb = new DatabaseSync(path.join(partial.config, name));
-    const number = advertisedDb.prepare("SELECT value FROM quarantine_number").get().value;
-    const theme = advertisedDb.prepare("SELECT value FROM quarantine_theme").get().value;
-    advertisedDb.close();
-    partialReadings.push({ name, number, theme });
+  for (const competitorFirst of [false, true]) {
+    const profile = competitorFirst
+      ? createProfile("independent-partial-set-reversed-current")
+      : partial;
+    const active = path.join(profile.config, "state.db");
+    const partialOldDb = path.join(profile.config, "state.db.broken-20261201T000000Z");
+    const partialOldWal = `${partialOldDb}-wal`;
+    if (competitorFirst) fs.writeFileSync(partialOldWal, partialForeignWal);
+    fs.writeFileSync(active, partialBase);
+    fs.renameSync(active, partialOldDb);
+    fs.writeFileSync(`${active}-wal`, partialWal);
+    fs.writeFileSync(`${active}-shm`, partialShm);
+    if (!competitorFirst) fs.writeFileSync(partialOldWal, partialForeignWal);
+    fs.writeFileSync(path.join(profile.config, "state.db.quarantine"), pendingRecord);
+    const stateFiles = () =>
+      fs
+        .readdirSync(profile.config)
+        .filter((name) => name.startsWith("state.db") && name !== "state.db.lock")
+        .toSorted()
+        .map((name) => [
+          name,
+          fs.statSync(path.join(profile.config, name)).isFile()
+            ? hash(path.join(profile.config, name))
+            : "<directory>",
+        ]);
+    const before = stateFiles();
+    app = await start(profile);
+    await app.page.getByRole("button", { name: "Start empty", exact: true }).click();
+    const refusal = app.page.getByRole("dialog").getByRole("alert");
+    await refusal.waitFor();
+    const reason = await refusal.textContent();
+    for (const candidate of [
+      path.basename(partialOldDb),
+      path.basename(partialOldWal),
+      "state.db-wal",
+    ]) {
+      assert.ok(reason.includes(candidate), reason);
+    }
+    assert.equal(
+      await app.page.getByRole("button", { name: "Quit Tauminus", exact: true }).count(),
+      0,
+    );
+    assert.deepEqual(stateFiles(), before);
+    await closeNative(app);
+    app = undefined;
+    assert.deepEqual(stateFiles(), before);
+
+    const keptCompetitor = path.join(profile.root, "unrelated-wal-kept-aside");
+    fs.renameSync(partialOldWal, keptCompetitor);
+    app = await start(profile);
+    const list = app.page.getByRole("list", { name: "Files kept" });
+    await list.waitFor();
+    const names = (await list.getByRole("listitem").allTextContents()).map((name) => name.trim());
+    assert.ok(names.includes(path.basename(partialOldDb)), JSON.stringify(names));
+    assert.ok(names.includes(path.basename(partialOldWal)), JSON.stringify(names));
+    const recovered = new DatabaseSync(partialOldDb);
+    assert.equal(recovered.prepare("SELECT value FROM quarantine_number").get().value, 2);
+    assert.equal(recovered.prepare("SELECT value FROM quarantine_theme").get().value, "dark");
+    recovered.close();
+    assert.ok(fs.readFileSync(keptCompetitor).equals(partialForeignWal));
+    await closeNative(app);
+    app = undefined;
   }
-  assert.ok(partialReadings.length > 0);
-  assert.ok(
-    partialReadings.every((row) => row.number === 2 && row.theme === "dark"),
-    JSON.stringify(partialReadings),
-  );
-  assert.equal(partialNames.includes(path.basename(partialOldDb)), false);
-  assert.equal(partialNames.includes(path.basename(partialOldWal)), false);
-  assert.ok(fs.readFileSync(partialOldDb).equals(partialBase));
-  assert.ok(fs.readFileSync(partialOldWal).equals(partialForeignWal));
-  await closeNative(app);
-  app = undefined;
   note(
-    "every advertised partial-set database reads (2, dark) in order; the old database and unrelated WAL remain byte-identical",
+    "both legacy two-WAL orders refuse without changes; moving only the competitor aside resumes (2, dark) under the original archive name",
   );
 
   const recordedPartial = createProfile("recorded-db-only-foreign-wal-current", false, false);

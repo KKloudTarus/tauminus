@@ -230,6 +230,8 @@ pub struct QuarantineNotice {
     pub generation: String,
     pub folder: String,
     pub files: Vec<String>,
+    /// Preserved groups whose committed contents could not be established.
+    pub warnings: Vec<String>,
 }
 
 /// The device state store. See the module docs for ordering and cost.

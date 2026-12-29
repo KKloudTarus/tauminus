@@ -33,7 +33,9 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
   const [loadFailed, setLoadFailed] = useState(false);
   const primary = useRef<HTMLButtonElement>(null);
   const alertRef = useRef<HTMLParagraphElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   const screen = loadFailed ? "loadFailed" : notice?.kind;
+  const generation = notice?.kind === "setAside" ? notice.generation : undefined;
 
   // The dialog remains mounted when an action replaces its contents. Keep
   // keyboard focus on the new action instead of the button that was removed.
@@ -44,6 +46,10 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
   useLayoutEffect(() => {
     if (error !== undefined) alertRef.current?.scrollIntoView({ block: "nearest" });
   }, [error]);
+
+  useLayoutEffect(() => {
+    if (generation !== undefined) contentRef.current?.scrollIntoView({ block: "start" });
+  }, [generation]);
 
   useEffect(() => {
     let current = true;
@@ -161,7 +167,7 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
         </>
       }
     >
-      <div className="space-y-3 text-[13px]">
+      <div ref={contentRef} className="space-y-3 text-[13px]">
         {notice && <NoticeBody notice={notice} />}
         {error !== undefined && (
           <p ref={alertRef} role="alert" className="break-words text-danger">
@@ -190,6 +196,11 @@ function NoticeBody({ notice }: { notice: StateNoticeView }) {
           started with an empty one. Nothing was deleted: the old file is in this folder.
         </p>
         <Folder path={notice.folder} />
+        {notice.warnings.map((warning) => (
+          <p key={warning} role="note" className="select-text break-words">
+            {warning}
+          </p>
+        ))}
         {notice.files.length > 0 && (
           <ul aria-label="Files kept" className="space-y-1">
             {notice.files.map((file) => (

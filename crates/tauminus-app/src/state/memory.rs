@@ -816,6 +816,7 @@ mod tests {
             generation: "memory-notice-1".into(),
             folder: "/data".into(),
             files: vec!["state.db.broken-20261201T000000Z".into()],
+            warnings: vec![],
         };
         let store = MemoryStateStore::with_notice(notice.clone());
         assert_eq!(store.pending_notice().await.unwrap(), Some(notice.clone()));

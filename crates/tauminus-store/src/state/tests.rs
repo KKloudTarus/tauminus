@@ -2768,18 +2768,32 @@ fn review_an_oversize_legacy_archive_is_not_copied_to_resolve_a_sidecar_collisio
     fs::write(preserved(&dir, "-wal"), &foreign_wal).unwrap();
     let journal = fs::read(dir.0.join("state.db.quarantine")).unwrap();
     let database = fs::read(dir.db()).unwrap();
-    let refusal = open_err(&dir);
-    assert!(
-        matches!(refusal, StateError::TooLarge { bytes, .. } if bytes == oversized),
-        "{refusal:?}"
-    );
+    let archive_names: Vec<_> = dir
+        .names()
+        .into_iter()
+        .filter(|name| name.starts_with("state.db.broken-"))
+        .collect();
+    let opened = SqliteStateStore::open_at(&dir.0, NOW).unwrap();
+    assert_ne!(opened.notice.unwrap().warnings, Vec::<String>::new());
     assert_eq!(fs::metadata(preserved(&dir, "")).unwrap().len(), oversized);
     assert_eq!(fs::read(preserved(&dir, "-wal")).unwrap(), foreign_wal);
     assert_eq!(fs::read(dir.db()).unwrap(), database);
+    let kept: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.0.join("state.db.quarantine")).unwrap()).unwrap();
+    let before: serde_json::Value = serde_json::from_slice(&journal).unwrap();
+    assert_eq!(kept["paths"], before["paths"]);
+    assert_eq!(kept["time"], before["time"]);
+    assert_eq!(kept["phase"], 3);
+    let after: Vec<_> = dir
+        .names()
+        .into_iter()
+        .filter(|name| name.starts_with("state.db.broken-"))
+        .collect();
     assert_eq!(
-        fs::read(dir.0.join("state.db.quarantine")).unwrap(),
-        journal
+        after, archive_names,
+        "an oversize archive must never be copied"
     );
+    futures_block(opened.store.put_setting("theme".into(), "light".into())).unwrap();
 }
 
 #[test]
@@ -3032,6 +3046,7 @@ fn a_failed_retarget_flush_keeps_the_original_set_and_a_resumable_journal() {
 #[test]
 fn the_notice_lists_only_names_that_exist_in_the_folder() {
     let dir = Dir::new("notice-filter");
+    seeded(&dir);
     fs::create_dir_all(&dir.0).unwrap();
     fs::write(dir.0.join(format!("state.db.broken-{STAMP}")), garbage()).unwrap();
     write_record(
@@ -3046,10 +3061,9 @@ fn the_notice_lists_only_names_that_exist_in_the_folder() {
     );
     drop(open(&dir));
     let opened = open(&dir);
-    assert_eq!(
-        opened.notice.unwrap().files,
-        [format!("state.db.broken-{STAMP}")]
-    );
+    let notice = opened.notice.unwrap();
+    assert_eq!(notice.files, [format!("state.db.broken-{STAMP}")]);
+    assert_ne!(notice.warnings, Vec::<String>::new());
 }
 
 #[test]

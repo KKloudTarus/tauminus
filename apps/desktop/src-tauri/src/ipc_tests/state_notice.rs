@@ -28,6 +28,48 @@ fn notice(app: &App<MockRuntime>) -> Value {
 }
 
 #[test]
+fn a_legacy_archive_warning_reaches_the_window_and_stays_until_dismissal() {
+    let database = "state.db.broken-20261201T000000Z";
+    let wal = format!("{database}-wal");
+    let (app, scratch) = app_with_config("state-notice-legacy-warning", |config| {
+        drop(SqliteStateStore::open_at(config, 1).unwrap());
+        seed(
+            config,
+            database,
+            "a surviving archive with no verifiable WAL",
+        );
+        let record = json!({
+            "phase": 3,
+            "time": "20261201T000000Z",
+            "paths": [config.join(database).display().to_string(), config.join(&wal).display().to_string()],
+        });
+        seed(config, "state.db.quarantine", &record.to_string());
+    });
+    let shown = notice(&app);
+    assert_eq!(shown["kind"], "setAside", "{shown}");
+    let warnings = shown["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{shown}");
+    let warning = warnings[0].as_str().unwrap();
+    assert!(
+        warning.contains("Committed changes may be missing"),
+        "{warning}"
+    );
+    assert!(
+        warning.contains(database) && warning.contains(&wal),
+        "{warning}"
+    );
+    assert_eq!(notice(&app), shown);
+    call(
+        &app,
+        "state_notice_dismiss",
+        json!({"generation": shown["generation"]}),
+    )
+    .unwrap();
+    assert_eq!(notice(&app), Value::Null);
+    assert!(config_of(&scratch).join(database).exists());
+}
+
+#[test]
 fn an_old_start_empty_choice_cannot_archive_a_different_source_with_the_same_error() {
     let (app, scratch) = app_with_config("state-notice-same-error-new-source", |config| {
         seed(config, "state.db", &"x".repeat(4096));

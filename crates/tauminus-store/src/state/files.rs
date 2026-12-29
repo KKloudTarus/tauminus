@@ -383,6 +383,13 @@ pub(super) struct ArchiveMember {
     identity: String,
     proof: String,
     origin: Option<ArchiveOrigin>,
+    /// The standalone image of the verified DB/WAL pair. None is legacy;
+    /// an empty value records that a new pair could not be checkpointed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint: Option<String>,
+    /// A fresh informed choice preserved only part of this database group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    incomplete: Option<String>,
 }
 
 type ArchiveGroup = [Option<ArchiveMember>; 3];
@@ -511,27 +518,50 @@ impl Record {
     }
 
     /// The notice the record stands for: the folder and the preserved names.
-    pub(super) fn notice(
-        &self,
-        dir: &Path,
-        generation: String,
-    ) -> Result<QuarantineNotice, StateError> {
-        validate_notice_archives(dir, self)?;
+    pub(super) fn notice(&self, dir: &Path, generation: &str) -> QuarantineNotice {
+        // The store has independently opened a healthy installed workspace.
+        // Unresolved archives remain strict recovery inputs, but cannot turn
+        // that workspace into a read-only session or hide its warning.
+        let warnings = VerifiedGroups::notice_warnings(dir, self);
         // The record is read back from disk, so only names that exist in the
         // folder are shown; a name with a path in it reduces to its last part.
-        let files = self
+        let files: Vec<String> = self
             .paths
             .iter()
             .filter_map(|p| Path::new(p).file_name())
             .filter(|n| dir.join(n).exists())
             .map(|n| n.to_string_lossy().into_owned())
             .collect();
-        Ok(QuarantineNotice {
+        let generation = notice_generation(generation, &files, &warnings);
+        QuarantineNotice {
             generation,
             folder: dir.display().to_string(),
             files,
-        })
+            warnings,
+        }
     }
+}
+
+/// The visible projection participates in consent even when the preserved
+/// journal must stay byte-identical. Active workspace writes do not change
+/// the decision about this recovery notice.
+fn notice_generation(record: &str, files: &[String], warnings: &[String]) -> String {
+    use sha2::{Digest as _, Sha256};
+    use std::fmt::Write as _;
+    let mut digest = Sha256::new();
+    digest.update(record.as_bytes());
+    for parts in [files, warnings] {
+        digest.update(parts.len().to_le_bytes());
+        for part in parts {
+            digest.update(part.len().to_le_bytes());
+            digest.update(part.as_bytes());
+        }
+    }
+    let mut result = String::with_capacity(64);
+    for byte in digest.finalize() {
+        let _ = write!(result, "{byte:02x}");
+    }
+    result
 }
 
 /// The record, if one exists.
@@ -543,10 +573,9 @@ pub(super) fn read_record(dir: &Path) -> Result<Option<Record>, StateError> {
 }
 
 pub(super) fn pending_notice(dir: &Path) -> Result<Option<QuarantineNotice>, StateError> {
-    read_record_generation(dir)?
+    Ok(read_record_generation(dir)?
         .filter(|(record, _)| record.phase == Phase::NoticePending)
-        .map(|(record, generation)| record.notice(dir, generation))
-        .transpose()
+        .map(|(record, generation)| record.notice(dir, &generation)))
 }
 
 /// A completed move no longer authorizes touching the active workspace.
@@ -563,16 +592,21 @@ pub(super) fn prepare_notice_archives(
     let mut plan = ArchivePlan {
         paths: record.paths.clone(),
         reserved: groups.keys().cloned().collect(),
-        groups: groups.clone(),
+        groups: previous.groups.clone(),
         ..ArchivePlan::default()
     };
     for (stamp, members) in &groups {
+        if !verified.can_rebuild(stamp) {
+            continue;
+        }
         if !is_complete(dir, stamp, members) {
             rebuild_archive_group(dir, &previous, &verified, stamp, now_secs, &mut plan)?;
             plan.groups.remove(stamp);
         }
     }
-    if record.groups != plan.groups || record.paths != plan.paths {
+    if record != previous || record.groups != plan.groups || record.paths != plan.paths {
+        record.planned.clone_from(&previous.planned);
+        record.wal_digest.clone_from(&previous.wal_digest);
         record.groups = plan.groups;
         record.paths = plan.paths;
         groups::trim_record(&mut record)?;
@@ -672,7 +706,25 @@ fn read_record_generation(dir: &Path) -> Result<Option<(Record, String)>, StateE
 /// # Errors
 /// No free name, the link or copy failed, or the folder could not be flushed.
 pub(super) fn archive_record(dir: &Path, now_secs: u64) -> Result<String, StateError> {
+    archive_record_owned(dir, now_secs).map(|(path, _)| path)
+}
+
+fn archive_record_owned(dir: &Path, now_secs: u64) -> Result<(String, bool), StateError> {
     let from = dir.join(RECORD);
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .and_then(|name| name.strip_prefix("state.db.quarantine.broken-"))
+                .is_some_and(valid_stamp)
+                && same_file(&from, &entry.path())
+            {
+                sync_dir(dir)?;
+                return Ok((entry.path().display().to_string(), false));
+            }
+        }
+    }
     let to = (0..1_000)
         .map(|i| {
             dir.join(format!(
@@ -704,7 +756,7 @@ pub(super) fn archive_record(dir: &Path, now_secs: u64) -> Result<String, StateE
         target.sync_all().map_err(fail)?;
     }
     sync_dir(dir)?;
-    Ok(to.display().to_string())
+    Ok((to.display().to_string(), true))
 }
 
 /// Removes the temporary database of a creation that did not finish. It is
@@ -746,9 +798,8 @@ pub(super) fn begin(dir: &Path, now_secs: u64, earlier: Vec<String>) -> Result<R
     };
     let mut groups = previous
         .as_ref()
-        .map(|record| VerifiedGroups::read(dir, record))
+        .map(|record| VerifiedGroups::read(dir, record)?.complete_groups(dir, record))
         .transpose()?
-        .map(|verified| verified.groups().clone())
         .unwrap_or_default();
     let stamp = free_stamp_avoiding(dir, now_secs, &groups.keys().cloned().collect())?;
     groups.insert(stamp.clone(), observe_active_group(dir)?);
@@ -763,7 +814,7 @@ pub(super) fn begin(dir: &Path, now_secs: u64, earlier: Vec<String>) -> Result<R
         destinations: std::collections::BTreeMap::default(),
     };
     groups::trim_record(&mut record)?;
-    write_record(dir, &record)?;
+    write_record(dir, &mut record)?;
     Ok(record)
 }
 
@@ -844,14 +895,16 @@ pub(super) fn retarget(
     plan.groups
         .entry(stamp.clone())
         .or_insert([None, None, None]);
-    let archived_record = archive_record(dir, now_secs)?;
-    plan.copies
-        .remember(Path::new(&archived_record))
-        .map_err(|error| {
-            StateError::Unavailable(format!(
-                "the archived journal could not be tracked: {error}"
-            ))
-        })?;
+    let (archived_record, created) = archive_record_owned(dir, now_secs)?;
+    if created {
+        plan.copies
+            .remember(Path::new(&archived_record))
+            .map_err(|error| {
+                StateError::Unavailable(format!(
+                    "the archived journal could not be tracked: {error}"
+                ))
+            })?;
+    }
     plan.paths.push(archived_record);
     let mut record = Record {
         phase: Phase::Renaming,
@@ -915,7 +968,15 @@ fn rebuild_archive_group(
     let mut members = [None, None, None];
     for (suffix, source) in sources {
         let index = suffix_index(suffix);
-        let before = observe_archive_member(&source, index)?;
+        let mut before = observe_archive_member(&source, index)?;
+        if let Some(expected) = previous
+            .groups
+            .get(group)
+            .and_then(|members| members[index].as_ref())
+        {
+            before.checkpoint.clone_from(&expected.checkpoint);
+            before.incomplete.clone_from(&expected.incomplete);
+        }
         if source == dir.join(format!("{DB}{suffix}")) {
             plan.destinations.insert(suffix.to_owned(), stamp.clone());
             members[index] = Some(before);
@@ -939,6 +1000,8 @@ fn rebuild_archive_group(
                 )
             })?;
             let mut copied = observe_archive_member(&copy, index)?;
+            copied.checkpoint.clone_from(&before.checkpoint);
+            copied.incomplete.clone_from(&before.incomplete);
             plan.copies.seal(&copy, index, copied.proof.clone());
             if copied.proof != before.proof
                 || !archive_member_matches(&source, &before, index)
@@ -999,7 +1062,7 @@ pub(super) fn finish_renames(dir: &Path, mut record: Record) -> Result<Record, S
     // Only a file of the frozen set may move under this record's name.
     check_sources(dir, &record)?;
     if changed {
-        write_record(dir, &record)?;
+        write_record(dir, &mut record)?;
     }
     // A record that is visible is not yet known to be durable: the flush that
     // followed its rename may have failed. Flush before the first move, and
@@ -1048,9 +1111,9 @@ pub(super) fn finish_renames(dir: &Path, mut record: Record) -> Result<Record, S
     // and the source is later restored, these moved files remain attributable
     // to the old attempt instead of being confused with foreign destinations.
     // The flush also makes all moves durable before phase 2 is published.
-    write_record(dir, &record)?;
+    write_record(dir, &mut record)?;
     record.phase = Phase::Creating;
-    write_record(dir, &record)?;
+    write_record(dir, &mut record)?;
     Ok(record)
 }
 
@@ -1239,15 +1302,10 @@ pub(super) fn recovery_generation(dir: &Path) -> Result<String, StateError> {
     use sha2::{Digest as _, Sha256};
     use std::fmt::Write as _;
     let mut digest = Sha256::new();
-    for (name, max) in [
-        (DB, MAX_COPY_DB_BYTES),
-        ("state.db-wal", MAX_COPY_WAL_BYTES),
-        ("state.db-shm", MAX_COPY_SHM_BYTES),
-        (RECORD, MAX_RECORD_BYTES),
-    ] {
+    for (name, max) in recovery_candidates(dir) {
         digest.update(name.as_bytes());
         digest.update([0]);
-        let path = dir.join(name);
+        let path = dir.join(&name);
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1286,6 +1344,60 @@ pub(super) fn recovery_generation(dir: &Path) -> Result<String, StateError> {
     Ok(generation)
 }
 
+/// Include absences and every archived candidate that confirmation may
+/// inspect, not just the active files. All names are bounded basenames from
+/// a valid record; untrusted paths cannot escape the state directory.
+fn recovery_candidates(dir: &Path) -> std::collections::BTreeMap<String, u64> {
+    let mut names = std::collections::BTreeMap::from([
+        (DB.to_owned(), MAX_COPY_DB_BYTES),
+        ("state.db-wal".into(), MAX_COPY_WAL_BYTES),
+        ("state.db-shm".into(), MAX_COPY_SHM_BYTES),
+        (RECORD.to_owned(), MAX_RECORD_BYTES),
+    ]);
+    if let Ok(Some(record)) = read_record(dir) {
+        let mut stamps = std::collections::BTreeSet::from([record.stamp]);
+        stamps.extend(record.destinations.into_values());
+        for (stamp, members) in record.groups {
+            stamps.insert(stamp);
+            stamps.extend(
+                members
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|member| member.origin.map(|origin| origin.stamp)),
+            );
+        }
+        for path in record.paths {
+            let Some(name) = Path::new(&path).file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if let Some(stamp) = name
+                .strip_prefix("state.db.quarantine.broken-")
+                .filter(|stamp| valid_stamp(stamp))
+            {
+                names.insert(
+                    format!("state.db.quarantine.broken-{stamp}"),
+                    MAX_RECORD_BYTES,
+                );
+            }
+            for (suffix, _) in COPY_BUDGETS {
+                if let Some(stamp) = name
+                    .strip_prefix("state.db.broken-")
+                    .and_then(|rest| rest.strip_suffix(suffix))
+                    .filter(|stamp| valid_stamp(stamp))
+                {
+                    stamps.insert(stamp.to_owned());
+                }
+            }
+        }
+        for stamp in stamps {
+            for (suffix, max) in COPY_BUDGETS {
+                names.insert(format!("{DB}.broken-{stamp}{suffix}"), max);
+            }
+        }
+    }
+    names
+}
+
 fn suffix_index(suffix: &str) -> usize {
     SUFFIXES
         .iter()
@@ -1314,6 +1426,12 @@ fn decode_archive_groups(value: Option<&serde_json::Value>) -> Option<ArchiveGro
                 || members.iter().enumerate().any(|(index, member)| {
                     member.as_ref().is_some_and(|member| {
                         !valid_archive_identity(&member.identity, &member.proof, index)
+                            || member.checkpoint.as_ref().is_some_and(|proof| {
+                                index != 0 || (!proof.is_empty() && !valid_wal_proof(proof))
+                            })
+                            || member.incomplete.as_ref().is_some_and(|name| {
+                                index != 0 || name.len() > 128 || name.contains(['/', '\\', '\0'])
+                            })
                             || member.origin.as_ref().is_some_and(|origin| {
                                 !valid_stamp(&origin.stamp)
                                     || !valid_archive_identity(
@@ -1375,7 +1493,7 @@ fn native_identity(path: &Path) -> std::io::Result<String> {
 /// Phase 3: the fresh database is committed.
 pub(super) fn notice_pending(dir: &Path, mut record: Record) -> Result<Record, StateError> {
     record.phase = Phase::NoticePending;
-    write_record(dir, &record)?;
+    write_record(dir, &mut record)?;
     Ok(record)
 }
 
@@ -1389,7 +1507,8 @@ pub(super) fn done(dir: &Path, generation: &str) -> Result<(), StateError> {
     let Some((record, current)) = read_record_generation(dir)? else {
         return Ok(());
     };
-    if record.phase != Phase::NoticePending || current != generation {
+    if record.phase != Phase::NoticePending || record.notice(dir, &current).generation != generation
+    {
         return Err(StateError::Unavailable(
             "the workspace notice changed; read it again before dismissing it".into(),
         ));
@@ -1405,7 +1524,8 @@ pub(super) fn done(dir: &Path, generation: &str) -> Result<(), StateError> {
 
 /// Writes the record whole through a temporary file and a rename, so a
 /// crash leaves the old record or the new one.
-fn write_record(dir: &Path, record: &Record) -> Result<(), StateError> {
+fn write_record(dir: &Path, record: &mut Record) -> Result<(), StateError> {
+    groups::trim_record(record)?;
     publish_record(dir, record, None)
 }
 

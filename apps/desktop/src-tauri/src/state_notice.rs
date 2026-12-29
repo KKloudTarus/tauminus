@@ -71,6 +71,7 @@ pub(crate) enum StateNoticeView {
     SetAside {
         folder: String,
         files: Vec<String>,
+        warnings: Vec<String>,
         generation: String,
     },
     /// The file could not be opened, so this run saves no device state.
@@ -102,6 +103,7 @@ pub(crate) async fn state_notice(
                 generation: n.generation,
                 folder: n.folder,
                 files: n.files,
+                warnings: n.warnings,
             }));
         }
         Err(reason) => reason,

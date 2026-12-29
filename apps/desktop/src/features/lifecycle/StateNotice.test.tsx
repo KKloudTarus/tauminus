@@ -15,6 +15,7 @@ import { StateNotice } from "./StateNotice.tsx";
 const FOLDER = "C:\\Users\\me\\AppData\\Roaming\\tauminus";
 const SET_ASIDE: Extract<StateNoticeView, { kind: "setAside" }> = {
   kind: "setAside",
+  warnings: [],
   generation: "displayed-notice",
   folder: FOLDER,
   files: ["state.db.broken-20261225", "state.db.broken-20261225-wal"],
@@ -27,6 +28,63 @@ const UNAVAILABLE: Extract<StateNoticeView, { kind: "unavailable" }> = {
 };
 
 const dialog = () => page.getByRole("dialog");
+
+it.each([
+  [1200, 760],
+  [480, 320],
+])("scrolls a refreshed generation back to its folder at %ix%i", async (width, height) => {
+  const previous = [window.innerWidth, window.innerHeight] as const;
+  await page.viewport(width, height);
+  try {
+    const first = {
+      ...SET_ASIDE,
+      files: Array.from(
+        { length: 32 },
+        (_, index) => `state.db.broken-20261228T${String(index).padStart(6, "0")}Z`,
+      ),
+    };
+    const changed = {
+      ...first,
+      generation: "new-generation",
+      files: ["state.db.broken-changed-first", ...first.files.slice(1)],
+    };
+    const client = fakeStateNotice(first);
+    vi.spyOn(client, "read").mockResolvedValueOnce(first).mockResolvedValue(changed);
+    vi.spyOn(client, "dismiss").mockRejectedValueOnce(new Error("The workspace notice changed"));
+    await render(<StateNotice client={client} onQuit={() => {}} />);
+    await expect.element(dialog()).toBeVisible();
+    const body = dialog().element().querySelector<HTMLElement>(".tm-dialog-body")!;
+    body.scrollTop = body.scrollHeight;
+    await dialog().getByRole("button", { name: "Don't show again" }).click();
+    await dialog().getByRole("button", { name: "Read current notice" }).click();
+    await expect.element(dialog().getByText(changed.files[0]!)).toBeVisible();
+    await expect.poll(() => body.scrollTop).toBe(0);
+    for (const text of [FOLDER, changed.files[0]!]) {
+      const item = dialog().getByText(text).element().getBoundingClientRect();
+      const bounds = body.getBoundingClientRect();
+      expect(item.top).toBeGreaterThanOrEqual(bounds.top);
+      expect(item.bottom).toBeLessThanOrEqual(bounds.bottom);
+    }
+    expect(dialog().element().contains(document.activeElement)).toBe(true);
+  } finally {
+    await page.viewport(...previous);
+  }
+});
+
+it("keeps the missing-commit warning until the notice is dismissed", async () => {
+  const warning =
+    "Committed changes may be missing: state.db.broken-20261225 could not be verified with state.db.broken-20261225-wal.";
+  const notice = { ...SET_ASIDE, warnings: [warning] };
+  const client = fakeStateNotice(notice);
+  const first = await render(<StateNotice client={client} onQuit={() => {}} />);
+  await expect.element(dialog().getByRole("note")).toHaveTextContent(warning);
+  await userEvent.keyboard("{Escape}");
+  await first.unmount();
+  await render(<StateNotice client={client} onQuit={() => {}} />);
+  await expect.element(dialog().getByRole("note")).toHaveTextContent(warning);
+  await dialog().getByRole("button", { name: "Don't show again" }).click();
+  expect(await client.read()).toBeNull();
+});
 
 it("shows nothing after a healthy start", async () => {
   const client = fakeStateNotice(null);

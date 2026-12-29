@@ -166,21 +166,41 @@ rewrite, so an older device never erases a value that a newer one saved.
   Completed notices check every displayed archive, including files kept by
   an earlier quarantine. An unexpected adjacent file is left untouched;
   only verified members are copied under an independent basename before
-  the archive is listed. The active workspace is not part of that copy.
+  the archive is presented as complete. An archive that cannot be verified
+  is shown with a dismissible warning and its candidate names. Independently
+  healthy installed state still opens and saves; archive ownership does not
+  decide the health of the active workspace. This applies to current groups
+  as well as legacy journals, including a byte-identical pair restored with
+  new native identities. The active workspace is not part of an archive copy.
   One group verifier makes the membership decision for moves, rebuilds,
   phase handoffs and displayed notices. It resolves every member before an
   attempt creates a copy, then rechecks each source while copying it. Phase 2
   carries earlier groups with their identities and proofs, even when another
   damaged database requires a new quarantine.
-  Reading and closing an archive may checkpoint its WAL. The existing
-  same-identity exception applies when a group previously had a WAL, both
-  sidecars are absent and the database content changed. This is not proof of
-  a checkpoint against an arbitrary same-identity write; older journals do
-  not contain a separate checkpointed-image digest. An unchanged database
-  cannot use that exception when its WAL disappears. A saved, verified origin
-  supplies the complete pair under another basename, or recovery reports the
-  missing committed data. A changed standalone database from a group that
-  never had sidecars is refused. Restoring an originally standalone archive
+  The committed data is the DB/WAL pair. SHM is a rebuildable index: when the
+  pair is verified, moving the index aside cannot prevent opening or saving.
+  A missing index can be omitted, and a foreign adjacent index is left alone
+  while the proven pair is copied to an independent basename. Retired
+  membership also retires its old planned identity; a later sidecar arrival
+  cannot override a recorded absence.
+  Reading and closing an archive may checkpoint its WAL. A new group records
+  a bounded digest of the standalone checkpoint image, computed on a private
+  copy of the verified DB/WAL pair before any move. The originals are checked
+  again after the copy. Dropping WAL membership requires that image proof;
+  changed bytes at the same native identity are insufficient. A saved,
+  verified original pair takes priority over a copy missing committed data
+  and supplies the complete `(2, dark)` image under an independent basename.
+  A new pair that cannot produce a checkpoint proof is marked unprovable,
+  rather than mistaken for a legacy group.
+  Older groups without checkpoint-image proof are treated separately. If
+  the WAL is missing and its committed contents cannot be established, the
+  journal and surviving files remain unchanged. An already installed healthy
+  workspace still opens and saves, with a notice warning that names the
+  database and missing WAL until dismissal. That warning cannot authorize
+  an unfinished move or a reset that relies on the unverifiable pairing.
+  An ordinary SQLite read and close therefore does not disable saving.
+  A changed standalone database from a group that never had sidecars remains
+  unverified and cannot authorize recovery. Restoring an originally standalone archive
   from a backup may give it a new native identity: an exact bounded digest
   match is accepted only when recorded and actual sidecars are both absent.
   If a recorded copy and its original have both been moved away, a fresh
@@ -198,21 +218,37 @@ rewrite, so an older device never erases a value that a newer one saved.
   later active WAL to join that database. When it names a WAL that is still
   active and not yet archived, its still-active SHM remains with that group.
   A fresh, observed Start empty choice retains the earlier salvage behavior
-  for a frozen pending sidecar replaced at the active name: the verified
-  database is preserved independently and the replacement gets a separate
-  group. This does not let ordinary startup drop a missing committed WAL or
-  adopt a replacement beside a listed database.
-  Notices retain at most 64 displayed paths. Rotation removes the oldest
-  complete group's metadata and paths together and keeps the newest group;
-  it never removes archived files from disk. A recovery therefore still
+  only when the original WAL is missing or replaced at every recorded
+  location: the verified database is preserved independently and any
+  replacement gets a separate basename. A warning that committed changes may
+  be missing is shown before consent and stays until dismissal, naming the
+  affected database, missing original WAL and separately kept unrelated WALs.
+  Observation and confirmation cover the
+  exact active files, archived candidates and journal; a change requires a
+  new informed choice. This does not let ordinary startup present a partial
+  database as a complete archive or adopt a replacement beside one. Two
+  plausible legacy WALs without ownership evidence still stop even after
+  a fresh choice, in either arrival order. Intact active pairs with a foreign
+  destination collision and a single unambiguous remaining WAL remain valid.
+  Notices retain at most 64 displayed paths. Rotation compares the oldest
+  eligible entry across journal-only names and complete groups; it removes
+  a group's metadata and paths together and keeps the newest group.
+  Partial archive warnings and their separately kept WAL evidence remain
+  until dismissal, instead of disappearing as ordinary history rotates.
+  Rotation never removes archived files from disk. A recovery therefore still
   works after 64 undismissed single-file quarantines.
   An attempt owns each recovery copy until a journal rename publishes it.
   If publication fails, only unchanged copies made by that attempt are
   removed. Originals, foreign members and copies already referenced by the
   published journal are kept, including when a subsequent directory sync
   fails. Repeated failures cannot accumulate unpublished copies.
+  A retry that archives the same malformed journal reuses only a regular
+  archived name proven to be a hard link to that exact source identity.
+  A reused name is not a newly owned copy of the retry.
   Start empty applies only to the files and record that were present when the
-  choice was offered, and a dismissal only to the notice that was shown.
+  choice was offered, and a dismissal only to the notice that was shown,
+  including its visible files and warnings. Writes to the healthy active
+  workspace do not expire a recovery-notice dismissal.
   Acceptance includes a restart immediately after the final rename, one after
   the fresh database is created, and one before the notice is dismissed. Nothing
   is deleted.
@@ -221,7 +257,9 @@ rewrite, so an older device never erases a value that a newer one saved.
   `state.db.broken-<time>` names). It is shown at each window until the user
   dismisses it, and not again after. A failed command scrolls its alert into
   the visible dialog body while focus remains inside the dialog. Dismissal
-  remains blocked while a command runs.
+  remains blocked while a command runs. Reading a changed generation resets
+  the dialog body to the beginning before further keyboard input, showing
+  the folder and changed first name at both supported narrow and wide sizes.
 - A JSON document that does not parse, or has a newer version, is reported and
   never overwritten ([ADR 0005](0005-saved-hosts.md)).
 

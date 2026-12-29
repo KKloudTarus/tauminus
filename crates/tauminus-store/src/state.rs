@@ -664,9 +664,26 @@ fn prepare_completed_record(
     if record.phase == Phase::NoticePending
         || (record.phase == Phase::Creating && files::main_path(dir).exists())
     {
-        files::prepare_notice_archives(dir, now_secs, record)
+        match files::prepare_notice_archives(dir, now_secs, record.clone()) {
+            Ok(prepared) => Ok(prepared),
+            Err(error) => {
+                keep_healthy_workspace(dir, error)?;
+                Ok(files::read_record(dir)?.unwrap_or(record))
+            }
+        }
     } else {
         Ok(record)
+    }
+}
+
+/// Archive ownership is required before recovery can use those files. It
+/// is independent of the installed workspace's ability to open and save.
+fn keep_healthy_workspace(dir: &Path, archive_error: StateError) -> Result<(), StateError> {
+    if matches!(files::diagnose(dir), Ok(Health::Healthy)) {
+        tracing::warn!(%archive_error, "keeping an unresolved archive warning beside a healthy workspace");
+        Ok(())
+    } else {
+        Err(archive_error)
     }
 }
 
@@ -830,7 +847,9 @@ fn advance(dir: &Path, mut record: Record) -> Result<(Record, bool), StateError>
         record = files::finish_renames(dir, record)?;
     }
     if record.phase == Phase::Creating {
-        files::validate_notice_archives(dir, &record)?;
+        if let Err(error) = files::validate_notice_archives(dir, &record) {
+            keep_healthy_workspace(dir, error)?;
+        }
         // The phase 2 record must be durable before a fresh state.db can
         // appear beside the moved files.
         files::sync_dir(dir)?;
