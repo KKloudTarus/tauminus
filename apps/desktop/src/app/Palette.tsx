@@ -45,11 +45,21 @@ import type { PaletteScope } from "@/app/window-state.ts";
 
 const noSubscribe = () => () => {};
 
-export function Palette({ shell }: { shell: Workbench }) {
+export function Palette({
+  shell,
+  onShowWorkspace,
+}: {
+  shell: Workbench;
+  onShowWorkspace?: (mayFocus: () => boolean) => void;
+}) {
   const { paletteOpen, paletteScope } = useSyncExternalStore(shell.subscribe, shell.getState);
   const [recent, setRecent] = useState<string[]>([]);
   const [taskProject, setTaskProject] = useState<ProjectView>();
-  const open = useOpenRow(shell, () => shell.setPaletteOpen(false));
+  const open = useOpenRow(shell, (noneNewer) => {
+    shell.setPaletteOpen(false);
+    // On the phone the Agents screen would stay over the pane.
+    onShowWorkspace?.(noneNewer);
+  });
   return (
     <>
       {paletteOpen && (

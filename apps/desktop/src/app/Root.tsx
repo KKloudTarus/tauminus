@@ -1069,7 +1069,7 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
           revealInTree
         />
       )}
-      <Palette shell={shell} />
+      <Palette shell={shell} onShowWorkspace={showWorkspace} />
       {deviceViewOpen && shell.deviceView && (
         <Suspense fallback={null}>
           <DeviceViewDialog

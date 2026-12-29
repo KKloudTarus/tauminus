@@ -1085,6 +1085,73 @@ describe("an agent shown on the phone's Terminal", () => {
   );
 });
 
+/** On the phone's Agents screen, Codex picked in the palette; with `a pane` it is "work" instead. */
+async function paletteOnPhone(where: Where) {
+  const made = await askOnPhone("its row", where);
+  return {
+    ...made,
+    pick: async () => {
+      made.app.setPaletteOpen(true);
+      await page.getByRole("combobox").fill(made.work ? "work" : "codex");
+      // The agent, not its tab, which says "/home/me on This computer".
+      const label = made.work ? "work" : "Codex";
+      const name = new RegExp(`^${label}(?!.* on This computer).*This computer$`, "u");
+      await page.getByRole("option", { name }).click();
+    },
+  };
+}
+
+describe("an agent picked in the palette from the phone's Agents", () => {
+  it.each(["no pane", "a pane"] as const)(
+    "shows it on Terminal with the keyboard right after the lookup, with %s",
+    async (where) => {
+      const made = await paletteOnPhone(where);
+      const release = made.backend.hold();
+      await made.pick();
+      await vi.waitUntil(() => where === "a pane" || made.backend.lists === 1);
+      release();
+      await agentTabShown(made.app, made.backend, where);
+      const pane = made.app.workspace.activeTab!.focused;
+      await waitFor(() => expect(paneView(pane)?.contains(document.activeElement)).toBe(true));
+      expect(made.app.agentActivity.phoneTerminalVisible).toBe(true);
+      expect(paneView(pane)?.checkVisibility()).toBe(true);
+      expect(screen(made.app, pane)).toContain(where === "a pane" ? "" : "Allow this command?");
+      await settle();
+      await userEvent.keyboard("j");
+      await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
+    },
+  );
+
+  it.each(["no pane", "a pane"] as const)(
+    "draws the agent's pane before its frame, with %s",
+    async (where) => {
+      const made = await paletteOnPhone(where);
+      const seen = framesAtOnce(made.app);
+      await made.pick();
+      await agentTabShown(made.app, made.backend, where);
+      await settle();
+      const agent = seen.filter(({ kind }) => kind === "agent");
+      expect(agent.length).toBeGreaterThan(0);
+      expect(agent).toEqual(agent.map(() => ({ kind: "agent", drawn: true })));
+    },
+  );
+
+  it("keeps Hosts, chosen while the agent is looked for", async () => {
+    const made = await paletteOnPhone("no pane");
+    const release = made.backend.hold();
+    await made.pick();
+    await waitFor(() => expect(made.backend.lists).toBe(1));
+    await phoneView("Hosts").click();
+    release();
+    await waitFor(() => expect(made.backend.attached).toEqual(["session-1"]));
+    await settle();
+    await settle();
+    expect(made.app.agentActivity.phoneTerminalVisible).toBe(false);
+    expect(made.app.getState().navSheet).toBe(true);
+    expect(paneWithKeyboard()).toBeUndefined();
+  });
+});
+
 describe("a terminal turned inert behind its repair field while a notice waits", () => {
   // The keyboard falls to the page with nothing done: the person is still at the notice.
   it("gives the agent the keyboard", async () => {
