@@ -18,7 +18,9 @@ use super::files::{self, Cause};
 use super::schema;
 use super::{SqliteStateStore, StateOpened};
 
+mod finished_archives;
 mod recovery_matrix;
+mod review_probe;
 
 #[test]
 fn stale_notice_generation_preserves_an_in_place_replacement_after_restart() {
@@ -3198,8 +3200,26 @@ fn the_notice_lists_only_names_that_exist_in_the_folder() {
     drop(open(&dir));
     let opened = open(&dir);
     let notice = opened.notice.unwrap();
-    assert_eq!(notice.files, [format!("state.db.broken-{STAMP}")]);
-    assert_ne!(notice.warnings, Vec::<String>::new());
+    assert_eq!(
+        notice.files,
+        [
+            format!("state.db.broken-{STAMP}"),
+            format!("state.db.broken-{STAMP}-wal"),
+        ]
+    );
+    assert!(
+        notice.warnings.iter().any(|warning| {
+            warning.contains(&format!("state.db.broken-{STAMP}-wal"))
+                && warning.contains("is missing at this path")
+        }),
+        "{notice:?}"
+    );
+    assert!(
+        !notice
+            .files
+            .iter()
+            .any(|name| name.contains("passwd") || name.contains("secret"))
+    );
 }
 
 #[test]

@@ -25,93 +25,335 @@ pub(super) struct VerifiedGroups {
     unverified: BTreeSet<String>,
     /// Expected archive members that are no longer present at their path.
     missing: BTreeMap<String, Vec<String>>,
+    /// Finished archives that could not be verified, with their warning.
+    failed: BTreeMap<String, String>,
+    /// Groups that decide the recovery now; all others give warnings.
+    strict_all: bool,
+    strict_stamps: BTreeSet<String>,
+    /// WAL files of the whole record that were kept apart from any database.
+    separate: Vec<String>,
+    /// Archived WALs the journal did not name beside a listed database.
+    unlisted_wals: Vec<(String, PathBuf)>,
+    /// WAL members absorbed into a checkpointed database.
+    retired: BTreeMap<String, BTreeSet<usize>>,
 }
 
 impl VerifiedGroups {
     pub(super) fn read(dir: &Path, record: &Record) -> Result<Self, StateError> {
-        Self::resolve(dir, record, false)
+        Self::resolve(dir, record, false, false)
     }
 
     pub(super) fn read_for_choice(dir: &Path, record: &Record) -> Result<Self, StateError> {
-        Self::resolve(dir, record, true)
+        Self::resolve(dir, record, true, false)
     }
 
-    fn resolve(dir: &Path, record: &Record, chosen: bool) -> Result<Self, StateError> {
+    fn resolve(
+        dir: &Path,
+        record: &Record,
+        chosen: bool,
+        lenient: bool,
+    ) -> Result<Self, StateError> {
         check_legacy_pair(dir, record)?;
-        let mut members = recorded_groups(dir, record)?;
+        let strict_all = false;
+        let strict_stamps: BTreeSet<String> = if !lenient
+            && (record.phase == Phase::Renaming
+                || (record.phase == Phase::Creating && !main_path(dir).exists()))
+        {
+            std::iter::once(record.stamp.clone())
+                .chain(record.destinations.values().cloned())
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        let (mut members, mut failed, listed_missing) =
+            recorded_groups(dir, record, strict_all, &strict_stamps)?;
         if record.phase == Phase::Renaming && record.groups.is_empty() {
-            freeze_legacy_locations(dir, record, &mut members)?;
+            let mut frozen = members.clone();
+            match freeze_legacy_locations(dir, record, &mut frozen) {
+                Ok(()) => members = frozen,
+                Err(error) => {
+                    if strict_all || strict_stamps.contains(&record.stamp) {
+                        return Err(error);
+                    }
+                    let group = frozen
+                        .get(&record.stamp)
+                        .cloned()
+                        .unwrap_or([None, None, None]);
+                    let warning = failed_warning(dir, &record.stamp, &group, &error);
+                    failed.entry(record.stamp.clone()).or_insert(warning);
+                    members = frozen;
+                }
+            }
         }
-        let mut unverified = BTreeSet::new();
-        for (stamp, group) in &mut members {
+        let mut verified = Self {
+            members,
+            chosen,
+            unverified: BTreeSet::new(),
+            missing: BTreeMap::new(),
+            failed,
+            strict_all,
+            strict_stamps,
+            separate: Vec::new(),
+            unlisted_wals: Vec::new(),
+            retired: BTreeMap::new(),
+        };
+        verified.mark_unlisted_wals(dir, record)?;
+        verified.normalize_members(dir, record, chosen)?;
+        if chosen {
+            verified.separate_partial_groups(dir, record)?;
+        }
+        verified.release_unavailable_indexes(dir, record)?;
+        verified.verify_sources(dir, record)?;
+        verified.apply_listed_missing(dir, record, listed_missing)?;
+        verified.freeze_checkpoints(dir, record)?;
+        verified.finish_separate(dir);
+        Ok(verified)
+    }
+
+    fn finish_separate(&mut self, dir: &Path) {
+        self.separate = self
+            .members
+            .iter()
+            .filter(|(_, group)| group[0].is_none() && group[1].is_some())
+            .map(|(stamp, _)| short_name(&target(dir, stamp, "-wal")))
+            .collect();
+        for (_, path) in &self.unlisted_wals {
+            let name = short_name(path);
+            if !self.separate.contains(&name) {
+                self.separate.push(name);
+            }
+        }
+    }
+
+    fn mark_unlisted_wals(&mut self, dir: &Path, record: &Record) -> Result<(), StateError> {
+        if record.phase == Phase::Renaming && record.groups.is_empty() {
+            let stamps: Vec<String> = self.members.keys().cloned().collect();
+            for stamp in &stamps {
+                let db_listed = recorded(record, &target(dir, stamp, ""));
+                let wal_listed = recorded(record, &target(dir, stamp, "-wal"));
+                let group = self.members.get(stamp).cloned().unwrap();
+                if !db_listed || wal_listed || group[0].is_none() || group[1].is_some() {
+                    continue;
+                }
+                let archived_wal = target(dir, stamp, "-wal");
+                let active_wal = dir.join(format!("{DB}-wal"));
+                if lexists(&archived_wal) {
+                    if let Err(error) = observe_archive_member(&archived_wal, 1)
+                        && self.is_strict(stamp)
+                    {
+                        return Err(error);
+                    }
+                    let mut updated = group;
+                    if let Some(database) = &mut updated[0] {
+                        database.incomplete = Some(short_name(&archived_wal));
+                    }
+                    self.members.insert(stamp.clone(), updated);
+                    self.unlisted_wals.push((stamp.clone(), archived_wal));
+                } else if lexists(&active_wal) {
+                    let mut updated = group;
+                    if let Some(database) = &mut updated[0] {
+                        database.incomplete = Some(short_name(&active_wal));
+                    }
+                    self.members.insert(stamp.clone(), updated);
+                }
+            }
+        }
+        let stamps: Vec<String> = self.members.keys().cloned().collect();
+        for stamp in &stamps {
+            let group = self.members.get(stamp).cloned().unwrap();
+            if group[0].is_none() || group[1].is_some() {
+                continue;
+            }
+            let Some(incomplete) = group[0]
+                .as_ref()
+                .and_then(|database| database.incomplete.as_ref())
+            else {
+                continue;
+            };
+            let archived_wal = target(dir, stamp, "-wal");
+            if short_name(&archived_wal) == *incomplete
+                && lexists(&archived_wal)
+                && !self.unlisted_wals.iter().any(|(listed, _)| listed == stamp)
+            {
+                self.unlisted_wals.push((stamp.clone(), archived_wal));
+            }
+        }
+        Ok(())
+    }
+
+    fn normalize_members(
+        &mut self,
+        dir: &Path,
+        record: &Record,
+        chosen: bool,
+    ) -> Result<(), StateError> {
+        let stamps: Vec<String> = self.members.keys().cloned().collect();
+        for stamp in &stamps {
+            if self.unverified.contains(stamp) {
+                continue;
+            }
+            let group = self.members.get(stamp).cloned().unwrap();
             let legacy_missing = !record.groups.contains_key(stamp)
                 && group[1].is_none()
                 && recorded(record, &target(dir, stamp, "-wal"))
                 && !lexists(&target(dir, stamp, "-wal"));
             if legacy_missing {
-                if chosen || record.phase == Phase::Renaming || !main_path(dir).exists() {
+                if self.is_strict(stamp)
+                    && (chosen || record.phase == Phase::Renaming || !main_path(dir).exists())
+                {
                     return Err(conflict(
                         dir,
                         record,
                         "the legacy journal names a missing WAL without a checkpoint proof",
                     ));
                 }
-                unverified.insert(stamp.clone());
-            } else if normalize_standalone(dir, record, stamp, group, chosen)? {
-                unverified.insert(stamp.clone());
-            }
-        }
-        let mut verified = Self {
-            members,
-            chosen,
-            unverified,
-            missing: BTreeMap::new(),
-        };
-        if chosen {
-            verified.separate_partial_groups(dir, record)?;
-        }
-        verified.release_unavailable_indexes(dir, record)?;
-        // Resolve every member before a caller creates even the first copy.
-        // An error in a later group must not partially change an earlier one.
-        let mut missing = BTreeMap::new();
-        for (stamp, group) in &verified.members {
-            if !verified.can_rebuild(stamp) {
+                self.unverified.insert(stamp.clone());
                 continue;
             }
-            let mut names = Vec::new();
-            for index in 0..SUFFIXES.len() {
-                let source = verified.source(dir, record, stamp, group, index)?;
-                if group[index].is_some() && source.is_none() {
-                    names.push(short_name(&target(dir, stamp, SUFFIXES[index])));
+            let mut group = self.members.get(stamp).cloned().unwrap();
+            let had_wal = group[1].is_some();
+            let checkpoint = group[0]
+                .as_ref()
+                .is_some_and(|database| database.checkpoint.is_some());
+            match normalize_standalone(dir, record, stamp, &mut group, chosen) {
+                Ok(true) => {
+                    self.unverified.insert(stamp.clone());
+                    self.members.insert(stamp.clone(), group);
+                }
+                Ok(false) => {
+                    if had_wal && checkpoint && group[1].is_none() {
+                        self.retired
+                            .entry(stamp.clone())
+                            .or_default()
+                            .extend([1, 2]);
+                    }
+                    self.members.insert(stamp.clone(), group);
+                }
+                Err(error) => {
+                    if self.is_strict(stamp) {
+                        return Err(error);
+                    }
+                    let warning = failed_warning(dir, stamp, &group, &error);
+                    self.failed.insert(stamp.clone(), warning);
+                    self.members.insert(stamp.clone(), group);
                 }
             }
-            if record.phase == Phase::NoticePending && !names.is_empty() {
-                missing.insert(stamp.clone(), names);
+        }
+        Ok(())
+    }
+
+    fn verify_sources(&mut self, dir: &Path, record: &Record) -> Result<(), StateError> {
+        let stamps: Vec<String> = self.members.keys().cloned().collect();
+        for stamp in &stamps {
+            if self.failed.contains_key(stamp) || !self.can_rebuild(stamp) {
+                continue;
+            }
+            let group = self.members.get(stamp).cloned().unwrap();
+            let mut failure = None;
+            for index in 0..SUFFIXES.len() {
+                if index == 2 {
+                    continue;
+                }
+                if let Err(error) = self.source(dir, record, stamp, &group, index) {
+                    failure = Some(error);
+                    break;
+                }
+            }
+            if let Some(error) = failure {
+                if self.is_strict(stamp) {
+                    return Err(error);
+                }
+                let warning = failed_warning(dir, stamp, &group, &error);
+                self.failed.insert(stamp.clone(), warning);
             }
         }
-        verified.missing = missing;
-        verified.freeze_checkpoints(dir, record)?;
-        Ok(verified)
+        Ok(())
+    }
+
+    fn apply_listed_missing(
+        &mut self,
+        dir: &Path,
+        record: &Record,
+        listed_missing: BTreeMap<String, Vec<String>>,
+    ) -> Result<(), StateError> {
+        for (stamp, names) in listed_missing {
+            let group = self.members.get(&stamp).cloned();
+            for name in names {
+                let index = SUFFIXES
+                    .iter()
+                    .position(|suffix| short_name(&target(dir, &stamp, suffix)) == name);
+                let Some(index) = index else {
+                    continue;
+                };
+                let absorbed = group.as_ref().is_some_and(|group| {
+                    group[0]
+                        .as_ref()
+                        .and_then(|database| database.checkpoint.as_ref())
+                        .is_some_and(|checkpoint| {
+                            archive_proof(&target(dir, &stamp, ""), 0)
+                                .is_ok_and(|proof| proof == *checkpoint)
+                        })
+                });
+                if index != 0 && absorbed {
+                    continue;
+                }
+                let incomplete = group.as_ref().is_some_and(|group| {
+                    group[0]
+                        .as_ref()
+                        .is_some_and(|database| database.incomplete.is_some())
+                });
+                let recoverable = !incomplete
+                    && group.as_ref().is_some_and(|group| {
+                        self.source(dir, record, &stamp, group, index)
+                            .ok()
+                            .flatten()
+                            .is_some()
+                    });
+                if recoverable {
+                    continue;
+                }
+                if index == 1
+                    && record.phase == Phase::NoticePending
+                    && !main_path(dir).exists()
+                    && !lexists(&target(dir, &stamp, "-shm"))
+                {
+                    return Err(conflict(
+                        dir,
+                        record,
+                        "the legacy journal names a missing WAL without a checkpoint proof",
+                    ));
+                }
+                let entry = self.missing.entry(stamp.clone()).or_default();
+                if !entry.iter().any(|existing| existing == &name) {
+                    entry.push(name);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn is_strict(&self, stamp: &str) -> bool {
+        self.strict_all || self.strict_stamps.contains(stamp)
     }
 
     pub(super) fn groups(&self) -> &ArchiveGroups {
         &self.members
     }
 
+    pub(super) fn unlisted_wals(&self) -> &[(String, PathBuf)] {
+        &self.unlisted_wals
+    }
+
     pub(super) fn can_rebuild(&self, stamp: &str) -> bool {
-        !self.unverified.contains(stamp) && !self.missing.contains_key(stamp)
+        !self.unverified.contains(stamp)
+            && !self.missing.contains_key(stamp)
+            && !self.failed.contains_key(stamp)
     }
 
     /// The groups of a finished recovery that another one can carry on, and
     /// a warning for each of the others.
     pub(super) fn carried(dir: &Path, record: &Record) -> Result<Carried, StateError> {
-        match Self::read(dir, record) {
-            Ok(verified) => Ok(verified.carry(dir)),
-            Err(StateError::Quarantine(_)) if record.phase == Phase::NoticePending => {
-                Self::carried_alone(dir, record)
-            }
-            Err(error) => Err(error),
-        }
+        Ok(Self::resolve(dir, record, false, true)?.carry(dir))
     }
 
     fn carry(&self, dir: &Path) -> Carried {
@@ -120,7 +362,18 @@ impl VerifiedGroups {
             missing: self.missing.values().flatten().cloned().collect(),
             ..Carried::default()
         };
+        for (_, path) in &self.unlisted_wals {
+            if lexists(path) {
+                carried.files.insert(short_name(path));
+            }
+        }
         for (stamp, group) in &self.members {
+            for (index, suffix) in SUFFIXES.iter().enumerate() {
+                let path = target(dir, stamp, suffix);
+                if group[index].is_some() && lexists(&path) {
+                    carried.files.insert(short_name(&path));
+                }
+            }
             if self.can_rebuild(stamp) && is_complete(dir, stamp, group) {
                 carried.groups.insert(stamp.clone(), group.clone());
             } else {
@@ -133,68 +386,52 @@ impl VerifiedGroups {
         carried
     }
 
-    /// Judges each group alone, so one changed archive neither blocks nor
-    /// hides the others.
-    fn carried_alone(dir: &Path, record: &Record) -> Result<Carried, StateError> {
-        let mut carried = Carried::default();
-        for (stamp, group) in recorded_groups(dir, record)? {
-            let mut alone = record.clone();
-            alone.groups.retain(|other, _| *other == stamp);
-            alone.paths.retain(|path| group_path(path, &stamp));
-            match Self::read(dir, &alone) {
-                Ok(verified) => {
-                    let one = verified.carry(dir);
-                    carried.groups.extend(one.groups);
-                    carried.warnings.extend(one.warnings);
-                    carried.missing.extend(one.missing);
-                }
-                Err(StateError::Quarantine(_)) => {
-                    let warning = unverified_warning(dir, &stamp, &group);
-                    carried.warnings.insert(stamp, warning);
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(carried)
-    }
-
     pub(super) fn warning_map(&self, dir: &Path) -> BTreeMap<String, String> {
-        let separate: Vec<_> = self
-            .members
-            .iter()
-            .filter(|(_, group)| group[0].is_none() && group[1].is_some())
-            .map(|(stamp, _)| short_name(&target(dir, stamp, "-wal")))
-            .collect();
-        let separate = if separate.is_empty() {
+        let separate = if self.separate.is_empty() {
             String::new()
         } else {
             format!(
                 " These WAL files were kept separately and were not paired with this database: {}.",
-                separate.join(", ")
+                self.separate.join(", ")
             )
         };
-        self.members.iter().filter_map(|(stamp, group)| {
-            if let Some(names) = self.missing.get(stamp) {
-                return Some((
-                    stamp.clone(),
+        self.members
+            .iter()
+            .filter_map(|(stamp, group)| {
+                let warning = if let Some(names) = self.missing.get(stamp) {
                     format!(
-                        "The preserved file {} is missing at this path. Keep the surviving files together for recovery.",
+                        "Committed changes may be missing: the preserved file {} is missing at this path. Keep the surviving files together for recovery.",
                         names.join(" and ")
-                    ),
-                ));
-            }
-            let missing = if self.unverified.contains(stamp) {
-                short_name(&target(dir, stamp, "-wal"))
-            } else {
-                group[0].as_ref()?.incomplete.clone()?
-            };
-            Some((stamp.clone(), format!("Committed changes may be missing: {} could not be verified with {missing}. Keep the surviving files together for recovery.{separate}", short_name(&target(dir, stamp, "")))))
-        }).collect()
+                    )
+                } else if let Some(warning) = self.failed.get(stamp) {
+                    warning.clone()
+                } else {
+                    let missing = if self.unverified.contains(stamp) {
+                        short_name(&target(dir, stamp, "-wal"))
+                    } else {
+                        group[0].as_ref()?.incomplete.clone()?
+                    };
+                    format!(
+                        "Committed changes may be missing: {} could not be verified with {missing}. Keep the surviving files together for recovery.",
+                        short_name(&target(dir, stamp, ""))
+                    )
+                };
+                let warning = if separate.is_empty() || warning.contains("kept separately") {
+                    warning
+                } else {
+                    format!("{warning}{separate}")
+                };
+                Some((stamp.clone(), warning))
+            })
+            .collect()
     }
 
     /// What the notice warns of, and the expected names that are missing.
     /// Saved warnings stay beside those found now.
-    pub(super) fn notice_state(dir: &Path, record: &Record) -> (Vec<String>, BTreeSet<String>) {
+    pub(super) fn notice_state(
+        dir: &Path,
+        record: &Record,
+    ) -> (Vec<String>, BTreeSet<String>, Vec<String>) {
         let mut warnings: Vec<String> = record.warnings.values().cloned().collect();
         match Self::carried(dir, record) {
             Ok(current) => {
@@ -203,42 +440,72 @@ impl VerifiedGroups {
                         warnings.push(warning);
                     }
                 }
-                (warnings, current.missing)
+                (
+                    warnings,
+                    current.missing,
+                    current.files.into_iter().collect(),
+                )
             }
             Err(error) => {
                 warnings.push(format!(
                     "Recovery files could not be verified; committed changes may be missing. {error}"
                 ));
-                (warnings, BTreeSet::new())
+                (warnings, BTreeSet::new(), Vec::new())
             }
         }
     }
 
+    fn fail_group(
+        &mut self,
+        dir: &Path,
+        stamp: &str,
+        group: &ArchiveGroup,
+        error: StateError,
+    ) -> Result<(), StateError> {
+        if self.is_strict(stamp) {
+            return Err(error);
+        }
+        let warning = failed_warning(dir, stamp, group, &error);
+        self.failed.entry(stamp.to_owned()).or_insert(warning);
+        Ok(())
+    }
+
     fn freeze_checkpoints(&mut self, dir: &Path, record: &Record) -> Result<(), StateError> {
-        let mut images = Vec::new();
-        for (stamp, group) in &self.members {
-            if !self.can_rebuild(stamp)
-                || group[1].is_none()
+        let stamps: Vec<String> = self.members.keys().cloned().collect();
+        for stamp in stamps {
+            if self.failed.contains_key(&stamp) || !self.can_rebuild(&stamp) {
+                continue;
+            }
+            let group = self.members.get(&stamp).cloned().unwrap();
+            if group[1].is_none()
                 || group[0]
                     .as_ref()
                     .is_none_or(|member| member.checkpoint.is_some())
             {
                 continue;
             }
-            if let (Some(db), Some(wal)) = (
-                self.source(dir, record, stamp, group, 0)?,
-                self.source(dir, record, stamp, group, 1)?,
-            ) {
-                images.push((stamp.clone(), checkpoint_image(&db, &wal, group)?));
-            }
-        }
-        for (stamp, proof) in images {
-            if let Some(database) = self
-                .members
-                .get_mut(&stamp)
-                .and_then(|group| group[0].as_mut())
-            {
-                database.checkpoint = Some(proof);
+            let image = (|| -> Result<Option<String>, StateError> {
+                if let (Some(db), Some(wal)) = (
+                    self.source(dir, record, &stamp, &group, 0)?,
+                    self.source(dir, record, &stamp, &group, 1)?,
+                ) {
+                    Ok(Some(checkpoint_image(&db, &wal, &group)?))
+                } else {
+                    Ok(None)
+                }
+            })();
+            match image {
+                Ok(Some(proof)) => {
+                    if let Some(database) = self
+                        .members
+                        .get_mut(&stamp)
+                        .and_then(|group| group[0].as_mut())
+                    {
+                        database.checkpoint = Some(proof);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => self.fail_group(dir, &stamp, &group, error)?,
             }
         }
         Ok(())
@@ -252,21 +519,29 @@ impl VerifiedGroups {
         dir: &Path,
         record: &Record,
     ) -> Result<(), StateError> {
-        let mut absent = Vec::new();
-        for (stamp, group) in &self.members {
-            if !self.can_rebuild(stamp) || group[0].is_none() || group[2].is_none() {
+        let stamps: Vec<String> = self.members.keys().cloned().collect();
+        for stamp in stamps {
+            if self.failed.contains_key(&stamp) || !self.can_rebuild(&stamp) {
                 continue;
             }
-            if self.source(dir, record, stamp, group, 0)?.is_some()
-                && (group[1].is_none() || self.source(dir, record, stamp, group, 1)?.is_some())
-                && !matches!(self.source(dir, record, stamp, group, 2), Ok(Some(_)))
-            {
-                absent.push(stamp.clone());
+            let group = self.members.get(&stamp).cloned().unwrap();
+            if group[0].is_none() || group[2].is_none() {
+                continue;
             }
-        }
-        for stamp in absent {
-            if let Some(group) = self.members.get_mut(&stamp) {
-                group[2] = None;
+            let absent = (|| -> Result<bool, StateError> {
+                Ok(self.source(dir, record, &stamp, &group, 0)?.is_some()
+                    && (group[1].is_none()
+                        || self.source(dir, record, &stamp, &group, 1)?.is_some())
+                    && !matches!(self.source(dir, record, &stamp, &group, 2), Ok(Some(_))))
+            })();
+            match absent {
+                Ok(true) => {
+                    if let Some(group) = self.members.get_mut(&stamp) {
+                        group[2] = None;
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => self.fail_group(dir, &stamp, &group, error)?,
             }
         }
         Ok(())
@@ -276,29 +551,53 @@ impl VerifiedGroups {
     /// missing committed WAL survived. Every remaining sidecar gets a
     /// different basename; none can be opened as part of this partial DB.
     fn separate_partial_groups(&mut self, dir: &Path, record: &Record) -> Result<(), StateError> {
-        let mut partial = Vec::new();
-        for (stamp, group) in &self.members {
-            if group[0].is_some()
-                && group[1].is_some()
-                && self.source(dir, record, stamp, group, 0)?.is_some()
-                && self.source(dir, record, stamp, group, 1)?.is_none()
-            {
-                partial.push(stamp.clone());
+        let stamps: Vec<String> = self.members.keys().cloned().collect();
+        for stamp in stamps {
+            if self.failed.contains_key(&stamp) || !self.can_rebuild(&stamp) {
+                continue;
             }
-        }
-        for stamp in partial {
+            let group = self.members.get(&stamp).cloned().unwrap();
+            if group[0].is_none() || group[1].is_none() {
+                continue;
+            }
+            let partial = (|| -> Result<bool, StateError> {
+                Ok(self.source(dir, record, &stamp, &group, 0)?.is_some()
+                    && self.source(dir, record, &stamp, &group, 1)?.is_none())
+            })();
+            let partial = match partial {
+                Ok(partial) => partial,
+                Err(error) => {
+                    self.fail_group(dir, &stamp, &group, error)?;
+                    continue;
+                }
+            };
+            if !partial {
+                continue;
+            }
             let mut detached = Vec::new();
+            let mut detached_error = None;
             for (index, suffix) in SUFFIXES.iter().enumerate().skip(1) {
                 let archived = target(dir, &stamp, suffix);
                 if lexists(&archived) {
-                    let mut member = observe_archive_member(&archived, index)?;
-                    member.origin = Some(super::ArchiveOrigin {
-                        stamp: stamp.clone(),
-                        identity: member.identity.clone(),
-                        proof: member.proof.clone(),
-                    });
-                    detached.push((index, member));
+                    match observe_archive_member(&archived, index) {
+                        Ok(mut member) => {
+                            member.origin = Some(super::ArchiveOrigin {
+                                stamp: stamp.clone(),
+                                identity: member.identity.clone(),
+                                proof: member.proof.clone(),
+                            });
+                            detached.push((index, member));
+                        }
+                        Err(error) => {
+                            detached_error = Some(error);
+                            break;
+                        }
+                    }
                 }
+            }
+            if let Some(error) = detached_error {
+                self.fail_group(dir, &stamp, &group, error)?;
+                continue;
             }
             if let Some(group) = self.members.get_mut(&stamp) {
                 if let Some(database) = &mut group[0] {
@@ -312,10 +611,16 @@ impl VerifiedGroups {
                 // to the freshly observed origin. Retarget creates the real
                 // independent copy under its own reserved name.
                 let reserved = self.members.keys().cloned().collect();
-                let independent = super::free_stamp_avoiding(dir, 0, &reserved)?;
-                let mut group = [None, None, None];
-                group[index] = Some(member);
-                self.members.insert(independent, group);
+                let independent = match super::free_stamp_avoiding(dir, 0, &reserved) {
+                    Ok(independent) => independent,
+                    Err(error) => {
+                        self.fail_group(dir, &stamp, &group, error)?;
+                        break;
+                    }
+                };
+                let mut independent_group = [None, None, None];
+                independent_group[index] = Some(member);
+                self.members.insert(independent, independent_group);
             }
         }
         Ok(())
@@ -435,6 +740,8 @@ pub(super) struct Carried {
     pub warnings: BTreeMap<String, String>,
     /// Expected names that are no longer at their path.
     pub missing: BTreeSet<String>,
+    /// Verified archive members that the journal did not list.
+    pub files: BTreeSet<String>,
 }
 
 fn unverified_warning(dir: &Path, stamp: &str, group: &ArchiveGroup) -> String {
@@ -443,6 +750,25 @@ fn unverified_warning(dir: &Path, stamp: &str, group: &ArchiveGroup) -> String {
         .filter(|index| group[*index].is_some())
         .map(|index| short_name(&target(dir, stamp, SUFFIXES[index])))
         .collect();
+    format!(
+        "Committed changes may be missing: {} could not be verified. Keep the surviving files together for recovery.",
+        names.join(" with ")
+    )
+}
+
+fn failed_warning(dir: &Path, stamp: &str, group: &ArchiveGroup, _error: &StateError) -> String {
+    let names: Vec<_> = (0..2)
+        .filter(|index| group[*index].is_some())
+        .map(|index| short_name(&target(dir, stamp, SUFFIXES[index])))
+        .collect();
+    let names = if names.is_empty() {
+        vec![
+            short_name(&target(dir, stamp, "")),
+            short_name(&target(dir, stamp, "-wal")),
+        ]
+    } else {
+        names
+    };
     format!(
         "Committed changes may be missing: {} could not be verified. Keep the surviving files together for recovery.",
         names.join(" with ")
@@ -478,8 +804,21 @@ fn wal_conflict(dir: &Path, record: &Record, stamp: &str) -> StateError {
     )
 }
 
-fn recorded_groups(dir: &Path, record: &Record) -> Result<ArchiveGroups, StateError> {
+type RecordedGroups = (
+    ArchiveGroups,
+    BTreeMap<String, String>,
+    BTreeMap<String, Vec<String>>,
+);
+
+fn recorded_groups(
+    dir: &Path,
+    record: &Record,
+    strict_all: bool,
+    strict_stamps: &BTreeSet<String>,
+) -> Result<RecordedGroups, StateError> {
     let mut groups = record.groups.clone();
+    let mut failed = BTreeMap::new();
+    let mut missing = BTreeMap::new();
     for path in &record.paths {
         let Some(name) = Path::new(path).file_name().and_then(|name| name.to_str()) else {
             continue;
@@ -494,17 +833,39 @@ fn recorded_groups(dir: &Path, record: &Record) -> Result<ArchiveGroups, StateEr
             else {
                 continue;
             };
+            let archived = target(dir, stamp, suffix);
+            if !lexists(&archived) {
+                if *suffix == "-shm" {
+                    continue;
+                }
+                let names: &mut Vec<String> = missing.entry(stamp.to_owned()).or_default();
+                if !names.iter().any(|existing| existing == name) {
+                    names.push(name.to_owned());
+                }
+                groups.entry(stamp.to_owned()).or_insert([None, None, None]);
+                continue;
+            }
             if record.groups.contains_key(stamp) || record.warnings.contains_key(stamp) {
                 continue;
             }
-            let group = groups.entry(stamp.into()).or_insert([None, None, None]);
-            let path = target(dir, stamp, suffix);
-            if lexists(&path) {
-                group[index] = Some(observe_archive_member(&path, index)?);
+            match observe_archive_member(&archived, index) {
+                Ok(member) => {
+                    let group = groups.entry(stamp.to_owned()).or_insert([None, None, None]);
+                    group[index] = Some(member);
+                }
+                Err(error) => {
+                    if strict_all || strict_stamps.contains(stamp) {
+                        return Err(error);
+                    }
+                    let g = [None, None, None];
+                    let warning = failed_warning(dir, stamp, &g, &error);
+                    failed.entry(stamp.to_owned()).or_insert(warning);
+                    groups.entry(stamp.to_owned()).or_insert([None, None, None]);
+                }
             }
         }
     }
-    Ok(groups)
+    Ok((groups, failed, missing))
 }
 
 fn freeze_legacy_locations(
@@ -887,15 +1248,36 @@ pub(in crate::state) fn check_archive_groups(
     let verified = VerifiedGroups::read(dir, record)?;
     for (stamp, group) in &verified.members {
         if !verified.can_rebuild(stamp) {
-            return Err(conflict(
-                dir,
-                record,
-                "an unfinished operation cannot rely on an unverifiable legacy archive",
-            ));
+            if verified.is_strict(stamp)
+                && (!verified.missing.contains_key(stamp) || record.phase == Phase::Renaming)
+            {
+                return Err(conflict(
+                    dir,
+                    record,
+                    "an unfinished operation cannot rely on an unverifiable legacy archive",
+                ));
+            }
+            continue;
         }
         for (index, suffix) in SUFFIXES.iter().enumerate() {
             let archived = target(dir, stamp, suffix);
+            let unlisted = *suffix == "-wal"
+                && (verified
+                    .unlisted_wals()
+                    .iter()
+                    .any(|(listed, _)| listed == stamp)
+                    || group[0]
+                        .as_ref()
+                        .and_then(|database| database.incomplete.as_ref())
+                        .is_some_and(|name| name == &short_name(&archived)));
             match &group[index] {
+                None if lexists(&archived) && unlisted => {
+                    return Err(conflict(
+                        dir,
+                        record,
+                        "Committed changes may be missing: an unlisted WAL appeared beside a verified archive",
+                    ));
+                }
                 None if lexists(&archived) => {
                     return Err(conflict(
                         dir,
@@ -966,6 +1348,9 @@ fn conflict(dir: &Path, record: &Record, reason: &str) -> StateError {
 /// notice never removes its files. Unfinished destinations remain protected.
 pub(super) fn trim_record(record: &mut Record) -> Result<(), StateError> {
     let mut protected = BTreeSet::new();
+    // A warning is pending user acknowledgement even when its archive
+    // cannot supply a verified group. Rotation must not acknowledge it.
+    protected.extend(record.warnings.keys().cloned());
     protected.extend(record.groups.iter().filter_map(|(stamp, group)| {
         group[0]
             .as_ref()
@@ -1023,6 +1408,21 @@ pub(super) fn trim_record(record: &mut Record) -> Result<(), StateError> {
         } else if let Some(stamp) = oldest {
             record.groups.remove(&stamp);
             record.paths.retain(|path| !group_path(path, &stamp));
+        } else if let Some(stamp) = record
+            .warnings
+            .keys()
+            .min_by_key(|stamp| {
+                record
+                    .paths
+                    .iter()
+                    .position(|path| group_path(path, stamp))
+                    .unwrap_or(usize::MAX)
+            })
+            .cloned()
+        {
+            record.warnings.remove(&stamp);
+            record.groups.remove(&stamp);
+            record.paths.retain(|path| !group_path(path, &stamp));
         } else {
             return Err(StateError::Unavailable("the unfinished recovery exceeds the bounded notice; all files and its journal were kept".into()));
         }
@@ -1039,6 +1439,13 @@ pub(super) fn trim_record(record: &mut Record) -> Result<(), StateError> {
     });
     while warnings.len() > super::MAX_RECORD_PATHS {
         warnings.pop_first();
+    }
+    for text in warnings.values_mut() {
+        let mut end = text.len().min(4096);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
     }
     Ok(())
 }
@@ -1087,8 +1494,9 @@ pub(in crate::state) fn check_sources(dir: &Path, record: &Record) -> Result<(),
                 )));
             }
             None if record.frozen => {
+                let database = short_name(&target(dir, &record.stamp, ""));
                 return Err(StateError::Quarantine(format!(
-                    "{} appeared after recovery began and must be kept separate",
+                    "Committed changes may be missing: {} appeared after recovery began and must be kept separate from {database}",
                     short_name(&source)
                 )));
             }
@@ -1106,8 +1514,16 @@ pub(in crate::state) fn check_destinations(dir: &Path, record: &Record) -> Resul
         let from = dir.join(format!("{DB}{suffix}"));
         let to = destination(dir, record, suffix);
         let source_exists = from.exists();
-        let unrecorded_sidecar = !suffix.is_empty() && !recorded(record, &to);
-        let wrong_identity = record.planned.contains_key(suffix) && !recorded(record, &to);
+        let unlisted_wal = suffix == "-wal"
+            && record.groups.values().any(|group| {
+                group[0]
+                    .as_ref()
+                    .and_then(|database| database.incomplete.as_ref())
+                    .is_some_and(|name| name == &short_name(&to))
+            });
+        let unrecorded_sidecar = !suffix.is_empty() && !recorded(record, &to) && !unlisted_wal;
+        let wrong_identity =
+            record.planned.contains_key(suffix) && !recorded(record, &to) && !unlisted_wal;
         // A restored active DB cannot conflict with an already copied WAL
         // belonging to another archived database group.
         let shares_main = record.destinations.get(suffix).unwrap_or(&record.stamp)

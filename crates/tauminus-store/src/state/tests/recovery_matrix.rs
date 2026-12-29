@@ -7,10 +7,10 @@
 
 use super::*;
 
-mod checkpoint_policy {
+pub(super) mod checkpoint_policy {
     use super::*;
 
-    pub(super) fn archived_pair(phase: u8, legacy: bool) -> Dir {
+    pub(in crate::state::tests) fn archived_pair(phase: u8, legacy: bool) -> Dir {
         let dir = Dir::new("checkpoint-policy");
         partial_archive_with_distinct_wals(&dir);
         fs::remove_file(preserved(&dir, "-wal")).unwrap();
@@ -703,10 +703,10 @@ fn a_later_group_error_keeps_an_earlier_saved_partial_warning() {
     }
 }
 
-mod informed_partial_choice {
+pub(super) mod informed_partial_choice {
     use super::*;
 
-    pub(super) fn pending_without_original_wal(replacement: Option<bool>) -> Dir {
+    pub(in crate::state::tests) fn pending_without_original_wal(replacement: Option<bool>) -> Dir {
         let dir = Dir::new("observed-partial-choice");
         let (_, foreign) = partial_archive_with_distinct_wals(&dir);
         fs::remove_file(preserved(&dir, "-wal")).unwrap();

@@ -38,6 +38,10 @@ impl Copies {
         }
     }
 
+    pub(super) fn append(&mut self, other: &mut Self) {
+        self.entries.append(&mut other.entries);
+    }
+
     pub(super) fn published(&mut self, record: &Record) {
         for entry in &mut self.entries {
             entry.published = record

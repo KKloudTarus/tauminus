@@ -230,6 +230,8 @@ pub struct QuarantineNotice {
     pub generation: String,
     pub folder: String,
     pub files: Vec<String>,
+    /// Preserved names that are no longer at their recorded path.
+    pub missing: Vec<String>,
     /// Preserved groups whose committed contents could not be established.
     pub warnings: Vec<String>,
 }

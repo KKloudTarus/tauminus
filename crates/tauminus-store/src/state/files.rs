@@ -13,6 +13,10 @@
 
 mod groups;
 mod staged;
+#[cfg(test)]
+pub(super) fn trim_record_for_test(record: &mut Record) -> Result<(), StateError> {
+    groups::trim_record(record)
+}
 use groups::{
     VerifiedGroups, archive_member_matches, freeze_pending_groups, is_complete,
     observe_active_group, observe_archive_member,
@@ -538,11 +542,11 @@ impl Record {
         // The store has independently opened a healthy installed workspace.
         // Unresolved archives remain strict recovery inputs, but cannot turn
         // that workspace into a read-only session or hide its warning.
-        let (warnings, unresolved) = VerifiedGroups::notice_state(dir, self);
+        let (warnings, unresolved, extra_files) = VerifiedGroups::notice_state(dir, self);
         // The record is read back from disk, so only names that exist in the
         // folder are shown; a name with a path in it reduces to its last part.
         // An expected archive member that is missing stays listed as unresolved.
-        let files: Vec<String> = self
+        let mut files: Vec<String> = self
             .paths
             .iter()
             .filter_map(|p| Path::new(p).file_name())
@@ -551,11 +555,22 @@ impl Record {
             })
             .map(|n| n.to_string_lossy().into_owned())
             .collect();
+        for name in extra_files {
+            if !files.contains(&name) {
+                files.push(name);
+            }
+        }
+        let missing: Vec<String> = files
+            .iter()
+            .filter(|name| unresolved.contains(*name))
+            .cloned()
+            .collect();
         let generation = notice_generation(generation, &files, &warnings);
         QuarantineNotice {
             generation,
             folder: dir.display().to_string(),
             files,
+            missing,
             warnings,
         }
     }
@@ -614,20 +629,65 @@ pub(super) fn prepare_notice_archives(
         groups: previous.groups.clone(),
         ..ArchivePlan::default()
     };
+    let mut extra_warnings = std::collections::BTreeMap::new();
     for (stamp, members) in &groups {
         if !verified.can_rebuild(stamp) {
             continue;
         }
         if !is_complete(dir, stamp, members) {
-            rebuild_archive_group(dir, &previous, &verified, stamp, now_secs, &mut plan)?;
-            plan.groups.remove(stamp);
+            match rebuild_archive_group(dir, &previous, &verified, stamp, now_secs, &mut plan) {
+                Ok(Some(new_stamp)) => {
+                    plan.groups.remove(stamp);
+                    if record.warnings.contains_key(stamp) {
+                        plan.warning_moves.push((stamp.clone(), new_stamp));
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    let names: Vec<_> = (0..SUFFIXES.len())
+                        .filter(|index| members[*index].is_some())
+                        .map(|index| short_name(&target(dir, stamp, SUFFIXES[index])))
+                        .collect();
+                    let names = if names.is_empty() {
+                        vec![short_name(&target(dir, stamp, ""))]
+                    } else {
+                        names
+                    };
+                    extra_warnings.insert(
+                        stamp.clone(),
+                        format!(
+                            "Committed changes may be missing: {} could not be verified. Keep the surviving files together for recovery.",
+                            names.join(" with ")
+                        ),
+                    );
+                }
+            }
         }
     }
-    if record != previous || record.groups != plan.groups || record.paths != plan.paths {
+    for (original, path) in verified.unlisted_wals() {
+        let _ = copy_unlisted_wal(dir, path, original, now_secs, &mut plan);
+    }
+    let current_warnings = verified.warning_map(dir);
+    let mut warnings = record.warnings.clone();
+    for (stamp, warning) in extra_warnings {
+        warnings.entry(stamp).or_insert(warning);
+    }
+    merge_saved_warnings(&mut warnings, &current_warnings, false);
+    for (old, new) in &plan.warning_moves {
+        if let Some(text) = warnings.remove(old) {
+            warnings.entry(new.clone()).or_insert(text);
+        }
+    }
+    if record != previous
+        || record.groups != plan.groups
+        || record.paths != plan.paths
+        || record.warnings != warnings
+    {
         record.planned.clone_from(&previous.planned);
         record.wal_digest.clone_from(&previous.wal_digest);
         record.groups = plan.groups;
         record.paths = plan.paths;
+        record.warnings = warnings;
         groups::trim_record(&mut record)?;
         sync_dir(dir)?;
         publish_record(dir, &record, Some(&mut plan.copies))?;
@@ -822,7 +882,7 @@ pub(super) fn begin(dir: &Path, now_secs: u64, earlier: Vec<String>) -> Result<R
     let mut groups = ArchiveGroups::new();
     if let Some(previous) = previous.as_ref() {
         let carried = VerifiedGroups::carried(dir, previous)?;
-        warnings.extend(carried.warnings);
+        merge_saved_warnings(&mut warnings, &carried.warnings, true);
         groups = carried.groups;
     }
     let stamp = free_stamp_avoiding(dir, now_secs, &groups.keys().cloned().collect())?;
@@ -896,7 +956,18 @@ pub(super) fn retarget(
         ..ArchivePlan::default()
     };
     for group in previous.groups.keys() {
-        rebuild_archive_group(dir, previous, &verified, group, now_secs, &mut plan)?;
+        if !verified.can_rebuild(group) {
+            continue;
+        }
+        if let Some(new_stamp) =
+            rebuild_archive_group(dir, previous, &verified, group, now_secs, &mut plan)?
+            && previous.warnings.contains_key(group)
+        {
+            plan.warning_moves.push((group.clone(), new_stamp));
+        }
+    }
+    for (original, path) in verified.unlisted_wals() {
+        copy_unlisted_wal(dir, path, original, now_secs, &mut plan)?;
     }
     for suffix in planned.keys() {
         if plan.destinations.contains_key(suffix) {
@@ -931,6 +1002,14 @@ pub(super) fn retarget(
             })?;
     }
     plan.paths.push(archived_record);
+    let mut warnings = previous.warnings.clone();
+    for (old, new) in &plan.warning_moves {
+        if let Some(text) = warnings.remove(old) {
+            warnings.entry(new.clone()).or_insert(text);
+        }
+    }
+    let current_warnings = verified.warning_map(dir);
+    merge_saved_warnings(&mut warnings, &current_warnings, true);
     let mut record = Record {
         phase: Phase::Renaming,
         stamp,
@@ -940,7 +1019,7 @@ pub(super) fn retarget(
         frozen: true,
         destinations: plan.destinations,
         groups: plan.groups,
-        warnings: previous.warnings.clone(),
+        warnings,
     };
     groups::trim_record(&mut record)?;
     publish_record(dir, &record, Some(&mut plan.copies))?;
@@ -955,6 +1034,7 @@ struct ArchivePlan {
     groups: ArchiveGroups,
     first: Option<String>,
     copies: staged::Copies,
+    warning_moves: Vec<(String, String)>,
 }
 
 fn reserve_archive_group(
@@ -975,22 +1055,31 @@ fn rebuild_archive_group(
     group: &str,
     now_secs: u64,
     plan: &mut ArchivePlan,
-) -> Result<(), StateError> {
+) -> Result<Option<String>, StateError> {
     let mut sources = Vec::new();
     for suffix in SUFFIXES {
         if let Some(source) = verified.source_for(dir, previous, group, suffix)? {
             sources.push((suffix, source));
         }
     }
-    plan.paths.retain(|name| {
+    if sources.is_empty() {
+        return Ok(None);
+    }
+    let mut local = ArchivePlan {
+        paths: plan.paths.clone(),
+        reserved: plan.reserved.clone(),
+        destinations: plan.destinations.clone(),
+        groups: plan.groups.clone(),
+        first: plan.first.clone(),
+        copies: staged::Copies::default(),
+        warning_moves: Vec::new(),
+    };
+    local.paths.retain(|name| {
         SUFFIXES
             .iter()
             .all(|suffix| Path::new(name).file_name() != target(dir, group, suffix).file_name())
     });
-    if sources.is_empty() {
-        return Ok(());
-    }
-    let stamp = reserve_archive_group(dir, now_secs, plan)?;
+    let stamp = reserve_archive_group(dir, now_secs, &mut local)?;
     let mut members = [None, None, None];
     for (suffix, source) in sources {
         let index = suffix_index(suffix);
@@ -1004,7 +1093,7 @@ fn rebuild_archive_group(
             before.incomplete.clone_from(&expected.incomplete);
         }
         if source == dir.join(format!("{DB}{suffix}")) {
-            plan.destinations.insert(suffix.to_owned(), stamp.clone());
+            local.destinations.insert(suffix.to_owned(), stamp.clone());
             members[index] = Some(before);
         } else {
             if let Some(bytes) = before
@@ -1019,7 +1108,7 @@ fn rebuild_archive_group(
                 });
             }
             let copy = target(dir, &stamp, suffix);
-            copy_no_replace(&source, &copy, &mut plan.copies).map_err(|_| {
+            copy_no_replace(&source, &copy, &mut local.copies).map_err(|_| {
                 StateError::Unavailable(
                     "the partially moved workspace could not be copied under an independent name"
                         .into(),
@@ -1028,7 +1117,7 @@ fn rebuild_archive_group(
             let mut copied = observe_archive_member(&copy, index)?;
             copied.checkpoint.clone_from(&before.checkpoint);
             copied.incomplete.clone_from(&before.incomplete);
-            plan.copies.seal(&copy, index, copied.proof.clone());
+            local.copies.seal(&copy, index, copied.proof.clone());
             if copied.proof != before.proof
                 || !archive_member_matches(&source, &before, index)
                 || previous
@@ -1053,10 +1142,51 @@ fn rebuild_archive_group(
                 proof: before.proof,
             });
             members[index] = Some(copied);
-            plan.paths.push(copy.display().to_string());
+            local.paths.push(copy.display().to_string());
         }
     }
-    plan.groups.insert(stamp, members);
+    local.groups.insert(stamp.clone(), members);
+    plan.paths = local.paths;
+    plan.reserved = local.reserved;
+    plan.destinations = local.destinations;
+    plan.groups = local.groups;
+    plan.first = local.first;
+    plan.copies.append(&mut local.copies);
+    Ok(Some(stamp))
+}
+
+fn copy_unlisted_wal(
+    dir: &Path,
+    source: &Path,
+    original_stamp: &str,
+    now_secs: u64,
+    plan: &mut ArchivePlan,
+) -> Result<(), StateError> {
+    let stamp = reserve_archive_group(dir, now_secs, plan)?;
+    let before = observe_archive_member(source, 1)?;
+    let copy = target(dir, &stamp, "-wal");
+    copy_no_replace(source, &copy, &mut plan.copies).map_err(|_| {
+        StateError::Unavailable(
+            "the separately kept WAL could not be copied under an independent name".into(),
+        )
+    })?;
+    let mut copied = observe_archive_member(&copy, 1)?;
+    plan.copies.seal(&copy, 1, copied.proof.clone());
+    if copied.proof != before.proof || !archive_member_matches(source, &before, 1) {
+        return Err(StateError::Unavailable(
+            "an original changed while its recovery copy was made; the previous journal was kept"
+                .into(),
+        ));
+    }
+    copied.origin = Some(ArchiveOrigin {
+        stamp: original_stamp.to_owned(),
+        identity: before.identity,
+        proof: before.proof,
+    });
+    let mut group = [None, None, None];
+    group[1] = Some(copied);
+    plan.groups.insert(stamp, group);
+    plan.paths.push(copy.display().to_string());
     Ok(())
 }
 
@@ -1162,6 +1292,45 @@ pub(super) fn record_warnings(
     record: &Record,
 ) -> Result<std::collections::BTreeMap<String, String>, StateError> {
     Ok(VerifiedGroups::read(dir, record)?.warning_map(dir))
+}
+
+fn is_missing_warning(text: &str) -> bool {
+    text.contains("is missing at this path")
+}
+
+/// Saved warnings are only added to. A stale missing warning goes when its
+/// file is back, and a rebuild keeps the warning under its new stamp.
+pub(super) fn merge_saved_warnings(
+    saved: &mut std::collections::BTreeMap<String, String>,
+    current: &std::collections::BTreeMap<String, String>,
+    add_new: bool,
+) {
+    saved.retain(|stamp, text| {
+        !is_missing_warning(text)
+            || current
+                .get(stamp)
+                .is_some_and(|now| is_missing_warning(now))
+    });
+    if !add_new {
+        return;
+    }
+    for (stamp, text) in current {
+        if is_missing_warning(text) {
+            match saved.get_mut(stamp) {
+                Some(existing) if is_missing_warning(existing) => existing.clone_from(text),
+                Some(_) => {}
+                None => {
+                    saved.insert(stamp.clone(), text.clone());
+                }
+            }
+        } else {
+            saved.entry(stamp.clone()).or_insert_with(|| text.clone());
+        }
+    }
+}
+
+pub(super) fn save_record(dir: &Path, record: &mut Record) -> Result<(), StateError> {
+    write_record(dir, record)
 }
 
 /// Check the entire frozen set before the first mutation, also when a prompt

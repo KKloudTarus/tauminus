@@ -801,6 +801,17 @@ fn recheck_choice(dir: &Path, expected: &StateError) -> Result<(), StateError> {
         Err(error @ (StateError::Quarantine(_) | StateError::TooLarge { .. })) => error,
         Err(error) => return Err(error),
         Ok(Some(record)) if record.phase != Phase::NoticePending => {
+            if record.phase == Phase::Creating
+                && let Err(current) = check_creating_sidecars(dir)
+            {
+                return if &current == expected {
+                    Ok(())
+                } else {
+                    Err(StateError::Unavailable(
+                        "the recovery condition changed; quit and restart Tauminus to review it before choosing Start empty again".into(),
+                    ))
+                };
+            }
             if record.phase == Phase::Renaming
                 && let Err(current) = files::check_diagnosable(dir, &record)
             {
@@ -893,10 +904,10 @@ fn advance(dir: &Path, now_secs: u64, mut record: Record) -> Result<(Record, boo
             }
         }
         // The phase 2 record must be durable before a fresh state.db can
-        // appear beside the moved files.
-        if let Ok(warnings) = files::record_warnings(dir, &record) {
-            record.warnings.extend(warnings);
-        }
+        // appear beside the moved files, with its warnings already saved.
+        let warnings = files::record_warnings(dir, &record)?;
+        files::merge_saved_warnings(&mut record.warnings, &warnings, true);
+        files::save_record(dir, &mut record)?;
         files::sync_dir(dir)?;
         made = create_fresh(dir)?;
         record = files::notice_pending(dir, record)?;

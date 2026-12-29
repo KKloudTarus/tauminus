@@ -196,18 +196,33 @@ function NoticeBody({ notice }: { notice: StateNoticeView }) {
     );
   }
   if (notice.kind === "setAside") {
+    const missing = new Set(notice.missing ?? []);
+    const kept = notice.files.filter((file) => !missing.has(file));
+    const gone = notice.files.filter((file) => missing.has(file));
     return (
       <>
         <p>
           The file with your tabs and device settings was damaged or could not be used, so Tauminus
-          started with an empty one. Nothing was deleted: the old file is in this folder.
+          started with an empty one. Nothing was deleted:{" "}
+          {gone.length === 0
+            ? "the old file is in this folder."
+            : "the surviving files are in this folder; names marked missing are no longer at these paths."}
         </p>
         <Folder path={notice.folder} />
-        {notice.files.length > 0 && (
+        {kept.length > 0 && (
           <ul aria-label="Files kept" className="space-y-1">
-            {notice.files.map((file) => (
+            {kept.map((file) => (
               <li key={file} className="select-text break-all font-mono text-[12px]">
                 {file}
+              </li>
+            ))}
+          </ul>
+        )}
+        {gone.length > 0 && (
+          <ul aria-label="Files missing at this path" className="space-y-1">
+            {gone.map((file) => (
+              <li key={file} className="select-text break-all font-mono text-[12px]">
+                {file} (missing at this path)
               </li>
             ))}
           </ul>

@@ -474,7 +474,7 @@ export const commands = {
 	 */
 	stateNotice: () => typedError<
 /**  The file was set aside and an empty one is in use. */
-{ kind: "setAside"; folder: string; files: string[]; warnings: string[]; generation: string } | 
+{ kind: "setAside"; folder: string; files: string[]; missing: string[]; warnings: string[]; generation: string } | 
 /**  The file could not be opened, so this run saves no device state. */
 { kind: "unavailable"; folder: string; reason: string; canStartEmpty: boolean } | 
 /**  The user started empty; the next start opens the new file. */
@@ -4320,7 +4320,7 @@ export type StartupView = {
 
 export type StateNoticeView = 
 /**  The file was set aside and an empty one is in use. */
-{ kind: "setAside"; folder: string; files: string[]; warnings: string[]; generation: string } | 
+{ kind: "setAside"; folder: string; files: string[]; missing: string[]; warnings: string[]; generation: string } | 
 /**  The file could not be opened, so this run saves no device state. */
 { kind: "unavailable"; folder: string; reason: string; canStartEmpty: boolean } | 
 /**  The user started empty; the next start opens the new file. */

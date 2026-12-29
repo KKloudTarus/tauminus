@@ -15,6 +15,7 @@ import { StateNotice } from "./StateNotice.tsx";
 const FOLDER = "C:\\Users\\me\\AppData\\Roaming\\tauminus";
 const SET_ASIDE: Extract<StateNoticeView, { kind: "setAside" }> = {
   kind: "setAside",
+  missing: [],
   warnings: [],
   generation: "displayed-notice",
   folder: FOLDER,
@@ -151,6 +152,23 @@ it.each([
     }
   },
 );
+
+it("marks names missing at this path apart from files kept", async () => {
+  const missingName = "state.db.broken-20261225-wal";
+  const notice = { ...SET_ASIDE, missing: [missingName] };
+  const client = fakeStateNotice(notice);
+  await render(<StateNotice client={client} onQuit={() => {}} />);
+  await expect
+    .element(dialog().getByRole("list", { name: "Files kept" }))
+    .toHaveTextContent(SET_ASIDE.files[0]!);
+  await expect
+    .element(dialog().getByRole("list", { name: "Files kept" }))
+    .not.toHaveTextContent(missingName);
+  await expect
+    .element(dialog().getByRole("list", { name: "Files missing at this path" }))
+    .toHaveTextContent(`${missingName} (missing at this path)`);
+  await expect.element(dialog().getByText(/surviving files are in this folder/)).toBeVisible();
+});
 
 it("keeps the missing-commit warning until the notice is dismissed", async () => {
   const warning =

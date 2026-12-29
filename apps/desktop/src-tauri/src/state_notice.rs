@@ -71,6 +71,7 @@ pub(crate) enum StateNoticeView {
     SetAside {
         folder: String,
         files: Vec<String>,
+        missing: Vec<String>,
         warnings: Vec<String>,
         generation: String,
     },
@@ -103,6 +104,7 @@ pub(crate) async fn state_notice(
                 generation: n.generation,
                 folder: n.folder,
                 files: n.files,
+                missing: n.missing,
                 warnings: n.warnings,
             }));
         }
