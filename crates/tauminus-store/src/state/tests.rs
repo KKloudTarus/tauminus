@@ -454,6 +454,17 @@ fn garbage() -> Vec<u8> {
     vec![b'x'; 4096]
 }
 
+fn file_image(dir: &Dir) -> Vec<(String, Vec<u8>)> {
+    dir.names()
+        .into_iter()
+        .filter(|name| name != "state.db.lock")
+        .map(|name| {
+            let bytes = fs::read(dir.0.join(&name)).unwrap();
+            (name, bytes)
+        })
+        .collect()
+}
+
 #[test]
 fn data_survives_a_reopen() {
     let dir = Dir::new("reopen");
@@ -2811,6 +2822,131 @@ fn review_a_later_quarantine_never_lists_an_earlier_database_with_a_foreign_side
     check_finished_archive_sidecar("later-quarantine");
 }
 
+#[test]
+fn review_legacy_journal_naming_a_listed_database_refuses_competing_wals() {
+    let dir = Dir::new("listed-database-competing-wals");
+    partial_archive_with_distinct_wals(&dir);
+    write_record(&dir, 1, &[preserved(&dir, "")]);
+    let before = file_image(&dir);
+    let refusal = open_err(&dir);
+    assert!(matches!(refusal, StateError::Quarantine(_)), "{refusal:?}");
+    assert_eq!(file_image(&dir), before);
+    for now in [NOW + 10, NOW + 20] {
+        let error = SqliteStateStore::start_empty_after(&dir.0, now, &refusal).unwrap_err();
+        assert!(matches!(error, StateError::Quarantine(_)), "{error:?}");
+        let reason = error.to_string();
+        for name in [
+            format!("state.db.broken-{STAMP}"),
+            format!("state.db.broken-{STAMP}-wal"),
+            "state.db-wal".into(),
+            "state.db".into(),
+        ] {
+            assert!(reason.contains(&name), "{reason}");
+        }
+        assert_eq!(file_image(&dir), before);
+    }
+}
+
+fn newer_phase_one_missing_wal(replacement: bool) -> Dir {
+    let dir = Dir::new("newer-schema-partial-wal");
+    let (_, foreign_wal) = partial_archive_with_distinct_wals(&dir);
+    fs::remove_file(preserved(&dir, "-wal")).unwrap();
+    fs::rename(preserved(&dir, ""), dir.db()).unwrap();
+    files::begin(&dir.0, NOW, vec![]).unwrap();
+    if replacement {
+        fs::write(dir.0.join("state.db-wal"), &foreign_wal).unwrap();
+    } else {
+        fs::rename(
+            dir.0.join("state.db-wal"),
+            dir.0.join("original-wal-kept-elsewhere"),
+        )
+        .unwrap();
+    }
+    dir
+}
+
+#[test]
+fn review_newer_schema_with_partial_archive_warns_before_consent() {
+    for replacement in [false, true] {
+        let dir = newer_phase_one_missing_wal(replacement);
+        let refusal = open_err(&dir);
+        let shown = refusal.to_string();
+        assert!(
+            shown.contains("Committed changes may be missing"),
+            "{replacement}: {shown}"
+        );
+        assert!(
+            shown.contains(&format!("state.db.broken-{STAMP}")),
+            "{replacement}: {shown}"
+        );
+        assert!(
+            shown.contains(&format!("state.db.broken-{STAMP}-wal")),
+            "{replacement}: {shown}"
+        );
+        if replacement {
+            assert!(shown.contains("state.db-wal"), "{replacement}: {shown}");
+        }
+        let choice = SqliteStateStore::recovery_choice(&dir.0, &refusal)
+            .unwrap_or_else(|why| panic!("{replacement}: {why:?}"));
+        let opened = SqliteStateStore::start_empty_for_choice(&dir.0, NOW + 10, &choice)
+            .unwrap_or_else(|why| panic!("{replacement}: {why:?}"));
+        drop(opened.store);
+        for now in [NOW + 10, NOW + 20, NOW + 30] {
+            let reopened = SqliteStateStore::open_at(&dir.0, now).unwrap();
+            let notice = reopened.notice.unwrap();
+            let shown = notice.warnings.join(" ");
+            assert!(
+                shown.contains("Committed changes may be missing"),
+                "{replacement} at {now}: {notice:?}"
+            );
+            assert!(
+                shown.contains(&format!("state.db.broken-{STAMP}-wal")),
+                "{replacement} at {now}: {notice:?}"
+            );
+            for name in &notice.files {
+                if name.ends_with("-wal")
+                    || (name.starts_with("state.db.broken-") && !name.ends_with("-shm"))
+                {
+                    assert!(shown.contains(name), "{replacement} at {now}: {notice:?}");
+                }
+            }
+            if replacement {
+                assert!(
+                    shown.contains("separate") && shown.contains("-wal"),
+                    "{replacement}: {notice:?}"
+                );
+            }
+            futures_block(reopened.store.put_setting("theme".into(), "light".into())).unwrap();
+            drop(reopened.store);
+        }
+    }
+}
+
+#[test]
+fn review_phase_two_legacy_journal_persists_verified_proofs_before_a_fresh_database() {
+    let dir = Dir::new("phase-two-legacy-proofs");
+    let (_, foreign_wal) = archived_in_phase_two(&dir, true);
+    fs::remove_file(preserved(&dir, "-shm")).unwrap();
+    write_record(&dir, 2, &[preserved(&dir, ""), preserved(&dir, "-wal")]);
+    let first = SqliteStateStore::open_at(&dir.0, NOW + 1).unwrap();
+    drop(first.store);
+    fs::write(preserved(&dir, "-wal"), &foreign_wal).unwrap();
+    for now in [NOW + 2, NOW + 3] {
+        let opened = SqliteStateStore::open_at(&dir.0, now).unwrap();
+        let shown = format!("{:?}", opened.notice.unwrap());
+        assert!(
+            shown.contains("Committed changes may be missing"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains(&format!("state.db.broken-{STAMP}-wal")),
+            "{shown}"
+        );
+        futures_block(opened.store.put_setting("theme".into(), "light".into())).unwrap();
+        drop(opened.store);
+    }
+}
+
 fn check_finished_archive_sidecar(stage: &str) {
     let dir = Dir::new("finished-archive-foreign-sidecar");
     let (_, foreign_wal) = archived_in_phase_two(&dir, false);
@@ -3797,6 +3933,7 @@ fn a_record_keeps_only_its_latest_paths() {
         groups: std::collections::BTreeMap::default(),
         frozen: false,
         destinations: std::collections::BTreeMap::default(),
+        warnings: std::collections::BTreeMap::default(),
     };
     files::notice_pending(&dir.0, record).unwrap();
     let read = files::read_record(&dir.0).unwrap().unwrap();

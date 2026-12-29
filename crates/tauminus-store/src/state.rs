@@ -246,7 +246,7 @@ impl SqliteStateStore {
         let mut fresh_made = false;
         let mut resumed = false;
         if reset && let Some(current) = record.clone().filter(|r| r.phase != Phase::NoticePending) {
-            match advance(dir, current.clone()) {
+            match advance(dir, now_secs, current.clone()) {
                 Ok((done, made)) => {
                     fresh_made = made;
                     resumed = true;
@@ -310,7 +310,7 @@ impl SqliteStateStore {
                 files::sync_dir(dir)?;
                 record = Some(current);
             } else {
-                let (current, made) = advance(dir, current)?;
+                let (current, made) = advance(dir, now_secs, current)?;
                 fresh_made = fresh_made || made;
                 record = Some(current);
             }
@@ -323,7 +323,7 @@ impl SqliteStateStore {
                 // fails is an environment problem and is not moved.
                 Some(_) if !fresh_made => {
                     let started = begin(dir, now_secs, record.take())?;
-                    let (current, _) = advance(dir, started)?;
+                    let (current, _) = advance(dir, now_secs, started)?;
                     record = Some(current);
                     connect(&files::main_path(dir)).map_err(Failure::into_error)?
                 }
@@ -666,6 +666,13 @@ fn prepare_completed_record(
     {
         match files::prepare_notice_archives(dir, now_secs, record.clone()) {
             Ok(prepared) => Ok(prepared),
+            // Finished archives say nothing about the active database, which
+            // is diagnosed next. Its own recovery carries their warnings on.
+            Err(StateError::Quarantine(_))
+                if record.phase == Phase::NoticePending && files::main_path(dir).exists() =>
+            {
+                Ok(record)
+            }
             Err(error) => {
                 keep_healthy_workspace(dir, error)?;
                 Ok(files::read_record(dir)?.unwrap_or(record))
@@ -687,12 +694,25 @@ fn keep_healthy_workspace(dir: &Path, archive_error: StateError) -> Result<(), S
     }
 }
 
+/// A schema or size refusal must not hide a missing recovery member.
+fn prefer_member_warning(dir: &Path, record: &Record, error: StateError) -> StateError {
+    if matches!(
+        error,
+        StateError::NewerVersion { .. } | StateError::TooLarge { .. }
+    ) && let Err(partial) = files::check_members(dir, record)
+    {
+        return partial;
+    }
+    error
+}
+
 /// A pending move cannot establish that the current source is still damaged.
 fn recheck_phase_one(dir: &Path, reset: bool, record: &Record) -> Result<(), StateError> {
     if record.phase != Phase::Renaming {
         return Ok(());
     }
     if let Err(error) = files::check_diagnosable(dir, record) {
+        let error = prefer_member_warning(dir, record, error);
         // A fresh explicit choice can retarget the changed set. Ordinary
         // startup must not diagnose it using another database's sidecars.
         return if reset
@@ -716,7 +736,22 @@ fn recheck_phase_one(dir: &Path, reset: bool, record: &Record) -> Result<(), Sta
             "state.db can be read, but an earlier state.db.quarantine record is still present; the files were left unchanged for recovery".into(),
         )),
         Ok(Health::Corrupt(_)) => Ok(()),
-        Err(StateError::NewerVersion { .. } | StateError::TooLarge { .. }) if reset => Ok(()),
+        Err(error @ (StateError::NewerVersion { .. } | StateError::TooLarge { .. })) => {
+            let error = prefer_member_warning(dir, record, error);
+            if reset
+                && matches!(
+                    error,
+                    StateError::Quarantine(_)
+                        | StateError::Corrupt(_)
+                        | StateError::NewerVersion { .. }
+                        | StateError::TooLarge { .. }
+                )
+            {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        }
         Err(error) => Err(error),
     }
 }
@@ -769,6 +804,7 @@ fn recheck_choice(dir: &Path, expected: &StateError) -> Result<(), StateError> {
             if record.phase == Phase::Renaming
                 && let Err(current) = files::check_diagnosable(dir, &record)
             {
+                let current = prefer_member_warning(dir, &record, current);
                 return if &current == expected {
                     Ok(())
                 } else {
@@ -790,7 +826,7 @@ fn recheck_choice(dir: &Path, expected: &StateError) -> Result<(), StateError> {
             }
             match files::diagnose(dir) {
                 Err(error @ (StateError::NewerVersion { .. } | StateError::TooLarge { .. })) => {
-                    error
+                    prefer_member_warning(dir, &record, error)
                 }
                 Ok(Health::Corrupt(_)) if record.phase == Phase::Creating => {
                     StateError::Quarantine(
@@ -836,7 +872,7 @@ fn recheck_choice(dir: &Path, expected: &StateError) -> Result<(), StateError> {
 /// Drives a record to phase 3: finishes the renames (phase 1), creates the
 /// fresh database (phase 2) and records that the notice is pending. Returns
 /// whether this call created the fresh database.
-fn advance(dir: &Path, mut record: Record) -> Result<(Record, bool), StateError> {
+fn advance(dir: &Path, now_secs: u64, mut record: Record) -> Result<(Record, bool), StateError> {
     let mut made = false;
     // Once the fresh database is in place only the notice is left to record.
     // Reading an archive may change it by then, which must not block a start.
@@ -847,11 +883,20 @@ fn advance(dir: &Path, mut record: Record) -> Result<(Record, bool), StateError>
         record = files::finish_renames(dir, record)?;
     }
     if record.phase == Phase::Creating {
-        if let Err(error) = files::validate_notice_archives(dir, &record) {
-            keep_healthy_workspace(dir, error)?;
+        // Persist the verified members and their proofs before the fresh
+        // database is installed, so a later restart can still verify them.
+        match files::prepare_notice_archives(dir, now_secs, record.clone()) {
+            Ok(prepared) => record = prepared,
+            Err(error) => {
+                keep_healthy_workspace(dir, error)?;
+                record = files::read_record(dir)?.unwrap_or(record);
+            }
         }
         // The phase 2 record must be durable before a fresh state.db can
         // appear beside the moved files.
+        if let Ok(warnings) = files::record_warnings(dir, &record) {
+            record.warnings.extend(warnings);
+        }
         files::sync_dir(dir)?;
         made = create_fresh(dir)?;
         record = files::notice_pending(dir, record)?;

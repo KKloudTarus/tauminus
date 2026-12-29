@@ -196,11 +196,6 @@ function NoticeBody({ notice }: { notice: StateNoticeView }) {
           started with an empty one. Nothing was deleted: the old file is in this folder.
         </p>
         <Folder path={notice.folder} />
-        {notice.warnings.map((warning) => (
-          <p key={warning} role="note" className="select-text break-words">
-            {warning}
-          </p>
-        ))}
         {notice.files.length > 0 && (
           <ul aria-label="Files kept" className="space-y-1">
             {notice.files.map((file) => (
@@ -210,6 +205,11 @@ function NoticeBody({ notice }: { notice: StateNoticeView }) {
             ))}
           </ul>
         )}
+        {notice.warnings.map((warning) => (
+          <p key={warning} role="note" className="select-text break-words">
+            {warning}
+          </p>
+        ))}
       </>
     );
   }

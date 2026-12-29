@@ -4,7 +4,7 @@
 //! One membership decision for moving, rebuilding, carrying and displaying
 //! recovery groups. Callers may choose an operation, never invent a pairing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use super::{
@@ -23,6 +23,8 @@ pub(super) struct VerifiedGroups {
     /// Legacy checkpoints cannot authorize a move, but must not disable an
     /// already installed workspace merely because somebody read an archive.
     unverified: BTreeSet<String>,
+    /// Expected archive members that are no longer present at their path.
+    missing: BTreeMap<String, Vec<String>>,
 }
 
 impl VerifiedGroups {
@@ -63,6 +65,7 @@ impl VerifiedGroups {
             members,
             chosen,
             unverified,
+            missing: BTreeMap::new(),
         };
         if chosen {
             verified.separate_partial_groups(dir, record)?;
@@ -70,14 +73,23 @@ impl VerifiedGroups {
         verified.release_unavailable_indexes(dir, record)?;
         // Resolve every member before a caller creates even the first copy.
         // An error in a later group must not partially change an earlier one.
+        let mut missing = BTreeMap::new();
         for (stamp, group) in &verified.members {
             if !verified.can_rebuild(stamp) {
                 continue;
             }
+            let mut names = Vec::new();
             for index in 0..SUFFIXES.len() {
-                verified.source(dir, record, stamp, group, index)?;
+                let source = verified.source(dir, record, stamp, group, index)?;
+                if group[index].is_some() && source.is_none() {
+                    names.push(short_name(&target(dir, stamp, SUFFIXES[index])));
+                }
+            }
+            if record.phase == Phase::NoticePending && !names.is_empty() {
+                missing.insert(stamp.clone(), names);
             }
         }
+        verified.missing = missing;
         verified.freeze_checkpoints(dir, record)?;
         Ok(verified)
     }
@@ -86,26 +98,67 @@ impl VerifiedGroups {
         &self.members
     }
 
-    pub(super) fn complete_groups(
-        &self,
-        dir: &Path,
-        record: &Record,
-    ) -> Result<ArchiveGroups, StateError> {
-        if !self.unverified.is_empty() {
-            return Err(conflict(
-                dir,
-                record,
-                "an unverifiable legacy archive cannot authorize another reset",
-            ));
-        }
-        Ok(self.members.clone())
-    }
-
     pub(super) fn can_rebuild(&self, stamp: &str) -> bool {
-        !self.unverified.contains(stamp)
+        !self.unverified.contains(stamp) && !self.missing.contains_key(stamp)
     }
 
-    pub(super) fn warnings(&self, dir: &Path) -> Vec<String> {
+    /// The groups of a finished recovery that another one can carry on, and
+    /// a warning for each of the others.
+    pub(super) fn carried(dir: &Path, record: &Record) -> Result<Carried, StateError> {
+        match Self::read(dir, record) {
+            Ok(verified) => Ok(verified.carry(dir)),
+            Err(StateError::Quarantine(_)) if record.phase == Phase::NoticePending => {
+                Self::carried_alone(dir, record)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn carry(&self, dir: &Path) -> Carried {
+        let mut carried = Carried {
+            warnings: self.warning_map(dir),
+            missing: self.missing.values().flatten().cloned().collect(),
+            ..Carried::default()
+        };
+        for (stamp, group) in &self.members {
+            if self.can_rebuild(stamp) && is_complete(dir, stamp, group) {
+                carried.groups.insert(stamp.clone(), group.clone());
+            } else {
+                carried
+                    .warnings
+                    .entry(stamp.clone())
+                    .or_insert_with(|| unverified_warning(dir, stamp, group));
+            }
+        }
+        carried
+    }
+
+    /// Judges each group alone, so one changed archive neither blocks nor
+    /// hides the others.
+    fn carried_alone(dir: &Path, record: &Record) -> Result<Carried, StateError> {
+        let mut carried = Carried::default();
+        for (stamp, group) in recorded_groups(dir, record)? {
+            let mut alone = record.clone();
+            alone.groups.retain(|other, _| *other == stamp);
+            alone.paths.retain(|path| group_path(path, &stamp));
+            match Self::read(dir, &alone) {
+                Ok(verified) => {
+                    let one = verified.carry(dir);
+                    carried.groups.extend(one.groups);
+                    carried.warnings.extend(one.warnings);
+                    carried.missing.extend(one.missing);
+                }
+                Err(StateError::Quarantine(_)) => {
+                    let warning = unverified_warning(dir, &stamp, &group);
+                    carried.warnings.insert(stamp, warning);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(carried)
+    }
+
+    pub(super) fn warning_map(&self, dir: &Path) -> BTreeMap<String, String> {
         let separate: Vec<_> = self
             .members
             .iter()
@@ -121,38 +174,44 @@ impl VerifiedGroups {
             )
         };
         self.members.iter().filter_map(|(stamp, group)| {
+            if let Some(names) = self.missing.get(stamp) {
+                return Some((
+                    stamp.clone(),
+                    format!(
+                        "The preserved file {} is missing at this path. Keep the surviving files together for recovery.",
+                        names.join(" and ")
+                    ),
+                ));
+            }
             let missing = if self.unverified.contains(stamp) {
                 short_name(&target(dir, stamp, "-wal"))
             } else {
                 group[0].as_ref()?.incomplete.clone()?
             };
-            Some(format!("Committed changes may be missing: {} could not be verified with {missing}. Keep the surviving files together for recovery.{separate}", short_name(&target(dir, stamp, ""))))
+            Some((stamp.clone(), format!("Committed changes may be missing: {} could not be verified with {missing}. Keep the surviving files together for recovery.{separate}", short_name(&target(dir, stamp, "")))))
         }).collect()
     }
 
-    pub(super) fn notice_warnings(dir: &Path, record: &Record) -> Vec<String> {
-        let checked = Self::read(dir, record).and_then(|verified| {
-            verified.validate_notice(dir, record)?;
-            Ok(verified.warnings(dir))
-        });
-        checked.unwrap_or_else(|error| {
-            vec![format!(
-                "Recovery files could not be verified; committed changes may be missing. {error}"
-            )]
-        })
-    }
-
-    fn validate_notice(&self, dir: &Path, record: &Record) -> Result<(), StateError> {
-        for (stamp, members) in &self.members {
-            if self.can_rebuild(stamp) && !is_complete(dir, stamp, members) {
-                return Err(conflict(
-                    dir,
-                    record,
-                    "a displayed archive does not have its verified complete membership",
+    /// What the notice warns of, and the expected names that are missing.
+    /// Saved warnings stay beside those found now.
+    pub(super) fn notice_state(dir: &Path, record: &Record) -> (Vec<String>, BTreeSet<String>) {
+        let mut warnings: Vec<String> = record.warnings.values().cloned().collect();
+        match Self::carried(dir, record) {
+            Ok(current) => {
+                for warning in current.warnings.into_values() {
+                    if !warnings.contains(&warning) {
+                        warnings.push(warning);
+                    }
+                }
+                (warnings, current.missing)
+            }
+            Err(error) => {
+                warnings.push(format!(
+                    "Recovery files could not be verified; committed changes may be missing. {error}"
                 ));
+                (warnings, BTreeSet::new())
             }
         }
-        Ok(())
     }
 
     fn freeze_checkpoints(&mut self, dir: &Path, record: &Record) -> Result<(), StateError> {
@@ -369,14 +428,52 @@ impl VerifiedGroups {
     }
 }
 
+/// What a notice says and a later recovery carries on of finished groups.
+#[derive(Default)]
+pub(super) struct Carried {
+    pub groups: ArchiveGroups,
+    pub warnings: BTreeMap<String, String>,
+    /// Expected names that are no longer at their path.
+    pub missing: BTreeSet<String>,
+}
+
+fn unverified_warning(dir: &Path, stamp: &str, group: &ArchiveGroup) -> String {
+    // The index holds no committed data.
+    let names: Vec<_> = (0..2)
+        .filter(|index| group[*index].is_some())
+        .map(|index| short_name(&target(dir, stamp, SUFFIXES[index])))
+        .collect();
+    format!(
+        "Committed changes may be missing: {} could not be verified. Keep the surviving files together for recovery.",
+        names.join(" with ")
+    )
+}
+
 fn wal_conflict(dir: &Path, record: &Record, stamp: &str) -> StateError {
+    let archived = target(dir, stamp, "-wal");
+    let active = dir.join(format!("{DB}-wal"));
+    let mut replacement = Vec::new();
+    if lexists(&archived) {
+        replacement.push(short_name(&archived));
+    }
+    if active != archived && lexists(&active) {
+        replacement.push(short_name(&active));
+    }
+    let replacement = if replacement.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ". Any replacement WAL must be kept separately ({})",
+            replacement.join(" and ")
+        )
+    };
     conflict(
         dir,
         record,
         &format!(
-            "Committed changes may be missing from {}: its original WAL {} could not be verified. Any replacement WAL must be kept separately",
+            "Committed changes may be missing from {}: its original WAL {} could not be verified{replacement}",
             short_name(&target(dir, stamp, "")),
-            short_name(&target(dir, stamp, "-wal")),
+            short_name(&archived),
         ),
     )
 }
@@ -397,7 +494,7 @@ fn recorded_groups(dir: &Path, record: &Record) -> Result<ArchiveGroups, StateEr
             else {
                 continue;
             };
-            if record.groups.contains_key(stamp) {
+            if record.groups.contains_key(stamp) || record.warnings.contains_key(stamp) {
                 continue;
             }
             let group = groups.entry(stamp.into()).or_insert([None, None, None]);
@@ -617,13 +714,6 @@ pub(super) fn is_complete(dir: &Path, stamp: &str, members: &ArchiveGroup) -> bo
     })
 }
 
-pub(in crate::state) fn validate_notice_archives(
-    dir: &Path,
-    record: &Record,
-) -> Result<(), StateError> {
-    VerifiedGroups::read(dir, record)?.validate_notice(dir, record)
-}
-
 /// A journal from main names no files and holds no identities or digests. Its
 /// database moves first and the WAL second, so one database and one WAL can
 /// be told apart from their places. With more candidates nothing on disk
@@ -646,15 +736,14 @@ fn check_legacy_pair(dir: &Path, record: &Record) -> Result<(), StateError> {
         && (lexists(&wal) || lexists(&active_wal));
     // SQLite ignores a file without the WAL header, so such a file at the
     // archive name does not compete with the WAL that is still to be moved.
-    let one_wal = lexists(&active_wal) && !may_be_wal(&wal);
-    let ambiguous_wal = database_aside
-        && lexists(&wal)
-        && !one_wal
-        && if recorded(record, &wal) {
-            lexists(&active_wal) && may_be_wal(&active_wal)
-        } else {
-            !recorded(record, &database)
-        };
+    // Two WAL headers without recorded ownership are ambiguous in every case,
+    // including when the journal names the archived database.
+    let competing_wal = if recorded(record, &wal) {
+        lexists(&active_wal) && may_be_wal(&active_wal)
+    } else {
+        !recorded(record, &database) || (lexists(&active_wal) && may_be_wal(&active_wal))
+    };
+    let ambiguous_wal = database_aside && lexists(&wal) && may_be_wal(&wal) && competing_wal;
     if ambiguous_wal || competing_database {
         return Err(conflict(
             dir,
@@ -937,6 +1026,19 @@ pub(super) fn trim_record(record: &mut Record) -> Result<(), StateError> {
         } else {
             return Err(StateError::Unavailable("the unfinished recovery exceeds the bounded notice; all files and its journal were kept".into()));
         }
+    }
+    // A warning goes with the last file it is about, which bounds them too.
+    let Record {
+        warnings,
+        groups,
+        paths,
+        ..
+    } = record;
+    warnings.retain(|stamp, _| {
+        groups.contains_key(stamp) || paths.iter().any(|path| group_path(path, stamp))
+    });
+    while warnings.len() > super::MAX_RECORD_PATHS {
+        warnings.pop_first();
     }
     Ok(())
 }

@@ -71,6 +71,63 @@ it.each([
   }
 });
 
+it.each([
+  [1200, 760],
+  [480, 320],
+])(
+  "keeps the folder and first name visible above a partial warning at %ix%i",
+  async (width, height) => {
+    const previous = [window.innerWidth, window.innerHeight] as const;
+    await page.viewport(width, height);
+    try {
+      const first = {
+        ...SET_ASIDE,
+        files: Array.from(
+          { length: 32 },
+          (_, index) => `state.db.broken-20261228T${String(index).padStart(6, "0")}Z`,
+        ),
+      };
+      const warning =
+        "Committed changes may be missing: state.db.broken-changed-first could not be verified with state.db.broken-changed-first-wal. Keep the surviving files together for recovery. These WAL files were kept separately and were not paired with this database: state.db.broken-20261226-wal, state.db.broken-20261227-wal.";
+      const changed = {
+        ...first,
+        generation: "new-generation",
+        warnings: [warning],
+        files: [
+          "state.db.broken-changed-first",
+          "state.db.broken-changed-first-wal",
+          "state.db.broken-20261226-wal",
+          "state.db.broken-20261227-wal",
+        ],
+      };
+      const client = fakeStateNotice(first);
+      vi.spyOn(client, "read").mockResolvedValueOnce(first).mockResolvedValue(changed);
+      vi.spyOn(client, "dismiss").mockRejectedValueOnce(new Error("The workspace notice changed"));
+      await render(<StateNotice client={client} onQuit={() => {}} />);
+      await expect.element(dialog()).toBeVisible();
+      const body = dialog().element().querySelector<HTMLElement>(".tm-dialog-body")!;
+      body.scrollTop = body.scrollHeight;
+      await dialog().getByRole("button", { name: "Don't show again" }).click();
+      await dialog().getByRole("button", { name: "Read current notice" }).click();
+      await expect.element(dialog().getByRole("note")).toHaveTextContent(warning);
+      await expect.poll(() => body.scrollTop).toBe(0);
+      const folder = dialog().getByText(FOLDER).element().getBoundingClientRect();
+      const name = dialog().getByText(changed.files[0]!).element().getBoundingClientRect();
+      const note = dialog().getByRole("note").element().getBoundingClientRect();
+      const bounds = body.getBoundingClientRect();
+      for (const item of [folder, name]) {
+        expect(item.top).toBeGreaterThanOrEqual(bounds.top);
+        expect(item.bottom).toBeLessThanOrEqual(bounds.bottom);
+      }
+      expect(folder.bottom).toBeLessThanOrEqual(name.top + 1);
+      expect(name.bottom).toBeLessThanOrEqual(note.top);
+      expect(dialog().element().contains(document.activeElement)).toBe(true);
+    } finally {
+      await page.viewport(...previous);
+    }
+  },
+);
+
 it("keeps the missing-commit warning until the notice is dismissed", async () => {
   const warning =
     "Committed changes may be missing: state.db.broken-20261225 could not be verified with state.db.broken-20261225-wal.";

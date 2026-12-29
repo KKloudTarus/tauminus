@@ -421,6 +421,288 @@ mod review_6539113777 {
     }
 }
 
+#[test]
+fn a_renamed_sole_standalone_archive_stays_unresolved_until_dismissal() {
+    let dir = Dir::new("renamed-sole-standalone");
+    fs::create_dir_all(&dir.0).unwrap();
+    fs::write(dir.db(), garbage()).unwrap();
+    let opened = SqliteStateStore::open_at(&dir.0, NOW).unwrap();
+    let expected = format!("state.db.broken-{STAMP}");
+    assert_eq!(opened.notice.unwrap().files, vec![expected.clone()]);
+    drop(opened.store);
+    let renamed = dir.0.join("renamed-archive-elsewhere");
+    fs::rename(dir.0.join(&expected), &renamed).unwrap();
+    let bytes = fs::read(&renamed).unwrap();
+    for now in [NOW + 10, NOW + 20] {
+        let opened = SqliteStateStore::open_at(&dir.0, now).unwrap();
+        let notice = opened.notice.unwrap();
+        assert!(notice.files.contains(&expected), "at {now}: {notice:?}");
+        let shown = notice.warnings.join(" ");
+        assert!(
+            shown.contains(&expected) && shown.contains("missing at this path"),
+            "at {now}: {notice:?}"
+        );
+        futures_block(opened.store.put_setting("theme".into(), "light".into())).unwrap();
+        if now == NOW + 20 {
+            futures_block(opened.store.dismiss_notice(notice.generation)).unwrap();
+            drop(opened.store);
+            assert!(
+                SqliteStateStore::open_at(&dir.0, now + 1)
+                    .unwrap()
+                    .notice
+                    .is_none()
+            );
+        } else {
+            drop(opened.store);
+        }
+        assert_eq!(fs::read(&renamed).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn a_missing_historical_wal_does_not_block_quarantining_a_new_damaged_database() {
+    for (main_journal, legacy) in [(false, false), (false, true), (true, true)] {
+        let dir = checkpoint_policy::archived_pair(3, legacy);
+        let journal = dir.0.join("state.db.quarantine");
+        if main_journal {
+            let value: serde_json::Value =
+                serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+            let main = serde_json::json!({
+                "phase": 3,
+                "time": value["time"],
+                "paths": value["paths"],
+            });
+            fs::write(&journal, serde_json::to_vec(&main).unwrap()).unwrap();
+        }
+        fs::rename(
+            preserved(&dir, "-wal"),
+            dir.0.join("historical-wal-kept-elsewhere"),
+        )
+        .unwrap();
+        let opened = SqliteStateStore::open_at(&dir.0, NOW + 10).unwrap();
+        let warning = opened.notice.unwrap().warnings.join(" ");
+        assert!(
+            warning.contains("Committed changes may be missing")
+                && warning.contains(&format!("state.db.broken-{STAMP}-wal")),
+            "{main_journal}: {warning}"
+        );
+        futures_block(opened.store.put_setting("theme".into(), "light".into())).unwrap();
+        drop(opened.store);
+        fs::write(dir.db(), garbage()).unwrap();
+        for now in [NOW + 20, NOW + 21] {
+            let opened = SqliteStateStore::open_at(&dir.0, now).unwrap();
+            let notice = opened.notice.unwrap();
+            let shown = notice.warnings.join(" ");
+            assert!(
+                shown.contains("Committed changes may be missing")
+                    && shown.contains(&format!("state.db.broken-{STAMP}-wal")),
+                "{main_journal} at {now}: {notice:?}"
+            );
+            let databases: Vec<_> = notice
+                .files
+                .iter()
+                .filter(|name| {
+                    name.starts_with("state.db.broken-")
+                        && !name.ends_with("-wal")
+                        && !name.ends_with("-shm")
+                })
+                .collect();
+            assert_eq!(databases.len(), 2, "{main_journal} at {now}: {notice:?}");
+            assert!(
+                databases
+                    .iter()
+                    .any(|name| *name == &format!("state.db.broken-{STAMP}")),
+                "{main_journal} at {now}: {notice:?}"
+            );
+            futures_block(opened.store.put_setting("theme".into(), "dark".into())).unwrap();
+            let generation = notice.generation.clone();
+            drop(opened.store);
+            if now == NOW + 21 {
+                let reopened = SqliteStateStore::open_at(&dir.0, now).unwrap();
+                futures_block(reopened.store.dismiss_notice(generation)).unwrap();
+                drop(reopened.store);
+                let done = SqliteStateStore::open_at(&dir.0, now + 1).unwrap();
+                assert!(done.notice.is_none(), "{main_journal}");
+                assert!(PathBuf::from(preserved(&dir, "")).exists());
+                assert!(dir.0.join("historical-wal-kept-elsewhere").exists());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_rewritten_historical_archive_does_not_block_quarantining_a_new_damaged_database() {
+    let dir = Dir::new("rewritten-history");
+    fs::create_dir_all(&dir.0).unwrap();
+    for (now, bytes) in [(NOW, b"first".repeat(900)), (NOW + 10, garbage())] {
+        fs::write(dir.db(), bytes).unwrap();
+        drop(SqliteStateStore::open_at(&dir.0, now).unwrap());
+    }
+    let rewritten = format!("state.db.broken-{STAMP}");
+    fs::write(dir.0.join(&rewritten), b"rewritten").unwrap();
+    fs::write(dir.db(), b"third".repeat(900)).unwrap();
+    for now in [NOW + 20, NOW + 21] {
+        let opened = SqliteStateStore::open_at(&dir.0, now).unwrap();
+        let notice = opened.notice.unwrap();
+        assert_eq!(notice.files.len(), 3, "at {now}: {notice:?}");
+        // Only the archive that changed is in doubt.
+        assert_eq!(notice.warnings.len(), 1, "at {now}: {notice:?}");
+        assert!(
+            notice.warnings[0].contains(&rewritten),
+            "at {now}: {notice:?}"
+        );
+        futures_block(opened.store.put_setting("theme".into(), "dark".into())).unwrap();
+        drop(opened.store);
+        assert_eq!(fs::read(dir.0.join(&rewritten)).unwrap(), b"rewritten");
+    }
+}
+
+#[test]
+fn a_rewritten_historical_archive_leaves_the_choice_for_a_newer_database_usable() {
+    let dir = Dir::new("rewritten-history-newer");
+    fs::create_dir_all(&dir.0).unwrap();
+    fs::write(dir.db(), garbage()).unwrap();
+    drop(SqliteStateStore::open_at(&dir.0, NOW).unwrap());
+    let rewritten = format!("state.db.broken-{STAMP}");
+    fs::write(dir.0.join(&rewritten), b"rewritten").unwrap();
+    let conn = Connection::open(dir.db()).unwrap();
+    conn.pragma_update(None, "user_version", 999).unwrap();
+    drop(conn);
+    let refusal = open_err(&dir);
+    assert!(
+        matches!(refusal, StateError::NewerVersion { .. }),
+        "{refusal:?}"
+    );
+    let choice = SqliteStateStore::recovery_choice(&dir.0, &refusal).unwrap();
+    drop(SqliteStateStore::start_empty_for_choice(&dir.0, NOW + 10, &choice).unwrap());
+    let opened = SqliteStateStore::open_at(&dir.0, NOW + 20).unwrap();
+    let notice = opened.notice.unwrap();
+    assert_eq!(notice.files.len(), 2, "{notice:?}");
+    assert!(notice.warnings.join(" ").contains(&rewritten), "{notice:?}");
+    futures_block(opened.store.put_setting("theme".into(), "dark".into())).unwrap();
+}
+
+#[test]
+fn a_record_with_many_saved_warnings_stays_readable() {
+    let dir = Dir::new("many-warnings");
+    fs::create_dir_all(&dir.0).unwrap();
+    fs::write(dir.db(), garbage()).unwrap();
+    drop(SqliteStateStore::open_at(&dir.0, NOW).unwrap());
+    let mut record = files::read_record(&dir.0).unwrap().unwrap();
+    for day in 0..70 {
+        let stamp = format!("20200101T{day:06}Z");
+        record
+            .paths
+            .insert(0, preserved(&dir, "").replace(STAMP, &stamp));
+        record
+            .warnings
+            .insert(stamp, "Committed changes may be missing".into());
+    }
+    files::notice_pending(&dir.0, record).unwrap();
+    let read = files::read_record(&dir.0).unwrap().unwrap();
+    // Each warning goes exactly when the file it is about does.
+    assert!(!read.warnings.is_empty() && read.warnings.len() < 70);
+    for day in 0..70 {
+        let stamp = format!("20200101T{day:06}Z");
+        assert_eq!(
+            read.warnings.contains_key(&stamp),
+            read.paths.iter().any(|path| path.contains(&stamp)),
+            "{stamp}"
+        );
+    }
+}
+
+#[test]
+fn a_later_group_error_keeps_an_earlier_saved_partial_warning() {
+    let dir = informed_partial_choice::pending_without_original_wal(Some(false));
+    let refusal = open_err(&dir);
+    let choice = SqliteStateStore::recovery_choice(&dir.0, &refusal).unwrap();
+    let opened = SqliteStateStore::start_empty_for_choice(&dir.0, NOW + 10, &choice).unwrap();
+    let first = opened.notice.unwrap();
+    let first_warning = first.warnings.join(" ");
+    let first_database = first
+        .files
+        .iter()
+        .find(|name| {
+            name.starts_with("state.db.broken-")
+                && !name.ends_with("-wal")
+                && !name.ends_with("-shm")
+        })
+        .unwrap()
+        .clone();
+    let separate: Vec<String> = first
+        .files
+        .iter()
+        .filter(|name| name.ends_with("-wal"))
+        .cloned()
+        .collect();
+    assert!(!separate.is_empty(), "{first:?}");
+    assert!(first_warning.contains(&first_database), "{first:?}");
+    assert!(
+        first_warning.contains(&format!("state.db.broken-{STAMP}-wal")),
+        "{first:?}"
+    );
+    assert!(first_warning.contains("separate"), "{first:?}");
+    for wal in &separate {
+        assert!(first_warning.contains(wal), "{first:?}");
+    }
+    futures_block(opened.store.put_setting("theme".into(), "light".into())).unwrap();
+    drop(opened.store);
+
+    fs::write(dir.db(), garbage()).unwrap();
+    let second = SqliteStateStore::open_at(&dir.0, NOW + 20).unwrap();
+    let second_notice = second.notice.unwrap();
+    let second_archive = second_notice
+        .files
+        .iter()
+        .find(|name| {
+            name.starts_with("state.db.broken-")
+                && !name.ends_with("-wal")
+                && !name.ends_with("-shm")
+                && fs::read(dir.0.join(name)).is_ok_and(|bytes| bytes == garbage())
+        })
+        .unwrap()
+        .clone();
+    futures_block(second.store.put_setting("theme".into(), "dark".into())).unwrap();
+    drop(second.store);
+    fs::write(dir.0.join(&second_archive), b"rewritten second archive").unwrap();
+
+    for now in [NOW + 30, NOW + 31] {
+        let opened = SqliteStateStore::open_at(&dir.0, now).unwrap();
+        let notice = opened.notice.unwrap();
+        let shown = notice.warnings.join(" ");
+        assert!(shown.contains(&first_database), "at {now}: {notice:?}");
+        assert!(
+            shown.contains(&format!("state.db.broken-{STAMP}-wal")),
+            "at {now}: {notice:?}"
+        );
+        assert!(shown.contains("separate"), "at {now}: {notice:?}");
+        for wal in &separate {
+            assert!(shown.contains(wal), "at {now}: {notice:?}");
+        }
+        assert!(
+            notice
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("could not be verified")),
+            "at {now}: {notice:?}"
+        );
+        futures_block(opened.store.put_setting("theme".into(), "usable".into())).unwrap();
+        if now == NOW + 31 {
+            futures_block(opened.store.dismiss_notice(notice.generation)).unwrap();
+            drop(opened.store);
+            assert!(
+                SqliteStateStore::open_at(&dir.0, now + 1)
+                    .unwrap()
+                    .notice
+                    .is_none()
+            );
+        } else {
+            drop(opened.store);
+        }
+    }
+}
+
 mod informed_partial_choice {
     use super::*;
 

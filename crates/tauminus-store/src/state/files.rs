@@ -17,9 +17,7 @@ use groups::{
     VerifiedGroups, archive_member_matches, freeze_pending_groups, is_complete,
     observe_active_group, observe_archive_member,
 };
-pub(super) use groups::{
-    check_archive_groups, check_destinations, check_sources, validate_notice_archives,
-};
+pub(super) use groups::{check_archive_groups, check_destinations, check_sources};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -415,6 +413,8 @@ pub(super) struct Record {
     pub destinations: std::collections::BTreeMap<String, String>,
     /// All three expected members, including absences, of every pending group.
     pub groups: ArchiveGroups,
+    /// Warnings already shown for a group, kept until the notice is dismissed.
+    pub warnings: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -438,6 +438,7 @@ impl Record {
             "wal_digest": self.wal_digest,
             "destinations": self.destinations,
             "groups": self.groups,
+            "warnings": self.warnings,
         })
         .to_string()
     }
@@ -502,6 +503,20 @@ impl Record {
                 Some(digest.to_owned())
             }
         };
+        let warnings: std::collections::BTreeMap<String, String> = serde_json::from_value(
+            value
+                .get("warnings")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({})),
+        )
+        .ok()?;
+        if warnings.len() > MAX_RECORD_PATHS
+            || warnings
+                .iter()
+                .any(|(stamp, text)| !valid_stamp(stamp) || text.len() > 4096)
+        {
+            return None;
+        }
         Some(Self {
             phase,
             stamp,
@@ -514,6 +529,7 @@ impl Record {
             )?,
             destinations,
             groups: decode_archive_groups(value.get("groups"))?,
+            warnings,
         })
     }
 
@@ -522,14 +538,17 @@ impl Record {
         // The store has independently opened a healthy installed workspace.
         // Unresolved archives remain strict recovery inputs, but cannot turn
         // that workspace into a read-only session or hide its warning.
-        let warnings = VerifiedGroups::notice_warnings(dir, self);
+        let (warnings, unresolved) = VerifiedGroups::notice_state(dir, self);
         // The record is read back from disk, so only names that exist in the
         // folder are shown; a name with a path in it reduces to its last part.
+        // An expected archive member that is missing stays listed as unresolved.
         let files: Vec<String> = self
             .paths
             .iter()
             .filter_map(|p| Path::new(p).file_name())
-            .filter(|n| dir.join(n).exists())
+            .filter(|n| {
+                dir.join(n).exists() || unresolved.contains(&n.to_string_lossy().into_owned())
+            })
             .map(|n| n.to_string_lossy().into_owned())
             .collect();
         let generation = notice_generation(generation, &files, &warnings);
@@ -796,11 +815,16 @@ pub(super) fn begin(dir: &Path, now_secs: u64, earlier: Vec<String>) -> Result<R
         Err(StateError::Quarantine(_) | StateError::TooLarge { .. }) => None,
         Err(error) => return Err(error),
     };
-    let mut groups = previous
+    let mut warnings = previous
         .as_ref()
-        .map(|record| VerifiedGroups::read(dir, record)?.complete_groups(dir, record))
-        .transpose()?
+        .map(|record| record.warnings.clone())
         .unwrap_or_default();
+    let mut groups = ArchiveGroups::new();
+    if let Some(previous) = previous.as_ref() {
+        let carried = VerifiedGroups::carried(dir, previous)?;
+        warnings.extend(carried.warnings);
+        groups = carried.groups;
+    }
     let stamp = free_stamp_avoiding(dir, now_secs, &groups.keys().cloned().collect())?;
     groups.insert(stamp.clone(), observe_active_group(dir)?);
     let mut record = Record {
@@ -812,6 +836,7 @@ pub(super) fn begin(dir: &Path, now_secs: u64, earlier: Vec<String>) -> Result<R
         wal_digest: wal_digest(dir)?,
         frozen: true,
         destinations: std::collections::BTreeMap::default(),
+        warnings,
     };
     groups::trim_record(&mut record)?;
     write_record(dir, &mut record)?;
@@ -915,6 +940,7 @@ pub(super) fn retarget(
         frozen: true,
         destinations: plan.destinations,
         groups: plan.groups,
+        warnings: previous.warnings.clone(),
     };
     groups::trim_record(&mut record)?;
     publish_record(dir, &record, Some(&mut plan.copies))?;
@@ -1123,6 +1149,19 @@ fn destination(dir: &Path, record: &Record, suffix: &str) -> PathBuf {
         record.destinations.get(suffix).unwrap_or(&record.stamp),
         suffix,
     )
+}
+
+/// Check that every recorded recovery member is still present and verified.
+pub(super) fn check_members(dir: &Path, record: &Record) -> Result<(), StateError> {
+    VerifiedGroups::read(dir, record).map(drop)
+}
+
+/// Warnings for the verified groups of `record`, keyed by group stamp.
+pub(super) fn record_warnings(
+    dir: &Path,
+    record: &Record,
+) -> Result<std::collections::BTreeMap<String, String>, StateError> {
+    Ok(VerifiedGroups::read(dir, record)?.warning_map(dir))
 }
 
 /// Check the entire frozen set before the first mutation, also when a prompt
