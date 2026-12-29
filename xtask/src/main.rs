@@ -156,9 +156,19 @@ fn with_folder(
 ) -> Result<()> {
     let done = work(folder.as_deref());
     if let Some(folder) = folder {
-        let _ = std::fs::remove_dir_all(folder);
+        remove_test_folder(&folder, std::io::stderr());
     }
     done
+}
+
+fn remove_test_folder(folder: &Path, mut warnings: impl std::io::Write) {
+    if let Err(error) = std::fs::remove_dir_all(folder) {
+        let _ = writeln!(
+            warnings,
+            "xtask: could not remove {}: {error}",
+            folder.display()
+        );
+    }
 }
 
 /// A new folder in memory for what the tests write, on Linux. They sync their
@@ -621,6 +631,18 @@ mod tests {
         let mut command = std::process::Command::new(env!("CARGO"));
         run_in_folder(Some(folder.clone()), command.arg("--version")).unwrap();
         assert!(!folder.exists());
+    }
+
+    #[test]
+    fn a_cleanup_warning_names_the_test_folder_and_the_error() {
+        let folder = used_folder("cleanup");
+        let blocked = folder.join("left").join("child");
+        let error = std::fs::remove_dir_all(&blocked).unwrap_err();
+        let mut warnings = Vec::new();
+        super::remove_test_folder(&blocked, &mut warnings);
+        std::fs::remove_dir_all(folder).unwrap();
+        let warning = String::from_utf8(warnings).unwrap();
+        assert!(warning.contains(&format!("{}: {error}", blocked.display())));
     }
 
     #[test]

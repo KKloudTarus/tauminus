@@ -211,12 +211,10 @@ fn a_zombie_is_gone_and_a_name_of_any_bytes_is_read() {
     // Not `fs::copy`: a child another test forks meanwhile would hold the file
     // open for writing, and then it cannot run (`ETXTBSY`). Only the mode is
     // kept: in a user namespace the owner of `/bin/sleep` may not be kept.
-    let copied = Command::new("cp")
-        .arg("--preserve=mode")
-        .arg("/bin/sleep")
-        .arg(&program)
-        .status();
+    let source = "/bin/sleep";
+    let copied = Command::new("cp").arg(source).arg(&program).status();
     assert!(copied.unwrap().success());
+    fs::set_permissions(&program, fs::metadata(source).unwrap().permissions()).unwrap();
     let mut child = Command::new(&program).arg("30").spawn().unwrap();
     assert!(eventually(|| {
         fs::read_link(format!("/proc/{}/exe", child.id())).is_ok_and(|path| path == program)
