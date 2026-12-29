@@ -29,6 +29,7 @@ import {
   groupRows,
 } from "./agents-list.ts";
 import { attentionCount, type ObservedRun } from "./live-runs.ts";
+import { ShownResults } from "./shown-results.ts";
 
 /** The Agents share on a device that saved none. */
 export const AGENTS_DEFAULT = 35;
@@ -159,23 +160,16 @@ export class AgentsStore {
     );
   }
 
-  readonly #shown = { desktop: new Map<string, string>(), phone: new Map<string, string>() };
+  readonly #shown = { desktop: new ShownResults(), phone: new ShownResults() };
 
-  async markShown(key: AgentKeyView, serial: string): Promise<void> {
+  markShown(key: AgentKeyView, serial: string): Promise<void> {
     const device = this.device;
-    const shown = this.#shown[device];
-    const id = agentKeyId(key);
-    shown.set(id, serial);
-    this.#rebuild();
-    try {
-      await this.#client.seen(key, device, serial);
-    } catch (error) {
-      if (shown.get(id) === serial) {
-        shown.delete(id);
-        this.#rebuild();
-      }
-      throw error;
-    }
+    return this.#shown[device].mark(
+      agentKeyId(key),
+      serial,
+      () => this.#rebuild(),
+      () => this.#client.seen(key, device, serial),
+    );
   }
 
   constructor(client: AgentsClient, device: "desktop" | "phone" = "desktop") {
@@ -286,10 +280,11 @@ export class AgentsStore {
     const before = this.#snapshot.rows;
     this.#rows = applyAgentEvent(this.#rows, event);
     for (const device of ["desktop", "phone"] as const) {
-      for (const [id, serial] of this.#shown[device]) {
+      const shown = this.#shown[device].serials;
+      for (const [id, serial] of shown) {
         const row = this.#rows.get(id);
         const unseen = device === "desktop" ? row?.unseen : row?.phoneUnseen;
-        if (!unseen || row?.resultSerial !== serial) this.#shown[device].delete(id);
+        if (!unseen || row?.resultSerial !== serial) shown.delete(id);
       }
     }
     if (event.kind === "row" && event.attention) {
@@ -347,7 +342,7 @@ export class AgentsStore {
    * Apply device-local presentation to the backend's rows. O(n).
    */
   #viewRows(rows: AgentRowView[]): ListedAgent[] {
-    const shown = this.#shown[this.device];
+    const shown = this.#shown[this.device].serials;
     if (this.#unread.size === 0 && this.#cancels.size === 0 && shown.size === 0) return rows;
     return rows.map((row) => {
       const id = agentKeyId(row.key);
