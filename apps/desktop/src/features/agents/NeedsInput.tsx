@@ -7,6 +7,7 @@ import { createPortal, flushSync } from "react-dom";
 import type { Workbench } from "@/app/workbench.ts";
 import { AgentMark, AsksInput } from "@/design/icons.tsx";
 import { AgentIcon } from "@/design/BrandMark.tsx";
+import { handKeyboard } from "@/design/focus.ts";
 import { connectionDetail, connectionOf, isLostConnection } from "@/features/hosts/host-status.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import { useFlyout } from "@/features/sidebar/Flyout.tsx";
@@ -348,7 +349,8 @@ function AttentionPanel({
         !focused.current.isConnected &&
         document.activeElement === document.body
       ) {
-        (root.querySelector<HTMLElement>("[data-flyout-row]") ?? root).focus();
+        const row = root.querySelector<HTMLElement>("[data-flyout-row]") ?? root;
+        handKeyboard(() => row.focus(), focused.current);
       }
     });
     observer.observe(root, { childList: true, subtree: true });

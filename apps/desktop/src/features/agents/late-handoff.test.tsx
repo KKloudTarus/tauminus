@@ -998,3 +998,69 @@ describe("a terminal turned inert behind its repair field while a notice waits",
     await waitFor(() => expect(made.backend.written).toEqual(["\r"]));
   });
 });
+
+/** Needs input opened over the page, with Codex and, with `second`, a second agent asking. */
+async function needsInputAsking(second = false) {
+  const made = await paneless();
+  fakeAgents.report(made.key, { activity: "needsInput", inputKind: "permission", changedMs: 100 });
+  const other = second ? fakeAgents.openPlain(startRequest) : undefined;
+  if (other) fakeAgents.report(other, { activity: "needsInput", inputKind: "permission" });
+  await page.getByRole("button", { name: /need.? input/u }).click();
+  const flyout = page.getByRole("dialog", { name: "Needs input", exact: true });
+  const codexAsks = flyout.getByRole("button", { name: /Codex/u }).first();
+  await expect.element(codexAsks).toBeVisible();
+  window.tauminusSentToHost = [];
+  return { ...made, other, flyout, codexAsks };
+}
+
+/** Answered elsewhere, as from the phone: no input on this page. */
+const answered = (key: AgentKeyView) =>
+  fakeAgents.report(key, { activity: "working", inputKind: null });
+
+describe("an agent picked in Needs input whose row leaves before the list", () => {
+  // The flyout puts the keyboard on its first row by itself: no newer place of the person's.
+  it.each(["leaves the questions", "stays"] as const)(
+    "gives the agent the keyboard when its row %s",
+    async (change) => {
+      const made = await needsInputAsking();
+      const release = made.backend.hold();
+      await made.codexAsks.click();
+      await waitFor(() => expect(made.backend.lists).toBe(1));
+      if (change !== "stays") answered(made.key);
+      await settle();
+      release();
+      await agentTabShown(made.app, made.backend, "no pane");
+      const pane = made.app.workspace.activeTab!.focused;
+      await waitFor(() => expect(paneView(pane)?.contains(document.activeElement)).toBe(true));
+      await settle();
+      await userEvent.keyboard("{Enter}");
+      await waitFor(() => expect(made.backend.written).toEqual(["\r"]));
+    },
+  );
+
+  it("leaves the keyboard in the flyout when the row the person went to leaves", async () => {
+    const made = await needsInputAsking(true);
+    const release = made.backend.hold();
+    await made.codexAsks.click();
+    await waitFor(() => expect(made.backend.lists).toBe(1));
+    const went = made.flyout
+      .getByRole("button", { name: /Claude Code/u })
+      .first()
+      .element();
+    moveTo(went);
+    answered(made.key);
+    await settle();
+    answered(made.other!);
+    await waitFor(() => expect(went.isConnected).toBe(false));
+    await settle();
+    expect(made.flyout.element().contains(document.activeElement)).toBe(true);
+    const there = document.activeElement;
+    release();
+    await waitFor(() => expect(made.backend.attached).toEqual(["session-1"]));
+    await settle();
+    await settle();
+    expect(made.app.workspace.activeTab?.kind).not.toBe("agent");
+    expect(document.activeElement).toBe(there);
+    expect(sentToTerminals(made.backend)).toEqual([]);
+  });
+});

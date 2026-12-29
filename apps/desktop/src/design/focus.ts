@@ -117,16 +117,25 @@ export function noteInput(): void {
 /** Orders the picks and what the app hands the keyboard to. */
 let clock = 0;
 
-/** What the app gave the keyboard to last as the rest of a pick, and when. */
-let handed: { readonly element: WeakRef<Element>; readonly at: number } | undefined;
+/** What the app gave the keyboard to last as the rest of a pick, when, and from what. */
+let handed:
+  | { readonly element: WeakRef<Element>; readonly at: number; readonly from?: WeakRef<Element> }
+  | undefined;
 
-/** Runs `move`, the app's own handoff of the keyboard: where it lands is no newer place of the person's. */
-export function handKeyboard(move: () => void): void {
+/**
+ * Runs `move`, the app's own handoff of the keyboard: where it lands is no newer place of the
+ * person's. With `from`, the element that lost the keyboard, it counts only for a pick made there.
+ */
+export function handKeyboard(move: () => void, from?: Element): void {
   const before = typeof document === "undefined" ? null : document.activeElement;
   move();
   const after = typeof document === "undefined" ? null : document.activeElement;
   if (after && after !== before && after !== document.body)
-    handed = { element: new WeakRef(after), at: (clock += 1) };
+    handed = {
+      element: new WeakRef(after),
+      at: (clock += 1),
+      ...(from && { from: new WeakRef(from) }),
+    };
 }
 
 /** Whether `element` can no longer have the keyboard: it left the page, or it is hidden. */
@@ -150,7 +159,8 @@ export function stillAtPick(): () => boolean {
     const now = document.activeElement;
     const there = pick?.deref();
     if (now === there) return true;
-    if (handed && handed.at > at && handed.element.deref() === now) return true;
+    const fromPick = !handed?.from || handed.from.deref() === there;
+    if (handed && handed.at > at && handed.element.deref() === now && fromPick) return true;
     return gone(there) && focusFellBack();
   };
 }
