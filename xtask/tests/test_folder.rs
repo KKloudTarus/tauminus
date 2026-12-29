@@ -8,9 +8,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
-fn executable_memory() -> bool {
-    std::fs::read_to_string("/proc/mounts")
-        .unwrap()
+fn executable_memory() -> std::io::Result<bool> {
+    Ok(std::fs::read_to_string("/proc/mounts")?
         .lines()
         .filter_map(|line| {
             let fields: Vec<_> = line.split_whitespace().collect();
@@ -19,7 +18,7 @@ fn executable_memory() -> bool {
         .next_back()
         .is_some_and(|fields| {
             fields[2] == "tmpfs" && !fields[3].split(',').any(|option| option == "noexec")
-        })
+        }))
 }
 
 #[test]
@@ -28,7 +27,17 @@ fn executable_memory() -> bool {
     reason = "a synchronous CLI regression captures its child process output"
 )]
 fn restrictive_masks_leave_a_usable_private_folder_and_cleanup_on_both_outcomes() {
-    if !executable_memory() {
+    let executable = match executable_memory() {
+        Ok(executable) => executable,
+        Err(error) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "skipped: cannot read /proc/mounts as UTF-8: {error}; restrictive-mask cases did not run"
+            );
+            return;
+        }
+    };
+    if !executable {
         let _ = writeln!(
             std::io::stderr(),
             "skipped: /dev/shm is not an executable tmpfs; restrictive-mask cases did not run"
