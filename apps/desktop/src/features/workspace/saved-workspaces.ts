@@ -775,7 +775,8 @@ export class SavedWorkspaces {
       if (id !== undefined) claimed.add(id);
     const watching = new Map<TerminalController, () => void>();
     const watch = () => {
-      for (const terminal of this.#terminals()) {
+      const terminals = [...this.#terminals(), ...this.#app.workspace.getClosingTerminals().keys()];
+      for (const terminal of terminals) {
         if (watching.has(terminal)) continue;
         const remember = () => {
           const id = terminal.keptSession;
@@ -801,7 +802,11 @@ export class SavedWorkspaces {
       list = undefined;
     } finally {
       stopWatching();
-      for (const stop of watching.values()) stop();
+      for (const [terminal, stop] of watching) {
+        const id = terminal.keptSession;
+        if (id !== undefined) claimed.add(id);
+        stop();
+      }
     }
     const present = new Set(this.#terminals());
     // One that closed before it knew its session leaves an ID in this list

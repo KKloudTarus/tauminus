@@ -600,8 +600,13 @@ export class TerminalController {
   /** Nobody could say whether the session it was made for runs. */
   #unsure = false;
   readonly #specListeners = new Set<Listener>();
-  /** Settles once this terminal's session is closed; at once when it had none. */
+  /**
+   * Settles once this terminal's session is closed, or its host refused that;
+   * at once when it had none.
+   */
   closed: Promise<void> = Promise.resolve();
+  /** Settles once no session of this terminal is left to close, retries included. */
+  released: Promise<void> = Promise.resolve();
   /** The open in flight, settled once it ended and, if it was stale, was closed. */
   #inflight: Promise<unknown> | undefined;
   #stopLink: (() => void) | undefined;
@@ -2881,7 +2886,13 @@ export class TerminalController {
    * running, the one that ended on this screen, or one yet to be shown.
    */
   get keptSession(): string | undefined {
-    return this.#session?.id ?? this.#ended?.id ?? this.#adopt ?? this.#replaced;
+    return (
+      this.#closingSessionId ??
+      this.#session?.id ??
+      this.#ended?.id ??
+      this.#adopt ??
+      this.#replaced
+    );
   }
 
   /** The backend's id for the session running now, if one is. */
@@ -4261,6 +4272,9 @@ export class TerminalController {
   #recoveryGrid: GridSize | undefined;
   #keptRecovery: TerminalSession[] = [];
   #closingSessions = new Map<string, Promise<void>>();
+  /** One for each session it closes, settled once no retry of that is left. */
+  readonly #releases: Promise<void>[] = [];
+  #closingSessionId: string | undefined;
   #coveringControls: MutationObserver | undefined;
   #coveringSizes: ResizeObserver | undefined;
 
@@ -4497,15 +4511,25 @@ export class TerminalController {
   ): Promise<void> {
     const previous = this.#closingSessions.get(session.id);
     if (previous) return previous;
+    let release!: () => void;
+    this.#releases.push(
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+    );
     const retry = (): Promise<void> => {
       const attempt = (async () => {
         try {
           if (preserveRecovery) await session.close({ preserveRecovery: true });
           else await session.close();
+          release();
         } catch (error) {
-          if (isEndedSession(error)) return;
-          if (this.#closeFailed) this.#closeFailed(retry);
-          else ignoreEndedSession(error);
+          if (!isEndedSession(error) && this.#closeFailed) {
+            this.#closeFailed(retry);
+            return;
+          }
+          release();
+          ignoreEndedSession(error);
         }
       })();
       this.#closingSessions.set(session.id, attempt);
@@ -4604,6 +4628,10 @@ export class TerminalController {
             ),
           );
     this.closed = Promise.all([this.#inflight, closing, ending]).then(() => undefined);
+    // Every close has started by then, that of a late open too.
+    this.released = this.closed.then(async () => {
+      await Promise.all(this.#releases);
+    });
     this.#session = undefined;
     this.#settleOpened?.(undefined);
     this.terminal.dispose();
@@ -4856,6 +4884,10 @@ export class TerminalController {
         if (!current()) {
           // Stopped or gone while connecting.
           // The pane that took this one's place waits for this close too.
+          if (this.#disposed) {
+            this.#opening = false;
+            this.#closingSessionId = opened.id;
+          }
           if (this.#preserveRecovery && this.#recoveryPending) return undefined;
           return this.#closeSession(opened, this.#preserveRecovery);
         }

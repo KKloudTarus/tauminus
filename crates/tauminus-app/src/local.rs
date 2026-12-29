@@ -516,6 +516,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_restored_local_loss_reports_its_generated_warning_separately() {
+        struct WarningView(Arc<std::sync::Mutex<Option<String>>>);
+        impl OutputSink for WarningView {
+            fn send_output(&self, _: u64, _: Vec<u8>) -> Result<(), crate::ports::SinkClosed> {
+                Ok(())
+            }
+            fn send_exit(&self, _: Option<u32>) {}
+            fn send_screen(&self, _: u64, _: crate::ScreenSnapshot) -> bool {
+                true
+            }
+            fn send_recovery_lost(&self, warning: &str) {
+                *self.0.lock().unwrap() = Some(warning.to_owned());
+            }
+        }
+        let record: Arc<dyn KeptShells> = Arc::new(DurableLost(
+            std::sync::atomic::AtomicBool::new(true),
+            KeptState::Orphaned { pid: Some(4711) },
+        ));
+        let app = shells();
+        assert!(app.restore(&record, None));
+        let words = Arc::new(std::sync::Mutex::new(None));
+        app.sessions
+            .attach_view(SessionId::new(4711), WarningView(Arc::clone(&words)))
+            .await
+            .unwrap();
+        let words = words.lock().unwrap();
+        let words = words.as_deref().expect("generated recovery warning");
+        assert!(words.contains("still runs"));
+        assert!(words.contains("4711"));
+        assert_eq!(record.list().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn only_the_current_page_and_view_can_confirm_a_recovery_warning() {
         let record: Arc<dyn KeptShells> = Arc::new(DurableLost(
             std::sync::atomic::AtomicBool::new(true),

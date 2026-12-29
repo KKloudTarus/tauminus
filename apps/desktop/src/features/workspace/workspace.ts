@@ -47,8 +47,10 @@ export interface PaneTerminal {
   dispose(options?: { preserveRecovery?: boolean }): void;
   /** The id of the session it shows, or is yet to show. */
   readonly keptSession?: string | undefined;
-  /** Settles once the terminal's session is closed, after `dispose`. */
+  /** Settles once the terminal's session is closed or that was refused, after `dispose`. */
   readonly closed?: Promise<void>;
+  /** Settles once a refused close was repeated with success as well. */
+  readonly released?: Promise<void>;
 }
 
 /** What a tab shows. */
@@ -994,7 +996,9 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
    * session had. Without one, a session may yet start and then close.
    */
   getClosingTerminals(): ReadonlyMap<T, string | undefined> {
-    return this.#closing;
+    return new Map(
+      [...this.#closing].map(([terminal, id]) => [terminal, terminal.keptSession ?? id]),
+    );
   }
 
   #disposeTerminal(terminal: T, preserveRecovery: boolean): void {
@@ -1002,7 +1006,8 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     if (preserveRecovery) terminal.dispose({ preserveRecovery: true });
     else terminal.dispose();
     const done = () => this.#closing.delete(terminal);
-    if (terminal.closed) void terminal.closed.then(done, done);
+    const released = terminal.released ?? terminal.closed;
+    if (released) void released.then(done, done);
     else done();
   }
 

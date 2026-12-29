@@ -128,11 +128,18 @@ struct RecoveryRecord {
     delivered: Option<(u32, u64)>,
 }
 
-struct KeptRecovery(Arc<dyn KeptShells>);
+struct KeptRecovery {
+    kept: Arc<dyn KeptShells>,
+    words: String,
+}
 
 impl SessionRecovery for KeptRecovery {
+    fn warning(&self) -> Option<&str> {
+        Some(&self.words)
+    }
+
     fn dismiss(&self, id: SessionId) -> crate::ports::BoxFuture<'_, Result<(), String>> {
-        let kept = Arc::clone(&self.0);
+        let kept = Arc::clone(&self.kept);
         Box::pin(async move {
             tokio::task::spawn_blocking(move || kept.forget_confirmed(id))
                 .await
@@ -378,7 +385,10 @@ impl SessionManager {
         ended.keep(id, screen, 0, meta, end, false);
         ended.kept.get_mut(&id).expect("just inserted").record =
             record.map(|kept| RecoveryRecord {
-                cleanup: Arc::new(KeptRecovery(kept)),
+                cleanup: Arc::new(KeptRecovery {
+                    kept,
+                    words: words.to_owned(),
+                }),
                 runtime: tokio::runtime::Handle::current(),
                 delivered: None,
             });

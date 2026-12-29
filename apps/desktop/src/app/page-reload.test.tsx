@@ -422,11 +422,19 @@ describe("a page that loads while sessions run", () => {
   );
 
   it.each(
-    (["opening during the lookup", "opening before it", "closing slowly"] as const).flatMap(
-      (closes) => [false, true].map((complete) => ({ closes, complete })),
-    ),
+    (
+      [
+        "opening during the lookup",
+        "opening before it",
+        "closing slowly",
+        "refused before reply",
+        "refused after reply",
+      ] as const
+    ).flatMap((closes) => [false, true].map((complete) => ({ closes, complete }))),
   )("keeps a tab closed while $closes, with complete=$complete", async ({ closes, complete }) => {
     const backend = new Backend();
+    const refused = closes.startsWith("refused");
+    const notices: (() => void)[] = [];
     const store = fakeWorkspace();
     const saved = backend.run({ outlives: true });
     await load(backend, store);
@@ -464,6 +472,21 @@ describe("a page that loads while sessions run", () => {
       made.client.open = async (...args) => {
         const session = await start(...args);
         lateId = session.id;
+        if (refused) {
+          const one = backend.sessions.get(session.id)!;
+          one.view = {
+            ...one.view,
+            kind: "ssh",
+            hostId: "web",
+            end: { exitCode: null, lost: true },
+          };
+          one.warning = "This session was lost. Its program still runs (process 4711).";
+          session.shown = async () => {
+            one.shown += 1;
+          };
+          args[2].onScreenSnapshot?.(SIZE, one.warning, [], 0);
+          args[2].onExit(null, true, 0, one.warning);
+        }
         if (closes !== "closing slowly") await opened.passed;
         const close = session.close.bind(session);
         session.close = async () => {
@@ -476,6 +499,9 @@ describe("a page that loads while sessions run", () => {
     });
     const app = await load(backend, store);
     await asked.passed;
+    const stopToast = app.onToast((_message, options) => {
+      if (options?.action?.label === "Try again") notices.push(options.action.run);
+    });
     const during = closes === "opening during the lookup";
     const host = document.body.appendChild(document.createElement("div"));
     try {
@@ -484,7 +510,12 @@ describe("a page that loads while sessions run", () => {
         await vi.waitUntil(() => discover.mock.calls.length === 2);
       }
       app.workspace.openTemplate(
-        { kind: "pane", spec: { kind: "local", project: HOME_PROJECT } },
+        {
+          kind: "pane",
+          spec: refused
+            ? { kind: "host", hostId: "web", label: "web", target: null }
+            : { kind: "local", project: HOME_PROJECT },
+        },
         HOME_TERMINAL,
       );
       const closing = terminals(app).at(-1)!;
@@ -504,15 +535,42 @@ describe("a page that loads while sessions run", () => {
       capture.pass();
       await settle();
       opened.pass();
+      const late = backend.sessions.get(lateId!)!;
+      const untouched = { attaches: 0, shown: 0, reopened: false };
+      const state = () => ({
+        attaches: late.attaches,
+        shown: late.shown,
+        reopened: terminals(app).some((terminal) => terminal.keptSession === lateId),
+      });
+      let beforeRetry = untouched;
+      if (refused) backend.closeFailures = 1;
       closed.pass();
-      await closing.closed;
-      reply.pass();
+      if (refused) {
+        await vi.waitUntil(() => notices.length === 1);
+        if (closes === "refused before reply") {
+          reply.pass();
+          // The refusal holds back the tab of no other session.
+          await vi.waitUntil(() => unrelated.attaches === 1);
+          await settle();
+        }
+        beforeRetry = state();
+        notices[0]!();
+        await closing.released;
+        reply.pass();
+        await settle();
+      } else {
+        await closing.closed;
+        reply.pass();
+      }
       await vi.waitFor(() => expect(unrelated.attaches).toBe(1));
       await new Promise((resolve) => setTimeout(resolve, 100));
       expect(openTemplate).toHaveBeenCalledTimes(1);
-      expect(terminals(app).some((one) => one.keptSession === lateId)).toBe(false);
+      expect(beforeRetry).toEqual(untouched);
+      expect(state()).toEqual(untouched);
+      expect(terminals(app).some((one) => one.keptSession === unrelated.view.id)).toBe(true);
       expect(backend.started).toBe(3);
     } finally {
+      stopToast();
       host.remove();
     }
   });
@@ -535,12 +593,13 @@ describe("a page that loads while sessions run", () => {
     );
     backend.closeFailures = 1;
     app.workspace.closeTab(app.workspace.getSnapshot().tabs[0]!.id);
-    await controller!.closed;
+    await vi.waitFor(() => expect(notices).toHaveLength(1));
     expect(backend.sessions.has(held.view.id)).toBe(true);
     expect(notices.at(-1)?.message).toContain("could not be closed");
     expect(notices.at(-1)?.label).toBe("Try again");
     notices.at(-1)!.retry!();
     await vi.waitFor(() => expect(backend.sessions.has(held.view.id)).toBe(false));
+    await controller!.closed;
     stop();
   });
 

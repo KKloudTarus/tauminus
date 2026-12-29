@@ -170,12 +170,20 @@ impl HostHolders {
     /// The same, and says when the record may still be there. A host that
     /// could know of the session, which listened at `socket`, and does not has
     /// none.
-    async fn forget_confirmed(&self, id: HeldId, socket: Option<&str>) -> Result<(), String> {
+    async fn forget_confirmed(
+        &self,
+        id: HeldId,
+        socket: Option<&str>,
+        folder: Option<&str>,
+    ) -> Result<(), String> {
+        if socket.is_none() && folder.is_none() {
+            return Err("this session's folder is not known".into());
+        }
         // Earlier 0.0.7 helpers can report success after a failed deletion.
         self.succeeds(&format!("hold-forget {id}")).await?;
         let list = self.listed().await?;
-        let folder = list.place.as_ref().is_some_and(|(_, missing)| !missing);
-        if folder && list.covers(socket) && list.find(id).is_none() {
+        let present = list.place.as_ref().is_some_and(|(_, missing)| !missing);
+        if present && list.covers(socket) && list.covers_folder(folder) && list.find(id).is_none() {
             return Ok(());
         }
         Err("the warning of this session is still kept on its host".into())
@@ -203,10 +211,15 @@ impl HostHolders {
 
     /// The way to one holder. `socket` is where it listens, when known.
     pub fn dial(&self, id: HeldId, socket: Option<String>) -> Arc<HostDial> {
+        let folder = socket
+            .as_deref()
+            .and_then(|path| path.rsplit_once('/'))
+            .map(|(folder, _)| folder.to_owned());
         Arc::new(HostDial {
             holders: self.clone(),
             id,
             socket: Mutex::new(socket),
+            folder: Mutex::new(folder),
             program: Mutex::new(None),
             joined: AtomicBool::new(false),
         })
@@ -218,6 +231,8 @@ pub struct HostDial {
     holders: HostHolders,
     id: HeldId,
     socket: Mutex<Option<String>>,
+    /// Discovery can identify the folder before a socket is saved locally.
+    folder: Mutex<Option<String>>,
     /// What discovery identified before a later lookup became inconclusive.
     program: Mutex<Option<KnownProgram>>,
     /// The server connects to no sockets, so the helper stands in between.
@@ -248,6 +263,13 @@ impl HostDial {
         socket.unwrap_or_else(PoisonError::into_inner).clone()
     }
 
+    fn folder(&self) -> Option<String> {
+        self.folder
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// `None` when the server did not connect to it.
     async fn direct(&self, socket: &str) -> Result<Option<Box<dyn Duplex>>, DialError> {
         let connection = self.holders.way.link().await.map_err(down)?;
@@ -269,7 +291,13 @@ impl HostDial {
         // Nobody listens there, or the server does not connect to sockets.
         // Only the helper can tell.
         let list = self.holders.listed().await.map_err(down)?;
-        let elsewhere = !list.covers(known.as_deref());
+        let elsewhere =
+            !list.covers(known.as_deref()) || !list.covers_folder(self.folder().as_deref());
+        let folder = list
+            .place
+            .as_ref()
+            .filter(|(_, missing)| !missing)
+            .map(|(folder, _)| folder.clone());
         let here = list.find(self.id);
         let Some(here) = here else {
             // Another machine has the host's name now, or its home folder is
@@ -279,6 +307,16 @@ impl HostDial {
             }
             return Err(DialError::Gone);
         };
+        if let Some(folder) = folder {
+            let mut saved = self.folder.lock().unwrap_or_else(PoisonError::into_inner);
+            let same_as_socket = known.as_deref().is_none_or(|socket| {
+                socket.rsplit_once('/').map(|(parent, _)| parent)
+                    == Some(folder.trim_end_matches('/'))
+            });
+            if saved.is_none() && same_as_socket {
+                *saved = Some(folder);
+            }
+        }
         match here.session.state {
             KeptState::Orphaned { pid: Some(pid) } => {
                 *self.program.lock().unwrap_or_else(PoisonError::into_inner) =
@@ -351,8 +389,9 @@ impl HolderDial for HostDial {
     fn clear_confirmed(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
             let known = self.known();
+            let folder = self.folder();
             (self.holders)
-                .forget_confirmed(self.id, known.as_deref())
+                .forget_confirmed(self.id, known.as_deref(), folder.as_deref())
                 .await
         })
     }
@@ -360,7 +399,8 @@ impl HolderDial for HostDial {
     fn orphan(&self) -> BoxFuture<'_, Result<Option<u32>, String>> {
         Box::pin(async move {
             let there = self.holders.listed().await?;
-            let whole = there.covers(self.known().as_deref());
+            let whole = there.covers(self.known().as_deref())
+                && there.covers_folder(self.folder().as_deref());
             let found = match there.find(self.id).map(|one| one.session.state) {
                 Some(KeptState::Orphaned { pid: Some(pid) }) => Ok(Some(pid)),
                 Some(KeptState::Ended { .. } | KeptState::Lost { .. }) => Ok(None),
@@ -423,7 +463,7 @@ struct Listing {
 impl Listing {
     /// Whether a session that listened at `socket` would be in it.
     fn covers(&self, socket: Option<&str>) -> bool {
-        if self.more {
+        if self.more || self.place.as_ref().is_some_and(|(_, missing)| *missing) {
             return false;
         }
         let (Some((folder, missing)), Some(socket)) = (&self.place, socket) else {
@@ -431,6 +471,15 @@ impl Listing {
         };
         let parent = socket.rsplit_once('/').map(|(parent, _)| parent);
         !missing && parent == Some(folder.trim_end_matches('/'))
+    }
+
+    fn covers_folder(&self, expected: Option<&str>) -> bool {
+        expected.is_none_or(|expected| {
+            !self.more
+                && self.place.as_ref().is_some_and(|(folder, missing)| {
+                    !missing && folder.trim_end_matches('/') == expected.trim_end_matches('/')
+                })
+        })
     }
 
     fn find(self, id: HeldId) -> Option<Listed> {
@@ -619,13 +668,13 @@ mod tests {
         }
     }
 
-    fn scripted(replies: Vec<(&'static str, String)>) -> HostHolders {
+    pub(super) fn scripted(replies: Vec<(&'static str, String)>) -> HostHolders {
         HostHolders::new(Arc::new(ScriptedWay(Arc::new(ScriptedHost {
             replies: Mutex::new(replies.into()),
         }))))
     }
 
-    fn whole(text: &str) -> String {
+    pub(super) fn whole(text: &str) -> String {
         format!("{text}\n{WHOLE}\n")
     }
 
@@ -696,10 +745,80 @@ mod tests {
             ]);
             let socket = format!("/h/{id}.sock");
             assert!(
-                holders.forget_confirmed(id, Some(&socket)).await.is_err(),
+                holders
+                    .forget_confirmed(id, Some(&socket), None)
+                    .await
+                    .is_err(),
                 "{remaining}"
             );
-            holders.forget_confirmed(id, Some(&socket)).await.unwrap();
+            holders
+                .forget_confirmed(id, Some(&socket), None)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_remembers_its_folder_before_returning_a_lost_holder() {
+        let id = HeldId::from_bytes(4711_u128.to_be_bytes());
+        let folder = r#"{"folder":"/saved","missing":false}"#;
+        let known = format!(
+            "{folder}\n{{\"id\":\"{id}\",\"state\":\"orphaned\",\"record\":{{\"pid\":4711}}}}"
+        );
+        for partial in [false, true] {
+            let discovery = if partial {
+                format!("{known}\n{{\"more\":true}}")
+            } else {
+                known.clone()
+            };
+            for socket in [None, Some(format!("/saved/{id}.sock"))] {
+                for absent in [
+                    r#"{"folder":"/saved","missing":true}"#,
+                    r#"{"folder":"/elsewhere","missing":false}"#,
+                    r#"{"folder":"/saved","more":true}"#,
+                    "",
+                ] {
+                    for first in [false, true] {
+                        let rows = if first {
+                            [absent, &known]
+                        } else {
+                            [&known, absent]
+                        };
+                        let dial = scripted(vec![
+                            ("hold-list", whole(&discovery)),
+                            ("hold-list", whole(rows[0])),
+                            ("hold-list", whole(rows[1])),
+                            ("hold-list", whole(folder)),
+                        ])
+                        .dial(id, socket.clone());
+                        assert!(matches!(dial.dial().await, Err(DialError::Gone)));
+                        for (at, row) in rows.into_iter().enumerate() {
+                            let found = dial.orphan().await;
+                            if row == absent {
+                                assert!(found.is_err(), "socket {socket:?}, lookup {at}: {absent}");
+                            } else {
+                                assert_eq!(found.unwrap(), Some(4711));
+                            }
+                            assert_eq!(dial.known_orphan().unwrap(), Some(4711));
+                        }
+                        assert_eq!(dial.orphan().await.unwrap(), None);
+                    }
+                    let dial = scripted(vec![
+                        ("hold-list", whole(&discovery)),
+                        ("hold-forget", whole("")),
+                        ("hold-list", whole(absent)),
+                        ("hold-forget", whole("")),
+                        ("hold-list", whole(folder)),
+                    ])
+                    .dial(id, socket.clone());
+                    assert!(matches!(dial.dial().await, Err(DialError::Gone)));
+                    assert!(
+                        dial.clear_confirmed().await.is_err(),
+                        "socket {socket:?}: {absent}"
+                    );
+                    dial.clear_confirmed().await.unwrap();
+                }
+            }
         }
     }
 

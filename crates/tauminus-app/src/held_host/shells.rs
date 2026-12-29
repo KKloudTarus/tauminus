@@ -901,6 +901,7 @@ impl HostHolders {
     async fn end(&self, id: HeldId, socket: Option<&str>) -> Result<(), String> {
         let list = self.listed().await?;
         let elsewhere = !list.covers(socket);
+        let folder = list.place.as_ref().map(|(folder, _)| folder.clone());
         let first = list.find(id);
         if first.is_none() && elsewhere {
             return Err("the host does not have its folder".into());
@@ -918,7 +919,11 @@ impl HostHolders {
             Some(KeptState::Ended { .. } | KeptState::Lost { .. }) => {}
         }
         self.forget(id).await;
-        match self.listed().await?.find(id).map(|one| one.session.state) {
+        let listed = self.listed().await?;
+        if !listed.covers(socket) || !listed.covers_folder(folder.as_deref()) {
+            return Err("the host does not have its folder".into());
+        }
+        match listed.find(id).map(|one| one.session.state) {
             Some(KeptState::Here | KeptState::Unreachable | KeptState::Orphaned { .. }) => {
                 Err("it still runs".into())
             }
@@ -1064,5 +1069,134 @@ impl HolderDial for Kept {
             shells.end_later(id, &host).await;
             true
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{scripted, whole};
+    use super::*;
+
+    struct NoLinks;
+    impl HostLinks for NoLinks {
+        fn link<'a>(
+            &'a self,
+            _: &'a HostId,
+        ) -> BoxFuture<'a, Result<Arc<dyn SshConnection>, String>> {
+            unreachable!()
+        }
+        fn helper<'a>(
+            &'a self,
+            _: &'a HostId,
+            _: Option<&'a Arc<dyn SshConnection>>,
+        ) -> BoxFuture<'a, Result<String, NoHelper>> {
+            unreachable!()
+        }
+        fn older_helper<'a>(
+            &'a self,
+            _: &'a HostId,
+            _: Option<&'a Arc<dyn SshConnection>>,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<String, NoHelper>> {
+            unreachable!()
+        }
+    }
+
+    #[derive(Default)]
+    struct Rows(Mutex<Vec<HostSession>>);
+    impl HostSessionStore for Rows {
+        fn load(&self) -> io::Result<Vec<HostSession>> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn save(&self, row: &HostSession) -> io::Result<()> {
+            let mut rows = self.0.lock().unwrap();
+            rows.retain(|one| one.id != row.id);
+            rows.push(row.clone());
+            Ok(())
+        }
+        fn remove(&self, id: &str) -> io::Result<()> {
+            self.0.lock().unwrap().retain(|one| one.id != id);
+            Ok(())
+        }
+        fn helped(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn set_helped(&self, _: &[String]) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pending_close_survives_missing_folders_at_either_lookup() {
+        let id = HeldId::from_bytes([1; 16]);
+        let folder = r#"{"folder":"/saved","missing":false}"#;
+        let present = format!("{folder}\n{{\"id\":\"{id}\",\"state\":\"running\"}}");
+        for socket in [None, Some(format!("/saved/{id}.sock"))] {
+            for last in [false, true] {
+                for absent in [
+                    r#"{"folder":"/saved","missing":true}"#,
+                    r#"{"folder":"/elsewhere","missing":false}"#,
+                ] {
+                    // Without an original folder or socket, a first lookup of
+                    // a different folder cannot yet be recognized as different.
+                    if !last && socket.is_none() && absent.contains("elsewhere") {
+                        continue;
+                    }
+                    let mut replies = Vec::new();
+                    if last {
+                        replies.extend([
+                            ("hold-list", whole(&present)),
+                            ("hold-stop", whole("")),
+                            ("hold-forget", whole("")),
+                        ]);
+                    }
+                    replies.push(("hold-list", whole(absent)));
+                    replies.push(("hold-list", whole(folder)));
+                    let holders = scripted(replies);
+                    let rows = Arc::new(Rows::default());
+                    let shells = HostShells::new(
+                        Arc::new(NoLinks),
+                        rows.clone(),
+                        Arc::new(|_| Ok(Secret::from_bytes([0; 32]))),
+                        Arc::new(|| Ok([0; 32])),
+                        Arc::new(|_| Launch::HISTORY),
+                    )
+                    .unwrap();
+                    let row = HostSession {
+                        id: id.to_string(),
+                        host: "test".into(),
+                        identity: None,
+                        user: "test".into(),
+                        address: "localhost".into(),
+                        port: 22,
+                        socket: socket.clone(),
+                        helper: None,
+                        note: HeldNote::default(),
+                        ending: true,
+                    };
+                    rows.save(&row).unwrap();
+                    shells.0.known.lock().unwrap().push(row);
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        end(
+                            Arc::downgrade(&shells.0),
+                            holders.clone(),
+                            id,
+                            socket.clone(),
+                        ),
+                    )
+                    .await;
+                    assert_eq!(
+                        shells.known().len(),
+                        1,
+                        "{socket:?}, final {last}, {absent}"
+                    );
+                    assert!(rows.load().unwrap()[0].ending);
+                    end(Arc::downgrade(&shells.0), holders, id, socket.clone()).await;
+                    assert!(shells.known().is_empty());
+                    assert_eq!(rows.load().unwrap(), []);
+                }
+            }
+        }
     }
 }

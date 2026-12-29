@@ -364,6 +364,7 @@ describe("a terminal that shows a session already running", () => {
     expect(closeFailed).toHaveBeenCalledTimes(1);
     expect(retry).toBeDefined();
     await retry!();
+    await controller.released;
     expect(sessions.session.close).toHaveBeenCalledTimes(2);
     expect(sessions.ended).toEqual([]);
   });
@@ -412,6 +413,7 @@ describe("a terminal that shows a session already running", () => {
     await retry!();
     expect(closeFailed).toHaveBeenCalledTimes(2);
     await retry!();
+    await controller.released;
     expect(sessions.session.close).toHaveBeenCalledTimes(3);
     expect(remaining).toEqual(new Set(["another-session"]));
     expect(sessions.session.shown).not.toHaveBeenCalled();
@@ -541,14 +543,20 @@ describe("a terminal that shows a session already running", () => {
   );
 
   it.each([
-    { renderer: "dom", host: false },
-    { renderer: "webgl", host: false },
-    { renderer: "dom", host: true },
-    { renderer: "webgl", host: true },
+    { renderer: "dom", host: false, restored: false },
+    { renderer: "dom", host: false, restored: true },
+    { renderer: "webgl", host: false, restored: false },
+    { renderer: "webgl", host: false, restored: true },
+    { renderer: "dom", host: true, restored: false },
+    { renderer: "dom", host: true, restored: true },
+    { renderer: "webgl", host: true, restored: false },
+    { renderer: "webgl", host: true, restored: true },
   ] as const)(
-    "exposes the generated surviving-program warning in the accessible status with $renderer, host $host",
-    async ({ renderer, host }) => {
-      const sessions = new LiveSession("private-terminal-output");
+    "exposes the generated surviving-program warning in the accessible status with $renderer, host $host, restored $restored",
+    async ({ renderer, host, restored }) => {
+      const sessions = restored
+        ? lostSession(SIZE, true, RECOVERY_WARNING)
+        : new LiveSession("private-terminal-output");
       const controller = adopt(sessions, {
         renderer,
         ...(host
@@ -560,12 +568,15 @@ describe("a terminal that shows a session already running", () => {
       );
       await painted(controller);
       await expect.poll(() => controller.rendererKind).toBe(renderer);
-      await print(controller, sessions, `\r\n${RECOVERY_WARNING}\r\n`);
+      if (!restored) await print(controller, sessions, `\r\n${RECOVERY_WARNING}\r\n`);
       sessions.events.onExit(null, true, sessions.at, RECOVERY_WARNING);
       await vi.waitFor(() => expect(sessions.session.shown).toHaveBeenCalledTimes(1));
       const status = view.getByRole("status").filter({ hasText: RECOVERY_WARNING });
       await expect.element(status).toBeInTheDocument();
       expect(status.element().textContent).not.toContain("private-terminal-output");
+      await frames();
+      await expect.element(status).toBeInTheDocument();
+      expect(sessions.session.shown).toHaveBeenCalledTimes(1);
     },
   );
 
@@ -776,6 +787,7 @@ describe("a terminal that shows a session already running", () => {
     expect(sessions.session.close).toHaveBeenCalledTimes(1);
     expect(retry).toBeDefined();
     await retry!();
+    await controller.released;
     expect(sessions.session.close).toHaveBeenCalledTimes(2);
     expect(closeFailed).toHaveBeenCalledTimes(1);
   });
