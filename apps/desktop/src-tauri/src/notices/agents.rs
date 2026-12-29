@@ -507,12 +507,6 @@ impl ObservedWatcher {
     }
 }
 
-/// The saved host of the pane in `session`; `None` for This computer.
-fn pane_host<R: Runtime>(app: &AppHandle<R>, session: SessionId) -> Option<HostId> {
-    let sessions = app.try_state::<Arc<SessionManager>>()?;
-    sessions.meta(session).ok()?.saved_host().cloned()
-}
-
 fn agent_body(cli: &str, host: &str, project: &str) -> String {
     super::notice_text(
         &format!("{cli} \u{b7} {host} / {project}"),
@@ -606,17 +600,18 @@ async fn deliver_observed<R: Runtime>(
             return;
         };
         let notices = app.state::<AgentNotices>();
-        let host = pane_host(&app, witness.session);
+        let meta = app.state::<Arc<SessionManager>>().meta(witness.session);
         let key = NoticeKey::Observed(witness.session);
         let mut device = notices.lock();
         if device.pending_runs.get(&witness.session) != Some(&(id, witness)) {
             return;
         }
-        let Ok(project) = project else {
+        let (Ok(project), Ok(meta)) = (project, meta) else {
             device.pending_runs.remove(&witness.session);
             device.gate.remove(&key);
             return;
         };
+        let host = meta.saved_host().cloned();
         let live = observed_run(&app, id);
         let target = match (&live, last) {
             (Some(row), _) if Found::from(row) == witness => ObservedRunView::from(row),
@@ -1187,6 +1182,11 @@ pub(crate) mod tests {
     /// A notice shown, and the project it names.
     type Told = (NoticeTarget, Notice, Option<ProjectId>);
 
+    type Terminal = (
+        tokio::sync::mpsc::Sender<TerminalEvent>,
+        tokio::sync::mpsc::Receiver<tauminus_app::ports::TerminalInput>,
+    );
+
     /// Both watchers over one app, on a paused clock the test drives.
     struct Desk {
         app: tauri::App<tauri::test::MockRuntime>,
@@ -1197,6 +1197,7 @@ pub(crate) mod tests {
         observed: ObservedWatcher,
         shown: Arc<Mutex<Vec<Told>>>,
         bodies: Arc<Mutex<Vec<String>>>,
+        terminals: Mutex<Vec<Terminal>>,
         _scratch: crate::ipc_tests::Scratch,
     }
 
@@ -1224,6 +1225,7 @@ pub(crate) mod tests {
             observed: ObservedWatcher::default(),
             shown: Arc::default(),
             bodies: Arc::default(),
+            terminals: Mutex::default(),
             _scratch: scratch,
         };
         (desk, runtime)
@@ -1311,8 +1313,19 @@ pub(crate) mod tests {
                 .unwrap();
         }
 
+        fn local(&self, session: u64) {
+            let id = SessionId::new(session.into());
+            let sessions = self.app.state::<Arc<SessionManager>>();
+            if sessions.meta(id).is_err() {
+                let terminal = local_terminal(&sessions, id);
+                sessions.set_project(id, None);
+                self.terminals.lock().unwrap().push(terminal);
+            }
+        }
+
         /// A Codex found in local session `session`.
         fn find(&self, session: u64) -> (ObservationId, RunGeneration) {
+            self.local(session);
             let generation = self.producer.attach(session);
             let pid = u32::try_from(session).unwrap();
             let id = self
@@ -2274,14 +2287,7 @@ pub(crate) mod tests {
         assert!(attached.is_ok(), "{attached:?}");
     }
 
-    /// Each pump runs on the app's runtime so the page can attach between reports.
-    fn kept_terminals(
-        desk: &Desk,
-        ids: &[u64],
-    ) -> Vec<(
-        tokio::sync::mpsc::Sender<TerminalEvent>,
-        tokio::sync::mpsc::Receiver<tauminus_app::ports::TerminalInput>,
-    )> {
+    fn local_terminal(sessions: &SessionManager, id: SessionId) -> Terminal {
         use tauminus_app::ports::{TerminalStream, Terminator};
 
         struct Shell;
@@ -2289,26 +2295,31 @@ pub(crate) mod tests {
             fn terminate(&self) {}
         }
 
+        let (input, receiver) = tokio::sync::mpsc::channel(1);
+        let (sender, events) = tokio::sync::mpsc::channel(1);
+        sessions.attach_kept(
+            sessions.reserve_as(id).unwrap(),
+            TerminalStream {
+                input,
+                events,
+                terminator: Box::new(Shell),
+            },
+            tauminus_domain::SessionMeta::local(),
+            None,
+        );
+        (sender, receiver)
+    }
+
+    /// Each pump runs on the app's runtime so the page can attach between reports.
+    fn kept_terminals(desk: &Desk, ids: &[u64]) -> Vec<Terminal> {
         let sessions = Arc::clone(&desk.app.state::<Arc<SessionManager>>());
         ids.iter()
             .map(|&session| {
                 let id = SessionId::new(session.into());
-                let (input, receiver) = tokio::sync::mpsc::channel(1);
-                let (sender, events) = tokio::sync::mpsc::channel(1);
-                tauri::async_runtime::block_on(async {
-                    sessions.attach_kept(
-                        sessions.reserve_as(id).unwrap(),
-                        TerminalStream {
-                            input,
-                            events,
-                            terminator: Box::new(Shell),
-                        },
-                        tauminus_domain::SessionMeta::local(),
-                        None,
-                    )
-                });
+                let terminal =
+                    tauri::async_runtime::block_on(async { local_terminal(&sessions, id) });
                 assert_eq!(sessions.project(id), None, "kept with no project");
-                (sender, receiver)
+                terminal
             })
             .collect()
     }
@@ -2708,6 +2719,7 @@ pub(crate) mod tests {
             desk.say(&agent, 1, StatusState::Done);
             // The observer binds a run and applies what its CLI said before
             // in one batch: the run is first read with its result.
+            desk.local(1);
             let generation = desk.producer.attach(1);
             let done = StatusReport {
                 state: StatusState::Done,
@@ -2757,6 +2769,7 @@ pub(crate) mod tests {
     fn a_pane_followed_by_its_reports_keeps_its_cooldown_across_runs() {
         let (mut desk, runtime) = desk("notice-followed");
         runtime.block_on(async {
+            desk.local(1);
             let session = SessionId::new(1);
             let binding = PaneBinding {
                 host: HostRef::Local,
@@ -2820,6 +2833,58 @@ pub(crate) mod tests {
             );
             (sender, receiver)
         })
+    }
+
+    #[test]
+    fn closing_a_muted_ssh_pane_during_done_never_uses_local_settings() {
+        let (mut desk, runtime) = desk("notice-closing-ssh");
+        let host = HostId::parse("muted").unwrap();
+        write_in(
+            &desk.app,
+            &Scope::Host(host.clone()),
+            "notify.completed",
+            false,
+        );
+        runtime.block_on(async {
+            let _terminals = ssh_terminals(&desk.app, [(1, &host), (2, &host)]);
+            let hub = Arc::clone(&desk.producer.hub);
+            for raw in [1, 2] {
+                let session = SessionId::new(raw);
+                let binding = PaneBinding {
+                    host: HostRef::Saved(host.clone()),
+                    instance: ConnectionInstance::LOCAL,
+                    session,
+                    pane: None,
+                };
+                let generation = hub.claim_reports(binding, false).unwrap();
+                let report = StatusReport {
+                    state: StatusState::Done,
+                    app: Some("codex".to_owned()),
+                    question: None,
+                    id: None,
+                };
+                let stamp = Stamp {
+                    seq: 1,
+                    at: HostTime(1),
+                };
+                hub.batch(|b| b.followed_report(session, generation, &report, stamp, false))
+                    .unwrap();
+            }
+            let (local, generation) = desk.find(3);
+            desk.run_says(3, generation, 1, StatusState::Done);
+            assert_eq!(desk.after(1_400).await, []);
+            let closing = SessionId::new(1);
+            desk.app
+                .state::<Arc<SessionManager>>()
+                .close(closing)
+                .unwrap();
+            assert_eq!(
+                desk.after(101).await,
+                [(desk.run(local), Notice::Completed)]
+            );
+            assert!(hub.snapshot().rows.iter().any(|row| row.session == closing));
+            assert_eq!(desk.after(5_000).await, []);
+        });
     }
 
     #[test]
