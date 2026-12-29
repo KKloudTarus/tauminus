@@ -3646,7 +3646,12 @@ fn ssh_project_folder_is_resolved_from_the_selected_saved_host() {
         )
     };
     let web = login("web");
-    let in_project = |saved, id| crate::ssh::login_in_project(&projects, saved, id);
+    let in_project = |saved, id| {
+        crate::ssh::login_in_project(&projects, saved, id).map(|(login, project)| {
+            assert_eq!(project.as_str(), id);
+            login
+        })
+    };
     assert_eq!(
         in_project(&web, "api")
             .unwrap()

@@ -240,7 +240,12 @@ enum SessionProject {
 
 impl SessionProject {
     fn new(meta: &SessionMeta, kept: bool) -> Self {
-        if kept && !meta.agent && meta.kind == tauminus_domain::SessionKind::Local {
+        use tauminus_domain::SessionKind;
+
+        if !meta.agent
+            && ((kept && meta.kind == SessionKind::Local)
+                || (meta.kind == SessionKind::Ssh && meta.host.is_some()))
+        {
             Self::AwaitingTab(watch::channel(None).0)
         } else {
             Self::Known(None)

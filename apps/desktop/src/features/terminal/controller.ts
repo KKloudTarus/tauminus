@@ -4676,7 +4676,9 @@ export class TerminalController {
           id,
           events,
           sessionKind(this.#spec),
-          this.#spec.kind === "local" ? this.#spec.project : null,
+          this.#spec.kind === "local" || this.#spec.kind === "host"
+            ? (this.#spec.project ?? null)
+            : null,
         );
     } catch (error) {
       if (!(error instanceof SessionCommandError && error.code === "not_found")) {

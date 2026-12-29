@@ -593,10 +593,11 @@ pub(crate) async fn host_connect<R: tauri::Runtime>(
                 // a plain shell is the only shell. The flag stays for the
                 // view's specs of saved tabs.
                 let _ = plain;
-                let mut project_login = project
+                let (mut project_login, project_id) = project
                     .as_deref()
                     .map(|id| login_in_project(&app.state::<ProjectsState>(), &login, id))
-                    .transpose()?;
+                    .transpose()?
+                    .unzip();
                 if let Some(folder) = &folder {
                     restore_folder(
                         project_login.get_or_insert_with(|| login.clone()),
@@ -628,6 +629,7 @@ pub(crate) async fn host_connect<R: tauri::Runtime>(
                         Arc::clone(&prompter),
                     )
                     .await?;
+                sessions.set_project(session, project_id);
                 Ok((session, login, mark, prompter))
             },
             |(session, ..)| {
@@ -679,7 +681,7 @@ pub(crate) fn login_in_project(
     projects: &ProjectsState,
     login: &Login,
     project: &str,
-) -> Result<Login, CommandError> {
+) -> Result<(Login, ProjectId), CommandError> {
     let id = ProjectId::parse(project).map_err(crate::projects::invalid)?;
     let project = projects.projects()?.find(&id)?;
     if project.host != HostRef::Saved(login.host.clone()) {
@@ -690,7 +692,7 @@ pub(crate) fn login_in_project(
     }
     let mut for_shell = login.clone();
     for_shell.target.session.folder = Some(project.path);
-    Ok(for_shell)
+    Ok((for_shell, id))
 }
 
 /// A saved host resolved for one login. A host with an identity needs the
