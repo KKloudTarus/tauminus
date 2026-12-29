@@ -125,9 +125,10 @@ impl AsyncRead for Bridged {
                 return Poll::Pending;
             }
         }
+        // The bytes are already in the caller's buffer; a wake failure waits
+        // for the next read after the buffered data is gone.
         if wake_thread && let Err(error) = this.hub.wake() {
             this.hub.fail(&error);
-            return Poll::Ready(Err(error));
         }
         Poll::Ready(Ok(()))
     }
@@ -286,6 +287,7 @@ impl Hub {
         wake_rx.set_nonblocking(true)?;
         let wake_tx = UdpSocket::bind("127.0.0.1:0")?;
         wake_tx.set_nonblocking(true)?;
+        wake_rx.connect(wake_tx.local_addr()?)?;
         wake_tx.connect(wake_rx.local_addr()?)?;
         Ok((wake_tx, wake_rx))
     }
@@ -1424,6 +1426,86 @@ mod tests {
             .await
             .expect("an empty read waited for input");
         assert_eq!(read.unwrap(), 0);
+    }
+
+    fn wake_readable(rx: &UdpSocket, timeout_ms: i32) -> bool {
+        let mut fd = [socket_entry(rx.as_raw_socket(), POLLRDNORM).unwrap()];
+        wait_poll(&mut fd, timeout_ms).unwrap() > 0 && fd[0].revents != 0
+    }
+
+    /// Another local socket cannot put a datagram on the wake receiver, and an
+    /// oversized one does not fail it.
+    #[test]
+    fn a_foreign_oversized_datagram_does_not_fail_the_wake_pair() {
+        let hub = Hub::start_without_thread().unwrap();
+        let foreign = UdpSocket::bind("127.0.0.1:0").unwrap();
+        foreign
+            .send_to(&[0_u8; 65], hub.wake_rx.local_addr().unwrap())
+            .unwrap();
+        // Wait for the packet to reach the receiver if it is admitted at all.
+        let _ = wake_readable(&hub.wake_rx, 500);
+        drain_wake(&hub.wake_rx).unwrap();
+        assert!(!hub.is_failed());
+        hub.wake().unwrap();
+        assert!(
+            wake_readable(&hub.wake_rx, 2000),
+            "the paired wake did not arrive"
+        );
+        drain_wake(&hub.wake_rx).unwrap();
+        assert!(!hub.is_failed());
+        let (stream, _holder) = UnixStream::pair().unwrap();
+        assert!(Hub::open(Arc::clone(&hub), stream).is_ok());
+    }
+
+    async fn buffered_read_progress_survives_a_wake_failure(read_size: usize) {
+        let hub = Hub::start_without_thread().unwrap();
+        let (stream, _holder) = UnixStream::pair().unwrap();
+        let mut app = Hub::open(Arc::clone(&hub), stream).unwrap();
+        let data: Vec<u8> = (0..BUFFER)
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        app.session.lock().from_holder.extend(&data);
+        let (waiter_stream, _waiter_holder) = UnixStream::pair().unwrap();
+        let mut waiter = Pending::new(
+            Hub::open(Arc::clone(&hub), waiter_stream).unwrap(),
+            Waiter::Read,
+        );
+        hub.fail_wake();
+        let mut prefix = vec![0_u8; read_size];
+        let read = tokio::time::timeout(Duration::from_secs(1), app.read(&mut prefix))
+            .await
+            .expect("a buffered read waited");
+        let read = read.unwrap_or_else(|error| {
+            panic!("a {read_size}-byte buffered read did not return its bytes: {error}")
+        });
+        assert_eq!(read, read_size);
+        assert_eq!(&prefix[..read], &data[..read]);
+        assert!(hub.is_failed());
+        waiter.assert_failed_after_wake();
+        let mut got = prefix[..read].to_vec();
+        let mut chunk = [0_u8; 512];
+        let error = loop {
+            match app.read(&mut chunk).await {
+                Ok(0) => panic!("the buffered data ended early"),
+                Ok(n) => got.extend_from_slice(&chunk[..n]),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(got, data);
+        assert!(error.to_string().contains("injected wake socket failure"));
+        let (stream, _holder) = UnixStream::pair().unwrap();
+        assert!(Hub::open(Arc::clone(&hub), stream).is_err());
+    }
+
+    /// Buffered bytes belong to the caller even when waking the thread fails.
+    #[tokio::test]
+    async fn a_short_buffered_read_survives_a_wake_failure() {
+        buffered_read_progress_survives_a_wake_failure(17).await;
+    }
+
+    #[tokio::test]
+    async fn a_full_buffered_read_survives_a_wake_failure() {
+        buffered_read_progress_survives_a_wake_failure(BUFFER).await;
     }
 
     struct WakeCount(AtomicUsize);
