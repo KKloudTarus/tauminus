@@ -208,6 +208,15 @@ const notesText = () => page.getByRole("textbox", { name: "Edit notes.txt" });
 const paneWithKeyboard = () => document.activeElement?.closest("[data-pane-id]") ?? undefined;
 const paneView = (pane: PaneId) => document.querySelector<HTMLElement>(`[data-pane-id="${pane}"]`);
 
+/** What the terminal of `pane` shows. */
+function screen(app: Workbench, pane: PaneId): string {
+  const { active } = app.workspace.terminal(pane)!.terminal.buffer;
+  return Array.from(
+    { length: active.length },
+    (_, y) => active.getLine(y)?.translateToString(true) ?? "",
+  ).join("\n");
+}
+
 /** Waits until the plain agent of `tabId` runs, its pane knowing its key. */
 async function plainAgentRunning(app: Workbench, tabId: string): Promise<PaneId> {
   let made: PaneId | undefined;
@@ -533,6 +542,78 @@ describe("Find or the editor, left and gone back to without a click while a noti
       expect(sentToTerminals(backend)).toEqual([]);
     },
   );
+});
+
+describe("Home's open file, with shop shown, when a Home agent is picked", () => {
+  it.each([
+    ["its row", "no pane"],
+    ["the palette", "no pane"],
+    ["Needs input", "no pane"],
+    ["a notice", "no pane"],
+    ["its row", "a pane"],
+    ["the palette", "a pane"],
+    ["Needs input", "a pane"],
+    ["a notice", "a pane"],
+  ] as const)(
+    "shows the agent in front of the file, picked from %s with %s",
+    async (from, where) => {
+      const made = await paneless({ notes: true });
+      const work = where === "a pane" ? await openedWork(made.app) : undefined;
+      const key = work?.key ?? made.key;
+      made.app.tabs.setFileBehind("home", false);
+      await expect.element(notesText()).toBeVisible();
+      const content = notesText().element();
+      const view = content instanceof HTMLElement ? EditorView.findFromDOM(content) : null;
+      if (!view) throw new Error("no editor view");
+      const text = view.state.doc.toString();
+      await page.getByRole("treeitem", { name: /^shop/u }).click();
+      await expect.element(notesText()).not.toBeInTheDocument();
+      window.tauminusSentToHost = [];
+      const name = work ? /^work/u : /^Codex/u;
+      if (from === "a notice") made.lifecycle.openAgentNotice(key);
+      else if (from === "its row") await rowButton(new RegExp(`${name.source}\\.`, "u")).click();
+      else if (from === "the palette") {
+        made.app.setPaletteOpen(true);
+        await page.getByRole("combobox").fill(work ? "work" : "codex");
+        // The agent, not the tab, which lists its folder too.
+        const option = `${work ? "work" : "Codex"} This computer`;
+        await page.getByRole("option", { name: option, exact: true }).click();
+      } else {
+        fakeAgents.report(key, { activity: "needsInput", inputKind: "permission" });
+        await page.getByRole("button", { name: /need.? input/u }).click();
+        const flyout = page.getByRole("dialog", { name: "Needs input", exact: true });
+        const asks = work ? /Claude Code/u : name;
+        await flyout.getByRole("button", { name: asks }).first().click();
+      }
+      await waitFor(() => expect(made.app.workspace.activeTab?.kind).toBe("agent"));
+      const pane = made.app.workspace.activeTab!.focused;
+      await waitFor(() => expect(paneView(pane)?.contains(document.activeElement)).toBe(true));
+      await settle();
+      expect(paneView(pane)?.checkVisibility()).toBe(true);
+      expect(screen(made.app, pane)).toContain(work ? "" : "Allow this command?");
+      expect(notesText().query()?.checkVisibility() ?? false).toBe(false);
+      await userEvent.keyboard("j");
+      await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
+      expect(view.state.doc.toString()).toBe(text);
+      expect(made.backend.attached).toEqual(work ? [] : ["session-1"]);
+    },
+  );
+
+  it("leaves the file in front for a pick no longer current", async () => {
+    const made = await paneless({ notes: true });
+    await expect.element(notesText()).toBeVisible();
+    await page.getByRole("treeitem", { name: /^shop/u }).click();
+    const release = made.backend.hold();
+    await codexRow().click();
+    await waitFor(() => expect(made.backend.lists).toBe(1));
+    await page.getByRole("treeitem", { name: /^Home/u }).click();
+    await expect.element(notesText()).toBeVisible();
+    release();
+    await settle();
+    await settle();
+    await settle();
+    expect(notesText().element().checkVisibility()).toBe(true);
+  });
 });
 
 /** A place outside the panes and dialogs, over the pane, that the person may go to. */
