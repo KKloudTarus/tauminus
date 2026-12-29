@@ -147,13 +147,16 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
     shell.serialPicker.getSnapshot,
   );
   const [phoneTab, setPhoneTab] = useState<PhoneTab>("Terminal");
-  const showWorkspace = useCallback((mayFocus?: () => boolean) => {
-    shell.tabs.closeTabLauncher(false);
-    setPhoneTab("Terminal");
-    shell.windowLayout.setNavSheet(false);
-    shell.savedWorkspaces.closeStart(false);
-    shell.focusActivePane(mayFocus);
-  }, [shell]);
+  const showWorkspace = useCallback(
+    (mayFocus?: () => boolean) => {
+      shell.tabs.closeTabLauncher(false);
+      setPhoneTab("Terminal");
+      shell.windowLayout.setNavSheet(false);
+      shell.savedWorkspaces.closeStart(false);
+      shell.focusActivePane(mayFocus);
+    },
+    [shell],
+  );
   const phone = useSyncExternalStore(watchPhoneLayout, phoneLayout);
   useLayoutEffect(
     () => (phone ? shell.agentActivity.onPhoneNotice(showWorkspace) : undefined),
