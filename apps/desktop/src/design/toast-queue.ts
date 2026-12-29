@@ -6,7 +6,12 @@ type ToastKind = "info" | "ok" | "error";
 export interface ToastOptions {
   kind?: ToastKind;
   /** One action, such as Undo or Retry. */
-  action?: { label: string; run: () => void };
+  action?: {
+    label: string;
+    run: () => void;
+    /** It goes on with a clicked notice: the key that presses it is no newer choice. */
+    forNotice?: boolean;
+  };
   /** Called when the person presses Dismiss, not when the toast goes away by itself. */
   onDismiss?: () => void;
   /** Milliseconds before it goes away. An error stays until dismissed unless this is set. */

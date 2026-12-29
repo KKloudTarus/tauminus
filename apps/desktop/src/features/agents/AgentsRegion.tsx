@@ -171,17 +171,20 @@ export function useOpenRow(shell: Workbench, dismiss: (noneNewer: () => boolean)
       accept?: () => boolean,
       noneNewer: () => boolean = stillAtPick(),
     ) => {
+      if (accept && !accept()) return;
       const { agentActivity, savedWorkspaces } = shell;
       const saved = agentActivity.agentPane(key) ? "no" : savedWorkspaces.holdsAgent(key);
       if (saved !== "no") {
         const { restore, decline } = agentActivity.offerRestore(key);
         shell.toast(
           `This agent's terminal ${saved === "yes" ? "is" : "may be"} in the last workspace.`,
-          { onDismiss: decline, action: { label: "Restore session", run: () => void restore() } },
+          {
+            onDismiss: decline,
+            action: { label: "Restore session", run: () => void restore(), forNotice: true },
+          },
         );
         return;
       }
-      if (accept && !accept()) return;
       if (savedWorkspaces.showAgent(key, noneNewer)) {
         if (noneNewer()) dismiss(noneNewer);
         agentActivity.lookedFor(key, true);

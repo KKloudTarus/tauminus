@@ -431,27 +431,33 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
       if (event.pointerType === "touch") noteOnPane(event);
       else noteClick(event);
     };
-    // Keys that lead to the list of agents and its Retry are for the notice that waits for it.
-    // Once Retry was pressed they lead away from it.
-    const toRetry = ({ key, target }: KeyboardEvent) =>
-      shell.agentActivity.offersRetry &&
-      (key === "Tab" || (PRESSES.has(key) && within(target, "[data-to-agents]")));
-    let pressed: { code: string; outside: boolean; toRetry: boolean } | undefined;
+    // Keys that lead to the list of agents and its Retry, or to the offer of Restore session, are
+    // for the notice that waits for it. Once that was pressed they lead away from it.
+    const forNotice = ({ key, target }: KeyboardEvent) => {
+      const { offersRetry, offersRestore } = shell.agentActivity;
+      if (key === "Tab") return offersRetry || offersRestore;
+      if (!PRESSES.has(key)) return false;
+      return (
+        (offersRetry && within(target, "[data-to-agents]")) ||
+        (offersRestore && within(target, "[data-for-notice]"))
+      );
+    };
+    let pressed: { code: string; outside: boolean; forNotice: boolean } | undefined;
     const noteKey = (event: KeyboardEvent) => {
       const { code, key, repeat } = event;
       if (MODIFIERS.has(key)) {
         // Alone it types nothing, as when the person goes to another app and comes back.
-        if (!shell.agentActivity.awaitsRetry) note();
+        if (!shell.agentActivity.awaitsRetry && !shell.agentActivity.offersRestore) note();
         return;
       }
       const outside = !within(event.target, own);
-      if (!repeat) pressed = { code, outside, toRetry: toRetry(event) };
+      if (!repeat) pressed = { code, outside, forNotice: forNotice(event) };
       const first = pressed?.code === code ? pressed : undefined;
       if (first?.outside && !outside && PRESSES.has(key)) {
         // Still held from the button that opened this pane: it does not answer the agent in there.
         event.preventDefault();
         event.stopImmediatePropagation();
-      } else if (!first?.toRetry || !outside) note();
+      } else if (!first?.forNotice || !outside) note();
     };
     const typed = ["beforeinput", "compositionstart", "paste", "drop"] as const;
     window.addEventListener("keydown", noteKey, true);

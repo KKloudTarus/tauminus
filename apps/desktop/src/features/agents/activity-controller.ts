@@ -86,8 +86,8 @@ export class AgentActivityController {
          * watch for a press or a field the person goes to meanwhile.
          */
         waitsForPane?: () => void;
-        /** The person accepted Restore session for it. */
-        restoring?: boolean;
+        /** Restore session is offered for it. */
+        offered?: boolean;
       }
     | undefined;
 
@@ -105,7 +105,7 @@ export class AgentActivityController {
     this.#app.savedWorkspaces.supersede(key);
     this.#endClick();
     const stop = this.#app.workspace.onChoice(() => {
-      if (!this.#click?.restoring && !this.#app.savedWorkspaces.restoringPage) this.#endClick();
+      if (!this.#app.savedWorkspaces.restoringTabs) this.#endClick();
     });
     this.#click = {
       // A key of its own, so a second click on the same agent is another target.
@@ -148,12 +148,13 @@ export class AgentActivityController {
 
   /**
    * The agent `key` was looked for: `found` is `undefined` when nobody could say where it is. Then
-   * a clicked notice for it goes on waiting, for its pane or for the next page.
+   * a clicked notice for it goes on waiting, for its pane or for the next page, unless the person
+   * went elsewhere since.
    */
   lookedFor(key: AgentKeyView, found: boolean | undefined): void {
     const click = this.#click;
     if (!click || agentKeyId(click.target) !== agentKeyId(key)) return;
-    if (found !== undefined) return this.#endClick();
+    if (found !== undefined || !this.noneSinceNotice()) return this.#endClick();
     click.waitsForPane ??= this.#watchNewer();
     this.#app.setState({ ...this.#state, notificationTarget: click.target });
   }
@@ -171,6 +172,11 @@ export class AgentActivityController {
     };
   }
 
+  /** Whether Restore session is there for a clicked notice, so that keys may be on their way to it. */
+  get offersRestore(): boolean {
+    return this.#click?.offered === true;
+  }
+
   /**
    * Puts the clicked notice for `key` aside while the person is asked whether to restore the
    * workspace that has it. It is not done until then. `restore` shows the agent after it, unless
@@ -179,7 +185,10 @@ export class AgentActivityController {
   offerRestore(key: AgentKeyView): { restore: () => Promise<void>; decline: () => void } {
     const waiting = this.#click;
     let click = waiting && agentKeyId(waiting.target) === agentKeyId(key) ? waiting : undefined;
-    if (click) this.#clearTarget();
+    if (click) {
+      click.offered = true;
+      this.#clearTarget();
+    }
     return {
       restore: async () => {
         if (!click || this.#click !== click) {
@@ -188,9 +197,9 @@ export class AgentActivityController {
           click = this.#click;
         }
         if (!click) return;
-        click.restoring = true;
-        const stayed = await this.#app.savedWorkspaces.restoreSession();
-        click.restoring = false;
+        click.offered = false;
+        // A field or a menu the person goes to meanwhile keeps the keyboard, though it is no pick.
+        const stayed = await this.#app.savedWorkspaces.restoreSession(this.#noneFromNow());
         if (this.#click !== click) return;
         if (stayed) this.#awaitAgent();
         else this.#endClick();

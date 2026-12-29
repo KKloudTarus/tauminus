@@ -67,6 +67,7 @@ function ToastItem({ item, dismiss }: { item: Item; dismiss: (id: number) => voi
       {item.action ? (
         <Button
           size="sm"
+          data-for-notice={item.action.forNotice ? "" : undefined}
           onClick={() => {
             item.action?.run();
             dismiss(id);

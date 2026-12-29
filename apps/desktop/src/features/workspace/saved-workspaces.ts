@@ -8,7 +8,7 @@ import { type PaneId, paneIds } from "@/features/workspace/layout.ts";
 import { HOME_PROJECT, HOME_TERMINAL, type Placement } from "@/features/workspace/workspace.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import { cliName } from "@/features/agents/agents-list.ts";
-import { dismissFloating, overlayHasFocus } from "@/design/focus.ts";
+import { dismissFloating, noFieldSince, overlayHasFocus } from "@/design/focus.ts";
 import { agentKeyId } from "@/ipc/agents.ts";
 import { SessionCommandError } from "@/ipc/index.ts";
 import type {
@@ -226,19 +226,19 @@ export class SavedWorkspaces {
    * Home; see `#openSaved` for how the kept tabs open.
    */
   async restoreWorkspace(client: WorkspacesClient, restore = true): Promise<void> {
-    this.#restoringPage = true;
+    this.#restoringTabs = true;
     try {
       await this.#restoreWorkspace(client, restore);
     } finally {
-      this.#restoringPage = false;
+      this.#restoringTabs = false;
       this.#app.agentActivity.keepNotice();
     }
   }
 
-  #restoringPage = false;
-  /** Whether the page opens its tabs by itself, which counts as picks of nobody. */
-  get restoringPage(): boolean {
-    return this.#restoringPage;
+  #restoringTabs = false;
+  /** Whether kept tabs open by themselves now, which counts as picks of nobody. */
+  get restoringTabs(): boolean {
+    return this.#restoringTabs;
   }
 
   async #restoreWorkspace(client: WorkspacesClient, restore: boolean): Promise<void> {
@@ -403,17 +403,21 @@ export class SavedWorkspaces {
 
   /**
    * Restore session: opens the workspace held at launch next to the tabs
-   * open now, shows its active tab unless the person picked another or typed
-   * meanwhile, and from then on saves the open tabs as a restore at launch
-   * does. Does nothing when no workspace is held. False when they did.
+   * open now, shows its active tab unless the person picked another, typed
+   * or went elsewhere meanwhile, as `noneNewer` says, and from then on saves
+   * the open tabs as a restore at launch does. Does nothing when no workspace
+   * is held. False when they did.
    */
-  async restoreSession(): Promise<boolean> {
+  async restoreSession(noneNewer: () => boolean = noFieldSince()): Promise<boolean> {
     const { workspace } = this.#app;
     const held = this.#heldWorkspace;
     if (!held) return true;
     // Counted now, as it takes a while, and again once it is done.
+    this.#restoringTabs = true;
     workspace.noteChoice();
+    this.#restoringTabs = false;
     const { choices } = workspace;
+    const atRestore = () => workspace.choices === choices && noneNewer();
     if (this.#app.hosts.getSnapshot().status === "loading") await this.#app.hosts.load();
     // The workspace is read again: a retry finds what was repaired since.
     let loaded: LoadedWorkspaceView;
@@ -422,14 +426,15 @@ export class SavedWorkspaces {
     } catch (error) {
       if (this.#heldWorkspace === held)
         this.#app.start.setRestore({ kind: "failed", message: messageOf(error) });
-      return workspace.choices === choices;
+      return atRestore();
     }
     const live = await this.#liveSessions();
     // A second press while the workspace loaded found it taken already.
-    const stayed = workspace.choices === choices;
+    const stayed = atRestore();
     if (this.#heldWorkspace !== held) return stayed;
     this.#heldWorkspace = undefined;
     const front = stayed ? undefined : workspace.getSnapshot().activeTabId;
+    this.#restoringTabs = true;
     workspace.noteChoice();
     // Start stays up while the tabs open, so a restore that opens nothing
     // usable can say why on the screen the person clicked Restore on.
@@ -450,14 +455,16 @@ export class SavedWorkspaces {
         result.fallback ?? held.launched,
       );
       if (front !== undefined) workspace.activateTab(front);
+      this.#keepStart = false;
+      if (usable) {
+        if (result.saving) this.#startSaving(held.client);
+        this.closeStart();
+      }
     } finally {
       this.#keepStart = false;
+      this.#restoringTabs = false;
     }
-    if (usable) {
-      if (result.saving) this.#startSaving(held.client);
-      this.closeStart();
-      if (this.#unlisted) void this.#openLeft(closed);
-    }
+    if (usable && this.#unlisted) void this.#openLeft(closed);
     return stayed;
   }
 
