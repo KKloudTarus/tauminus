@@ -2170,7 +2170,10 @@ fn a_kept_agents_status_comes_back_with_its_screen() {
         );
         let (shells, launcher) = (app.shells.clone(), Arc::clone(&app.launcher));
         let list = Arc::clone(&agents);
-        app.blocking(move || shells.restore(&*launcher, Some((&list, &screens))));
+        app.blocking(move || {
+            let kept: Arc<dyn KeptShells> = launcher;
+            shells.restore(&kept, Some((&list, &screens)))
+        });
         agents
     };
     let activity = |agents: &AgentSessions| {
