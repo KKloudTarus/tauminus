@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tauminus_app::observer::fake::FakeProducer;
 use tauminus_domain::SessionId;
+use tauminus_domain::osc_status::{StatusReport, StatusState};
 use tauri::Manager as _;
 use tauri::ipc::{CallbackFn, InvokeResponseBody};
 use tauri::test::mock_builder;
@@ -216,4 +217,62 @@ fn a_passive_hub_reaches_the_view_through_the_commands() {
             .all(|(id, _)| id != CHANNEL),
         "nothing reaches a released subscription"
     );
+}
+
+/// A seen mark is the only change of a row here, and it reaches the view.
+#[test]
+fn a_seen_mark_alone_reaches_the_view() {
+    let producer = FakeProducer::new();
+    let hub = Arc::clone(&producer.hub);
+    let (send, events) = channel();
+    let builder = mock_builder()
+        .channel_interceptor(move |_, CallbackFn(id), _, body| {
+            if let InvokeResponseBody::Json(text) = body {
+                let _ = send.send((id, serde_json::from_str(text).unwrap()));
+            }
+            true
+        })
+        .manage(ObservedAgents::new(hub));
+    let (app, _scratch) = app_with_builder("observed-seen", |_| {}, builder);
+    let generation = producer.attach(1);
+    producer.found(1, generation, "codex", 7).unwrap();
+    for (seq, state) in [(1, StatusState::Working), (2, StatusState::Done)] {
+        let report = StatusReport {
+            state,
+            question: None,
+            app: Some("codex".to_owned()),
+            id: None,
+        };
+        producer
+            .status_report(1, generation, 7, &report, seq)
+            .unwrap();
+    }
+    call(
+        &app,
+        "observed_agents_watch",
+        json!({"onEvent": format!("__CHANNEL__:{CHANNEL}")}),
+    )
+    .unwrap();
+    let row = call(&app, "observed_agents_snapshot", json!({})).unwrap()["rows"][0].clone();
+    assert_eq!(row["resultSerial"], "1");
+    assert_eq!(row["unseen"], true);
+    let id = row["observationId"].as_str().unwrap();
+    let seen = |observation: &str, serial: &str| {
+        call(
+            &app,
+            "observed_agent_seen",
+            json!({"observationId": observation, "serial": serial}),
+        )
+    };
+    for (observation, serial) in [("7", "1"), (id, "one")] {
+        let refused = seen(observation, serial).unwrap_err();
+        assert_eq!(refused["code"], "invalid_argument", "{refused}");
+    }
+    // A later serial changes nothing; the one on show does.
+    seen(id, "2").unwrap();
+    seen(id, "1").unwrap();
+    let change = changes_on(&events, CHANNEL, 1)[0]["row"].clone();
+    assert_eq!(change["unseen"], false);
+    assert_eq!(change["resultSerial"], "1");
+    assert_eq!(change["revision"], row["revision"].as_u64().unwrap() + 1);
 }

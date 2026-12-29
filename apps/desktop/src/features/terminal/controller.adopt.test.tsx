@@ -1580,6 +1580,16 @@ describe("a terminal that shows a session already running", () => {
     expect(fillPassword).toHaveBeenCalledWith(40 + again.length);
   });
 
+  it("reattaches an SSH terminal with its named project for notices", async () => {
+    const sessions = new LiveSession("still here");
+    const attach = vi.spyOn(sessions, "attach");
+    const controller = adopt(sessions, {
+      spec: { kind: "host", hostId: "web", label: "Web", target: null, project: "api" },
+    });
+    await painted(controller);
+    expect(attach.mock.calls).toEqual([[ID, expect.anything(), "ssh", "api"]]);
+  });
+
   it("opens what the tab opened when the backend does not know the session", async () => {
     const sessions = new LiveSession("");
     sessions.failures = [gone()];

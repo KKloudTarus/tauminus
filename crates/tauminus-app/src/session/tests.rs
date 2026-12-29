@@ -10,6 +10,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use super::*;
 use crate::LocalShells;
 use crate::ports::{OutputTap, PtyLauncher, SinkClosed};
+use tauminus_domain::osc_status::{StatusChange, StatusState};
 
 mod views;
 
@@ -265,6 +266,28 @@ async fn open_assigns_unique_ids() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_project_belongs_only_to_a_live_terminal() {
+    let h = Harness::new(config());
+    let (id, remote) = h.open_ok();
+    let project = ProjectId::parse("home").unwrap();
+    h.sessions.set_project(id, project.clone());
+    assert_eq!(h.sessions.project(id).as_ref(), Some(&project));
+    remote
+        .events
+        .send(TerminalEvent::Exited {
+            code: Some(0),
+            signal: None,
+        })
+        .await
+        .unwrap();
+    settle().await;
+    assert_eq!(h.sessions.project(id), None);
+    // The shell can exit before its open command returns.
+    h.sessions.set_project(id, project);
+    assert_eq!(h.sessions.project(id), None);
+}
+
+#[tokio::test(start_paused = true)]
 async fn echo_after_quiet_period_is_sent_without_waiting() {
     let h = Harness::new(config());
     let (_, remote) = h.open_ok();
@@ -348,7 +371,10 @@ async fn output_order_is_preserved_across_batches() {
     }
     remote
         .events
-        .send(TerminalEvent::Exited { code: Some(0) })
+        .send(TerminalEvent::Exited {
+            code: Some(0),
+            signal: None,
+        })
         .await
         .unwrap();
     settle().await;
@@ -363,7 +389,10 @@ async fn exit_flushes_pending_output_then_reports_code() {
     output(&remote, b"e").await;
     remote
         .events
-        .send(TerminalEvent::Exited { code: Some(3) })
+        .send(TerminalEvent::Exited {
+            code: Some(3),
+            signal: None,
+        })
         .await
         .unwrap();
     settle().await;
@@ -872,6 +901,7 @@ async fn a_desktop_permit_reserved_before_handoff_cannot_admit_input_after_it() 
             Box::new(|_| {}),
         ),
         None,
+        false,
     );
     assert!(matches!(result, Err(SessionError::Watching)));
     h.sessions.write(id, b"new".to_vec()).await.unwrap();
@@ -1602,7 +1632,10 @@ async fn closing_a_paused_session_terminates_it() {
         .unwrap();
     remote
         .events
-        .send(TerminalEvent::Exited { code: None })
+        .send(TerminalEvent::Exited {
+            code: None,
+            signal: None,
+        })
         .await
         .unwrap();
     settle().await;
@@ -1640,7 +1673,10 @@ async fn close_terminates_and_still_delivers_the_exit() {
 
     remote
         .events
-        .send(TerminalEvent::Exited { code: None })
+        .send(TerminalEvent::Exited {
+            code: None,
+            signal: None,
+        })
         .await
         .unwrap();
     settle().await;
@@ -1691,7 +1727,10 @@ async fn closing_while_behind_discards_output_instead_of_flooding_the_view() {
     }
     remote
         .events
-        .send(TerminalEvent::Exited { code: None })
+        .send(TerminalEvent::Exited {
+            code: None,
+            signal: None,
+        })
         .await
         .unwrap();
     settle().await;
@@ -1789,7 +1828,10 @@ async fn a_tap_hears_what_the_view_gets_and_the_end() {
     remote.expect_inputs(&[TerminalInput::Resize(size)]).await;
     remote
         .events
-        .send(TerminalEvent::Exited { code: Some(0) })
+        .send(TerminalEvent::Exited {
+            code: Some(0),
+            signal: None,
+        })
         .await
         .unwrap();
     settle().await;
@@ -3737,7 +3779,10 @@ mod live_sz {
                 }
             }
             let _ = events_tx
-                .send(TerminalEvent::Exited { code: Some(0) })
+                .send(TerminalEvent::Exited {
+                    code: Some(0),
+                    signal: None,
+                })
                 .await;
         });
         tokio::spawn(async move {
@@ -3876,7 +3921,12 @@ async fn only_the_last_close_waits_longer_than_the_grace_for_a_kept_session() {
     let began = Instant::now();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(5)).await;
-        let _ = slow.send(TerminalEvent::Exited { code: Some(0) }).await;
+        let _ = slow
+            .send(TerminalEvent::Exited {
+                code: Some(0),
+                signal: None,
+            })
+            .await;
     });
     h.sessions.close_outliving(&[id]).await;
     near(began, 5);
@@ -4141,7 +4191,10 @@ async fn foreground_reads_what_runs_in_the_shell_until_the_session_ends() {
         Foreground::Agent(crate::ports::ForegroundAgent::ClaudeCode)
     );
     events_tx
-        .send(TerminalEvent::Exited { code: Some(0) })
+        .send(TerminalEvent::Exited {
+            code: Some(0),
+            signal: None,
+        })
         .await
         .unwrap();
     drop(events_tx);
@@ -4155,6 +4208,49 @@ async fn foreground_reads_what_runs_in_the_shell_until_the_session_ends() {
     assert!(matches!(
         h.sessions.foreground(id).await,
         Err(SessionError::NotFound(_))
+    ));
+}
+
+/// The observer hears a held SSH session lose its host and reach it again,
+/// and its end (#1184).
+#[tokio::test(start_paused = true)]
+async fn a_followed_pane_tells_the_observer_of_its_link_and_end() {
+    use crate::observer::feed::{Feed, Lifecycle};
+    use crate::observer::{ObservationHub, ObserverMode};
+
+    let h = Harness::new(config());
+    let hub = Arc::new(ObservationHub::new(ObserverMode::Passive));
+    let (feed, mut queues) = Feed::new(hub);
+    h.sessions.set_observer_feed(Arc::new(feed));
+    let (events_tx, events) = mpsc::channel(8);
+    let (input, _input_rx) = mpsc::channel(8);
+    let id = h.sessions.attach(
+        h.sessions.reserve().unwrap(),
+        TerminalStream {
+            input,
+            events,
+            terminator: Box::new(Rooted),
+        },
+        h.sink.clone(),
+        SessionMeta::of(tauminus_domain::SessionKind::Ssh),
+    );
+    assert!(matches!(
+        queues.lifecycle.try_recv(),
+        Ok(Lifecycle::Follow { session, .. }) if session == id
+    ));
+    for away in [true, false] {
+        events_tx.send(TerminalEvent::Away(away)).await.unwrap();
+        settle().await;
+        assert!(matches!(
+            queues.lifecycle.try_recv(),
+            Ok(Lifecycle::Link { session, up, .. }) if session == id && up != away
+        ));
+    }
+    events_tx.send(TerminalEvent::Lost).await.unwrap();
+    settle().await;
+    assert!(matches!(
+        queues.lifecycle.try_recv(),
+        Ok(Lifecycle::Ended { session }) if session == id
     ));
 }
 
@@ -4221,7 +4317,8 @@ async fn an_observed_pane_feeds_the_observer() {
         match &item {
             Observed::Evidence { session, .. }
             | Observed::Resync { session, .. }
-            | Observed::Status { session, .. } => assert_eq!(*session, id),
+            | Observed::Status { session, .. }
+            | Observed::Cleared { session, .. } => assert_eq!(*session, id),
         }
         if let Observed::Evidence { evidence, .. } = item {
             seen.push(evidence);
@@ -4255,6 +4352,7 @@ async fn an_observed_pane_feeds_the_observer() {
                 [Update {
                     resync: Some(Observed::Resync { session, interactive, .. }),
                     report: None,
+                    cleared: [None, None],
                 }] if session == id && interactive == counts
             ),
             "{updates:?}"
@@ -4269,4 +4367,1184 @@ async fn an_observed_pane_feeds_the_observer() {
         queues.lifecycle.try_recv(),
         Ok(Lifecycle::Ended { session: id })
     );
+}
+
+/// The kinds of terminal the query is sent through, each with what keeps it.
+fn asked_on(
+    manager: &SessionManager,
+    kind: tauminus_domain::SessionKind,
+    terminator: Box<dyn Terminator>,
+    capacity: usize,
+) -> (
+    SessionId,
+    mpsc::Sender<TerminalEvent>,
+    mpsc::Receiver<TerminalInput>,
+    RecordingSink,
+) {
+    let (events_tx, events) = mpsc::channel(16);
+    let (input, input_rx) = mpsc::channel(capacity);
+    let stream = TerminalStream {
+        input,
+        events,
+        terminator,
+    };
+    let sink = RecordingSink::default();
+    let slot = manager.reserve().unwrap();
+    let id = manager.attach(slot, stream, sink.clone(), SessionMeta::of(kind));
+    (id, events_tx, input_rx, sink)
+}
+
+fn answer() -> TerminalInput {
+    TerminalInput::Data(QUERY_ANSWER.to_vec())
+}
+
+const QUERY: &[u8] = b"\x1b]7501;?\x1b\\";
+
+async fn send(events: &mpsc::Sender<TerminalEvent>, event: TerminalEvent) {
+    events.send(event).await.unwrap();
+    // Past the flush interval, so the batch is out.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_local_terminal_answers_the_status_query_once_for_a_batch() {
+    let manager = SessionManager::new(config());
+    let (_, events, mut input, _) = asked_on(
+        &manager,
+        tauminus_domain::SessionKind::Local,
+        Box::new(CountingTerminator::default()),
+        16,
+    );
+    let twice = [QUERY, b"text", b"\x1b]7501;?\x07"].concat();
+    send(&events, TerminalEvent::Output(twice)).await;
+    assert_eq!(input.try_recv().unwrap(), answer());
+    assert!(input.try_recv().is_err(), "one answer");
+    // A query cut in two chunks is one query.
+    send(&events, TerminalEvent::Output(QUERY[..5].to_vec())).await;
+    assert!(input.try_recv().is_err(), "half a query");
+    send(&events, TerminalEvent::Output(QUERY[5..].to_vec())).await;
+    assert_eq!(input.try_recv().unwrap(), answer());
+    assert!(input.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_repaint_and_other_kinds_of_terminal_are_not_answered() {
+    use tauminus_domain::SessionKind;
+    let manager = SessionManager::new(config());
+    let (_, events, mut input, _) = asked_on(
+        &manager,
+        SessionKind::Local,
+        Box::new(CountingTerminator::default()),
+        16,
+    );
+    send(
+        &events,
+        TerminalEvent::Repaint(Repaint::Start { fresh: true }),
+    )
+    .await;
+    send(
+        &events,
+        TerminalEvent::Repaint(Repaint::Bytes(QUERY.to_vec())),
+    )
+    .await;
+    send(
+        &events,
+        TerminalEvent::Repaint(Repaint::End { same: false }),
+    )
+    .await;
+    assert!(input.try_recv().is_err(), "replayed");
+    for (kind, terminator) in [
+        (
+            SessionKind::Telnet,
+            Box::new(CountingTerminator::default()) as Box<dyn Terminator>,
+        ),
+        (SessionKind::Serial, Box::new(CountingTerminator::default())),
+        (SessionKind::Mosh, Box::new(CountingTerminator::default())),
+        // Its holder answers.
+        (SessionKind::Local, Box::new(Kept)),
+        (SessionKind::Ssh, Box::new(Kept)),
+    ] {
+        let (_, events, mut input, _) = asked_on(&manager, kind, terminator, 16);
+        send(&events, TerminalEvent::Output(QUERY.to_vec())).await;
+        assert!(input.try_recv().is_err(), "{kind:?}");
+    }
+}
+
+/// Over SSH too, also once the observer follows the pane (#1184).
+#[tokio::test(start_paused = true)]
+async fn an_ssh_terminal_answers_the_status_query() {
+    use crate::observer::feed::Feed;
+    use crate::observer::{ObservationHub, ObserverMode};
+
+    for followed in [false, true] {
+        let manager = SessionManager::new(config());
+        let hub = Arc::new(ObservationHub::new(ObserverMode::Passive));
+        let (feed, _queues) = Feed::new(hub);
+        if followed {
+            manager.set_observer_feed(Arc::new(feed));
+        }
+        let (_, events, mut input, _) = asked_on(
+            &manager,
+            tauminus_domain::SessionKind::Ssh,
+            Box::new(CountingTerminator::default()),
+            16,
+        );
+        send(&events, TerminalEvent::Output(QUERY.to_vec())).await;
+        assert_eq!(input.try_recv().unwrap(), answer(), "followed: {followed}");
+        assert!(input.try_recv().is_err());
+    }
+}
+
+/// A program that does not read its input loses the answer; its output
+/// still shows.
+#[tokio::test(start_paused = true)]
+async fn an_answer_never_waits_for_the_program() {
+    let manager = SessionManager::new(config());
+    let (id, events, mut input, sink) = asked_on(
+        &manager,
+        tauminus_domain::SessionKind::Local,
+        Box::new(CountingTerminator::default()),
+        1,
+    );
+    manager.write(id, b"typed".to_vec()).await.unwrap();
+    send(&events, TerminalEvent::Output(QUERY.to_vec())).await;
+    send(&events, TerminalEvent::Output(b"more".to_vec())).await;
+    assert!(sink.output().ends_with(b"more"), "the pump went on");
+    let typed = input.try_recv().unwrap().at_writer().unwrap().0;
+    assert_eq!(typed, TerminalInput::Data(b"typed".to_vec()));
+    assert!(input.try_recv().is_err(), "no answer waits behind it");
+}
+
+/// A session's records hold what its program reported, on every kind of
+/// terminal.
+#[tokio::test(start_paused = true)]
+async fn live_output_fills_the_records_and_a_repaint_does_not_ask() {
+    use tauminus_domain::osc_status::StatusState;
+    let manager = SessionManager::new(config());
+    let (id, events, _input, _) = asked_on(
+        &manager,
+        tauminus_domain::SessionKind::Ssh,
+        Box::new(CountingTerminator::default()),
+        16,
+    );
+    send(
+        &events,
+        TerminalEvent::Output(b"\x1b]7501;state=working:app=codex\x07".to_vec()),
+    )
+    .await;
+    assert_eq!(
+        manager.status(id).unwrap().records().effective(),
+        Some(StatusState::Working)
+    );
+}
+
+async fn paint(events: &mpsc::Sender<TerminalEvent>, bytes: &[u8]) {
+    send(
+        events,
+        TerminalEvent::Repaint(Repaint::Start { fresh: true }),
+    )
+    .await;
+    send(
+        events,
+        TerminalEvent::Repaint(Repaint::Bytes(bytes.to_vec())),
+    )
+    .await;
+    send(events, TerminalEvent::Repaint(Repaint::End { same: false })).await;
+}
+
+/// The states of the changes that wait in a session's records.
+fn waiting_changes(manager: &SessionManager, id: SessionId) -> Vec<StatusState> {
+    let changes = manager.status(id).unwrap().records().drain();
+    changes
+        .into_iter()
+        .map(|change| match change {
+            StatusChange::Report { report, .. } => report.state,
+            StatusChange::Gap => panic!("gap"),
+            StatusChange::StillWorking { .. } => StatusState::Working,
+        })
+        .collect()
+}
+
+/// A holder's picture replaces the records: only a difference is a change,
+/// no result comes twice, a `clear` sent meanwhile stays, and nothing in it
+/// is answered.
+#[tokio::test(start_paused = true)]
+async fn a_repaint_replaces_the_records_with_only_a_difference() {
+    let manager = SessionManager::new(config());
+    let (id, events, mut input, _) = asked_on(
+        &manager,
+        tauminus_domain::SessionKind::Local,
+        Box::new(Kept),
+        16,
+    );
+    let live = b"\x1b]7501;state=working:app=codex\x07\x1b]7501;state=done:app=codex\x07";
+    send(&events, TerminalEvent::Output(live.to_vec())).await;
+    assert_eq!(
+        waiting_changes(&manager, id),
+        [StatusState::Working, StatusState::Done]
+    );
+    paint(
+        &events,
+        b"screen\x1b]7501;state=clear\x1b\\\x1b]7501;state=done:app=codex\x1b\\",
+    )
+    .await;
+    assert_eq!(waiting_changes(&manager, id), []);
+    paint(
+        &events,
+        b"\x1b]7501;state=clear\x1b\\\x1b]7501;state=blocked:app=codex:id=w\x1b\\\
+          \x1b]7501;state=working:app=codex\x1b\\\x1b]7501;?\x07",
+    )
+    .await;
+    assert_eq!(waiting_changes(&manager, id), [StatusState::Blocked(None)]);
+    // A picture that does not say what its holder has leaves them.
+    paint(&events, b"screen\x1b]7501;state=idle:app=codex\x07").await;
+    assert_eq!(waiting_changes(&manager, id), []);
+    paint(&events, b"\x1b]7501;state=clear\x1b\\").await;
+    assert_eq!(waiting_changes(&manager, id), [StatusState::Clear]);
+    assert!(input.try_recv().is_err(), "a picture is never answered");
+}
+
+/// A report cut off by a lost link: the holder had the rest, and its picture
+/// says the program waits. What comes after the picture does not finish the
+/// old piece, but a picture over no missing bytes leaves it to be joined
+/// (#1181 rules 2 and 6).
+#[tokio::test(start_paused = true)]
+async fn a_report_cut_off_before_a_picture_over_lost_output_is_not_finished_later() {
+    let blocked = b"\x1b]7501;state=clear\x1b\\\x1b]7501;state=blocked:app=codex\x1b\\";
+    for state in ["working", "done"] {
+        let manager = SessionManager::new(config());
+        let (id, events, _input, _) = asked_on(
+            &manager,
+            tauminus_domain::SessionKind::Local,
+            Box::new(Kept),
+            16,
+        );
+        let cut = format!("\x1b]7501;state={state}:app=codex");
+        send(&events, TerminalEvent::Output(cut.clone().into_bytes())).await;
+        paint(&events, blocked).await;
+        assert_eq!(waiting_changes(&manager, id), [StatusState::Blocked(None)]);
+        // An unrelated bell.
+        send(&events, TerminalEvent::Output(b"\x07".to_vec())).await;
+        assert_eq!(waiting_changes(&manager, id), [], "{state}");
+        assert_eq!(
+            manager.status(id).unwrap().records().effective(),
+            Some(StatusState::Blocked(None))
+        );
+
+        // The link came back where it broke: the rest joins.
+        send(&events, TerminalEvent::Output(cut.into_bytes())).await;
+        for paint in [Repaint::Start { fresh: true }, Repaint::End { same: true }] {
+            send(&events, TerminalEvent::Repaint(paint)).await;
+        }
+        send(&events, TerminalEvent::Output(b"\x07".to_vec())).await;
+        let shown = if state == "working" {
+            StatusState::Working
+        } else {
+            StatusState::Done
+        };
+        assert_eq!(waiting_changes(&manager, id), [shown], "{state}");
+    }
+}
+
+/// A session that is observed tells the observer of what a repaint changed,
+/// and keeps no question text.
+#[tokio::test(start_paused = true)]
+async fn an_observed_pane_tells_the_observer_of_a_repaint() {
+    use crate::observer::feed::{Feed, Observed};
+    use crate::observer::{ObservationHub, ObserverMode};
+    use crate::ports::{ObserverCapability, ProbeRoot};
+
+    struct KeptShell;
+    impl Terminator for KeptShell {
+        fn terminate(&self) {}
+        fn outlives(&self) -> bool {
+            true
+        }
+        fn probe_root(&self) -> Option<ProbeRoot> {
+            Some(ProbeRoot::new(9))
+        }
+    }
+
+    let hub = Arc::new(ObservationHub::new(ObserverMode::Passive));
+    hub.register_backend(
+        tauminus_domain::HostRef::Local,
+        ObserverCapability::Supported,
+    );
+    let (feed, mut queues) = Feed::new(hub);
+    let manager = SessionManager::new(config());
+    manager.set_observer_feed(Arc::new(feed));
+    let (id, events, _input, _) = asked_on(
+        &manager,
+        tauminus_domain::SessionKind::Local,
+        Box::new(KeptShell),
+        16,
+    );
+    paint(
+        &events,
+        b"\x1b]7501;state=clear\x1b\\\x1b]7501;state=blocked:app=codex:msg=SGk\x1b\\",
+    )
+    .await;
+    assert!(matches!(
+        queues.evidence.try_recv(),
+        Ok(Observed::Status { session, .. }) if session == id
+    ));
+    let changes = manager.status(id).unwrap().records().drain();
+    let [StatusChange::Report { report, .. }] = changes.as_slice() else {
+        panic!("{changes:?}");
+    };
+    // The message is "Hi".
+    let question = report.question.as_ref().expect("what stands for it");
+    assert!(
+        question.text != "Hi" && question.keys.is_empty(),
+        "{question:?}"
+    );
+}
+
+/// Whether a write to another pane goes out when the source, `cols` wide,
+/// printed `gap` after the view asked, with `echo` sent to it.
+async fn goes_out(cols: u16, before: &[u8], gap: &[u8], echo: &[u8]) -> bool {
+    let before = vec![TerminalEvent::Output(before.to_vec())];
+    goes_out_after(cols, before, gap, echo).await
+}
+
+/// [`goes_out`], with all that happened to the source before the view asked.
+async fn goes_out_after(cols: u16, before: Vec<TerminalEvent>, gap: &[u8], echo: &[u8]) -> bool {
+    let manager = SessionManager::new(config());
+    let open = |cols| {
+        let (events_tx, events) = mpsc::channel(16);
+        let (input, input_rx) = mpsc::channel(8);
+        let stream = TerminalStream {
+            input,
+            events,
+            terminator: Box::new(CountingTerminator::default()),
+        };
+        let size = TerminalSize::new(cols, 8).unwrap();
+        let slot = manager.reserve().unwrap().with_size(size);
+        let id = manager.attach(slot, stream, RecordingSink::default(), SessionMeta::local());
+        (id, events_tx, input_rx)
+    };
+    let (source, events, _source_input) = open(cols);
+    let (peer, _peer_events, _peer_input) = open(cols);
+    for event in before {
+        send(&events, event).await;
+    }
+    let seen = manager.received(source).unwrap();
+    send(&events, TerminalEvent::Output(gap.to_vec())).await;
+    let guards = [crate::agents::InputGuard {
+        session: source,
+        epoch: 0,
+        seen: Some(seen),
+    }];
+    manager.start_guarded_input(peer, &guards, echo, || std::task::Poll::Ready(true)) == Ok(())
+}
+
+/// What the shipped console host wrote for cmd.exe at `prompt $G`, measured on
+/// Windows 11 at 30 by 8: the start, then each write and its echo.
+const CMD_START: &[u8] = b"\x1b[1t\x1b[6n\x1b[c\x1b[?1004h\x1b[?9001h\x1b[1;1H\x1b[?7l\x1b[?7h\
+    \x1b]0;C:\\Windows\\system32\\cmd.exe - prompt  $G\x1b\\\
+    \x1b]0;C:\\Windows\\system32\\cmd.exe\x1b\\\r\n>";
+
+#[tokio::test(start_paused = true)]
+async fn a_completion_is_sent_on_over_the_echoes_cmd_writes() {
+    let mut before = CMD_START.to_vec();
+    for (typed, echoed) in [
+        ("g", "\x1b[2;2Hg\x1b[2;3H"),
+        ("it ch", "\x1b[2;3Hit ch\x1b[2;8H"),
+        ("eckout ", "\x1b[2;8Heckout \x1b[2;15H"),
+        ("0123456789", "\x1b[2;15H0123456789\x1b[2;25H"),
+        // Past the last column: the next row, with no newline.
+        ("abcdefghijklmnop", "\x1b[2;25Habcdefghijklmnop\x1b[3;11H"),
+        ("q", "\x1b[3;11Hq\x1b[3;12H"),
+        ("\u{4e2d}\u{6587}", "\x1b[3;12H\u{4e2d}\u{6587}\x1b[3;16H"),
+        ("e\u{301}", "\x1b[3;16He\u{301}\x1b[3;17H"),
+        ("z", "\x1b[3;17Hz\x1b[3;18H"),
+        ("\u{1f600}", "\x1b[3;18H\u{1f600}\x1b[3;20H"),
+    ] {
+        assert!(
+            goes_out(30, &before, echoed.as_bytes(), typed.as_bytes()).await,
+            "{typed:?}: {echoed:?}"
+        );
+        // A prefix of what was sent, as far as the echo got.
+        let longer = format!("{typed} and more");
+        assert!(goes_out(30, &before, echoed.as_bytes(), longer.as_bytes()).await);
+        before.extend_from_slice(echoed.as_bytes());
+    }
+}
+
+/// PowerShell's line editor on an empty line, as measured.
+#[tokio::test(start_paused = true)]
+async fn a_completion_is_sent_on_over_the_first_echo_powershell_writes() {
+    let start = b"\x1b[1t\x1b[6n\x1b[c\x1b[?1004h\x1b[?9001h\x1b[1;1H> ";
+    let echoed = b"\x1b[?25l\x1b[1;3H\x1b[93mg\x1b[39;49m\x1b[0m\x1b[1;4H\x1b[?25h";
+    assert!(goes_out(30, start, echoed, b"g").await);
+    // With text on the line it draws the line again from its start: a jump
+    // back, as the console host built into Windows made too.
+    let typed = [&start[..], echoed].concat();
+    let redrawn = b"\x1b[?25l\x1b[1;3H\x1b[93mgi\x1b[39;49m\x1b[0m\x1b[1;5H\x1b[?25h";
+    assert!(!goes_out(30, &typed, redrawn, b"i").await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_completion_is_refused_when_the_prompt_moved_on() {
+    // The line holds `>g`, and the cursor is at row 2, column 3.
+    let before = [CMD_START, b"\x1b[2;2Hg\x1b[2;3H"].concat();
+    for (what, gap) in [
+        ("another row", "\x1b[3;3Hit\x1b[3;5H"),
+        ("another row, no text", "\x1b[5;1H"),
+        ("a jump back", "\x1b[2;2Hit\x1b[2;4H"),
+        ("a jump back after the echo", "\x1b[2;3Hit\x1b[2;2H"),
+        ("columns the echo did not cover", "\x1b[2;3Hit\x1b[2;9H"),
+        ("columns short of the echo", "\x1b[2;3Hit\x1b[2;4H"),
+        ("a position with no text", "\x1b[2;9H"),
+        ("the home position", "\x1b[H"),
+        ("an erase", "\x1b[2;3H\x1b[K"),
+        ("a cleared screen", "\x1b[2J"),
+        ("a newline", "it\r\n"),
+        ("a carriage return", "it\r"),
+        ("a second prompt", "\x1b[2;3Hit\r\n>"),
+        ("a prompt drawn elsewhere", "\x1b[3;1H>\x1b[3;2H"),
+        ("a scroll", "\x1b[S"),
+        ("another form of position", "\x1b[2;3f"),
+        ("text that was not sent", "\x1b[2;3Hxy\x1b[2;5H"),
+    ] {
+        assert!(
+            !goes_out(30, &before, gap.as_bytes(), b"it").await,
+            "{what}"
+        );
+    }
+    // Nothing was sent to this pane: only a position it already has passes.
+    assert!(goes_out(30, &before, b"\x1b[?25l\x1b[2;3H\x1b[?25h", b"").await);
+    assert!(!goes_out(30, &before, b"\x1b[2;4H", b"").await);
+}
+
+/// Measured at 20 columns, the host writes a carriage return where the echo
+/// ends on the last column.
+#[tokio::test(start_paused = true)]
+async fn a_completion_is_refused_over_a_wrap_written_with_a_carriage_return() {
+    let before = [CMD_START, b"\x1b[2;2Habcdefghijklmnopq\x1b[2;19H"].concat();
+    assert!(!goes_out(20, &before, b"\x1b[2;19Hrs \r\x1b[3;1H", b"rs ").await);
+}
+
+/// At the bottom row a wrap scrolls the screen, as measured after ten Enters.
+#[tokio::test(start_paused = true)]
+async fn a_completion_is_refused_over_a_scroll() {
+    let mut before = CMD_START.to_vec();
+    for row in 3..=8 {
+        before.extend_from_slice(format!("\x1b[{};2H\r\n>", row - 1).as_bytes());
+    }
+    before.extend_from_slice(b"\x1b[8;2H\r\n>\x1b[8;2H\r\n>");
+    assert!(goes_out(30, &before, b"\x1b[8;2Hg\x1b[8;3H", b"g").await);
+    let typed = [before.as_slice(), b"\x1b[8;2Hg\x1b[8;3H"].concat();
+    let sent = b"abcdefghijklmnopqrstuvwxyz0123";
+    let scrolled = b"\x1b[8;3Habcdefghijklmnopqrstuvwxyz0123\x1b[8;3H";
+    assert!(!goes_out(30, &typed, scrolled, sent).await);
+}
+
+/// A report cut in two by the start of a repaint is read whole: the holder
+/// sends its end after the picture started.
+#[tokio::test(start_paused = true)]
+async fn a_report_half_read_when_a_holder_paints_is_not_lost() {
+    let manager = SessionManager::new(config());
+    let (id, events, _input, _) = asked_on(
+        &manager,
+        tauminus_domain::SessionKind::Local,
+        Box::new(Kept),
+        16,
+    );
+    let half = b"\x1b]7501;state=working:ap".to_vec();
+    send(&events, TerminalEvent::Output(half)).await;
+    send(
+        &events,
+        TerminalEvent::Repaint(Repaint::Start { fresh: true }),
+    )
+    .await;
+    send(&events, TerminalEvent::Output(b"p=codex\x07".to_vec())).await;
+    assert_eq!(waiting_changes(&manager, id), [StatusState::Working]);
+}
+
+/// What a tap found in the session's records, at each of its calls.
+#[derive(Debug, Default)]
+struct StatusTap {
+    status: Mutex<Option<Arc<PaneStatus>>>,
+    seen: Mutex<Vec<(&'static str, Vec<StatusState>)>>,
+}
+
+impl StatusTap {
+    fn take(&self, call: &'static str) {
+        let held = lock(&self.status).clone().unwrap();
+        let changes = held.records().drain();
+        let found = changes
+            .into_iter()
+            .filter_map(|change| match change {
+                StatusChange::Report { report, .. } => Some(report.state),
+                StatusChange::Gap => None,
+                StatusChange::StillWorking { .. } => Some(StatusState::Working),
+            })
+            .collect();
+        lock(&self.seen).push((call, found));
+    }
+}
+
+impl OutputTap for StatusTap {
+    fn output(&self, _: &[u8]) {
+        self.take("output");
+    }
+    fn resize(&self, _: TerminalSize) {}
+    fn reported(&self) {
+        self.take("repaint");
+    }
+    fn end(&self) {}
+}
+
+/// A tap takes a batch's status changes with the batch, so the records hold
+/// them by then; a repaint that changes them says so.
+#[tokio::test(start_paused = true)]
+async fn a_tap_finds_the_records_as_its_batch_left_them() {
+    let manager = SessionManager::new(config());
+    let (id, events, _input, _) = asked_on(
+        &manager,
+        tauminus_domain::SessionKind::Local,
+        Box::new(Kept),
+        16,
+    );
+    let tap = Arc::new(StatusTap::default());
+    *lock(&tap.status) = Some(manager.status(id).unwrap());
+    let kind = TapKind::Agent;
+    manager.set_tap(id, kind, Some(tap.clone())).unwrap();
+    let working = b"\x1b]7501;state=working:app=codex\x07".to_vec();
+    send(&events, TerminalEvent::Output(working)).await;
+    paint(
+        &events,
+        b"\x1b]7501;state=clear\x1b\\\x1b]7501;state=idle:app=codex\x1b\\",
+    )
+    .await;
+    // The same picture again changes nothing.
+    paint(
+        &events,
+        b"\x1b]7501;state=clear\x1b\\\x1b]7501;state=idle:app=codex\x1b\\",
+    )
+    .await;
+    assert_eq!(
+        *lock(&tap.seen),
+        [
+            ("output", vec![StatusState::Working]),
+            ("repaint", vec![StatusState::Idle])
+        ]
+    );
+}
+
+/// The pump only borrows the program's input to answer it: closing a session
+/// closes the queue though its stream has not ended yet.
+#[tokio::test(start_paused = true)]
+async fn closing_a_session_closes_the_programs_input() {
+    let manager = SessionManager::new(config());
+    let (id, _events, mut input, _) = asked_on(
+        &manager,
+        tauminus_domain::SessionKind::Local,
+        Box::new(CountingTerminator::default()),
+        16,
+    );
+    manager.close(id).unwrap();
+    settle().await;
+    assert_eq!(input.try_recv(), Err(TryRecvError::Disconnected));
+}
+
+/// A picture the holder broke off does not finish inside the next one.
+#[tokio::test(start_paused = true)]
+async fn a_picture_that_broke_off_is_not_part_of_the_next() {
+    let manager = SessionManager::new(config());
+    let (id, events, _input, _) = asked_on(
+        &manager,
+        tauminus_domain::SessionKind::Local,
+        Box::new(Kept),
+        16,
+    );
+    let working = b"\x1b]7501;state=working:app=codex\x07".to_vec();
+    send(&events, TerminalEvent::Output(working)).await;
+    assert_eq!(waiting_changes(&manager, id), [StatusState::Working]);
+    send(
+        &events,
+        TerminalEvent::Repaint(Repaint::Start { fresh: true }),
+    )
+    .await;
+    // A `clear` with half of its terminator, and the link breaks.
+    let cut = b"\x1b]7501;state=clear\x1b".to_vec();
+    send(&events, TerminalEvent::Repaint(Repaint::Bytes(cut))).await;
+    paint(&events, b"\\screen").await;
+    assert_eq!(waiting_changes(&manager, id), []);
+}
+
+/// Output still batched when a picture ends is what the picture already
+/// shows: it is read first, and the picture has the last word.
+#[tokio::test(start_paused = true)]
+async fn output_from_before_a_picture_does_not_come_after_it() {
+    let manager = SessionManager::new(config());
+    let (id, events, _input, _) = asked_on(
+        &manager,
+        tauminus_domain::SessionKind::Local,
+        Box::new(Kept),
+        16,
+    );
+    // All in one turn of the pump, so no timer flushes in between.
+    for event in [
+        TerminalEvent::Repaint(Repaint::Start { fresh: true }),
+        TerminalEvent::Output(b"\x1b]7501;state=working:app=codex\x07".to_vec()),
+        TerminalEvent::Repaint(Repaint::Bytes(
+            b"\x1b]7501;state=clear\x1b\\\x1b]7501;state=idle:app=codex\x1b\\".to_vec(),
+        )),
+        TerminalEvent::Repaint(Repaint::End { same: false }),
+    ] {
+        events.send(event).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        waiting_changes(&manager, id),
+        [StatusState::Working, StatusState::Idle]
+    );
+}
+
+/// `lost`, then enough output to push it out of what is kept, then `kept`.
+fn cut(lost: &[u8], kept: &[u8]) -> Vec<TerminalEvent> {
+    // Moves nothing, and cuts no sequence in two.
+    let filler = "\x07".repeat(RECENT_OUTPUT + 1);
+    [lost, filler.as_bytes(), kept]
+        .map(|bytes| TerminalEvent::Output(bytes.to_vec()))
+        .into()
+}
+
+/// Once output is lost to the ring, what is kept may not say where the cursor
+/// is. Each gap here moves the real cursor and would pass a terminal fed with
+/// what is kept alone.
+#[tokio::test(start_paused = true)]
+async fn a_completion_is_refused_when_what_is_kept_does_not_fix_the_cursor() {
+    let mut passed = Vec::new();
+    for (what, lost, kept, gap, echo) in [
+        ("no absolute position", "\x1b[3;1H", "abc", "\x1b[1;4H", ""),
+        (
+            "a scroll region",
+            "\x1b[1;2r",
+            "\x1b[2;1H\r\n",
+            "\x1b[3;1H",
+            "",
+        ),
+        (
+            "a saved cursor",
+            "\x1b[3;3H\x1b7",
+            "\x1b[2;2H\x1b8",
+            "\x1b[1;1H",
+            "",
+        ),
+        (
+            "an origin mode",
+            "\x1b[3;8r\x1b[?6h",
+            "\x1b[2;2H\x1b[!p",
+            "\x1b[2;2H",
+            "",
+        ),
+        (
+            "tab stops",
+            "\x1b[1;5H\x1bH",
+            "\x1b[2;1H\t",
+            "\x1b[2;9H",
+            "",
+        ),
+        (
+            "no autowrap before",
+            "\x1b[?7l",
+            "\x1b[2;29Habcd",
+            "\x1b[3;3H",
+            "",
+        ),
+        (
+            "no autowrap now",
+            "\x1b[?7l",
+            "\x1b[2;29H",
+            "\x1b[2;29Habcd\x1b[3;3H",
+            "abcd",
+        ),
+    ] {
+        let before = cut(lost.as_bytes(), kept.as_bytes());
+        if goes_out_after(30, before, gap.as_bytes(), echo.as_bytes()).await {
+            passed.push(what);
+        }
+    }
+    assert_eq!(passed, [""; 0]);
+}
+
+/// An absolute position in what is kept fixes the cursor, whatever was lost.
+#[tokio::test(start_paused = true)]
+async fn a_completion_is_sent_on_from_an_absolute_position_after_a_cut() {
+    for (kept, gap, echo) in [
+        ("\x1b[2;2Hg\x1b[2;3H", "\x1b[2;3Hit\x1b[2;5H", "it"),
+        (
+            "\x1b[?25l\x1b[1;3H\x1b[93mg\x1b[39;49m\x1b[0m\x1b[1;4H\x1b[?25h",
+            "\x1b[?25l\x1b[1;4H\x1b[?25h",
+            "",
+        ),
+        // A row drawn after it: text, an erase, a title and a return.
+        ("\x1b[4;1H\r>\x1b[K\x1b]0;a title\x07 g", "\x1b[4;4H", ""),
+    ] {
+        let before = cut(CMD_START, kept.as_bytes());
+        assert!(
+            goes_out_after(30, before, gap.as_bytes(), echo.as_bytes()).await,
+            "{kept:?}"
+        );
+    }
+}
+
+/// A resize and a holder's picture change what is on the screen without
+/// output: only a position that came after them says where the cursor is.
+#[tokio::test(start_paused = true)]
+async fn a_completion_needs_a_position_after_a_resize_or_a_picture() {
+    let resized = |cols| TerminalEvent::Resized(TerminalSize::new(cols, 8).unwrap());
+    let output = |bytes: &str| TerminalEvent::Output(bytes.into());
+    let picture = || {
+        [
+            TerminalEvent::Repaint(Repaint::Start { fresh: true }),
+            TerminalEvent::Repaint(Repaint::End { same: false }),
+        ]
+    };
+    for (what, before, gap, goes) in [
+        (
+            "resized after the position",
+            vec![output("\x1b[3;3Hg"), resized(20)],
+            "\x1b[3;4H",
+            false,
+        ),
+        (
+            "a position after the resize",
+            vec![output("x"), resized(20), output("\x1b[3;3Hg")],
+            "\x1b[3;4H",
+            true,
+        ),
+        (
+            "resized before any output",
+            vec![resized(20), output("\r\n>")],
+            "\x1b[2;2H",
+            true,
+        ),
+        (
+            "the same size again",
+            vec![output("\r\n>"), resized(30)],
+            "\x1b[2;2H",
+            true,
+        ),
+        (
+            "painted, then no position",
+            picture().into_iter().chain([output("\r\n>")]).collect(),
+            "\x1b[2;2H",
+            false,
+        ),
+        (
+            "painted, then a position",
+            picture()
+                .into_iter()
+                .chain([output("\x1b[2;2Hg")])
+                .collect(),
+            "\x1b[2;3H",
+            true,
+        ),
+    ] {
+        assert_eq!(
+            goes_out_after(30, before, gap.as_bytes(), b"").await,
+            goes,
+            "{what}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_screen_reader_hears_every_byte_after_its_checkpoint_and_none_before() {
+    use crate::observer::feed::Feed;
+    use crate::observer::{ObservationHub, ObserverMode};
+    use crate::ports::ScreenCheckpoint;
+
+    // A long flush interval keeps a batch waiting while the reader is asked for.
+    let h = Harness::new(SessionConfig {
+        flush_interval: Duration::from_secs(60),
+        flush_bytes: 1 << 20,
+        ..config()
+    });
+    let hub = Arc::new(ObservationHub::new(ObserverMode::Passive));
+    hub.register_backend(
+        tauminus_domain::HostRef::Local,
+        crate::ports::ObserverCapability::Supported,
+    );
+    let (feed, _queues) = Feed::new(hub);
+    h.sessions.set_observer_feed(Arc::new(feed));
+    let (events_tx, events) = mpsc::channel(64);
+    let (input, _input) = mpsc::channel(64);
+    let id = h.sessions.attach(
+        h.sessions.reserve().unwrap(),
+        TerminalStream {
+            input,
+            events,
+            terminator: Box::new(Rooted),
+        },
+        h.sink.clone(),
+        SessionMeta::local(),
+    );
+    let print = |bytes: &'static [u8]| events_tx.send(TerminalEvent::Output(bytes.to_vec()));
+    print(b"\x1b]133;C\x07\x1b]2;a title\x07\x1b]9;4;3;\x07one ")
+        .await
+        .unwrap();
+    settle().await;
+    print(b"two ").await.unwrap();
+    settle().await;
+
+    let screen = Arc::clone(
+        h.sessions
+            .control(id)
+            .unwrap()
+            .observed
+            .as_ref()
+            .unwrap()
+            .screen(),
+    );
+    let from = Arc::<Mutex<Vec<ScreenCheckpoint>>>::default();
+    let ask = |tap: &Arc<RecordingTap>| {
+        let (tap, from) = (Arc::clone(tap), Arc::clone(&from));
+        screen.read(Box::new(move |checkpoint| {
+            lock(&from).push(checkpoint);
+            tap
+        }));
+    };
+    let first = Arc::<RecordingTap>::default();
+    ask(&first);
+    settle().await;
+    print(b"three").await.unwrap();
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    {
+        let from = lock(&from);
+        let drawn = String::from_utf8_lossy(&from[0].contents).into_owned();
+        assert!(drawn.contains("one") && drawn.contains("two"), "{drawn:?}");
+        assert!(!drawn.contains("three"), "{drawn:?}");
+        assert_eq!(
+            (from[0].title.as_str(), from[0].progress.as_str()),
+            ("a title", "4;3;")
+        );
+    }
+    assert_eq!(*lock(&first.output), b"three");
+
+    // The next command starts with no title or progress of the one before,
+    // and a second request ends the first reader.
+    print(b"\x1b]133;C\x07").await.unwrap();
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    let second = Arc::<RecordingTap>::default();
+    ask(&second);
+    settle().await;
+    assert_eq!(first.ended.load(Ordering::Relaxed), 1);
+    assert_eq!(lock(&from)[1].title, "");
+    assert_eq!(lock(&from)[1].progress, "");
+
+    events_tx
+        .send(TerminalEvent::Exited {
+            code: Some(0),
+            signal: None,
+        })
+        .await
+        .unwrap();
+    settle().await;
+    assert_eq!(second.ended.load(Ordering::Relaxed), 1);
+    ask(&Arc::default());
+    settle().await;
+    assert_eq!(lock(&from).len(), 2);
+    assert!(screen.take_wanted().is_none(), "no reader after the end");
+}
+
+fn kept_agent(
+    manager: &SessionManager,
+) -> (SessionId, mpsc::Sender<TerminalEvent>, Arc<StatusTap>) {
+    let (sender, events) = mpsc::channel(16);
+    let (input, _receiver) = mpsc::channel(16);
+    let stream = TerminalStream {
+        input,
+        events,
+        terminator: Box::new(Kept),
+    };
+    let meta = SessionMeta {
+        agent: true,
+        ..SessionMeta::local()
+    };
+    let id = manager.attach_kept(manager.reserve().unwrap(), stream, meta, None);
+    let tap = Arc::new(StatusTap::default());
+    *lock(&tap.status) = Some(manager.status(id).unwrap());
+    (id, sender, tap)
+}
+
+const BLOCKED_PICTURE: &[u8] =
+    b"\x1b]7501;state=clear\x1b\\\x1b]7501;state=blocked:app=codex\x1b\\";
+
+/// A quiet restored agent owes its first tap the picture's change.
+#[tokio::test(start_paused = true)]
+async fn a_tap_that_comes_after_a_repaint_hears_it_once() {
+    let manager = SessionManager::new(config());
+    let (id, events, tap) = kept_agent(&manager);
+    paint(&events, BLOCKED_PICTURE).await;
+    manager
+        .set_tap(id, TapKind::Agent, Some(tap.clone()))
+        .unwrap();
+    // The pump hands them over between batches, never the registering
+    // thread, which could take a batch's changes before its bytes.
+    assert_eq!(*lock(&tap.seen), []);
+    settle().await;
+    assert_eq!(
+        *lock(&tap.seen),
+        [("repaint", vec![StatusState::Blocked(None)])]
+    );
+    paint(&events, BLOCKED_PICTURE).await;
+    assert_eq!(lock(&tap.seen).len(), 1);
+}
+
+/// Registers an agent's tap as its stream ends, once the pump has stopped.
+struct TapsAtTheEnd {
+    manager: Weak<SessionManager>,
+    id: Mutex<Option<SessionId>>,
+    tap: Arc<StatusTap>,
+    set: Mutex<Option<bool>>,
+}
+
+impl crate::ports::StreamFollower for TapsAtTheEnd {
+    fn ended(&self, _lost: bool) {
+        let manager = self.manager.upgrade().unwrap();
+        let id = lock(&self.id).unwrap();
+        let set = manager
+            .set_tap(id, TapKind::Agent, Some(self.tap.clone()))
+            .is_ok();
+        *lock(&self.set) = Some(set);
+    }
+}
+
+/// A tap set after the pump's last batch, while the session ends, still
+/// hears the change that waited for it before it is ended.
+#[tokio::test(start_paused = true)]
+async fn a_tap_set_as_the_stream_ends_hears_what_waited() {
+    let manager = Arc::new(SessionManager::new(config()));
+    let tap = Arc::new(StatusTap::default());
+    let follower = Arc::new(TapsAtTheEnd {
+        manager: Arc::downgrade(&manager),
+        id: Mutex::new(None),
+        tap: tap.clone(),
+        set: Mutex::new(None),
+    });
+    let (events, receiver) = mpsc::channel(16);
+    let (input, _receiver) = mpsc::channel(16);
+    let stream = TerminalStream {
+        input,
+        events: receiver,
+        terminator: Box::new(Kept),
+    };
+    let meta = SessionMeta {
+        agent: true,
+        ..SessionMeta::local()
+    };
+    let id = manager.attach_kept(
+        manager.reserve().unwrap(),
+        stream,
+        meta,
+        Some(follower.clone() as Arc<dyn crate::ports::StreamFollower>),
+    );
+    *lock(&follower.id) = Some(id);
+    *lock(&tap.status) = Some(manager.status(id).unwrap());
+    paint(&events, BLOCKED_PICTURE).await;
+    send(&events, TerminalEvent::Closed).await;
+    assert_eq!(*lock(&follower.set), Some(true));
+    assert_eq!(
+        *lock(&tap.seen),
+        [("repaint", vec![StatusState::Blocked(None)])]
+    );
+}
+
+/// Only the first picture of a terminal from before this run restores it,
+/// and only before any output: what a later one shows is news.
+#[tokio::test(start_paused = true)]
+async fn only_the_first_picture_of_a_kept_terminal_restores_it() {
+    const DONE_PICTURE: &[u8] = b"\x1b]7501;state=clear\x1b\\\x1b]7501;state=done:app=codex\x1b\\";
+    let restored = |manager: &SessionManager, id| {
+        let status = manager.status(id).unwrap();
+        let changes = status.records().drain();
+        changes
+            .into_iter()
+            .map(|change| matches!(change, StatusChange::Report { restored: true, .. }))
+            .collect::<Vec<_>>()
+    };
+    let manager = SessionManager::new(config());
+    let (id, events, _) = kept_agent(&manager);
+    paint(&events, BLOCKED_PICTURE).await;
+    assert_eq!(restored(&manager, id), [true]);
+    paint(&events, DONE_PICTURE).await;
+    assert_eq!(restored(&manager, id), [false]);
+
+    let (id, events, _) = kept_agent(&manager);
+    send(&events, TerminalEvent::Output(b"$ ".to_vec())).await;
+    paint(&events, BLOCKED_PICTURE).await;
+    assert_eq!(restored(&manager, id), [false]);
+}
+
+/// What a tap hears of a picture, in order.
+#[derive(Default)]
+struct PictureTap {
+    status: Mutex<Option<Arc<PaneStatus>>>,
+    heard: Mutex<Vec<String>>,
+}
+
+impl OutputTap for PictureTap {
+    fn output(&self, _: &[u8]) {}
+    fn resize(&self, _: TerminalSize) {}
+    fn repaint(&self, paint: &Repaint) {
+        let part = match paint {
+            Repaint::Start { .. } => "start".to_owned(),
+            Repaint::Rows(_) => "rows".to_owned(),
+            Repaint::Bytes(bytes) if bytes.windows(6).any(|part| part == b"Allow?") => {
+                "bytes Allow?".to_owned()
+            }
+            Repaint::Bytes(_) => "bytes".to_owned(),
+            Repaint::End { same } => format!("end {same}"),
+        };
+        lock(&self.heard).push(part);
+    }
+    fn reported(&self) {
+        let held = lock(&self.status).clone().unwrap();
+        let changes = held.records().drain().len();
+        lock(&self.heard).push(format!("reported {changes}"));
+    }
+    fn end(&self) {}
+}
+
+/// A tap hears a picture whole and in order, and its end once the records
+/// took the picture's report, before it is told of that report.
+#[tokio::test(start_paused = true)]
+async fn a_tap_hears_a_picture_before_the_report_it_brought() {
+    let manager = SessionManager::new(config());
+    let (id, events, _) = kept_agent(&manager);
+    let tap = Arc::new(PictureTap::default());
+    *lock(&tap.status) = Some(manager.status(id).unwrap());
+    manager
+        .set_tap(id, TapKind::Agent, Some(tap.clone()))
+        .unwrap();
+    settle().await;
+    paint(&events, BLOCKED_PICTURE).await;
+    assert_eq!(
+        *lock(&tap.heard),
+        ["start", "bytes", "end false", "reported 1"]
+    );
+}
+
+/// A permission prompt a restore painted, with its report.
+const PROMPT_PICTURE: &[u8] =
+    b"Allow?\x1b]7501;state=clear\x1b\\\x1b]7501;state=blocked:app=codex\x1b\\";
+
+/// An agent's tap hears the whole screen before the reports it holds,
+/// whether it came before a restore's picture, during it, or after it.
+#[tokio::test(start_paused = true)]
+async fn a_tap_hears_the_whole_screen_whenever_it_comes() {
+    let heard = |heard: &[&str]| {
+        heard
+            .iter()
+            .map(|&part| part.to_owned())
+            .collect::<Vec<_>>()
+    };
+    for when in ["before", "during", "after"] {
+        let manager = SessionManager::new(config());
+        let (id, events, _) = kept_agent(&manager);
+        let tap = Arc::new(PictureTap::default());
+        *lock(&tap.status) = Some(manager.status(id).unwrap());
+        let set = || {
+            manager
+                .set_tap(id, TapKind::Agent, Some(tap.clone()))
+                .unwrap();
+        };
+        if when == "before" {
+            set();
+            settle().await;
+        }
+        let (first, rest) = PROMPT_PICTURE.split_at(2);
+        send(
+            &events,
+            TerminalEvent::Repaint(Repaint::Start { fresh: true }),
+        )
+        .await;
+        send(
+            &events,
+            TerminalEvent::Repaint(Repaint::Bytes(first.to_vec())),
+        )
+        .await;
+        settle().await;
+        if when == "during" {
+            set();
+            settle().await;
+        }
+        send(
+            &events,
+            TerminalEvent::Repaint(Repaint::Bytes(rest.to_vec())),
+        )
+        .await;
+        send(
+            &events,
+            TerminalEvent::Repaint(Repaint::End { same: false }),
+        )
+        .await;
+        settle().await;
+        if when == "after" {
+            set();
+            settle().await;
+        }
+        let expected = match when {
+            // Nothing was on the screen yet: only the picture.
+            "before" => heard(&["start", "bytes", "bytes", "end false", "reported 1"]),
+            // The rest of the picture, which it cannot read without the start.
+            "during" => heard(&["bytes", "start", "bytes Allow?", "end false", "reported 1"]),
+            _ => heard(&["start", "bytes Allow?", "end false", "reported 1"]),
+        };
+        assert_eq!(*lock(&tap.heard), expected, "{when}");
+    }
+}
+
+/// The picture and the tap in either order: the report is heard once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tap_that_races_a_repaint_hears_it_once() {
+    for round in 0..32 {
+        let manager = SessionManager::new(config());
+        let (id, events, tap) = kept_agent(&manager);
+        for paint in [
+            Repaint::Start { fresh: true },
+            Repaint::Bytes(BLOCKED_PICTURE.to_vec()),
+            Repaint::End { same: false },
+        ] {
+            events.send(TerminalEvent::Repaint(paint)).await.unwrap();
+        }
+        manager
+            .set_tap(id, TapKind::Agent, Some(tap.clone()))
+            .unwrap();
+        // Wait for the pump to finish so a second, empty callback counts too.
+        events.send(TerminalEvent::Closed).await.unwrap();
+        events.closed().await;
+        assert_eq!(
+            *lock(&tap.seen),
+            [("repaint", vec![StatusState::Blocked(None)])],
+            "round {round}"
+        );
+    }
+}
+
+/// An accepted position moves the followed cursor as it moves the real one.
+#[tokio::test(start_paused = true)]
+async fn a_completion_is_refused_over_a_position_that_ends_a_pending_wrap() {
+    // Five columns: the position ends the wrap `abcde` leaves, so `f` lands on
+    // the first row, and the cursor then moves to the second.
+    assert!(!goes_out(5, b"abcde", b"\x1b[1;5Hf\x1b[2;2H", b"f").await);
+    // Without that last move the echo is where it was followed to.
+    assert!(goes_out(5, b"abcde", b"\x1b[1;5Hf\x1b[1;5H", b"f").await);
+    assert!(!goes_out(5, b"abcde", b"\x1b[1;6H", b"").await);
+    assert!(!goes_out(5, b"abcde", b"\x1b[1;5;1H", b"").await);
+}
+
+/// In origin mode a position is counted from the top margin: the cursor's own
+/// row and column name another place.
+#[tokio::test(start_paused = true)]
+async fn a_completion_is_refused_over_a_position_in_origin_mode() {
+    let before = b"\x1b[3;8r\x1b[?6h\x1b[2;2H";
+    assert!(!goes_out(30, before, b"\x1b[4;2H", b"").await);
+    // With the margin at the top the two counts agree.
+    assert!(goes_out(30, b"\x1b[?6h\x1b[4;2H", b"\x1b[4;2H", b"").await);
 }

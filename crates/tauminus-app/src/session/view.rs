@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
+use tauminus_domain::agent_status::ExitCause;
 use tauminus_domain::{FlowControl, SessionId, SessionMeta, TerminalSize};
 use tokio::sync::{mpsc, oneshot};
 use tracing::debug;
@@ -39,11 +40,31 @@ pub(super) struct Acks {
 pub struct SessionEnd {
     /// The exit status, when the stream reported one.
     pub code: Option<u32>,
+    /// The signal that ended the program, when the stream knew its number.
+    /// Only the stream's follower hears it: the pane shows `code`.
+    pub signal: Option<i32>,
     /// The connection went; what ran may still run on its host.
     pub lost: bool,
 }
 
 impl SessionEnd {
+    /// How the program failed by itself: a status other than 0, or a signal
+    /// whose number the stream gave. `None` for a clean exit, a lost link and
+    /// an end that says neither, which may be an unknown one.
+    pub(super) fn failure(self) -> Option<ExitCause> {
+        if self.lost {
+            return None;
+        }
+        match (self.code, self.signal) {
+            (Some(0), _) | (None, None) => None,
+            // The same bits the platform gave, not a made-up number.
+            (Some(code), _) => Some(ExitCause::Exited {
+                code: code.cast_signed(),
+            }),
+            (None, Some(signal)) => Some(ExitCause::Signal { signal }),
+        }
+    }
+
     pub(super) fn report(self, sink: &dyn OutputSink) {
         if self.lost {
             sink.send_lost();

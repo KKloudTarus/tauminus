@@ -8,7 +8,9 @@ type FakeWindowState = "open" | "minimized" | "tray" | "quit";
 
 declare global {
   /** Lets the browser fixture exercise native tray events between window actions. */
-  var tauminusFakeLifecycle: Pick<FakeLifecycle, "windowState" | "triggerTrayQuit"> | undefined;
+  var tauminusFakeLifecycle:
+    | Pick<FakeLifecycle, "windowState" | "triggerTrayQuit" | "openObservedNotice">
+    | undefined;
 }
 
 interface FakeLifecycleOptions {
@@ -167,6 +169,10 @@ export class FakeLifecycle implements LifecycleClient {
 
   openAgentNotice(key: AgentKeyView): void {
     this.#emit({ kind: "agentNoticeOpened", key });
+  }
+
+  openObservedNotice(observationId: string, generation: number): void {
+    this.#emit({ kind: "observedNoticeOpened", observationId, generation });
   }
 
   #emit(event: LifecycleEvent): void {

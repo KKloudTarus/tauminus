@@ -114,6 +114,9 @@ export function AgentSessionInfo({ shell, tab }: { shell: Workbench; tab: Tab })
           {fields("Activity", activity)}
           {fields("Last result", found.result ? capital(found.result) : "Not known")}
           {fields("Source", found.source ? sources[found.source] : "None")}
+          {found.rule && fields("Matched rule", visibleText(found.rule.id, MAX_FIELD_SHOWN))}
+          {found.rule &&
+            fields("Rule set version", visibleText(found.rule.version, MAX_FIELD_SHOWN))}
           {found.stale && fields("Freshness", "Last known")}
         </dl>
         <h3 className="mt-4 mb-1.5 text-[12px] font-semibold tracking-wide text-muted uppercase">

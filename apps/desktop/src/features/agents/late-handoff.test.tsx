@@ -6,6 +6,7 @@
 
 import "@/app/styles.css";
 
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
@@ -15,9 +16,10 @@ import { Workbench } from "@/app/workbench.ts";
 import { Root } from "@/app/Root.tsx";
 import { EditorStore, type EditorFiles } from "@/features/editor/editor-store.ts";
 import { FakeLifecycle } from "@/ipc/fake-lifecycle.ts";
+import { FakeObservedAgents } from "@/ipc/fake-observed-agents.ts";
 import { FakeProjectFilesClient } from "@/ipc/fake-project-files.ts";
 import { fakeAgents } from "@/ipc/fake-agents.ts";
-import type { AgentKeyView } from "@/ipc/agents.ts";
+import { agentKeyId, type AgentKeyView } from "@/ipc/agents.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
 import type { LiveSessionView } from "@/ipc/index.ts";
 import { type SessionClient, SessionCommandError } from "@/ipc/sessions.ts";
@@ -153,7 +155,8 @@ async function homeNotes(): Promise<{ editor: EditorStore }> {
 async function paneless({
   agentIn = "Home",
   notes = false,
-}: { agentIn?: "Home" | "shop"; notes?: boolean } = {}) {
+  strict = false,
+}: { agentIn?: "Home" | "shop"; notes?: boolean; strict?: boolean } = {}) {
   const backend = new Listed();
   const hosts = fakeHosts();
   await hosts.saveHost({ label: "dev", address: "dev.test", tags: [] });
@@ -168,9 +171,11 @@ async function paneless({
   });
   const { added: shop } = await projects.add({ path: "/home/me/shop", name: "shop" });
   const lifecycle = new FakeLifecycle();
+  const observed = new FakeObservedAgents();
   const app = new Workbench({
     sessions: backend.client,
     lifecycle,
+    observedAgents: observed,
     projects,
     hosts,
     agentSessions: fakeAgents,
@@ -189,14 +194,15 @@ async function paneless({
   const key = fakeAgents.openPlain({ ...codex, projectId: project });
   backend.live.push(running("session-1", key, project));
   const editor = notes ? (await homeNotes()).editor : undefined;
-  await render(
+  const root = (
     <div style={{ width: 1400, height: 700 }}>
       <Root shell={app} {...(editor ? { editor } : {})} />
-    </div>,
+    </div>
   );
+  await render(strict ? <StrictMode>{root}</StrictMode> : root);
   backend.lists = 0;
   window.tauminusSentToHost = [];
-  return { app, backend, key, lifecycle, editor };
+  return { app, backend, key, lifecycle, editor, observed };
 }
 
 const region = () => page.getByRole("region", { name: "Agents" });
@@ -245,6 +251,107 @@ async function openedWork(app: Workbench) {
   window.tauminusSentToHost = [];
   return { tabId, pane, key: spec.key };
 }
+
+async function backgroundRun(kind: "managed" | "observed", strict = false) {
+  const { app, backend, lifecycle, observed } = await paneless({ notes: true, strict });
+  const work = kind === "managed" ? await openedWork(app) : undefined;
+  if (!work) app.workspace.newTab(HOME_TERMINAL);
+  app.tabs.setFileBehind("home", true);
+  const pane = work?.pane ?? app.workspace.activeTab!.focused;
+  const tabId = work?.tabId ?? app.workspace.activeTab!.id;
+  await waitFor(() => expect(app.workspace.terminal(pane)?.getStatus().kind).toBe("running"));
+  const sessionId = app.workspace.terminal(pane)!.sessionId!;
+  if (!work) app.workspace.newTab(HOME_TERMINAL);
+  await settle();
+  expect(app.workspace.activeTab?.id).not.toBe(tabId);
+  const report = (state: "working" | "permission" | "completed" | "failed") => {
+    const result = state === "completed" || state === "failed" ? state : null;
+    const change = {
+      activity: result ? "idle" : state === "permission" ? "needsInput" : "working",
+      inputKind: state === "permission" ? "permission" : null,
+      result,
+    } as const;
+    if (work) fakeAgents.report(work.key, change);
+    else
+      observed.put({
+        observationId: "live",
+        generation: 1,
+        sessionId,
+        cliId: "claude-code",
+        ...change,
+        resultSerial: result ? "1" : "0",
+        unseen: result !== null,
+        source: null,
+        rule: null,
+        stale: false,
+        revision: (observed.getRows()[0]?.revision ?? 0) + 1,
+      });
+  };
+  report("working");
+  const notice = () => {
+    if (work) lifecycle.openAgentNotice(work.key);
+    else lifecycle.openObservedNotice("live", 1);
+  };
+  const edit = async () => {
+    app.tabs.showTab(tabId);
+    await waitFor(() => expect(paneView(pane)?.contains(document.activeElement)).toBe(true));
+    app.tabs.setFileBehind("home", false);
+    await expect.element(notesText()).toBeVisible();
+    const content = notesText().element();
+    const view = content instanceof HTMLElement ? EditorView.findFromDOM(content) : null;
+    if (!view) throw new Error("no editor view");
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: "draftwork" },
+      selection: { anchor: 5 },
+    });
+    view.focus();
+    await waitFor(() => expect(app.workAreaCovered()).toBe(true));
+    await expect.element(notesText()).toHaveFocus();
+    window.tauminusSentToHost = [];
+    return view;
+  };
+  const unseen = () => {
+    if (!work) return observed.getRows()[0]?.unseen;
+    const rows = app.agentSessions!.backendRows();
+    return rows.find((row) => agentKeyId(row.key) === agentKeyId(work.key))?.unseen;
+  };
+  const shown = work ? [work.key] : [null, sessionId];
+  return { app, backend, pane, report, notice, edit, unseen, shown };
+}
+
+describe.each(["managed", "observed"] as const)("%s terminal under notes.txt", (kind) => {
+  it.each(["permission", "failed"] as const)(
+    "a %s notice puts typing in the selected terminal and preserves the draft",
+    async (state) => {
+      const run = await backgroundRun(kind);
+      run.report(state);
+      const view = await run.edit();
+      run.notice();
+      await waitFor(() => expect(paneWithKeyboard()).toBe(paneView(run.pane)));
+      await userEvent.keyboard("dev");
+      await waitFor(() => expect(sentToTerminals(run.backend).join("")).toBe("dev"));
+      expect(view.state.doc.toString()).toBe("draftwork");
+    },
+  );
+
+  it.each(["completed", "failed"] as const)(
+    "keeps a %s result unseen and its pane hidden from the notice gate until revealed",
+    async (state) => {
+      const gate = vi.spyOn(fakeAgents, "noticePane");
+      onTestFinished(() => gate.mockRestore());
+      const run = await backgroundRun(kind);
+      await run.edit();
+      await waitFor(() => expect(gate.mock.calls.at(-1)).toEqual([null]));
+      run.report(state);
+      await settle();
+      expect(run.unseen()).toBe(true);
+      expect(gate.mock.calls.at(-1)).toEqual([null]);
+      run.app.tabs.setFileBehind("home", true);
+      await waitFor(() => expect(gate.mock.calls.at(-1)).toEqual(run.shown));
+      await waitFor(() => expect(run.unseen()).toBe(false));
+    },
+  );
+});
 
 /**
  * Holds every animation frame asked for from now on, as a busy machine does,
@@ -580,7 +687,7 @@ describe("Home's open file, with shop shown, when a Home agent is picked", () =>
         await page.getByRole("option", { name: option, exact: true }).click();
       } else {
         fakeAgents.report(key, { activity: "needsInput", inputKind: "permission" });
-        await page.getByRole("button", { name: /need.? input/u }).click();
+        await page.getByRole("button", { name: /need.? attention/u }).click();
         const flyout = page.getByRole("dialog", { name: "Needs input", exact: true });
         const asks = work ? /Claude Code/u : name;
         await flyout.getByRole("button", { name: asks }).first().click();
@@ -982,6 +1089,42 @@ const phoneView = (name: string) =>
     .getByRole("navigation", { name: "Workspace views" })
     .getByRole("button", { name: new RegExp(`^${name}`, "u") });
 
+async function phonePermission() {
+  const run = await backgroundRun("observed", true);
+  run.report("permission");
+  await onPhone();
+  await phoneView("Agents").click();
+  await waitFor(() => expect(run.app.agentActivity.phoneTerminalVisible).toBe(false));
+  window.tauminusSentToHost = [];
+  return run;
+}
+
+describe("an observed permission notice on the phone's Agents screen", () => {
+  it("gives the run's terminal the first key exactly once", async () => {
+    const run = await phonePermission();
+    const frames = holdFrames();
+    run.notice();
+    const input = run.app.workspace.terminal(run.pane)!.terminal.textarea!;
+    expect(document.activeElement).toBe(input);
+    await userEvent.keyboard("x");
+    frames();
+    await waitFor(() => expect(sentToTerminals(run.backend)).toEqual(["x"]));
+  });
+
+  it.each(["a click on a button", "a screen reader to a button"] as const)(
+    "leaves the keyboard with %s after the notice",
+    async (way) => {
+      expect.hasAssertions();
+      const run = await phonePermission();
+      const frames = holdFrames();
+      run.notice();
+      const went = await goBy(way);
+      frames();
+      await enterStaysAt(run.backend, went);
+    },
+  );
+});
+
 /** On the phone's Agents screen, the agent asked for from `from`; with `a pane` it runs in "work". */
 async function askOnPhone(from: From, where: Where) {
   await onPhone();
@@ -1251,7 +1394,7 @@ async function needsInputAsking(second = false) {
   fakeAgents.report(made.key, { activity: "needsInput", inputKind: "permission", changedMs: 100 });
   const other = second ? fakeAgents.openPlain(startRequest) : undefined;
   if (other) fakeAgents.report(other, { activity: "needsInput", inputKind: "permission" });
-  await page.getByRole("button", { name: /need.? input/u }).click();
+  await page.getByRole("button", { name: /need.? attention/u }).click();
   const flyout = page.getByRole("dialog", { name: "Needs input", exact: true });
   const codexAsks = flyout.getByRole("button", { name: /Codex/u }).first();
   await expect.element(codexAsks).toBeVisible();

@@ -352,7 +352,7 @@ fn a_shell_outlives_its_connections(host: &Host) {
         let end = screen.until("nothing more comes").await;
         assert!(screen.text.contains("again yes"), "{:?}", screen.text);
         assert!(
-            matches!(end, Some(TerminalEvent::Exited { code: Some(3) })),
+            matches!(end, Some(TerminalEvent::Exited { code: Some(3), .. })),
             "{end:?}"
         );
         // Its end is known, so nothing stays on the host.
@@ -633,7 +633,7 @@ fn the_app_finds_its_shells_on_a_host_again() {
         second.type_in("exit 4\n").await;
         let end = second.until("nothing more comes").await;
         assert!(
-            matches!(end, Some(TerminalEvent::Exited { code: Some(4) })),
+            matches!(end, Some(TerminalEvent::Exited { code: Some(4), .. })),
             "{end:?} after {:?}",
             second.text
         );

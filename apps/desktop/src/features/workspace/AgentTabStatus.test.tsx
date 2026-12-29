@@ -8,6 +8,7 @@ import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
 import { Root } from "@/app/Root.tsx";
+import { attentionCount } from "@/features/agents/live-runs.ts";
 import { Workbench } from "@/app/workbench.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
 import { fakeAgents } from "@/ipc/fake-agents.ts";
@@ -61,25 +62,27 @@ it("keeps tab and list on the same evidence while typing an answer and requestin
     const key = spec.key;
     const tabStatus = page.getByRole("tablist").getByRole("tab");
     const row = page.getByRole("region", { name: "Agents" }).getByRole("listitem");
-    const checkMarks = async (label: string) => {
+    const checkMarks = async (label: string, tip = label) => {
       const tabIcon = tabStatus.getByRole("img", { name: label, exact: true });
       const rowIcon = row.getByRole("img", { name: label, exact: true });
       await expect.element(tabIcon).toBeVisible();
       await expect.element(rowIcon).toBeVisible();
-      expect(tabIcon.element().getAttribute("data-tip")).toBe(label);
+      expect(tabIcon.element().getAttribute("data-tip")).toBe(tip);
       expect(tabIcon.element().querySelector("svg")?.innerHTML).toBe(
         rowIcon.element().querySelector("svg")?.innerHTML,
       );
     };
-    await checkMarks("Starting");
+    await checkMarks("Working. Starting", "Starting");
     fakeAgents.report(key, { activity: "needsInput", inputKind: "permission" });
     await checkMarks("Needs input: permission");
-    const count = () => shell.agentSessions!.getSnapshot().needsInput;
+    const count = () => attentionCount(shell.agentSessions!.getSnapshot().rows, []);
     terminal.type("yes\r");
     await vi.waitFor(() => expect(writes.join("")).toContain("yes\r"));
     expect(count()).toBe(1);
     await checkMarks("Needs input: permission");
 
+    // The window is not focused from here on, so no result counts as seen.
+    vi.spyOn(document, "hasFocus").mockReturnValue(false);
     const more = page.getByRole("tablist").getByRole("button", { name: /^More actions/ });
     const cancel = page.getByRole("menuitem", { name: "Cancel Agent Task" });
     await more.click();
@@ -95,7 +98,8 @@ it("keeps tab and list on the same evidence while typing an answer and requestin
     await cancel.click();
     expect(fakeAgents.cancels).toEqual([key]);
     expect(count()).toBe(1);
-    await checkMarks("Cancelling…");
+    // A request still waits while its cancel does.
+    await checkMarks("Needs input: permission");
     await more.click();
     await page.getByRole("menuitem", { name: "Agent", exact: true }).click();
     await expect.element(cancel).toHaveAttribute("aria-disabled", "true");
@@ -103,14 +107,16 @@ it("keeps tab and list on the same evidence while typing an answer and requestin
     await userEvent.keyboard("{Escape}{Escape}");
     expect(fakeAgents.rows()[0]).toMatchObject({ activity: "needsInput", result: null });
 
-    await page.getByRole("button", { name: "1 needs input", exact: true }).click();
+    await page.getByRole("button", { name: "1 needs attention", exact: true }).click();
     const attention = page.getByRole("dialog", { name: "Needs input", exact: true });
-    await expect.element(attention.getByRole("button", { name: /Cancelling/ })).toHaveFocus();
+    await expect.element(attention.getByRole("button", { name: /Needs input/ })).toHaveFocus();
     fakeAgents.report(key, { activity: "idle", inputKind: null, result: "cancelled" });
     await expect.element(attention).toHaveFocus();
     await userEvent.keyboard("{Escape}");
-    await expect.element(page.getByRole("button", { name: "Nothing needs input" })).toHaveFocus();
-    await checkMarks("Cancelled");
+    await expect
+      .element(page.getByRole("button", { name: "Nothing needs attention" }))
+      .toHaveFocus();
+    await checkMarks("Idle");
     expect(count()).toBe(0);
     const checkDisabled = async (reason: string) => {
       await more.click();
@@ -120,13 +126,14 @@ it("keeps tab and list on the same evidence while typing an answer and requestin
       await userEvent.keyboard("{Escape}{Escape}");
     };
     fakeAgents.report(key, { activity: "idle", result: "completed" });
-    await checkDisabled("Nothing to cancel: Completed");
+    await checkDisabled("Nothing to cancel: Done");
     fakeAgents.report(key, { activity: "idle", result: "failed" });
     await checkDisabled("Nothing to cancel: Failed");
     fakeAgents.report(key, { activity: "unknown", result: null });
     await checkDisabled("Agent status is unknown");
     expect(fakeAgents.cancels).toEqual([key]);
   } finally {
+    vi.restoreAllMocks();
     shell.dispose();
   }
 });

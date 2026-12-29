@@ -220,8 +220,17 @@ impl LocalShells {
                 None
             }
         };
-        self.sessions
-            .keep_ended_record(slot, meta, words, SessionEnd { code, lost }, record);
+        self.sessions.keep_ended_record(
+            slot,
+            meta,
+            words,
+            SessionEnd {
+                code,
+                signal: None,
+                lost,
+            },
+            record,
+        );
     }
 
     /// Starts a local shell and streams its output to `sink` until it exits.

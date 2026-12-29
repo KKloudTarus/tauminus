@@ -96,9 +96,12 @@ async fn completed_recording(app: &App<MockRuntime>) -> String {
     send.send(TerminalEvent::Output(VISIBLE.as_bytes().to_vec()))
         .await
         .unwrap();
-    send.send(TerminalEvent::Exited { code: Some(0) })
-        .await
-        .unwrap();
+    send.send(TerminalEvent::Exited {
+        code: Some(0),
+        signal: None,
+    })
+    .await
+    .unwrap();
 
     // The file writer publishes complete metadata after it seals the final frame.
     while !recordings
