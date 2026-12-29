@@ -13,6 +13,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { flushSync } from "react-dom";
 import { EditorPane } from "@/features/editor/EditorPane.tsx";
 import type { EditorStore } from "@/features/editor/editor-store.ts";
 import { projectFileActions } from "@/features/editor/project-file-actions.ts";
@@ -158,10 +159,14 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
     [shell],
   );
   const phone = useSyncExternalStore(watchPhoneLayout, phoneLayout);
-  useLayoutEffect(
-    () => (phone ? shell.agentActivity.onPhoneNotice(showWorkspace) : undefined),
-    [phone, shell, showWorkspace],
-  );
+  useLayoutEffect(() => {
+    if (!phone) return undefined;
+    return shell.agentActivity.onPhoneNotice(() => {
+      // Reattaching the terminal can drop focus back to the body, even after its first focus.
+      flushSync(() => showWorkspace());
+      if (document.activeElement === document.body) shell.finishPick(() => shell.focusShownPane());
+    });
+  }, [phone, shell, showWorkspace]);
   const inspectorRequest = useSyncExternalStore(
     shell.inspectorRequests.subscribe,
     shell.inspectorRequests.getSnapshot,

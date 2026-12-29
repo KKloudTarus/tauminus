@@ -242,6 +242,29 @@ test("a phone notice opens only the current run and marks its result seen", asyn
   await expect(row).toHaveAccessibleName(/Idle$/u);
 });
 
+test("a phone permission notice sends the first key to the observed terminal once", async ({
+  page,
+}) => {
+  const ui = await boot(page);
+  const pane = await ui.focusedPaneId();
+  await found(page, 0, { activity: "needsInput", inputKind: "permission" });
+  await ui.newTab();
+  await ui.ready();
+  expect(await ui.focusedPaneId()).not.toBe(pane);
+  await page.setViewportSize({ width: 390, height: 760 });
+  const views = page.getByRole("navigation", { name: "Workspace views" });
+  await views.getByRole("button", { name: /^Agents/u }).click();
+  await expect(page.getByRole("main", { name: "Agents" })).toBeVisible();
+  await page.evaluate(() => {
+    window.tauminusSentToHost = [];
+    window.tauminusFakeLifecycle!.openObservedNotice("o1", 1);
+  });
+  await expect(ui.focusedPane).toHaveAttribute("data-pane-id", pane!);
+  await expect(ui.inputOf(ui.focusedPane)).toBeFocused();
+  await page.keyboard.press("x");
+  await expect.poll(() => page.evaluate(() => window.tauminusSentToHost)).toEqual(["x"]);
+});
+
 for (const colorScheme of ["light", "dark"] as const) {
   test(`every status, managed and found, in ${colorScheme}`, async ({ page }) => {
     const ui = await boot(page, colorScheme);

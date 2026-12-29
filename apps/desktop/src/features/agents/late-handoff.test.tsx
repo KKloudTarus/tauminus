@@ -6,6 +6,7 @@
 
 import "@/app/styles.css";
 
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
@@ -154,7 +155,8 @@ async function homeNotes(): Promise<{ editor: EditorStore }> {
 async function paneless({
   agentIn = "Home",
   notes = false,
-}: { agentIn?: "Home" | "shop"; notes?: boolean } = {}) {
+  strict = false,
+}: { agentIn?: "Home" | "shop"; notes?: boolean; strict?: boolean } = {}) {
   const backend = new Listed();
   const hosts = fakeHosts();
   await hosts.saveHost({ label: "dev", address: "dev.test", tags: [] });
@@ -192,11 +194,12 @@ async function paneless({
   const key = fakeAgents.openPlain({ ...codex, projectId: project });
   backend.live.push(running("session-1", key, project));
   const editor = notes ? (await homeNotes()).editor : undefined;
-  await render(
+  const root = (
     <div style={{ width: 1400, height: 700 }}>
       <Root shell={app} {...(editor ? { editor } : {})} />
-    </div>,
+    </div>
   );
+  await render(strict ? <StrictMode>{root}</StrictMode> : root);
   backend.lists = 0;
   window.tauminusSentToHost = [];
   return { app, backend, key, lifecycle, editor, observed };
@@ -249,8 +252,8 @@ async function openedWork(app: Workbench) {
   return { tabId, pane, key: spec.key };
 }
 
-async function backgroundRun(kind: "managed" | "observed") {
-  const { app, backend, lifecycle, observed } = await paneless({ notes: true });
+async function backgroundRun(kind: "managed" | "observed", strict = false) {
+  const { app, backend, lifecycle, observed } = await paneless({ notes: true, strict });
   const work = kind === "managed" ? await openedWork(app) : undefined;
   if (!work) app.workspace.newTab(HOME_TERMINAL);
   app.tabs.setFileBehind("home", true);
@@ -1085,6 +1088,42 @@ const phoneView = (name: string) =>
   page
     .getByRole("navigation", { name: "Workspace views" })
     .getByRole("button", { name: new RegExp(`^${name}`, "u") });
+
+async function phonePermission() {
+  const run = await backgroundRun("observed", true);
+  run.report("permission");
+  await onPhone();
+  await phoneView("Agents").click();
+  await waitFor(() => expect(run.app.agentActivity.phoneTerminalVisible).toBe(false));
+  window.tauminusSentToHost = [];
+  return run;
+}
+
+describe("an observed permission notice on the phone's Agents screen", () => {
+  it("gives the run's terminal the first key exactly once", async () => {
+    const run = await phonePermission();
+    const frames = holdFrames();
+    run.notice();
+    const input = run.app.workspace.terminal(run.pane)!.terminal.textarea!;
+    expect(document.activeElement).toBe(input);
+    await userEvent.keyboard("x");
+    frames();
+    await waitFor(() => expect(sentToTerminals(run.backend)).toEqual(["x"]));
+  });
+
+  it.each(["a click on a button", "a screen reader to a button"] as const)(
+    "leaves the keyboard with %s after the notice",
+    async (way) => {
+      expect.hasAssertions();
+      const run = await phonePermission();
+      const frames = holdFrames();
+      run.notice();
+      const went = await goBy(way);
+      frames();
+      await enterStaysAt(run.backend, went);
+    },
+  );
+});
 
 /** On the phone's Agents screen, the agent asked for from `from`; with `a pane` it runs in "work". */
 async function askOnPhone(from: From, where: Where) {
