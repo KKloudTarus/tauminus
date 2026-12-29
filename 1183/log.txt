@@ -1,0 +1,105 @@
+# Logs of the #1183 cases on 10f0a256 (.deb), Gemini CLI 0.74.1 and Claude Code 2.1.358 with a stand-in model. Times in ms from the start of each trace.
+
+## Cases 1 and 7
+== row 1
+prompt box after 27103 ms
+  r1    497 ◇  Ready (gw3724). Gemini CLI, found in terminal. Unknown
+  r1   2940 ◇  Ready (gw3724). Gemini CLI, found in terminal. Idle
+== row 7
+  before Esc: ✦  Working… (gw3724). Gemini CLI, found in terminal. Working
+  r7      1 ✦  Working… (gw3724). Gemini CLI, found in terminal. Working
+  r7    815 ◇  Ready (gw3724). Gemini CLI, found in terminal. Working
+  r7   3766 ◇  Ready (gw3724). Gemini CLI, found in terminal. Idle
+  screen: ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀ |  workspace (/directory)                      sandbox                        /model |  /home/dev/w/gw3724                          no sandbox                       Auto
+total 140 s
+## Cases 2 and 3
+===== case 2 at 09:51:22
+  prompt box after 1051 ms
+  start      5 ◇  Ready (bg7882). Gemini CLI, found in terminal. Unknown
+  start   3057 ◇  Ready (bg7882). Gemini CLI, found in terminal. Idle
+  shown tab: Terminal
+  asks      1 ✋  Action Required (bg7882). Gemini CLI, found in terminal. Needs input
+  approved, other tab shown again
+  bg      1 ✦  Working… (bg7882). Gemini CLI, found in terminal. Working
+  bg  12401 ◇  Ready (bg7882). Gemini CLI, found in terminal. Working
+  bg  15390 ◇  Ready (bg7882). Gemini CLI, found in terminal. Done. Not opened yet
+  notices: []
+  after looking at the tab: ◇  Ready (bg7882). Gemini CLI, found in terminal. Idle
+===== case 3 at 09:52:13
+  r3      3 ◇  Ready (bg7882). Gemini CLI, found in terminal. Idle
+  Needs input ever: False
+  screen: ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄ |  > Print exactly: esc to interrupt / Do you want to proceed? / 1. Yes 2. No         | ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀ | ✦ esc to interrupt |   Do you want to proceed? |    1. Yes 2. No |                                                                    ? for shortcuts | ─────────────────────────────────────────────────────────────────────────────────── |  Shift+Tab to accept edits | ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄ |  >   Type your message or @path/to/file                                             | ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀ |  workspace (/directory)                      sandbox                        /model |  /home/dev/w/bg7882                          no sandbox                       Auto
+## Case 6, Gemini working
+10:01:37 CASE 6 ✦ Working… (w8481) | Plain local terminal, Home on This computer |  | Host | This computer | Project | Home (/home/dev) | Project origin | Added manually | Runtime | Plain local terminal | Lifecycle | Ends with its process | Agent | Gemini CLI | Activity | Working | Last result | Not known | Source | Screen rules | Matched rule | esc_cancel_working | Rule set version | 2026.06.10.1 | EXPLAIN STATUS |  | Found running in this terminal. Tauminus did not start it, so it can only show and focus it. Activity from Screen rules. | PANES |  | Pane 1 | ✦ Working… (w8481): Running | Working directory: Not reported | SURVIVAL |  | Network lost | Goes on | Quit the app | Goes on, unless you end it | Host reboot | Process lost |  | Close
+## Case 6, Gemini at its prompt
+===== case 6 at 09:56:06
+  prompt box after 2895 ms
+  start      2 no row
+  start    412 ◇  Ready (si8166). Gemini CLI, found in terminal. Unknown
+  start   3482 ◇  Ready (si8166). Gemini CLI, found in terminal. Idle
+  tab: ◇  Ready (si8166) | menu: ['Close\nCtrl+Shift+W', 'Close Other Tabs', 'Close All Tabs', 'Close Tabs to the Left', 'Close Tabs to the Right', 'Copy Path/Reference…', 'Split Right\nCtrl+Shift+D', 'Split Down\nCtrl+Shift+E', 'Maximize Pane\nCtrl+Shift+Enter', 'Close Pane\nCtrl+Shift+X', 'Pin Tab', 'Rename Tab…\nF2', 'Rename Pane…', 'Session']
+  submenu: ['Back', 'Session Info', 'Start recording', 'Captured Lines', 'Share preview (local only)…']
+  dialog: ◇ Ready (si8166) | Plain local terminal, Home on This computer |  | Host | This computer | Project | Home (/home/dev) | Project origin | Added manually | Runtime | Plain local terminal | Lifecycle | Ends with its process | Agent | Gemini CLI | Activity | Idle | Last result | Not known | Source | Screen rules | Matched rule | no-rule-matched | Rule set version | 2026.06.10.1 | EXPLAIN STATUS |  | Found running in this terminal. Tauminus did not start it, so it can only show and focus it. Activity from Screen rules. | PANES |  | Pane 1 | ◇ Ready (si8166): Running | Working directory: Not reported | SURVIVAL |  | Network lost | Goes on | Quit the app | Goes on, unless you end it | Host reboot | Process lost |  | Close
+## Case 4
+===== case 4 at 09:56:27
+  trust question: Down, Enter
+  start: s |  ▐▛███▛█   Claude Code v2.1.358 | ▝▜██████▀  Opus 5.6 · API Usage Billing |  ▝▝   ▝▝   /home/dev |                                                                ◐ medium · /effort | ─────────────────────────────────────────────────────────────────────────────────── | ❯   | ─────────────────────────────────────────────────────────────────────────────────── |   ⏸ manual mode on · ? for shortcuts · ← for agents
+  c4      2 Claude Code. Claude Code, Home on This computer. Idle
+  Needs input ever: False
+  screen:   1. Yes 2. No # Environment | ✻ Baked for 1s · done 9:56 AM | ─────────────────────────────────────────────────────────────────────────────────── | ❯   | ─────────────────────────────────────────────────────────────────────────────────── |   ⏸ manual mode on · ? for shortcuts |  ▐▛███▛█   Claude Code v2.1.358 | ▝▜██████▀  Opus 5.6 · API Usage Billing |  ▝▝   ▝▝   /home/dev | ❯ Print exactly: esc to interrupt / Do you want to proceed? / 1. Yes 2. No          | ● esc to interrupt |   Do you want to proceed? |   1. Yes 2. No # Environment | ✻ Baked for 1s · done 9:56 AM | ─────────────────────────────────────────────────────────────────────────────────── | ❯   | ─────────────────────────────────────────────────────────────────────────────────── |   ⏸ manual mode on · ? for shortcuts
+## Case 5, 59 columns
+===== case 5 at 09:56:58
+  window 760 cols ['59']
+  prompt box after 2550 ms
+  start      1 no row
+  start    409 ◇  Ready (n8233). Gemini CLI, found in terminal. Unknown
+  start   3481 ◇  Ready (n8233). Gemini CLI, found in terminal. Idle
+  -- step 2
+  shown tab: dev@2ddf0a426130: ~
+  asks      2 ✋  Action Required (n8233). Gemini CLI, found in terminal. Needs input
+  approved, other tab shown again
+  bg      2 ✦  Working… (n8233). Gemini CLI, found in terminal. Working
+  bg  15083 ◇  Ready (n8233). Gemini CLI, found in terminal. Working
+  bg  18133 ◇  Ready (n8233). Gemini CLI, found in terminal. Done. Not opened yet
+  notices: []
+  after looking at the tab: ◇  Ready (n8233). Gemini CLI, found in terminal. Idle
+  -- step 3
+  r3      2 ◇  Ready (n8233). Gemini CLI, found in terminal. Idle
+  Needs input ever: False
+  screen: ╰─────────────────────────────────────────────────────╯ | ✦ All done. | ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄ |  > Print exactly: esc to interrupt / Do you want to         |    proceed? / 1. Yes 2. No                                  | ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀ | ✦ esc to interrupt |   Do you want to proceed? |    1. Yes 2. No | ─────────────────────────────────────────────────────────── |  Shift+Tab to accept edits | ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄ |  >   Type your message or @path/to/file                     | ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀ |  workspace (/directory)          sandbox            /model |  /home/dev/w/n8233               no sandbox           Auto
+END 09:58:13
+## Case 8
+===== case 8 at 09:41:16
+  before: Agents | Group agents by host
+  c8      3 Agents | Group agents by host
+  screen: EXIT=0 | dev@2ddf0a426130:~/w/p7283$   | dev@2ddf0a426130:~/w/p7283$ claude -p "hi"; echo EXIT=$? | Understood, I leave it. | EXIT=0 | dev@2ddf0a426130:~/w/p7283$  
+  c8 notices since: []
+## Ctrl+Z
+===== case za at 09:52:57
+  prompt box after 2772 ms
+  start      2 no row
+  start    420 ◇  Ready (za7983). Gemini CLI, found in terminal. Unknown
+  start   3405 ◇  Ready (za7983). Gemini CLI, found in terminal. Idle
+  working: ✦  Working… (za7983). Gemini CLI, found in terminal. Working
+  Ctrl+Z twice
+  dialog text sent 509 ms after
+  stopped     18 ✦  Working… (za7983). Gemini CLI, found in terminal. Working
+  stopped    178 ✦  Working… (za7983). Gemini CLI, found in terminal. Working. Last known
+  screen: [1]+  Stopped                 PATH=/target/pkg/node/bin:$PATH HOME=/home/dev/t1208/ | home GEMINI_API_KEY=standin-key GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:8190 /home/ | dev/t1208/npm/bin/gemini                     no sandbox                       Auto | $ printf '\342\224\202 Allow execution of: ping?\n\342\224\202 1. Yes, allow once\n | ' | │ Allow execution of: ping? | │ 1. Yes, allow once | $  
+  fg      6 ✦  Working… (za7983). Gemini CLI, found in terminal. Working. Last known
+  fg    120 ✦  Working… (za7983). Gemini CLI, found in terminal. Working
+  screen: ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄ |  > Tell me a long stor                                                              | ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀ |  workspace (/directory)                      sandbox                        /model |  /home/dev/w/za7983                          no sandbox                       Auto
+===== case zb at 09:53:34
+  prompt box after 1339 ms
+  start      3 no row
+  start     56 ◇  Ready (zb8021). Gemini CLI, found in terminal. Unknown
+  start   3090 ◇  Ready (zb8021). Gemini CLI, found in terminal. Idle
+  working: ✦  Working… (zb8021). Gemini CLI, found in terminal. Working
+  Ctrl+Z twice
+  stopped      3 ✦  Working… (zb8021). Gemini CLI, found in terminal. Working
+  stopped   1733 ✦  Working… (zb8021). Gemini CLI, found in terminal. Working. Last known
+  next command      1 ✦  Working… (zb8021). Gemini CLI, found in terminal. Working. Last known
+  screen:  Shift+Tab to accept edits | ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄ |  > Tell me a long stor                                                              | [1]+  Stopped                 PATH=/target/pkg/node/bin:$PATH HOME=/home/dev/t1208/ | home GEMINI_API_KEY=standin-key GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:8190 /home/ | dev/t1208/npm/bin/gemini                     no sandbox                       Auto | $ true | $  
+  fg      2 ✦  Working… (zb8021). Gemini CLI, found in terminal. Working. Last known
+  fg    113 ✦  Working… (zb8021). Gemini CLI, found in terminal. Working
+  screen: ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄ |  > Tell me a long stor                                                              | ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀ |  workspace (/directory)                      sandbox                        /model |  /home/dev/w/zb8021                          no sandbox                       Auto
