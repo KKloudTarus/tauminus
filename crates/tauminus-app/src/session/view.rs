@@ -112,6 +112,8 @@ impl ViewRequest {
 /// A session whose stream ended.
 struct Ended {
     record: Option<RecoveryRecord>,
+    /// The generated recovery warning, kept after the record is dismissed.
+    warning: Option<String>,
     screen: ScreenHistory,
     at: u64,
     meta: SessionMeta,
@@ -191,6 +193,7 @@ impl EndedSessions {
             id,
             Ended {
                 record: None,
+                warning: None,
                 screen,
                 at,
                 meta,
@@ -255,11 +258,7 @@ impl EndedSessions {
         if !drawn {
             return Err(SessionError::ViewReplaced);
         }
-        if let Some(warning) = ended
-            .record
-            .as_ref()
-            .and_then(|record| record.cleanup.warning())
-        {
+        if let Some(warning) = ended.warning.as_deref() {
             view.sink.send_recovery_lost(warning);
         } else {
             ended.end.report(&*view.sink);
@@ -295,8 +294,12 @@ impl EndedSessions {
         view: Option<u32>,
     ) {
         self.next_recovery_view = self.next_recovery_view.max(view.unwrap_or(FIRST_VIEW));
+        let warning = cleanup.warning().map(str::to_owned);
         if let Some(ended) = self.kept.get_mut(&id) {
             ended.seen = false;
+            if warning.is_some() {
+                ended.warning = warning;
+            }
             ended.record = Some(RecoveryRecord {
                 cleanup,
                 runtime: tokio::runtime::Handle::current(),
@@ -383,15 +386,18 @@ impl SessionManager {
         screen.output(words.as_bytes());
         let mut ended = lock(&self.ended);
         ended.keep(id, screen, 0, meta, end, false);
-        ended.kept.get_mut(&id).expect("just inserted").record =
-            record.map(|kept| RecoveryRecord {
-                cleanup: Arc::new(KeptRecovery {
-                    kept,
-                    words: words.to_owned(),
-                }),
-                runtime: tokio::runtime::Handle::current(),
-                delivered: None,
-            });
+        let entry = ended.kept.get_mut(&id).expect("just inserted");
+        entry.record = record.map(|kept| RecoveryRecord {
+            cleanup: Arc::new(KeptRecovery {
+                kept,
+                words: words.to_owned(),
+            }),
+            runtime: tokio::runtime::Handle::current(),
+            delivered: None,
+        });
+        if entry.record.is_some() {
+            entry.warning = Some(words.to_owned());
+        }
     }
     /// Shows session `id` in a new view: `sink` gets a checkpoint, then every
     /// byte after it, then the end. The view before it gets nothing from then

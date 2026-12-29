@@ -232,6 +232,7 @@ impl HostHolders {
             id,
             socket: Mutex::new(socket),
             folder: Mutex::new(folder),
+            identified: Mutex::new(None),
             program: Mutex::new(None),
             joined: AtomicBool::new(false),
         })
@@ -245,6 +246,8 @@ pub struct HostDial {
     socket: Mutex<Option<String>>,
     /// Discovery can identify the folder before a socket is saved locally.
     folder: Mutex<Option<String>>,
+    /// The folder a list that contained this session named.
+    identified: Mutex<Option<String>>,
     /// What discovery identified before a later lookup became inconclusive.
     program: Mutex<Option<KnownProgram>>,
     /// The server connects to no sockets, so the helper stands in between.
@@ -277,6 +280,14 @@ impl HostDial {
 
     fn folder(&self) -> Option<String> {
         self.folder
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The folder a list that contained this session named, if any.
+    fn identified_folder(&self) -> Option<String> {
+        self.identified
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -320,14 +331,11 @@ impl HostDial {
             return Err(DialError::Gone);
         };
         if let Some(folder) = folder {
-            let mut saved = self.folder.lock().unwrap_or_else(PoisonError::into_inner);
-            let same_as_socket = known.as_deref().is_none_or(|socket| {
-                socket.rsplit_once('/').map(|(parent, _)| parent)
-                    == Some(folder.trim_end_matches('/'))
-            });
-            if saved.is_none() && same_as_socket {
-                *saved = Some(folder);
-            }
+            *self.folder.lock().unwrap_or_else(PoisonError::into_inner) = Some(folder.clone());
+            *self
+                .identified
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(folder);
         }
         match here.session.state {
             KeptState::Orphaned { pid: Some(pid) } => {
@@ -416,7 +424,22 @@ impl HolderDial for HostDial {
             let there = self.holders.listed().await?;
             let whole = there.covers(self.known().as_deref())
                 && there.covers_folder(self.folder().as_deref());
-            let found = match there.find(self.id).map(|one| one.session.state) {
+            let place = there
+                .place
+                .as_ref()
+                .filter(|(_, missing)| !missing)
+                .map(|(folder, _)| folder.clone());
+            let state = there.find(self.id).map(|one| one.session.state);
+            if state.is_some()
+                && let Some(folder) = place
+            {
+                *self.folder.lock().unwrap_or_else(PoisonError::into_inner) = Some(folder.clone());
+                *self
+                    .identified
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(folder);
+            }
+            let found = match state {
                 Some(KeptState::Orphaned { pid: Some(pid) }) => Ok(Some(pid)),
                 Some(KeptState::Ended { .. } | KeptState::Lost { .. }) => Ok(None),
                 Some(_) => Err("the host cannot confirm whether the previous program ended".into()),

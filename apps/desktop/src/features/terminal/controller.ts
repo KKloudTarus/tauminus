@@ -1552,7 +1552,7 @@ export class TerminalController {
       return false;
     this.#sleeping = true;
     try {
-      await session.close();
+      await session.close({ preserveRecovery: true });
     } catch (error) {
       if (!isEndedSession(error)) {
         // Wait a whole interval again rather than retry at once.
@@ -3420,6 +3420,7 @@ export class TerminalController {
 
   /** What the session said before this view came, apart from its screen. */
   #receiveAttached(state: AttachedState): void {
+    this.#recoveryConfirmed = state.end?.lost === true && state.recovery !== true;
     this.#recoveryPending = state.recovery === true && state.end?.lost === true;
     const { shell } = state;
     this.#attached = state;
@@ -4280,6 +4281,8 @@ export class TerminalController {
   #shownRetryAt = 0;
   #shownVisibility = 0;
   #recoveryPending = false;
+  /** The warning was confirmed before this view attached: show it, do not ask again. */
+  #recoveryConfirmed = false;
   #recoveryText: string | undefined;
   #recoveryNotice: string | undefined;
   #recoveryResizing = false;
@@ -4415,7 +4418,7 @@ export class TerminalController {
   #confirmShown = (): void => {
     const session = this.#ended;
     const confirm = session?.shown?.bind(session);
-    if (!session || !confirm || this.#shownEnd === session) return;
+    if (!this.#recoveryPending || !session || !confirm || this.#shownEnd === session) return;
     this.#watchCoveringControls();
     if (
       this.#shownFrame !== undefined ||
@@ -4689,6 +4692,7 @@ export class TerminalController {
       else void this.#closeSession(this.#ended);
     }
     this.#recoveryPending = false;
+    this.#recoveryConfirmed = false;
     this.#recoveryText = undefined;
     this.#recoveryNotice = undefined;
     this.#recoveryResizing = false;
@@ -4837,7 +4841,7 @@ export class TerminalController {
           if (ended || !current()) return;
           ended = true;
           if (recovery) {
-            this.#recoveryPending = true;
+            if (!this.#recoveryConfirmed) this.#recoveryPending = true;
             this.#recoveryNotice = recovery;
           }
           this.#ended = this.#session;
@@ -4994,7 +4998,10 @@ export class TerminalController {
       })
       .catch((error: unknown) => {
         release();
-        if (!current()) return undefined;
+        if (!current()) {
+          if (this.#disposed) this.#opening = false;
+          return undefined;
+        }
         this.#opening = false;
         this.#stopWaiting();
         this.#startupClipboard = [];

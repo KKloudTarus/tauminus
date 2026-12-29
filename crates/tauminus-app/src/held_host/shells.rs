@@ -984,12 +984,8 @@ async fn end_attempt(
         .map(|(folder, _)| folder.clone());
     let first = list.find(id);
     // Only a list that has the session tells which folder is its own.
-    if folder.is_none()
-        && first.is_some()
+    if first.is_some()
         && let Some(seen) = seen
-        && socket.is_none_or(|socket| {
-            folder_of_socket(Some(socket)).as_deref() == Some(seen.trim_end_matches('/'))
-        })
     {
         *folder = Some(seen.clone());
         if let Some(shells) = shells.upgrade() {
@@ -1097,7 +1093,7 @@ impl HolderDial for Kept {
     fn dial(&self) -> BoxFuture<'_, Result<Dialled, DialError>> {
         Box::pin(async move {
             let result = self.dial.dial().await;
-            if let Some(folder) = self.dial.folder()
+            if let Some(folder) = self.dial.identified_folder()
                 && let Some(shells) = self.shells()
             {
                 shells.remember_folder(self.dial.id(), folder).await;
@@ -1137,7 +1133,15 @@ impl HolderDial for Kept {
     }
 
     fn orphan(&self) -> BoxFuture<'_, Result<Option<u32>, String>> {
-        self.dial.orphan()
+        Box::pin(async move {
+            let found = self.dial.orphan().await;
+            if let Some(folder) = self.dial.identified_folder()
+                && let Some(shells) = self.shells()
+            {
+                shells.remember_folder(self.dial.id(), folder).await;
+            }
+            found
+        })
     }
 
     fn known_orphan(&self) -> Result<Option<u32>, String> {
@@ -1359,6 +1363,128 @@ mod tests {
         end(Arc::downgrade(&shells.0), holders, id, None, folder).await;
         assert!(shells.known().is_empty());
         assert_eq!(rows.load().unwrap(), []);
+    }
+
+    /// A positive lookup identifies the folder of the session, also when the
+    /// list is partial, and saves it for the next check and restart.
+    #[tokio::test]
+    async fn an_orphan_check_saves_its_folder_for_other_folders_and_restarts() {
+        let id = HeldId::from_bytes([6; 16]);
+        let folder = r#"{"folder":"/saved","missing":false}"#;
+        let present = format!(
+            "{folder}\n{{\"id\":\"{id}\",\"state\":\"orphaned\",\"record\":{{\"pid\":4711}}}}"
+        );
+        for partial in [false, true] {
+            let rows = Arc::new(Rows::default());
+            let row = HostSession {
+                folder: None,
+                socket: None,
+                ..ending_row(id, false)
+            };
+            let shells = shells_with(rows.clone(), &row);
+            let discovery = if partial {
+                format!("{present}\n{{\"more\":true}}")
+            } else {
+                present.clone()
+            };
+            let holders = scripted(vec![("hold-list", whole(&discovery))]);
+            let dial = shells.dial(&holders, id, None, None);
+            assert_eq!(
+                dial.orphan().await.unwrap(),
+                Some(4711),
+                "partial: {partial}"
+            );
+            assert_eq!(rows.load().unwrap()[0].folder.as_deref(), Some("/saved"));
+            assert_eq!(shells.known()[0].folder.as_deref(), Some("/saved"));
+
+            let saved = rows.load().unwrap()[0].clone();
+            let restarted = shells_with(rows.clone(), &saved);
+            let elsewhere = r#"{"folder":"/elsewhere","missing":false}"#;
+            let holders = scripted(vec![
+                ("hold-list", whole(elsewhere)),
+                ("hold-list", whole(elsewhere)),
+            ]);
+            let dial = restarted.dial(&holders, id, None, saved.folder.clone());
+            for at in 0..2 {
+                assert!(
+                    dial.orphan().await.is_err(),
+                    "partial: {partial}, empty /elsewhere {at}"
+                );
+            }
+            let holders = scripted(vec![(
+                "hold-list",
+                whole(r#"{"folder":"/saved","missing":true}"#),
+            )]);
+            let dial = restarted.dial(&holders, id, None, saved.folder.clone());
+            assert!(dial.orphan().await.is_err(), "partial: {partial}");
+            let holders = scripted(vec![(
+                "hold-list",
+                whole(&format!("{folder}\n{{\"more\":true}}")),
+            )]);
+            let dial = restarted.dial(&holders, id, None, saved.folder.clone());
+            assert!(dial.orphan().await.is_err(), "partial: {partial}");
+            assert_eq!(rows.load().unwrap().len(), 1);
+            assert_eq!(rows.load().unwrap()[0].folder.as_deref(), Some("/saved"));
+
+            let holders = scripted(vec![("hold-list", whole(folder))]);
+            let dial = restarted.dial(&holders, id, None, saved.folder);
+            assert_eq!(dial.orphan().await.unwrap(), None, "partial: {partial}");
+        }
+    }
+
+    #[tokio::test]
+    async fn two_positive_orphan_checks_let_display_confirmation_clear_the_row() {
+        let id = HeldId::from_bytes([7; 16]);
+        let folder = r#"{"folder":"/saved","missing":false}"#;
+        let present = format!(
+            "{folder}\n{{\"id\":\"{id}\",\"state\":\"orphaned\",\"record\":{{\"pid\":4711}}}}"
+        );
+        let rows = Arc::new(Rows::default());
+        let shells = shells_with(rows.clone(), &ending_row(id, false));
+        let holders = scripted(vec![
+            ("hold-list", whole(&format!("{present}\n{{\"more\":true}}"))),
+            ("hold-list", whole(&present)),
+        ]);
+        let dial = shells.dial(&holders, id, None, None);
+        for _ in 0..2 {
+            assert_eq!(dial.orphan().await.unwrap(), Some(4711));
+        }
+        assert_eq!(rows.load().unwrap()[0].folder.as_deref(), Some("/saved"));
+        let holders = scripted(vec![
+            ("hold-forget", whole("")),
+            ("hold-list", whole(folder)),
+        ]);
+        let dial = shells.dial(&holders, id, None, rows.load().unwrap()[0].folder.clone());
+        dial.clear_confirmed().await.unwrap();
+        assert_eq!(rows.load().unwrap(), []);
+        assert!(shells.known().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pending_close_saves_the_folder_its_partial_list_identified() {
+        let id = HeldId::from_bytes([8; 16]);
+        let folder = r#"{"folder":"/saved","missing":false}"#;
+        let present = format!(
+            "{folder}\n{{\"id\":\"{id}\",\"state\":\"orphaned\",\"record\":{{\"pid\":4711}}}}\n{{\"more\":true}}"
+        );
+        let rows = Arc::new(Rows::default());
+        let mut row = ending_row(id, true);
+        row.folder = Some("/elsewhere".into());
+        let shells = shells_with(rows.clone(), &row);
+        let holders = scripted(vec![
+            ("hold-list", whole(&present)),
+            ("hold-stop", String::new()),
+        ]);
+        let weak = Arc::downgrade(&shells.0);
+        let mut folder = Some("/elsewhere".to_owned());
+        assert!(
+            end_attempt(&weak, &holders, id, None, &mut folder)
+                .await
+                .is_err()
+        );
+        assert_eq!(folder.as_deref(), Some("/saved"));
+        assert_eq!(rows.load().unwrap()[0].folder.as_deref(), Some("/saved"));
+        assert_eq!(shells.known()[0].folder.as_deref(), Some("/saved"));
     }
 
     fn ending_row(id: HeldId, ending: bool) -> HostSession {

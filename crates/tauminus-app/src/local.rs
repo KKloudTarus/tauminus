@@ -619,6 +619,74 @@ mod tests {
         }
     }
 
+    struct RecordedWarning {
+        warnings: Vec<String>,
+        lost: usize,
+        exited: Vec<Option<u32>>,
+    }
+    impl OutputSink for Arc<std::sync::Mutex<RecordedWarning>> {
+        fn send_output(&self, _: u64, _: Vec<u8>) -> Result<(), crate::ports::SinkClosed> {
+            Ok(())
+        }
+        fn send_exit(&self, code: Option<u32>) {
+            self.lock().unwrap().exited.push(code);
+        }
+        fn send_lost(&self) {
+            self.lock().unwrap().lost += 1;
+        }
+        fn send_recovery_lost(&self, warning: &str) {
+            self.lock().unwrap().warnings.push(warning.to_owned());
+        }
+        fn send_screen(&self, _: u64, snapshot: crate::ScreenSnapshot) -> bool {
+            assert!(snapshot.contents.contains("4711"));
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_warning_keeps_its_process_detail_when_the_view_reattaches() {
+        let record: Arc<dyn KeptShells> = Arc::new(DurableLost(
+            std::sync::atomic::AtomicBool::new(true),
+            KeptState::Orphaned { pid: Some(4711) },
+        ));
+        let app = shells();
+        assert!(app.restore(&record, None));
+        let id = SessionId::new(4711);
+        let view = Arc::new(std::sync::Mutex::new(RecordedWarning {
+            warnings: Vec::new(),
+            lost: 0,
+            exited: Vec::new(),
+        }));
+        let first = app
+            .sessions
+            .attach_view(id, Arc::clone(&view))
+            .await
+            .unwrap();
+        assert!(first.recovery);
+        assert!(view.lock().unwrap().warnings[0].contains("(process 4711)"));
+        app.sessions.confirm_display(id, first.view).await.unwrap();
+        assert_eq!(record.list().unwrap().len(), 0);
+        let second = app
+            .sessions
+            .attach_view(id, Arc::clone(&view))
+            .await
+            .unwrap();
+        assert!(!second.recovery);
+        let (warnings, lost, exited) = {
+            let shown = view.lock().unwrap();
+            (shown.warnings.clone(), shown.lost, shown.exited.clone())
+        };
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[1].contains("(process 4711)"), "{warnings:?}");
+        assert_eq!(lost, 0);
+        assert_eq!(exited, []);
+        app.sessions.close_and_wait(id).await.unwrap();
+        assert!(matches!(
+            app.sessions.attach_view(id, Arc::clone(&view)).await,
+            Err(SessionError::NotFound(gone)) if gone == id
+        ));
+    }
+
     #[tokio::test]
     async fn only_the_current_page_and_view_can_confirm_a_recovery_warning() {
         let record: Arc<dyn KeptShells> = Arc::new(DurableLost(

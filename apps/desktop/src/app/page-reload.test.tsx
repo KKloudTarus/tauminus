@@ -11,9 +11,11 @@ import { Workbench } from "@/app/workbench.ts";
 import { closeImpact } from "@/features/workspace/close-tab.ts";
 import { paneIds } from "@/features/workspace/layout.ts";
 import { HOME_PROJECT, HOME_TERMINAL } from "@/features/workspace/workspace.ts";
+import { fakeAgents } from "@/ipc/fake-agents.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { FakeLifecycle } from "@/ipc/fake-lifecycle.ts";
 import { fakeRecordings } from "@/ipc/fake-recordings.ts";
+import { fakeSettings } from "@/ipc/fake-settings.ts";
 import { fakeSnippets } from "@/ipc/fake-snippets.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
 import { fakeWorkspace } from "@/ipc/fake-workspace.ts";
@@ -1742,4 +1744,345 @@ describe("a page that loads while sessions run", () => {
     await app.terminalTools.toggleRecording();
     expect(shown!.getRecording()).toBeUndefined();
   });
+});
+
+describe("agent sleep during a survivor check", () => {
+  const CONVERSATION = "00112233-4455-4677-8899-aabbccddeeff";
+  const WARNING = "This session was lost. Its program still runs (process 4711).";
+
+  async function sleepingAgent(where: "local" | "host", survivor: boolean) {
+    fakeAgents.reset();
+    const hostId = where === "host" ? "web" : null;
+    const key = fakeAgents.openPlain({
+      hostId,
+      cli: "codex",
+      args: [],
+      projectId: null,
+      folder: null,
+      executable: null,
+    });
+    const backend = new Backend();
+    const agent = backend.run({
+      ...(where === "host" ? { kind: "ssh" as const, hostId } : {}),
+      outlives: true,
+      runsAgent: true,
+      agent: { key, cli: "codex", project: null, conversation: CONVERSATION },
+    });
+    const store = fakeWorkspace();
+    const settings = fakeSettings();
+    await settings.set("agents.sleepAfter", "15");
+    const closes: ({ preserveRecovery?: boolean } | undefined)[] = [];
+    let stops = 0;
+    let cleanups = 0;
+    const page = backend.page.bind(backend);
+    backend.page = () => {
+      const made = page();
+      let here = true;
+      const gone = made.gone;
+      made.gone = () => {
+        here = false;
+        gone();
+      };
+      const track = (session: TerminalSession): TerminalSession => {
+        const one = backend.sessions.get(session.id);
+        const close = session.close.bind(session);
+        return {
+          ...session,
+          close: async (options) => {
+            if (!here) return;
+            closes.push(options);
+            if (options?.preserveRecovery) {
+              if (survivor) {
+                if (!one) throw new Error("missing session");
+                one.warning = WARNING;
+                one.screen = WARNING;
+                one.view = { ...one.view, end: { exitCode: null, lost: true } };
+                const events = one.viewer!;
+                events.onScreenSnapshot?.(SIZE, WARNING, [], one.at);
+                events.onExit(null, true, one.at, WARNING);
+              } else {
+                backend.sessions.delete(session.id);
+              }
+              return;
+            }
+            stops += 1;
+            cleanups += 1;
+            await close();
+          },
+        };
+      };
+      const attach = made.client.attach!.bind(made.client);
+      made.client.attach = async (id, events, ...rest) => {
+        const one = backend.sessions.get(id);
+        const withWarning: SessionEvents = {
+          ...events,
+          onExit: (code, lost, bytes, recovery) =>
+            events.onExit(
+              code,
+              lost,
+              bytes,
+              recovery ?? (lost && one?.warning !== undefined ? one.warning : undefined),
+            ),
+        };
+        return track(await attach(id, withWarning, ...rest));
+      };
+      const openSession = made.client.open.bind(made.client);
+      made.client.open = async (spec, size, events) => track(await openSession(spec, size, events));
+      return made;
+    };
+    const app = await load(backend, store, true, {
+      settings,
+      agentSessions: fakeAgents,
+    });
+    await app.settings.load();
+    const terminal = terminals(app)[0]!;
+    await vi.waitFor(() => expect(terminal.getStatus().kind).toBe("running"));
+    return {
+      app,
+      agent,
+      backend,
+      store,
+      settings,
+      terminal,
+      key,
+      closes,
+      stops: () => stops,
+      cleanups: () => cleanups,
+    };
+  }
+
+  it.each(["local", "host"] as const)(
+    "keeps a survivor warning when a %s agent sleeps past its idle limit",
+    async (where) => {
+      const run = await sleepingAgent(where, true);
+      fakeAgents.report(run.key, { source: "hook", activity: "idle", result: "completed" });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      try {
+        run.app.workspace.deactivate();
+        await vi.advanceTimersByTimeAsync(16 * 60_000);
+      } finally {
+        vi.useRealTimers();
+      }
+      await vi.waitFor(() => expect(run.closes.length).toBe(1));
+      expect(run.closes).toEqual([{ preserveRecovery: true }]);
+      expect(run.stops()).toBe(0);
+      expect(run.cleanups()).toBe(0);
+      expect(run.agent.attaches).toBe(1);
+      expect(run.terminal.unreadRecovery).toBe(true);
+      expect(run.terminal.getStatus()).toMatchObject({ kind: "exited", lost: true });
+      expect(run.agent.shown).toBe(0);
+
+      run.store.relaunch();
+      const next = await load(run.backend, run.store, true, {
+        settings: run.settings,
+        agentSessions: fakeAgents,
+      });
+      const again = terminals(next).find((one) => one.keptSession === run.agent.view.id);
+      expect(again).toBeDefined();
+      await vi.waitFor(() => expect(again!.unreadRecovery).toBe(true));
+      expect(again!.getRecoveryWarning()).toBe(WARNING);
+      expect(run.agent.shown).toBe(0);
+    },
+  );
+
+  it.each(["local", "host"] as const)(
+    "still sleeps a healthy %s agent without a survivor",
+    async (where) => {
+      const run = await sleepingAgent(where, false);
+      fakeAgents.report(run.key, { source: "hook", activity: "idle", result: "completed" });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      try {
+        run.app.workspace.deactivate();
+        await vi.advanceTimersByTimeAsync(16 * 60_000);
+      } finally {
+        vi.useRealTimers();
+      }
+      await vi.waitFor(() => expect(run.closes.length).toBe(1));
+      expect(run.closes).toEqual([{ preserveRecovery: true }]);
+      expect(run.stops()).toBe(0);
+      expect(run.cleanups()).toBe(0);
+      expect(run.backend.sessions.has(run.agent.view.id)).toBe(false);
+      await vi.waitFor(() => expect(run.terminal.getStatus().kind).toBe("exited"));
+      expect(run.terminal.sleeping).toBe(true);
+      expect(run.terminal.unreadRecovery).toBe(false);
+    },
+  );
+});
+
+describe("a failed new shell after a refused close", () => {
+  it("lets discovery attach an unrelated tab and retry release the old id without opening again", async () => {
+    const backend = new Backend();
+    const store = fakeWorkspace();
+    const saved = backend.run({ outlives: true });
+    await load(backend, store);
+    await settle();
+    const unrelated = backend.run({ outlives: true });
+    const page = backend.page.bind(backend);
+    const answer = gate();
+    const answered = gate();
+    const failedOpen = gate();
+    const opened: { id: string; events: SessionEvents }[] = [];
+    let openCalls = 0;
+    let refusals = 1;
+    const discover = vi
+      .fn<NonNullable<SessionClient["discovery"]>>()
+      .mockResolvedValueOnce({ sessions: [], complete: false })
+      .mockImplementation(async () => {
+        const sessions = [...backend.sessions.values()].map((one) => one.view);
+        await answered.passed;
+        return { sessions, complete: true };
+      });
+    vi.spyOn(backend, "page").mockImplementation(() => {
+      const made = page();
+      const attach = made.client.attach!.bind(made.client);
+      made.client.attach = async (...args) => {
+        if (args[0] === saved.view.id) await answer.passed;
+        return attach(...args);
+      };
+      made.client.discovery = discover;
+      const start = made.client.open.bind(made.client);
+      made.client.open = async (...args) => {
+        openCalls += 1;
+        if (openCalls === 2) {
+          await failedOpen.passed;
+          throw new SessionCommandError({ code: "unavailable", message: "offline" });
+        }
+        const session = await start(...args);
+        opened.push({ id: session.id, events: args[2] });
+        const one = backend.sessions.get(session.id)!;
+        session.shown = async () => {
+          one.shown += 1;
+        };
+        const close = session.close.bind(session);
+        session.close = async () => {
+          if (session.id === opened[0]!.id && refusals > 0) {
+            refusals -= 1;
+            backend.closeFailures = 1;
+          }
+          await close();
+        };
+        return session;
+      };
+      return made;
+    });
+    const app = await load(backend, store);
+    const notices: (() => void)[] = [];
+    const stopToast = app.onToast((_message, options) => {
+      if (options?.action?.label === "Try again") notices.push(options.action.run);
+    });
+    app.workspace.openTemplate(
+      { kind: "pane", spec: { kind: "local", project: HOME_PROJECT } },
+      HOME_TERMINAL,
+    );
+    const tab = app.workspace.activeTab!.id;
+    const closing = terminals(app).at(-1)!;
+    const host = document.body.appendChild(document.createElement("div"));
+    try {
+      closing.attach(host);
+      await vi.waitFor(() => expect(closing.status.kind).toBe("running"));
+      const old = backend.sessions.get(opened[0]!.id)!;
+      old.warning = "This session was lost. Its program still runs (process 4711).";
+      old.view = { ...old.view, outlives: true, end: { exitCode: null, lost: true } };
+      opened[0]!.events.onScreenSnapshot?.(SIZE, old.warning, [], 0);
+      opened[0]!.events.onExit(null, true, 0, old.warning);
+      await vi.waitFor(() => expect(closing.offersNewShell).toBe(true));
+      closing.startNewShell();
+      await vi.waitFor(() => expect(openCalls).toBe(2));
+      app.workspace.closeTab(tab);
+      await vi.waitUntil(() => notices.length === 1);
+      failedOpen.pass();
+      await closing.waitForOpenOrPrompt();
+      expect(closing.creating).toBe(false);
+      answer.pass();
+      answered.pass();
+      await vi.waitFor(() => expect(unrelated.attaches).toBe(1));
+      expect(notices).toHaveLength(1);
+      expect(backend.sessions.has(old.view.id)).toBe(true);
+      notices[0]!();
+      await closing.released;
+      expect(backend.sessions.has(old.view.id)).toBe(false);
+      expect(openCalls).toBe(2);
+      expect(old.attaches).toBe(0);
+      expect(terminals(app).some((one) => one.keptSession === old.view.id)).toBe(false);
+    } finally {
+      stopToast();
+      host.remove();
+    }
+  });
+});
+
+describe("a confirmed recovery warning", () => {
+  it.each(["dom", "webgl"] as const)(
+    "keeps its process in the accessible status after a %s reload without confirming again",
+    async (renderer) => {
+      const backend = new Backend();
+      const store = fakeWorkspace();
+      const kept = backend.run({ outlives: true });
+      const words = "This session was lost. Its program still runs (process 4711).";
+      kept.screen = words;
+      kept.warning = words;
+      kept.view = { ...kept.view, end: { exitCode: null, lost: true } };
+      let confirmed = false;
+      const page = backend.page.bind(backend);
+      backend.page = () => {
+        const made = page();
+        const attach = made.client.attach!.bind(made.client);
+        made.client.attach = async (id, events, ...rest) => {
+          const one = backend.sessions.get(id);
+          const session = await attach(
+            id,
+            {
+              ...events,
+              onAttached: (state) =>
+                events.onAttached?.({
+                  ...state,
+                  ...(confirmed ? { recovery: false } : {}),
+                }),
+              onExit: (code, lost, bytes, recovery) =>
+                events.onExit(
+                  code,
+                  lost,
+                  bytes,
+                  recovery ?? (lost && one?.warning ? one.warning : undefined),
+                ),
+            },
+            ...rest,
+          );
+          const shown = session.shown?.bind(session);
+          if (shown) {
+            session.shown = async () => {
+              confirmed = true;
+              await shown();
+            };
+          }
+          return session;
+        };
+        return made;
+      };
+      const app = await load(backend, store, true, { renderer });
+      const first = terminals(app).find((one) => one.keptSession === kept.view.id)!;
+      const firstView = await render(
+        <TerminalView controller={first} className="h-[300px] w-[600px]" />,
+      );
+      await expect.poll(() => first.rendererKind).toBe(renderer);
+      await vi.waitFor(() => expect(kept.shown).toBe(1));
+      await expect
+        .element(firstView.getByRole("status").filter({ hasText: words }))
+        .toBeInTheDocument();
+      await firstView.unmount();
+
+      store.relaunch();
+      const next = await load(backend, store, true, { renderer });
+      const again = terminals(next).find((one) => one.keptSession === kept.view.id)!;
+      const view = await render(
+        <TerminalView controller={again} className="h-[300px] w-[600px]" />,
+      );
+      await expect.poll(() => again.rendererKind).toBe(renderer);
+      await vi.waitFor(() => expect(again.unreadRecovery).toBe(false));
+      const status = view.getByRole("status").filter({ hasText: words });
+      await expect.element(status).toBeInTheDocument();
+      await settle();
+      expect(kept.shown).toBe(1);
+    },
+  );
 });
