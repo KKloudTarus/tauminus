@@ -209,20 +209,14 @@ pub(super) async fn tracking(
     if !mode.eq_ignore_ascii_case("always") && !mode.eq_ignore_ascii_case("inherit") {
         return Ok(false);
     }
-    let mut source = optional_read(bound, root, &["symbolic-ref", "-q", "HEAD"], pins)
+    let source = optional_read(bound, root, &["symbolic-ref", "-q", "HEAD"], pins)
         .await
         .ok_or_else(failed)?;
     if !source.starts_with("refs/heads/") {
         return Ok(false);
     }
     if mode.eq_ignore_ascii_case("inherit") {
-        let args = ["for-each-ref", "--format=%(upstream)", &source];
-        source = optional_read(bound, root, &args, pins)
-            .await
-            .ok_or_else(failed)?;
-        if source.is_empty() {
-            return Ok(false);
-        }
+        return inherit_tracking(bound, root, tree, &source, pins).await;
     }
     let upstream = format!("--set-upstream-to={source}");
     let args = ["branch", &upstream, "--", &tree.branch];
@@ -231,6 +225,66 @@ pub(super) async fn tracking(
         .is_ok_and(|out| super::complete_read(&out))
     {
         return Err(failed());
+    }
+    Ok(true)
+}
+
+async fn inherit_tracking(
+    bound: &dyn BoundHostExec,
+    root: &HostPath,
+    tree: &TaskWorktree,
+    source: &str,
+    pins: &[PathPin],
+) -> Result<bool, TaskWorktreeError> {
+    let failed = || {
+        interrupted(
+            tree,
+            ExecError::Unresolved("Git could not configure task branch tracking.".into()),
+        )
+    };
+    let Some(name) = source.strip_prefix("refs/heads/") else {
+        return Ok(false);
+    };
+    let remote_key = format!("branch.{name}.remote");
+    let merge_key = format!("branch.{name}.merge");
+    let source_remote = optional_read(bound, root, &["config", "--get", &remote_key], pins)
+        .await
+        .ok_or_else(failed)?;
+    let source_merges = optional_read(bound, root, &["config", "--get-all", &merge_key], pins)
+        .await
+        .ok_or_else(failed)?;
+    let setup_rebase = optional_read(
+        bound,
+        root,
+        &["config", "--get", "branch.autoSetupRebase"],
+        pins,
+    )
+    .await
+    .ok_or_else(failed)?;
+    if source_remote.is_empty() || source_merges.is_empty() {
+        return Ok(false);
+    }
+    let rebase = setup_rebase.eq_ignore_ascii_case("always")
+        || (setup_rebase.eq_ignore_ascii_case("local") && source_remote == ".")
+        || (setup_rebase.eq_ignore_ascii_case("remote") && source_remote != ".");
+    // Settings a removed branch of this name left are replaced, as Git does.
+    let mut writes = vec![("--replace-all", "remote", source_remote.as_str())];
+    for (index, merge) in source_merges.lines().enumerate() {
+        let mode = if index == 0 { "--replace-all" } else { "--add" };
+        writes.push((mode, "merge", merge));
+    }
+    if rebase {
+        writes.push(("--replace-all", "rebase", "true"));
+    }
+    for (mode, setting, value) in writes {
+        let key = format!("branch.{}.{setting}", tree.branch);
+        let args = ["config", mode, &key, value];
+        if !super::checkout_write(bound, root, &args, pins)
+            .await
+            .is_ok_and(|out| super::complete_read(&out))
+        {
+            return Err(failed());
+        }
     }
     Ok(true)
 }

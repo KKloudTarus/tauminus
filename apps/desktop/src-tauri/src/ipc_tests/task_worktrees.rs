@@ -840,6 +840,25 @@ fn project_worktree_setup_runs_only_the_reviewed_commands_in_the_new_checkout() 
             .join("setup-marker.txt")
             .exists()
     );
+    let origin = second_repo_url(&f.scratch.0);
+    run_test_git(&f.root, &["remote", "add", "origin", &origin]);
+    run_test_git(&f.root, &["fetch", "origin"]);
+    run_test_git(
+        &f.root,
+        &["branch", "--set-upstream-to=origin/feature", "main"],
+    );
+    run_test_git(
+        &f.root,
+        &["update-ref", "-d", "refs/remotes/origin/feature"],
+    );
+    let pruned = create("pruned", &preview()).unwrap();
+    assert!(pruned[1].is_null(), "{pruned}");
+    assert!(
+        Path::new(pruned[0]["path"].as_str().unwrap())
+            .join("setup-marker.txt")
+            .is_file()
+    );
+    assert_inherited_matches_git(&f, "pruned");
     set(&json!([
         executable,
         "rev-parse",
@@ -3017,6 +3036,44 @@ fn agent_worktree_starts_only_at_a_commit_git_names_in_full() {
     assert_eq!(f.task_branches(), "");
 }
 
+fn second_repo_url(parent: &Path) -> String {
+    let repo = parent.join("second-origin");
+    init_test_git(&repo);
+    std::fs::write(repo.join("tracked.txt"), b"second").unwrap();
+    run_test_git(&repo, &["add", "tracked.txt"]);
+    run_test_git(&repo, &["commit", "-m", "second"]);
+    run_test_git(&repo, &["branch", "feature"]);
+    let text = repo.to_string_lossy().replace('\\', "/");
+    format!("file:///{}", text.trim_start_matches('/'))
+}
+
+fn assert_inherited_matches_git(f: &RemovalFixture, name: &str) {
+    let other_branch = format!("ref-{name}");
+    let reference = f.scratch.0.join(format!("reference-{name}"));
+    run_test_git(
+        &f.root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            &other_branch,
+            reference.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let settings = |branch: &str| {
+        let pattern = format!(r"^branch\.{branch}\.");
+        let prefix = format!("branch.{branch}.");
+        git_text(&f.root, &["config", "--get-regexp", &pattern])
+            .lines()
+            .map(|line| line.strip_prefix(&prefix).unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let expected = settings(&other_branch);
+    assert!(!expected.is_empty(), "{name}: Git wrote no settings");
+    assert_eq!(settings(&format!("task/{name}")), expected, "{name}");
+}
+
 #[test]
 fn ordinary_task_worktrees_follow_always_and_inherit() {
     let f = RemovalFixture::new("task-tracking");
@@ -3035,6 +3092,68 @@ fn ordinary_task_worktrees_follow_always_and_inherit() {
             git_text(path, &["rev-parse", "--abbrev-ref", "@{upstream}"]),
             upstream
         );
+    }
+    let origin = second_repo_url(&f.scratch.0);
+    run_test_git(&f.root, &["remote", "add", "origin", &origin]);
+    run_test_git(&f.root, &["fetch", "origin"]);
+    run_test_git(
+        &f.root,
+        &["branch", "--set-upstream-to=origin/feature", "main"],
+    );
+    run_test_git(&f.root, &["config", "branch.autoSetupMerge", "inherit"]);
+    run_test_git(&f.root, &["config", "branch.autoSetupRebase", "never"]);
+    let create = |name: &str| {
+        call(
+            &f.app,
+            "project_create_worktree",
+            json!({"id":f.project["id"], "expectedPath":f.project["path"], "name":name}),
+        )
+        .unwrap()
+    };
+    create("a");
+    assert_inherited_matches_git(&f, "a");
+    run_test_git(
+        &f.root,
+        &["update-ref", "-d", "refs/remotes/origin/feature"],
+    );
+    for (setting, value) in [("remote", "gone"), ("merge", "refs/heads/gone")] {
+        let key = format!("branch.task/b.{setting}");
+        run_test_git(&f.root, &["config", &key, value]);
+    }
+    create("b");
+    assert_inherited_matches_git(&f, "b");
+    run_test_git(&f.root, &["remote", "remove", "origin"]);
+    run_test_git(
+        &f.root,
+        &["config", "--replace-all", "branch.main.remote", &origin],
+    );
+    run_test_git(
+        &f.root,
+        &[
+            "config",
+            "--replace-all",
+            "branch.main.merge",
+            "refs/heads/feature",
+        ],
+    );
+    run_test_git(
+        &f.root,
+        &["config", "--add", "branch.main.merge", "refs/heads/second"],
+    );
+    create("c");
+    assert_inherited_matches_git(&f, "c");
+    run_test_git(&f.root, &["remote", "add", "origin", &origin]);
+    run_test_git(&f.root, &["fetch", "origin"]);
+    run_test_git(&f.root, &["config", "--unset-all", "branch.main.merge"]);
+    run_test_git(
+        &f.root,
+        &["branch", "--set-upstream-to=origin/feature", "main"],
+    );
+    for mode in ["always", "remote", "local"] {
+        run_test_git(&f.root, &["config", "branch.autoSetupRebase", mode]);
+        let name = format!("rebase-{mode}");
+        create(&name);
+        assert_inherited_matches_git(&f, &name);
     }
 }
 
