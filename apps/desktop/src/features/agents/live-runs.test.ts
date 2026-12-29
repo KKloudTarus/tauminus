@@ -6,11 +6,13 @@ import { describe, expect, it } from "vitest";
 import { FakeObservedAgents } from "@/ipc/fake-observed-agents.ts";
 import type { ObservedAgentView } from "@/ipc/observed-agents.ts";
 
+import { fakeStartOrder } from "@/ipc/fake-agents.ts";
+import { displayStatus, type ListedAgent } from "./agents-list.ts";
 import {
   type PaneBinding,
+  attentionCount,
   needsAttention,
   observedDetail,
-  observedGroup,
   observedRuns,
   refOf,
   resolveObserved,
@@ -25,12 +27,44 @@ function row(patch: Partial<ObservedAgentView> = {}): ObservedAgentView {
     activity: "unknown",
     inputKind: null,
     result: null,
+    resultSerial: "0",
+    unseen: false,
     source: null,
+    rule: null,
     stale: false,
     revision: 1,
     ...patch,
   };
 }
+
+const managed = (patch: Partial<ListedAgent>): ListedAgent => ({
+  key: { hostId: null, instance: "plain:1", runtimeId: "a" },
+  cli: "codex",
+  projectId: null,
+  activity: "idle",
+  inputKind: null,
+  question: null,
+  askedMs: null,
+  result: null,
+  source: null,
+  stale: false,
+  changedMs: 0,
+  confirmedMs: 0,
+  attached: true,
+  unseen: false,
+  resultSerial: "0",
+  cancelReport: 0,
+  conversation: null,
+  tracked: "test",
+  startOrder: fakeStartOrder(0),
+  ...patch,
+});
+const found = (patch: Partial<ObservedAgentView>) => ({
+  row: row(patch),
+  tabId: "t1",
+  pane: "a",
+  live: true,
+});
 
 function pane(patch: Partial<PaneBinding> & Pick<PaneBinding, "pane">): PaneBinding {
   return { tabId: "t1", sessionId: undefined, live: true, managed: false, ...patch };
@@ -123,6 +157,20 @@ describe("resolveObserved", () => {
 });
 
 describe("attention", () => {
+  it.each(["failed", "completed"] as const)(
+    "hides an unseen %s result until the same serial reconnects",
+    (result) => {
+      const run = found({ activity: "idle", result, resultSerial: "7", unseen: true });
+      const states = [false, true, false].map((stale) => {
+        run.row = { ...run.row, stale };
+        return [displayStatus(run.row).word, attentionCount([], [run])];
+      });
+      const fresh = result === "failed" ? ["Failed", 1] : ["Done", 0];
+      expect(states).toEqual([fresh, ["Unknown", 0], fresh]);
+      expect(run.row).toMatchObject({ resultSerial: "7", unseen: true });
+    },
+  );
+
   it("calls for input only on current evidence", () => {
     expect(needsAttention({ activity: "needsInput", stale: false })).toBe(true);
     expect(needsAttention({ activity: "needsInput", stale: true })).toBe(false);
@@ -130,11 +178,24 @@ describe("attention", () => {
     expect(needsAttention({ activity: "unknown", stale: false })).toBe(false);
   });
 
-  it("silences a stale run's attention group", () => {
-    expect(observedGroup(row({ activity: "needsInput" }))).toBe("attention");
-    expect(observedGroup(row({ activity: "needsInput", stale: true }))).toBe("unknown");
-    expect(observedGroup(row({ activity: "working", stale: true }))).toBe("progress");
-    expect(observedGroup(row())).toBe("unknown");
+  it("counts what needs attention once, managed and observed", () => {
+    expect(
+      attentionCount(
+        [
+          managed({ activity: "needsInput" }),
+          managed({ result: "failed", unseen: true }),
+          managed({ result: "completed", unseen: true }),
+          managed({ activity: "needsInput", stale: true }),
+        ],
+        [
+          found({ activity: "needsInput" }),
+          found({ activity: "idle", result: "failed", unseen: true }),
+          found({ activity: "idle", result: "failed" }),
+          found({ activity: "needsInput", stale: true }),
+          found({ activity: "working" }),
+        ],
+      ),
+    ).toBe(4);
   });
 });
 

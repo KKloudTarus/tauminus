@@ -1317,7 +1317,7 @@ impl Sftp {
                             .map_err(|_| SftpError::Closed)?;
                     }
                 }
-                TerminalEvent::Exited { code } => {
+                TerminalEvent::Exited { code, .. } => {
                     capture.exit_status = code;
                     capture.signaled = code.is_none();
                     break;

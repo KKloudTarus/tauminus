@@ -10,6 +10,7 @@ import {
   type ReactNode,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
@@ -106,7 +107,7 @@ export function EditorPane({
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot);
   const doc = projectId === undefined ? undefined : snapshot.docs.get(projectId);
   const shown = suspended ? undefined : doc?.projectId;
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (shown === undefined) return undefined;
     return shell.coverWorkArea(() => store.focus(shown));
   }, [shell, store, shown]);

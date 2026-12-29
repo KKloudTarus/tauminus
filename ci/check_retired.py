@@ -177,6 +177,9 @@ IDENTIFIERS = re.compile(
 # The app names neither program (#1159). trzsz has tmux in its wire format.
 NAMES = re.compile(r"tmux|herdr", re.IGNORECASE)
 NAMES_ALLOWED = (
+    # Screen rules from herdr, whose licence asks that they say so.
+    "crates/tauminus-agents/rules/",
+    "crates/tauminus-agents/src/manifest",
     "crates/tauminus-domain/src/trzsz",
     "crates/tauminus-ssh/tests/trzsz_sshd.rs",
 )

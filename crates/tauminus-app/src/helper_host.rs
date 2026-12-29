@@ -427,6 +427,7 @@ impl ControlChannel for Channel {
         to_app
             .try_send(TerminalEvent::Exited {
                 code: (!unreported).then_some(code),
+                signal: None,
             })
             .unwrap();
         TerminalStream {

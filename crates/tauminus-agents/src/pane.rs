@@ -8,17 +8,24 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use tauminus_app::ports::{PaneSignal, RuleRef};
+use tauminus_app::ports::{PaneSignal, RuleRef, ScreenCheckpoint};
 use tauminus_domain::TerminalSize;
 use tauminus_domain::agent_status::{Evidence, HostTime, ScreenReport, Stamp};
-use tauminus_domain::osc_status::{OscScanner, OscSignal, StatusState};
+use tauminus_domain::osc_status::{OscScanner, OscSignal, StatusChange, StatusState};
 use tokio::time::Instant;
 
-use crate::rules::{MAX_ROWS, RuleSet, Verdict};
-use crate::screen::{Screen, Tail};
+use crate::rules::{Input, RuleSet};
+use crate::screen::Screen;
 
-/// Screen rules run at most this often per pane.
+/// Screen rules run at most this often per pane, but for the waits below.
 pub const EVALUATE_EVERY: Duration = Duration::from_millis(100);
+/// Idle needs the same rule to match for this long (ADR 0037): a redraw can
+/// show an idle screen for a moment.
+pub const IDLE_AFTER: Duration = Duration::from_millis(300);
+/// No rule matching for this long means Idle, for a CLI typed by hand only.
+pub const SILENCE_AFTER: Duration = Duration::from_secs(3);
+/// The rule name a report of that silence carries.
+pub const NO_MATCH: &str = "no-rule-matched";
 
 /// Report numbers, shared by every pane: strictly increasing within each
 /// source as the domain asks, and across watches of the same pane.
@@ -43,25 +50,51 @@ impl Sequence {
 struct Outcome {
     rule: RuleRef,
     report: ScreenReport,
+    /// No rule matched for [`SILENCE_AFTER`].
+    silence: bool,
 }
 
-/// A pane's screen model: the grid, the OSC scanner, and when screen rules
-/// next run.
+impl Outcome {
+    fn is(&self, report: ScreenReport, set: &RuleSet, rule: &str, overridden: bool) -> bool {
+        self.report == report
+            && self.rule.agent == set.agent()
+            && self.rule.version == set.version()
+            && self.rule.rule == rule
+            && self.rule.overridden == overridden
+    }
+}
+
+/// A pane's screen model: the grid, the scanner of its bells and
+/// notifications, and when screen rules next run. OSC 7501 is read by the
+/// session's scanner; [`Self::report`] takes its changes.
 ///
-/// Memory: the grid (see [`Screen`]) plus a [`Tail`] of at most 24 rows of
-/// the pane's width.
+/// Memory: the grid (see [`Screen`]) plus the text of its rows that the
+/// rules last read.
 #[derive(Debug)]
 pub struct PaneScreen {
     /// The agent this pane runs, which an OSC 7501 report must name.
     agent: Box<str>,
     screen: Screen,
     osc: OscScanner,
-    tail: Tail,
+    /// The rows the rules last read, kept so they reuse its buffer.
+    content: String,
     sequence: Arc<Sequence>,
     /// Output, a resize or new rules since the last evaluation.
     dirty: bool,
     last_evaluated: Option<Instant>,
     reported: Option<Outcome>,
+    /// `Some(false)` once rules have run here, `Some(true)` once their word
+    /// was taken back.
+    withdrawn: Option<bool>,
+    /// The Idle rule that matches, the set it is of and since when, while it
+    /// waits out [`IDLE_AFTER`].
+    idle: Option<(Arc<RuleSet>, Box<str>, Instant)>,
+    /// A CLI typed by hand: no rule matching for long means Idle.
+    typed_by_hand: bool,
+    /// Since when no rule has matched, on a CLI typed by hand.
+    silent: Option<Instant>,
+    /// Output was lost and the screen has not been read in sync since.
+    lost: bool,
 }
 
 impl PaneScreen {
@@ -71,16 +104,41 @@ impl PaneScreen {
             agent: agent.into(),
             screen: Screen::new(size),
             osc: OscScanner::new(),
-            tail: Tail::default(),
+            content: String::new(),
             sequence,
             dirty: true,
             last_evaluated: None,
             reported: None,
+            lost: false,
+            withdrawn: None,
+            idle: None,
+            typed_by_hand: false,
+            silent: None,
+        }
+    }
+
+    /// The pane of a CLI typed by hand (ADR 0051), where silence means Idle.
+    /// An agent started from the app never does: silence proves nothing for
+    /// its send gate.
+    pub fn typed_by_hand(size: TerminalSize, agent: &str, sequence: Arc<Sequence>) -> Self {
+        Self {
+            typed_by_hand: true,
+            ..Self::new(size, agent, sequence)
         }
     }
 
     pub fn screen(&self) -> &Screen {
         &self.screen
+    }
+
+    /// Starts from `from`, the screen as the session had it. No report or
+    /// notification in it is read. O(n) for n bytes of it.
+    pub fn load(&mut self, from: &ScreenCheckpoint) {
+        self.screen = Screen::new(from.size);
+        self.screen.feed(&from.contents);
+        self.screen.set_said(&from.title, &from.progress);
+        self.forget();
+        self.dirty = true;
     }
 
     fn stamp(&self, at: HostTime) -> Stamp {
@@ -90,59 +148,178 @@ impl PaneScreen {
         }
     }
 
-    /// Reads output. Of the OSC 7501 reports in one chunk, the last turn end
-    /// (`done` or `error`) and the last report come back, in output order:
-    /// the turn end is kept even when a later report, such as `idle`, follows
-    /// it in the same chunk. OSC 9, OSC 777 and BEL in one chunk come back as
-    /// one weak report. So a chunk gives at most two OSC 7501 signals and one
-    /// weak signal, however many sequences it holds. O(n) for n bytes plus
+    /// Reads output. OSC 9, OSC 777 and BEL in one chunk come back as one
+    /// weak report, however many sequences it holds. O(n) for n bytes plus
     /// the grid work the bytes ask for.
-    ///
-    /// An OSC 7501 report whose `app` is missing or names another agent is
-    /// dropped. Any program in the pane can write the sequence, such as a
-    /// file the agent prints or a command it runs; both built-in agents send
-    /// their own id. Output that copies the agent's own id still passes.
     pub fn feed(&mut self, bytes: &[u8], at: HostTime, out: &mut Vec<PaneSignal>) {
-        if bytes.is_empty() {
+        self.take(bytes, Vec::new(), (Instant::now(), at), None, out);
+    }
+
+    /// Reads a batch of output and the status changes that came with it, as
+    /// [`Self::feed`] and [`Self::report`], in the stream's order. Each change
+    /// comes with the offset in `bytes` where its report ends, and the screen
+    /// is read there, so what it showed goes before that change however the
+    /// output was cut into batches. With changes it is read once more at the
+    /// batch's last report. A batch holds at most
+    /// [`tauminus_domain::osc_status::MAX_CHANGES`] + 1 reports to give, so
+    /// that is the most reads, plus one. The first of these reads goes before
+    /// every change when it is a prompt or takes back what the rules said. The
+    /// bell's report follows the changes, where a live source ignores it,
+    /// unless it was printed before a `clear`.
+    pub fn take(
+        &mut self,
+        bytes: &[u8],
+        changes: Vec<(usize, StatusChange)>,
+        (now, at): (Instant, HostTime),
+        rules: Option<&(Arc<RuleSet>, bool)>,
+        out: &mut Vec<PaneSignal>,
+    ) {
+        // The session's records hold what a CLI typed by hand reports, and
+        // its bells are no evidence (ADR 0051): the screen alone is read.
+        if self.typed_by_hand {
+            self.draw(bytes);
             return;
         }
-        self.screen.feed(bytes);
-        self.dirty = true;
-        let mut weak = false;
-        // The last turn end, and the last report when it came after that.
-        let mut end = None;
-        let mut last = None;
-        for signal in self.osc.feed(bytes) {
+        let mut found = Vec::new();
+        self.osc.scan(bytes, &mut found);
+        let (mut reported, mut weak, mut cleared) = (0, false, false);
+        for (end, signal) in found {
             match signal {
-                OscSignal::Notification(_) | OscSignal::Bell => weak = true,
-                OscSignal::Status(report)
-                    if report.id.is_none() && report.app.as_deref() == Some(&*self.agent) =>
-                {
-                    if matches!(report.state, StatusState::Done | StatusState::Error) {
-                        end = Some(report);
-                        last = None;
-                    } else {
-                        last = Some(report);
-                    }
+                OscSignal::Notification(_) | OscSignal::Bell => (weak, cleared) = (true, false),
+                OscSignal::Status(report) => {
+                    reported = end;
+                    cleared |= weak && report.state == StatusState::Clear;
                 }
-                OscSignal::Status(_) => {}
+                OscSignal::StatusQuery => {}
             }
         }
-        for report in [end, last].into_iter().flatten() {
+        let mut weak = weak.then(|| PaneSignal::Evidence {
+            evidence: Evidence::Weak(self.stamp(at)),
+            rule: None,
+        });
+        let start = out.len();
+        if cleared {
+            out.extend(weak.take());
+        }
+        let last_read = (!changes.is_empty()).then_some(reported);
+        let reads = changes
+            .into_iter()
+            .map(|(end, change)| {
+                let read = matches!(change, StatusChange::Report { .. }).then_some(end);
+                (read, Some(change))
+            })
+            .chain(last_read.map(|end| (Some(end), None)));
+        let (mut drawn, mut first) = (0, true);
+        for (read, change) in reads {
+            if let Some(end) = read {
+                let end = end.clamp(drawn, bytes.len());
+                self.draw(&bytes[drawn..end]);
+                drawn = end;
+                if let Some(screen) = self.evaluate(now, at, rules) {
+                    // A prompt, or the rules taking back what they said.
+                    let prompt = matches!(
+                        screen,
+                        PaneSignal::Evidence {
+                            evidence: Evidence::Screen(
+                                _,
+                                ScreenReport::NeedsInput(_) | ScreenReport::Withdrawn
+                            ),
+                            ..
+                        }
+                    );
+                    // Only the first: a later one would pass an older read of
+                    // the screen, which then drops it.
+                    if std::mem::take(&mut first) && prompt {
+                        out.insert(start, screen);
+                    } else {
+                        out.push(screen);
+                    }
+                }
+            }
+            if let Some(change) = change {
+                self.report(vec![change], out);
+            }
+        }
+        out.extend(weak);
+        self.draw(&bytes[drawn..]);
+    }
+
+    /// A picture of the whole screen, as a restore paints it, and the status
+    /// changes that came with it. The picture is the screen at its end, so
+    /// it is read before any change counts: a prompt it shows is seen
+    /// before a report says the agent works, and one it shows no rule's match
+    /// at all has no prompt, so an earlier one is gone ([`PaneSignal::Redrawn`]).
+    /// O(n) for n bytes plus the grid work they ask for.
+    pub fn picture(
+        &mut self,
+        bytes: &[u8],
+        changes: Vec<StatusChange>,
+        (now, at): (Instant, HostTime),
+        rules: Option<&(Arc<RuleSet>, bool)>,
+        out: &mut Vec<PaneSignal>,
+    ) {
+        self.screen = Screen::new(self.screen.size());
+        self.osc = OscScanner::new();
+        self.forget();
+        self.draw(bytes);
+        out.extend(self.read(now, at, rules, true));
+        self.report(changes, out);
+    }
+
+    fn draw(&mut self, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            self.screen.feed(bytes);
+            self.dirty = true;
+        }
+    }
+
+    /// The ordered changes of the pane's OSC 7501 records, as the session's
+    /// scanner took them: every one comes back, in order, and a loss as
+    /// [`PaneSignal::ReportsLost`].
+    ///
+    /// A change whose `app` is missing or names another agent is dropped.
+    /// Any program in the pane can write the sequence, such as a file the
+    /// agent prints or a command it runs; both built-in agents send their
+    /// own id. Output that copies the agent's own id still passes. A change
+    /// of a restore goes between [`PaneSignal::Restore`] marks. O(n).
+    pub fn report(&mut self, changes: Vec<StatusChange>, out: &mut Vec<PaneSignal>) {
+        for change in changes {
+            let (report, at, restored) = match change {
+                StatusChange::Report {
+                    report,
+                    at,
+                    restored,
+                } => (report, at, restored),
+                StatusChange::Gap => {
+                    out.push(PaneSignal::ReportsLost);
+                    continue;
+                }
+                StatusChange::StillWorking { at } => {
+                    let evidence = Evidence::Osc7501(self.stamp(at), StatusState::Working);
+                    out.push(PaneSignal::StillWorking(evidence));
+                    continue;
+                }
+            };
+            if report.app.as_deref() != Some(&*self.agent) {
+                continue;
+            }
             let evidence = Evidence::Osc7501(self.stamp(at), report.state);
-            out.push(match report.question {
+            let signal = match report.question {
                 Some(question) => PaneSignal::Question { evidence, question },
                 None => PaneSignal::Evidence {
                     evidence,
                     rule: None,
                 },
-            });
-        }
-        if weak {
-            out.push(PaneSignal::Evidence {
-                evidence: Evidence::Weak(self.stamp(at)),
-                rule: None,
-            });
+            };
+            if restored {
+                out.extend([
+                    PaneSignal::Restore(true),
+                    signal,
+                    PaneSignal::Restore(false),
+                ]);
+            } else {
+                out.push(signal);
+            }
         }
     }
 
@@ -161,7 +338,8 @@ impl PaneScreen {
     pub fn gap(&mut self, size: TerminalSize) {
         self.screen = Screen::after_loss(size);
         self.osc = OscScanner::new();
-        self.reported = None;
+        self.forget();
+        self.lost = true;
         self.dirty = true;
     }
 
@@ -170,72 +348,184 @@ impl PaneScreen {
         self.dirty = true;
     }
 
-    /// When screen rules should next run: now for the first evaluation,
-    /// then at most once per [`EVALUATE_EVERY`], and only after something
-    /// changed. `None` when nothing did.
-    pub fn due(&self, now: Instant) -> Option<Instant> {
-        if !self.dirty {
-            return None;
-        }
-        Some(
-            self.last_evaluated
-                .map_or(now, |last| last + EVALUATE_EVERY),
-        )
+    fn forget(&mut self) {
+        self.reported = None;
+        self.idle = None;
+        self.silent = None;
     }
 
-    /// Runs `rules` (the set and whether it is an override) over the last
-    /// rows and the title. Returns evidence when the outcome differs from
-    /// the one last reported; a screen no rule matches, or an ambiguous
-    /// one, returns nothing and forgets the last outcome. O(rows * cols) to
-    /// read the rows plus [`RuleSet::evaluate`].
+    /// When screen rules should next run: now for the first evaluation,
+    /// then at most once per [`EVALUATE_EVERY`] after something changed, and
+    /// when an Idle or a silence has waited long enough. `None` when there is
+    /// nothing to do.
+    pub fn due(&self, now: Instant) -> Option<Instant> {
+        let changed = self.dirty.then(|| {
+            self.last_evaluated
+                .map_or(now, |last| last + EVALUATE_EVERY)
+        });
+        let idle = self.idle.as_ref().map(|&(.., since)| since + IDLE_AFTER);
+        // Told once: the next match starts the wait over.
+        let told = self.reported.as_ref().is_some_and(|last| last.silence);
+        let silent = self
+            .silent
+            .filter(|_| !told)
+            .map(|since| since + SILENCE_AFTER);
+        [changed, idle, silent].into_iter().flatten().min()
+    }
+
+    /// Runs `rules` (the set and whether it is an override) over the screen,
+    /// the title and the progress report. Returns evidence when the outcome
+    /// differs from the one last reported:
+    ///
+    /// - Working and Needs input at once, Idle once the same rule of the same
+    ///   set has matched for [`IDLE_AFTER`];
+    /// - for a CLI typed by hand, Idle after [`SILENCE_AFTER`] in which no
+    ///   rule matched.
+    ///
+    /// A screen no rule matches forgets the last outcome, and one a rule only
+    /// holds keeps it. A screen that is not whole, or no rules at all, stop
+    /// both waits. Rules turned off also report [`ScreenReport::Withdrawn`],
+    /// once. After a [`Self::gap`] the first read in sync that no rule matches
+    /// returns [`PaneSignal::Redrawn`]; a rule that only holds does not, since
+    /// it does not say what is on the screen. O(rows * cols) to read the rows
+    /// plus [`RuleSet::evaluate`].
     pub fn evaluate(
         &mut self,
         now: Instant,
         at: HostTime,
         rules: Option<&(Arc<RuleSet>, bool)>,
     ) -> Option<PaneSignal> {
+        self.read(now, at, rules, false)
+    }
+
+    /// As [`Self::evaluate`], of a `whole` screen, as a picture the tap took
+    /// all of draws it: no rule matching there also returns
+    /// [`PaneSignal::Redrawn`]. Live output may have drawn only part of the
+    /// screen, and a rule that only holds or no rules say nothing of a prompt.
+    fn read(
+        &mut self,
+        now: Instant,
+        at: HostTime,
+        rules: Option<&(Arc<RuleSet>, bool)>,
+        whole: bool,
+    ) -> Option<PaneSignal> {
         self.dirty = false;
         self.last_evaluated = Some(now);
+        let off = rules.is_some_and(|(set, _)| set.rules().is_empty());
+        let Some((set, overridden)) = rules.filter(|_| !off) else {
+            self.forget();
+            return self.withdraw(at, off).or_else(|| self.redrawn());
+        };
+        self.withdrawn = Some(false);
         if !self.screen.in_sync() {
-            self.reported = None;
+            self.forget();
             return None;
         }
-        let Some((set, overridden)) = rules else {
-            self.reported = None;
-            return None;
+        self.screen.content(&mut self.content);
+        let input = Input {
+            screen: &self.content,
+            title: self.screen.title(),
+            progress: self.screen.progress(),
         };
-        self.screen.tail(MAX_ROWS, &mut self.tail);
-        let Verdict::Matched(rule) = set.evaluate(self.screen.title(), &self.tail) else {
-            self.reported = None;
-            return None;
+        let Some(rule) = set.evaluate(input) else {
+            self.idle = None;
+            let signal = self.no_match(now, at, set, *overridden);
+            return signal.or(whole.then_some(PaneSignal::Redrawn));
         };
-        let report = rule.report();
-        // A timer or typed prompt can change the matched text on every redraw.
-        // Only a different rule or report confirms a new screen outcome.
-        if self.reported.as_ref().is_some_and(|previous| {
-            previous.report == report
-                && previous.rule.agent == set.agent()
-                && previous.rule.version == set.version()
-                && previous.rule.rule == rule.name()
-                && previous.rule.overridden == *overridden
-        }) {
+        self.silent = None;
+        let idle = self.idle.take();
+        let report = rule.report()?;
+        if self
+            .reported
+            .as_ref()
+            .is_some_and(|last| last.is(report, set, rule.name(), *overridden))
+        {
+            // A timer or typed prompt can change the matched text on every
+            // redraw. Only a different rule or report is a new outcome.
             return None;
         }
-        let matched = RuleRef {
-            agent: set.agent().to_owned(),
-            version: set.version(),
-            rule: rule.name().to_owned(),
-            evidence: rule.matched_text(self.screen.title(), &self.tail),
-            overridden: *overridden,
-        };
-        self.reported = Some(Outcome {
-            rule: matched.clone(),
-            report,
-        });
+        if report == ScreenReport::Idle {
+            // Another set's rule of the same name starts its own wait.
+            let since = idle
+                .filter(|(held, name, _)| Arc::ptr_eq(held, set) && **name == *rule.name())
+                .map_or(now, |(.., since)| since);
+            if now < since + IDLE_AFTER {
+                self.idle = Some((Arc::clone(set), rule.name().into(), since));
+                return None;
+            }
+        }
+        Some(self.tell(at, report, set, rule.name(), *overridden, false))
+    }
+
+    /// Takes back what the rules said, which may be an earlier reader's: also
+    /// with nothing reported here when they are `off`. An agent that never
+    /// had rules has nothing to take back.
+    fn withdraw(&mut self, at: HostTime, off: bool) -> Option<PaneSignal> {
+        if self.withdrawn == Some(true) || (!off && self.withdrawn.is_none()) {
+            return None;
+        }
+        self.withdrawn = Some(true);
+        // It does not end a gap: the next evaluation does.
+        self.dirty = self.lost;
         Some(PaneSignal::Evidence {
-            evidence: Evidence::Screen(self.stamp(at), report),
-            rule: Some(matched),
+            evidence: Evidence::Screen(self.stamp(at), ScreenReport::Withdrawn),
+            rule: None,
         })
+    }
+
+    /// The end of a gap, once the screen is whole.
+    fn redrawn(&mut self) -> Option<PaneSignal> {
+        let ends = self.lost && self.screen.in_sync();
+        self.lost &= !ends;
+        ends.then_some(PaneSignal::Redrawn)
+    }
+
+    /// Nothing matches. Output keeps a silence going: only a match ends it.
+    fn no_match(
+        &mut self,
+        now: Instant,
+        at: HostTime,
+        set: &RuleSet,
+        overridden: bool,
+    ) -> Option<PaneSignal> {
+        if !self.typed_by_hand {
+            self.reported = None;
+            return self.redrawn();
+        }
+        let since = *self.silent.get_or_insert(now);
+        if self.reported.as_ref().is_some_and(|last| last.silence) {
+            return None;
+        }
+        self.reported = None;
+        (now >= since + SILENCE_AFTER)
+            .then(|| self.tell(at, ScreenReport::Idle, set, NO_MATCH, overridden, true))
+    }
+
+    fn tell(
+        &mut self,
+        at: HostTime,
+        report: ScreenReport,
+        set: &RuleSet,
+        rule: &str,
+        overridden: bool,
+        silence: bool,
+    ) -> PaneSignal {
+        let rule = RuleRef {
+            agent: set.agent().to_owned(),
+            version: set.version().to_owned(),
+            rule: rule.to_owned(),
+            overridden,
+        };
+        self.lost = false;
+        self.reported = Some(Outcome {
+            rule: rule.clone(),
+            report,
+            silence,
+        });
+        PaneSignal::Evidence {
+            evidence: Evidence::Screen(self.stamp(at), report),
+            rule: Some(rule),
+        }
     }
 }
 

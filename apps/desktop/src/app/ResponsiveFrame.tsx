@@ -15,7 +15,12 @@ import {
   usePhoneComposer,
 } from "@/features/mobile/PhoneTerminal.tsx";
 import { Launcher } from "@/features/workspace/Launcher.tsx";
-import { AgentsList, useOpenRow, useOpenRun } from "@/features/agents/AgentsRegion.tsx";
+import {
+  AgentsList,
+  useAttentionCount,
+  useOpenRow,
+  useOpenRun,
+} from "@/features/agents/AgentsRegion.tsx";
 import { Frame, FrameContext, Mount, StatusLocation, slotHost, type FrameProps } from "./Frame.tsx";
 import { PhoneFrame, type PhoneTab } from "./PhoneFrame.tsx";
 import { phoneLayout, watchPhoneLayout } from "./phone-layout.ts";
@@ -153,10 +158,13 @@ function PhoneWorkspace({
     // Drawn now, while a late handoff's question still decides whether its pane takes the keyboard.
     flushSync(() => setTab(next));
   };
-  const needsInput = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () => {
+  const attention = useAttentionCount(shell);
+  // No count before the list has loaded.
+  const listed = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () => {
     const list = shell.agentSessions?.getSnapshot();
-    return list?.loaded && !list.error ? list.needsInput : undefined;
+    return list?.loaded === true && !list.error;
   });
+  const needsInput = listed ? attention : undefined;
   useLayoutEffect(() => {
     shell.windowLayout.setFrameMode("narrow", "phone");
     if (hostSlot.querySelector("dialog[open]")) shell.windowLayout.setNavSheet(true);

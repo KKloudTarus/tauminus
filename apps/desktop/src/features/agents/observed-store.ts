@@ -140,6 +140,10 @@ export class ObservedAgentsStore implements ObservedAgentSource {
     return this.#rows;
   }
 
+  seen(observationId: string, serial: string): Promise<void> {
+    return this.#client.seen(observationId, serial);
+  }
+
   /** What a session's pane shows from the observer: a run, a badge or nothing. */
   pane(sessionId: string): ObservedPane | undefined {
     if (this.#stopped) return undefined;

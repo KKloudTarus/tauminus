@@ -204,8 +204,16 @@ impl LocalShells {
                 true,
             ),
         };
-        self.sessions
-            .keep_ended(slot, meta, words, SessionEnd { code, lost });
+        self.sessions.keep_ended(
+            slot,
+            meta,
+            words,
+            SessionEnd {
+                code,
+                signal: None,
+                lost,
+            },
+        );
         if !matches!(state, KeptState::Here | KeptState::Unreachable) {
             kept.forget(id);
         }

@@ -127,7 +127,7 @@ test.describe("phone agent answers", () => {
       await expect(answers.getByRole("button", { name: "Stop" })).toBeInViewport({ ratio: 1 });
       await page.keyboard.press("Enter");
       await expect(ui.focusedScreen).toContainText("Answer received: Keep the draft");
-      await expect(agentTab).toHaveAccessibleName("Agents, 1 needs input");
+      await expect(agentTab).toHaveAccessibleName("Agents, 1 needs attention");
     });
   }
 });

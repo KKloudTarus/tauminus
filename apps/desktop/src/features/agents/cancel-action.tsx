@@ -5,13 +5,13 @@ import type { Workbench } from "@/app/workbench.ts";
 import { Power } from "@/design/icons.tsx";
 import type { MenuItem } from "@/design/Menu.tsx";
 import { agentKeyId } from "@/ipc/agents.ts";
-import { cancelRefusal, statusWord, type ListedAgent } from "./agents-list.ts";
+import { cancelRefusal, displayStatus, type ListedAgent } from "./agents-list.ts";
 
 export function cancelReason(shell: Workbench, row: ListedAgent | undefined): string | undefined {
   const refusal = row && cancelRefusal(row);
   if (!row || refusal === "unknown") return "Agent status is unknown";
   if (row.cancelling) return "Waiting for confirmation from the agent";
-  if (refusal === "idle") return `Nothing to cancel: ${statusWord(row)}`;
+  if (refusal === "idle") return `Nothing to cancel: ${displayStatus(row).word}`;
   if (row.cli === "custom" || row.cli === null) return "This agent has no known cancel key";
   const pane = shell.agentActivity.plainAgentPane(row.key)?.pane;
   if (

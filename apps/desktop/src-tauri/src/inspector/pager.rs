@@ -90,7 +90,7 @@ async fn exchange(
                     TerminalEvent::Output(bytes) if bytes.len() <= 8192 - data.len() => {
                         data.extend(bytes);
                     }
-                    TerminalEvent::Exited { code: Some(0) } => return Ok(data),
+                    TerminalEvent::Exited { code: Some(0), .. } => return Ok(data),
                     _ => break,
                 }
             }

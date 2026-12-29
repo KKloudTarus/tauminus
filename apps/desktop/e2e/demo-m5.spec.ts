@@ -76,20 +76,22 @@ test("M5 keeps the agent in its tab, answers its question and opens its complete
   await expect(waiting).toHaveCount(1);
   await expect(
     region.getByRole("button", { name: "Agents", exact: true }),
-  ).toHaveAccessibleDescription(/2 needs? input/u);
+  ).toHaveAccessibleDescription(/2 needs? attention/u);
   await expect(
     page
       .getByRole("contentinfo", { name: "Status bar" })
-      .getByRole("button", { name: /^2 needs? input$/u }),
+      .getByRole("button", { name: /^2 needs? attention$/u }),
   ).toBeVisible();
   await page.getByRole("button", { name: "Collapse sidebar", exact: true }).click();
-  await expect(page.getByRole("button", { name: /^Agents, 2 needs? input$/u })).toBeVisible();
+  await expect(page.getByRole("button", { name: /^Agents, 2 needs? attention$/u })).toBeVisible();
   await page
     .getByRole("banner")
     .getByRole("button", { name: "Search commands", exact: true })
     .click();
   await page.getByRole("combobox").fill("Needs input");
-  await expect(page.getByRole("option", { name: /Needs input 2 needs? input/iu })).toBeVisible();
+  await expect(
+    page.getByRole("option", { name: /Needs input 2 needs? attention/iu }),
+  ).toBeVisible();
   await page.keyboard.press("Escape");
   await page
     .getByRole("banner")
@@ -129,9 +131,9 @@ test("M5 keeps the agent in its tab, answers its question and opens its complete
   });
   await expect(
     region.getByRole("button", { name: "Agents", exact: true }),
-  ).toHaveAccessibleDescription(/1 needs? input/u);
-  const completed = region.getByRole("button", { name: /Codex.*Completed/u });
-  await expect(completed).toHaveAccessibleName(/Not opened yet/u);
+  ).toHaveAccessibleDescription(/1 needs? attention/u);
+  const completed = region.getByRole("button", { name: /Codex, /u });
+  await expect(completed).toHaveAccessibleName(/\. Done\. Not opened yet/u);
   await completed.click();
   await expect(ui.tabs).toHaveCount(1);
   await expect(ui.tabs).toHaveAttribute("data-tab-id", agentTab);

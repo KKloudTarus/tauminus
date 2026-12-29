@@ -28,8 +28,10 @@ const entries: Readonly<Record<string, readonly [string, string]>> = {
   ],
   "notify.input": ["Cần phản hồi", "Tác nhân đặt câu hỏi hoặc yêu cầu quyền."],
   "notify.completed": ["Hoàn thành", "Tác nhân hoàn thành nhiệm vụ."],
-  "notify.failed": ["Thất bại", "Tác nhân xác nhận nhiệm vụ thất bại."],
-  "notify.interrupted": ["Bị gián đoạn", "Tác nhân dừng đột ngột khi đang thực hiện nhiệm vụ."],
+  "notify.failed": [
+    "Thất bại",
+    "Tác nhân xác nhận nhiệm vụ thất bại, hoặc tác nhân dừng đột ngột.",
+  ],
   "notify.transfer": ["Truyền tệp", "Hoàn tất hoặc thất bại khi truyền tệp."],
   "notify.connection": ["Kết nối", "Máy chủ mất kết nối hoặc kết nối lại."],
   "notify.sound": ["Âm thanh", "Phát âm báo ngắn khi có thông báo."],

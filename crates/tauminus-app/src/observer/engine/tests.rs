@@ -158,7 +158,7 @@ impl Sim {
         let tracker = &mut self.tracker;
         let actions = self
             .hub
-            .batch(|b| tracker.exited(b, sid(session), generation, process));
+            .batch(|b| tracker.exited(b, sid(session), generation, process, self.now));
         self.act(actions);
     }
 
@@ -828,7 +828,7 @@ fn a_stale_exit_callback_or_watch_failure_changes_nothing() {
     let tracker = &mut sim.tracker;
     let late = sim
         .hub
-        .batch(|b| tracker.exited(b, sid(1), old, identity(CODEX)));
+        .batch(|b| tracker.exited(b, sid(1), old, identity(CODEX), sim.now));
     assert_eq!(late, []);
     let tracker = &mut sim.tracker;
     let failed = sim.hub.batch(|b| {
@@ -2489,4 +2489,307 @@ fn badged_panes_are_rechecked_in_one_batch() {
     };
     assert_ne!(late(1), Vec::<u64>::new());
     assert_eq!(late(1), late(2));
+}
+
+/// The pane's records, and a CLI's report as the feed puts it there and the
+/// driver takes the notice.
+struct Reports(Arc<PaneStatus>);
+
+impl Reports {
+    fn keep(sim: &mut Sim, session: u64) -> Self {
+        let status = Arc::new(PaneStatus::default());
+        sim.tracker.keep(sid(session), status.clone());
+        Self(status)
+    }
+
+    fn blocked(&self, sim: &mut Sim, session: u64) {
+        self.say(
+            sim,
+            session,
+            tauminus_domain::osc_status::StatusState::Blocked(None),
+        );
+    }
+
+    /// Codex reports `state`.
+    fn say(&self, sim: &mut Sim, session: u64, state: tauminus_domain::osc_status::StatusState) {
+        self.0.report(tauminus_domain::osc_status::StatusReport {
+            state,
+            question: None,
+            app: Some("codex".into()),
+            id: None,
+        });
+        let command = self.0.records().command();
+        for change in sim.tracker.reported(sid(session), command, sim.now) {
+            let tracker = &mut sim.tracker;
+            sim.hub
+                .batch(|batch| tracker.apply_report(batch, sid(session), change));
+        }
+    }
+}
+
+/// What is in front, changed by the test as time goes.
+fn front() -> (std::rc::Rc<std::cell::RefCell<ForegroundRead>>, World) {
+    let front = std::rc::Rc::new(std::cell::RefCell::new(ForegroundRead::NoForeground));
+    let read = std::rc::Rc::clone(&front);
+    (front, Box::new(move |_, _| read.borrow().clone()))
+}
+
+fn activity(sim: &Sim) -> Option<Activity> {
+    let rows = sim.hub.snapshot().rows;
+    rows.first().map(|row| row.status.activity)
+}
+
+#[test]
+fn an_idle_read_sampled_before_a_new_cli_keeps_its_report() {
+    let (front, world) = front();
+    let mut sim = Sim::new(world);
+    sim.delay = Box::new(|_| 500);
+    *front.borrow_mut() = agent("codex", CODEX);
+    sim.attach(local(1), true);
+    let reports = Reports::keep(&mut sim, 1);
+    sim.run(3000);
+    assert_eq!(activity(&sim), Some(Activity::Unknown));
+    // The check read of an Enter samples the shell, and is still out when the
+    // next CLI asks.
+    *front.borrow_mut() = ForegroundRead::NoForeground;
+    sim.evidence(1, Evidence::Submit);
+    sim.run(3200);
+    *front.borrow_mut() = agent("codex", CODEX + 1);
+    reports.blocked(&mut sim, 1);
+    sim.run(9000);
+    assert_eq!(activity(&sim), Some(Activity::NeedsInput));
+}
+
+#[test]
+fn an_idle_read_after_another_program_keeps_a_later_report() {
+    let (front, world) = front();
+    let mut sim = Sim::new(world);
+    sim.delay = Box::new(|_| 500);
+    *front.borrow_mut() = ForegroundRead::OtherProcess;
+    sim.attach(local(1), false);
+    let reports = Reports::keep(&mut sim, 1);
+    sim.run(700);
+    *front.borrow_mut() = ForegroundRead::NoForeground;
+    sim.run(1400);
+    *front.borrow_mut() = agent("codex", CODEX);
+    reports.blocked(&mut sim, 1);
+    sim.run(9000);
+    assert_eq!(activity(&sim), Some(Activity::NeedsInput));
+}
+
+/// Another process of the CLI took the run's place, and the read that names it
+/// is still out when it asks. No window is open then.
+#[test]
+fn a_replacement_keeps_what_the_new_program_reported_during_the_read() {
+    let (front, world) = front();
+    let mut sim = Sim::new(world);
+    sim.delay = Box::new(|_| 500);
+    *front.borrow_mut() = agent("codex", CODEX);
+    sim.attach(local(1), true);
+    let reports = Reports::keep(&mut sim, 1);
+    sim.run(3000);
+    assert_eq!(sim.watches[&sid(1)].1, identity(CODEX));
+    *front.borrow_mut() = agent("codex", CODEX + 1);
+    sim.evidence(1, Evidence::Submit);
+    sim.run(3200);
+    reports.blocked(&mut sim, 1);
+    sim.run(9000);
+    assert_eq!(sim.watches[&sid(1)].1, identity(CODEX + 1));
+    assert_eq!(activity(&sim), Some(Activity::NeedsInput));
+}
+
+#[test]
+fn a_replacement_drops_what_was_reported_before_the_read() {
+    let (front, world) = front();
+    let mut sim = Sim::new(world);
+    sim.delay = Box::new(|_| 500);
+    *front.borrow_mut() = agent("codex", CODEX);
+    sim.attach(local(1), true);
+    let reports = Reports::keep(&mut sim, 1);
+    sim.run(3000);
+    reports.blocked(&mut sim, 1);
+    assert_eq!(activity(&sim), Some(Activity::NeedsInput));
+    *front.borrow_mut() = agent("codex", CODEX + 1);
+    sim.evidence(1, Evidence::Submit);
+    sim.run(4000);
+    assert_eq!(sim.agent(1), None, "the old run is gone");
+    assert_eq!(reports.0.records().effective(), None);
+    sim.evidence(1, Evidence::CommandStart);
+    sim.evidence(1, Evidence::ModeEdge { fresh: true });
+    sim.run(9000);
+    assert_eq!(sim.watches[&sid(1)].1, identity(CODEX + 1));
+    assert_eq!(activity(&sim), Some(Activity::Unknown));
+}
+
+/// A report a command printed, with no process found for it, is not the state
+/// of a CLI started later.
+#[test]
+fn a_report_with_nothing_in_front_is_not_a_later_clis() {
+    let (front, world) = front();
+    let mut sim = Sim::new(world);
+    sim.attach(local(1), false);
+    let reports = Reports::keep(&mut sim, 1);
+    sim.run(3000);
+    reports.blocked(&mut sim, 1);
+    sim.run(9000);
+    *front.borrow_mut() = agent("codex", CODEX);
+    sim.evidence(1, Evidence::Submit);
+    sim.evidence(1, Evidence::ModeEdge { fresh: true });
+    sim.run(15_000);
+    assert_eq!(activity(&sim), Some(Activity::Unknown));
+}
+
+/// A CLI that is slow to show as itself still gets the report that opened its
+/// window, however late a read confirms it.
+#[test]
+fn a_cli_confirmed_late_still_gets_its_report() {
+    let (front, world) = front();
+    let mut sim = Sim::new(world);
+    sim.attach(local(1), false);
+    let reports = Reports::keep(&mut sim, 1);
+    sim.run(3000);
+    *front.borrow_mut() = ForegroundRead::OtherProcess;
+    reports.blocked(&mut sim, 1);
+    sim.run(20_000);
+    assert_eq!(activity(&sim), None);
+    *front.borrow_mut() = agent("codex", CODEX);
+    sim.evidence(1, Evidence::Submit);
+    sim.run(30_000);
+    assert_eq!(activity(&sim), Some(Activity::NeedsInput));
+}
+
+#[test]
+fn a_late_notice_cannot_drain_a_new_commands_reports() {
+    let mut sim = Sim::new(starts("codex", CODEX, 0));
+    sim.attach(local(1), true);
+    let reports = Reports::keep(&mut sim, 1);
+    reports.0.records().end_command();
+    sim.run(3000);
+    assert_eq!(activity(&sim), Some(Activity::Unknown));
+    reports.0.output(b"\x1b]7501;state=blocked:app=codex\x07");
+    assert_eq!(sim.tracker.reported(sid(1), 0, sim.now), []);
+    assert_eq!(sim.tracker.reported(sid(1), 1, sim.now).len(), 1);
+}
+
+#[test]
+fn a_confirmation_in_flight_cannot_bind_the_next_programs_records() {
+    let (front, world) = front();
+    let mut sim = Sim::new(world);
+    sim.delay = Box::new(|_| 300);
+    *front.borrow_mut() = agent("codex", CODEX);
+    sim.attach(local(1), true);
+    let reports = Reports::keep(&mut sim, 1);
+    sim.run(900);
+    assert!(sim.tracker.reading(sid(1)));
+    reports.0.records().end_command();
+    *front.borrow_mut() = agent("claude-code", CLAUDE);
+    reports
+        .0
+        .output(b"\x1b]7501;state=blocked:app=claude-code\x07");
+    assert_eq!(sim.tracker.reported(sid(1), 1, sim.now), []);
+    sim.run(6000);
+    assert_eq!(sim.agent(1).as_deref(), Some("claude-code"));
+    assert_eq!(activity(&sim), Some(Activity::NeedsInput));
+}
+
+/// Another product takes the run's place and asks while the read that will
+/// name it is still due. The listed run does not show the question.
+#[test]
+fn another_products_report_waits_for_the_read_that_names_it() {
+    let (front, world) = front();
+    let mut sim = Sim::new(world);
+    sim.delay = Box::new(|_| 500);
+    *front.borrow_mut() = agent("claude-code", CLAUDE);
+    sim.attach(local(1), true);
+    let reports = Reports::keep(&mut sim, 1);
+    reports.0.records().expect("claude-code");
+    sim.run(3000);
+    assert_eq!(sim.watches[&sid(1)].1, identity(CLAUDE));
+    *front.borrow_mut() = agent("codex", CODEX);
+    sim.evidence(1, Evidence::Submit);
+    reports.blocked(&mut sim, 1);
+    assert_eq!(activity(&sim), Some(Activity::Unknown));
+    sim.run(9000);
+    assert_eq!(sim.watches[&sid(1)].1, identity(CODEX));
+    assert_eq!(activity(&sim), Some(Activity::NeedsInput));
+}
+
+/// A change of a restore leaves on the run what it showed; a later one keeps
+/// that and moves on.
+#[test]
+fn a_restored_report_marks_what_the_run_showed() {
+    use tauminus_domain::osc_status::{StatusChange, StatusReport, StatusState};
+    let (front, world) = front();
+    let mut sim = Sim::new(world);
+    *front.borrow_mut() = agent("codex", CODEX);
+    sim.attach(local(1), true);
+    Reports::keep(&mut sim, 1);
+    sim.run(3000);
+    let say = |sim: &mut Sim, state, restored| {
+        let change = StatusChange::Report {
+            report: StatusReport {
+                state,
+                question: None,
+                app: Some("codex".into()),
+                id: None,
+            },
+            at: tauminus_domain::agent_status::HostTime(1),
+            restored,
+        };
+        let tracker = &mut sim.tracker;
+        sim.hub
+            .batch(|batch| tracker.apply_report(batch, sid(1), change));
+        let row = sim.hub.snapshot().rows.remove(0);
+        (row.restored, row.request, row.status.result_serial)
+    };
+    assert_eq!(
+        say(&mut sim, StatusState::Blocked(None), true),
+        (Some((1, 0)), 1, 0)
+    );
+    assert_eq!(
+        say(&mut sim, StatusState::Done, false),
+        (Some((1, 0)), 1, 1)
+    );
+}
+
+/// In a shell without command marks Codex takes Claude Code's place and
+/// reports a turn and its end, before Claude Code's exit is known or after:
+/// both give the turn's result (#1181 rules 5, 6 and 8).
+#[test]
+fn a_successors_turn_keeps_its_result_whenever_the_exit_is_known() {
+    use tauminus_domain::agent_status::TurnResult;
+    use tauminus_domain::osc_status::StatusState;
+    for (state, result) in [
+        (StatusState::Working, TurnResult::Unconfirmed),
+        (StatusState::Done, TurnResult::Completed),
+        (StatusState::Error, TurnResult::Failed),
+    ] {
+        for early in [false, true] {
+            let (front, world) = front();
+            let mut sim = Sim::new(world);
+            *front.borrow_mut() = agent("claude-code", CLAUDE);
+            sim.attach(local(1), true);
+            let reports = Reports::keep(&mut sim, 1);
+            reports.0.records().expect("claude-code");
+            sim.run(3000);
+            assert_eq!(sim.watches[&sid(1)].1, identity(CLAUDE));
+            *front.borrow_mut() = agent("codex", CODEX);
+            if !early {
+                sim.exit(1, CLAUDE);
+            }
+            sim.evidence(1, Evidence::Submit);
+            reports.say(&mut sim, 1, state);
+            reports.say(&mut sim, 1, StatusState::Idle);
+            if early {
+                sim.exit(1, CLAUDE);
+            }
+            sim.run(20_000);
+            let row = sim.hub.snapshot().rows.into_iter().next();
+            assert_eq!(
+                row.map(|row| (row.status.cli.as_str().to_owned(), row.status.result)),
+                Some(("codex".to_owned(), Some(result))),
+                "{state:?}, early: {early}"
+            );
+        }
+    }
 }

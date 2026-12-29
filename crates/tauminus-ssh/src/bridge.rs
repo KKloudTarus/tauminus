@@ -367,7 +367,7 @@ async fn run(
         let _ = events.send(TerminalEvent::Output(rest)).await;
     }
     let last = if remote_exit {
-        TerminalEvent::Exited { code }
+        TerminalEvent::Exited { code, signal: None }
     } else if ended {
         // A local close or a close with no report: the program may still run.
         TerminalEvent::Closed
