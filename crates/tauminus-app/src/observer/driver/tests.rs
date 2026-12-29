@@ -2202,6 +2202,32 @@ async fn only_the_first_question_on_a_kept_gemini_screen_is_restored() {
     assert_eq!((new.request, new.restored), (2, Some((1, 0))));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_submitted_line_makes_the_same_question_new_before_the_first_screen_read() {
+    use tauminus_domain::agent_status::InputKind;
+
+    for lines in [0, 1] {
+        let readers = Arc::new(Readers::default());
+        let world = World::reading(Arc::clone(&readers) as Arc<dyn ScreenModel>);
+        let pane = world.attach(1);
+        world.probe.set(root(1), agent("gemini-cli", 30));
+        let question = "Allow this command?";
+        pane.status().await_restore(true);
+        holder_paints(&pane, format!("{MODES}{question}").as_bytes());
+        pane.status().set_restored_text(1);
+        wait(3000).await;
+        pane.accepted_input(lines, false);
+        pane.status().live_output();
+        pane.output(question.as_bytes());
+        pump(&pane);
+        let asks = ScreenReport::NeedsInput(Some(InputKind::Permission));
+        readers.says(0, 1, asks).await;
+        let row = world.row(1).unwrap();
+        assert_eq!(row.request, 1);
+        assert_eq!(row.restored, (lines == 0).then_some((1, 0)));
+    }
+}
+
 /// The app starts again while an agent runs in a shell its holder kept.
 #[tokio::test(start_paused = true)]
 async fn a_run_restored_from_a_picture_is_read() {

@@ -1004,6 +1004,7 @@ impl PaneFeed {
     pub fn submitted_lines(&self, lines: usize) {
         let mut state = self.lock();
         let state = &mut *state;
+        self.status.take_screen_restore();
         state.front.submitted();
         state.typed = true;
         // With no process to read, a line is no evidence.
