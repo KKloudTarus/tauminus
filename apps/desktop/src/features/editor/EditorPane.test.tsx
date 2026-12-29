@@ -76,6 +76,50 @@ it("keeps the last file tab when an earlier connection lookup finishes late", as
   expect((await viewOf("src/app.ts")).state.doc.toString()).toBe(SOURCE);
 });
 
+it("keeps a close waiting behind a save when a file open is cancelled", async () => {
+  const f = await fixture();
+  await render(<Mounted f={f} />);
+  const saveFile = f.files.save.bind(f.files);
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  vi.mocked(f.client.write).mockImplementationOnce(async (project, _scope, path, text, options) => {
+    await held;
+    return saveFile(project, path, text, options.expected);
+  });
+  f.store.open(f.request("notes.txt"));
+  await toEnd("notes.txt");
+  await userEvent.keyboard(")");
+  const saving = f.store.save("p");
+  const closing = f.store.close("p");
+  f.store.cancelTabOpen("p");
+  release();
+  expect(await saving).toBe(true);
+  expect(await closing).toBe(true);
+  expect(f.store.getSnapshot().docs.has("p")).toBe(false);
+});
+
+it("cancels an open queued behind a save", async () => {
+  const f = await fixture();
+  await render(<Mounted f={f} />);
+  const saveFile = f.files.save.bind(f.files);
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  vi.mocked(f.client.write).mockImplementationOnce(async (project, _scope, path, text, options) => {
+    await held;
+    return saveFile(project, path, text, options.expected);
+  });
+  f.store.open(f.request("notes.txt"));
+  await toEnd("notes.txt");
+  await userEvent.keyboard(")");
+  const saving = f.store.save("p");
+  f.store.open(f.request("src/main.py"));
+  expect(f.store.getSnapshot().docs.get("p")?.path).toBe("notes.txt");
+  f.store.cancelTabOpen("p");
+  release();
+  expect(await saving).toBe(true);
+  expect(f.store.getSnapshot().docs.get("p")?.path).toBe("notes.txt");
+});
+
 it("updates the cursor position without recomputing document actions on each input", async () => {
   const f = await fixture();
   await render(<Mounted f={f} />);

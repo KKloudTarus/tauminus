@@ -433,7 +433,7 @@ export class EditorStore {
   /** The write in flight for a project, until it settles. */
   readonly #writing = new Map<string, Promise<boolean>>();
   /** Only the most recent navigation may resume after a project write. */
-  readonly #waiting = new Map<string, { kind: "write" | "connection" }>();
+  readonly #waiting = new Map<string, { kind: "write" | "connection" | "open" }>();
   /** What a save compares the file with: the last confirmed save, or the open. */
   readonly #baselines = new Map<string, InspectorExpected>();
   /** A pending automatic save, 900 ms after the last change. */
@@ -638,7 +638,10 @@ export class EditorStore {
   }
 
   /** Claim a pending navigation unless a later open or close replaced it. */
-  #deferNavigation(projectId: string, kind: "write" | "connection" = "write"): () => boolean {
+  #deferNavigation(
+    projectId: string,
+    kind: "write" | "connection" | "open" = "write",
+  ): () => boolean {
     const intent = { kind };
     this.#waiting.set(projectId, intent);
     return () => {
@@ -673,9 +676,13 @@ export class EditorStore {
     if (latest() && request) this.open(request);
   }
 
-  /** Leaving the tab's work area invalidates an outstanding connection lookup. */
+  /**
+   * Leaving the tab's work area invalidates a connection lookup and a queued
+   * file open. A close waiting for the write stays.
+   */
   cancelTabOpen(projectId: string): void {
-    if (this.#waiting.get(projectId)?.kind === "connection") this.#waiting.delete(projectId);
+    const kind = this.#waiting.get(projectId)?.kind;
+    if (kind === "connection" || kind === "open") this.#waiting.delete(projectId);
   }
 
   /**
@@ -695,7 +702,7 @@ export class EditorStore {
     // waits for it, then the unsaved question applies to what the host holds.
     const writing = this.#writing.get(request.projectId);
     if (writing) {
-      const latest = this.#deferNavigation(request.projectId);
+      const latest = this.#deferNavigation(request.projectId, "open");
       void writing.then(() => {
         if (latest()) this.open(request);
       });

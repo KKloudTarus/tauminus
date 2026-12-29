@@ -244,7 +244,7 @@ async function paneless({
   await render(strict ? <StrictMode>{content}</StrictMode> : content);
   backend.lists = 0;
   window.tauminusSentToHost = [];
-  return { app, backend, key, lifecycle, editor, inspector };
+  return { app, backend, key, lifecycle, editor, inspector, files: note?.files };
 }
 
 const region = () => page.getByRole("region", { name: "Agents" });
@@ -669,8 +669,8 @@ describe("Home's open file, with shop shown, when a Home agent is picked", () =>
   });
 });
 
-async function notesOverReleaseReview(inspectNotes = false) {
-  const made = await paneless({ notes: true, inspectNotes });
+async function notesOverReleaseReview(inspectNotes = false, strict = false) {
+  const made = await paneless({ notes: true, inspectNotes, strict });
   const work = await openedWork(made.app);
   made.app.workspace.renameTab(work.tabId, "Release review");
   made.app.tabs.showTab(work.tabId);
@@ -691,6 +691,49 @@ async function chooseReleaseReviewTab(app: Workbench) {
   await waitFor(() => expect(app.getState().paletteOpen).toBe(false));
   await settle();
   await settle();
+}
+
+/** Holds the next save until the returned release runs. */
+function holdFileSave(files: FakeProjectFilesClient) {
+  const saveFile = files.save.bind(files);
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  const save = vi.spyOn(files, "save").mockImplementation(async (project, path, text, expected) => {
+    await held;
+    return saveFile(project, path, text, expected);
+  });
+  onTestFinished(() => save.mockRestore());
+  return { release, save };
+}
+
+/** Edits notes.txt, holds its save, then selects plans.txt and lets the lookup resolve. */
+async function plansSelectedBehindSave(strict = false) {
+  const made = await notesOverReleaseReview(true, strict);
+  made.app.tabs.fileTab("home", "plans.txt", "keep");
+  made.view.dispatch({ selection: { anchor: made.view.state.doc.length } });
+  made.view.focus();
+  await userEvent.keyboard("x");
+  const saving = holdFileSave(made.files!);
+  await userEvent.keyboard("{Control>}s{/Control}");
+  await waitFor(() => expect(saving.save).toHaveBeenCalled());
+  await userEvent.keyboard("y");
+  const text = made.view.state.doc.toString();
+  expect(text).toBe(`${made.text}xy`);
+  let releaseLookup!: () => void;
+  const lookup = new Promise<string>((resolve) => {
+    releaseLookup = () => resolve("test");
+  });
+  const context = vi.spyOn(made.inspector!.client, "context").mockReturnValue(lookup);
+  onTestFinished(() => context.mockRestore());
+  const opened = vi.spyOn(made.editor!, "open");
+  onTestFinished(() => opened.mockRestore());
+  await page.getByRole("tab", { name: "plans.txt, file", exact: true }).click();
+  await waitFor(() => expect(context).toHaveBeenCalled());
+  releaseLookup();
+  await waitFor(() =>
+    expect(opened).toHaveBeenCalledWith(expect.objectContaining({ path: "plans.txt" })),
+  );
+  return { ...made, saving, text };
 }
 
 describe("a terminal tab chosen by name in the palette, with Home's notes.txt in front", () => {
@@ -783,6 +826,75 @@ describe("a terminal tab chosen by name in the palette, with Home's notes.txt in
     await expect
       .element(page.getByRole("dialog", { name: /Save changes/u }))
       .not.toBeInTheDocument();
+    await userEvent.keyboard("j");
+    await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
+  });
+
+  it.each(["tab", "agent", "click"] as const)(
+    "cancels the queued file open for the %s terminal choice while a save is pending",
+    async (choice) => {
+      const made = await plansSelectedBehindSave();
+      if (choice === "click") {
+        await page.getByRole("tab", { name: /^Release review/u }).click();
+      } else {
+        made.app.setPaletteOpen(true);
+        await page.getByRole("combobox").fill("Release review");
+        const name =
+          choice === "tab"
+            ? /^Release review.*\/home\/me on This computer$/u
+            : /^Release review(?!.* on This computer).*This computer$/u;
+        await page.getByRole("option", { name }).click();
+      }
+      await waitFor(() => expect(made.app.getState().paletteOpen).toBe(false));
+      await settle();
+      await settle();
+      made.saving.release();
+      await waitFor(() => expect(made.editor!.getSnapshot().docs.get("home")?.saving).toBe(false));
+      await settle();
+      expect(made.editor!.getSnapshot().asking).toBeUndefined();
+      await expect
+        .element(page.getByRole("dialog", { name: "Unsaved changes in notes.txt" }))
+        .not.toBeInTheDocument();
+      expect(made.editor!.getSnapshot().docs.get("home")).toMatchObject({
+        path: "notes.txt",
+        dirty: true,
+      });
+      expect(made.view.state.doc.toString()).toBe(made.text);
+      window.tauminusSentToHost = [];
+      await userEvent.keyboard("j");
+      await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
+    },
+  );
+
+  it.each([false, true])(
+    "asks before replacing notes.txt when the person stays on plans.txt (StrictMode: %s)",
+    async (strict) => {
+      const made = await plansSelectedBehindSave(strict);
+      made.saving.release();
+      await waitFor(() => expect(made.editor!.getSnapshot().asking?.next).toBe("plans.txt"));
+      const dialog = page.getByRole("dialog", { name: "Unsaved changes in notes.txt" });
+      await expect.element(dialog).toBeVisible();
+      await expect.element(dialog.getByRole("heading", { name: "Save changes?" })).toBeVisible();
+      expect(made.editor!.getSnapshot().docs.get("home")).toMatchObject({
+        path: "notes.txt",
+        dirty: true,
+      });
+      expect(made.view.state.doc.toString()).toBe(made.text);
+    },
+  );
+
+  it("drops the queued file open when another project is visited before the terminal", async () => {
+    const made = await plansSelectedBehindSave();
+    await page.getByRole("treeitem", { name: /^shop/u }).click();
+    await expect.element(notesText()).not.toBeInTheDocument();
+    made.saving.release();
+    await waitFor(() => expect(made.editor!.getSnapshot().docs.get("home")?.saving).toBe(false));
+    await settle();
+    made.app.setPaletteOpen(true);
+    await chooseReleaseReviewTab(made.app);
+    expect(made.editor!.getSnapshot().asking).toBeUndefined();
+    expect(made.view.state.doc.toString()).toBe(made.text);
+    window.tauminusSentToHost = [];
     await userEvent.keyboard("j");
     await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
   });
