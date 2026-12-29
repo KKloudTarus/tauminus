@@ -41,17 +41,18 @@ fn permitted<R: Runtime>(app: &AppHandle<R>, setting: &'static str, host: Option
         .is_ok_and(|book| tauminus_app::notify::permitted(book, setting, host))
 }
 
-/// Shows a notice about `host`, if the settings allow it once those before it
-/// were shown. Returns whether the system took it.
+/// Shows a notice about `host`, if the settings allow it and it is still
+/// `current` once those before it were shown. Returns whether the system took it.
 async fn event<R: Runtime>(
     app: AppHandle<R>,
     setting: &'static str,
     host: Option<HostId>,
     title: String,
+    current: impl FnOnce() -> bool + Send + 'static,
 ) -> bool {
     let shown = tauri::async_runtime::spawn_blocking(move || {
         app.state::<super::Notices>().show(|| {
-            if !permitted(&app, setting, host.as_ref()) {
+            if !permitted(&app, setting, host.as_ref()) || !current() {
                 return None;
             }
             let settings = app.state::<crate::settings::Settings>();
@@ -94,7 +95,7 @@ pub(crate) fn transfers<R: Runtime>(app: AppHandle<R>) {
         .state::<Arc<Files>>()
         .notice_events(move |host| permitted(&device, "notify.transfer", host));
     tauri::async_runtime::spawn(group_transfers(events, move |host, title| {
-        event(app.clone(), "notify.transfer", host, title)
+        event(app.clone(), "notify.transfer", host, title, || true)
     }));
 }
 
@@ -130,6 +131,25 @@ struct LinkState {
 impl LinkState {
     fn untold(&self) -> Option<bool> {
         self.allowed.filter(|up| self.told != Some(*up))
+    }
+}
+
+/// A change the reader is about to show, which may wait for other notices.
+struct LinkNotice {
+    up: bool,
+    state: Arc<Mutex<LinkState>>,
+}
+
+impl LinkNotice {
+    /// Whether the user should still be told of it, counting it as told if so.
+    /// Called right before it is shown.
+    fn claim(self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let current = state.untold() == Some(self.up);
+        if current {
+            state.told = Some(self.up);
+        }
+        current
     }
 }
 
@@ -193,10 +213,11 @@ impl LinkReader {
 
     /// Shows the changes. After a notice the next one waits for [`INTERVAL`]
     /// and then says how the link is by that time, or nothing if the user was
-    /// told that last. `show` returns whether the notice was shown: one the
-    /// settings or the system refused holds back no other. A link ends only with
-    /// its saved host, and what was still waiting then concerns nobody.
-    async fn report<F: Future<Output = bool>>(mut self, show: impl Fn(bool) -> F) {
+    /// told that last. `show` claims the notice, then returns whether it was
+    /// shown: one that is out of date by then, or that the settings or the system
+    /// refused, holds back no other. A link ends only with its saved host, and
+    /// what was still waiting then concerns nobody.
+    async fn report<F: Future<Output = bool>>(mut self, show: impl Fn(LinkNotice) -> F) {
         let mut next = Instant::now();
         loop {
             let waits = self.lock().untold().is_some();
@@ -210,16 +231,18 @@ impl LinkReader {
                 }
                 () = tokio::time::sleep_until(next), if waits => {
                     let (untold, change) = {
-                        let mut state = self.lock();
-                        let untold = state.untold();
-                        state.told = untold.or(state.told);
-                        (untold, state.changes)
+                        let state = self.lock();
+                        (state.untold(), state.changes)
                     };
                     let Some(up) = untold else { continue };
-                    if show(up).await {
+                    let state = Arc::clone(&self.state);
+                    if show(LinkNotice { up, state }).await {
                         next = Instant::now() + INTERVAL;
-                    } else {
-                        let mut state = self.lock();
+                        continue;
+                    }
+                    let mut state = self.lock();
+                    // Else it was out of date, and what the user knows is unchanged.
+                    if state.told == Some(up) || state.untold() == Some(up) {
                         if state.changes == change {
                             state.allowed = None;
                         }
@@ -229,6 +252,25 @@ impl LinkReader {
             }
         }
     }
+}
+
+fn link_event<R: Runtime>(
+    app: AppHandle<R>,
+    host: HostId,
+    notice: LinkNotice,
+) -> impl Future<Output = bool> {
+    let title = if notice.up {
+        "Host reconnected"
+    } else {
+        "Host disconnected"
+    };
+    event(
+        app,
+        "notify.connection",
+        Some(host),
+        title.to_owned(),
+        move || notice.claim(),
+    )
 }
 
 /// One passive observer for each generation of a saved host link, shared across webview subscriptions.
@@ -260,19 +302,9 @@ impl Links {
             link_changes(move || permitted(&settings, "notify.connection", Some(&about)));
         saved.observe(host, Box::new(move |status| changes.publish(status)));
         let (device, key) = (app.clone(), host.clone());
-        let task = tauri::async_runtime::spawn(reader.report(move |up| {
-            let title = if up {
-                "Host reconnected"
-            } else {
-                "Host disconnected"
-            };
-            event(
-                device.clone(),
-                "notify.connection",
-                Some(key.clone()),
-                title.to_owned(),
-            )
-        }));
+        let task = tauri::async_runtime::spawn(
+            reader.report(move |notice| link_event(device.clone(), key.clone(), notice)),
+        );
         current.insert(host.clone(), (generation, task));
     }
 }
@@ -391,7 +423,10 @@ mod tests {
         let permitted = move || !silent.load(Relaxed);
         let (link, reader) = link_changes(permitted.clone());
         link.publish(&LinkStatus::Connected);
-        tokio::spawn(reader.report(move |up| ready(permitted() && shown.send(up).is_ok())));
+        tokio::spawn(reader.report(move |notice| {
+            let up = notice.up;
+            ready(permitted() && notice.claim() && shown.send(up).is_ok())
+        }));
         (link, reports, quiet)
     }
 
@@ -482,7 +517,10 @@ mod tests {
         quiet.store(false, Relaxed);
         ends.send(None, TransferNotice::Completed);
         let (shown, reports) = channel();
-        tokio::spawn(reader.report(move |up| ready(shown.send(up).is_ok())));
+        tokio::spawn(reader.report(move |notice| {
+            let up = notice.up;
+            ready(notice.claim() && shown.send(up).is_ok())
+        }));
         let (shown, notices) = channel();
         tokio::spawn(group_transfers(events, move |_, title| {
             ready(shown.send(title).is_ok())
@@ -501,7 +539,7 @@ mod tests {
         link.publish(&lost());
         let link = Mutex::new(Some(link));
         let (shown, reports) = channel();
-        tokio::spawn(reader.report(move |up| {
+        tokio::spawn(reader.report(move |notice| {
             // The first drop is refused, and the host is back and drops again by then.
             if let Some(link) = link.lock().unwrap().take() {
                 link.publish(&LinkStatus::Connected);
@@ -509,7 +547,8 @@ mod tests {
                 std::mem::forget(link);
                 return ready(false);
             }
-            ready(shown.send(up).is_ok())
+            let up = notice.up;
+            ready(notice.claim() && shown.send(up).is_ok())
         }));
         assert_eq!(after(INTERVAL * 2, &reports).await, [false]);
     }
@@ -626,6 +665,7 @@ mod tests {
                 "notify.connection",
                 host,
                 "Host disconnected".to_owned(),
+                || true,
             )));
             assert_eq!(
                 notices.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -652,9 +692,10 @@ mod tests {
         tauri::async_runtime::block_on(async move {
             let (link, reader) = link_changes(|| true);
             link.publish(&LinkStatus::Connected);
-            tokio::spawn(reader.report(move |up| {
-                let title = if up { "up" } else { "down" };
-                event(handle.clone(), "notify.connection", None, title.to_owned())
+            tokio::spawn(reader.report(move |notice| {
+                let title = if notice.up { "up" } else { "down" }.to_owned();
+                let claim = move || notice.claim();
+                event(handle.clone(), "notify.connection", None, title, claim)
             }));
             for (status, title, shown) in [
                 (lost(), "down", false),
@@ -690,6 +731,7 @@ mod tests {
                 setting,
                 Some(host(id)),
                 title.to_owned(),
+                || true,
             ))
         };
         let first = show("a", "notify.connection", "first");
@@ -720,5 +762,64 @@ mod tests {
             assert!(!tauri::async_runtime::block_on(notice).unwrap());
         }
         assert_eq!(notices.try_iter().count(), 0);
+    }
+
+    #[test]
+    fn a_drop_that_is_over_while_another_notice_is_shown_raises_none() {
+        for (name, back) in [
+            ("activity-notice-over", true),
+            ("activity-notice-lasting", false),
+        ] {
+            let (app, _dir) = crate::ipc_tests::app(name);
+            super::super::agents::tests::enable_os_notices(&app);
+            let (shown, notices) = channel();
+            let (release, held) = channel::<()>();
+            let held = Mutex::new(held);
+            app.state::<super::super::Notices>()
+                .set_show(Box::new(move |title, _, _sound| {
+                    shown.send(title).map_err(|error| error.to_string())?;
+                    // Holds the first one. With nobody to hold it, the next ends at once.
+                    let _ = held.lock().unwrap().recv();
+                    Ok(())
+                }));
+            let first = tauri::async_runtime::spawn(event(
+                app.handle().clone(),
+                "notify.connection",
+                None,
+                "first".to_owned(),
+                || true,
+            ));
+            let next = |wait| notices.recv_timeout(wait);
+            assert_eq!(next(Duration::from_secs(5)).unwrap(), "first");
+            let quiet = Arc::<AtomicBool>::default();
+            let silent = Arc::clone(&quiet);
+            let (link, reader) = link_changes(move || !silent.load(Relaxed));
+            link.publish(&LinkStatus::Connected);
+            let handle = app.handle().clone();
+            let host = HostId::parse("b").unwrap();
+            tauri::async_runtime::spawn(
+                reader.report(move |notice| link_event(handle.clone(), host.clone(), notice)),
+            );
+            link.publish(&lost());
+            // It waits for the first one by now.
+            tauri::async_runtime::block_on(async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            });
+            if back {
+                quiet.store(true, Relaxed);
+                link.publish(&LinkStatus::Connected);
+                quiet.store(false, Relaxed);
+            }
+            drop(release);
+            assert!(tauri::async_runtime::block_on(first).unwrap());
+            let soon = Duration::from_secs(1);
+            if back {
+                assert!(next(soon).is_err());
+                // It started no wait, so the next drop is told at once.
+                link.publish(&lost());
+            }
+            assert_eq!(next(soon).unwrap(), "Host disconnected");
+            assert!(next(soon / 2).is_err());
+        }
     }
 }

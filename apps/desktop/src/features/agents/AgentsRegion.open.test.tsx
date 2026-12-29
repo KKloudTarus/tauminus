@@ -231,6 +231,34 @@ async function clickRowOwnPane(app: Workbench, tabId: string, session: string): 
   expect(fakeAgents.starts.length).toBe(starts);
 }
 
+/** Opens `notes.txt` over the tab in front, as a file picked in the tree does. */
+async function openNotes(app: Workbench, editor: EditorStore) {
+  const files = new FakeProjectFilesClient();
+  await files.create("home", "notes.txt", "file");
+  await files.write("home", "notes.txt", "work");
+  editor.open({
+    projectId: "home",
+    projectName: "Home",
+    host: "This computer",
+    hostId: null,
+    scope: { host: null, root: "/home/me", context: "test" },
+    files: {
+      read: (project, path) => files.read(project, path),
+      readRange: (project, path, offset, length) => files.readRange(project, path, offset, length),
+      write: (project, _scope, path, body, { expected }) =>
+        files.save(project, path, body, expected),
+    },
+    path: "notes.txt",
+  });
+  app.tabs.setFileBehind("home", false);
+  const text = page.getByRole("textbox", { name: /notes\.txt/ });
+  await expect.element(text).toHaveFocus();
+  return text;
+}
+
+const selectedTab = () =>
+  document.querySelector<HTMLElement>('[role="tab"][aria-selected="true"][data-tab-id]')!;
+
 describe("Needs input", () => {
   it.each(["pending", "rejected"] as const)(
     "keeps the count unknown while the initial list is %s",
@@ -976,6 +1004,177 @@ describe("opening an Agents row", () => {
       expect(written).toEqual([]);
     });
 
+    it.each(["a click", "Enter"])(
+      "shows the file again once a preview picked with %s closes",
+      async (pick) => {
+        const { workspace, sessions, answer } = await kept("plainAgent");
+        answer.resolve?.(session());
+        const { app } = await setup({ workspace, sessions });
+        const editor = new EditorStore();
+        await show(app, 1400, editor);
+        const front = app.workspace.activeTab!.id;
+        app.tabs.openPreview({ id: "home", host: null });
+        const preview = app.workspace.activeTab!.id;
+        app.tabs.showTab(front);
+        await settle();
+        const text = await openNotes(app, editor);
+        const tab = document.querySelector<HTMLElement>(`[role="tab"][data-tab-id="${preview}"]`)!;
+        if (pick === "a click") await userEvent.click(tab);
+        else {
+          tab.focus();
+          await userEvent.keyboard("{Enter}");
+        }
+        expect(app.workspace.activeTab?.id).toBe(preview);
+        await expect.element(text).not.toBeInTheDocument();
+        app.workspace.closeTab(preview);
+        await expect.element(text).toBeVisible();
+        app.tabs.showTab(front);
+        await expect.element(text).not.toBeInTheDocument();
+      },
+    );
+
+    it("keeps the keyboard in Needs input, then opens the agent once that closes", async () => {
+      const { app, answer, tabId } = await reload("plainAgent");
+      const front = app.workspace.activeTab?.id;
+      fakeAgents.report(key, { activity: "needsInput", inputKind: "question", changedMs: 100 });
+      await page.getByRole("button", { name: /^1 needs? input$/ }).click();
+      const flyout = page.getByRole("dialog", { name: "Needs input", exact: true });
+      await expect.element(flyout.getByRole("button").first()).toHaveFocus();
+      await attachBehind(app, answer);
+      await userEvent.keyboard("{ArrowDown}");
+      expect(flyout.element().contains(document.activeElement)).toBe(true);
+      expect(app.workspace.activeTab?.id).toBe(front);
+      expect(app.getState().notificationTarget).toEqual(key);
+      await userEvent.keyboard("{Escape}");
+      await waitFor(() => expect(app.workspace.activeTab?.id).toBe(tabId));
+      expect(written).toEqual([]);
+    });
+
+    it("keeps the keyboard in Needs input that opens as the agent does", async () => {
+      const { app, answer, lifecycle, tabId } = await reload("plainAgent");
+      answer.resolve?.(session());
+      await waitFor(() => expect(app.workspace.activeTab?.id).toBe(tabId));
+      await settle();
+      recordAgent(app);
+      const opener = page.getByRole("button", { name: "Nothing needs input" }).element();
+      if (!(opener instanceof HTMLElement)) throw new Error("not an HTML element");
+      opener.focus();
+      opener.click();
+      lifecycle.openAgentNotice(key);
+      const flyout = page.getByRole("dialog", { name: "Needs input", exact: true });
+      await expect.element(flyout).toBeVisible();
+      await settle();
+      expect(flyout.element().contains(document.activeElement)).toBe(true);
+      await userEvent.keyboard("{ArrowDown}");
+      expect(lifecycle.doneClicks).toEqual([1]);
+      expect(written).toEqual([]);
+    });
+
+    it("drops the click once a press that began before it picks the tab in front", async () => {
+      const { app, answer, lifecycle } = await reload("plainAgent", async () => {
+        selectedTab().dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+      });
+      selectedTab().click();
+      expect(app.getState().notificationTarget).toBeUndefined();
+      expect(lifecycle.doneClicks).toEqual([1]);
+      await attachBehind(app, answer);
+    });
+
+    it("drops the click once a screen reader moves the keyboard to Search hosts", async () => {
+      const search = page.getByRole("searchbox", { name: "Search hosts" });
+      const { app, answer, lifecycle } = await reload("plainAgent", async () => {
+        await page.getByRole("button", { name: "More host actions" }).click();
+        await page.getByRole("menuitem", { name: "Search hosts" }).click();
+        await search.fill("dev");
+      });
+      const field = search.element();
+      if (!(field instanceof HTMLElement)) throw new Error("not an HTML element");
+      // The window gets the focus back, and with it the field that had it.
+      field.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+      expect(app.getState().notificationTarget).toEqual(key);
+      const row = document.querySelector<HTMLElement>('[role="treeitem"]')!;
+      row.focus();
+      expect(app.getState().notificationTarget).toEqual(key);
+      field.focus();
+      expect(app.getState().notificationTarget).toBeUndefined();
+      expect(lifecycle.doneClicks).toEqual([1]);
+      await attachBehind(app, answer);
+      await expect.element(search).toHaveFocus();
+    });
+
+    it("keeps the click for the next page while the sessions cannot be listed", async () => {
+      const { workspace, sessions, list, answer } = await kept();
+      const listed = await list();
+      list.mockRejectedValue(new Error("Too many lists"));
+      const first = await setup({ workspace, sessions });
+      const toast = vi.spyOn(first.app, "toast");
+      const page1 = await show(first.app);
+      const front = first.app.workspace.activeTab?.id;
+      first.lifecycle.openAgentNotice(key);
+      answer.resolve?.(session(SHELL));
+      await waitFor(() => expect(toast).toHaveBeenCalledOnce());
+      fakeAgents.report(key, { activity: "working" });
+      await settle();
+      expect(toast.mock.calls).toEqual([["No connected terminal shows this agent."]]);
+      expect(first.app.workspace.activeTab?.id).toBe(front);
+      expect(first.lifecycle.doneClicks).toEqual([]);
+      await page1.unmount();
+      shells.splice(shells.indexOf(first.app), 1);
+      first.app.dispose();
+      expect(first.lifecycle.doneClicks).toEqual([]);
+
+      list.mockResolvedValue(listed);
+      const next = await setup({ workspace, sessions });
+      await show(next.app);
+      next.lifecycle.openAgentNotice(key);
+      await waitFor(() => expect(next.lifecycle.doneClicks).toEqual([1]));
+      const pane = next.app.agentActivity.agentPane(key);
+      expect(pane).toBeDefined();
+      expect(next.app.workspace.activeTab?.id).toBe(pane?.tab.id);
+    });
+
+    it.each([true, false])(
+      "leaves the shell in front if the person typed while Restore session loads: %s",
+      async (typing) => {
+        const { workspace, sessions, answer } = await kept("plainAgent");
+        const { workspace: saved } = await workspace.load();
+        await workspace.save({ ...saved, activeTab: "agent" });
+        workspace.relaunch();
+        const { app, lifecycle } = await setup({ workspace, sessions, restore: false });
+        await show(app);
+        const front = app.workspace.activeTab!;
+        const typed: string[] = [];
+        const shell = app.workspace.terminal(front.focused)!.terminal;
+        shell.onData((data) => typed.push(data));
+        await waitFor(() => expect(app.agentSessions?.getSnapshot().loaded).toBe(true));
+        lifecycle.openAgentNotice(key);
+        const load = workspace.load.bind(workspace);
+        let go!: () => void;
+        const held = new Promise<void>((resolve) => (go = resolve));
+        vi.spyOn(workspace, "load").mockImplementation(() => held.then(load));
+        await page.getByRole("button", { name: "Restore session" }).click();
+        if (typing) {
+          await userEvent.click(document.querySelector(`[role="tab"][data-tab-id="${front.id}"]`)!);
+          await waitFor(() => {
+            if (!shell.element?.contains(document.activeElement))
+              throw new Error("no keyboard yet");
+          });
+          await userEvent.keyboard("echo ");
+        }
+        go();
+        await waitFor(() => expect(app.agentActivity.agentPane(key)).toBeDefined());
+        answer.resolve?.(session());
+        recordAgent(app);
+        await settle();
+        if (typing) await userEvent.keyboard("test{Enter}");
+        const agent = app.agentActivity.agentPane(key)?.tab.id;
+        expect(app.workspace.activeTab?.id).toBe(typing ? front.id : agent);
+        expect(typed.join("")).toBe(typing ? "echo test\r" : "");
+        expect(written).toEqual([]);
+        expect(lifecycle.doneClicks).toEqual([1]);
+      },
+    );
+
     it.each(["as the agent opens", "with the click"])(
       "leaves the keyboard to a menu that opens %s",
       async (when) => {
@@ -1025,9 +1224,6 @@ describe("opening an Agents row", () => {
       const { workspace, sessions, answer } = await kept("plainAgent");
       answer.resolve?.(session());
       const { app, lifecycle } = await setup({ workspace, sessions });
-      const files = new FakeProjectFilesClient();
-      await files.create("home", "notes.txt", "file");
-      await files.write("home", "notes.txt", "work");
       const editor = new EditorStore();
       await show(app, 1400, editor);
       lifecycle.openAgentNotice(key);
@@ -1035,25 +1231,7 @@ describe("opening an Agents row", () => {
       const tab = app.workspace.activeTab?.id;
       expect(app.agentActivity.agentPane(key)?.tab.id).toBe(tab);
       recordAgent(app);
-      editor.open({
-        projectId: "home",
-        projectName: "Home",
-        host: "This computer",
-        hostId: null,
-        scope: { host: null, root: "/home/me", context: "test" },
-        files: {
-          read: (project, path) => files.read(project, path),
-          readRange: (project, path, offset, length) =>
-            files.readRange(project, path, offset, length),
-          write: (project, _scope, path, body, { expected }) =>
-            files.save(project, path, body, expected),
-        },
-        path: "notes.txt",
-      });
-      // As a file picked in the tree does.
-      app.tabs.setFileBehind("home", false);
-      const text = page.getByRole("textbox", { name: /notes\.txt/ });
-      await expect.element(text).toHaveFocus();
+      await openNotes(app, editor);
       const row = region()
         .getByRole("button", { name: /Claude Code,/ })
         .first();
@@ -1284,11 +1462,14 @@ describe("opening an Agents row", () => {
       expect(shown).not.toHaveBeenCalled();
     });
 
-    it("does not call the terminal closed when it could not attach", async () => {
-      const { app, answer, toast, shown } = await reload("plainAgent");
+    it("keeps the click and does not call the terminal closed when it could not attach", async () => {
+      const { app, answer, lifecycle, toast, shown } = await reload("plainAgent");
       answer.reject?.(new SessionCommandError({ code: "unavailable", message: "It may run." }));
-      await waitFor(() => expect(app.getState().notificationTarget).toBeUndefined());
+      await waitFor(() => expect(toast).toHaveBeenCalled());
+      await settle();
       expect(toast.mock.calls).toEqual([["No connected terminal shows this agent."]]);
+      expect(app.getState().notificationTarget).toEqual(key);
+      expect(lifecycle.doneClicks).toEqual([]);
       expect(shown).not.toHaveBeenCalled();
     });
   });

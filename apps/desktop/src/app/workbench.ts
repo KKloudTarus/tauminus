@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { composing, menuOpen, watchFocusMoved } from "@/design/focus.ts";
+import { composing, popupOpen, watchFocusMoved } from "@/design/focus.ts";
 import {
   agentKeyId,
   agentsClient,
@@ -192,6 +192,7 @@ export class Workbench {
       sessionInfo: undefined,
       sharing: undefined,
       filesBehind: new Set(),
+      fileOverView: undefined,
       fileTabs: new Map(),
       // The defaults until the settings store is read.
       keymap: loadKeymap(undefined, this.platform).keymap,
@@ -498,10 +499,10 @@ export class Workbench {
 
   focusActivePane(): void {
     // Wait a frame: a split or new tab mounts its view first. A field the
-    // person goes to meanwhile, such as Find, or an open menu keeps the keyboard.
+    // person goes to meanwhile, such as Find, or an open popup keeps the keyboard.
     const moved = watchFocusMoved();
     requestAnimationFrame(() => {
-      if (!moved() && !menuOpen()) this.focusShownPane();
+      if (!moved() && !popupOpen()) this.focusShownPane();
     });
   }
 

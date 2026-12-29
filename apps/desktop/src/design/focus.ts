@@ -77,9 +77,9 @@ export function layerOpen(): boolean {
 /** The box of an open menu or list of choices. */
 export const MENU = `[${LAYER_ATTR}]:is([role="menu"],[role="listbox"])`;
 
-/** Whether a menu or a list of choices is open and has the keyboard. */
-export function menuOpen(): boolean {
-  return document.querySelector(MENU) !== null;
+/** Whether a menu, a list of choices or a popover is open. Each closes once the keyboard leaves it. */
+export function popupOpen(): boolean {
+  return document.querySelector(`${MENU},dialog.tm-flyout`) !== null;
 }
 
 /** An input method is composing: Escape and Enter belong to it, not to the layer. */

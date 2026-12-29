@@ -157,6 +157,8 @@ export interface WindowState {
   sharing: string | undefined;
   /** Projects whose open file sits behind their terminal tabs, its file tab not selected. */
   filesBehind: ReadonlySet<string>;
+  /** The preview or diff, as Root keys it, whose project's file shows over it. */
+  fileOverView: string | undefined;
   /**
    * Per project, the files kept as tabs, in strip order, and the one preview
    * tab, which the next file opened replaces until it is edited or kept.

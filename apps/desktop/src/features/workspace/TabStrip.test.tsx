@@ -1927,13 +1927,11 @@ describe("file tabs", () => {
     const { app, home } = await setup();
     const [first, second] = open(app, home, 2);
     const onShow = vi.fn<(path: string) => void>();
-    const onHide = vi.fn<() => void>();
     const onClose = vi.fn<(path: string) => void>();
     const onKeep = vi.fn<(path: string) => void>();
     const files = (tabs: FileTabView[]): FileTabsView => ({
       tabs,
       onShow,
-      onHide,
       onClose,
       onKeep,
     });
@@ -1965,8 +1963,9 @@ describe("file tabs", () => {
     expect(onShow).toHaveBeenCalledWith("src/app.ts");
 
     // Picking a terminal tab sends the file behind it.
+    app.tabs.setFileBehind(home.id, false);
     tabEl(first!)?.click();
-    expect(onHide).toHaveBeenCalledOnce();
+    expect(app.getState().filesBehind.has(home.id)).toBe(true);
     await view.rerender(
       <TabStrip
         shell={app}

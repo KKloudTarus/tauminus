@@ -246,8 +246,11 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
     active?.diff || active?.kind === "preview"
       ? JSON.stringify([active.id, active.diff?.revision ?? active.previewRevision])
       : undefined;
-  const [fileOverView, setFileOverView] = useState<string>();
-  if (fileOverView && fileOverView !== viewKey) setFileOverView(undefined);
+  const fileOverView = useSyncExternalStore(shell.subscribe, () => shell.getState().fileOverView);
+  // Another view, or the same one shown again, is in front of the file.
+  useLayoutEffect(() => {
+    if (fileOverView !== viewKey) shell.tabs.setFileOverView(undefined);
+  }, [shell, fileOverView, viewKey]);
   const openFromTab = useCallback(
     (path: string) => {
       if (!project || !editor || !inspector) return;
@@ -280,7 +283,7 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
     !phone && activeTabId !== undefined && project !== undefined && filesBehind.has(project.id);
   const suspended = (viewKey === undefined ? phone : fileOverView !== viewKey) || behind;
   const showFile = () => {
-    setFileOverView(viewKey);
+    shell.tabs.setFileOverView(viewKey);
     if (project) shell.tabs.setFileBehind(project.id, false);
   };
   /** The shown project's file tabs: the kept ones, then the preview. */
@@ -304,10 +307,6 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
         showFile();
         openFromTab(path);
         if (path === open) shell.focusActivePane();
-      },
-      onHide: () => {
-        store.cancelTabOpen(projectId);
-        shell.tabs.setFileBehind(projectId, true);
       },
       onKeep: (path) => shell.tabs.fileTab(projectId, path, "keep"),
       onClose: (path) => {

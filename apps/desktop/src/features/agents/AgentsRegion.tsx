@@ -154,6 +154,9 @@ export function labelsOf(hosts: HostsState, projects: ProjectsSnapshot): Labels 
   };
 }
 
+/** What a pick says while nobody can tell which terminal holds the agent. */
+export const NO_KNOWN_TERMINAL = "No connected terminal shows this agent.";
+
 /**
  * Opens a row: shows the tab whose pane holds the agent, also when the agent
  * ended or its host is not connected, and focuses that pane. An agent whose
@@ -187,7 +190,7 @@ export function useOpenRow(shell: Workbench, dismiss: () => void) {
       if (!held) {
         shell.toast(
           shell.agentActivity.mayHoldAgent(row.key)
-            ? "No connected terminal shows this agent."
+            ? NO_KNOWN_TERMINAL
             : "This agent's terminal is closed.",
         );
         return;

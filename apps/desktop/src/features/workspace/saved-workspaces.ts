@@ -8,6 +8,7 @@ import { type PaneId, paneIds } from "@/features/workspace/layout.ts";
 import { HOME_PROJECT, HOME_TERMINAL, type Placement } from "@/features/workspace/workspace.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import { cliName } from "@/features/agents/agents-list.ts";
+import { watchNewerInput } from "@/features/agents/newer-input.ts";
 import { agentKeyId } from "@/ipc/agents.ts";
 import { SessionCommandError } from "@/ipc/index.ts";
 import type {
@@ -422,8 +423,9 @@ export class SavedWorkspaces {
 
   /**
    * Restore session: opens the workspace held at launch next to the tabs
-   * open now, shows its active tab, and from then on saves the open tabs as
-   * a restore at launch does. Does nothing when no workspace is held.
+   * open now, shows its active tab unless the person picked another or typed
+   * meanwhile, and from then on saves the open tabs as a restore at launch
+   * does. Does nothing when no workspace is held.
    */
   restoreSession(): Promise<void> {
     return this.#asLook(this.#restoreHeld());
@@ -432,6 +434,21 @@ export class SavedWorkspaces {
   async #restoreHeld(): Promise<void> {
     const held = this.#heldWorkspace;
     if (!held) return;
+    let chosen = false;
+    const stopInput = watchNewerInput(this.#app, () => {
+      chosen = true;
+    });
+    try {
+      await this.#openHeld(held, () =>
+        chosen ? this.#app.workspace.getSnapshot().activeTabId : undefined,
+      );
+    } finally {
+      stopInput();
+    }
+  }
+
+  /** `chosen` says which tab the person went on with while it loads. */
+  async #openHeld(held: HeldWorkspace, chosen: () => string | undefined): Promise<void> {
     if (this.#app.hosts.getSnapshot().status === "loading") await this.#app.hosts.load();
     // The workspace is read again: a retry finds what was repaired since.
     let loaded: LoadedWorkspaceView;
@@ -446,6 +463,7 @@ export class SavedWorkspaces {
     // A second press while the workspace loaded found it taken already.
     if (this.#heldWorkspace !== held) return;
     this.#heldWorkspace = undefined;
+    const front = chosen();
     // Start stays up while the tabs open, so a restore that opens nothing
     // usable can say why on the screen the person clicked Restore on.
     this.#keepStart = true;
@@ -453,7 +471,7 @@ export class SavedWorkspaces {
     let result: OpenedSaved;
     let closed: Promise<void> | undefined;
     try {
-      closed = this.#closeUnusedLaunchTab(held.launched);
+      if (held.launched !== front) closed = this.#closeUnusedLaunchTab(held.launched);
       // Sessions no tab has were shown when this page came, or come below.
       result = this.#openSaved(loaded, undefined, live, false);
       void this.#app.terminalTools.resumeRecordings();
@@ -463,6 +481,7 @@ export class SavedWorkspaces {
         result,
         result.fallback ?? held.launched,
       );
+      if (front !== undefined) this.#app.workspace.activateTab(front);
     } finally {
       this.#keepStart = false;
     }

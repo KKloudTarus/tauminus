@@ -5,7 +5,7 @@ import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } fr
 import { createPortal, flushSync } from "react-dom";
 
 import type { Workbench } from "@/app/workbench.ts";
-import { menuOpen } from "@/design/focus.ts";
+import { popupOpen } from "@/design/focus.ts";
 import { AgentMark, AsksInput } from "@/design/icons.tsx";
 import { AgentIcon } from "@/design/BrandMark.tsx";
 import { connectionDetail, connectionOf, isLostConnection } from "@/features/hosts/host-status.ts";
@@ -17,8 +17,8 @@ import { agentKeyId, type FilesClient, type TransferView } from "@/ipc/index.ts"
 import type { Tab } from "@/features/workspace/workspace.ts";
 import { useTabActivity, TAB_ACTIVITY_LABEL } from "@/features/workspace/tab-activity.ts";
 import { reportedInputLabel } from "./agents-store.ts";
-import { agentSessionName, labelsOf, useOpenRow } from "./AgentsRegion.tsx";
-import { subscribeMenus } from "./newer-input.ts";
+import { agentSessionName, labelsOf, NO_KNOWN_TERMINAL, useOpenRow } from "./AgentsRegion.tsx";
+import { subscribePopups } from "./newer-input.ts";
 import {
   cliName,
   inputRows,
@@ -48,14 +48,14 @@ export function NeedsInputButton({
     return sessions?.loaded && sessions.error === undefined;
   });
   // After a reload a pane may not know its agent yet, or have no tab yet.
-  const attaching = useSyncExternalStore(
+  const pane = useSyncExternalStore(
     target ? shell.agentActivity.subscribePanes : noSubscribe,
-    () => target !== undefined && shell.agentActivity.awaitsAgentPane(target),
+    () => target && shell.agentActivity.agentPaneState(target),
   );
-  // An open menu keeps the keyboard, and the click waits until it closes.
-  const inMenu = useSyncExternalStore(
-    target ? subscribeMenus : noSubscribe,
-    () => target !== undefined && menuOpen(),
+  // An open popup keeps the keyboard, and the click waits until it closes.
+  const inPopup = useSyncExternalStore(
+    target ? subscribePopups : noSubscribe,
+    () => target !== undefined && popupOpen(),
   );
   const row = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () =>
     target && loaded
@@ -69,15 +69,20 @@ export function NeedsInputButton({
     onShowWorkspace();
     if (tab) shell.tabs.revealTab(tab.id);
   });
+  const toldUnknown = useRef<typeof target>(undefined);
   useEffect(() => {
     if (!target || !loaded) return;
     if (row) {
-      // A menu that opened just now is not in `inMenu` yet.
-      if (!attaching && !inMenu && !menuOpen())
-        openNotice(row, () => shell.agentActivity.takeNotificationTarget(target));
+      // A popup that opened just now is not in `inPopup` yet.
+      if (pane === "searching" || inPopup || popupOpen()) return;
+      // The click waits: its terminal may attach yet, or after a reload.
+      if (pane === "unknown" && shell.savedWorkspaces.holdsAgent(target) === "no") {
+        if (toldUnknown.current !== target) shell.toast(NO_KNOWN_TERMINAL);
+        toldUnknown.current = target;
+      } else openNotice(row, () => shell.agentActivity.takeNotificationTarget(target));
     } else if (shell.agentActivity.takeNotificationTarget(target))
       shell.toast("This agent session has ended");
-  }, [attaching, inMenu, loaded, openNotice, row, shell, target]);
+  }, [inPopup, loaded, openNotice, pane, row, shell, target]);
   const open = useSyncExternalStore(shell.subscribe, () => shell.getState().needsInputOpen);
   const snapshot = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () =>
     shell.agentSessions?.getSnapshot(),

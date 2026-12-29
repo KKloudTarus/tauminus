@@ -144,8 +144,6 @@ export interface FileTabView {
 export interface FileTabsView {
   readonly tabs: readonly FileTabView[];
   readonly onShow: (path: string) => void;
-  /** A terminal tab was picked: the file steps back. */
-  readonly onHide: () => void;
   readonly onClose: (path: string) => void;
   /** A preview becomes a kept tab. */
   readonly onKeep: (path: string) => void;
@@ -253,7 +251,6 @@ export function TabStrip({ shell, files }: TabStripProps) {
               tab={tab}
               name={names.get(tab.id) || "Terminal"}
               selected={tab.id === selectedId}
-              onPick={files?.onHide}
               maximized={maximized === tab.id}
               renaming={renaming === tab.id}
               dragging={dragged !== undefined}
@@ -319,8 +316,6 @@ interface TabItemProps {
   onDragStart: () => void;
   onDragEnd: () => void;
   onDrop: () => void;
-  /** The user picked this tab, by click or key. */
-  onPick?: (() => void) | undefined;
 }
 
 function TabItem({
@@ -337,7 +332,6 @@ function TabItem({
   onDragStart,
   onDragEnd,
   onDrop,
-  onPick,
 }: TabItemProps) {
   const { workspace } = shell;
   const menu = useMenu();
@@ -527,9 +521,7 @@ function TabItem({
           className="flex h-full min-w-0 flex-1 items-center gap-1.5 pr-1 pl-2 outline-none focus-visible:ring-2 focus-visible:ring-focus-border focus-visible:ring-inset"
           {...menu.triggerProps}
           onClick={() => {
-            onPick?.();
-            workspace.activateTab(tab.id);
-            shell.focusActivePane();
+            shell.tabs.showTab(tab.id);
           }}
           // After the frame in which the click focuses the pane, or the
           // field would open and at once lose its focus to the pane.
@@ -553,9 +545,7 @@ function TabItem({
               onRename();
             } else if (event.key === "Enter" || event.key === " ") {
               event.preventDefault();
-              onPick?.();
-              workspace.activateTab(tab.id);
-              shell.focusActivePane();
+              shell.tabs.showTab(tab.id);
             } else {
               onKeyDown(event);
             }

@@ -171,15 +171,17 @@ export class AgentActivityController {
   }
 
   /**
-   * Whether no pane holds `key` but one still may: it is attaching, or the
-   * sessions without a tab are still looked for. O(p).
+   * Whether a pane holds `key`: "searching" while one attaches or the sessions
+   * without a tab are looked for, "unknown" once that failed. O(p).
    */
-  awaitsAgentPane(key: AgentKeyView): boolean {
-    return (
-      !this.agentPane(key) &&
-      (this.#app.savedWorkspaces.looksForSessions ||
-        this.#unidentifiedPanes(key).some((pane) => pane.seeking))
-    );
+  agentPaneState(key: AgentKeyView): "found" | "searching" | "unknown" | "none" {
+    if (this.agentPane(key)) return "found";
+    if (
+      this.#app.savedWorkspaces.looksForSessions ||
+      this.#unidentifiedPanes(key).some((pane) => pane.seeking)
+    )
+      return "searching";
+    return this.mayHoldAgent(key) ? "unknown" : "none";
   }
 
   /** Whether nobody can say that no terminal holds `key`: one did not attach, or none could be listed. O(p). */

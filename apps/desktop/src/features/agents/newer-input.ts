@@ -5,14 +5,16 @@
 // newer choice drops the click, and an open menu keeps the keyboard.
 
 import type { Workbench } from "@/app/workbench.ts";
-import { EDITABLE, MENU, PRESS_FOCUS_ATTR } from "@/design/focus.ts";
+import { EDITABLE, LAYER_ATTR, MENU, PRESS_FOCUS_ATTR } from "@/design/focus.ts";
 
 /** What a press chooses: a tab, the terminal it puts the keyboard in, or a key of the phone's. */
 const CHOICE = `[role="tab"],[${PRESS_FOCUS_ATTR}],.tm-phone-keys`;
+/** Where the app moves the keyboard by itself: a prompt, a dialog, a file that opened. */
+const APP_FOCUS = `.xterm,.cm-editor,[data-pane-id],dialog,[${LAYER_ATTR}]`;
 const MODIFIERS = new Set(["Alt", "AltGraph", "CapsLock", "Control", "Meta", "Shift"]);
 
-/** Tells `listener` when `menuOpen` may have changed. */
-export function subscribeMenus(listener: () => void): () => void {
+/** Tells `listener` when `popupOpen` may have changed. */
+export function subscribePopups(listener: () => void): () => void {
   const observer = new MutationObserver(listener);
   observer.observe(document.body, { childList: true, subtree: true });
   return () => observer.disconnect();
@@ -36,9 +38,10 @@ function choosesElsewhere(event: Event): boolean {
 /**
  * Calls `chosen` once the person types or picks something else: also when a
  * key or a click of theirs puts the keyboard in a field or a terminal, as Tab
- * into a search does, or when another pane is shown after they did something.
- * `TabController.showTab` drops the click by itself, also for the tab in
- * front. Retry in a list that failed to load is no such choice.
+ * into a search does, when a screen reader moves it to a field, or when
+ * another pane is shown after they did something. `TabController.showTab`
+ * drops the click by itself, also for the tab in front. Retry in a list that
+ * failed to load is no such choice.
  */
 export function watchNewerInput(app: Workbench, chosen: () => void): () => void {
   if (typeof window === "undefined") return () => {};
@@ -61,8 +64,18 @@ export function watchNewerInput(app: Workbench, chosen: () => void): () => void 
       }),
     );
   };
+  // The window gives the focus back to the element that had it before.
+  let last = document.activeElement;
   const focused = ({ target }: FocusEvent) => {
-    if (!cause || !(target instanceof Element) || !target.closest(EDITABLE)) return;
+    if (!(target instanceof Element)) return;
+    const back = target === last;
+    last = target;
+    if (!target.closest(EDITABLE)) return;
+    if (!cause) {
+      // Assistive technology moves it without a key or a press.
+      if (!back && !target.closest(APP_FOCUS)) chosen();
+      return;
+    }
     // A press on the window's own parts gives the keyboard back to the terminal.
     if (cause.by !== "press" || !target.closest(".xterm")) chosen();
   };

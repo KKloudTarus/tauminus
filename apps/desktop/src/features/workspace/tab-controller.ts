@@ -154,12 +154,14 @@ export class TabController {
    * Shows a tab the user chose and focuses its pane. A picked project and a
    * clicked notification that still waits give way, and so does a file open
    * over the terminal, also when the tab was active already and the workspace
-   * sees no change. A preview or a diff covers the file by itself.
+   * sees no change. A preview or a diff covers the file by itself, so the
+   * file is in front again once that is closed.
    */
   showTab(tabId: string): void {
     const tab = this.#app.workspace.getSnapshot().tabs.find((entry) => entry.id === tabId);
-    const project = tab && tab.kind !== "preview" && !tab.diff && this.tabPlace(tab).project;
-    if (project) this.setFileBehind(project, true);
+    const project = tab && this.tabPlace(tab).project;
+    if (tab?.kind === "preview" || tab?.diff) this.setFileOverView(undefined);
+    else if (project) this.setFileBehind(project, true);
     this.#show(tabId);
   }
 
@@ -439,6 +441,12 @@ export class TabController {
     if (behind) next.add(projectId);
     else next.delete(projectId);
     this.#app.setState({ ...this.#state, filesBehind: next });
+  }
+
+  /** Shows the open file over the preview or diff `view`, or over none. */
+  setFileOverView(view: string | undefined): void {
+    if (this.#state.fileOverView !== view)
+      this.#app.setState({ ...this.#state, fileOverView: view });
   }
 
   /**
