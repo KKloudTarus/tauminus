@@ -71,6 +71,9 @@ and this project adheres to
   ([#1181](https://github.com/KKloudTarus/tauminus/issues/1181)).
 - **New tab** hides missing agent CLIs. Choose **Agent CLI settings…** to see
   the full list or rescan the selected computer or host.
+- On Windows, kept terminal sessions share one bridge thread instead of two for
+  each session, so many kept sessions no longer create hundreds of threads
+  ([#1213](https://github.com/KKloudTarus/tauminus/issues/1213)).
 
 ### Security
 

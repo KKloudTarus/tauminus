@@ -2,28 +2,34 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Reaching a holder on Windows. Its socket is an `AF_UNIX` one, which tokio
-//! does not open on Windows: two threads carry the bytes between it and an
-//! in-memory stream the app reads as on Unix.
+//! does not open on Windows: one shared thread carries the bytes for every
+//! held socket and offers each to the app as an in-memory stream, as on Unix.
 #![expect(
     unsafe_code,
-    reason = "the process at the other end of a socket and its account have only Win32 handle APIs"
+    reason = "the process at the other end of a socket, its account, the shared wait and Toolhelp have only Win32 calls"
 )]
 
+use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::io::{self, Read as _, Write as _};
-use std::net::Shutdown;
+use std::net::{Shutdown, UdpSocket};
 use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
-use std::os::windows::io::{AsRawHandle as _, AsRawSocket as _, FromRawHandle as _, OwnedHandle};
+use std::os::windows::io::{
+    AsRawHandle as _, AsRawSocket as _, FromRawHandle as _, OwnedHandle, RawSocket,
+};
 use std::path::Path;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::task::{Context, Poll, Waker};
 
-use tokio::io::{
-    AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf,
-};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use uds_windows::UnixStream;
 use windows_sys::Win32::Foundation::{HANDLE, LocalFree};
-use windows_sys::Win32::Networking::WinSock::{SIO_AF_UNIX_GETPEERPID, SOCKET_ERROR, WSAIoctl};
+use windows_sys::Win32::Networking::WinSock::{
+    POLLERR, POLLHUP, POLLNVAL, POLLRDNORM, POLLWRNORM, SIO_AF_UNIX_GETPEERPID, SOCKET_ERROR,
+    WSAGetLastError, WSAIoctl, WSAPOLLFD, WSAPoll,
+};
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
@@ -57,18 +63,29 @@ pub(super) fn connect(path: &Path) -> io::Result<(UnixStream, u32)> {
 }
 
 /// The app's end of a bridge. Dropping it closes the socket at once, which
-/// wakes both threads even while the holder takes nothing. Shutting it down
-/// first is done once what the app wrote has gone to the holder.
+/// wakes the shared thread even while the holder takes nothing. Shutting it
+/// down first is done once what the app wrote has gone to the holder.
 pub(super) struct Bridged {
-    stream: DuplexStream,
-    socket: UnixStream,
-    /// How the writing thread ended, once it has.
-    sent: Option<tokio::sync::oneshot::Receiver<io::Result<()>>>,
+    hub: Arc<Hub>,
+    session: Arc<Session>,
 }
 
 impl Drop for Bridged {
     fn drop(&mut self) {
-        let _ = self.socket.shutdown(Shutdown::Both);
+        self.session.dropped.store(true, Ordering::Release);
+        {
+            let mut state = self.session.lock();
+            state.app_dropped = true;
+            state.to_holder.clear();
+            state.from_holder.clear();
+            state.read_waker = None;
+            state.write_waker = None;
+            state.shutdown_waker = None;
+        }
+        let _ = self.session.socket.shutdown(Shutdown::Both);
+        if let Err(error) = self.hub.wake() {
+            self.hub.fail(&error);
+        }
     }
 }
 
@@ -78,7 +95,41 @@ impl AsyncRead for Bridged {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let this = self.get_mut();
+        let wake_thread;
+        {
+            let mut state = this.session.lock();
+            if !state.from_holder.is_empty() {
+                let before = state.from_holder.len();
+                let n = buf.remaining().min(before);
+                {
+                    let (first, second) = state.from_holder.as_slices();
+                    let a = n.min(first.len());
+                    buf.put_slice(&first[..a]);
+                    if n > a {
+                        buf.put_slice(&second[..n - a]);
+                    }
+                }
+                state.from_holder.drain(..n);
+                // Freeing a full buffer lets the shared thread read the socket again.
+                wake_thread = n > 0 && before == BUFFER;
+            } else if let Some(error) = &state.read_error {
+                return Poll::Ready(Err(error.to_io()));
+            } else if state.holder_eof {
+                return Poll::Ready(Ok(()));
+            } else {
+                state.read_waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+        }
+        if wake_thread && let Err(error) = this.hub.wake() {
+            this.hub.fail(&error);
+            return Poll::Ready(Err(error));
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -88,78 +139,595 @@ impl AsyncWrite for Bridged {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
+        let this = self.get_mut();
+        let written = {
+            let mut state = this.session.lock();
+            if let Some(error) = &state.write_error {
+                return Poll::Ready(Err(error.to_io()));
+            }
+            if state.shutdown != ShutdownState::None {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            let free = BUFFER - state.to_holder.len();
+            if free == 0 {
+                state.write_waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            let n = free.min(buf.len());
+            state.to_holder.extend(&buf[..n]);
+            n
+        };
+        if let Err(error) = this.hub.wake() {
+            this.hub.fail(&error);
+            return Poll::Ready(Err(error));
+        }
+        Poll::Ready(Ok(written))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let state = self.session.lock();
+        if let Some(error) = &state.write_error {
+            return Poll::Ready(Err(error.to_io()));
+        }
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        std::task::ready!(Pin::new(&mut this.stream).poll_shutdown(cx))?;
-        let Some(sent) = this.sent.as_mut() else {
-            return Poll::Ready(Ok(()));
+        let started = {
+            let mut state = this.session.lock();
+            if let Some(error) = &state.write_error {
+                return Poll::Ready(Err(error.to_io()));
+            }
+            if state.shutdown == ShutdownState::Done {
+                return Poll::Ready(Ok(()));
+            }
+            let started = state.shutdown == ShutdownState::None;
+            state.shutdown = ShutdownState::Requested;
+            state.shutdown_waker = Some(cx.waker().clone());
+            started
         };
-        let sent = std::task::ready!(Pin::new(sent).poll(cx));
-        this.sent = None;
-        // A thread that ended without a word did not send it all.
-        Poll::Ready(sent.unwrap_or_else(|_| Err(io::ErrorKind::BrokenPipe.into())))
+        if started && let Err(error) = this.hub.wake() {
+            this.hub.fail(&error);
+            return Poll::Ready(Err(error));
+        }
+        Poll::Pending
     }
 }
 
-/// The stream the app reads and writes, carried to and from `stream` by two
-/// threads. They end when either side closes.
-pub(super) fn bridge(stream: UnixStream, runtime: &tokio::runtime::Handle) -> io::Result<Bridged> {
-    let (app, far) = tokio::io::duplex(BUFFER);
-    let (mut from_app, mut to_app) = tokio::io::split(far);
-    let socket = stream.try_clone()?;
-    let mut incoming = stream.try_clone()?;
-    let outgoing = stream;
-    let reader = runtime.clone();
-    std::thread::Builder::new()
-        .name("held-read".into())
-        .spawn(move || {
-            let mut buffer = vec![0; BUFFER];
-            while let Ok(n @ 1..) = incoming.read(&mut buffer) {
-                let passed = reader.block_on(to_app.write_all(&buffer[..n]));
-                if passed.is_err() {
-                    break;
+/// The stream the app reads and writes, carried to and from `stream` by the
+/// shared bridge thread. It ends when either side closes.
+pub(super) fn bridge(stream: UnixStream) -> io::Result<Bridged> {
+    let hub = hub()?;
+    Hub::open(hub, stream)
+}
+
+/// The one thread that serves every held socket.
+static HUB: OnceLock<Result<Arc<Hub>, StoredError>> = OnceLock::new();
+
+fn hub() -> io::Result<Arc<Hub>> {
+    HUB.get_or_init(Hub::start)
+        .as_ref()
+        .map(Arc::clone)
+        .map_err(StoredError::to_io)
+}
+
+/// A socket error kept so every session can be told about it.
+#[derive(Clone)]
+struct StoredError {
+    kind: io::ErrorKind,
+    raw: Option<i32>,
+    message: String,
+}
+
+impl StoredError {
+    fn capture(error: &io::Error) -> Self {
+        Self {
+            kind: error.kind(),
+            raw: error.raw_os_error(),
+            message: error.to_string(),
+        }
+    }
+
+    fn to_io(&self) -> io::Error {
+        if let Some(raw) = self.raw {
+            return io::Error::from_raw_os_error(raw);
+        }
+        if self.message.is_empty() {
+            io::Error::from(self.kind)
+        } else {
+            io::Error::new(self.kind, self.message.clone())
+        }
+    }
+}
+
+struct Hub {
+    wake_tx: UdpSocket,
+    wake_rx: UdpSocket,
+    state: Mutex<HubState>,
+    next: AtomicU64,
+    #[cfg(test)]
+    wake_failure: AtomicBool,
+}
+
+struct HubState {
+    failed: Option<StoredError>,
+    sessions: HashMap<u64, Arc<Session>>,
+}
+
+impl Hub {
+    fn open(hub: Arc<Self>, stream: UnixStream) -> io::Result<Bridged> {
+        stream.set_nonblocking(true)?;
+        let id = hub.next.fetch_add(1, Ordering::Relaxed);
+        let session = Arc::new(Session {
+            socket: stream,
+            dropped: AtomicBool::new(false),
+            state: Mutex::new(SessionState::default()),
+        });
+        {
+            let mut state = hub.lock();
+            if let Some(error) = &state.failed {
+                return Err(error.to_io());
+            }
+            state.sessions.insert(id, Arc::clone(&session));
+        }
+        if let Err(error) = hub.wake() {
+            hub.fail(&error);
+            return Err(error);
+        }
+        Ok(Bridged { hub, session })
+    }
+
+    fn wake_sockets() -> io::Result<(UdpSocket, UdpSocket)> {
+        let wake_rx = UdpSocket::bind("127.0.0.1:0")?;
+        wake_rx.set_nonblocking(true)?;
+        let wake_tx = UdpSocket::bind("127.0.0.1:0")?;
+        wake_tx.set_nonblocking(true)?;
+        wake_tx.connect(wake_rx.local_addr()?)?;
+        Ok((wake_tx, wake_rx))
+    }
+
+    fn assemble(wake_tx: UdpSocket, wake_rx: UdpSocket) -> Arc<Self> {
+        Arc::new(Hub {
+            wake_tx,
+            wake_rx,
+            state: Mutex::new(HubState {
+                failed: None,
+                sessions: HashMap::new(),
+            }),
+            next: AtomicU64::new(0),
+            #[cfg(test)]
+            wake_failure: AtomicBool::new(false),
+        })
+    }
+
+    fn start() -> Result<Arc<Hub>, StoredError> {
+        let (wake_tx, wake_rx) =
+            Self::wake_sockets().map_err(|error| StoredError::capture(&error))?;
+        let hub = Self::assemble(wake_tx, wake_rx);
+        let worker = Arc::clone(&hub);
+        std::thread::Builder::new()
+            .name("held-bridge".into())
+            .spawn(move || {
+                let _stopped = Stopped(Arc::clone(&worker));
+                bridge_thread(&worker);
+            })
+            .map_err(|error| StoredError::capture(&error))?;
+        Ok(hub)
+    }
+
+    /// An isolated hub without its thread, for failure tests.
+    #[cfg(test)]
+    fn start_without_thread() -> io::Result<Arc<Self>> {
+        let (wake_tx, wake_rx) = Self::wake_sockets()?;
+        Ok(Self::assemble(wake_tx, wake_rx))
+    }
+
+    #[cfg(test)]
+    fn fail_wake(&self) {
+        self.wake_failure.store(true, Ordering::Release);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HubState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wake(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if self.wake_failure.load(Ordering::Acquire) {
+            return Err(io::Error::other("injected wake socket failure"));
+        }
+        loop {
+            match self.wake_tx.send(&[1]) {
+                Ok(_) => return Ok(()),
+                // A full wake socket already has a wake waiting.
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn is_failed(&self) -> bool {
+        self.lock().failed.is_some()
+    }
+
+    fn take_sessions(&self) -> Vec<Arc<Session>> {
+        let mut state = self.lock();
+        if state.failed.is_some() {
+            return Vec::new();
+        }
+        state
+            .sessions
+            .retain(|_, session| !session.dropped.load(Ordering::Acquire));
+        state.sessions.values().cloned().collect()
+    }
+
+    /// Ends every session with `error`, once.
+    fn fail(&self, error: &io::Error) {
+        let stored = StoredError::capture(error);
+        let sessions = {
+            let mut state = self.lock();
+            if state.failed.is_some() {
+                return;
+            }
+            state.failed = Some(stored.clone());
+            let sessions: Vec<_> = state.sessions.values().cloned().collect();
+            state.sessions.clear();
+            sessions
+        };
+        for session in sessions {
+            session.fail(&stored);
+        }
+        let _ = self.wake();
+    }
+}
+
+struct Session {
+    socket: UnixStream,
+    dropped: AtomicBool,
+    state: Mutex<SessionState>,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum ShutdownState {
+    #[default]
+    None,
+    Requested,
+    Done,
+}
+
+#[derive(Default)]
+struct SessionState {
+    to_holder: VecDeque<u8>,
+    from_holder: VecDeque<u8>,
+    read_waker: Option<Waker>,
+    write_waker: Option<Waker>,
+    shutdown_waker: Option<Waker>,
+    read_error: Option<StoredError>,
+    write_error: Option<StoredError>,
+    holder_eof: bool,
+    app_dropped: bool,
+    shutdown: ShutdownState,
+}
+
+impl SessionState {
+    fn wants_read(&self) -> bool {
+        self.read_error.is_none()
+            && !self.holder_eof
+            && !self.app_dropped
+            && self.from_holder.len() < BUFFER
+    }
+
+    fn wants_write(&self) -> bool {
+        self.write_error.is_none()
+            && !self.app_dropped
+            && self.shutdown != ShutdownState::Done
+            && !self.to_holder.is_empty()
+    }
+}
+
+impl Session {
+    fn lock(&self) -> MutexGuard<'_, SessionState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn fail(&self, error: &StoredError) {
+        let (read, write, shutdown) = {
+            let mut state = self.lock();
+            if state.read_error.is_none() {
+                state.read_error = Some(error.clone());
+            }
+            if state.write_error.is_none() {
+                state.write_error = Some(error.clone());
+            }
+            state.to_holder.clear();
+            state.holder_eof = true;
+            (
+                state.read_waker.take(),
+                state.write_waker.take(),
+                state.shutdown_waker.take(),
+            )
+        };
+        if let Some(waker) = read {
+            waker.wake();
+        }
+        if let Some(waker) = write {
+            waker.wake();
+        }
+        if let Some(waker) = shutdown {
+            waker.wake();
+        }
+    }
+
+    fn read_socket(&self, scratch: &mut [u8]) {
+        let space = {
+            let state = self.lock();
+            if !state.wants_read() {
+                return;
+            }
+            BUFFER - state.from_holder.len()
+        };
+        let mut socket = &self.socket;
+        let result = socket.read(&mut scratch[..space]);
+        let mut waker = None;
+        match result {
+            Ok(0) => {
+                let mut state = self.lock();
+                if !state.app_dropped && state.read_error.is_none() {
+                    state.holder_eof = true;
+                    waker = state.read_waker.take();
                 }
             }
-            // The app sees the end; the holder that the app is gone.
-            let _ = reader.block_on(to_app.shutdown());
-            let _ = incoming.shutdown(Shutdown::Read);
-        })?;
-    let writer = runtime.clone();
-    let (told, sent) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("held-write".into())
-        .spawn(move || {
-            let mut buffer = vec![0; BUFFER];
-            let mut outgoing = outgoing;
-            let ended = loop {
-                match writer.block_on(from_app.read(&mut buffer)) {
-                    Ok(0) => break Ok(()),
-                    Ok(n) => {
-                        if let Err(error) = outgoing.write_all(&buffer[..n]) {
-                            break Err(error);
-                        }
-                    }
-                    Err(error) => break Err(error),
+            Ok(n) => {
+                let mut state = self.lock();
+                if !state.app_dropped && !state.holder_eof && state.read_error.is_none() {
+                    state.from_holder.extend(&scratch[..n]);
+                    waker = state.read_waker.take();
                 }
+            }
+            Err(error) if would_block_or_interrupted(&error) => {}
+            Err(error) => {
+                let stored = StoredError::capture(&error);
+                let mut state = self.lock();
+                if !state.app_dropped {
+                    if state.read_error.is_none() {
+                        state.read_error = Some(stored);
+                    }
+                    state.holder_eof = true;
+                    waker = state.read_waker.take();
+                }
+            }
+        }
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn write_socket(&self, scratch: &mut [u8]) {
+        let count = {
+            let state = self.lock();
+            if !state.wants_write() {
+                return;
+            }
+            let count = state.to_holder.len().min(scratch.len());
+            {
+                let (first, second) = state.to_holder.as_slices();
+                let a = count.min(first.len());
+                scratch[..a].copy_from_slice(&first[..a]);
+                if count > a {
+                    scratch[a..count].copy_from_slice(&second[..count - a]);
+                }
+            }
+            count
+        };
+        let mut socket = &self.socket;
+        match socket.write(&scratch[..count]) {
+            Ok(0) => {
+                self.write_failed(StoredError::capture(&io::Error::from(
+                    io::ErrorKind::WriteZero,
+                )));
+            }
+            Ok(written) => {
+                let waker = {
+                    let mut state = self.lock();
+                    if state.app_dropped {
+                        None
+                    } else {
+                        let drain = written.min(state.to_holder.len());
+                        state.to_holder.drain(..drain);
+                        state.write_waker.take()
+                    }
+                };
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            }
+            Err(error) if would_block_or_interrupted(&error) => {}
+            Err(error) => self.write_failed(StoredError::capture(&error)),
+        }
+    }
+
+    fn write_failed(&self, stored: StoredError) {
+        let (write, shutdown) = {
+            let mut state = self.lock();
+            if state.app_dropped {
+                (None, None)
+            } else {
+                if state.write_error.is_none() {
+                    state.write_error = Some(stored);
+                }
+                state.to_holder.clear();
+                (state.write_waker.take(), state.shutdown_waker.take())
+            }
+        };
+        if let Some(waker) = write {
+            waker.wake();
+        }
+        if let Some(waker) = shutdown {
+            waker.wake();
+        }
+    }
+
+    fn maybe_shutdown(&self) {
+        let ready = {
+            let state = self.lock();
+            state.shutdown == ShutdownState::Requested
+                && state.write_error.is_none()
+                && !state.app_dropped
+                && state.to_holder.is_empty()
+        };
+        if !ready {
+            return;
+        }
+        match self.socket.shutdown(Shutdown::Write) {
+            Ok(()) => {
+                let waker = {
+                    let mut state = self.lock();
+                    if state.app_dropped {
+                        None
+                    } else {
+                        state.shutdown = ShutdownState::Done;
+                        state.shutdown_waker.take()
+                    }
+                };
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            }
+            Err(error) => self.write_failed(StoredError::capture(&error)),
+        }
+    }
+}
+
+fn would_block_or_interrupted(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    )
+}
+
+/// Ends all sessions if the shared thread stops without recording why.
+struct Stopped(Arc<Hub>);
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        if !self.0.is_failed() {
+            self.0
+                .fail(&io::Error::other("the shared bridge thread stopped"));
+        }
+    }
+}
+
+fn bridge_thread(hub: &Hub) {
+    let mut fds: Vec<WSAPOLLFD> = Vec::new();
+    let mut plan: Vec<(Arc<Session>, bool, bool)> = Vec::new();
+    let mut scratch = vec![0_u8; BUFFER];
+    loop {
+        if hub.is_failed() {
+            return;
+        }
+        let sessions = hub.take_sessions();
+        if hub.is_failed() {
+            return;
+        }
+        for session in &sessions {
+            session.maybe_shutdown();
+        }
+        fds.clear();
+        plan.clear();
+        match socket_entry(hub.wake_rx.as_raw_socket(), POLLRDNORM) {
+            Ok(entry) => fds.push(entry),
+            Err(error) => {
+                hub.fail(&error);
+                return;
+            }
+        }
+        for session in sessions {
+            let (read, write) = {
+                let state = session.lock();
+                (state.wants_read(), state.wants_write())
             };
-            // The holder sees the app's end of writing. Its reading goes on:
-            // what the holder sends after, as its last output and its exit,
-            // still comes. Dropping the app's side closes the rest.
-            let _ = outgoing.shutdown(Shutdown::Write);
-            let _ = told.send(ended);
-        })?;
-    Ok(Bridged {
-        stream: app,
-        socket,
-        sent: Some(sent),
+            if !read && !write {
+                continue;
+            }
+            let mut events = 0;
+            if read {
+                events |= POLLRDNORM;
+            }
+            if write {
+                events |= POLLWRNORM;
+            }
+            match socket_entry(session.socket.as_raw_socket(), events) {
+                Ok(entry) => fds.push(entry),
+                Err(error) => {
+                    hub.fail(&error);
+                    return;
+                }
+            }
+            plan.push((session, read, write));
+        }
+        if let Err(error) = wait_poll(&mut fds, -1) {
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            hub.fail(&error);
+            return;
+        }
+        if fds[0].revents != 0
+            && let Err(error) = drain_wake(&hub.wake_rx)
+        {
+            hub.fail(&error);
+            return;
+        }
+        for (index, (session, read, write)) in plan.iter().enumerate() {
+            let revents = fds[index + 1].revents;
+            if revents == 0 {
+                continue;
+            }
+            if *read && revents & (POLLRDNORM | POLLHUP | POLLERR | POLLNVAL) != 0 {
+                session.read_socket(&mut scratch);
+            }
+            if *write && revents & (POLLWRNORM | POLLHUP | POLLERR | POLLNVAL) != 0 {
+                session.write_socket(&mut scratch);
+            }
+        }
+    }
+}
+
+fn socket_entry(socket: RawSocket, events: i16) -> io::Result<WSAPOLLFD> {
+    Ok(WSAPOLLFD {
+        fd: usize::try_from(socket).map_err(|_| io::Error::other("socket number is too large"))?,
+        events,
+        revents: 0,
     })
+}
+
+/// `WSAPoll` over `fds`, which says in each `revents` what came.
+fn wait_poll(fds: &mut [WSAPOLLFD], timeout_ms: i32) -> io::Result<usize> {
+    let count = u32::try_from(fds.len()).map_err(|_| io::Error::other("too many sockets"))?;
+    // SAFETY: `fds` is a live array of `count` initialized entries.
+    let ready = unsafe { WSAPoll(fds.as_mut_ptr(), count, timeout_ms) };
+    if ready == SOCKET_ERROR {
+        // SAFETY: reads the calling thread's Winsock error at once.
+        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+    }
+    usize::try_from(ready).map_err(|_| io::Error::other("WSAPoll returned a negative count"))
+}
+
+fn drain_wake(rx: &UdpSocket) -> io::Result<()> {
+    let mut buffer = [0_u8; 64];
+    loop {
+        match rx.recv(&mut buffer) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// The rule the holder keeps for its folder: `folder` itself, not what a
@@ -320,8 +888,11 @@ fn same_account(pid: u32) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::Wake;
+    use std::time::{Duration, Instant};
 
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
     };
@@ -410,7 +981,7 @@ mod tests {
         let (mut holder, _) = listener.accept().unwrap();
         let (stream, process) = dialled.await.unwrap().unwrap();
         assert_eq!(process, std::process::id());
-        let mut app = bridge(stream, &tokio::runtime::Handle::current()).unwrap();
+        let mut app = bridge(stream).unwrap();
         app.write_all(b"hello").await.unwrap();
         let mut got = [0; 5];
         let mut holder = tokio::task::spawn_blocking(move || {
@@ -449,7 +1020,7 @@ mod tests {
         };
         let (mut holder, _) = listener.accept().unwrap();
         let (stream, _) = dialled.await.unwrap().unwrap();
-        let mut app = bridge(stream, &tokio::runtime::Handle::current()).unwrap();
+        let mut app = bridge(stream).unwrap();
         let sent = vec![7; 8 * BUFFER];
         // The holder takes it in small pieces, so some waits in the bridge.
         let holder = tokio::task::spawn_blocking(move || {
@@ -478,7 +1049,7 @@ mod tests {
         };
         let (mut holder, _) = listener.accept().unwrap();
         let (stream, _) = dialled.await.unwrap().unwrap();
-        let mut app = bridge(stream, &tokio::runtime::Handle::current()).unwrap();
+        let mut app = bridge(stream).unwrap();
         app.write_all(b"bye").await.unwrap();
         app.shutdown().await.unwrap();
         let holder = tokio::task::spawn_blocking(move || {
@@ -509,7 +1080,7 @@ mod tests {
         };
         let (mut holder, _) = listener.accept().unwrap();
         let (stream, _) = dialled.await.unwrap().unwrap();
-        let mut app = bridge(stream, &tokio::runtime::Handle::current()).unwrap();
+        let mut app = bridge(stream).unwrap();
         // Until the socket and both buffers are full.
         let chunk = vec![b'x'; BUFFER];
         let mut sent = 0;
@@ -532,5 +1103,471 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(received < sent, "{received} of {sent}");
+    }
+
+    async fn make_bridge(folder: &Path, name: &str) -> (Bridged, UnixStream) {
+        let path = folder.join(name);
+        let listener = uds_windows::UnixListener::bind(&path).unwrap();
+        let dialled = {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || connect(&path))
+        };
+        let (holder, _) = listener.accept().unwrap();
+        let (stream, _) = dialled.await.unwrap().unwrap();
+        (bridge(stream).unwrap(), holder)
+    }
+
+    /// Threads of this process, from one Toolhelp snapshot.
+    fn threads_of_this_process() -> usize {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        };
+
+        // SAFETY: takes plain flags and returns a handle this function owns.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        assert!(!snapshot.is_null() && snapshot != INVALID_HANDLE_VALUE);
+        let mut entry = THREADENTRY32 {
+            dwSize: u32::try_from(size_of::<THREADENTRY32>()).unwrap(),
+            ..THREADENTRY32::default()
+        };
+        let mut count = 0;
+        // SAFETY: `snapshot` is valid and `entry` is a live entry with its size set.
+        let mut more = unsafe { Thread32First(snapshot, &raw mut entry) } != 0;
+        while more {
+            if entry.th32OwnerProcessID == std::process::id() {
+                count += 1;
+            }
+            // SAFETY: as for Thread32First.
+            more = unsafe { Thread32Next(snapshot, &raw mut entry) } != 0;
+        }
+        // SAFETY: closes the handle opened above, once.
+        unsafe { CloseHandle(snapshot) };
+        count
+    }
+
+    /// Fifty bridges share one bridge thread, and each passes data both ways.
+    #[tokio::test]
+    async fn many_bridges_share_one_thread_and_all_pass_data_both_ways() {
+        let (_outer, folder) = holders_folder("");
+        let path = folder.join("s");
+        let listener = uds_windows::UnixListener::bind(&path).unwrap();
+        // Start the shared thread and warm the blocking pool before counting.
+        drop(hub().unwrap());
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        let before = threads_of_this_process();
+        let mut apps = Vec::new();
+        let mut holders = Vec::new();
+        for _ in 0..50 {
+            let (stream, _) = connect(&path).unwrap();
+            let (holder, _) = listener.accept().unwrap();
+            apps.push(bridge(stream).unwrap());
+            holders.push(holder);
+        }
+        let after = threads_of_this_process();
+        let payloads: Vec<Vec<u8>> = (0..50)
+            .map(|i| {
+                (0..1024)
+                    .map(|j| u8::try_from((i * 17 + j * 13) % 251).unwrap())
+                    .collect()
+            })
+            .collect();
+        let replies: Vec<Vec<u8>> = (0..50)
+            .map(|i| {
+                (0..512)
+                    .map(|j| u8::try_from((i * 29 + j * 7 + 3) % 251).unwrap())
+                    .collect()
+            })
+            .collect();
+        let holder_payloads = payloads.clone();
+        let holder_replies = replies.clone();
+        let holder_task = tokio::task::spawn_blocking(move || {
+            for ((holder, payload), reply) in holders
+                .iter_mut()
+                .zip(&holder_payloads)
+                .zip(&holder_replies)
+            {
+                let mut got = vec![0; payload.len()];
+                holder.read_exact(&mut got).unwrap();
+                assert_eq!(&got, payload);
+                holder.write_all(reply).unwrap();
+            }
+            holders
+        });
+        let mut tasks = Vec::new();
+        for ((app, payload), reply) in apps.into_iter().zip(payloads).zip(replies) {
+            tasks.push(tokio::spawn(async move {
+                let mut app = app;
+                app.write_all(&payload).await.unwrap();
+                let mut got = vec![0; reply.len()];
+                app.read_exact(&mut got).await.unwrap();
+                assert_eq!(got, reply);
+                app
+            }));
+        }
+        let mut kept = Vec::new();
+        for task in tasks {
+            kept.push(
+                tokio::time::timeout(Duration::from_secs(20), task)
+                    .await
+                    .expect("a bridge was delayed")
+                    .unwrap(),
+            );
+        }
+        let holders = holder_task.await.unwrap();
+        let grown = after.saturating_sub(before);
+        // Room for the test runner's own threads only: one thread per bridge
+        // would add 50 here.
+        assert!(
+            grown <= 12,
+            "50 bridges added {grown} threads (from {before} to {after})"
+        );
+        drop(kept);
+        drop(holders);
+    }
+
+    /// A session whose holder takes nothing, and one whose app reads nothing,
+    /// do not delay a third session.
+    #[tokio::test]
+    async fn a_stalled_session_does_not_delay_another() {
+        let (_outer, folder) = holders_folder("");
+        let (stalled_write, _idle_holder) = make_bridge(&folder, "a").await;
+        let mut stalled_write = stalled_write;
+        let writer = tokio::spawn(async move {
+            let chunk = vec![b'x'; BUFFER];
+            loop {
+                if stalled_write.write(&chunk).await.unwrap_or(0) == 0 {
+                    break;
+                }
+            }
+            stalled_write
+        });
+        let (no_reader, mut busy_holder) = make_bridge(&folder, "b").await;
+        let busy = tokio::task::spawn_blocking(move || {
+            let chunk = vec![b'y'; BUFFER];
+            while busy_holder.write_all(&chunk).is_ok() {}
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (mut third_app, mut third_holder) = make_bridge(&folder, "c").await;
+        let holder = tokio::task::spawn_blocking(move || {
+            let mut got = [0; 4];
+            third_holder.read_exact(&mut got).unwrap();
+            assert_eq!(&got, b"ping");
+            third_holder.write_all(b"pong").unwrap();
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            third_app.write_all(b"ping").await.unwrap();
+            let mut back = [0; 4];
+            third_app.read_exact(&mut back).await.unwrap();
+            assert_eq!(&back, b"pong");
+        })
+        .await
+        .expect("the third bridge was delayed");
+        holder.await.unwrap();
+        writer.abort();
+        let _ = writer.await;
+        drop(no_reader);
+        let _ = tokio::time::timeout(Duration::from_secs(5), busy).await;
+    }
+
+    /// Shutdown waits for more than one buffer to reach the holder, and the
+    /// holder's last output still arrives after it.
+    #[tokio::test]
+    async fn shutdown_waits_for_more_than_a_buffer_then_the_last_output_comes() {
+        let (_outer, folder) = holders_folder("");
+        let (mut app, mut holder) = make_bridge(&folder, "s").await;
+        let sent = vec![9_u8; 8 * BUFFER];
+        let sent_len = sent.len();
+        let (release, waiting) = std::sync::mpsc::channel::<()>();
+        let holder_task = tokio::task::spawn_blocking(move || {
+            waiting.recv().unwrap();
+            let mut got = 0;
+            let mut piece = [0_u8; 512];
+            loop {
+                match holder.read(&mut piece) {
+                    Ok(0) => break,
+                    Ok(n) => got += n,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => panic!("{error}"),
+                }
+            }
+            assert_eq!(got, sent_len);
+            holder.write_all(b"last words").unwrap();
+        });
+        let mut writer = tokio::spawn(async move {
+            app.write_all(&sent).await.unwrap();
+            let ended = app.shutdown().await;
+            (app, ended)
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut writer)
+                .await
+                .is_err(),
+            "the bridge took more than a buffer while the holder waited"
+        );
+        release.send(()).unwrap();
+        let (mut app, ended) = tokio::time::timeout(Duration::from_secs(10), writer)
+            .await
+            .expect("shutdown waited forever")
+            .unwrap();
+        ended.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), holder_task)
+            .await
+            .expect("the holder did not see the app's end")
+            .unwrap();
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), app.read_to_end(&mut rest))
+            .await
+            .expect("the last output did not come")
+            .unwrap();
+        assert_eq!(rest, b"last words");
+    }
+
+    /// Dropping the bridge while the holder takes nothing closes it at once
+    /// and the holder sees the end.
+    #[tokio::test]
+    async fn drop_closes_at_once_while_the_holder_takes_nothing() {
+        let (_outer, folder) = holders_folder("");
+        let (mut app, mut holder) = make_bridge(&folder, "s").await;
+        let chunk = vec![b'z'; BUFFER];
+        let mut sent = 0;
+        while let Ok(written) =
+            tokio::time::timeout(Duration::from_millis(300), app.write(&chunk)).await
+        {
+            sent += written.unwrap();
+        }
+        let started = Instant::now();
+        drop(app);
+        let received = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                holder
+                    .set_read_timeout(Some(Duration::from_secs(4)))
+                    .unwrap();
+                let mut rest = Vec::new();
+                holder.read_to_end(&mut rest).map(|_| rest.len())
+            }),
+        )
+        .await
+        .expect("the holder did not see the end")
+        .unwrap()
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "drop took {:?} to close the holder's end",
+            started.elapsed()
+        );
+        assert!(received < sent, "{received} of {sent}");
+    }
+
+    /// The holder closes while its data is still pending: the app reads all of
+    /// it, then the end.
+    #[tokio::test]
+    async fn a_closed_holder_leaves_all_its_data_then_the_end() {
+        let (_outer, folder) = holders_folder("");
+        let (mut app, mut holder) = make_bridge(&folder, "s").await;
+        let data: Vec<u8> = (0..BUFFER + 512)
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        let expected = data.clone();
+        let holder_task = tokio::task::spawn_blocking(move || {
+            holder.write_all(&data).unwrap();
+        });
+        holder_task.await.unwrap();
+        // Let the bridge buffer fill while the app reads nothing.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), app.read_to_end(&mut got))
+            .await
+            .expect("the app did not see the end")
+            .unwrap();
+        assert_eq!(got, expected);
+    }
+
+    /// An error on the socket reaches the write or the shutdown.
+    #[tokio::test]
+    async fn a_socket_error_reaches_the_write_or_the_shutdown() {
+        let (_outer, folder) = holders_folder("");
+        let (mut app, holder) = make_bridge(&folder, "s").await;
+        drop(holder);
+        let mut end = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), app.read_to_end(&mut end))
+            .await
+            .expect("the holder's close was not seen")
+            .unwrap();
+        assert_eq!(end, Vec::<u8>::new());
+        let data = vec![1_u8; 16 * BUFFER];
+        let written = tokio::time::timeout(Duration::from_secs(5), app.write_all(&data))
+            .await
+            .expect("writing after the holder closed hung");
+        let failed = if written.is_ok() {
+            let closed = tokio::time::timeout(Duration::from_secs(5), app.shutdown())
+                .await
+                .expect("shutting down after the holder closed hung");
+            closed.is_err()
+        } else {
+            true
+        };
+        assert!(
+            failed,
+            "the socket error did not reach the write or the shutdown"
+        );
+    }
+
+    /// An empty read has nothing to wait for.
+    #[tokio::test]
+    async fn reading_into_an_empty_buffer_finishes_without_waiting() {
+        let (_outer, folder) = holders_folder("");
+        let (mut app, _holder) = make_bridge(&folder, "s").await;
+        let mut empty: [u8; 0] = [];
+        let read = tokio::time::timeout(Duration::from_secs(1), app.read(&mut empty))
+            .await
+            .expect("an empty read waited for input");
+        assert_eq!(read.unwrap(), 0);
+    }
+
+    struct WakeCount(AtomicUsize);
+
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Waiter {
+        Read,
+        Write,
+        Shutdown,
+    }
+
+    struct Pending {
+        app: Bridged,
+        side: Waiter,
+        woken: Arc<WakeCount>,
+        waker: Waker,
+    }
+
+    impl Pending {
+        fn new(mut app: Bridged, side: Waiter) -> Self {
+            let woken = Arc::new(WakeCount(AtomicUsize::new(0)));
+            let waker = Waker::from(Arc::clone(&woken));
+            let mut cx = Context::from_waker(&waker);
+            if matches!(side, Waiter::Write) {
+                let fill = vec![0_u8; BUFFER];
+                assert!(matches!(
+                    Pin::new(&mut app).poll_write(&mut cx, &fill),
+                    Poll::Ready(Ok(n)) if n == BUFFER
+                ));
+            }
+            assert!(
+                matches!(poll_side(&mut app, side, &mut cx), Poll::Pending),
+                "{side:?} did not wait"
+            );
+            Self {
+                app,
+                side,
+                woken,
+                waker,
+            }
+        }
+
+        fn assert_failed_after_wake(&mut self) {
+            assert!(
+                self.woken.0.load(Ordering::SeqCst) > 0,
+                "{:?} waiter was not woken",
+                self.side
+            );
+            let mut cx = Context::from_waker(&self.waker);
+            match poll_side(&mut self.app, self.side, &mut cx) {
+                Poll::Ready(Err(_)) => {}
+                other => panic!("{:?} waiter did not get an error: {other:?}", self.side),
+            }
+        }
+    }
+
+    fn poll_side(app: &mut Bridged, side: Waiter, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match side {
+            Waiter::Read => {
+                let mut buf = [0_u8; 8];
+                let mut read = ReadBuf::new(&mut buf);
+                Pin::new(app).poll_read(cx, &mut read)
+            }
+            Waiter::Write => {
+                let data = [1_u8; 8];
+                match Pin::new(app).poll_write(cx, &data) {
+                    Poll::Ready(result) => Poll::Ready(result.map(|_| ())),
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+            Waiter::Shutdown => Pin::new(app).poll_shutdown(cx),
+        }
+    }
+
+    fn pending_waiters(hub: &Arc<Hub>, sides: &[Waiter]) -> (Vec<Pending>, Vec<UnixStream>) {
+        let mut waiters = Vec::new();
+        let mut holders = Vec::new();
+        for &side in sides {
+            let (stream, holder) = UnixStream::pair().unwrap();
+            let app = Hub::open(Arc::clone(hub), stream).unwrap();
+            waiters.push(Pending::new(app, side));
+            holders.push(holder);
+        }
+        (waiters, holders)
+    }
+
+    #[test]
+    fn a_stopped_hub_fails_pending_waiters_and_new_sessions() {
+        let hub = Hub::start_without_thread().unwrap();
+        let sides = [
+            Waiter::Read,
+            Waiter::Read,
+            Waiter::Write,
+            Waiter::Write,
+            Waiter::Shutdown,
+            Waiter::Shutdown,
+        ];
+        let (mut waiters, _holders) = pending_waiters(&hub, &sides);
+        drop(Stopped(Arc::clone(&hub)));
+        assert!(hub.is_failed());
+        for waiter in &mut waiters {
+            waiter.assert_failed_after_wake();
+        }
+        let (stream, _holder) = UnixStream::pair().unwrap();
+        assert!(Hub::open(Arc::clone(&hub), stream).is_err());
+    }
+
+    #[test]
+    fn a_wake_socket_failure_fails_pending_waiters_and_new_sessions() {
+        let hub = Hub::start_without_thread().unwrap();
+        let sides = [
+            Waiter::Read,
+            Waiter::Read,
+            Waiter::Write,
+            Waiter::Write,
+            Waiter::Shutdown,
+            Waiter::Shutdown,
+        ];
+        let (mut waiters, _holders) = pending_waiters(&hub, &sides);
+        let (stream, _trigger_holder) = UnixStream::pair().unwrap();
+        let mut trigger = Hub::open(Arc::clone(&hub), stream).unwrap();
+        hub.fail_wake();
+        let woken = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&woken));
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(
+            Pin::new(&mut trigger).poll_write(&mut cx, b"x"),
+            Poll::Ready(Err(_))
+        ));
+        assert!(hub.is_failed());
+        for waiter in &mut waiters {
+            waiter.assert_failed_after_wake();
+        }
+        let (stream, _holder) = UnixStream::pair().unwrap();
+        assert!(Hub::open(Arc::clone(&hub), stream).is_err());
     }
 }
