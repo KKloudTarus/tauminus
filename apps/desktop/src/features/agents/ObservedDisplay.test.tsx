@@ -702,7 +702,9 @@ it("keeps both running actions while Codex cancellation waits for confirmation",
   fakeAgents.report(key, { activity: "working" });
   source.put(observed({ sessionId: found!, cliId: "opencode", activity: "working" }));
   await expect.element(agents().getByRole("heading", { name: "Working (2)" })).toBeVisible();
-  await agents().getByRole("button", { name: /^Actions for/ }).click();
+  await agents()
+    .getByRole("button", { name: /^Actions for/ })
+    .click();
   await page.getByRole("menuitem", { name: "Cancel task" }).click();
   await expect.element(agents().getByRole("img", { name: "Working. Cancelling…" })).toBeVisible();
   await expect.element(agents().getByRole("heading", { name: "Working (2)" })).toBeVisible();
