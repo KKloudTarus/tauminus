@@ -1302,6 +1302,10 @@ mod tests {
         missing_after: std::sync::atomic::AtomicUsize,
         lists: std::sync::atomic::AtomicUsize,
         forgets: std::sync::atomic::AtomicUsize,
+        /// Only an older release of the helper is there.
+        older: std::sync::atomic::AtomicBool,
+        /// The program that the list names, `None` when it names none.
+        pid: Mutex<Option<u32>>,
         /// What the list says of the session, `None` when it has none.
         state: Mutex<Option<&'static str>>,
         stops: Mutex<std::collections::VecDeque<Stop>>,
@@ -1316,6 +1320,8 @@ mod tests {
                 missing_after: std::sync::atomic::AtomicUsize::new(usize::MAX),
                 lists: std::sync::atomic::AtomicUsize::new(0),
                 forgets: std::sync::atomic::AtomicUsize::new(0),
+                older: std::sync::atomic::AtomicBool::new(false),
+                pid: Mutex::new(Some(4711)),
                 state: Mutex::new(state),
                 stops: Mutex::new(stops.iter().copied().collect()),
                 launching: tokio::sync::Notify::new(),
@@ -1330,21 +1336,43 @@ mod tests {
         fn says(&self, command: &str) -> String {
             const FAILED: &str = "tauminus-it-failed\n";
             const WHOLE: &str = "tauminus-list-is-whole\n";
+            let older = self.0.older.load(Ordering::SeqCst);
             let mut state = self.0.state.lock().unwrap();
+            if command.contains("hold-connect") {
+                // Its holder does not answer.
+                return String::new();
+            }
             if command.contains("hold-list") {
                 let look = self.0.lists.fetch_add(1, Ordering::SeqCst);
                 if look >= self.0.missing_after.load(Ordering::SeqCst) {
-                    return format!(
-                        "{{\"folder\":\"/h\",\"missing\":true,\"lost_is_over\":true}}\n{WHOLE}"
-                    );
+                    let place = if older {
+                        r#"{"folder":"/h","missing":true}"#
+                    } else {
+                        r#"{"folder":"/h","missing":true,"lost_is_over":true}"#
+                    };
+                    return format!("{place}\n{WHOLE}");
                 }
                 let id = HeldId::from_bytes([1; 16]);
                 let row = state.map_or_else(String::new, |state| {
-                    format!(
-                        "{{\"id\":\"{id}\",\"state\":\"{state}\",\"record\":{{\"pid\":4711}}}}\n"
-                    )
+                    // The first helpers call a session lost also when nobody could tell.
+                    let state = if older && state == "orphaned" {
+                        "lost"
+                    } else {
+                        state
+                    };
+                    let record = self
+                        .0
+                        .pid
+                        .lock()
+                        .unwrap()
+                        .map_or_else(|| "null".to_owned(), |pid| format!(r#"{{"pid":{pid}}}"#));
+                    format!(r#"{{"id":"{id}","state":"{state}","record":{record}}}"#) + "\n"
                 });
-                let place = r#"{"folder":"/h","missing":false,"lost_is_over":true}"#;
+                let place = if older {
+                    r#"{"folder":"/h","missing":false}"#
+                } else {
+                    r#"{"folder":"/h","missing":false,"lost_is_over":true}"#
+                };
                 return format!("{place}\n{row}{WHOLE}");
             }
             if command.contains("hold-forget") {
@@ -1433,16 +1461,47 @@ mod tests {
             _: &'a HostId,
             _: Option<&'a Arc<dyn SshConnection>>,
         ) -> BoxFuture<'a, Result<String, NoHelper>> {
-            Box::pin(async { Ok("/h/guard".into()) })
+            let found = if self.0.older.load(Ordering::SeqCst) {
+                Err(NoHelper::Absent)
+            } else {
+                Ok("/h/guard".into())
+            };
+            Box::pin(async move { found })
         }
 
         fn older_helper<'a>(
             &'a self,
             _: &'a HostId,
             _: Option<&'a Arc<dyn SshConnection>>,
-            _: &'a str,
+            version: &'a str,
         ) -> BoxFuture<'a, Result<String, NoHelper>> {
-            unreachable!()
+            let found = if self.0.older.load(Ordering::SeqCst) && version != HELPER_VERSION {
+                Ok("/h/older".into())
+            } else {
+                Err(NoHelper::Absent)
+            };
+            Box::pin(async move { found })
+        }
+    }
+
+    /// What a first view of a session showed.
+    #[derive(Default)]
+    struct Views {
+        words: Mutex<Vec<u8>>,
+        screens: Mutex<Vec<crate::ScreenSnapshot>>,
+    }
+
+    impl crate::ports::OutputSink for Arc<Views> {
+        fn send_output(&self, _: u64, bytes: Vec<u8>) -> Result<(), crate::ports::SinkClosed> {
+            self.words.lock().unwrap().extend(bytes);
+            Ok(())
+        }
+
+        fn send_exit(&self, _: Option<u32>) {}
+
+        fn send_screen(&self, _: u64, snapshot: crate::ScreenSnapshot) -> bool {
+            self.screens.lock().unwrap().push(snapshot);
+            true
         }
     }
 
@@ -1478,6 +1537,109 @@ mod tests {
                 let over = tokio::time::timeout(Duration::from_secs(300), over).await;
                 assert!(over.is_ok(), "{what}: it is tried for ever");
                 assert_eq!((store.ending(), host.stops_left()), (left, 0), "{what}");
+            }
+        }
+    }
+
+    /// Three refusals leave the session for the next start of the app.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_refused_its_end_comes_back_with_its_warning_at_the_restart() {
+        use Stop::Refused;
+        for (state, older) in [("unreachable", false), ("orphaned", true)] {
+            let what = format!("{state}, older {older}");
+            let host = FakeHost::new(Some(state), &[Refused, Refused, Refused]);
+            host.0.older.store(older, Ordering::SeqCst);
+            *host.0.pid.lock().unwrap() = (!older).then_some(4711);
+            let store = Arc::new(PausedStore::default());
+            store.go(true);
+            let shells = shells(Arc::new(host.clone()), &store);
+            let saved = saved_host();
+            let id = HeldId::from_bytes([1; 16]);
+            let mut record = HostSession::new(id, &saved, &HeldNote::default());
+            if older {
+                record.helper = Some("0.0.6".to_owned());
+            }
+            shells.save(record).await.unwrap();
+            shells.end_later(id, &saved.id).await;
+            let over = async {
+                while store.ending() == Some(true) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            };
+            let over = tokio::time::timeout(Duration::from_secs(300), over).await;
+            assert!(over.is_ok(), "{what}: it is tried for ever");
+            assert_eq!(store.ending(), Some(false), "{what}");
+            assert_eq!(host.stops_left(), 0, "{what}");
+            drop(shells);
+
+            let restored = self::shells(Arc::new(host.clone()), &store);
+            let sessions = SessionManager::new(crate::SessionConfig::default());
+            assert!(restored.restore(&sessions, None).await, "{what}");
+            let shown = SessionId::new(u128::from_be_bytes(*id.as_bytes()));
+            assert!(
+                sessions.list().iter().any(|one| one.id == shown),
+                "{what}: the session comes back"
+            );
+            let kept = || {
+                store
+                    .load()
+                    .unwrap()
+                    .iter()
+                    .any(|one| one.id == id.to_string())
+            };
+            assert!(kept(), "{what}: the record is not lost");
+
+            if older {
+                let views = Arc::new(Views::default());
+                sessions.attach_view(shown, views.clone()).await.unwrap();
+                let warned = async {
+                    loop {
+                        let words = || {
+                            views
+                                .screens
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .any(|screen| screen.contents.contains("may still run"))
+                                || String::from_utf8_lossy(&views.words.lock().unwrap())
+                                    .contains("may still run")
+                        };
+                        let lost = sessions
+                            .list()
+                            .into_iter()
+                            .find(|one| one.id == shown)
+                            .is_some_and(|one| one.end.is_some_and(|end| end.lost));
+                        if words() && lost {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                };
+                let warned = tokio::time::timeout(Duration::from_secs(5), warned).await;
+                assert!(
+                    warned.is_ok(),
+                    "{what}: it says that its program may still run"
+                );
+                assert!(kept(), "{what}: the record stays until its tab is closed");
+            } else {
+                let away = async {
+                    loop {
+                        if sessions.away(shown).unwrap_or(false) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                };
+                let away = tokio::time::timeout(Duration::from_secs(5), away).await;
+                assert!(away.is_ok(), "{what}: it is out of reach again");
+                assert!(
+                    sessions
+                        .list()
+                        .into_iter()
+                        .find(|one| one.id == shown)
+                        .is_some_and(|one| one.end.is_none()),
+                    "{what}: the session is not lost"
+                );
             }
         }
     }
@@ -1566,7 +1728,7 @@ mod tests {
             1,
             "one remote session remains unresolved"
         );
-        assert!(began.elapsed() >= Duration::from_secs(10));
+        assert_eq!(began.elapsed(), Duration::from_secs(10));
         assert!(
             host.stops_left() < 97,
             "removal must continue past three refusals"

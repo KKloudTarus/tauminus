@@ -1002,6 +1002,62 @@ mod tests {
         assert!(entry(&files, id, &boot, Instant::now()).is_none());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_session_forgotten_while_a_list_retries_its_record_write_does_not_come_back() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use std::sync::Barrier;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let dir = TestDir::new();
+        let folder = dir.path().join("hold");
+        sys::create_private_dir(&folder).unwrap();
+        let boot = place::boot();
+        let barrier = Barrier::new(2);
+        for n in 0..50u8 {
+            let id = HeldId::from_bytes([n; 16]);
+            let files = Files::new(&folder, id);
+            let record = Record::of_this_process();
+            files.write_record(&record).unwrap();
+            let blocked = std::fs::File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(folder.join(format!("{id}.json")))
+                .unwrap();
+            assert!(files.note_record(&record).is_err());
+            // The first list cannot note the loss, and leaves its lock file.
+            let failed = entry(&files, id, &boot, Instant::now()).unwrap();
+            assert_eq!(failed.state, State::Lost, "round {n}");
+            assert!(files.known().record().unwrap().lost.is_none(), "round {n}");
+            assert!(files.lock().exists(), "round {n}");
+            drop(blocked);
+            std::thread::scope(|scope| {
+                let list = scope.spawn(|| {
+                    barrier.wait();
+                    let until = Instant::now() + Duration::from_secs(1);
+                    drop(entry(&files, id, &boot, until));
+                });
+                let forget = scope.spawn(|| {
+                    barrier.wait();
+                    drop_record(&folder, id, false)
+                });
+                list.join().unwrap();
+                let _ = forget.join().unwrap();
+            });
+            // Whichever won, a further forget removes what is left.
+            if files.known() != Known::Nothing {
+                drop_record(&folder, id, false).unwrap();
+            }
+            assert_eq!(files.known(), Known::Nothing, "round {n}");
+            let (after, _) = entries(&folder).unwrap();
+            assert!(
+                after.iter().all(|one| one.id != id.to_string()),
+                "round {n}: a later list brought the session back"
+            );
+            assert!(!files.lock().exists(), "round {n}: a lock file stays");
+        }
+    }
+
     fn written_by(holder: u32, holder_start: Option<u64>) -> Record {
         Record {
             holder,
