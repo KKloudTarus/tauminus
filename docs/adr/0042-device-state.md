@@ -257,7 +257,9 @@ rewrite, so an older device never erases a value that a newer one saved.
   also for a copy; a proof that holds only a length also needs the same native
   identity. A name is called missing only while nothing is there. A file that
   is there again without a matching proof is named as not verified as the
-  original. A journal from an older build has no proofs, so it cannot detect
+  original. Only the missing members' proofs are kept with the warning, so a
+  change to a remaining member is not detected once the missing one has been
+  verified. A journal from an older build has no proofs, so it cannot detect
   an archive that was rewritten in place, and a file put back stays unverified
   until dismissal. The "kept separately" list names only the
   archives it concerns. The 64-entry and 4096-byte bounds are applied when
