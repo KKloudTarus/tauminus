@@ -1545,6 +1545,387 @@ async fn a_one_shot_run_has_no_reader() {
     assert_eq!(readers.made(), 0);
 }
 
+/// An SSH shell attaches: there is no process of its to read.
+fn follows(world: &World, session: u64) -> Arc<PaneFeed> {
+    world
+        .feed()
+        .attach(
+            SessionId::new(session.into()),
+            &SessionMeta::of(SessionKind::Ssh),
+            None,
+        )
+        .unwrap()
+}
+
+/// The program in the pane prints one OSC 7501 report.
+fn says(pane: &PaneFeed, pairs: &str) {
+    pane.output(format!("\x1b]7501;{pairs}\x07").as_bytes());
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_ssh_panes_with_the_same_cli_stay_two_rows_and_nothing_is_read() {
+    let readers = Arc::new(Readers::default());
+    let world = World::reading(Arc::clone(&readers) as Arc<dyn ScreenModel>);
+    let first = follows(&world, 1);
+    let second = follows(&world, 2);
+    says(&first, "state=working:app=claude-code");
+    says(&second, "state=blocked:kind=permission:app=claude-code");
+    wait(60_000).await;
+    assert_eq!(world.activity(1), Some(Activity::Working));
+    assert_eq!(world.activity(2), Some(Activity::NeedsInput));
+    assert_ne!(world.row(1).unwrap().id, world.row(2).unwrap().id);
+    assert_eq!(world.probe.batches(), 0, "no process probe");
+    assert_eq!(world.probe.waits(), 0, "no exit wait");
+    assert_eq!(readers.made(), 0, "no screen reader");
+
+    world.end(1);
+    wait(10).await;
+    assert_eq!(world.shown(1), None);
+    assert_eq!(world.hub.detector(SessionId::new(1)), None);
+    assert_eq!(world.shown(2).as_deref(), Some("claude-code"));
+}
+
+/// A probe whose read returns only once the test drops the sender.
+struct Stuck(Mutex<std::sync::mpsc::Receiver<()>>);
+
+impl ForegroundProbe for Stuck {
+    fn capability(&self) -> ObserverCapability {
+        ObserverCapability::Supported
+    }
+
+    fn read(&self, _: &[ProbeRoot]) -> Vec<ForegroundRead> {
+        let _ = self.0.lock().unwrap().recv();
+        Vec::new()
+    }
+
+    fn watch_exit(
+        &self,
+        _: crate::ports::ProcessIdentity,
+        _: crate::ports::ExitCallback,
+    ) -> Result<Box<dyn crate::ports::ExitWatch>, crate::ports::ExitWatchError> {
+        Err(crate::ports::ExitWatchError::Gone)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_clear_ends_the_run_while_another_probe_never_returns() {
+    let hub = Arc::new(ObservationHub::new(ObserverMode::Passive));
+    hub.register_backend(HostRef::Local, ObserverCapability::Supported);
+    let (feed, queues) = Feed::new(Arc::clone(&hub));
+    let (release, stuck) = std::sync::mpsc::channel();
+    let probe = Arc::new(Stuck(Mutex::new(stuck)));
+    let task = tokio::spawn(Driver::new(Arc::clone(&hub), probe, queues).run());
+    let world = World {
+        hub,
+        probe: Arc::new(FakeProbe::new(ObserverCapability::Supported)),
+        feed: Some(feed),
+        task,
+    };
+    // A local pane whose attach read never comes back.
+    let _local = world
+        .feed()
+        .attach(SessionId::new(1), &SessionMeta::local(), Some(root(1)))
+        .unwrap();
+    let pane = follows(&world, 2);
+    // A blocking thread holds the paused clock: it is moved by hand.
+    let pass = async |ms| {
+        tokio::time::advance(Duration::from_millis(ms)).await;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+    };
+    pass(1000).await;
+    says(&pane, "state=working:app=claude-code");
+    pass(10).await;
+    says(&pane, "state=clear");
+    pass(10).await;
+    assert_eq!(world.activity(2), Some(Activity::Unknown));
+    pass(2900).await;
+    assert_eq!(world.shown(2).as_deref(), Some("claude-code"));
+    pass(200).await;
+    assert_eq!(world.shown(2), None);
+    drop(release);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_report_after_a_clear_keeps_the_run_and_a_second_clear_adds_no_time() {
+    let world = World::new();
+    let pane = follows(&world, 1);
+    says(&pane, "state=blocked:app=claude-code");
+    wait(10).await;
+    let id = world.row(1).unwrap().id;
+    says(&pane, "state=clear");
+    wait(1600).await;
+    says(&pane, "state=idle:app=claude-code");
+    wait(10_000).await;
+    assert_eq!(world.row(1).unwrap().id, id);
+    assert_eq!(world.activity(1), Some(Activity::Idle));
+
+    says(&pane, "state=clear");
+    wait(2000).await;
+    says(&pane, "state=clear");
+    wait(1100).await;
+    assert_eq!(world.shown(1), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_return_to_the_prompt_ends_a_followed_run() {
+    let world = World::new();
+    let pane = follows(&world, 1);
+    pane.submitted_lines(1);
+    says(&pane, "state=blocked:app=claude-code");
+    wait(10).await;
+    let first = world.row(1).unwrap().id;
+    pane.output(b"\x1b]133;D\x07");
+    wait(10).await;
+    assert_eq!(world.shown(1), None);
+
+    // The next command's report, behind a return in one batch.
+    pane.submitted_lines(1);
+    pane.output(b"\x1b]133;D\x07\x1b]7501;state=working:app=codex\x07");
+    wait(10).await;
+    assert_eq!(world.shown(1).as_deref(), Some("codex"));
+    assert_ne!(world.row(1).unwrap().id, first);
+}
+
+/// The task has not run yet: the notice from before the return must not take
+/// the report of the command after it.
+#[tokio::test(start_paused = true)]
+async fn a_return_queued_behind_a_notice_keeps_the_next_commands_run() {
+    let world = World::new();
+    let pane = follows(&world, 1);
+    wait(10).await;
+    pane.submitted_lines(1);
+    says(&pane, "state=working:app=claude-code");
+    pane.output(b"\x1b]133;D\x07");
+    says(&pane, "state=working:app=codex");
+    wait(10).await;
+    assert_eq!(world.shown(1).as_deref(), Some("codex"));
+}
+
+/// The queue was full at the return to the prompt: the return and the notice
+/// wait beside it, so the next command starts a new run even for the same
+/// product, and a later report still reaches it.
+#[tokio::test(start_paused = true)]
+async fn an_owed_return_and_notice_replace_a_followed_run_once_there_is_room() {
+    for next in ["codex", "claude-code"] {
+        let world = World::with_capacity(2);
+        let pane = follows(&world, 1);
+        let other = world.attach(2);
+        wait(3000).await;
+        pane.submitted_lines(1);
+        says(&pane, "state=working:app=claude-code");
+        wait(10).await;
+        let first = world.row(1).unwrap().id;
+        fill(&other);
+        pane.output(b"\x1b]133;D\x07");
+        says(&pane, &format!("state=working:app={next}"));
+        wait(10).await;
+        let second = world.row(1).unwrap().id;
+        assert_ne!(second, first, "{next}");
+        assert_eq!(world.shown(1).as_deref(), Some(next));
+        assert_eq!(world.activity(1), Some(Activity::Working));
+
+        says(&pane, &format!("state=blocked:app={next}"));
+        wait(10).await;
+        assert_eq!(world.row(1).unwrap().id, second, "{next}");
+        assert_eq!(world.activity(1), Some(Activity::NeedsInput));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_local_pane_with_no_root_is_followed() {
+    let world = World::new();
+    let pane = world
+        .feed()
+        .attach(SessionId::new(1), &SessionMeta::local(), None)
+        .unwrap();
+    says(&pane, "state=working:app=claude-code");
+    wait(5000).await;
+    assert_eq!(world.shown(1).as_deref(), Some("claude-code"));
+    assert_eq!(world.probe.batches(), 0);
+}
+
+/// What a holder paints of a session whose last report was `pairs`.
+fn paints(pane: &PaneFeed, pairs: &str) {
+    let picture = format!("\x1b]7501;state=clear\x07\x1b]7501;{pairs}\x07");
+    pane.status().repaint_start();
+    pane.status().repaint(picture.as_bytes(), false);
+    if pane.status().repaint_end() {
+        pane.reported();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_holders_picture_gives_no_new_result() {
+    const DONE: &str = "state=done:app=claude-code";
+    let world = World::new();
+    let pane = follows(&world, 1);
+    says(&pane, DONE);
+    wait(10).await;
+    let row = world.row(1).unwrap();
+    assert_eq!(row.status.result_serial, 1);
+    paints(&pane, DONE);
+    wait(10).await;
+    assert_eq!(world.row(1).unwrap(), row, "nothing is published again");
+
+    // Reattached by a new run of the app: the row is there, seen.
+    let again = follows(&world, 2);
+    paints(&again, DONE);
+    wait(10).await;
+    let row = world.row(2).unwrap();
+    assert!(!row.unseen(), "{row:?}");
+}
+
+/// Codex answers its trust question by withdrawing a child, with no root
+/// record yet: the row stays. Only a root `clear` takes it.
+#[tokio::test(start_paused = true)]
+async fn an_answered_trust_question_leaves_the_followed_row_idle() {
+    let lines: Vec<&str> =
+        include_str!("../../../../tauminus-agents/tests/fixtures/recordings/codex-answer.jsonl")
+            .lines()
+            .collect();
+    let printed = |line: usize| {
+        let (_, output): (f64, String) = serde_json::from_str(lines[line - 1]).unwrap();
+        output
+    };
+    let world = World::new();
+    let pane = follows(&world, 1);
+    pane.output(printed(87).as_bytes());
+    wait(4000).await;
+    assert_eq!(world.activity(1), Some(Activity::NeedsInput));
+    let id = world.row(1).unwrap().id;
+    pane.output(printed(88).as_bytes());
+    wait(10_000).await;
+    let row = world.row(1).unwrap();
+    assert_eq!((row.id, row.status.activity), (id, Activity::Idle));
+    assert_eq!((row.status.result, row.status.result_serial), (None, 0));
+
+    says(&pane, "state=clear");
+    wait(2900).await;
+    assert_eq!(world.activity(1), Some(Activity::Unknown));
+    wait(200).await;
+    assert_eq!(world.shown(1), None);
+}
+
+/// A program outside the catalog makes no row, so its report, live or in a
+/// holder's picture, leaves the records of the one that does.
+#[tokio::test(start_paused = true)]
+async fn another_programs_report_cannot_take_a_followed_rows_records() {
+    for clear in ["state=clear:app=claude-code", "state=clear"] {
+        let world = World::new();
+        let pane = follows(&world, 1);
+        says(&pane, "state=blocked:app=claude-code");
+        wait(10).await;
+        says(&pane, "state=working:app=htop");
+        paints(&pane, "state=working:app=htop");
+        wait(10_000).await;
+        assert_eq!(world.activity(1), Some(Activity::NeedsInput), "{clear}");
+        assert_eq!(pane.status().records().app(), Some("claude-code"));
+        says(&pane, clear);
+        wait(10).await;
+        assert_eq!(world.activity(1), Some(Activity::Unknown), "{clear}");
+        wait(3100).await;
+        assert_eq!(world.shown(1), None, "{clear}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_flood_of_reports_of_one_pane_leaves_room_for_the_others() {
+    let world = World::with_capacity(4);
+    let loud = follows(&world, 1);
+    let quiet = follows(&world, 2);
+    let mut changes = world.hub.subscribe();
+    for turn in 0..1000 {
+        let app = ["claude-code", "codex"][turn % 2];
+        says(&loud, &format!("state=blocked:app={app}"));
+    }
+    says(&quiet, "state=blocked:app=claude-code");
+    wait(10).await;
+    assert_eq!(world.activity(2), Some(Activity::NeedsInput));
+    assert_eq!(world.hub.snapshot().rows.len(), 2);
+    let mut published = 0;
+    while let Some(item) = changes.try_next() {
+        assert!(matches!(item, crate::observer::StreamItem::Change(_)));
+        published += 1;
+    }
+    // The records keep a bounded number of changes, so the hub hears as few.
+    assert!(published <= 25, "{published}");
+
+    // A later report still gets its notice.
+    says(&loud, "state=working:app=codex");
+    wait(10).await;
+    assert_eq!(world.activity(1), Some(Activity::Working));
+}
+
+fn link(pane: &PaneFeed, up: bool) {
+    pane.link(up);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_link_keeps_the_run_stale_and_the_same_session_brings_it_back() {
+    let world = World::new();
+    let pane = follows(&world, 1);
+    says(&pane, "state=blocked:kind=permission:app=claude-code");
+    wait(10).await;
+    let row = world.row(1).unwrap();
+
+    link(&pane, false);
+    wait(600_000).await;
+    let lost = world.row(1).unwrap();
+    assert_eq!((lost.id, lost.status.stale), (row.id, true));
+    assert_eq!(lost.status.activity, Activity::NeedsInput);
+
+    link(&pane, true);
+    wait(10).await;
+    let back = world.row(1).unwrap();
+    assert_eq!((back.id, back.status.stale), (row.id, false));
+    assert_eq!(back.status.activity, Activity::NeedsInput);
+    assert_eq!(world.hub.snapshot().rows.len(), 1);
+
+    // A new shell is another session, and so another row.
+    link(&pane, false);
+    let shell = follows(&world, 2);
+    says(&shell, "state=working:app=claude-code");
+    wait(10).await;
+    assert_ne!(world.row(2).unwrap().id, row.id);
+    assert!(world.row(1).unwrap().status.stale);
+
+    world.end(1);
+    wait(10).await;
+    assert_eq!(world.shown(1), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_clock_of_a_clear_stands_still_while_the_link_is_down() {
+    let world = World::new();
+    let pane = follows(&world, 1);
+    says(&pane, "state=working:app=claude-code");
+    wait(10).await;
+    says(&pane, "state=clear");
+    wait(1000).await;
+    link(&pane, false);
+    wait(60_000).await;
+    assert_eq!(world.shown(1).as_deref(), Some("claude-code"));
+    link(&pane, true);
+    wait(1900).await;
+    assert_eq!(world.shown(1).as_deref(), Some("claude-code"));
+    wait(200).await;
+    assert_eq!(world.shown(1), None);
+}
+
+/// A report still queued when the link dropped: what it shows is last known.
+#[tokio::test(start_paused = true)]
+async fn a_report_read_after_the_link_dropped_is_stale() {
+    let world = World::new();
+    let pane = follows(&world, 1);
+    wait(10).await;
+    says(&pane, "state=working:app=claude-code");
+    link(&pane, false);
+    wait(10).await;
+    assert!(world.row(1).unwrap().status.stale);
+}
+
 /// The app starts again while an agent runs in a shell its holder kept.
 #[tokio::test(start_paused = true)]
 async fn a_run_restored_from_a_picture_is_read() {
@@ -1768,6 +2149,115 @@ async fn a_resync_keeps_the_reports_of_an_unbound_pane() {
     pane.output(TRUST);
     wait(30_000).await;
     assert_eq!(world.activity(1), Some(Activity::NeedsInput));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_first_primary_prompt_removes_a_startup_report_on_a_followed_pane() {
+    let world = World::new();
+    let pane = follows(&world, 1);
+    says(&pane, "state=blocked:app=claude-code");
+    wait(10).await;
+    assert_eq!(world.activity(1), Some(Activity::NeedsInput));
+    pane.output(b"\x1b]133;A\x07");
+    wait(10).await;
+    assert_eq!(world.shown(1), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_normal_d_and_a_in_two_outputs_ends_a_followed_run_once() {
+    let world = World::new();
+    let pane = follows(&world, 1);
+    pane.submitted_lines(1);
+    says(&pane, "state=working:app=claude-code");
+    wait(10).await;
+    let first = world.row(1).unwrap();
+    pane.output(b"\x1b]133;D\x07");
+    pane.output(b"\x1b]133;A\x07");
+    wait(10).await;
+    assert_eq!(world.shown(1), None);
+    says(&pane, "state=working:app=codex");
+    wait(10).await;
+    let second = world.row(1).unwrap();
+    assert_eq!(second.status.cli.as_str(), "codex");
+    assert_eq!(second.generation.get(), first.generation.get() + 1);
+}
+
+/// A blocked followed run in pane 1, and a quiet local pane 2, with room for
+/// eight items.
+async fn blocked_followed_and_another() -> (World, Arc<PaneFeed>, Arc<PaneFeed>) {
+    let world = World::with_capacity(crate::observer::feed::MAX_SUBMITS);
+    let pane = follows(&world, 1);
+    let other = world.attach(2);
+    wait(3000).await;
+    pane.submitted_lines(1);
+    says(&pane, "state=blocked:app=claude-code");
+    wait(10).await;
+    assert_eq!(world.activity(1), Some(Activity::NeedsInput));
+    (world, pane, other)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_final_clear_with_no_room_ends_a_followed_run_after_three_seconds() {
+    let (world, pane, other) = blocked_followed_and_another().await;
+    fill(&other);
+    says(&pane, "state=clear");
+    wait(10).await;
+    assert_eq!(world.activity(1), Some(Activity::Unknown));
+    wait(2900).await;
+    assert_eq!(world.shown(1).as_deref(), Some("claude-code"));
+    wait(200).await;
+    assert_eq!(world.shown(1), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_primary_prompt_with_no_room_ends_a_followed_run_at_once() {
+    let (world, pane, other) = blocked_followed_and_another().await;
+    fill(&other);
+    pane.output(b"\x1b]133;A\x07");
+    wait(10).await;
+    assert_eq!(world.shown(1), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_working_report_with_no_room_updates_a_followed_run() {
+    let (world, pane, other) = blocked_followed_and_another().await;
+    fill(&other);
+    says(&pane, "state=working:app=claude-code");
+    wait(10).await;
+    assert_eq!(world.activity(1), Some(Activity::Working));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_repaint_of_another_product_replaces_the_followed_run() {
+    let world = World::new();
+    let pane = follows(&world, 1);
+    says(&pane, "state=working:app=claude-code");
+    wait(10).await;
+    let first = world.row(1).unwrap();
+    assert_eq!(first.status.cli.as_str(), "claude-code");
+    assert_eq!(first.status.activity, Activity::Working);
+
+    link(&pane, false);
+    wait(10).await;
+    assert!(world.row(1).unwrap().status.stale);
+    link(&pane, true);
+    paints(&pane, "state=working:app=codex");
+    wait(10).await;
+    let second = world.row(1).unwrap();
+    assert_ne!(second.id, first.id);
+    assert_ne!(second.generation, first.generation);
+    assert_eq!(second.status.cli.as_str(), "codex");
+    assert_eq!(second.status.activity, Activity::Working);
+    assert!(!second.status.stale);
+
+    let mut changes = world.hub.subscribe();
+    paints(&pane, "state=working:app=codex");
+    wait(10).await;
+    assert_eq!(world.row(1).unwrap(), second);
+    assert!(
+        changes.try_next().is_none(),
+        "no change on the same picture"
+    );
 }
 
 /// What a session does with a holder's picture: the feed reads its modes, and

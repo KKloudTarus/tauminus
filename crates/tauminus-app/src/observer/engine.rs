@@ -140,6 +140,16 @@
 //! sends no marks. A dropped link marks the run stale and stops reading until
 //! [`rebind`](RunTracker::rebind).
 //!
+//! # Panes known by their reports alone
+//!
+//! A pane with no process to read (#1184) is followed, not tracked: nothing
+//! above applies to it, so it has no read, exit wait or screen. Its reports
+//! go to the hub as they are drained. A `clear` makes its run Unknown, and
+//! [`CLEAR_ENDS_MS`] later the run ends unless a report came meanwhile. That
+//! clock has a timer of its own, which no read holds back. A return to the
+//! prompt ends the run at once. While the pane's connection is down its run
+//! is stale and the clock stands still.
+//!
 //! [`ForegroundProbe::read`]: crate::ports::ForegroundProbe::read
 
 use std::collections::{BTreeMap, HashMap};
@@ -177,6 +187,21 @@ pub const CHECK_MS: u64 = 150;
 pub const CHECK_SPACING_MS: u64 = 2000;
 /// Mode edges per [`CHECK_SPACING_MS`] that each get their own read.
 pub const EDGE_READS: usize = 3;
+/// How long after a `clear` a run known by its reports alone ends. Claude
+/// Code sends `clear` after its trust question and `idle` 1.6 s later.
+pub const CLEAR_ENDS_MS: u64 = 3000;
+
+/// A pane with no process to read: its reports are all there is.
+#[derive(Debug)]
+struct Followed {
+    generation: RunGeneration,
+    /// The session's OSC 7501 records.
+    status: Arc<PaneStatus>,
+    /// When the run that said `clear` ends, while the link is up.
+    ends: Option<u64>,
+    /// When the link dropped.
+    down: Option<u64>,
+}
 
 /// What the session path saw. The time comes with the call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -796,6 +821,7 @@ impl Pane {
 #[derive(Debug, Default)]
 pub struct RunTracker {
     panes: HashMap<SessionId, Pane>,
+    followed: HashMap<SessionId, Followed>,
     last_ticket: u64,
     /// The last status report's number.
     reports: u64,
@@ -820,11 +846,148 @@ impl RunTracker {
         }
     }
 
+    /// The attach path claimed `session` with no process to read.
+    pub fn follow(
+        &mut self,
+        session: SessionId,
+        generation: RunGeneration,
+        status: Arc<PaneStatus>,
+    ) {
+        let pane = Followed {
+            generation,
+            status,
+            ends: None,
+            down: None,
+        };
+        self.followed.insert(session, pane);
+    }
+
+    /// Whether the pane is known by its reports alone.
+    pub fn follows(&self, session: SessionId) -> bool {
+        self.followed.contains_key(&session)
+    }
+
+    /// One change of a followed pane's records, seen at `now`. `painted`
+    /// when a holder's picture made it.
+    pub fn follow_report(
+        &mut self,
+        batch: &mut Batch<'_>,
+        session: SessionId,
+        change: StatusChange,
+        painted: bool,
+        now: u64,
+    ) {
+        let Some(pane) = self.followed.get_mut(&session) else {
+            return;
+        };
+        let result = match change {
+            StatusChange::Report { report, at, .. } => {
+                self.reports += 1;
+                let stamp = Stamp {
+                    seq: self.reports,
+                    at,
+                };
+                batch
+                    .followed_report(session, pane.generation, &report, stamp, painted)
+                    .map(|generation| {
+                        if generation != pane.generation {
+                            (pane.generation, pane.ends) = (generation, None);
+                        }
+                        if report.state == tauminus_domain::osc_status::StatusState::Clear {
+                            // A second `clear` does not wind the clock back.
+                            // While the link is down it starts once it is up.
+                            let from = pane.down.unwrap_or(now);
+                            pane.ends.get_or_insert(from + CLEAR_ENDS_MS);
+                        } else {
+                            pane.ends = None;
+                        }
+                    })
+                    // Read after the link dropped: still last known.
+                    .and_then(|()| match pane.down {
+                        Some(_) => batch.mark_stale(session, pane.generation),
+                        None => Ok(()),
+                    })
+            }
+            StatusChange::Gap => batch.followed_gap(session, pane.generation),
+            StatusChange::StillWorking { .. } => Ok(()),
+        };
+        // The managed path took the pane, or it ended.
+        if matches!(result, Err(Rejected::Managed | Rejected::UnknownSession)) {
+            self.followed.remove(&session);
+        }
+    }
+
+    /// A followed pane's connection was lost or is back at `now`. Lost: its
+    /// run is stale, not ended. Back: the same run, and what was left of a
+    /// `clear`'s wait.
+    pub fn link(&mut self, batch: &mut Batch<'_>, session: SessionId, up: bool, now: u64) {
+        let Some(pane) = self.followed.get_mut(&session) else {
+            return;
+        };
+        let result = if up {
+            if let Some(since) = pane.down.take() {
+                pane.ends = pane.ends.map(|ends| ends + now.saturating_sub(since));
+            }
+            batch.reports_back(session, pane.generation)
+        } else {
+            pane.down.get_or_insert(now);
+            batch.mark_stale(session, pane.generation)
+        };
+        if result.is_err() {
+            self.followed.remove(&session);
+        }
+    }
+
+    /// A followed pane's command ended: its run goes.
+    pub fn end_followed(&mut self, batch: &mut Batch<'_>, session: SessionId) {
+        let Some(pane) = self.followed.get_mut(&session) else {
+            return;
+        };
+        pane.ends = None;
+        match batch.advance(session, pane.generation) {
+            Ok(next) => pane.generation = next,
+            Err(_) => {
+                self.followed.remove(&session);
+            }
+        }
+    }
+
+    /// When the next followed run ends by its `clear`.
+    pub fn next_end(&self) -> Option<u64> {
+        self.followed
+            .values()
+            .filter(|pane| pane.down.is_none())
+            .filter_map(|pane| pane.ends)
+            .min()
+    }
+
+    /// Ends the followed runs whose `clear` is [`CLEAR_ENDS_MS`] old.
+    pub fn end_due(&mut self, batch: &mut Batch<'_>, now: u64) {
+        let due: Vec<_> = self
+            .followed
+            .iter()
+            .filter(|(_, pane)| pane.down.is_none() && pane.ends.is_some_and(|ends| ends <= now))
+            .map(|(&session, _)| session)
+            .collect();
+        for session in due {
+            self.end_followed(batch, session);
+        }
+    }
+
     /// The pane's records have a change. For a bound run of the records'
     /// command, the changes to [`apply_report`](Self::apply_report), one batch
-    /// each. Otherwise they stay in the records, and a window opens at `now`
-    /// to find the run, or to see whether the bound one is still in front.
+    /// each; for a followed pane, to [`follow_report`](Self::follow_report)
+    /// when the records are still on `command`. Otherwise they stay in the
+    /// records, and a window opens at `now` to find the run, or to see whether
+    /// the bound one is still in front.
     pub fn reported(&mut self, session: SessionId, command: u64, now: u64) -> Vec<StatusChange> {
+        if let Some(pane) = self.followed.get(&session) {
+            let mut records = pane.status.records();
+            if records.command() != command {
+                return Vec::new();
+            }
+            return records.drain();
+        }
         let Some(pane) = self.panes.get_mut(&session) else {
             return Vec::new();
         };
@@ -1004,6 +1167,7 @@ impl RunTracker {
     /// For a dropped link this comes after its reconnect window, never at
     /// the drop: a later [`rebind`](Self::rebind) needs the run kept here.
     pub fn forget(&mut self, session: SessionId) -> Vec<Action> {
+        self.followed.remove(&session);
         if self.panes.remove(&session).is_some() {
             vec![Action::DropWatch { session }]
         } else {
@@ -1013,9 +1177,13 @@ impl RunTracker {
 
     /// The switch went off: every wait goes and no work is left.
     pub fn shutdown(&mut self) -> Vec<Action> {
+        // A followed pane has no wait, and its claim goes the same way.
+        let followed = self.followed.drain().map(|(session, _)| session);
         self.panes
             .drain()
-            .map(|(session, _)| Action::DropWatch { session })
+            .map(|(session, _)| session)
+            .chain(followed)
+            .map(|session| Action::DropWatch { session })
             .collect()
     }
 

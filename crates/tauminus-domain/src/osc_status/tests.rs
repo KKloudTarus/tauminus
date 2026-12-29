@@ -690,7 +690,7 @@ fn a_child_counts_only_while_it_waits_and_the_root_shows_again() {
 /// Codex at its trust question: only a child record, withdrawn by a clear
 /// that names no program.
 #[test]
-fn a_child_alone_leaves_nothing_behind() {
+fn a_child_alone_leaves_the_program_idle() {
     let mut records = StatusRecords::default();
     apply_pairs(
         &mut records,
@@ -699,9 +699,12 @@ fn a_child_alone_leaves_nothing_behind() {
     apply_pairs(&mut records, "state=clear:id=startup/trust");
     assert_eq!(
         drained(&mut records),
-        [Some(PERMISSION), Some(StatusState::Clear)]
+        [Some(PERMISSION), Some(StatusState::Idle)]
     );
-    assert_eq!(records.effective(), None);
+    assert_eq!(records.effective(), Some(StatusState::Idle));
+    // A holder's picture says so too.
+    let back = read_back(&records.encode());
+    assert_eq!(back.effective(), Some(StatusState::Idle));
 }
 
 #[test]
@@ -773,7 +776,7 @@ fn at_most_sixteen_children_wait() {
         &format!("id=c{}:state=clear", MAX_WAITING - 1),
     );
     // The seventeenth and later never counted.
-    assert_eq!(records.effective(), None);
+    assert_eq!(records.effective(), Some(StatusState::Idle));
 }
 
 #[test]

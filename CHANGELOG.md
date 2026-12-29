@@ -10,6 +10,13 @@ and this project adheres to
 
 ### Added
 
+- A CLI typed into an SSH or WSL terminal, or a macOS one, shows in its row
+  whether it works, waits for you or finished when it sends OSC 7501 status
+  reports, as Claude Code, Codex and OpenCode do. The terminal answers the
+  status query over SSH too. A lost connection keeps the row, marked last
+  known. Any program that prints a valid report there can add a wrong row; it
+  goes at the next prompt with shell integration, or with the pane
+  ([#1184](https://github.com/KKloudTarus/tauminus/issues/1184)).
 - A CLI that sends no status reports, such as Gemini CLI or GitHub Copilot CLI,
   typed into a local terminal shows from its screen whether it works, waits for
   you or is idle. The screen rules are Herdr's (Apache-2.0), for 13 agent CLIs,

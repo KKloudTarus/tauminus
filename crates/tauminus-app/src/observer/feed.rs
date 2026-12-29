@@ -2,13 +2,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The session path's side of the producer (issue #1046, ADR 0051): what a
-//! local session tells the observer, and how it gets there without slowing
-//! the session.
+//! local or SSH session tells the observer, and how it gets there without
+//! slowing the session.
 //!
 //! [`Feed`] is set on the [`SessionManager`](crate::SessionManager) once.
-//! Each local session claims its pane in the attach path, before its handle
-//! reaches the view ([`Feed::attach`]), and a pane the observer owns gets a
-//! [`PaneFeed`]. The session calls it with what the view is shown, the
+//! Each such session claims its pane in the attach path, before its handle
+//! reaches the view ([`Feed::attach`]), and gets a [`PaneFeed`] when the
+//! observer owns the pane or follows its reports. A local pane with a probe
+//! root on a supported backend is owned. An SSH pane, and a local one with
+//! no such root (a WSL shell, or macOS), is followed by its reports alone
+//! (#1184): of its evidence only the return to the prompt is sent. Telnet,
+//! serial and Mosh panes are neither. The session calls the feed with what
+//! the view is shown, the
 //! same batches the taps hear, and with each write it accepts. It is not a
 //! reader of its own and keeps no text: two scanners whose state is a mode
 //! and a few bytes find OSC 133 marks ([`MarkScanner`]) and interactive
@@ -40,7 +45,13 @@
 //! to the prompt left in its records: the first, which a bound run is in, and
 //! the latest. Claims and session ends go on a queue of their own that is never
 //! full: one item at each end of a session, so it holds at most two per session
-//! alive.
+//! alive. A followed pane's link goes there too: a held session says it once
+//! each time its holder is lost or back, never on the word of the program in it.
+//!
+//! A followed pane takes no room in the evidence queue: all it says waits beside
+//! it and is taken together. So what its ended commands left goes first, then
+//! its latest return to the prompt, then the notice of what came since, and a
+//! flood of its reports leaves the queue to the others.
 //!
 //! Each line a write ends outside a bracketed paste is one submit, a CRLF
 //! once, up to [`MAX_SUBMITS`] for one write. A prompt return is sent once per return:
@@ -106,10 +117,11 @@ use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 
 use super::engine::Evidence;
-use super::{DetectorClaim, ObservationHub, PaneAttach};
+use super::{DetectorClaim, ObservationHub, Observations, PaneAttach};
 use crate::pane_status::PaneStatus;
 use crate::ports::{
-    ConnectionInstance, MakeReader, OutputTap, PaneBinding, ProbeRoot, Repaint, RunGeneration,
+    ConnectionInstance, MakeReader, ObserverCapability, OutputTap, PaneBinding, ProbeRoot, Repaint,
+    RunGeneration,
 };
 
 /// Evidence items queued for the observer, across every session.
@@ -130,6 +142,20 @@ pub enum Lifecycle {
         status: Arc<PaneStatus>,
         /// Its screen, for a reader.
         screen: Arc<ScreenSlot>,
+    },
+    /// A pane with no process to read: the observer follows its reports from
+    /// `generation`.
+    Follow {
+        session: SessionId,
+        generation: RunGeneration,
+        /// The session's OSC 7501 records.
+        status: Arc<PaneStatus>,
+    },
+    /// A followed pane's connection was lost, or is back.
+    Link {
+        session: SessionId,
+        up: bool,
+        at: Instant,
     },
     /// The session ended. Its claim, whatever it was, is the observer's to
     /// release.
@@ -160,10 +186,12 @@ pub enum Observed {
         prompted: Option<Instant>,
         at: Instant,
     },
-    /// The session's OSC 7501 records have a change to drain.
+    /// The session's OSC 7501 records have a change to drain. `painted` when
+    /// a holder's picture made it rather than new output.
     Status {
         session: SessionId,
         command: u64,
+        painted: bool,
         at: Instant,
     },
     /// What waited in the records when a return to the prompt cleared them.
@@ -188,7 +216,7 @@ pub struct Updates {
 #[derive(Debug, Default)]
 pub struct Update {
     /// The latest resync. It stands for all older evidence, also what is still
-    /// queued.
+    /// queued. Of a followed pane, its latest return to the prompt.
     pub resync: Option<Observed>,
     /// The latest [`Observed::Status`].
     pub report: Option<Observed>,
@@ -213,7 +241,8 @@ impl Updates {
     }
 
     /// `item` takes the place of the pane's last one of its kind; of what ended
-    /// commands left, the first stays. A pane that waits already is not
+    /// commands left, the first stays. A notice is `painted` only if the one it
+    /// replaces was too. A pane that waits already is not
     /// announced again, so a flood in many panes does not make them wait for
     /// each other.
     fn put(&self, pane: &Arc<Mutex<Update>>, item: Observed) {
@@ -221,7 +250,20 @@ impl Updates {
         let waits =
             update.resync.is_some() || update.report.is_some() || update.cleared[0].is_some();
         match item {
-            Observed::Status { .. } => update.report = Some(item),
+            Observed::Status {
+                session,
+                command,
+                painted,
+                at,
+            } => {
+                let new = matches!(update.report, Some(Observed::Status { painted: false, .. }));
+                update.report = Some(Observed::Status {
+                    session,
+                    command,
+                    painted: painted && !new,
+                    at,
+                });
+            }
             Observed::Cleared { .. } => {
                 // The changes the notice told of went with the clear.
                 update.report = None;
@@ -354,7 +396,7 @@ impl ScreenSlot {
     }
 }
 
-/// Claims local panes as they attach and makes their feeds.
+/// Claims local and SSH panes as they attach and makes their feeds.
 #[derive(Debug)]
 pub struct Feed {
     hub: Arc<ObservationHub>,
@@ -387,47 +429,69 @@ impl Feed {
         )
     }
 
-    /// Claims the pane of a session attaching now. Only a local session is
-    /// claimed: another transport's pane keeps the original path and has no
-    /// claim. `None` unless the observer owns the pane; a claimed session
-    /// is then reported through [`Self::ended`] all the same.
+    /// Claims the pane of a session attaching now: a local or SSH one, since
+    /// another transport may not have a terminal program at its other end.
+    /// `None` unless the observer owns the pane or follows its reports; a
+    /// claimed session is then reported through [`Self::ended`] all the same.
     pub fn attach(
         &self,
         session: SessionId,
         meta: &SessionMeta,
         root: Option<ProbeRoot>,
     ) -> Option<Arc<PaneFeed>> {
-        if meta.kind != SessionKind::Local {
+        if !matches!(meta.kind, SessionKind::Local | SessionKind::Ssh) {
             return None;
         }
-        let claim = self.hub.claim(PaneAttach {
-            binding: PaneBinding {
-                host: HostRef::Local,
-                instance: ConnectionInstance::LOCAL,
-                session,
-                pane: None,
-            },
-            root,
-            managed: meta.agent,
-        });
-        let (DetectorClaim::Observer { generation }, Some(root)) = (claim, root) else {
-            return None;
+        let host = match meta.saved_host() {
+            Some(id) if meta.kind == SessionKind::Ssh => HostRef::Saved(id.clone()),
+            _ => HostRef::Local,
         };
-        let status = Arc::<PaneStatus>::default();
-        let screen = Arc::<ScreenSlot>::default();
-        let _ = self.lifecycle.send(Lifecycle::Track {
+        let binding = PaneBinding {
+            host,
+            instance: ConnectionInstance::LOCAL,
             session,
-            root,
-            generation,
-            at: Instant::now(),
-            status: Arc::clone(&status),
-            screen: Arc::clone(&screen),
+            pane: None,
+        };
+        // A root of an SSH stream would be a process of this computer's.
+        let root = root.filter(|_| {
+            meta.kind == SessionKind::Local
+                && self.hub.capability(&HostRef::Local) == ObserverCapability::Supported
         });
+        let status = Arc::new(PaneStatus::observed());
+        let screen = Arc::<ScreenSlot>::default();
+        let track = match root {
+            Some(root) => {
+                let claim = self.hub.claim(PaneAttach {
+                    binding,
+                    root: Some(root),
+                    managed: meta.agent,
+                });
+                let DetectorClaim::Observer { generation } = claim else {
+                    return None;
+                };
+                Lifecycle::Track {
+                    session,
+                    root,
+                    generation,
+                    at: Instant::now(),
+                    status: Arc::clone(&status),
+                    screen: Arc::clone(&screen),
+                }
+            }
+            None => Lifecycle::Follow {
+                session,
+                generation: self.hub.claim_reports(binding, meta.agent)?,
+                status: Arc::clone(&status),
+            },
+        };
+        let _ = self.lifecycle.send(track);
         Some(Arc::new(PaneFeed {
             session,
+            reports_only: root.is_none(),
             screen,
             status,
             evidence: self.evidence.clone(),
+            lifecycle: self.lifecycle.downgrade(),
             updates: Arc::clone(&self.updates),
             update: Arc::default(),
             state: Mutex::new(PaneState::default()),
@@ -438,7 +502,7 @@ impl Feed {
 
     /// A session attached while the feed was set ended.
     pub fn ended(&self, session: SessionId, kind: SessionKind) {
-        if kind == SessionKind::Local {
+        if matches!(kind, SessionKind::Local | SessionKind::Ssh) {
             let _ = self.lifecycle.send(Lifecycle::Ended { session });
         }
     }
@@ -563,9 +627,13 @@ fn switch_evidence(state: &mut PaneState, switch: Switch, batch: &mut Vec<Pendin
 #[derive(Debug)]
 pub struct PaneFeed {
     session: SessionId,
+    /// No process of the pane is read: its reports are followed.
+    reports_only: bool,
     status: Arc<PaneStatus>,
     screen: Arc<ScreenSlot>,
     evidence: mpsc::Sender<Observed>,
+    /// Weak: the observer's task ends with the feed, not with the sessions.
+    lifecycle: mpsc::WeakUnboundedSender<Lifecycle>,
     updates: Arc<Updates>,
     /// What this pane has in `updates`.
     update: Arc<Mutex<Update>>,
@@ -732,6 +800,22 @@ impl PaneFeed {
         &self.screen
     }
 
+    /// The session's connection was lost (`up` false), or the same session is
+    /// reached again. Only a followed pane says so: the observer reads an
+    /// owned one.
+    pub fn link(&self, up: bool) {
+        if !self.reports_only {
+            return;
+        }
+        if let Some(lifecycle) = self.lifecycle.upgrade() {
+            let _ = lifecycle.send(Lifecycle::Link {
+                session: self.session,
+                up,
+                at: Instant::now(),
+            });
+        }
+    }
+
     /// The view is shown `bytes`. Called on the session's pump. Returns
     /// whether they asked the status query.
     pub fn output(&self, bytes: &[u8]) -> bool {
@@ -755,7 +839,11 @@ impl PaneFeed {
                 }
                 Pending::Report(report) => changed |= self.status.report(report),
                 Pending::Returned => {
-                    self.clear(at);
+                    let active = self.clear(at);
+                    if self.reports_only && active {
+                        kept.retain(|&earlier| earlier != Evidence::PromptReturn);
+                        kept.push(Evidence::PromptReturn);
+                    }
                     changed = false;
                 }
             }
@@ -772,45 +860,49 @@ impl PaneFeed {
             }
         }
         if changed {
-            self.status_notice(at);
+            self.status_notice(false, at);
         }
         asked
     }
 
     /// The command ended, and its records go. A run of that command still
     /// hears what waited, such as its `done`; with no such run it is lost.
-    fn clear(&self, at: Instant) {
-        let (command, changes) = {
+    /// Returns whether the records named a program before clearing.
+    fn clear(&self, at: Instant) -> bool {
+        let (named, command, changes) = {
             let mut records = self.status.records();
-            (records.command(), records.end_command())
+            let named = records.app().is_some();
+            let command = records.command();
+            (named, command, records.end_command())
         };
-        if changes.is_empty() {
-            return;
+        if !changes.is_empty() {
+            let item = Observed::Cleared {
+                session: self.session,
+                command,
+                changes,
+                at,
+            };
+            if let Some(item) = self.offer(item) {
+                self.updates.put(&self.update, item);
+            }
         }
-        let item = Observed::Cleared {
-            session: self.session,
-            command,
-            changes,
-            at,
-        };
-        if let Some(item) = self.offer(item) {
-            self.updates.put(&self.update, item);
-        }
+        named
     }
 
     /// The session's records changed by other than its output: its holder
     /// painted them. Called on the session's pump.
     pub fn reported(&self) {
-        self.status_notice(Instant::now());
+        self.status_notice(true, Instant::now());
     }
 
     /// The records have a change. It is not evidence the tracker counts, so a
     /// notice that finds no room needs no resync: the records keep the changes,
     /// and one notice waits, room or not, until the observer takes it.
-    fn status_notice(&self, at: Instant) {
+    fn status_notice(&self, painted: bool, at: Instant) {
         let item = Observed::Status {
             session: self.session,
             command: self.status.records().command(),
+            painted,
             at,
         };
         let waits = locked(&self.update).report.is_some();
@@ -826,6 +918,11 @@ impl PaneFeed {
     /// what the session had already changes nothing. Output from before the
     /// picture must have come to [`Self::output`] by its end.
     pub fn repaint(&self, paint: &Repaint) {
+        // A followed pane has no modes to read: its records, read apart, say
+        // what the picture holds.
+        if self.reports_only {
+            return;
+        }
         let mut picture = self.picture.lock().unwrap_or_else(PoisonError::into_inner);
         match paint {
             Repaint::Start { .. } => {
@@ -880,6 +977,10 @@ impl PaneFeed {
         let state = &mut *state;
         state.front.submitted();
         state.typed = true;
+        // With no process to read, a line is no evidence.
+        if self.reports_only {
+            return;
+        }
         let at = Instant::now();
         let input = state.front == Front::Command;
         if input && state.fresh.any() && locked(&self.update).resync.is_some() {
@@ -900,13 +1001,22 @@ impl PaneFeed {
 
     /// Whether the evidence was queued. When not, a resync has to stand for it.
     fn send(&self, state: &mut PaneState, evidence: Evidence, at: Instant) -> bool {
-        self.offer(Observed::Evidence {
+        let item = Observed::Evidence {
             session: self.session,
             number: state.number(),
             evidence,
             at,
-        })
-        .is_none()
+        };
+        if self.reports_only {
+            // With no process to read, only the return to the prompt matters.
+            if evidence == Evidence::PromptReturn
+                && let Some(item) = self.offer(item)
+            {
+                self.updates.put(&self.update, item);
+            }
+            return true;
+        }
+        self.offer(item).is_none()
     }
 
     /// The observer starts again from the running command's modes, whether the
@@ -924,9 +1034,13 @@ impl PaneFeed {
         }
     }
 
-    /// Queues the item, or gives it back when there is no room. An observer
-    /// that is gone reads nothing and needs none.
+    /// Queues the item, or gives it back to wait beside the queue: when there
+    /// is no room, and always for a followed pane, so that its items keep their
+    /// order. An observer that is gone reads nothing and needs none.
     fn offer(&self, item: Observed) -> Option<Observed> {
+        if self.reports_only {
+            return (!self.evidence.is_closed()).then_some(item);
+        }
         match self.evidence.try_send(item) {
             Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => None,
             Err(mpsc::error::TrySendError::Full(item)) => Some(item),

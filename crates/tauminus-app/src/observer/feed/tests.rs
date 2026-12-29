@@ -52,14 +52,18 @@ fn drain(queues: &mut FeedQueues) -> Vec<Result<Evidence, bool>> {
     let mut out = Vec::new();
     let mut resynced = 0;
     for update in queues.updates.take() {
-        if let Some(Observed::Resync {
-            number,
-            interactive,
-            ..
-        }) = update.resync
-        {
-            resynced = number;
-            out.push(Err(interactive));
+        match update.resync {
+            Some(Observed::Resync {
+                number,
+                interactive,
+                ..
+            }) => {
+                resynced = number;
+                out.push(Err(interactive));
+            }
+            // A followed pane's return waits there.
+            Some(Observed::Evidence { evidence, .. }) => out.push(Ok(evidence)),
+            _ => {}
         }
     }
     while let Ok(item) = queues.evidence.try_recv() {
@@ -78,56 +82,74 @@ const FRESH: Evidence = Evidence::ModeEdge { fresh: true };
 const INHERITED: Evidence = Evidence::ModeEdge { fresh: false };
 
 #[test]
-fn claims_only_a_local_pane_with_a_root() {
+fn claims_a_local_pane_with_a_root_and_follows_one_without_or_over_ssh() {
     let (hub, feed, mut queues) = passive(8);
-    // Managed, with no root (a WSL shell), and another transport.
     let managed = SessionMeta {
         agent: true,
         ..SessionMeta::local()
     };
+    let over_ssh = SessionMeta::of(SessionKind::Ssh);
+    let launched_over_ssh = SessionMeta {
+        agent: true,
+        ..over_ssh.clone()
+    };
     assert!(feed.attach(session(1), &managed, Some(ROOT)).is_none());
-    assert_eq!(hub.detector(session(1)), Some(DetectorClaim::Managed));
-    assert!(
-        feed.attach(session(2), &SessionMeta::local(), None)
-            .is_none()
-    );
-    assert_eq!(
-        hub.detector(session(2)),
-        Some(DetectorClaim::Legacy(UnsupportedReason::Remote))
-    );
-    assert!(
-        feed.attach(session(3), &SessionMeta::of(SessionKind::Ssh), Some(ROOT))
-            .is_none()
-    );
-    assert_eq!(hub.detector(session(3)), None, "not claimed");
+    assert!(feed.attach(session(2), &launched_over_ssh, None).is_none());
+    for raw in 1..=2 {
+        assert_eq!(hub.detector(session(raw)), Some(DetectorClaim::Managed));
+    }
+    for kind in [SessionKind::Telnet, SessionKind::Serial, SessionKind::Mosh] {
+        let meta = SessionMeta::of(kind);
+        assert!(feed.attach(session(3), &meta, None).is_none());
+        assert_eq!(hub.detector(session(3)), None, "{kind:?} is not claimed");
+        feed.ended(session(3), kind);
+    }
     assert!(queues.lifecycle.try_recv().is_err(), "nothing to track");
 
-    pane(&feed, &mut queues, 4);
+    // A WSL shell has no root, and an SSH stream's would not be of its host.
+    // The view keeps the path it had.
+    for (raw, meta, root) in [(4, SessionMeta::local(), None), (5, over_ssh, Some(ROOT))] {
+        assert!(feed.attach(session(raw), &meta, root).is_some());
+        assert_eq!(
+            hub.detector(session(raw)),
+            Some(DetectorClaim::Legacy(UnsupportedReason::Remote))
+        );
+        assert!(matches!(
+            queues.lifecycle.try_recv(),
+            Ok(Lifecycle::Follow { session: s, .. }) if s == session(raw)
+        ));
+    }
+
+    pane(&feed, &mut queues, 6);
     assert!(matches!(
-        hub.detector(session(4)),
+        hub.detector(session(6)),
         Some(DetectorClaim::Observer { .. })
     ));
 
-    // Every local session's end goes to the observer, which releases its
-    // claim whatever it was; another transport's has none.
-    for raw in 1..=4 {
-        feed.ended(session(raw), SessionKind::Local);
-    }
-    feed.ended(session(3), SessionKind::Ssh);
+    feed.ended(session(4), SessionKind::Local);
+    feed.ended(session(5), SessionKind::Ssh);
     let mut ended = Vec::new();
     while let Ok(item) = queues.lifecycle.try_recv() {
         ended.push(item);
     }
     assert_eq!(
         ended,
-        (1..=4)
-            .map(|raw| Lifecycle::Ended {
-                session: session(raw)
-            })
-            .collect::<Vec<_>>()
+        [4, 5].map(|raw| Lifecycle::Ended {
+            session: session(raw)
+        })
     );
 }
 
+#[test]
+fn a_followed_pane_sends_only_the_return_to_its_prompt() {
+    let (_, feed, mut queues) = passive(8);
+    let pane = feed
+        .attach(session(1), &SessionMeta::of(SessionKind::Ssh), None)
+        .unwrap();
+    pane.submitted_lines(3);
+    pane.output(b"\x1b]133;C\x07\x1b[?2004h\x1b[?1049h\x1b]133;D\x07");
+    assert_eq!(drain(&mut queues), [Ok(Evidence::PromptReturn)]);
+}
 #[test]
 fn with_the_switch_off_no_pane_is_fed() {
     let hub = hub(ObserverMode::Legacy);
@@ -668,6 +690,44 @@ async fn a_resync_says_when_the_shell_last_came_back_to_its_prompt() {
     assert_eq!(prompted(), Some(second));
 }
 
+/// The return and the next command's notice of a followed pane wait beside the
+/// queue, which it takes no room in, and one notice waits at most.
+#[test]
+fn a_held_notice_and_its_return_go_with_a_later_report() {
+    let (_hub, feed, mut queues) = passive(2);
+    let pane = feed
+        .attach(session(1), &SessionMeta::of(SessionKind::Ssh), None)
+        .unwrap();
+    pane.submitted_lines(1);
+    pane.output(b"\x1b]7501;state=working:app=codex\x07");
+    pane.output(b"\x1b]133;D\x07");
+    pane.output(b"\x1b]7501;state=working:app=codex\x07");
+    pane.output(b"\x1b]7501;state=blocked:app=codex\x07");
+    pane.output(b"\x1b]7501;state=working:app=codex\x07");
+    assert!(queues.evidence.try_recv().is_err());
+    let waiting = queues.updates.take();
+    assert!(
+        matches!(
+            waiting[..],
+            [Update {
+                cleared: [Some(Observed::Cleared { command: 0, .. }), None],
+                resync: Some(Observed::Evidence {
+                    evidence: Evidence::PromptReturn,
+                    ..
+                }),
+                report: Some(Observed::Status {
+                    command: 1,
+                    painted: false,
+                    ..
+                }),
+            }]
+        ),
+        "{waiting:?}"
+    );
+    // The one notice stands for every change since the return.
+    assert_eq!(pane.status().records().drain().len(), 3);
+}
+
 /// A return to the prompt ends the reports of the command that ran, in
 /// output order: one after it stays.
 #[test]
@@ -756,7 +816,7 @@ async fn a_repaint_notice_with_no_room_goes_when_there_is_room() {
     assert!(matches!(
         queues.updates.take()[..],
         [Update {
-            report: Some(Observed::Status { .. }),
+            report: Some(Observed::Status { painted: true, .. }),
             ..
         }]
     ));
@@ -822,7 +882,13 @@ async fn a_quiet_pane_delivers_its_clear_prompt_and_latest_notice_in_order() {
             resync: Some(Observed::Resync {
                 prompted: Some(_), ..
             }),
-            report: Some(Observed::Status { command: 1, .. }),
+            // Later repaints do not make the output's notice a painted one.
+            report:
+                Some(Observed::Status {
+                    command: 1,
+                    painted: false,
+                    ..
+                }),
         },
     ] = &waiting[..]
     else {
@@ -857,6 +923,15 @@ async fn a_prompt_after_lost_evidence_reaches_the_driver_with_the_resync() {
             ..
         }]
     ));
+}
+
+#[test]
+fn a_pane_with_a_process_gets_no_prompt_return_from_a_first_a() {
+    let (_hub, feed, mut queues) = passive(64);
+    let pane = pane(&feed, &mut queues, 1);
+    pane.output(b"\x1b]7501;state=blocked:app=claude-code\x07");
+    pane.output(b"\x1b]133;A\x07");
+    assert_eq!(drain(&mut queues), []);
 }
 
 /// With no room, of the commands that ended with changes waiting, the first is

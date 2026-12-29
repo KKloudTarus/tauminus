@@ -20,7 +20,7 @@
     "name": "Codex 0.179.0",
     "steps": [
       { "at": 3.1, "record": { "state": "blocked", "kind": "permission", "id": "startup/trust" }, "row": { "activity": "needsInput", "inputKind": "permission", "result": null, "unseen": false }, "want": "Needs input", "note": "Trust question, sent as a child" },
-      { "at": 7.1, "record": { "state": "clear", "id": "startup/trust" }, "row": { "activity": "unknown", "inputKind": null, "result": null, "unseen": false }, "want": "Unknown", "note": "Trust answered" },
+      { "at": 7.1, "record": { "state": "clear", "id": "startup/trust" }, "row": { "activity": "idle", "inputKind": null, "result": null, "unseen": false }, "want": "Idle", "note": "Trust answered" },
       { "at": 10.3, "record": { "state": "working" }, "row": { "activity": "working", "inputKind": null, "result": null, "unseen": false }, "want": "Working", "note": "Prompt sent" },
       { "at": 18.6, "record": { "state": "done" }, "row": { "activity": "idle", "inputKind": null, "result": "completed", "unseen": true }, "want": "Done", "note": "Turn ended" },
       { "at": 22.2, "record": { "state": "idle" }, "row": { "activity": "idle", "inputKind": null, "result": "completed", "unseen": true }, "want": "Done", "note": "Idle after done keeps the result" },

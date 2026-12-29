@@ -4203,6 +4203,49 @@ async fn foreground_reads_what_runs_in_the_shell_until_the_session_ends() {
     ));
 }
 
+/// The observer hears a held SSH session lose its host and reach it again,
+/// and its end (#1184).
+#[tokio::test(start_paused = true)]
+async fn a_followed_pane_tells_the_observer_of_its_link_and_end() {
+    use crate::observer::feed::{Feed, Lifecycle};
+    use crate::observer::{ObservationHub, ObserverMode};
+
+    let h = Harness::new(config());
+    let hub = Arc::new(ObservationHub::new(ObserverMode::Passive));
+    let (feed, mut queues) = Feed::new(hub);
+    h.sessions.set_observer_feed(Arc::new(feed));
+    let (events_tx, events) = mpsc::channel(8);
+    let (input, _input_rx) = mpsc::channel(8);
+    let id = h.sessions.attach(
+        h.sessions.reserve().unwrap(),
+        TerminalStream {
+            input,
+            events,
+            terminator: Box::new(Rooted),
+        },
+        h.sink.clone(),
+        SessionMeta::of(tauminus_domain::SessionKind::Ssh),
+    );
+    assert!(matches!(
+        queues.lifecycle.try_recv(),
+        Ok(Lifecycle::Follow { session, .. }) if session == id
+    ));
+    for away in [true, false] {
+        events_tx.send(TerminalEvent::Away(away)).await.unwrap();
+        settle().await;
+        assert!(matches!(
+            queues.lifecycle.try_recv(),
+            Ok(Lifecycle::Link { session, up, .. }) if session == id && up != away
+        ));
+    }
+    events_tx.send(TerminalEvent::Lost).await.unwrap();
+    settle().await;
+    assert!(matches!(
+        queues.lifecycle.try_recv(),
+        Ok(Lifecycle::Ended { session }) if session == id
+    ));
+}
+
 /// A local PTY whose adapter minted a probe root.
 struct Rooted;
 
@@ -4404,18 +4447,43 @@ async fn a_repaint_and_other_kinds_of_terminal_are_not_answered() {
     assert!(input.try_recv().is_err(), "replayed");
     for (kind, terminator) in [
         (
-            SessionKind::Ssh,
+            SessionKind::Telnet,
             Box::new(CountingTerminator::default()) as Box<dyn Terminator>,
         ),
-        (SessionKind::Telnet, Box::new(CountingTerminator::default())),
         (SessionKind::Serial, Box::new(CountingTerminator::default())),
         (SessionKind::Mosh, Box::new(CountingTerminator::default())),
         // Its holder answers.
         (SessionKind::Local, Box::new(Kept)),
+        (SessionKind::Ssh, Box::new(Kept)),
     ] {
         let (_, events, mut input, _) = asked_on(&manager, kind, terminator, 16);
         send(&events, TerminalEvent::Output(QUERY.to_vec())).await;
         assert!(input.try_recv().is_err(), "{kind:?}");
+    }
+}
+
+/// Over SSH too, also once the observer follows the pane (#1184).
+#[tokio::test(start_paused = true)]
+async fn an_ssh_terminal_answers_the_status_query() {
+    use crate::observer::feed::Feed;
+    use crate::observer::{ObservationHub, ObserverMode};
+
+    for followed in [false, true] {
+        let manager = SessionManager::new(config());
+        let hub = Arc::new(ObservationHub::new(ObserverMode::Passive));
+        let (feed, _queues) = Feed::new(hub);
+        if followed {
+            manager.set_observer_feed(Arc::new(feed));
+        }
+        let (_, events, mut input, _) = asked_on(
+            &manager,
+            tauminus_domain::SessionKind::Ssh,
+            Box::new(CountingTerminator::default()),
+            16,
+        );
+        send(&events, TerminalEvent::Output(QUERY.to_vec())).await;
+        assert_eq!(input.try_recv().unwrap(), answer(), "followed: {followed}");
+        assert!(input.try_recv().is_err());
     }
 }
 

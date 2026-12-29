@@ -254,14 +254,16 @@ impl Status {
         for (end, signal) in found {
             match signal {
                 Some(OscSignal::StatusQuery) => asked = asked.or(Some(end)),
-                Some(OscSignal::Status(report)) => self.take(report),
+                // Another program's must not take an agent's records (#1184).
+                Some(OscSignal::Status(report)) if report.of_listed_program() => self.take(report),
                 None if self.records.effective().is_some() => self.take(StatusReport {
                     state: StatusState::Clear,
                     question: None,
                     app: None,
                     id: None,
                 }),
-                Some(OscSignal::Notification(_) | OscSignal::Bell) | None => {}
+                Some(OscSignal::Status(_) | OscSignal::Notification(_) | OscSignal::Bell)
+                | None => {}
             }
         }
         asked
@@ -1264,6 +1266,16 @@ mod tests {
         let screen = model.screen(0).unwrap().bytes;
         assert!(screen.contains("\x1b]7501;state=clear\x1b\\"));
         assert_eq!(taken(&screen).effective(), None);
+    }
+
+    #[test]
+    fn a_program_outside_the_catalog_takes_no_record() {
+        let mut model = blank(20, 4);
+        model.feed(b"\x1b]7501;state=blocked:app=claude-code\x07");
+        model.feed(b"\x1b]7501;state=working:app=htop\x07");
+        let records = taken(&model.screen(0).unwrap().bytes);
+        assert_eq!(records.app(), Some("claude-code"));
+        assert_eq!(records.effective(), Some(StatusState::Blocked(None)));
     }
 
     /// A program that asks and never reads gets whole answers, up to the

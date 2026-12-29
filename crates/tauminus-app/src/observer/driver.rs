@@ -45,6 +45,11 @@
 //! stands between it and the terminal. From a return to the prompt until a read
 //! finds the run again the reader decides nothing and nothing it says counts.
 //!
+//! A followed pane, one with no process to read, has none of the above: its
+//! reports go to the hub, and a timer of its own ends a run after a `clear`,
+//! whatever read is in flight. A lost connection marks its run stale and
+//! stops that clock until the session is reached again.
+//!
 //! [`Feed`]: super::feed::Feed
 
 use std::collections::{HashMap, VecDeque};
@@ -105,8 +110,8 @@ pub struct Driver {
     readers: HashMap<SessionId, Reader>,
     readers_made: u64,
     heard: (mpsc::Sender<FromReader>, mpsc::Receiver<FromReader>),
-    /// The number of each tracked pane's last resync. Older evidence of the
-    /// pane counts no more.
+    /// The number of each tracked pane's last resync, 0 for a followed one.
+    /// Older evidence of the pane counts no more, and a pane not here has ended.
     resynced: HashMap<SessionId, u64>,
     /// Sessions that ended, forgotten once what they queued before is applied.
     ending: Vec<SessionId>,
@@ -167,6 +172,9 @@ impl Driver {
     pub async fn run(mut self) {
         let timer = tokio::time::sleep_until(self.epoch);
         tokio::pin!(timer);
+        // Apart from the reads' timer, which is off while a read is out.
+        let ending = tokio::time::sleep_until(self.epoch);
+        tokio::pin!(ending);
         let mut reading: Option<(Vec<Probe>, Reading)> = None;
         let mut evidence_open = true;
         loop {
@@ -181,6 +189,12 @@ impl Driver {
                 timer
                     .as_mut()
                     .reset(self.epoch + Duration::from_millis(due));
+            }
+            let end = self.tracker.next_end();
+            if let Some(end) = end {
+                ending
+                    .as_mut()
+                    .reset(self.epoch + Duration::from_millis(end));
             }
             tokio::select! {
                 biased;
@@ -210,6 +224,7 @@ impl Driver {
                 () = &mut timer, if due.is_some() => {
                     reading = self.issue();
                 }
+                () = &mut ending, if end.is_some() => self.end_due(),
                 Some(signal) = self.heard.1.recv() => self.screen_signal(signal),
                 () = self.queues.updates.come() => self.catch_up(None),
                 item = self.queues.evidence.recv(), if evidence_open => match item {
@@ -248,6 +263,20 @@ impl Driver {
                 let at = self.ms(at);
                 self.tracker
                     .evidence(session, Evidence::Attach { interactive: false }, at);
+            }
+            Lifecycle::Follow {
+                session,
+                generation,
+                status,
+            } => {
+                // It never resyncs; its items count from here on.
+                self.resynced.insert(session, 0);
+                self.tracker.follow(session, generation, status);
+            }
+            Lifecycle::Link { session, up, at } => {
+                let at = self.ms(at);
+                let tracker = &mut self.tracker;
+                self.hub.batch(|batch| tracker.link(batch, session, up, at));
             }
             // What its last output said comes first, such as the `done` of a
             // run whose terminal closed with it.
@@ -324,7 +353,12 @@ impl Driver {
                 ..
             } => {
                 let at = self.ms(at);
-                self.tracker.evidence(session, evidence, at);
+                if !self.tracker.follows(session) {
+                    self.tracker.evidence(session, evidence, at);
+                } else if evidence == Evidence::PromptReturn {
+                    let tracker = &mut self.tracker;
+                    self.hub.batch(|batch| tracker.end_followed(batch, session));
+                }
             }
             Observed::Resync {
                 session,
@@ -357,11 +391,12 @@ impl Driver {
             Observed::Status {
                 session,
                 command,
+                painted,
                 at,
             } => {
                 let at = self.ms(at);
                 for change in self.tracker.reported(session, command, at) {
-                    self.apply_report(session, change);
+                    self.apply_report(session, change, painted);
                 }
             }
             Observed::Cleared {
@@ -370,10 +405,10 @@ impl Driver {
                 changes,
                 ..
             } => {
-                // Only to a run of the command that ended.
-                if self.tracker.runs(session, command) {
+                // Only to a run of the command that ended, or a followed pane.
+                if self.tracker.runs(session, command) || self.tracker.follows(session) {
                     for change in changes {
-                        self.apply_report(session, change);
+                        self.apply_report(session, change, false);
                     }
                 }
             }
@@ -467,10 +502,22 @@ impl Driver {
         }
     }
 
-    fn apply_report(&mut self, session: SessionId, change: StatusChange) {
+    fn apply_report(&mut self, session: SessionId, change: StatusChange, painted: bool) {
+        let now = self.now();
         let tracker = &mut self.tracker;
-        self.hub
-            .batch(|batch| tracker.apply_report(batch, session, change));
+        self.hub.batch(|batch| {
+            if tracker.follows(session) {
+                tracker.follow_report(batch, session, change, painted, now);
+            } else {
+                tracker.apply_report(batch, session, change);
+            }
+        });
+    }
+
+    fn end_due(&mut self) {
+        let now = self.now();
+        let tracker = &mut self.tracker;
+        self.hub.batch(|batch| tracker.end_due(batch, now));
     }
 
     /// Issues the reads due now as one batch on a blocking thread.

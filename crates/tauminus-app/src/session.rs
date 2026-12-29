@@ -1831,16 +1831,17 @@ fn status_of(observed: Option<&crate::observer::feed::PaneFeed>, kept: bool) -> 
     status
 }
 
-/// Where the status query of a session is answered: a local terminal, which
-/// says so that it reads OSC 7501. A holder answers for its own, and no other
-/// kind of terminal is answered. Weak, so it never keeps the stream open.
+/// Where the status query of a session is answered: a local or SSH terminal,
+/// which says so that it reads OSC 7501. A holder answers for its own. Telnet,
+/// serial and Mosh may have no terminal program at the other end, so no byte
+/// goes there. Weak, so it never keeps the stream open.
 fn query_input(
     meta: &SessionMeta,
     terminator: &dyn Terminator,
     input: &mpsc::Sender<TerminalInput>,
 ) -> Option<mpsc::WeakSender<TerminalInput>> {
-    (meta.kind == tauminus_domain::SessionKind::Local && !terminator.outlives())
-        .then(|| input.downgrade())
+    use tauminus_domain::SessionKind::{Local, Ssh};
+    (matches!(meta.kind, Local | Ssh) && !terminator.outlives()).then(|| input.downgrade())
 }
 
 /// What to do once a session's stream ended.
@@ -2286,6 +2287,9 @@ impl Pump {
                     // What came before it is seen before it.
                     self.flush();
                     self.control.away.store(away, Ordering::Relaxed);
+                    if let Some(observed) = &self.control.observed {
+                        observed.link(!away);
+                    }
                     // A password sent meanwhile may not have arrived.
                     self.control.filled_at.store(0, Ordering::Relaxed);
                     if let Some(view) = &self.view {
