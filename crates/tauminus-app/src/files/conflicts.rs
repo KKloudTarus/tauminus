@@ -291,11 +291,11 @@ pub(super) async fn fingerprint(
             .and_then(Result::ok)
             .flatten()
         }
-        PathOrRemote::Remote(session, path) => {
+        PathOrRemote::Remote(session, path, markers) => {
             let supported = tokio::select! {
                 biased;
                 _ = stop.changed() => return,
-                capable = session.replacement_supported(remote_parent(&path).unwrap_or(".")) => capable,
+                capable = session.replacement_supported(remote_parent(&path).unwrap_or("."), Some(&markers)) => capable,
             };
             if supported {
                 FileVersion::remote_until(session.as_ref(), &path, &mut stop)
@@ -329,7 +329,7 @@ pub(super) async fn fingerprint(
 
 pub(super) enum PathOrRemote {
     Local(TransferLocalPath),
-    Remote(Arc<dyn SftpPort>, String),
+    Remote(Arc<dyn SftpPort>, String, crate::ports::SftpMoveMarkers),
 }
 
 impl Files {

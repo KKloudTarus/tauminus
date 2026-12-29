@@ -1496,6 +1496,10 @@ export type AttachedSessionView = {
 	shell: ShellStateView,
 	/**  The input epoch the page before had reached. */
 	inputEpoch: number,
+	/**  The saved host it runs on; `null` for this computer. */
+	hostId: string | null,
+	/**  Whether it runs an agent, also once that ended and `agent` is `null`. */
+	runsAgent: boolean,
 	agent: LiveAgentView | null,
 };
 

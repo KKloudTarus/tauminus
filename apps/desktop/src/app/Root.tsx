@@ -36,7 +36,14 @@ import {
   Wrench,
 } from "@/design/icons.tsx";
 import { SIDEBAR_ROW } from "@/features/sidebar/sidebar-style.ts";
-import { composing, focusFellBack, layerOpen, useFieldFocus } from "@/design/focus.ts";
+import {
+  composing,
+  focusFellBack,
+  isTextField,
+  layerOpen,
+  noteInput,
+  useFieldFocus,
+} from "@/design/focus.ts";
 import { AutoInputReport } from "@/features/terminal/AutoInputReport.tsx";
 import { PasteConfirmDialog } from "@/features/terminal/PasteConfirmDialog.tsx";
 import { ToastProvider, useToast } from "@/design/Toast.tsx";
@@ -130,6 +137,10 @@ export function Root(props: RootProps) {
   );
 }
 
+/** They press a button. */
+const PRESSES: ReadonlySet<string> = new Set(["Enter", " "]);
+const MODIFIERS: ReadonlySet<string> = new Set(["Shift", "Alt", "Control", "Meta", "CapsLock"]);
+
 function WorkbenchView({ shell, inspector, editor, stateNotice }: RootProps) {
   const t = useUiText();
   const { workspace } = shell;
@@ -138,12 +149,12 @@ function WorkbenchView({ shell, inspector, editor, stateNotice }: RootProps) {
     shell.serialPicker.getSnapshot,
   );
   const [phoneTab, setPhoneTab] = useState<PhoneTab>("Terminal");
-  const showWorkspace = () => {
+  const showWorkspace = (mayFocus?: () => boolean) => {
     shell.tabs.closeTabLauncher(false);
     setPhoneTab("Terminal");
     shell.windowLayout.setNavSheet(false);
     shell.savedWorkspaces.closeStart(false);
-    shell.focusActivePane();
+    shell.focusActivePane(mayFocus);
   };
   const phone = useSyncExternalStore(watchPhoneLayout, phoneLayout);
   const inspectorRequest = useSyncExternalStore(
@@ -392,6 +403,73 @@ function WorkbenchView({ shell, inspector, editor, stateNotice }: RootProps) {
     };
   }, [shell]);
 
+  // An agent still looked for gives way to what the person does: moving the keyboard under their
+  // hands would send the rest to the agent. Counted here, where the input of every terminal,
+  // prompt and phone bar passes. What a terminal answers by itself raises none of these events.
+  useEffect(() => {
+    const note = () => {
+      noteInput();
+      shell.workspace.noteChoice();
+    };
+    // A press, a click or a scroll counts on a pane, its input bar or a connection's question. A
+    // press or a click counts also in a text field, a row of a tree and an editor, which may be
+    // read-only: the next Enter there is not for the agent.
+    // A press on the text of a question takes the keyboard out of its field before the click comes,
+    // as when its fingerprint is copied.
+    const own = "[data-pane-id], [data-pane-input], [data-connect-question]";
+    const within = (target: EventTarget | null, places: string) =>
+      target instanceof Element && target.closest(places) !== null;
+    const noteOnPane = ({ target }: Event) => {
+      if (within(target, own)) note();
+    };
+    const keepsKeyboard = (target: EventTarget | null) =>
+      isTextField(target) || within(target, '[role="treeitem"], .cm-editor');
+    const noteClick = (event: Event) => {
+      if (keepsKeyboard(event.target)) note();
+      else noteOnPane(event);
+    };
+    // A finger may be about to scroll, so its press does not count there, only its click.
+    const notePress = (event: PointerEvent) => {
+      if (event.pointerType === "touch") noteOnPane(event);
+      else noteClick(event);
+    };
+    // Keys that lead to the list of agents and its Retry are for the notice that waits for it.
+    // Once Retry was pressed they lead away from it.
+    const toRetry = ({ key, target }: KeyboardEvent) =>
+      shell.agentActivity.offersRetry &&
+      (key === "Tab" || (PRESSES.has(key) && within(target, "[data-to-agents]")));
+    let pressed: { code: string; outside: boolean; toRetry: boolean } | undefined;
+    const noteKey = (event: KeyboardEvent) => {
+      const { code, key, repeat } = event;
+      if (MODIFIERS.has(key)) {
+        // Alone it types nothing, as when the person goes to another app and comes back.
+        if (!shell.agentActivity.awaitsRetry) note();
+        return;
+      }
+      const outside = !within(event.target, own);
+      if (!repeat) pressed = { code, outside, toRetry: toRetry(event) };
+      const first = pressed?.code === code ? pressed : undefined;
+      if (first?.outside && !outside && PRESSES.has(key)) {
+        // Still held from the button that opened this pane: it does not answer the agent in there.
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      } else if (!first?.toRetry || !outside) note();
+    };
+    const typed = ["beforeinput", "compositionstart", "paste", "drop"] as const;
+    window.addEventListener("keydown", noteKey, true);
+    for (const type of typed) window.addEventListener(type, note, true);
+    window.addEventListener("pointerdown", notePress, true);
+    window.addEventListener("click", noteClick, true);
+    window.addEventListener("wheel", noteOnPane, { capture: true, passive: true });
+    return () => {
+      window.removeEventListener("keydown", noteKey, true);
+      for (const type of typed) window.removeEventListener(type, note, true);
+      window.removeEventListener("pointerdown", notePress, true);
+      window.removeEventListener("click", noteClick, true);
+      window.removeEventListener("wheel", noteOnPane, true);
+    };
+  }, [shell]);
+
   // Shortcuts that arrive while focus is outside a terminal, such as on the tab bar.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -563,7 +641,7 @@ function WorkbenchView({ shell, inspector, editor, stateNotice }: RootProps) {
             <ShareStatus shell={shell} />
             <WorkStatus shell={shell} />
             <ConnectionCounts client={shell.hostLinks} hosts={sshHosts} />
-            <NeedsInputButton shell={shell} phone={phone} />
+            <NeedsInputButton shell={shell} phone={phone} onShowWorkspace={showWorkspace} />
             {clipboardSkipped && (
               <output>
                 Skipped {clipboardSkipped.count} older clipboard
@@ -996,7 +1074,7 @@ function WorkbenchView({ shell, inspector, editor, stateNotice }: RootProps) {
           revealInTree
         />
       )}
-      <Palette shell={shell} />
+      <Palette shell={shell} onShowWorkspace={showWorkspace} />
       {deviceViewOpen && shell.deviceView && (
         <Suspense fallback={null}>
           <DeviceViewDialog

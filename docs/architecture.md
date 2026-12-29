@@ -973,6 +973,7 @@ overlap.
 The workspace allows 16 panes per tab (`MAX_PANES_PER_TAB`) with no
 workspace-wide pane count check. A pane closes
 when its shell exits with code 0. Any other exit leaves the message visible.
+The pane of an agent stays after any exit, with its last screen.
 
 The backend keeps tabs, pane trees and layout on this device in `state.db`
 ([ADR 0042](adr/0042-device-state.md)). The Workspaces use case

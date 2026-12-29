@@ -356,6 +356,7 @@ export function Frame({
           <IconButton
             // Keep the rail axis and adjacent app identity fixed across layout changes.
             className={cx(panelToggleClass(navSheetOpen), "-mr-[3px]", !mac && "ml-[9px]")}
+            data-to-agents=""
             label={toggleLabel}
             icon={navShown ? <PanelLeft /> : <PanelLeftClosed />}
             aria-expanded={navShown}

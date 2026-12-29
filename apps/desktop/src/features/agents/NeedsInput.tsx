@@ -7,6 +7,7 @@ import { createPortal, flushSync } from "react-dom";
 import type { Workbench } from "@/app/workbench.ts";
 import { AgentMark, AsksInput } from "@/design/icons.tsx";
 import { AgentIcon } from "@/design/BrandMark.tsx";
+import { handKeyboard } from "@/design/focus.ts";
 import { connectionDetail, connectionOf, isLostConnection } from "@/features/hosts/host-status.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import { useFlyout } from "@/features/sidebar/Flyout.tsx";
@@ -28,28 +29,52 @@ import {
 
 const noSubscribe = () => () => {};
 
-export function NeedsInputButton({ shell, phone = false }: { shell: Workbench; phone?: boolean }) {
+export function NeedsInputButton({
+  shell,
+  phone = false,
+  onShowWorkspace,
+}: {
+  shell: Workbench;
+  phone?: boolean;
+  /** Puts away the navigation over the terminals. */
+  onShowWorkspace: (mayFocus: () => boolean) => void;
+}) {
   const [button, setButton] = useState<HTMLButtonElement | null>(null);
   const target = useSyncExternalStore(shell.subscribe, () => shell.getState().notificationTarget);
   const loaded = useSyncExternalStore(
     shell.agentSessions?.subscribe ?? noSubscribe,
     () => shell.agentSessions?.getSnapshot().loaded,
   );
-  const openNotice = useOpenRow(shell, () => {
+  const failed = useSyncExternalStore(
+    shell.agentSessions?.subscribe ?? noSubscribe,
+    () => shell.agentSessions?.getSnapshot().error !== undefined,
+  );
+  const openNotice = useOpenRow(shell, (noneNewer) => {
     const tab = shell.workspace.activeTab;
-    shell.savedWorkspaces.closeStart(false);
+    onShowWorkspace(noneNewer);
     if (tab) shell.tabs.revealTab(tab.id);
-    shell.focusShownPane();
   });
   useEffect(() => {
     if (!target || !loaded) return;
-    const row = shell.agentSessions
+    const { agentActivity } = shell;
+    const listed = shell.agentSessions
       ?.backendRows()
-      .find((item) => agentKeyId(item.key) === agentKeyId(target));
-    if (row) openNotice(row, () => shell.agentActivity.takeNotificationTarget(target));
-    else if (shell.agentActivity.takeNotificationTarget(target))
+      .some((item) => agentKeyId(item.key) === agentKeyId(target));
+    // The pane of an agent that has ended keeps its last screen.
+    const known = listed || agentActivity.agentPane(target) !== undefined;
+    // A list that failed says nothing about other agents: the notice waits for Retry.
+    if (!known && failed) return;
+    if (known) {
+      openNotice(
+        { key: target },
+        () => agentActivity.takeNotificationTarget(target),
+        agentActivity.noneSinceNotice,
+      );
+    } else if (agentActivity.takeNotificationTarget(target, true)) {
+      shell.savedWorkspaces.supersede();
       shell.toast("This agent session has ended");
-  }, [loaded, openNotice, shell, target]);
+    }
+  }, [failed, loaded, openNotice, shell, target]);
   const open = useSyncExternalStore(shell.subscribe, () => shell.getState().needsInputOpen);
   const snapshot = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () =>
     shell.agentSessions?.getSnapshot(),
@@ -324,7 +349,8 @@ function AttentionPanel({
         !focused.current.isConnected &&
         document.activeElement === document.body
       ) {
-        (root.querySelector<HTMLElement>("[data-flyout-row]") ?? root).focus();
+        const row = root.querySelector<HTMLElement>("[data-flyout-row]") ?? root;
+        handKeyboard(() => row.focus(), focused.current);
       }
     });
     observer.observe(root, { childList: true, subtree: true });

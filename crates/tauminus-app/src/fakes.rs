@@ -705,7 +705,11 @@ impl FakeSftp {
 }
 
 impl crate::ports::SftpPort for FakeSftp {
-    fn replacement_supported<'a>(&'a self, _: &'a str) -> BoxFuture<'a, bool> {
+    fn replacement_supported<'a>(
+        &'a self,
+        _: &'a str,
+        _: Option<&'a crate::ports::SftpMoveMarkers>,
+    ) -> BoxFuture<'a, bool> {
         Box::pin(async { !self.replacement_unavailable.load(Ordering::SeqCst) })
     }
 
