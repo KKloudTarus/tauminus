@@ -4,6 +4,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "vitest-browser-react";
 import { TerminalView } from "@/features/terminal/TerminalView.tsx";
+import { resumeLostPane } from "@/app/agent-conversation.ts";
 
 import "@/app/styles.css";
 import { Workbench } from "@/app/workbench.ts";
@@ -575,6 +576,157 @@ describe("a page that loads while sessions run", () => {
       stopToast();
       host.remove();
     }
+  });
+
+  it.each(
+    [false, true].flatMap((complete) =>
+      (["before", "after"] as const).map((reply) => ({ complete, reply })),
+    ),
+  )(
+    "keeps every session of a closed tab closed, with complete=$complete and a list $reply the retry",
+    async ({ complete, reply }) => {
+      const backend = new Backend();
+      const store = fakeWorkspace();
+      const saved = backend.run({ outlives: true });
+      await load(backend, store);
+      await settle();
+      const unrelated = backend.run({ outlives: true });
+      const page = backend.page.bind(backend);
+      const answer = gate();
+      const answered = gate();
+      const opened: { id: string; events: SessionEvents }[] = [];
+      let refusals = 1;
+      const discover = vi
+        .fn<NonNullable<SessionClient["discovery"]>>()
+        .mockResolvedValueOnce({ sessions: [], complete: false })
+        .mockImplementation(async () => {
+          const sessions = [...backend.sessions.values()].map((one) => one.view);
+          await answered.passed;
+          return { sessions, complete };
+        });
+      vi.spyOn(backend, "page").mockImplementation(() => {
+        const made = page();
+        const attach = made.client.attach!.bind(made.client);
+        made.client.attach = async (...args) => {
+          if (args[0] === saved.view.id) await answer.passed;
+          return attach(...args);
+        };
+        made.client.discovery = discover;
+        const start = made.client.open.bind(made.client);
+        made.client.open = async (...args) => {
+          const session = await start(...args);
+          opened.push({ id: session.id, events: args[2] });
+          const one = backend.sessions.get(session.id)!;
+          session.shown = async () => {
+            one.shown += 1;
+          };
+          const close = session.close.bind(session);
+          session.close = async () => {
+            if (session.id === opened[0]!.id && refusals > 0) {
+              refusals -= 1;
+              backend.closeFailures = 1;
+            }
+            await close();
+          };
+          return session;
+        };
+        return made;
+      });
+      const app = await load(backend, store);
+      const notices: (() => void)[] = [];
+      const stopToast = app.onToast((_message, options) => {
+        if (options?.action?.label === "Try again") notices.push(options.action.run);
+      });
+      app.workspace.openTemplate(
+        { kind: "pane", spec: { kind: "local", project: HOME_PROJECT } },
+        HOME_TERMINAL,
+      );
+      const tab = app.workspace.activeTab!.id;
+      const closing = terminals(app).at(-1)!;
+      const host = document.body.appendChild(document.createElement("div"));
+      closing.attach(host);
+      await vi.waitFor(() => expect(closing.status.kind).toBe("running"));
+      // Its holder is lost while nobody looks, and a new shell takes its place.
+      const old = backend.sessions.get(opened[0]!.id)!;
+      old.warning = "This session was lost. Its program still runs (process 4711).";
+      old.view = { ...old.view, outlives: true, end: { exitCode: null, lost: true } };
+      opened[0]!.events.onScreenSnapshot?.(SIZE, old.warning, [], 0);
+      opened[0]!.events.onExit(null, true, 0, old.warning);
+      await vi.waitFor(() => expect(closing.offersNewShell).toBe(true));
+      expect(closing.unreadRecovery).toBe(true);
+      closing.startNewShell();
+      await vi.waitFor(() => expect(opened).toHaveLength(2));
+      await vi.waitFor(() => expect(closing.keptSession).toBe(opened[1]!.id));
+      answer.pass();
+      await vi.waitUntil(() => discover.mock.calls.length === 2);
+      app.workspace.closeTab(tab);
+      await vi.waitUntil(() => notices.length === 1);
+      if (reply === "before") {
+        answered.pass();
+        await vi.waitUntil(() => unrelated.attaches === 1);
+        await settle();
+      }
+      const reopened = () =>
+        terminals(app).some((one) => opened.some(({ id }) => id === one.keptSession));
+      expect(reopened()).toBe(false);
+      notices[0]!();
+      await closing.released;
+      answered.pass();
+      await vi.waitFor(() => expect(unrelated.attaches).toBe(1));
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(reopened()).toBe(false);
+      expect(old.attaches).toBe(0);
+      expect(opened).toHaveLength(2);
+      expect(terminals(app)).toHaveLength(2);
+      expect(old.shown).toBe(0);
+      expect(backend.sessions.has(old.view.id)).toBe(false);
+      stopToast();
+      host.remove();
+    },
+  );
+
+  it.each([
+    { path: "resumed", conversation: "00112233-4455-4677-8899-aabbccddeeff" },
+    { path: "replaced by a shell", conversation: "-invalid" },
+  ])("keeps an unread warning when its pane is $path", async ({ path, conversation }) => {
+    const backend = new Backend();
+    const store = fakeWorkspace();
+    const agent = backend.run({
+      outlives: true,
+      runsAgent: true,
+      agent: {
+        key: { hostId: null, runtimeId: "pty", instance: "i" },
+        cli: "codex",
+        project: null,
+        conversation,
+      },
+    });
+    const app = await load(backend, store);
+    const [lost] = terminals(app);
+    await vi.waitFor(() => expect(agent.attaches).toBe(1));
+    agent.warning = "This session was lost. Its program still runs (process 4711).";
+    agent.screen = agent.warning;
+    agent.view = { ...agent.view, end: { exitCode: null, lost: true } };
+    agent.viewer!.onScreenSnapshot?.(SIZE, agent.warning, [], 0);
+    agent.viewer!.onExit(null, true, 0, agent.warning);
+    await vi.waitFor(() => expect(lost!.lostConversation?.id).toBe(conversation));
+    expect(lost!.unreadRecovery).toBe(true);
+    const [tab] = app.workspace.getSnapshot().tabs;
+    resumeLostPane(app, paneIds(tab!.root)[0]!);
+    await lost!.closed;
+    expect(terminals(app)[0]).not.toBe(lost);
+    expect(terminals(app)[0]!.spec.kind).toBe(path === "resumed" ? "plain-agent" : "local");
+    expect(agent.shown).toBe(0);
+    expect(backend.sessions.has(agent.view.id)).toBe(true);
+    // The next start still shows it, until its tab is closed.
+    const next = await load(backend, store);
+    const find = () => terminals(next).find((one) => one.keptSession === agent.view.id);
+    await vi.waitFor(() => expect(find()?.unreadRecovery).toBe(true));
+    const again = next.workspace
+      .getSnapshot()
+      .tabs.find((one) => next.workspace.terminal(one.focused) === find())!;
+    next.workspace.closeTab(again.id);
+    await vi.waitFor(() => expect(backend.sessions.has(agent.view.id)).toBe(false));
   });
 
   it("offers Try again through the workspace toast when closing a recovery record fails", async () => {

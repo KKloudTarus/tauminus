@@ -2898,6 +2898,17 @@ export class TerminalController {
     );
   }
 
+  /**
+   * Every session that belongs to this pane: the one to show, those lost with
+   * a warning nobody read before a new shell took over, and those it closes.
+   */
+  get keptSessions(): readonly string[] {
+    const ids = new Set(this.#closingSessions.keys());
+    for (const { id } of this.#keptRecovery) ids.add(id);
+    if (this.keptSession !== undefined) ids.add(this.keptSession);
+    return [...ids];
+  }
+
   /** The backend's id for the session running now, if one is. */
   get sessionId(): string | undefined {
     return this.#session?.id;

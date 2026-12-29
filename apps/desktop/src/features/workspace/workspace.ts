@@ -644,7 +644,9 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
 
   /**
    * Shows `spec` where `paneId` is, with the same place and size. The old
-   * terminal is disposed at once. Returns the new pane.
+   * terminal is disposed at once. That is no word that its warning about a
+   * lost session was read: such a session stays for the next start. Returns
+   * the new pane.
    */
   replacePane(paneId: PaneId, spec: S): PaneId | undefined {
     const tab = this.#tabOf(paneId);
@@ -652,7 +654,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     const fresh = this.#newPane(spec);
     const root = renamePane(tab.root, paneId, fresh);
     this.#replaceTab({ ...tab, root, focused: tab.focused === paneId ? fresh : tab.focused });
-    this.#disposePane(paneId);
+    this.#disposePane(paneId, true);
     return fresh;
   }
 

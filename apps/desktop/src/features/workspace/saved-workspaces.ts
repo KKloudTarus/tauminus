@@ -799,8 +799,7 @@ export class SavedWorkspaces {
       for (const terminal of terminals) {
         if (watching.has(terminal)) continue;
         const remember = () => {
-          const id = terminal.keptSession;
-          if (id !== undefined) claimed.add(id);
+          for (const id of terminal.keptSessions) claimed.add(id);
         };
         remember();
         watching.set(terminal, terminal.subscribe(remember));
@@ -823,8 +822,7 @@ export class SavedWorkspaces {
     } finally {
       stopWatching();
       for (const [terminal, stop] of watching) {
-        const id = terminal.keptSession;
-        if (id !== undefined) claimed.add(id);
+        for (const id of terminal.keptSessions) claimed.add(id);
         stop();
       }
     }
@@ -846,8 +844,8 @@ export class SavedWorkspaces {
 
   /** Takes the sessions that panes of this page have out of `live`. */
   #forgetShown(live: LiveSessions): void {
-    for (const { keptSession } of this.#terminals())
-      if (keptSession !== undefined) live.forget(keptSession);
+    for (const { keptSessions } of this.#terminals())
+      for (const id of keptSessions) live.forget(id);
   }
 
   /** The terminals of this page, on a tab or kept from another workspace. */
@@ -950,7 +948,7 @@ export class SavedWorkspaces {
     const asking = new Map<TerminalController, () => void>();
     let shownAll = false;
     // The person had a tab for each of these. One they closed stays closed.
-    const named = new Set(this.#terminals().map((terminal) => terminal.keptSession));
+    const named = new Set(this.#terminals().flatMap((terminal) => terminal.keptSessions));
     const look = async (answered: TerminalController): Promise<void> => {
       // Each pane is a reason to look once.
       asking.get(answered)?.();
@@ -960,7 +958,7 @@ export class SavedWorkspaces {
       await answered.closed;
       const live = await this.#settledSessions();
       if (shownAll) return;
-      for (const id of named) if (id !== undefined) live.forget(id);
+      for (const id of named) live.forget(id);
       // Known rows can open even when another holder has not answered. Keep
       // this watcher until discovery is complete rather than nesting watchers.
       if (!this.#heldWorkspace) {
