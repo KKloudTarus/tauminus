@@ -952,6 +952,56 @@ mod tests {
         assert!(stop(&folder, id).is_err());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_list_retries_a_failed_record_write_after_lock_contention() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let dir = TestDir::new();
+        let folder = dir.path().join("hold");
+        sys::create_private_dir(&folder).unwrap();
+        let id = HeldId::from_bytes([1; 16]);
+        let files = Files::new(&folder, id);
+        let record = Record::of_this_process();
+        files.write_record(&record).unwrap();
+        // Readers still work; both replacing and overwriting the file fail.
+        let blocked = std::fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(folder.join(format!("{id}.json")))
+            .unwrap();
+        assert!(files.note_record(&record).is_err());
+        let boot = place::boot();
+        let lists = |state| {
+            std::thread::scope(|scope| {
+                let list = || {
+                    let until = Instant::now() + Duration::from_secs(1);
+                    let found = entry(&files, id, &boot, until).unwrap();
+                    assert_eq!(found.state, state);
+                };
+                let one = scope.spawn(list);
+                let two = scope.spawn(list);
+                one.join().unwrap();
+                two.join().unwrap();
+            });
+        };
+        let lock = files.try_lock().unwrap().unwrap();
+        lists(State::Unreachable);
+        drop(lock);
+        lists(State::Lost);
+        assert_eq!(files.known().record().unwrap().lost, None);
+        assert!(files.lock().exists(), "the next list must retry the write");
+
+        drop(blocked);
+        let found = entry(&files, id, &boot, Instant::now()).unwrap();
+        assert_eq!(found.state, State::Lost);
+        assert!(files.known().record().unwrap().lost.is_some());
+        assert!(!files.lock().exists());
+        drop_record(&folder, id, false).unwrap();
+        assert!(entry(&files, id, &boot, Instant::now()).is_none());
+    }
+
     fn written_by(holder: u32, holder_start: Option<u64>) -> Record {
         Record {
             holder,
