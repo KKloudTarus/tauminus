@@ -160,7 +160,7 @@ it("marks names missing at this path apart from files kept", async () => {
   await render(<StateNotice client={client} onQuit={() => {}} />);
   await expect
     .element(dialog().getByRole("list", { name: "Files kept" }))
-    .toHaveTextContent(SET_ASIDE.files[0]!);
+    .toHaveTextContent(SET_ASIDE.files[0]);
   await expect
     .element(dialog().getByRole("list", { name: "Files kept" }))
     .not.toHaveTextContent(missingName);
