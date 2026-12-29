@@ -15,6 +15,7 @@ import { EditorView } from "@codemirror/view";
 import { Workbench } from "@/app/workbench.ts";
 import { Root } from "@/app/Root.tsx";
 import { EditorStore, type EditorFiles } from "@/features/editor/editor-store.ts";
+import { AUTO_SAVE_DELAY_MS } from "@/features/editor/save-state.ts";
 import { InspectorStore } from "@/features/inspector/inspector-store.ts";
 import { tauriInspector } from "@/ipc/inspector.ts";
 import { FakeLifecycle } from "@/ipc/fake-lifecycle.ts";
@@ -2006,8 +2007,11 @@ describe("an agent picked in Needs input whose row leaves before the list", () =
   });
 });
 
-/** Home's notes.txt with "u" being saved and "v" typed since, then plans.txt chosen from Hosts. */
-async function chosenBehindAutoSave() {
+/**
+ * Home's notes.txt with "u" being saved and "v" typed since, then plans.txt chosen from Hosts.
+ * `beforeV` runs after the first held "u" save starts and before "v" is typed.
+ */
+async function chosenBehindAutoSave(beforeV?: () => { run: () => void }) {
   await onPhone();
   const made = await paneless({ notes: true, inspectNotes: true, autoSave: true });
   await phoneView("More").click();
@@ -2017,6 +2021,7 @@ async function chosenBehindAutoSave() {
   await notesText().click();
   await userEvent.keyboard("u");
   await expect.poll(() => saving.save.mock.calls.length, { timeout: 3000 }).toBe(1);
+  const timers = beforeV?.();
   await userEvent.keyboard("v");
   const text = notesText().element().textContent;
   await phoneView("Hosts").click();
@@ -2028,7 +2033,7 @@ async function chosenBehindAutoSave() {
   await waitFor(() =>
     expect(opened).toHaveBeenCalledWith(expect.objectContaining({ path: "plans.txt" })),
   );
-  return { ...made, saving, text };
+  return { ...made, saving, text, timers };
 }
 
 describe("a file chosen from Hosts on a phone while notes.txt saves by itself", () => {
@@ -2051,11 +2056,285 @@ describe("a file chosen from Hosts on a phone while notes.txt saves by itself", 
   it("keeps the chosen file when the person goes on to Files", async () => {
     const made = await chosenBehindAutoSave();
     await phoneView("More").click();
+    await page.getByRole("button", { name: "Files", exact: true }).click();
+    await expect.element(notesText()).toBeVisible();
     made.saving.release();
     // It asks while "v" is unsaved, and just opens once that saved by itself.
     await waitFor(() => {
       const { asking, docs } = made.editor!.getSnapshot();
       expect(asking?.next ?? docs.get("home")?.path).toBe("plans.txt");
     });
+  });
+});
+
+/** Holds the auto save timer until run; a cancelled timer stays cancelled. */
+function holdAutoSave() {
+  const realSet = window.setTimeout;
+  const realClear = window.clearTimeout;
+  const held = new Map<number, () => void>();
+  let next = 1_000_000;
+  vi.stubGlobal(
+    "setTimeout",
+    (handler: (...values: unknown[]) => void, timeout?: number, ...args: unknown[]) => {
+      if (timeout === AUTO_SAVE_DELAY_MS) {
+        const id = next++;
+        held.set(id, () => handler(...args));
+        return id;
+      }
+      return realSet(handler, timeout, ...args);
+    },
+  );
+  vi.stubGlobal("clearTimeout", (id?: number) => {
+    if (id !== undefined && held.delete(id)) return;
+    realClear(id);
+  });
+  onTestFinished(() => {
+    vi.stubGlobal("setTimeout", realSet);
+    vi.stubGlobal("clearTimeout", realClear);
+  });
+  return {
+    run: () => {
+      const runs = [...held.values()];
+      held.clear();
+      for (const run of runs) run();
+    },
+  };
+}
+
+describe("a file chosen from Hosts on a phone while notes.txt saves by itself, then left", () => {
+  it("saves both edits and leaves no question when leaving for shop after the write returned", async () => {
+    const made = await chosenBehindAutoSave(() => holdAutoSave());
+    made.saving.release();
+    await waitFor(() => expect(made.editor!.getSnapshot().docs.get("home")?.saving).toBe(false));
+    await settle();
+    expect(made.editor!.getSnapshot().asking?.next).toBe("plans.txt");
+    await phoneView("Hosts").click();
+    await page.getByRole("button", { name: /^shop/u }).click();
+    await waitFor(() => expect(made.app.tabs.selectedProject()?.name).toBe("shop"));
+    made.timers?.run();
+    await expect.poll(() => made.saving.save.mock.calls.length, { timeout: 3000 }).toBe(2);
+    await waitFor(() => expect(made.editor!.getSnapshot().docs.get("home")?.dirty).toBe(false));
+    expect(made.editor!.getSnapshot().asking).toBeUndefined();
+    const saved = await openedText(made.files!, "notes.txt");
+    expect(new TextDecoder().decode(saved.bytes)).toMatch(/uv/u);
+    await settle();
+    expect(made.editor!.getSnapshot().docs.get("home")?.path).toBe("notes.txt");
+    // Home -> More -> Files shows no question.
+    await phoneView("Hosts").click();
+    await page.getByRole("button", { name: /^Home/u }).click();
+    await waitFor(() => expect(made.app.tabs.selectedProject()?.name).toBe("Home"));
+    await phoneView("More").click();
+    await page.getByRole("button", { name: "Files", exact: true }).click();
+    await settle();
+    await settle();
+    expect(made.editor!.getSnapshot().asking).toBeUndefined();
+    expect(made.editor!.getSnapshot().docs.get("home")).toMatchObject({
+      path: "notes.txt",
+      dirty: false,
+    });
+    await expect
+      .element(page.getByRole("dialog", { name: /Save changes/u }))
+      .not.toBeInTheDocument();
+  });
+
+  it("saves an edit when plans.txt is picked and the project is left before the first auto save", async () => {
+    await onPhone();
+    const timers = holdAutoSave();
+    const made = await paneless({ notes: true, inspectNotes: true, autoSave: true });
+    await phoneView("More").click();
+    await page.getByRole("button", { name: "Files", exact: true }).click();
+    await expect.element(notesText()).toBeVisible();
+    await notesText().click();
+    await userEvent.keyboard("k");
+    await phoneView("Hosts").click();
+    await page.getByRole("button", { name: "More actions for Home" }).click();
+    await page.getByRole("dialog").getByRole("button", { name: "Files", exact: true }).click();
+    const opened = vi.spyOn(made.editor!, "open");
+    onTestFinished(() => opened.mockRestore());
+    await page.getByRole("treeitem", { name: /^plans\.txt/u }).click();
+    await waitFor(() =>
+      expect(opened).toHaveBeenCalledWith(expect.objectContaining({ path: "plans.txt" })),
+    );
+    expect(made.editor!.getSnapshot().asking?.next).toBe("plans.txt");
+    await phoneView("Hosts").click();
+    await page.getByRole("button", { name: /^shop/u }).click();
+    await waitFor(() => expect(made.app.tabs.selectedProject()?.name).toBe("shop"));
+    expect(made.editor!.getSnapshot().asking).toBeUndefined();
+    timers.run();
+    await waitFor(() => expect(made.editor!.getSnapshot().docs.get("home")?.dirty).toBe(false));
+    const saved = await openedText(made.files!, "notes.txt");
+    expect(new TextDecoder().decode(saved.bytes)).toMatch(/k/u);
+  });
+});
+
+/** Home's notes.txt saving "u" (held) with "v" typed, plans.txt chosen from Hosts, and Release review in Home. */
+async function behindSaveWithReleaseReview() {
+  await onPhone();
+  const made = await paneless({ notes: true, inspectNotes: true, autoSave: true });
+  const work = await openedWork(made.app);
+  made.app.workspace.renameTab(work.tabId, "Release review");
+  await waitFor(() => expect(made.app.workspace.activeTab?.id).not.toBe(work.tabId));
+  await phoneView("More").click();
+  await page.getByRole("button", { name: "Files", exact: true }).click();
+  await expect.element(notesText()).toBeVisible();
+  const saving = holdFileSave(made.files!);
+  await notesText().click();
+  await userEvent.keyboard("u");
+  await expect.poll(() => saving.save.mock.calls.length, { timeout: 3000 }).toBe(1);
+  const timers = holdAutoSave();
+  await userEvent.keyboard("v");
+  await phoneView("Hosts").click();
+  await page.getByRole("button", { name: "More actions for Home" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Files", exact: true }).click();
+  const opened = vi.spyOn(made.editor!, "open");
+  onTestFinished(() => opened.mockRestore());
+  await page.getByRole("treeitem", { name: /^plans\.txt/u }).click();
+  await waitFor(() =>
+    expect(opened).toHaveBeenCalledWith(expect.objectContaining({ path: "plans.txt" })),
+  );
+  return { ...made, work, saving, timers };
+}
+
+async function chooseReleaseReviewOnPhone(app: Workbench, what: "the tab" | "the agent") {
+  app.setPaletteOpen(true);
+  await page.getByRole("combobox").fill("Release review");
+  const name =
+    what === "the tab"
+      ? /^Release review.*\/home\/me on This computer$/u
+      : /^Release review(?!.* on This computer).*This computer$/u;
+  await page.getByRole("option", { name }).click();
+  await waitFor(() => expect(app.getState().paletteOpen).toBe(false));
+}
+
+async function chooseReleaseReviewBeforeRelease(
+  made: Awaited<ReturnType<typeof behindSaveWithReleaseReview>>,
+  what: "the tab" | "the agent",
+) {
+  await chooseReleaseReviewOnPhone(made.app, what);
+  made.saving.release();
+}
+
+async function chooseReleaseReviewAfterRelease(
+  made: Awaited<ReturnType<typeof behindSaveWithReleaseReview>>,
+  what: "the tab" | "the agent",
+) {
+  made.saving.release();
+  await waitFor(() => expect(made.editor!.getSnapshot().docs.get("home")?.saving).toBe(false));
+  await settle();
+  expect(made.editor!.getSnapshot().asking?.next).toBe("plans.txt");
+  await chooseReleaseReviewOnPhone(made.app, what);
+}
+
+describe("Release review chosen in the phone's palette while notes.txt waits behind an auto save", () => {
+  it.each([
+    ["the tab", "before"],
+    ["the tab", "after"],
+    ["the agent", "before"],
+    ["the agent", "after"],
+  ] as const)(
+    "saves v and gives the terminal the key choosing %s %s the write returns",
+    async (what, when) => {
+      const made = await behindSaveWithReleaseReview();
+      if (when === "before") await chooseReleaseReviewBeforeRelease(made, what);
+      else await chooseReleaseReviewAfterRelease(made, what);
+      await waitFor(() => expect(made.app.workspace.activeTab?.id).toBe(made.work.tabId));
+      await waitFor(() => expect(made.editor!.getSnapshot().docs.get("home")?.saving).toBe(false));
+      made.timers.run();
+      await expect.poll(() => made.saving.save.mock.calls.length, { timeout: 3000 }).toBe(2);
+      await waitFor(() => expect(made.editor!.getSnapshot().docs.get("home")?.dirty).toBe(false));
+      expect(made.editor!.getSnapshot().asking).toBeUndefined();
+      const saved = await openedText(made.files!, "notes.txt");
+      expect(new TextDecoder().decode(saved.bytes)).toMatch(/uv/u);
+      await waitFor(() =>
+        expect(paneView(made.work.pane)?.contains(document.activeElement)).toBe(true),
+      );
+      await settle();
+      window.tauminusSentToHost = [];
+      await userEvent.keyboard("j");
+      await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
+    },
+  );
+
+  it("cancels a pending open when a tab is chosen in Terminal", async () => {
+    const made = await behindSaveWithReleaseReview();
+    made.saving.release();
+    await waitFor(() => expect(made.editor!.getSnapshot().docs.get("home")?.saving).toBe(false));
+    await settle();
+    expect(made.editor!.getSnapshot().asking?.next).toBe("plans.txt");
+    await page.getByRole("button", { name: /^Show \d+ tabs/u }).click();
+    const sheet = page.getByRole("dialog", { name: "Tabs in Home" });
+    await expect.element(sheet).toBeVisible();
+    await sheet.getByRole("button", { name: "Release review" }).click();
+    await waitFor(() => expect(made.app.workspace.activeTab?.id).toBe(made.work.tabId));
+    made.timers.run();
+    await expect.poll(() => made.saving.save.mock.calls.length, { timeout: 3000 }).toBe(2);
+    await waitFor(() => expect(made.editor!.getSnapshot().docs.get("home")?.dirty).toBe(false));
+    expect(made.editor!.getSnapshot().asking).toBeUndefined();
+  });
+});
+
+describe("an automatic return to Terminal and questions the person can see on the phone", () => {
+  it("keeps the chosen file and its question after the automatic return to Terminal", async () => {
+    const made = await chosenBehindAutoSave(() => holdAutoSave());
+    await expect
+      .element(
+        page
+          .getByRole("navigation", { name: "Workspace views" })
+          .getByRole("button", { name: /^Terminal/u }),
+      )
+      .toHaveAttribute("aria-current", "page");
+    made.saving.release();
+    await waitFor(() => expect(made.editor!.getSnapshot().docs.get("home")?.saving).toBe(false));
+    await settle();
+    expect(made.editor!.getSnapshot().asking?.next).toBe("plans.txt");
+    await phoneView("More").click();
+    await page.getByRole("button", { name: "Files", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Unsaved changes in notes.txt" });
+    await expect.element(dialog).toBeVisible();
+    await expect
+      .element(dialog)
+      .toMatchTextContent("Opening plans.txt without saving drops your edits.");
+    expect(made.editor!.getSnapshot().docs.get("home")).toMatchObject({
+      path: "notes.txt",
+      dirty: true,
+    });
+  });
+
+  it("keeps a question the person can see when leaving is requested", async () => {
+    const made = await chosenBehindAutoSave(() => holdAutoSave());
+    made.saving.release();
+    await waitFor(() => expect(made.editor!.getSnapshot().docs.get("home")?.saving).toBe(false));
+    await settle();
+    await phoneView("More").click();
+    await page.getByRole("button", { name: "Files", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Unsaved changes in notes.txt" });
+    await expect.element(dialog).toBeVisible();
+    made.editor!.cancelTabOpen("home");
+    await settle();
+    expect(made.editor!.getSnapshot().asking?.next).toBe("plans.txt");
+    await expect.element(dialog).toBeVisible();
+    expect(made.editor!.getSnapshot().docs.get("home")).toMatchObject({
+      path: "notes.txt",
+      dirty: true,
+    });
+  });
+
+  it("keeps a close waiting behind a save when leaving is requested", async () => {
+    await onPhone();
+    const made = await paneless({ notes: true, inspectNotes: true });
+    await phoneView("More").click();
+    await page.getByRole("button", { name: "Files", exact: true }).click();
+    await expect.element(notesText()).toBeVisible();
+    const saving = holdFileSave(made.files!);
+    await notesText().click();
+    await userEvent.keyboard("q");
+    await userEvent.keyboard("{Control>}s{/Control}");
+    await waitFor(() => expect(saving.save).toHaveBeenCalled());
+    const closing = made.editor!.close("home");
+    await settle();
+    made.editor!.cancelTabOpen("home");
+    saving.release();
+    expect(await closing).toBe(true);
+    expect(made.editor!.getSnapshot().docs.get("home")).toBeUndefined();
   });
 });

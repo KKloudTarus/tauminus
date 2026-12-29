@@ -150,13 +150,15 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
   const [phoneTab, setPhoneTab] = useState<PhoneTab>("Terminal");
   const showWorkspace = useCallback(
     (mayFocus?: () => boolean) => {
+      const shown = shell.tabs.selectedProject();
+      if (shown && editor) editor.cancelTabOpen(shown.id);
       shell.tabs.closeTabLauncher(false);
       setPhoneTab("Terminal");
       shell.windowLayout.setNavSheet(false);
       shell.savedWorkspaces.closeStart(false);
       shell.focusActivePane(mayFocus);
     },
-    [shell],
+    [shell, editor],
   );
   const phone = useSyncExternalStore(watchPhoneLayout, phoneLayout);
   useLayoutEffect(() => {
@@ -298,9 +300,8 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
     [project, editor, inspector, shell, activeTabId],
   );
   // On phones the project editor lives in More > Files. A diff can still open its file here.
-  // On the desktop a picked terminal tab sends the file behind it, until its file tab is picked.
-  const behind =
-    !phone && activeTabId !== undefined && project !== undefined && filesBehind.has(project.id);
+  // A picked terminal tab sends the file behind it, until its file tab is picked.
+  const behind = activeTabId !== undefined && project !== undefined && filesBehind.has(project.id);
   const suspended = (viewKey === undefined ? phone : fileOverView !== viewKey) || behind;
   const showFile = () => {
     setFileOverView(viewKey);

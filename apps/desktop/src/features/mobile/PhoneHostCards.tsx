@@ -35,6 +35,7 @@ type ProjectScreen = "Files" | "Changes";
 interface Actions {
   shell: Workbench;
   worktrees: ProjectWorktrees;
+  onPickTab: (projectId: string) => void;
   onOpenWorktree: (project: ProjectView, task: TaskWorktreeView) => void;
   onHostMenu: (host: HostNode, link?: LinkView) => MenuEntry[];
   onAddProject: (host: HostNode) => void;
@@ -87,7 +88,17 @@ function ActionSheet({
   );
 }
 
-function PhoneTab({ tab, shell, done }: { tab: TabRef; shell: Workbench; done: () => void }) {
+function PhoneTab({
+  tab,
+  shell,
+  done,
+  onPick,
+}: {
+  tab: TabRef;
+  shell: Workbench;
+  done: () => void;
+  onPick: (projectId: string) => void;
+}) {
   const name = useSyncExternalStore(shell.tabNames.subscribe, () => shell.tabNames.nameOf(tab.id));
   return (
     <button
@@ -95,6 +106,7 @@ function PhoneTab({ tab, shell, done }: { tab: TabRef; shell: Workbench; done: (
       type="button"
       aria-current={shell.workspace.activeTab?.id === tab.id ? "page" : undefined}
       onClick={() => {
+        if (tab.project !== null) onPick(tab.project);
         shell.tabs.showTab(tab.id);
         done();
       }}
@@ -278,7 +290,13 @@ function PhoneHostCard({
                 </div>
                 {projectOpen &&
                   tabs.map((tab) => (
-                    <PhoneTab key={tab.id} tab={tab} shell={shell} done={actions.onDone} />
+                    <PhoneTab
+                      key={tab.id}
+                      tab={tab}
+                      shell={shell}
+                      done={actions.onDone}
+                      onPick={actions.onPickTab}
+                    />
                   ))}
                 {projectOpen &&
                   tasks?.map((task) => (
@@ -311,7 +329,13 @@ function PhoneHostCard({
                 <div key={kind}>
                   <small>{PLACE_LABEL[kind]}</small>
                   {tabs.map((tab) => (
-                    <PhoneTab key={tab.id} tab={tab} shell={shell} done={actions.onDone} />
+                    <PhoneTab
+                      key={tab.id}
+                      tab={tab}
+                      shell={shell}
+                      done={actions.onDone}
+                      onPick={actions.onPickTab}
+                    />
                   ))}
                 </div>
               )
@@ -356,7 +380,7 @@ export function PhoneHostCards({
   inspector,
   editor,
   ...actions
-}: Omit<Actions, "openProjectScreen" | "inspectorAvailable"> & {
+}: Omit<Actions, "openProjectScreen" | "inspectorAvailable" | "onPickTab"> & {
   inspector: InspectorStore | undefined;
   editor: EditorStore | undefined;
   hosts: readonly HostNode[];
@@ -373,6 +397,7 @@ export function PhoneHostCards({
     projects.find((project) => project.id === phoneView.id && project.host === phoneView.host);
   const cardActions: Actions = {
     ...actions,
+    onPickTab: (projectId) => editor?.cancelTabOpen(projectId),
     inspectorAvailable: inspector !== undefined,
     openProjectScreen: (project, screen) =>
       setPhoneView({ id: project.id, host: project.host, screen }),

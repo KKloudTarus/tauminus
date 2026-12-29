@@ -120,6 +120,35 @@ it("cancels an open queued behind a save", async () => {
   expect(f.store.getSnapshot().docs.get("p")?.path).toBe("notes.txt");
 });
 
+it("cancels an unseen open question and lets auto save run", async () => {
+  const f = await fixture(undefined, { autoSave: true });
+  const view = await render(<Mounted f={f} />);
+  f.store.open(f.request("notes.txt"));
+  await toEnd("notes.txt");
+  await userEvent.keyboard("x");
+  await view.unmount();
+  f.store.open(f.request("src/app.ts"));
+  expect(f.store.getSnapshot().asking?.next).toBe("src/app.ts");
+  f.store.cancelTabOpen("p");
+  expect(f.store.getSnapshot().asking).toBeUndefined();
+  expect(f.store.getSnapshot().docs.get("p")?.path).toBe("notes.txt");
+  await expect.poll(() => f.text("notes.txt"), { timeout: 3000 }).toBe("list (x");
+});
+
+it("keeps a visible open question when cancelTabOpen is called", async () => {
+  const f = await fixture(undefined, { autoSave: true });
+  await render(<Mounted f={f} />);
+  f.store.open(f.request("notes.txt"));
+  await toEnd("notes.txt");
+  await userEvent.keyboard("x");
+  f.store.open(f.request("src/app.ts"));
+  const dialog = page.getByRole("dialog", { name: "Unsaved changes in notes.txt" });
+  await expect.element(dialog).toBeVisible();
+  f.store.cancelTabOpen("p");
+  await expect.element(dialog).toBeVisible();
+  expect(f.store.getSnapshot().asking?.next).toBe("src/app.ts");
+});
+
 it("updates the cursor position without recomputing document actions on each input", async () => {
   const f = await fixture();
   await render(<Mounted f={f} />);

@@ -684,9 +684,24 @@ export class EditorStore {
    */
   cancelTabOpen(projectId: string, path?: string): void {
     const intent = this.#waiting.get(projectId);
-    if (intent?.opens === undefined || (path !== undefined && intent.opens !== path)) return;
-    this.#waiting.delete(projectId);
-    intent.onCancel?.();
+    if (intent?.opens !== undefined && (path === undefined || intent.opens === path)) {
+      this.#waiting.delete(projectId);
+      intent.onCancel?.();
+    }
+    // The write already turned the open into a question nobody saw: answer it
+    // as Keep editing does, so auto save goes on. A visible question and a
+    // question from a close stay.
+    const next = this.#next.get(projectId);
+    if (
+      this.#snapshot.asking?.projectId !== projectId ||
+      next === undefined ||
+      (path !== undefined && next.path !== path) ||
+      this.#views.has(projectId)
+    )
+      return;
+    this.#next.delete(projectId);
+    this.#set({ asking: undefined });
+    if (this.#snapshot.docs.get(projectId)?.dirty) this.#schedule(projectId);
   }
 
   /**
