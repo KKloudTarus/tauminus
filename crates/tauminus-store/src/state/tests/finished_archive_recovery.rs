@@ -90,6 +90,7 @@ fn break_archive(dir: &Dir, how: &str) {
     }
 }
 
+#[cfg(unix)]
 fn set_active_db(dir: &Dir, active: &str, newer: &[u8]) {
     let path = dir.db();
     let _ = fs::remove_file(&path);
