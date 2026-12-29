@@ -15,6 +15,8 @@ import { EditorView } from "@codemirror/view";
 import { Workbench } from "@/app/workbench.ts";
 import { Root } from "@/app/Root.tsx";
 import { EditorStore, type EditorFiles } from "@/features/editor/editor-store.ts";
+import { InspectorStore } from "@/features/inspector/inspector-store.ts";
+import { tauriInspector } from "@/ipc/inspector.ts";
 import { FakeLifecycle } from "@/ipc/fake-lifecycle.ts";
 import { FakeProjectFilesClient } from "@/ipc/fake-project-files.ts";
 import { fakeAgents } from "@/ipc/fake-agents.ts";
@@ -125,9 +127,10 @@ const sentToTerminals = (backend: Listed) => [
 ];
 
 /** The editor's files: `notes.txt` in Home. */
-async function homeNotes(): Promise<{ editor: EditorStore }> {
+async function homeNotes() {
   const files = new FakeProjectFilesClient();
   await files.write("home", "notes.txt", "list (\nlist two\n");
+  await files.write("home", "plans.txt", "later plan\n");
   const client: EditorFiles = {
     read: (project, path) => files.read(project, path),
     readRange: (project, path, offset, length) => files.readRange(project, path, offset, length),
@@ -144,7 +147,7 @@ async function homeNotes(): Promise<{ editor: EditorStore }> {
     files: client,
     path: "notes.txt",
   });
-  return { editor };
+  return { editor, files, client };
 }
 
 /**
@@ -156,11 +159,13 @@ async function paneless({
   notes = false,
   startupNotice = false,
   strict = false,
+  inspectNotes = false,
 }: {
   agentIn?: "Home" | "shop";
   notes?: boolean;
   startupNotice?: boolean;
   strict?: boolean;
+  inspectNotes?: boolean;
 } = {}) {
   const backend = new Listed();
   const hosts = fakeHosts();
@@ -220,16 +225,26 @@ async function paneless({
   await app.savedWorkspaces.restoreWorkspace(savedLayout);
   await Promise.all([app.projects.load(), app.tree.load()]);
   const key = earlyKey ?? addAgent();
-  const editor = notes ? (await homeNotes()).editor : undefined;
+  const note = notes ? await homeNotes() : undefined;
+  const editor = note?.editor;
+  const inspector =
+    inspectNotes && note
+      ? new InspectorStore({
+          ...tauriInspector,
+          ...note.client,
+          context: async () => "test",
+          list: (projectId, path) => note.files.list(projectId, path),
+        })
+      : undefined;
   const content = (
     <div style={{ width: 1400, height: 700 }}>
-      <Root shell={app} {...(editor ? { editor } : {})} />
+      <Root shell={app} {...(editor ? { editor } : {})} {...(inspector ? { inspector } : {})} />
     </div>
   );
   await render(strict ? <StrictMode>{content}</StrictMode> : content);
   backend.lists = 0;
   window.tauminusSentToHost = [];
-  return { app, backend, key, lifecycle, editor };
+  return { app, backend, key, lifecycle, editor, inspector };
 }
 
 const region = () => page.getByRole("region", { name: "Agents" });
@@ -654,8 +669,8 @@ describe("Home's open file, with shop shown, when a Home agent is picked", () =>
   });
 });
 
-async function notesOverReleaseReview() {
-  const made = await paneless({ notes: true });
+async function notesOverReleaseReview(inspectNotes = false) {
+  const made = await paneless({ notes: true, inspectNotes });
   const work = await openedWork(made.app);
   made.app.workspace.renameTab(work.tabId, "Release review");
   made.app.tabs.showTab(work.tabId);
@@ -679,6 +694,55 @@ async function chooseReleaseReviewTab(app: Workbench) {
 }
 
 describe("a terminal tab chosen by name in the palette, with Home's notes.txt in front", () => {
+  it.each([
+    ["tab", false],
+    ["agent", false],
+    ["tab", true],
+    ["agent", true],
+  ] as const)(
+    "cancels the kept-file lookup for the %s result (already behind: %s)",
+    async (result, behind) => {
+      const made = await notesOverReleaseReview(true);
+      made.view.focus();
+      await userEvent.keyboard("x");
+      const text = made.view.state.doc.toString();
+      made.app.tabs.fileTab("home", "plans.txt", "keep");
+      made.app.tabs.setFileBehind("home", behind);
+      await waitFor(() => expect(notesText().query()?.checkVisibility() ?? false).toBe(!behind));
+      let release!: () => void;
+      const held = new Promise<string>((resolve) => {
+        release = () => resolve("test");
+      });
+      const context = vi.spyOn(made.inspector!.client, "context").mockReturnValue(held);
+      onTestFinished(() => context.mockRestore());
+      await page.getByRole("tab", { name: "plans.txt, file", exact: true }).click();
+      await waitFor(() => expect(context).toHaveBeenCalled());
+      made.app.setPaletteOpen(true);
+      await page.getByRole("combobox").fill("Release review");
+      const name =
+        result === "tab"
+          ? /^Release review.*\/home\/me on This computer$/u
+          : /^Release review(?!.* on This computer).*This computer$/u;
+      await page.getByRole("option", { name }).click();
+      await waitFor(() => expect(made.app.getState().paletteOpen).toBe(false));
+      release();
+      await Promise.all(context.mock.results.map((call) => call.value));
+      await settle();
+      expect(made.editor!.getSnapshot().asking).toBeUndefined();
+      await expect
+        .element(page.getByRole("dialog", { name: /Save changes/u }))
+        .not.toBeInTheDocument();
+      expect(made.editor!.getSnapshot().docs.get("home")).toMatchObject({
+        path: "notes.txt",
+        dirty: true,
+      });
+      expect(made.view.state.doc.toString()).toBe(text);
+      window.tauminusSentToHost = [];
+      await userEvent.keyboard("j");
+      await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
+    },
+  );
+
   it.each([false, true])("cancels a pending file lookup when chosen (dirty: %s)", async (dirty) => {
     const made = await notesOverReleaseReview();
     if (dirty) {
