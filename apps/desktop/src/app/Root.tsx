@@ -323,6 +323,7 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
       onKeep: (path) => shell.tabs.fileTab(projectId, path, "keep"),
       onClose: (path) => {
         if (path !== open) {
+          store.cancelTabOpen(projectId, path);
           shell.tabs.fileTab(projectId, path, "drop");
           return;
         }
@@ -336,6 +337,11 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
   useLayoutEffect(() => {
     if (projectId && behind) editor?.cancelTabOpen(projectId);
   }, [projectId, editor, behind]);
+  useLayoutEffect(() => {
+    if (projectId && editor) return () => editor.cancelTabOpen(projectId);
+    return undefined;
+  }, [projectId, editor]);
+  // A window that becomes a phone's shows the file only under More.
   useLayoutEffect(() => {
     if (projectId && editor && !phone) return () => editor.cancelTabOpen(projectId);
     return undefined;

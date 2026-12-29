@@ -127,7 +127,7 @@ const sentToTerminals = (backend: Listed) => [
 ];
 
 /** The editor's files: `notes.txt` in Home. */
-async function homeNotes() {
+async function homeNotes(autoSave = false) {
   const files = new FakeProjectFilesClient();
   await files.write("home", "notes.txt", "list (\nlist two\n");
   await files.write("home", "plans.txt", "later plan\n");
@@ -137,7 +137,7 @@ async function homeNotes() {
     write: (project, _scope, path, text, options) =>
       files.save(project, path, text, options.expected),
   };
-  const editor = new EditorStore();
+  const editor = new EditorStore(undefined, { autoSave: () => autoSave });
   editor.open({
     projectId: "home",
     projectName: "Home",
@@ -160,12 +160,14 @@ async function paneless({
   startupNotice = false,
   strict = false,
   inspectNotes = false,
+  autoSave = false,
 }: {
   agentIn?: "Home" | "shop";
   notes?: boolean;
   startupNotice?: boolean;
   strict?: boolean;
   inspectNotes?: boolean;
+  autoSave?: boolean;
 } = {}) {
   const backend = new Listed();
   const hosts = fakeHosts();
@@ -225,7 +227,7 @@ async function paneless({
   await app.savedWorkspaces.restoreWorkspace(savedLayout);
   await Promise.all([app.projects.load(), app.tree.load()]);
   const key = earlyKey ?? addAgent();
-  const note = notes ? await homeNotes() : undefined;
+  const note = notes ? await homeNotes(autoSave) : undefined;
   const editor = note?.editor;
   const inspector =
     inspectNotes && note
@@ -707,7 +709,7 @@ function holdFileSave(files: FakeProjectFilesClient) {
 }
 
 /** Edits notes.txt, holds its save, then selects plans.txt and lets the lookup resolve. */
-async function plansSelectedBehindSave(strict = false) {
+async function plansSelectedBehindSave(strict = false, secondEdit = true) {
   const made = await notesOverReleaseReview(true, strict);
   made.app.tabs.fileTab("home", "plans.txt", "keep");
   made.view.dispatch({ selection: { anchor: made.view.state.doc.length } });
@@ -716,9 +718,9 @@ async function plansSelectedBehindSave(strict = false) {
   const saving = holdFileSave(made.files!);
   await userEvent.keyboard("{Control>}s{/Control}");
   await waitFor(() => expect(saving.save).toHaveBeenCalled());
-  await userEvent.keyboard("y");
+  if (secondEdit) await userEvent.keyboard("y");
   const text = made.view.state.doc.toString();
-  expect(text).toBe(`${made.text}xy`);
+  expect(text).toBe(`${made.text}${secondEdit ? "xy" : "x"}`);
   let releaseLookup!: () => void;
   const lookup = new Promise<string>((resolve) => {
     releaseLookup = () => resolve("test");
@@ -734,6 +736,12 @@ async function plansSelectedBehindSave(strict = false) {
     expect(opened).toHaveBeenCalledWith(expect.objectContaining({ path: "plans.txt" })),
   );
   return { ...made, saving, text };
+}
+
+async function openedText(files: FakeProjectFilesClient, path: string) {
+  const file = await files.read("home", path);
+  if (file.kind !== "text") throw new Error(`${path} is no text file`);
+  return file;
 }
 
 describe("a terminal tab chosen by name in the palette, with Home's notes.txt in front", () => {
@@ -897,6 +905,63 @@ describe("a terminal tab chosen by name in the palette, with Home's notes.txt in
     window.tauminusSentToHost = [];
     await userEvent.keyboard("j");
     await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
+  });
+
+  it.each([
+    ["the save alone", false],
+    ["a second edit", true],
+  ] as const)(
+    "keeps a file tab closed that was selected behind a save, with %s",
+    async (_, secondEdit) => {
+      const made = await plansSelectedBehindSave(false, secondEdit);
+      await page.getByRole("button", { name: "Close plans.txt", exact: true }).click();
+      await notesText().click();
+      made.saving.release();
+      await waitFor(() => expect(made.editor!.getSnapshot().docs.get("home")?.saving).toBe(false));
+      await settle();
+      expect(made.editor!.getSnapshot().asking).toBeUndefined();
+      expect(made.app.tabs.openFiles("home")).toEqual(["notes.txt"]);
+      const before = made.view.state.doc.length;
+      await userEvent.keyboard("j");
+      expect(made.view.state.doc.length).toBe(before + 1);
+      expect(made.editor!.getSnapshot().docs.get("home")?.path).toBe("notes.txt");
+      expect(new TextDecoder().decode((await openedText(made.files!, "plans.txt")).bytes)).toBe(
+        "later plan\n",
+      );
+    },
+  );
+
+  it("leaves the keyboard with a terminal chosen while Save and close still writes", async () => {
+    const made = await plansSelectedBehindSave();
+    made.saving.release();
+    await expect.element(page.getByRole("heading", { name: "Save changes?" })).toBeVisible();
+    made.saving.save.mockRestore();
+    const saving = holdFileSave(made.files!);
+    await page.getByRole("button", { name: "Save and close" }).click();
+    await waitFor(() => expect(saving.save).toHaveBeenCalled());
+    await page.getByRole("tab", { name: /^Release review/u }).click();
+    await settle();
+    saving.release();
+    await waitFor(() => expect(made.editor!.getSnapshot().docs.get("home")?.saving).toBe(false));
+    await settle();
+    await settle();
+    expect(made.editor!.getSnapshot().docs.get("home")).toMatchObject({
+      path: "notes.txt",
+      dirty: false,
+    });
+    window.tauminusSentToHost = [];
+    await userEvent.keyboard("j");
+    await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
+  });
+
+  it("still opens the file selected behind a save when another file tab closes", async () => {
+    const made = await plansSelectedBehindSave(false, false);
+    made.app.tabs.fileTab("home", "other.txt", "keep");
+    await page.getByRole("button", { name: "Close other.txt", exact: true }).click();
+    made.saving.release();
+    await waitFor(() =>
+      expect(made.editor!.getSnapshot().docs.get("home")?.path).toBe("plans.txt"),
+    );
   });
 
   it("puts the file behind the agent tab already selected", async () => {
@@ -1798,5 +1863,59 @@ describe("an agent picked in Needs input whose row leaves before the list", () =
     expect(made.app.workspace.activeTab?.kind).not.toBe("agent");
     expect(document.activeElement).toBe(there);
     expect(sentToTerminals(made.backend)).toEqual([]);
+  });
+});
+
+/** Home's notes.txt with "u" being saved and "v" typed since, then plans.txt chosen from Hosts. */
+async function chosenBehindAutoSave() {
+  await onPhone();
+  const made = await paneless({ notes: true, inspectNotes: true, autoSave: true });
+  await phoneView("More").click();
+  await page.getByRole("button", { name: "Files", exact: true }).click();
+  await expect.element(notesText()).toBeVisible();
+  const saving = holdFileSave(made.files!);
+  await notesText().click();
+  await userEvent.keyboard("u");
+  await expect.poll(() => saving.save.mock.calls.length, { timeout: 3000 }).toBe(1);
+  await userEvent.keyboard("v");
+  const text = notesText().element().textContent;
+  await phoneView("Hosts").click();
+  await page.getByRole("button", { name: "More actions for Home" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Files", exact: true }).click();
+  const opened = vi.spyOn(made.editor!, "open");
+  onTestFinished(() => opened.mockRestore());
+  await page.getByRole("treeitem", { name: /^plans\.txt/u }).click();
+  await waitFor(() =>
+    expect(opened).toHaveBeenCalledWith(expect.objectContaining({ path: "plans.txt" })),
+  );
+  return { ...made, saving, text };
+}
+
+describe("a file chosen from Hosts on a phone while notes.txt saves by itself", () => {
+  it("saves both edits and asks nothing after leaving for shop", async () => {
+    const made = await chosenBehindAutoSave();
+    await phoneView("Hosts").click();
+    await page.getByRole("button", { name: /^shop/u }).click();
+    await waitFor(() => expect(made.app.tabs.selectedProject()?.name).toBe("shop"));
+    made.saving.release();
+    await expect.poll(() => made.saving.save.mock.calls.length, { timeout: 3000 }).toBe(2);
+    await waitFor(() => expect(made.editor!.getSnapshot().docs.get("home")?.dirty).toBe(false));
+    expect(made.editor!.getSnapshot().asking).toBeUndefined();
+    const saved = await openedText(made.files!, "notes.txt");
+    expect(new TextDecoder().decode(saved.bytes)).toMatch(/uv/u);
+    // Neither a question nor the chosen file came up while shop was shown.
+    await settle();
+    expect(made.editor!.getSnapshot().docs.get("home")?.path).toBe("notes.txt");
+  });
+
+  it("keeps the chosen file when the person goes on to Files", async () => {
+    const made = await chosenBehindAutoSave();
+    await phoneView("More").click();
+    made.saving.release();
+    // It asks while "v" is unsaved, and just opens once that saved by itself.
+    await waitFor(() => {
+      const { asking, docs } = made.editor!.getSnapshot();
+      expect(asking?.next ?? docs.get("home")?.path).toBe("plans.txt");
+    });
   });
 });
