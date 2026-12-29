@@ -149,6 +149,8 @@ describe("a session that runs already", () => {
       marks: [],
     },
     inputEpoch: 7,
+    hostId: null,
+    runsAgent: false,
     agent: null,
   };
 
@@ -254,6 +256,19 @@ describe("a session that runs already", () => {
     expect(commands.sessionAcknowledge).toHaveBeenLastCalledWith(ID, attached.view, 0);
   });
 
+  it.each([
+    [true, null],
+    [false, undefined],
+  ])("says whether it ran an agent that is gone: %s", async (runsAgent, agentHost) => {
+    commands.sessionAttach.mockResolvedValueOnce({
+      status: "ok",
+      data: { ...attached, runsAgent },
+    });
+    const session = await tauriSessions.attach!(ID, listener().events, "local");
+    expect(session.agentHost).toBe(agentHost);
+    expect(session.agentKey).toBeUndefined();
+  });
+
   it("names the agent it runs", async () => {
     const key = { hostId: "web", instance: "i", runtimeId: "r" };
     commands.sessionAttach.mockResolvedValueOnce({
@@ -261,11 +276,14 @@ describe("a session that runs already", () => {
       data: {
         ...attached,
         kind: "ssh",
+        hostId: "web",
+        runsAgent: true,
         agent: { key, cli: "codex", project: null, conversation: "c1" },
       },
     });
     const session = await tauriSessions.attach!(ID, listener().events, "ssh");
     expect(session.agentKey).toEqual(key);
+    expect(session.agentHost).toBe("web");
     expect(session.conversation).toEqual({ id: "c1", cli: "codex", hostId: "web" });
     expect("fillPassword" in session).toBe(true);
   });

@@ -419,24 +419,26 @@ export function PhoneTerminalBody({
         active &&
         (!lockReason || (watching && composer.session !== undefined && !composer.secret)) &&
         (active.kind === "terminal" || active.kind === "agent") && (
-          <PhoneInput
-            key={JSON.stringify([
-              active.focused,
-              composer.session,
-              composer.secret,
-              composer.secretGrant,
-            ])}
-            shell={shell}
-            terminal={terminal}
-            tab={active}
-            project={project?.name ?? (projectId === HOME_PROJECT ? "Home" : "No project")}
-            uploadProject={project?.path ? project.id : undefined}
-            host={inputHost ?? "This computer"}
-            branch={branch}
-            composing={composer.composing}
-            secret={composer.secret}
-            compose={composer.compose}
-          />
+          <div className="contents" data-pane-input>
+            <PhoneInput
+              key={JSON.stringify([
+                active.focused,
+                composer.session,
+                composer.secret,
+                composer.secretGrant,
+              ])}
+              shell={shell}
+              terminal={terminal}
+              tab={active}
+              project={project?.name ?? (projectId === HOME_PROJECT ? "Home" : "No project")}
+              uploadProject={project?.path ? project.id : undefined}
+              host={inputHost ?? "This computer"}
+              branch={branch}
+              composing={composer.composing}
+              secret={composer.secret}
+              compose={composer.compose}
+            />
+          </div>
         )}
       {lockReason && (!watching || composer.secret) && (
         <input

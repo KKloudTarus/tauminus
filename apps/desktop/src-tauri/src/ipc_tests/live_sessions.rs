@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tauminus_app::SessionManager;
 use tauminus_app::ports::TerminalEvent;
-use tauminus_domain::{SessionKind, SessionMeta};
+use tauminus_domain::{HostId, SessionKind, SessionMeta};
 use tauri::Manager as _;
 use tauri::ipc::{CallbackFn, Channel, InvokeResponseBody};
 use tauri::test::mock_builder;
@@ -169,6 +169,38 @@ fn a_reloaded_page_finds_its_session_attaches_and_goes_on() {
         json!({"sessions": [], "complete": true})
     );
     assert_eq!(attach(&id.hex(), 90).unwrap_err()["code"], "not_found");
+}
+
+/// An agent that ended has no row any more, and its tab may not have been
+/// saved as an agent's.
+#[test]
+fn a_session_says_that_it_ran_an_agent_after_the_agent_is_gone() {
+    let (app, _scratch) = app_with_builder("ended-agent", |_| {}, mock_builder());
+    let sessions = Arc::clone(&app.state::<Arc<SessionManager>>());
+    let host = HostId::parse("0c7f3f1e-6d0e-4c39-8f0e-2b9f4a1d7c55").unwrap();
+    let open = |agent| {
+        let meta = SessionMeta {
+            opened_from: Some(host.clone()),
+            agent,
+            ..SessionMeta::of(SessionKind::Local)
+        };
+        let (id, output, _writer) = tauri::async_runtime::block_on(async {
+            attach_terminal(&sessions, meta, Channel::new(|_| Ok(())))
+        });
+        let end = TerminalEvent::Exited { code: Some(0) };
+        output.blocking_send(end).unwrap();
+        call(
+            &app,
+            "session_attach",
+            json!({"id": id.hex(), "onOutput": "__CHANNEL__:60", "onExit": "__CHANNEL__:61"}),
+        )
+        .unwrap()
+    };
+    let agent = open(true);
+    assert_eq!(agent["agent"], Value::Null);
+    assert_eq!(agent["runsAgent"], true);
+    assert_eq!(agent["hostId"], host.as_str());
+    assert_eq!(open(false)["runsAgent"], false);
 }
 
 /// Waits until the session took `bytes` bytes of output.

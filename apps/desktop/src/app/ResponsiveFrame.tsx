@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import { type ReactNode, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { Sheet } from "@/design/Sheet.tsx";
@@ -93,6 +93,32 @@ export function ResponsiveFrame({
   );
 }
 
+/** The phone's Agents screen. It is mounted for one visit. */
+function PhoneAgents({
+  store,
+  shell,
+  dismiss,
+  openRun,
+}: {
+  store: NonNullable<Workbench["agentSessions"]>;
+  shell: Workbench;
+  dismiss: () => void;
+  openRun: ReturnType<typeof useOpenRun>;
+}) {
+  const shown = useRef(false);
+  useLayoutEffect(() => {
+    shown.current = true;
+    return () => {
+      shown.current = false;
+    };
+  }, []);
+  const open = useOpenRow(shell, () => {
+    // A session found late dismisses only the visit that asked.
+    if (shown.current) dismiss();
+  });
+  return <AgentsList phone store={store} shell={shell} open={open} openRun={openRun} />;
+}
+
 function PhoneWorkspace({
   tab,
   setTab,
@@ -119,11 +145,13 @@ function PhoneWorkspace({
   const composer = usePhoneComposer(shell, screen === "Terminal");
   const go = (next: PhoneTab) => {
     composer.compose(false);
+    shell.windowLayout.noteVisit();
     if (shell.getState().tabLauncher) shell.tabs.closeTabLauncher(false);
     if (next !== "Terminal") shell.agentActivity.setPhoneTerminalVisible(false);
     frame.onNavSheetChange(next === "Hosts");
     shell.savedWorkspaces.closeStart(false);
-    setTab(next);
+    // Drawn now, while a late handoff's question still decides whether its pane takes the keyboard.
+    flushSync(() => setTab(next));
   };
   const needsInput = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () => {
     const list = shell.agentSessions?.getSnapshot();
@@ -150,7 +178,6 @@ function PhoneWorkspace({
     previousScreen.current = screen;
   }, [screen]);
   const dismiss = () => go("Terminal");
-  const open = useOpenRow(shell, dismiss);
   const openRun = useOpenRun(shell, dismiss);
   const inspectorOverlay = frame.inspectorOverlay !== undefined && (
     <Sheet side="right" label="Inspector" onClose={() => frame.onCloseInspectorOverlay?.()}>
@@ -170,7 +197,7 @@ function PhoneWorkspace({
   else if (active === "Hosts") body = hosts;
   else if (active === "Agents")
     body = shell.agentSessions ? (
-      <AgentsList phone store={shell.agentSessions} shell={shell} open={open} openRun={openRun} />
+      <PhoneAgents store={shell.agentSessions} shell={shell} dismiss={dismiss} openRun={openRun} />
     ) : (
       <p className="p-4">Agent sessions unavailable</p>
     );

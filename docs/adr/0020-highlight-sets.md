@@ -111,8 +111,9 @@ characters that change how text reads unseen are dropped.
   too, Linux servers render markup in bodies, and output could pose as a
   prompt of the app's. The webview names the rule (a handle and an
   index); the backend writes "Tauminus: rule" and "Matched on host" from
-  what the user wrote, and raises it through `tauri-plugin-notification`
-  from Rust. The window has none of the plugin's permissions, and a test
+  what the user wrote, and raises it from Rust, through
+  `tauri-plugin-notification` or, in the macOS app, through the system's own
+  API (`notices::mac`). The window has none of the plugin's permissions, and a test
   refuses any permission in the capability file that is not an app
   command.
 - **Capture.** The line goes to a list in memory, at most 1000, newest

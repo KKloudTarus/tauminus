@@ -15,7 +15,7 @@ import { createPortal } from "react-dom";
 
 import { cx, uniqueKeys } from "./cx.ts";
 import { ArrowLeft, Check, ChevronRight } from "./icons.tsx";
-import { composing, FOCUSABLE, LAYER_ATTR, PRESS_FOCUS_ATTR } from "./focus.ts";
+import { composing, FOCUSABLE, LAYER_ATTR, PRESS_FOCUS_ATTR, useDismissal } from "./focus.ts";
 import { clampToWindow, EDGE } from "./position.ts";
 import { describedBy } from "./reason.tsx";
 
@@ -204,6 +204,8 @@ export function Menu({
       window.removeEventListener("blur", blur);
     };
   }, [onClose, opener, refocusOnOutside]);
+
+  useDismissal(() => onClose(false));
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (composing(e.nativeEvent)) return;

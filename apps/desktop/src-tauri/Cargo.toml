@@ -12,9 +12,10 @@ repository.workspace = true
 publish.workspace = true
 
 [lib]
-# Tauri mobile builds load the app as a library; desktop uses the binary.
+# The binary and the tests link the rlib. A mobile entry point (#990) will need
+# "cdylib" or "staticlib" too; those two wrote 2.9 GB more in each debug build.
 name = "tauminus_desktop_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [features]
 # Correlates the quiet local PTY with raw Tauri dispatches in the terminal benchmark.
@@ -137,7 +138,10 @@ arboard.workspace = true
 # Hide the native traffic lights of the main window, whose frame keeps the
 # rounded corners and shadow; the header draws its own buttons.
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSButton", "NSControl", "NSResponder", "NSView", "NSWindow"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSButton", "NSControl", "NSResponder", "NSView", "NSWindow"] }
+# Native notices, whose clicks come to the app itself (`notices::mac`).
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSBundle", "NSDictionary", "NSNotification", "NSObject", "NSString", "NSUUID", "NSUserNotification"] }
 
 [dev-dependencies]
 tauminus-managed = { path = "../../../crates/tauminus-managed" }

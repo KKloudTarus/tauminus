@@ -35,7 +35,7 @@ import {
 
 /** What the workspace needs from a terminal; `TerminalController` satisfies it. */
 export interface PaneTerminal {
-  /** An agent pane stays available for an explicit conversation resume. */
+  /** An agent pane stays after a clean exit: its last screen, and a conversation to resume if it has one. */
   readonly keepAfterExit?: boolean;
   /** It failed to show a session that may go on, so it is not over. */
   readonly mayStillRun?: boolean;
@@ -151,6 +151,8 @@ interface TabOptions {
   readonly restored?: boolean;
   readonly savedId?: string;
   readonly opener?: string;
+  /** The tab opens behind the shown one, which stays active. */
+  readonly behind?: boolean;
 }
 
 /** Whether a tab or pane opened, and why not when it did not. */
@@ -226,6 +228,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
   #tabsIndexed: readonly Tab[] = [];
   #nextId = 1;
   #disposed = false;
+  #choices = 0;
 
   /**
    * `create` makes a pane's terminal, for the running `session` if one is
@@ -238,6 +241,19 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
   ) {
     this.#create = create;
     this.#group = group;
+  }
+
+  /**
+   * Counts the person's picks of a tab or pane, and their input: an agent still looked for gives
+   * way to any.
+   */
+  get choices(): number {
+    return this.#choices;
+  }
+
+  /** Counts a pick, also of what is shown already, or an input. */
+  noteChoice(): void {
+    this.#choices += 1;
   }
 
   /** The strip `tab` shows in. O(1) plus the group function's cost. */
@@ -359,6 +375,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
       return existing.id;
     }
     const id = this.#id("diff");
+    if (!options?.restored) this.noteChoice();
     return this.#add({ host: project.host, project: project.id, kind: "diff" }, pane(id), id, {
       name: path.split("/").at(-1) + " - Diff",
       ...options,
@@ -517,8 +534,10 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     this.#replaceTab(withName(tab, given));
   }
 
-  activateTab(tabId: string): void {
+  /** `chosen` is false where the app, not the person, puts a tab back in front. */
+  activateTab(tabId: string, { chosen = true }: { chosen?: boolean } = {}): void {
     if (this.#byId.has(tabId)) {
+      if (chosen) this.noteChoice();
       this.#update({ ...this.#snapshot, activeTabId: tabId });
     }
   }
@@ -672,10 +691,17 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     });
   }
 
-  /** A control inside the pane can select it while keeping keyboard focus. */
-  focusPane(paneId: PaneId, { focusTerminal = true }: { focusTerminal?: boolean } = {}): void {
+  /**
+   * A control inside the pane can select it while keeping keyboard focus.
+   * `chosen` is false where the pane took that focus by itself.
+   */
+  focusPane(
+    paneId: PaneId,
+    { focusTerminal = true, chosen = true }: { focusTerminal?: boolean; chosen?: boolean } = {},
+  ): void {
     const tab = this.#tabOf(paneId);
     if (!tab) return;
+    if (chosen) this.noteChoice();
     if (tab.focused !== paneId || this.#snapshot.activeTabId !== tab.id) {
       this.#update({
         tabs: this.#snapshot.tabs.map((t) => (t.id === tab.id ? { ...t, focused: paneId } : t)),
@@ -975,7 +1001,10 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
       ...(name ? { name } : {}),
       ...(opener === undefined ? {} : { opener }),
     };
-    this.#update({ tabs: [...this.#snapshot.tabs, tab], activeTabId: tab.id });
+    this.#update({
+      tabs: [...this.#snapshot.tabs, tab],
+      activeTabId: options?.behind ? this.#snapshot.activeTabId : tab.id,
+    });
     return tab.id;
   }
 
