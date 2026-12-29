@@ -710,13 +710,15 @@ export class EditorStore {
    */
   open(request: OpenRequest): void {
     const current = this.#snapshot.docs.get(request.projectId);
-    this.#waiting.delete(request.projectId);
     this.#focus.add(request.projectId);
     if (current?.path === request.path) {
+      // A newer choice of the current file supersedes obsolete navigation.
+      this.cancelTabOpen(request.projectId);
       if (request.keepTab && !current.keepTab) this.#doc(request.projectId, { keepTab: true });
       this.#views.get(request.projectId)?.focus();
       return;
     }
+    this.#waiting.delete(request.projectId);
     // The write in flight may land text the user has undone since: the ask
     // waits for it, then the unsaved question applies to what the host holds.
     const writing = this.#writing.get(request.projectId);

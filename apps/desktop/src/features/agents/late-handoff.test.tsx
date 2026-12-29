@@ -814,18 +814,23 @@ function holdFileSave(files: FakeProjectFilesClient) {
 }
 
 /** Edits notes.txt, holds its save, then selects plans.txt and lets the lookup resolve. */
-async function plansSelectedBehindSave(strict = false, secondEdit = true) {
+async function plansSelectedBehindSave(
+  strict = false,
+  secondEdit = true,
+  first = "x",
+  second = "y",
+) {
   const made = await notesOverReleaseReview(true, strict);
   made.app.tabs.fileTab("home", "plans.txt", "keep");
   made.view.dispatch({ selection: { anchor: made.view.state.doc.length } });
   made.view.focus();
-  await userEvent.keyboard("x");
+  await userEvent.keyboard(first);
   const saving = holdFileSave(made.files!);
   await userEvent.keyboard("{Control>}s{/Control}");
   await waitFor(() => expect(saving.save).toHaveBeenCalled());
-  if (secondEdit) await userEvent.keyboard("y");
+  if (secondEdit) await userEvent.keyboard(second);
   const text = made.view.state.doc.toString();
-  expect(text).toBe(`${made.text}${secondEdit ? "xy" : "x"}`);
+  expect(text).toBe(`${made.text}${first}${secondEdit ? second : ""}`);
   let releaseLookup!: () => void;
   const lookup = new Promise<string>((resolve) => {
     releaseLookup = () => resolve("test");
@@ -2516,4 +2521,210 @@ describe("a file chosen from Hosts after leaving Home for shop", () => {
         .toMatchTextContent("Opening plans.txt without saving drops your edits.");
     },
   );
+});
+
+async function choosePaletteCommand(app: Workbench, label: RegExp) {
+  app.setPaletteOpen(true);
+  await page.getByRole("combobox").fill(label.source.replace(/^\^/u, "").replace(/\$$/u, ""));
+  await page.getByRole("option", { name: label }).click();
+  await waitFor(() => expect(app.getState().paletteOpen).toBe(false));
+}
+
+async function chooseHomeFileFromHosts(name: string) {
+  await phoneView("Hosts").click();
+  await page.getByRole("button", { name: "More actions for Home" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Files", exact: true }).click();
+  await page.getByRole("treeitem", { name: new RegExp(`^${name.replace(/\./gu, "\\.")}`) }).click();
+}
+
+async function expectPhoneNotesSavedAndVisible(
+  made: Awaited<ReturnType<typeof behindSaveWithReleaseReview>>,
+) {
+  made.timers.run();
+  await expect.poll(() => made.saving.save.mock.calls.length, { timeout: 3000 }).toBe(2);
+  await waitFor(() => expect(made.editor!.getSnapshot().docs.get("home")?.dirty).toBe(false));
+  expect(made.editor!.getSnapshot().asking).toBeUndefined();
+  const saved = await openedText(made.files!, "notes.txt");
+  expect(new TextDecoder().decode(saved.bytes)).toMatch(/uv/u);
+  await phoneView("More").click();
+  await page.getByRole("button", { name: "Files", exact: true }).click();
+  await settle();
+  expect(made.editor!.getSnapshot().asking).toBeUndefined();
+  expect(made.editor!.getSnapshot().docs.get("home")).toMatchObject({
+    path: "notes.txt",
+    dirty: false,
+  });
+  await expect.element(page.getByRole("dialog", { name: /Save changes/u })).not.toBeInTheDocument();
+}
+
+type MadeWithEditor = Pick<Awaited<ReturnType<typeof behindSaveWithReleaseReview>>, "editor">;
+
+async function expectSaveSettled(made: MadeWithEditor) {
+  await waitFor(() => expect(made.editor!.getSnapshot().docs.get("home")?.saving).toBe(false));
+}
+
+function expectPlansQuestion(made: MadeWithEditor) {
+  expect(made.editor!.getSnapshot().asking?.next).toBe("plans.txt");
+}
+
+async function expectQuestionAfter(
+  act: (made: Awaited<ReturnType<typeof behindSaveWithReleaseReview>>) => void,
+) {
+  const made = await behindSaveWithReleaseReview();
+  act(made);
+  made.saving.release();
+  await expectSaveSettled(made);
+  await settle();
+  expectPlansQuestion(made);
+  expect(made.editor!.getSnapshot().docs.get("home")).toMatchObject({
+    path: "notes.txt",
+    dirty: true,
+  });
+}
+
+async function createTerminalFromPhonePalette(
+  made: Awaited<ReturnType<typeof behindSaveWithReleaseReview>>,
+  command: "New local terminal" | "Split pane down",
+  when: "before" | "after",
+) {
+  const oldTab = made.app.workspace.activeTab!;
+  const oldPanes = paneIds(oldTab.root);
+  if (when === "after") {
+    made.saving.release();
+    await expectSaveSettled(made);
+    await settle();
+    expectPlansQuestion(made);
+  }
+  await choosePaletteCommand(made.app, new RegExp(`^${command}`, "u"));
+  const active = made.app.workspace.activeTab!;
+  const createdPane =
+    command === "Split pane down"
+      ? paneIds(active.root).find((id) => !oldPanes.includes(id))
+      : active.focused;
+  if (!createdPane) throw new Error("the command opened no pane");
+  await waitFor(() => expect(paneView(createdPane)?.contains(document.activeElement)).toBe(true));
+  if (when === "before") made.saving.release();
+  await expectSaveSettled(made);
+  await settle();
+  await settle();
+  window.tauminusSentToHost = [];
+  await userEvent.keyboard("j");
+  await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
+  await expectPhoneNotesSavedAndVisible(made);
+  expect(made.app.workspace.activeTab?.id).toBe(active.id);
+}
+
+describe("a terminal created on a phone while plans.txt waits behind notes.txt", () => {
+  it.each([
+    ["New local terminal", "before"],
+    ["New local terminal", "after"],
+    ["Split pane down", "before"],
+    ["Split pane down", "after"],
+  ] as const)(
+    "saves edits and gives only the new pane one key with %s %s the write returns",
+    async (command, when) => {
+      expect.hasAssertions();
+      const made = await behindSaveWithReleaseReview();
+      await createTerminalFromPhonePalette(made, command, when);
+    },
+  );
+});
+
+describe("the current notes.txt chosen on a phone while plans.txt waits behind a save", () => {
+  it.each(["before", "after"] as const)(
+    "saves the newer edit and leaves no stale question (%s the write returns)",
+    async (when) => {
+      const made = await behindSaveWithReleaseReview();
+      if (when === "after") {
+        made.saving.release();
+        await expectSaveSettled(made);
+        await settle();
+        expectPlansQuestion(made);
+      }
+      const opened = vi.spyOn(made.editor!, "open");
+      onTestFinished(() => opened.mockRestore());
+      await chooseHomeFileFromHosts("notes.txt");
+      await waitFor(() =>
+        expect(opened).toHaveBeenCalledWith(expect.objectContaining({ path: "notes.txt" })),
+      );
+      if (when === "before") {
+        made.saving.release();
+        await expectSaveSettled(made);
+        await settle();
+      }
+      await expectPhoneNotesSavedAndVisible(made);
+    },
+  );
+});
+
+describe("New local terminal on the desktop while a kept plans.txt waits behind notes.txt", () => {
+  it("keeps the manual edit, the new pane's focus and its one key", async () => {
+    const made = await plansSelectedBehindSave(false, true, "u", "v");
+    await choosePaletteCommand(made.app, /^New local terminal/u);
+    const tab = made.app.workspace.activeTab!;
+    const pane = tab.focused;
+    await waitFor(() => expect(paneView(pane)?.contains(document.activeElement)).toBe(true));
+    made.saving.release();
+    await expectSaveSettled(made);
+    await settle();
+    await settle();
+    expect(made.editor!.getSnapshot().asking).toBeUndefined();
+    await expect
+      .element(page.getByRole("dialog", { name: /Save changes/u }))
+      .not.toBeInTheDocument();
+    expect(made.editor!.getSnapshot().docs.get("home")).toMatchObject({
+      path: "notes.txt",
+      dirty: true,
+    });
+    expect(made.view.state.doc.toString()).toBe(made.text);
+    expect(made.app.workspace.activeTab?.id).toBe(tab.id);
+    expect(paneView(pane)?.contains(document.activeElement)).toBe(true);
+    window.tauminusSentToHost = [];
+    await userEvent.keyboard("j");
+    await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
+  });
+});
+
+describe("opens that must not cancel an incoming file choice", () => {
+  it("keeps the file choice for a background terminal", async () => {
+    await expectQuestionAfter((made) => {
+      expect(made.app.workspace.newTab(HOME_TERMINAL, undefined, { behind: true }).ok).toBe(true);
+    });
+  });
+
+  it("keeps the file choice for a restored terminal", async () => {
+    await expectQuestionAfter((made) => {
+      const spec = made.app.workspace.focusedSpec()!;
+      expect(
+        made.app.workspace.openTemplate({ kind: "pane", spec }, HOME_TERMINAL, { restored: true })
+          .ok,
+      ).toBe(true);
+    });
+  });
+
+  it("keeps the file choice for an automatic tab activation", async () => {
+    await expectQuestionAfter((made) => {
+      made.app.workspace.activateTab(made.work.tabId, { chosen: false });
+      expect(made.app.workspace.activeTab?.id).toBe(made.work.tabId);
+    });
+  });
+
+  it("keeps the file choice for a failed create", async () => {
+    await expectQuestionAfter((made) => {
+      expect(
+        made.app.workspace.openTemplate(
+          { kind: "split", direction: "row", sizes: [], children: [] },
+          HOME_TERMINAL,
+        ).ok,
+      ).toBe(false);
+    });
+  });
+
+  it("keeps the file choice for an unsupported split on a preview tab", async () => {
+    await expectQuestionAfter((made) => {
+      made.app.workspace.openPreview(HOME_TERMINAL, undefined, { name: "Preview" });
+      expect(made.app.workspace.activeTab?.kind).toBe("preview");
+      expect(made.app.workspace.split("column").ok).toBe(false);
+    });
+  });
 });

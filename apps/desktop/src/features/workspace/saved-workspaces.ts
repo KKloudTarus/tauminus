@@ -254,7 +254,11 @@ export class SavedWorkspaces {
       let launched: string | undefined;
       // The one from before a page that loads again is among the others.
       if (!loaded.again || this.#app.workspace.getSnapshot().tabs.length === 0) {
-        this.#app.workspace.newTab(HOME_TERMINAL, { kind: "local", project: HOME_PROJECT });
+        this.#app.workspace.newTab(
+          HOME_TERMINAL,
+          { kind: "local", project: HOME_PROJECT },
+          { chosen: false },
+        );
         launched = this.#app.workspace.getSnapshot().activeTabId;
       }
       this.#heldWorkspace = { client, launched };
@@ -306,7 +310,11 @@ export class SavedWorkspaces {
       for (const id of result.opened) this.#app.workspace.closeTab(id);
       let home = launched;
       if (this.#app.workspace.getSnapshot().tabs.length === 0) {
-        this.#app.workspace.newTab(HOME_TERMINAL, { kind: "local", project: HOME_PROJECT });
+        this.#app.workspace.newTab(
+          HOME_TERMINAL,
+          { kind: "local", project: HOME_PROJECT },
+          { chosen: false },
+        );
         home = this.#app.workspace.getSnapshot().activeTabId;
       }
       this.#heldWorkspace = { client, launched: home };
@@ -711,14 +719,21 @@ export class SavedWorkspaces {
     for (const [id, opener] of diffOpeners)
       this.#app.workspace.restoreDiffOpener(id, opener ? restoredIds.get(opener) : undefined);
     if (unclaimed) this.#openUnclaimed(live);
-    if (active) this.#app.workspace.activateTab(active);
+    if (active) {
+      this.#app.workspace.noteChoice();
+      this.#app.workspace.activateTab(active, { chosen: false });
+    }
     this.openingSaved = false;
     const shown = this.#app.workspace.activeTab;
     const shownProject = shown ? this.#app.tabs.tabPlace(shown).project : null;
     if (shownProject !== null) this.noteRecent(shownProject);
     let fallback: string | undefined;
     if (this.#app.workspace.getSnapshot().tabs.length === 0) {
-      this.#app.workspace.newTab(HOME_TERMINAL, { kind: "local", project: HOME_PROJECT });
+      this.#app.workspace.newTab(
+        HOME_TERMINAL,
+        { kind: "local", project: HOME_PROJECT },
+        { chosen: false },
+      );
       fallback = this.#app.workspace.getSnapshot().activeTabId;
     }
     const failedTabs = loaded?.failedTabs ?? [];

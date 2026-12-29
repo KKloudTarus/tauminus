@@ -149,6 +149,37 @@ it("keeps a visible open question when cancelTabOpen is called", async () => {
   expect(f.store.getSnapshot().asking?.next).toBe("src/app.ts");
 });
 
+it("a newer choice of the current file clears an unseen question for another file", async () => {
+  const f = await fixture(undefined, { autoSave: true });
+  const view = await render(<Mounted f={f} />);
+  f.store.open(f.request("notes.txt"));
+  await toEnd("notes.txt");
+  await userEvent.keyboard("x");
+  await view.unmount();
+  f.store.open(f.request("src/app.ts"));
+  expect(f.store.getSnapshot().asking?.next).toBe("src/app.ts");
+  f.store.open(f.request("notes.txt"));
+  expect(f.store.getSnapshot().asking).toBeUndefined();
+  expect(f.store.getSnapshot().docs.get("p")).toMatchObject({
+    path: "notes.txt",
+    dirty: true,
+  });
+});
+
+it("keeps a visible question for another file when the current file is selected again", async () => {
+  const f = await fixture(undefined, { autoSave: true });
+  await render(<Mounted f={f} />);
+  f.store.open(f.request("notes.txt"));
+  await toEnd("notes.txt");
+  await userEvent.keyboard("x");
+  f.store.open(f.request("src/app.ts"));
+  const dialog = page.getByRole("dialog", { name: "Unsaved changes in notes.txt" });
+  await expect.element(dialog).toBeVisible();
+  f.store.open(f.request("notes.txt"));
+  await expect.element(dialog).toBeVisible();
+  expect(f.store.getSnapshot().asking?.next).toBe("src/app.ts");
+});
+
 it("updates the cursor position without recomputing document actions on each input", async () => {
   const f = await fixture();
   await render(<Mounted f={f} />);

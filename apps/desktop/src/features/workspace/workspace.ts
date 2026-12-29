@@ -147,6 +147,8 @@ interface TabOptions {
   readonly opener?: string;
   /** The tab opens behind the shown one, which stays active. */
   readonly behind?: boolean;
+  /** False for a tab the app opens by itself, which is not a choice. */
+  readonly chosen?: boolean;
 }
 
 /** Whether a tab or pane opened, and why not when it did not. */
@@ -646,7 +648,9 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     if (countPanes(tab.root) >= MAX_PANES_PER_TAB) return TAB_FULL;
     const paneId = this.#newPane(spec ?? this.#terminals.get(tab.focused)?.spec);
     const root = splitPane(tab.root, tab.focused, direction, paneId, this.#id("split"));
-    this.#replaceTab({ ...tab, root, focused: paneId });
+    const next = { ...tab, root, focused: paneId };
+    this.#replaceTab(next);
+    this.#terminalChosen(next);
     return OPENED;
   }
 
@@ -1010,6 +1014,8 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
       tabs: [...this.#snapshot.tabs, tab],
       activeTabId: options?.behind ? this.#snapshot.activeTabId : tab.id,
     });
+    if (options?.behind !== true && options?.restored !== true && options?.chosen !== false)
+      this.#terminalChosen(tab);
     return tab.id;
   }
 
