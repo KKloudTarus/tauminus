@@ -260,7 +260,9 @@ possible. Every publication then ends in one of three outcomes:
 - Not published, also when the connection closed before the exclusive create was
   sent: the receipt goes to the cleanup queue, and Retry and Discard both work
   once access returns. Where the queue cannot be written, the receipt itself is
-  marked for cleanup.
+  marked for cleanup through the verified handle kept open before dispatch.
+  Losing search permission on its parent therefore cannot turn a known failure
+  into an unconfirmed publication.
 - Published: the transfer succeeds. A staging name or a local record that could
   not be removed is a warning, and the next transfer to that target removes it.
 - Not confirmed: the stage and its receipt are kept and both names are reported.

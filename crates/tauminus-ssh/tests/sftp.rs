@@ -5266,6 +5266,8 @@ exec /bin/sh "$@"
         FolderShut,
         /// The same, with the state folder shut as well.
         FolderAndStateShut,
+        /// Neither the target folder nor the local receipt pathname is accessible.
+        FolderAndStateUnsearchable,
         /// The move is refused and the link lost before the stage is read.
         LostBeforeCopy,
         /// The file is published, and the state folder is shut after that.
@@ -5275,11 +5277,12 @@ exec /bin/sh "$@"
     }
 
     impl Fails {
-        const ALL: [Self; 7] = [
+        const ALL: [Self; 8] = [
             Self::StateShut,
             Self::StateUnlisted,
             Self::FolderShut,
             Self::FolderAndStateShut,
+            Self::FolderAndStateUnsearchable,
             Self::LostBeforeCopy,
             Self::StateShutAfter,
             Self::Unanswered,
@@ -5334,8 +5337,154 @@ exec /bin/sh "$@"
         }
     }
 
-    async fn publication_fails(fails: Fails, copies: bool, resume: bool, retry: bool) {
+    async fn unused_publication_reservation(copies: bool, resume: bool, retry: bool) {
+        let (Some(a), Some(guarded)) = (
+            setup().await,
+            Guarded::with("internal-sftp -P hardlink").await,
+        ) else {
+            return;
+        };
+        let b = &guarded.host;
+        std::fs::write(a.scratch.path("source"), b"complete stage").unwrap();
+        let target = b.scratch.path("free");
+        let to = target.to_string_lossy().into_owned();
+        let job = if copies {
+            let mut job = job(&a, b, "source", "free");
+            job.overwrite = false;
+            job.resume = resume;
+            TransferJob::Copy(job)
+        } else {
+            let mut job = upload(&a, "source", "free");
+            job.remote.clone_from(&to);
+            job.overwrite = false;
+            job.resume = resume;
+            job.destination_login = Some("test-login".into());
+            TransferJob::Upload(job)
+        };
+        let records = a.scratch.path("state");
+        let kept = b.scratch.path("stage-moved-away");
+        let hook = {
+            let (records, kept) = (records.clone(), kept.clone());
+            tauminus_ssh::testing::before_publication(&to, move || {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                let record = std::fs::read_dir(&records)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .find(|path| {
+                        path.extension()
+                            .is_some_and(|extension| extension == "part")
+                    })
+                    .unwrap();
+                let text = std::fs::read_to_string(&record).unwrap();
+                let name = data_encoding::HEXLOWER
+                    .decode(text.lines().next().unwrap().as_bytes())
+                    .unwrap();
+                let part = String::from_utf8(name).unwrap();
+                let tag = part.rsplit_once('-').unwrap().1;
+                let legacy = record.with_extension("publishing");
+                std::fs::create_dir_all(&legacy).unwrap();
+                drop(
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(legacy.join(tag))
+                        .unwrap(),
+                );
+                std::fs::rename(part, &kept).unwrap();
+            })
+        };
+        let _ = publish_once(&a, b.sftp.as_ref(), &job).await;
+        drop(hook);
+        let published = target.exists();
+        let (_connection, fresh) = b.again().await;
+        if retry {
+            let result = publish_once(&a, fresh.as_ref(), &job).await;
+            if published {
+                assert!(matches!(result, Err(SftpError::Exists(_))), "{result:?}");
+            } else {
+                assert!(result.is_ok(), "{result:?}");
+            }
+        } else {
+            let result = fresh.discard(&job).await;
+            assert!(result.is_ok(), "{result:?}");
+        }
+        assert_eq!(std::fs::read(kept).unwrap(), b"complete stage");
+        assert_eq!(target.exists(), published || retry);
+        if target.exists() {
+            assert_eq!(std::fs::read(target).unwrap(), b"complete stage");
+        }
+        assert_eq!(
+            left_in(&b.scratch.0, ".tauminus-part-"),
+            Vec::<std::path::PathBuf>::new()
+        );
+        for suffix in [".part", ".publication"] {
+            assert_eq!(left_in(&records, suffix), Vec::<std::path::PathBuf>::new());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unused_legacy_publication_reservation_never_blocks_retry_or_discard() {
+        for copies in [false, true] {
+            for resume in [false, true] {
+                for retry in [false, true] {
+                    unused_publication_reservation(copies, resume, retry).await;
+                }
+            }
+        }
+    }
+
+    fn publication_hooks(
+        fails: Fails,
+        folder: &Path,
+        records: &Path,
+        target: &str,
+        guarded: &Guarded,
+    ) -> Vec<tauminus_ssh::testing::HookGuard> {
         use tauminus_ssh::testing;
+        let shut = |path: &Path, mode| {
+            let path = path.to_owned();
+            move || chmod(&path, mode)
+        };
+        match fails {
+            Fails::StateShut => vec![testing::before_publication(target, shut(records, 0o500))],
+            Fails::StateUnlisted => vec![testing::before_publication(target, shut(records, 0o300))],
+            Fails::FolderShut => {
+                vec![testing::before_file_move_capability(
+                    target,
+                    shut(folder, 0o500),
+                )]
+            }
+            Fails::FolderAndStateShut => {
+                let (folder, state) = (shut(folder, 0o500), shut(records, 0o500));
+                vec![testing::before_file_move_capability(target, move || {
+                    folder();
+                    state();
+                })]
+            }
+            Fails::FolderAndStateUnsearchable => {
+                let (folder, records) = (shut(folder, 0o500), shut(records, 0o000));
+                vec![testing::before_file_move_capability(target, move || {
+                    folder();
+                    records();
+                })]
+            }
+            Fails::LostBeforeCopy => {
+                guarded.turn_away("refuse", "move-file");
+                let sshd = guarded.host.sshd.pid();
+                vec![testing::before_free_copy(target, move || {
+                    kill_sessions_of(sshd);
+                })]
+            }
+            Fails::StateShutAfter => vec![testing::after_publication(target, shut(records, 0o500))],
+            Fails::Unanswered => {
+                guarded.turn_away("silent", "move-file");
+                vec![]
+            }
+        }
+    }
+
+    async fn publication_fails(fails: Fails, copies: bool, resume: bool, retry: bool) {
         let case = format!("{fails:?}, copy {copies}, resume {resume}, retry {retry}");
         let (Some(a), Some(guarded)) = (
             setup().await,
@@ -5348,60 +5497,28 @@ exec /bin/sh "$@"
         let folder = b.scratch.path("folder");
         std::fs::create_dir(&folder).unwrap();
         std::fs::write(a.scratch.path("source"), b"complete stage").unwrap();
-        let state = a.scratch.path("state");
+        let records = a.scratch.path("state");
         let target = folder.join("free");
         let to = target.to_string_lossy().into_owned();
         let job = if copies {
             let mut job = job(&a, b, "source", "unused");
-            job.to = to.clone();
+            job.to.clone_from(&to);
             job.overwrite = false;
             job.resume = resume;
             TransferJob::Copy(job)
         } else {
             let mut job = upload(&a, "source", "unused");
-            job.remote = to.clone();
+            job.remote.clone_from(&to);
             job.overwrite = false;
             job.resume = resume;
             job.destination_login = Some("test-login".into());
             TransferJob::Upload(job)
         };
-        let shut = |path: &Path, mode| {
-            let path = path.to_owned();
-            move || chmod(&path, mode)
-        };
-        let hooks = match fails {
-            Fails::StateShut => vec![testing::before_publication(&to, shut(&state, 0o500))],
-            Fails::StateUnlisted => vec![testing::before_publication(&to, shut(&state, 0o300))],
-            Fails::FolderShut => {
-                vec![testing::before_file_move_capability(
-                    &to,
-                    shut(&folder, 0o500),
-                )]
-            }
-            Fails::FolderAndStateShut => {
-                let (folder, state) = (shut(&folder, 0o500), shut(&state, 0o500));
-                vec![testing::before_file_move_capability(&to, move || {
-                    folder();
-                    state();
-                })]
-            }
-            Fails::LostBeforeCopy => {
-                guarded.turn_away("refuse", "move-file");
-                let sshd = b.sshd.pid();
-                vec![testing::before_free_copy(&to, move || {
-                    kill_sessions_of(sshd);
-                })]
-            }
-            Fails::StateShutAfter => vec![testing::after_publication(&to, shut(&state, 0o500))],
-            Fails::Unanswered => {
-                guarded.turn_away("silent", "move-file");
-                vec![]
-            }
-        };
+        let hooks = publication_hooks(fails, &folder, &records, &to, &guarded);
         let first = publish_once(&a, b.sftp.as_ref(), &job).await;
         drop(hooks);
         guarded.allow();
-        chmod(&state, 0o700);
+        chmod(&records, 0o700);
         chmod(&folder, 0o700);
         let published = matches!(fails, Fails::StateUnlisted | Fails::StateShutAfter);
         assert_eq!(target.exists(), published, "{case}: {first:?}");
@@ -5430,7 +5547,10 @@ exec /bin/sh "$@"
                 panic!("{case}: {again:?}");
             };
             assert!(why.contains(&*stage.to_string_lossy()), "{case}: {why}");
-            assert_eq!(left_in(&folder, ".tauminus-part-"), [stage.clone()]);
+            assert_eq!(
+                left_in(&folder, ".tauminus-part-"),
+                std::slice::from_ref(&stage)
+            );
             std::fs::rename(stage, b.scratch.path("moved-by-the-user")).unwrap();
         }
         if retry {
@@ -5454,7 +5574,7 @@ exec /bin/sh "$@"
         let none = Vec::<std::path::PathBuf>::new();
         assert_eq!(left_in(&folder, ".tauminus-part-"), none, "{case}");
         for kind in [".publication", ".part", ".discards/"] {
-            assert_eq!(left_in(&state, kind), none, "{case}");
+            assert_eq!(left_in(&records, kind), none, "{case}");
         }
     }
 
@@ -5476,6 +5596,18 @@ exec /bin/sh "$@"
     #[tokio::test]
     async fn every_failed_publication_of_a_host_copy_can_be_retried_and_discarded() {
         every_publication_failure(true).await;
+    }
+
+    #[tokio::test]
+    async fn unpublished_cleanup_survives_a_state_folder_without_search_permission() {
+        for copies in [false, true] {
+            for resume in [false, true] {
+                for retry in [false, true] {
+                    publication_fails(Fails::FolderAndStateUnsearchable, copies, resume, retry)
+                        .await;
+                }
+            }
+        }
     }
 
     #[tokio::test]

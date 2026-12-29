@@ -42,6 +42,9 @@ pub(super) struct Receipt {
     path: PathBuf,
     part: String,
     target: String,
+    /// Keep access to our complete receipt while the remote operation runs.
+    /// A later parent permission change must not erase a known outcome.
+    file: tokio::fs::File,
 }
 
 impl Receipt {
@@ -58,12 +61,14 @@ impl Receipt {
                 active.display()
             )));
         }
+        let file = open_private(active).await?;
         super::move_receipt(active, &path).await?;
         Ok(Self {
             base,
             path,
             part: part.into(),
             target: target.into(),
+            file,
         })
     }
 
@@ -147,15 +152,15 @@ impl Receipt {
             // The folder may be shut while the receipt itself is not.
             Err(error) => {
                 tracing::warn!(?error, "a stage receipt was not queued; marking it instead");
-                mark_cleanup(&self.path).await?;
+                mark_cleanup(&self.file).await?;
                 Ok(self.path.clone())
             }
         }
     }
 }
 
-async fn mark_cleanup(path: &Path) -> Result<(), SftpError> {
-    let mut file = open_private(path).await?;
+async fn mark_cleanup(receipt: &tokio::fs::File) -> Result<(), SftpError> {
+    let mut file = receipt.try_clone().await?;
     file.seek(std::io::SeekFrom::End(0)).await?;
     file.write_all(format!("{CLEANUP}\n").as_bytes()).await?;
     file.sync_all().await?;
