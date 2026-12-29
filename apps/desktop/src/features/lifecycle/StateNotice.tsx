@@ -40,9 +40,11 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
 
   // The dialog remains mounted when an action replaces its contents. Keep
   // keyboard focus on the new action instead of the button that was removed.
+  // Warnings come first, again for each notice that has some.
+  const warned = hasWarnings ? generation : undefined;
   useLayoutEffect(() => {
-    if (screen) (hasWarnings ? contentRef.current : primary.current)?.focus();
-  }, [screen, hasWarnings, generation]);
+    if (screen) (warned === undefined ? primary.current : contentRef.current)?.focus();
+  }, [screen, warned]);
 
   useLayoutEffect(() => {
     if (error !== undefined) alertRef.current?.scrollIntoView({ block: "nearest" });
