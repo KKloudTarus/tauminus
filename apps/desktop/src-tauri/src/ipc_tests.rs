@@ -39,6 +39,7 @@ mod s3_sync;
 mod saved_host_status;
 #[cfg(target_os = "linux")]
 mod saved_session;
+mod wsl;
 // The owned loopback sshd and key generator the M3/M4 transport tests use,
 // loaded once for every command test that needs a real server.
 #[cfg(target_os = "linux")]

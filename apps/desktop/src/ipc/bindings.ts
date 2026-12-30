@@ -3284,7 +3284,7 @@ export type LocalDeviceViewTarget = {
 
 /**  A shell This computer offers a new terminal. */
 export type LocalShellView = {
-	/**  Where it is; what [`session_open`] takes as `shell`. */
+	/**  Executable path or `wsl:<distribution>` selector; passed to `session_open` as `shell`. */
 	path: string,
 	/**  The name a user knows it by, such as `zsh` or `pwsh`. */
 	name: string,

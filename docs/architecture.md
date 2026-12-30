@@ -174,7 +174,7 @@ The comparison starts at `0ac58f03`, the parent of the commit introducing the re
 
 The tray uses Tauri's `tray-icon` feature. The `tray-icon` driver remains behind `tauri`, the `rfd` dialog driver behind `tauri-plugin-dialog`, and agent screen parsing through `vte` behind `tauminus-agents`. The direct callers of banned drivers are checked by `cargo deny check bans`. Hugeicons supplies control and folder glyphs through the desktop icon registry. CodeMirror and Lezer supply editor state, views, language services, highlighting and merge views. The headless xterm parser replays saved terminal frames.
 
-Sizes include documentation and platform binaries. The crates.io API reports compressed archive bytes (`crate_size`). The npm registry reports unpacked bytes (`dist.unpackedSize`). Licences come from the pinned releases. The original maintenance checks ran on 2026-12-08, 2026-12-10, 2026-12-15 and 2026-12-16. Rows added or updated later were checked on 2026-12-26 and 2026-12-29.
+Sizes include documentation and platform binaries. The crates.io API reports compressed archive bytes (`crate_size`). The npm registry reports unpacked bytes (`dist.unpackedSize`). Licences come from the pinned releases. The original maintenance checks ran on 2026-12-08, 2026-12-10, 2026-12-15 and 2026-12-16. Rows added or updated later were checked on 2026-12-26 and 2026-12-29. The winreg row was checked on 2026-12-30.
 
 For GitHub repositories, **Last activity** is the last push, including monorepo activity. **Active** means a push in the year before the check. **Quiet** means an older push. **Archived** uses the repository flag. For other or unavailable repositories, **Listed** means the crate was not yanked or the npm release was not deprecated. The date is the latest stable crate release or the pinned npm release. Existing advisory exceptions are documented in `deny.toml`.
 
@@ -187,7 +187,7 @@ Run `pnpm --filter @tauminus/desktop check:inventory` to check rows and counts a
 The agent's text-only screen uses the desktop terminal's xterm Unicode 11 cell widths for wrapping and editing. It still drops combining marks from the stored text. With the locked Cargo and desktop dependencies installed, run `node ci/agent-widths.mjs` to compare every Unicode scalar. After updating either width provider, regenerate the differing ranges with `node ci/agent-widths.mjs --write` and run the comparison again.
 
 <details>
-<summary>Rust packages (171)</summary>
+<summary>Rust packages (172)</summary>
 
 | Package and resolved version | Purpose | Declared SPDX licence | Maintenance | Last activity | Bytes |
 | --- | --- | --- | --- | --- | ---: |
@@ -354,6 +354,7 @@ The agent's text-only screen uses the desktop terminal's xterm Unicode 11 cell w
 | `windows-sys@0.101.0` | Windows API bindings | MIT OR Apache-2.0 | Active | 2026-12-26 | 2,520,717 |
 | `windows-threading@0.101.0` | Windows threading | MIT OR Apache-2.0 | Active | 2026-12-08 | 11,284 |
 | `windows-time@0.101.0` | Windows time types | MIT OR Apache-2.0 | Active | 2026-12-08 | 12,681 |
+| `winreg@0.10.1` | Read installed WSL distributions without launching WSL | MIT | Active | 2026-03-14 | 25,725 |
 | `x11rb@0.14.0` | Rust bindings to X11 | MIT OR Apache-2.0 | Active | 2026-12-14 | 219,227 |
 | `x11rb-protocol@0.14.0` | Rust bindings to X11 | MIT OR Apache-2.0 | Active | 2026-12-14 | 513,842 |
 | `x509-parser@0.18.1` | X.509 certificate parser | MIT OR Apache-2.0 | Active | 2026-08-06 | 102,625 |

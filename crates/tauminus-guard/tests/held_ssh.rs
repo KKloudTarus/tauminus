@@ -881,6 +881,7 @@ fn an_agent_on_a_host_outlives_the_app() {
         };
         let token = LaunchToken::from_bytes([7; 16]);
         let note = HeldNote {
+            reports_only: false,
             agent: Some(HeldAgent::new(&token, AgentCli::Codex, None, None, None)),
             full_access: true,
         };

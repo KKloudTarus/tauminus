@@ -543,6 +543,7 @@ fn quitting_for_good_ends_everything_that_was_kept() {
 
 fn agent_note() -> HeldNote {
     HeldNote {
+        reports_only: false,
         agent: Some(HeldAgent::new(
             &LaunchToken::from_bytes([7; 16]),
             AgentCli::Codex,

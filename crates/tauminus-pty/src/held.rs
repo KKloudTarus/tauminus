@@ -302,7 +302,9 @@ impl PtyLauncher for HeldPtyLauncher {
         note: &HeldNote,
     ) -> Result<TerminalStream, LaunchError> {
         let command = self.plain.command(shell);
-        match self.try_held(id, &command, shell, size, note) {
+        let mut note = note.clone();
+        note.reports_only = !crate::observable(shell);
+        match self.try_held(id, &command, shell, size, &note) {
             Ok(stream) => Ok(stream),
             Err(Unheld::Failed(error)) => Err(error),
             Err(Unheld::Plain(why)) => {
@@ -342,7 +344,8 @@ impl KeptShells for HeldPtyLauncher {
         let note: HeldNote = serde_json::from_slice(&note).unwrap_or_default();
         // The app knows of an agent it started itself. A shell that is a way
         // to another machine shows no agent here, so it needs no word.
-        dial.observed.store(note.agent.is_none(), Ordering::Relaxed);
+        dial.observed
+            .store(restored_observable(&note), Ordering::Relaxed);
         Ok((note, size, stream))
     }
 
@@ -832,6 +835,29 @@ pub(crate) fn random<const N: usize>() -> io::Result<[u8; N]> {
 /// When the system gives no random bytes.
 pub fn new_key() -> io::Result<Secret> {
     random().map(Secret::from_bytes)
+}
+
+fn restored_observable(note: &HeldNote) -> bool {
+    note.agent.is_none() && !note.reports_only
+}
+
+#[cfg(test)]
+mod tracking_tests {
+    use super::*;
+
+    #[test]
+    fn old_notes_keep_their_mode_and_report_only_notes_survive_serialization() {
+        let old: HeldNote = serde_json::from_str(r#"{"full_access":false}"#).unwrap();
+        assert!(restored_observable(&old));
+        let note = HeldNote {
+            reports_only: true,
+            ..HeldNote::default()
+        };
+        let restored: HeldNote =
+            serde_json::from_slice(&serde_json::to_vec(&note).unwrap()).unwrap();
+        assert!(!restored_observable(&restored));
+        assert!(restored_observable(&HeldNote::default()));
+    }
 }
 
 #[cfg(all(test, unix))]
