@@ -52,6 +52,8 @@ tauminus-app = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "time"] }
 
 [target.'cfg(windows)'.dependencies]
+# Existing portable-pty dependency, MIT; reads WSL registration without starting a VM.
+winreg = "=0.10.1"
 # Sockets of the processes that hold a shell (ADR 0053), as the guard helper
 # opens them. Already in the tree at this version through tauminus-guard;
 # MIT, from github.com/haraldh/rust_uds_windows.

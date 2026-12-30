@@ -167,8 +167,17 @@ export class FakeLifecycle implements LifecycleClient {
     this.#emit({ kind: "hiddenToTray" });
   }
 
+  /** The clicks on agent notifications so far, and those a page is done with. */
+  clicks = 0;
+  readonly doneClicks: number[] = [];
+
   openAgentNotice(key: AgentKeyView): void {
-    this.#emit({ kind: "agentNoticeOpened", key });
+    this.clicks += 1;
+    this.#emit({ kind: "agentNoticeOpened", key, click: this.clicks });
+  }
+
+  async agentNoticeDone(click: number): Promise<void> {
+    this.doneClicks.push(click);
   }
 
   openObservedNotice(observationId: string, generation: number): void {

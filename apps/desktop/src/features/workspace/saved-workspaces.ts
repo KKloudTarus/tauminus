@@ -8,7 +8,7 @@ import { type PaneId, paneIds } from "@/features/workspace/layout.ts";
 import { HOME_PROJECT, HOME_TERMINAL, type Placement } from "@/features/workspace/workspace.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
 import { cliName } from "@/features/agents/agents-list.ts";
-import { dismissFloating, overlayHasFocus } from "@/design/focus.ts";
+import { dismissFloating, noFieldSince, overlayHasFocus } from "@/design/focus.ts";
 import { agentKeyId } from "@/ipc/agents.ts";
 import { SessionCommandError } from "@/ipc/index.ts";
 import type {
@@ -30,7 +30,7 @@ import type { Workbench } from "@/app/workbench.ts";
 import { LiveSessions } from "@/features/workspace/live-sessions.ts";
 
 /** Whether the terminal was told what became of its session. */
-function hasAnswered(terminal: TerminalController): boolean {
+export function hasAnswered(terminal: TerminalController): boolean {
   return ["running", "away", "exited"].includes(terminal.getStatus().kind);
 }
 
@@ -49,6 +49,8 @@ interface HeldWorkspace {
   readonly client: WorkspacesClient;
   /** The tab launch opened in place of the workspace, when it is still the one to give up. */
   readonly launched: string | undefined;
+  /** The sessions its tabs show again. Missing when they could not be listed. */
+  readonly sessions?: readonly LiveSessionView[];
 }
 
 /** What opening the saved tabs left: how many tabs are usable, and what stayed behind. */
@@ -122,6 +124,12 @@ export class SavedWorkspaces {
 
   #drainWorkspace: (() => Promise<void>) | undefined;
 
+  /** Whether the open tabs are saved as they are. None while they are not to be. */
+  #isSaved: (() => boolean) | undefined;
+
+  /** What waits for that. */
+  readonly #untilSaved = new Set<() => void>();
+
   #stopSaving: (() => void) | undefined;
 
   /** Tells the saver that what is kept of a pane changed by itself. */
@@ -129,6 +137,22 @@ export class SavedWorkspaces {
 
   /** The saved workspace held for Restore session, and the tab launch opened instead. */
   #heldWorkspace: HeldWorkspace | undefined;
+
+  /**
+   * Whether the workspace held for Restore session has the agent `key`:
+   * "maybe" while nobody could list its sessions or tell whose one is.
+   * O(sessions).
+   */
+  holdsAgent(key: AgentKeyView): "yes" | "maybe" | "no" {
+    const held = this.#heldWorkspace;
+    if (!held) return "no";
+    if (!held.sessions) return "maybe";
+    if (held.sessions.some(({ agent }) => agent && agentKeyId(agent.key) === agentKeyId(key)))
+      return "yes";
+    return held.sessions.some((one) => one.runsAgent && !one.agent && one.hostId === key.hostId)
+      ? "maybe"
+      : "no";
+  }
 
   /** The sessions could not be listed, so those without a tab are not shown yet. */
   #unlisted = false;
@@ -208,11 +232,19 @@ export class SavedWorkspaces {
    * Home; see `#openSaved` for how the kept tabs open.
    */
   async restoreWorkspace(client: WorkspacesClient, restore = true): Promise<void> {
+    this.#restoringTabs = true;
     try {
       await this.#restoreWorkspace(client, restore);
     } finally {
+      this.#restoringTabs = false;
       this.#app.agentActivity.keepNotice();
     }
+  }
+
+  #restoringTabs = false;
+  /** Whether kept tabs open by themselves now, which counts as picks of nobody. */
+  get restoringTabs(): boolean {
+    return this.#restoringTabs;
   }
 
   async #restoreWorkspace(client: WorkspacesClient, restore: boolean): Promise<void> {
@@ -261,10 +293,11 @@ export class SavedWorkspaces {
         );
         launched = this.#app.workspace.getSnapshot().activeTabId;
       }
-      this.#heldWorkspace = { client, launched };
-      if (waiting > 0)
+      const count = waiting.length;
+      this.#heldWorkspace = { client, launched, ...(live.unknown ? {} : { sessions: waiting }) };
+      if (count > 0)
         this.#app.hosts.notify(
-          `${String(waiting)} terminal${waiting === 1 ? "" : "s"} of the last workspace still run${waiting === 1 ? "s" : ""}. Restore session on Start shows ${waiting === 1 ? "it" : "them"}`,
+          `${String(count)} terminal${count === 1 ? "" : "s"} of the last workspace still run${count === 1 ? "s" : ""}. Restore session on Start shows ${count === 1 ? "it" : "them"}`,
         );
       this.#app.start.setRestore({ kind: "held" });
       void this.#app.terminalTools.resumeRecordings();
@@ -384,29 +417,52 @@ export class SavedWorkspaces {
 
   /**
    * Restore session: opens the workspace held at launch next to the tabs
-   * open now, shows its active tab, and from then on saves the open tabs as
-   * a restore at launch does. Does nothing when no workspace is held.
+   * open now, shows its active tab unless the person picked another, typed
+   * or went elsewhere meanwhile, as `noneNewer` says, and from then on saves
+   * the open tabs as a restore at launch does. Does nothing when no workspace
+   * is held. False when they did. Pressed again while it loads, it goes on, and the last press is
+   * the one that counts.
    */
-  async restoreSession(): Promise<void> {
+  async restoreSession(noneNewer: () => boolean = noFieldSince()): Promise<boolean> {
+    const { workspace } = this.#app;
     const held = this.#heldWorkspace;
-    if (!held) return;
+    if (!held) return true;
     // Counted now, as it takes a while, and again once it is done.
-    this.#app.workspace.noteChoice();
+    this.#restoringTabs = true;
+    workspace.noteChoice();
+    this.#restoringTabs = false;
+    const { choices } = workspace;
+    this.#atRestore = () => workspace.choices === choices && noneNewer();
+    this.#restore ??= this.#restoreHeld(held).finally(() => (this.#restore = undefined));
+    return this.#restore;
+  }
+
+  #restore: Promise<boolean> | undefined;
+
+  /** Whether the person is still where they pressed Restore session last. */
+  #atRestore: () => boolean = () => true;
+
+  async #restoreHeld(held: HeldWorkspace): Promise<boolean> {
+    const { workspace } = this.#app;
     if (this.#app.hosts.getSnapshot().status === "loading") await this.#app.hosts.load();
     // The workspace is read again: a retry finds what was repaired since.
     let loaded: LoadedWorkspaceView;
     try {
       loaded = await held.client.load();
     } catch (error) {
-      if (this.#heldWorkspace !== held) return;
-      this.#app.start.setRestore({ kind: "failed", message: messageOf(error) });
-      return;
+      if (this.#heldWorkspace === held)
+        this.#app.start.setRestore({ kind: "failed", message: messageOf(error) });
+      return this.#atRestore();
     }
     const live = await this.#liveSessions();
-    // A second press while the workspace loaded found it taken already.
-    if (this.#heldWorkspace !== held) return;
+    const stayed = this.#atRestore();
+    // A named workspace opened meanwhile took its place.
+    if (this.#heldWorkspace !== held) return stayed;
     this.#heldWorkspace = undefined;
-    this.#app.workspace.noteChoice();
+    // What they went to stays: a tab, a project with none, or Start.
+    const front = stayed ? undefined : this.#front();
+    this.#restoringTabs = true;
+    workspace.noteChoice();
     // Start stays up while the tabs open, so a restore that opens nothing
     // usable can say why on the screen the person clicked Restore on.
     this.#keepStart = true;
@@ -414,7 +470,7 @@ export class SavedWorkspaces {
     let result: OpenedSaved;
     let closed: Promise<void> | undefined;
     try {
-      closed = this.#closeUnusedLaunchTab(held.launched);
+      if (!front || held.launched !== front.tab) closed = this.#closeUnusedLaunchTab(held.launched);
       // Sessions no tab has were shown when this page came, or come below.
       result = this.#openSaved(loaded, undefined, live, false);
       void this.#app.terminalTools.resumeRecordings();
@@ -424,14 +480,39 @@ export class SavedWorkspaces {
         result,
         result.fallback ?? held.launched,
       );
+      front?.show();
+      this.#keepStart = false;
+      if (usable) {
+        if (result.saving) this.#startSaving(held.client);
+        if (stayed) this.closeStart();
+      }
     } finally {
       this.#keepStart = false;
+      this.#restoringTabs = false;
     }
-    if (usable) {
-      if (result.saving) this.#startSaving(held.client);
-      this.closeStart();
-      if (this.#unlisted) void this.#openLeft(closed);
-    }
+    if (usable && this.#unlisted) void this.#openLeft(closed);
+    return stayed;
+  }
+
+  /**
+   * What is in front now, to be put back once other tabs opened by themselves: a tab, or the empty
+   * place of a picked project or host. `undefined` when nothing is.
+   */
+  #front(): { tab: string | undefined; show: () => void } | undefined {
+    const { workspace } = this.#app;
+    const tab = workspace.getSnapshot().activeTabId;
+    if (tab !== undefined)
+      return { tab, show: () => workspace.activateTab(tab, { chosen: false }) };
+    const { pickedProject, pickedHost } = this.#state;
+    if (pickedProject === undefined && pickedHost === undefined) return undefined;
+    return {
+      tab,
+      show: () => {
+        workspace.deactivate();
+        // A tab that opened took its place.
+        this.#app.setState({ ...this.#state, pickedProject, pickedHost });
+      },
+    };
   }
 
   /** Start stays open while Restore session opens tabs and decides its outcome. */
@@ -966,14 +1047,14 @@ export class SavedWorkspaces {
 
   /** Opens tabs for sessions that have none, and leaves what is in front there. */
   #openBehind(live: LiveSessions): void {
-    const shown = this.#app.workspace.activeTab?.id;
+    const front = this.#front();
     // A restore may have opened some since they were listed.
     this.#forgetShown(live);
     this.openingSaved = true;
     this.#keepStart = true;
     try {
       this.#openUnclaimed(live);
-      if (shown !== undefined) this.#app.workspace.activateTab(shown, { chosen: false });
+      front?.show();
     } finally {
       this.openingSaved = false;
       this.#keepStart = false;
@@ -1032,15 +1113,21 @@ export class SavedWorkspaces {
             : "Workspace changes could not be saved. The next change will retry the save.",
         );
       },
+      () => {
+        if (this.#drainWorkspace !== drain) return;
+        for (const told of this.#untilSaved) told();
+      },
     );
     const drain = () => saver.drain();
     this.#drainWorkspace = drain;
+    this.#isSaved = () => saver.saved;
     const stop = this.#app.workspace.subscribe(() => saver.changed());
     this.paneSpecChanged = () => saver.changed();
     this.#stopSaving = () => {
       stop();
       this.paneSpecChanged = undefined;
       this.#drainWorkspace = undefined;
+      this.#isSaved = undefined;
     };
     saver.changed();
     // A change still on its way when the window closes reaches the backend
@@ -1052,6 +1139,22 @@ export class SavedWorkspaces {
       .catch((error: unknown) => {
         console.warn("could not watch for the window closing", error);
       });
+  }
+
+  /**
+   * Runs `done` once the open tabs are saved as they are then. A save that fails, or a window that
+   * does not save its tabs, leaves it waiting. Returns what stops it.
+   */
+  whenSaved(done: () => void): () => void {
+    const told = () => {
+      if (this.#untilSaved.delete(told)) done();
+    };
+    this.#untilSaved.add(told);
+    // A change made in the same turn is not known to the saver yet.
+    queueMicrotask(() => {
+      if (this.#isSaved?.()) told();
+    });
+    return () => this.#untilSaved.delete(told);
   }
 
   get namedWorkspaces(): WorkspacesClient | undefined {
@@ -1192,7 +1295,7 @@ export class SavedWorkspaces {
   }
 
   /** The agents being given a tab, so a second click waits for the first. */
-  readonly #reopening = new Map<string, Promise<boolean>>();
+  readonly #reopening = new Map<string, Promise<boolean | undefined>>();
 
   /** Counts the layouts given up: one switched away from or closed takes no late tab. */
   #layout = 0;
@@ -1225,9 +1328,13 @@ export class SavedWorkspaces {
    * starts a process. False when it could not, with a toast that says why, or
    * silently when a newer pick, also of a tab or pane, or any input replaced it.
    * While `mayFocus` is false nothing is shown: a session no tab has opens in a tab behind.
-   * It does not show at all when a question took the keyboard since.
+   * It does not show at all when a question took the keyboard since. `undefined`,
+   * also with a toast, when the sessions could not be listed: it may still run.
    */
-  reopenAgent(key: AgentKeyView, mayFocus: () => boolean = () => true): Promise<boolean> {
+  reopenAgent(
+    key: AgentKeyView,
+    mayFocus: () => boolean = () => true,
+  ): Promise<boolean | undefined> {
     const id = this.#request(key);
     this.#wanted = id;
     this.#choicesThen = this.#app.workspace.choices;
@@ -1241,7 +1348,7 @@ export class SavedWorkspaces {
     return opening;
   }
 
-  async #reopenAgent(key: AgentKeyView, request: string): Promise<boolean> {
+  async #reopenAgent(key: AgentKeyView, request: string): Promise<boolean | undefined> {
     const layout = this.#layout;
     // Asked before anything moves: a replaced request opens and attaches nothing.
     const wanted = () =>
@@ -1266,6 +1373,15 @@ export class SavedWorkspaces {
       failed = { error };
     }
     if (!wanted()) return false;
+    return this.#app.agentActivity.opens(key, () => this.#showListed(key, list, failed));
+  }
+
+  /** The rest of {@link reopenAgent}, once the sessions are listed or that `failed`. */
+  #showListed(
+    key: AgentKeyView,
+    list: readonly LiveSessionView[],
+    failed: { readonly error: unknown } | undefined,
+  ): boolean | undefined {
     const id = agentKeyId(key);
     const own = list.filter((s) => s.agent && agentKeyId(s.agent.key) === id);
     const one = own.find((s) => s.end === null);
@@ -1278,7 +1394,7 @@ export class SavedWorkspaces {
     if (this.showAgent(key, this.#mayFocus)) return true;
     if (failed) {
       this.#app.toast(messageOf(failed.error), { kind: "error" });
-      return false;
+      return undefined;
     }
     if (!one) {
       // A lost link says nothing of the process. The list can say so before the row turns stale.

@@ -59,16 +59,16 @@ export class LiveSessions {
 
   /**
    * Leaves the sessions that panes of `workspace` were kept with to whoever
-   * opens it later. Returns how many of them go on. O(P).
+   * opens it later. Returns those that go on. O(P).
    */
-  leaveTo(workspace: WorkspaceSpec): number {
-    let left = 0;
+  leaveTo(workspace: WorkspaceSpec): LiveSessionView[] {
+    const left: LiveSessionView[] = [];
     const visit = (tree: PaneTreeSpec): void => {
       if (tree.kind !== "pane") return tree.children.forEach(visit);
       const view = tree.session == null ? undefined : this.#waiting.get(tree.session);
       if (!view) return;
       this.forget(view.id);
-      if (!isOver(view)) left += 1;
+      if (!isOver(view)) left.push(view);
     };
     for (const tab of workspace.tabs) visit(tab.tree);
     return left;

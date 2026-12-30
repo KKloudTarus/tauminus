@@ -381,6 +381,7 @@ fn the_next_app_goes_on_with_a_shell() {
 /// What the app notes for an agent's terminal: the agent it runs.
 fn agent_note() -> HeldNote {
     HeldNote {
+        reports_only: false,
         agent: Some(HeldAgent::new(
             &LaunchToken::from_bytes([7; 16]),
             AgentCli::Codex,

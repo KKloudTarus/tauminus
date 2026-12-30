@@ -51,6 +51,7 @@ import {
   AGENT_GROUPS,
   attentionCountLabel,
   cliName,
+  compareRunOrder,
   displayStatus,
   groupByHost,
   inputKindText,
@@ -179,6 +180,7 @@ export function labelsOf(hosts: HostsState, projects: ProjectsSnapshot): Labels 
  * shown. A dialog or menu opened since the pick keeps the keyboard, and
  * `dismiss` does not run: `noneNewer` says whether there is none, and is passed
  * on for what takes the keyboard later. `accept` is asked first and may refuse.
+ * An agent of a workspace held at launch offers Restore session instead.
  */
 export function useOpenRow(shell: Workbench, dismiss: (noneNewer: () => boolean) => void) {
   return useCallback(
@@ -188,11 +190,30 @@ export function useOpenRow(shell: Workbench, dismiss: (noneNewer: () => boolean)
       noneNewer: () => boolean = stillAtPick(),
     ) => {
       if (accept && !accept()) return;
-      if (shell.savedWorkspaces.showAgent(key, noneNewer)) {
-        if (noneNewer()) dismiss(noneNewer);
+      const { agentActivity, savedWorkspaces } = shell;
+      const saved = agentActivity.agentPane(key) ? "no" : savedWorkspaces.holdsAgent(key);
+      if (saved !== "no") {
+        const { restore, decline } = agentActivity.offerRestore(key);
+        shell.toast(
+          `This agent's terminal ${saved === "yes" ? "is" : "may be"} in the last workspace.`,
+          {
+            onDismiss: decline,
+            action: { label: "Restore session", run: () => void restore(), forNotice: true },
+          },
+        );
         return;
       }
-      void shell.savedWorkspaces.reopenAgent(key, noneNewer).then((shown) => {
+      const held = agentActivity.opens(key, () => {
+        if (!savedWorkspaces.showAgent(key, noneNewer)) return false;
+        if (noneNewer()) dismiss(noneNewer);
+        return true;
+      });
+      if (held) {
+        agentActivity.lookedFor(key, true);
+        return;
+      }
+      void savedWorkspaces.reopenAgent(key, noneNewer).then((shown) => {
+        agentActivity.lookedFor(key, shown);
         // `dismiss` must not close a surface other than the one that asked.
         if (shown && noneNewer()) shell.finishPick(() => dismiss(noneNewer));
       });
@@ -481,10 +502,10 @@ interface ListGroup {
 }
 
 /**
- * `groups` with each observed run added to the group `place` names, after
- * its managed rows. A group only observed runs fall in is added: in the
- * fixed order of {@link AGENT_GROUPS} by status, after the hosts by host.
- * O(g + r).
+ * `groups` with each observed run added to the group `place` names. A group
+ * only observed runs fall in is added: in the fixed order of
+ * {@link AGENT_GROUPS} by status, after the hosts by host. The caller sorts
+ * the members of each group together. O(g + r).
  */
 function withObserved(
   groups: readonly ListGroup[],
@@ -512,8 +533,18 @@ function withObserved(
   return merged;
 }
 
-function isUnseen(member: ListedAgent | ObservedRun): boolean {
-  return "pane" in member ? member.row.unseen : member.unseen;
+function memberOrder(member: ListedAgent | ObservedRun): {
+  readonly unseen: boolean;
+  readonly startOrder: string;
+  readonly key: string;
+} {
+  return "pane" in member
+    ? {
+        unseen: member.row.unseen,
+        startOrder: member.row.startOrder,
+        key: member.row.observationId,
+      }
+    : { unseen: member.unseen, startOrder: member.startOrder, key: agentKeyId(member.key) };
 }
 
 interface AgentsListProps {
@@ -633,9 +664,9 @@ export function AgentsList({
       </h3>
     );
     const ids: string[] = [];
-    // Unseen first across both sources (spec 9.2); the sort keeps each one's order.
-    const members = [...group.rows, ...group.observed].toSorted(
-      (a, b) => Number(isUnseen(b)) - Number(isUnseen(a)),
+    // Unseen first, then oldest start across both sources (spec 9.2).
+    const members = [...group.rows, ...group.observed].toSorted((a, b) =>
+      compareRunOrder(memberOrder(a), memberOrder(b), (row) => row.key),
     );
     const rows = members.map((member) => {
       if ("pane" in member) {

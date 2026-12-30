@@ -1185,6 +1185,28 @@ async fn a_link_entry_keeps_its_incarnation_and_a_recreated_one_has_a_greater() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_observer_is_told_every_status_until_its_host_is_removed() {
+    let rig = Rig::new(Snapshot::Fresh);
+    let (told, statuses) = std::sync::mpsc::channel();
+    rig.links.observe(
+        &rig.host,
+        Box::new(move |status| told.send(status.clone()).unwrap()),
+    );
+    // Nobody reads the watch, which keeps the last status only.
+    assert!(rig.links.disable(&rig.host, true).await);
+    assert!(rig.links.disable(&rig.host, false).await);
+    assert_eq!(
+        statuses.try_iter().collect::<Vec<_>>(),
+        [LinkStatus::Idle, LinkStatus::Disabled, LinkStatus::Idle]
+    );
+    rig.links.remove(&rig.host);
+    assert_eq!(
+        statuses.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn retiring_a_host_cancels_a_pending_dial_and_a_queued_control() {
     let mut rig = Rig::new(Snapshot::Fresh);
     *rig.connector.reply.lock().unwrap() = DialReply::Stall;

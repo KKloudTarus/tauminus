@@ -389,6 +389,11 @@ export const commands = {
 	instance: string,
 	runtimeId: string,
 } | null, session: string | null) => typedError<null, CommandError>(__TAURI_INVOKE("agent_notice_pane", { key, session })),
+	/**
+	 *  The page is done with a clicked agent notification, so no later page opens
+	 *  its session again.
+	 */
+	appAgentNoticeDone: (click: number) => __TAURI_INVOKE<void>("app_agent_notice_done", { click }),
 	/**  Read this session's mute state, optionally changing it on this device. */
 	agentNoticeMute: (key: AgentKeyView, muted: boolean | null) => typedError<boolean, CommandError>(__TAURI_INVOKE("agent_notice_mute", { key, muted })),
 	/**
@@ -3110,8 +3115,11 @@ export type LegacySkipView = {
 export type LifecycleEvent = 
 /**  Open the Quit confirmation dialog (from OS Close when set to Quit, or tray Quit). */
 { kind: "quitRequested" } | 
-/**  The user clicked the native notification for this agent session. */
-{ kind: "agentNoticeOpened"; key: AgentKeyView } | 
+/**
+ *  The user clicked the native notification for this agent session.
+ *  The page reports `click` as done once it dealt with it.
+ */
+{ kind: "agentNoticeOpened"; key: AgentKeyView; click: number } | 
 /**  The user clicked the native notification for a run found in a terminal. */
 { kind: "observedNoticeOpened"; observationId: string; generation: number } | 
 /**  The main window was hidden into the tray. */
@@ -3265,7 +3273,7 @@ export type LocalDeviceViewTarget = {
 
 /**  A shell This computer offers a new terminal. */
 export type LocalShellView = {
-	/**  Where it is; what [`session_open`] takes as `shell`. */
+	/**  Executable path or `wsl:<distribution>` selector; passed to `session_open` as `shell`. */
 	path: string,
 	/**  The name a user knows it by, such as `zsh` or `pwsh`. */
 	name: string,
@@ -3387,6 +3395,11 @@ export type ObservedAgentView = {
 	sessionId: SessionHandle,
 	/**  The observer's epoch for the pane binding. */
 	generation: number,
+	/**
+	 *  Stable chronological sort key, compared lexically. The same format as
+	 *  a managed session's `startOrder`.
+	 */
+	startOrder: string,
 	/**  The product catalog's id for the CLI. */
 	cliId: string,
 	activity: ActivityView,

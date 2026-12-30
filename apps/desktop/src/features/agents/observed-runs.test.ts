@@ -3,6 +3,7 @@
 
 import { describe, expect, it, vi } from "vitest";
 
+import { fakeStartOrder } from "@/ipc/fake-agents.ts";
 import { FakeObservedAgents } from "@/ipc/fake-observed-agents.ts";
 import type { ObservedAgentView } from "@/ipc/observed-agents.ts";
 import type { LayoutNode } from "@/features/workspace/layout.ts";
@@ -68,6 +69,7 @@ function row(patch: Partial<ObservedAgentView> & { sessionId: string }): Observe
     rule: null,
     stale: false,
     revision: 1,
+    startOrder: fakeStartOrder(0),
     ...patch,
   };
 }

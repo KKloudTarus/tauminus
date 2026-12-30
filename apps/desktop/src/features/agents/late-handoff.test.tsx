@@ -21,7 +21,7 @@ import { tauriInspector } from "@/ipc/inspector.ts";
 import { FakeLifecycle } from "@/ipc/fake-lifecycle.ts";
 import { FakeObservedAgents } from "@/ipc/fake-observed-agents.ts";
 import { FakeProjectFilesClient } from "@/ipc/fake-project-files.ts";
-import { fakeAgents } from "@/ipc/fake-agents.ts";
+import { fakeAgents, fakeStartOrder } from "@/ipc/fake-agents.ts";
 import { agentKeyId, type AgentKeyView } from "@/ipc/agents.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
 import type { LiveSessionView } from "@/ipc/index.ts";
@@ -354,6 +354,7 @@ async function backgroundRun(kind: "managed" | "observed", strict = false) {
         rule: null,
         stale: false,
         revision: (observed.getRows()[0]?.revision ?? 0) + 1,
+        startOrder: fakeStartOrder(1, fakeAgents.now),
       });
   };
   report("working");
@@ -1780,6 +1781,19 @@ describe("an agent picked in the palette from the phone's Agents", () => {
     window.tauminusSentToHost = [];
     await userEvent.keyboard("j");
     await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
+  });
+
+  it("leaves the project's file in front when a terminal tab is chosen", async () => {
+    const made = await askOnPhone("its row", "a pane");
+    const tab = made.app.workspace.getSnapshot().tabs.find(({ id }) => id === made.work!.tabId)!;
+    expect(made.app.tabs.tabPlace(tab).project).toBe("home");
+    made.app.workspace.renameTab(tab.id, "Release review");
+    made.app.setPaletteOpen(true);
+    await page.getByRole("combobox").fill("Release review");
+    await page.getByRole("option").first().click();
+    await waitFor(() => expect(made.app.agentActivity.phoneTerminalVisible).toBe(true));
+    // Only the desktop sends the file behind the terminal: on the phone it is under More.
+    expect(made.app.getState().filesBehind.has("home")).toBe(false);
   });
 
   describe("under StrictMode, choosing Release review in the palette", () => {

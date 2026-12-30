@@ -143,9 +143,12 @@ export class TabController {
     const last = this.#lastTab.get(placeKey(project.host, project.id));
     const tab = mine.find((t) => t.id === last) ?? mine[0];
     // Choosing a project with no tab shown returns to its file without a terminal choice.
+    // Choosing one while a terminal is shown brings its terminal in front of its open files.
     const active = this.#app.workspace.activeTab !== undefined;
     if (tab) {
-      this.showTab(tab.id, undefined, { chosen: chosen && active });
+      if (chosen && active && this.openFiles(project.id).length > 0)
+        this.showTab(tab.id, undefined, { chosen: true });
+      else this.#show(tab.id, undefined, { chosen: chosen && active });
       return;
     }
     this.#app.savedWorkspaces.supersede();
@@ -159,8 +162,10 @@ export class TabController {
 
   /**
    * Shows a tab the user chose and focuses its pane. A picked project gives
-   * way, also when the tab was active already and the workspace sees no
-   * change. `mayFocus` false leaves the keyboard where it is. `chosen` is false
+   * way, and so does a file open over the terminal, also when the tab was
+   * active already and the workspace sees no change. A preview or a diff
+   * covers the file by itself, so the file is in front again once that is
+   * closed. `mayFocus` false leaves the keyboard where it is. `chosen` is false
    * where another choice brought the person here.
    */
   showTab(
@@ -168,13 +173,25 @@ export class TabController {
     mayFocus?: () => boolean,
     { chosen = true }: { chosen?: boolean } = {},
   ): void {
+    if (chosen) {
+      const tab = this.#app.workspace.getSnapshot().tabs.find((entry) => entry.id === tabId);
+      if (tab?.kind === "preview" || tab?.diff) this.setFileOverView(undefined);
+    }
+    this.#show(tabId, mayFocus, { chosen, behind: chosen });
+  }
+
+  #show(
+    tabId: string,
+    mayFocus?: () => boolean,
+    { chosen = true, behind = false }: { chosen?: boolean; behind?: boolean } = {},
+  ): void {
     this.#app.savedWorkspaces.supersede();
     this.#app.workspace.activateTab(tabId, { chosen });
     if (this.#app.workspace.activeTab?.id !== tabId) return;
     if (this.#state.pickedProject !== undefined) {
       this.#app.setState({ ...this.#state, pickedProject: undefined });
     }
-    if (chosen) this.#completeChoice(mayFocus);
+    if (behind) this.#completeChoice(mayFocus);
     else this.#app.focusActivePane(mayFocus);
   }
 
@@ -479,6 +496,12 @@ export class TabController {
     if (behind) next.add(projectId);
     else next.delete(projectId);
     this.#app.setState({ ...this.#state, filesBehind: next });
+  }
+
+  /** Shows the open file over the preview or diff `view`, or over none. */
+  setFileOverView(view: string | undefined): void {
+    if (this.#state.fileOverView !== view)
+      this.#app.setState({ ...this.#state, fileOverView: view });
   }
 
   /**
