@@ -238,7 +238,10 @@ impl HostHolders {
 
     /// Whether the helper did what `words` ask.
     async fn succeeds(&self, words: &str) -> Result<bool, String> {
-        Ok(self.did(words).await?.0)
+        Ok(timeout(ANSWER, self.did(words))
+            .await
+            .map_err(|_| "the helper did not answer".to_owned())??
+            .0)
     }
 
     /// The way to one holder. `socket` is where it listens, when known.
