@@ -27,7 +27,10 @@ it("offers a WSL distribution and preserves its exact selector when chosen", asy
     const row = menu.getByRole("menuitem", { name: "Ubuntu Work 研究 (WSL)", exact: true });
     await expect.element(row).toBeVisible();
     await row.click();
-    expect(JSON.stringify(launch.mock.calls)).toContain(path);
+    expect(launch).toHaveBeenCalledOnce();
+    const [, spec] = launch.mock.calls[0]!;
+    if (spec?.kind !== "local") throw new Error("Expected the local shell spec");
+    expect(spec.shell).toBe(path);
   } finally {
     shell.dispose();
   }
