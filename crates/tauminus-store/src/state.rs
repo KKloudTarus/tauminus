@@ -93,7 +93,7 @@ mod schema;
 #[cfg(test)]
 mod tests;
 
-use files::{Cause, Health, Phase, Record, state_error};
+use files::{ActiveFiles, Cause, Health, Phase, Record, state_error};
 
 /// Jobs the writer's queue holds before a call fails with `Busy`.
 pub const QUEUE_JOBS: usize = 1024;
@@ -233,7 +233,8 @@ impl SqliteStateStore {
         files::check_regular(dir)?;
         check_observed_choice(dir, generation, expected)?;
         let (mut record, mut earlier) = prepare_record(dir, now_secs, reset, expected)?;
-        record = prepare_existing_record(dir, now_secs, record, reset)?;
+        let healthy;
+        (record, healthy) = prepare_existing_record(dir, now_secs, record, reset)?;
         if let Some(current) = record.as_ref() {
             // The source may have been restored while an earlier launch was
             // blocked. Recheck an existing phase-1 record before any move,
@@ -298,7 +299,7 @@ impl SqliteStateStore {
                 .as_ref()
                 .is_none_or(|r| r.phase == Phase::NoticePending)
             && (files::any_exists(dir) || (reset && !earlier.is_empty()))
-            && needs_quarantine(dir, reset, !earlier.is_empty())?
+            && needs_quarantine(dir, reset, !earlier.is_empty(), healthy.as_ref())?
         {
             earlier.extend(record.take().map(|r| r.paths).unwrap_or_default());
             record = Some(files::begin(dir, now_secs, std::mem::take(&mut earlier))?);
@@ -618,9 +619,18 @@ fn begin(dir: &Path, now_secs: u64, earlier: Option<Record>) -> Result<Record, S
 
 /// Rechecks under the store lock: a launch-time refusal may have cleared.
 /// An unusable record still requires a choice; orphan sidecars may hold data.
-fn needs_quarantine(dir: &Path, reset: bool, record_unusable: bool) -> Result<bool, StateError> {
+/// `healthy` holds the files this start already found healthy, if it did.
+fn needs_quarantine(
+    dir: &Path,
+    reset: bool,
+    record_unusable: bool,
+    healthy: Option<&ActiveFiles>,
+) -> Result<bool, StateError> {
     if (reset && record_unusable) || !files::main_path(dir).exists() {
         return Ok(true);
+    }
+    if !reset && healthy.is_some_and(|files| files.unchanged(dir)) {
+        return Ok(false);
     }
     match files::diagnose(dir) {
         Ok(Health::Healthy) if reset => Err(StateError::Unavailable(
@@ -657,15 +667,47 @@ fn check_observed_choice(
     Ok(())
 }
 
+/// Also returns the active files when they were diagnosed as healthy, so an
+/// unchanged workspace is not diagnosed again.
 fn prepare_existing_record(
     dir: &Path,
     now_secs: u64,
     record: Option<Record>,
     reset: bool,
-) -> Result<Option<Record>, StateError> {
-    record
-        .map(|current| prepare_completed_record(dir, now_secs, current, reset))
-        .transpose()
+) -> Result<(Option<Record>, Option<ActiveFiles>), StateError> {
+    let Some(record) = record else {
+        return Ok((None, None));
+    };
+    if record.phase == Phase::Creating {
+        check_creating_sidecars(dir)?;
+    }
+    let healthy = if matches!(record.phase, Phase::Creating | Phase::NoticePending)
+        && !reset
+        && files::main_path(dir).exists()
+    {
+        refuse_unusable_version_or_size(dir)?
+    } else {
+        None
+    };
+    let record = prepare_completed_record(dir, now_secs, record)?;
+    Ok((Some(record), healthy))
+}
+
+/// A refused workspace stays as it is, and so does its record. Any other
+/// failure is left to the later diagnosis.
+fn refuse_unusable_version_or_size(dir: &Path) -> Result<Option<ActiveFiles>, StateError> {
+    // Observed first, so a change during the diagnosis is noticed too.
+    let active = ActiveFiles::observe(dir);
+    match files::diagnose(dir) {
+        Ok(Health::Healthy) => Ok(active),
+        Err(
+            error @ (StateError::NewerVersion { .. }
+            | StateError::NewerVersionWithWarning { .. }
+            | StateError::TooLarge { .. }
+            | StateError::TooLargeWithWarning { .. }),
+        ) => Err(error),
+        _ => Ok(None),
+    }
 }
 
 /// Recheck completed archives without authorizing changes to the active state.
@@ -673,31 +715,14 @@ fn prepare_completed_record(
     dir: &Path,
     now_secs: u64,
     record: Record,
-    reset: bool,
 ) -> Result<Record, StateError> {
-    if record.phase == Phase::Creating {
-        check_creating_sidecars(dir)?;
-    }
-    // A refused workspace stays as it is, and so does its record.
-    if matches!(record.phase, Phase::Creating | Phase::NoticePending)
-        && !reset
-        && files::main_path(dir).exists()
-        && let Err(
-            error @ (StateError::NewerVersion { .. }
-            | StateError::NewerVersionWithWarning { .. }
-            | StateError::TooLarge { .. }
-            | StateError::TooLargeWithWarning { .. }),
-        ) = files::diagnose(dir)
-    {
-        return Err(error);
-    }
     if record.phase == Phase::NoticePending
         || (record.phase == Phase::Creating && files::main_path(dir).exists())
     {
         match files::prepare_notice_archives(dir, now_secs, record.clone()) {
             Ok(prepared) => Ok(prepared),
             // Finished archives say nothing about the active database, which
-            // is diagnosed next. Its own recovery carries their warnings on.
+            // is diagnosed on its own. Its recovery carries their warnings on.
             Err(StateError::Quarantine(_))
                 if record.phase == Phase::NoticePending && files::main_path(dir).exists() =>
             {

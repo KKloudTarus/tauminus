@@ -207,6 +207,11 @@ pub(super) const MAX_RECORD_BYTES: u64 = 1024 * 1024;
 /// the notice, so the record cannot grow without bound.
 const MAX_RECORD_PATHS: usize = 64;
 
+/// How old a file's times must be before an unchanged time proves that nothing
+/// was written since. The coarsest clock is FAT's, 2 s; one second more covers
+/// the tick by which a filesystem's clock trails the system clock.
+pub(super) const SETTLED: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Copies at most `max` bytes of `from` to `to`, mode 0600. A missing source
 /// is skipped; a source that turns out larger than `max` while copying is
 /// [`StateError::TooLarge`].
@@ -251,7 +256,14 @@ fn copy_failure(path: &Path, error: &std::io::Error) -> StateError {
 /// when the files cannot be examined for a reason that says nothing about
 /// them.
 pub(super) fn diagnose(dir: &Path) -> Result<Health, StateError> {
-    diagnose_members(dir, true)
+    let found = diagnose_members(dir, true);
+    #[cfg(test)]
+    DIAGNOSED_HOOK.with(|hook| {
+        if let Some(diagnosed) = hook.borrow_mut().as_mut() {
+            diagnosed(dir);
+        }
+    });
+    found
 }
 
 fn diagnose_members(dir: &Path, sidecars: bool) -> Result<Health, StateError> {
@@ -338,6 +350,94 @@ fn diagnose_members(dir: &Path, sidecars: bool) -> Result<Health, StateError> {
         Ok(Some(problem)) => Ok(Health::Corrupt(problem)),
         Err(e) => judge(&e),
     }
+}
+
+/// The active files as they were just before a diagnosis, by identity, length
+/// and times. Reads no contents, so a check costs far less than a diagnosis.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ActiveFiles([Option<ActiveFile>; 3]);
+
+#[derive(Debug, PartialEq, Eq)]
+struct ActiveFile {
+    identity: String,
+    bytes: u64,
+    modified: std::time::SystemTime,
+    changed: std::time::SystemTime,
+}
+
+impl ActiveFiles {
+    /// `None` when these facts could not prove later that nothing changed: a
+    /// file cannot be observed, is open for writing, or was written so
+    /// recently that another write could leave its times as they are.
+    pub(super) fn observe(dir: &Path) -> Option<Self> {
+        let now = std::time::SystemTime::now();
+        let mut files = [None, None, None];
+        for (file, suffix) in files.iter_mut().zip(SUFFIXES) {
+            let path = dir.join(format!("{DB}{suffix}"));
+            // Before the times are read, so they include every closed write.
+            let idle = no_writer(&path);
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            let modified = metadata.modified().ok()?;
+            let changed = change_time(&metadata)?;
+            let settled = [modified, changed]
+                .into_iter()
+                .all(|time| now.duration_since(time).is_ok_and(|age| age >= SETTLED));
+            if !settled || !idle {
+                return None;
+            }
+            *file = Some(ActiveFile {
+                identity: native_identity(&path).ok()?,
+                bytes: metadata.len(),
+                modified,
+                changed,
+            });
+        }
+        Some(Self(files))
+    }
+
+    pub(super) fn unchanged(&self, dir: &Path) -> bool {
+        Self::observe(dir).as_ref() == Some(self)
+    }
+}
+
+/// The inode change time, which a program cannot set back as it can the
+/// modification time.
+#[cfg(unix)]
+fn change_time(metadata: &fs::Metadata) -> Option<std::time::SystemTime> {
+    use std::os::unix::fs::MetadataExt as _;
+    let seconds = u64::try_from(metadata.ctime()).ok()?;
+    let nanos = u32::try_from(metadata.ctime_nsec()).ok()?;
+    std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(seconds, nanos))
+}
+
+/// The standard library has no stable change time here.
+#[cfg(not(unix))]
+fn change_time(metadata: &fs::Metadata) -> Option<std::time::SystemTime> {
+    metadata.modified().ok()
+}
+
+/// False while a program has the file open for writing: Windows may record
+/// the time of its writes only when it closes the file.
+#[cfg(windows)]
+fn no_writer(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_DELETE: u32 = 4;
+    fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+        .open(path)
+        .is_ok()
+}
+
+/// Elsewhere a write sets the file's times at once.
+#[cfg(not(windows))]
+fn no_writer(_path: &Path) -> bool {
+    true
 }
 
 fn judge(error: &rusqlite::Error) -> Result<Health, StateError> {
@@ -2863,12 +2963,18 @@ type FlushHook = Box<dyn FnMut(&Path) -> std::io::Result<()>>;
 type MoveHook = Box<dyn FnMut(&Path, &Path) -> std::io::Result<()>>;
 
 #[cfg(test)]
+type DiagnosedHook = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
 thread_local! {
     /// Replaces a move on this thread, including a failed unlink after linking.
     pub(super) static MOVE_HOOK: std::cell::RefCell<Option<MoveHook>> =
         const { std::cell::RefCell::new(None) };
     /// Replaces the folder flush on this thread, for tests.
     pub(super) static FLUSH_HOOK: std::cell::RefCell<Option<FlushHook>> =
+        const { std::cell::RefCell::new(None) };
+    /// Runs after every full diagnosis on this thread, for tests.
+    pub(super) static DIAGNOSED_HOOK: std::cell::RefCell<Option<DiagnosedHook>> =
         const { std::cell::RefCell::new(None) };
 }
 

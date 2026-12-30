@@ -79,6 +79,9 @@ and this project adheres to
   bridge thread instead of two per session, so keeping many sessions no longer
   adds hundreds of bridge threads to the app
   ([#1213](https://github.com/KKloudTarus/tauminus/issues/1213)).
+- Starting with a healthy workspace and an undismissed recovery notice checks
+  the workspace file once instead of twice
+  ([#1283](https://github.com/KKloudTarus/tauminus/issues/1283)).
 
 ### Security
 

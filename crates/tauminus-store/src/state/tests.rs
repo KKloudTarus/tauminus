@@ -25,6 +25,7 @@ mod finished_archives;
 mod recovery_matrix;
 mod review_1178;
 mod review_1271;
+mod single_diagnosis;
 
 #[test]
 fn stale_notice_generation_preserves_an_in_place_replacement_after_restart() {
