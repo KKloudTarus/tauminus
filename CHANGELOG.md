@@ -124,7 +124,8 @@ and this project adheres to
   of another tab ([#1269](https://github.com/KKloudTarus/tauminus/issues/1269)).
 - A split refused at the limit of 16 panes keeps the shown tab and a file waiting
   to open. After the editor closes over a terminal, selecting its project gives
-  the terminal the keyboard, also while other file tabs remain
+  the terminal the keyboard at once, also while other file tabs remain. A file
+  still waiting for its connection opens as before
   ([#1276](https://github.com/KKloudTarus/tauminus/issues/1276)).
 
 - Terminal keyboard focus survives view reattachment while newer focus choices

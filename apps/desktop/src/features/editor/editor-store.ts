@@ -667,6 +667,11 @@ export class EditorStore {
     };
   }
 
+  /** Whether a file of the project is open, or waits for its lookup or a write to open. */
+  hasFile(projectId: string): boolean {
+    return this.#snapshot.docs.has(projectId) || this.#waiting.get(projectId)?.opens !== undefined;
+  }
+
   /**
    * The person chose the project itself: a file still opening shows once it is
    * there, but its text no longer takes the keyboard from where they are.

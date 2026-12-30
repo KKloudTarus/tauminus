@@ -3455,6 +3455,63 @@ describe("Home chosen after its selected file closed over a terminal", () => {
       await expect.element(row).toHaveFocus();
     },
   );
+
+  it.each(["click", "Enter"] as const)(
+    "by %s, gives the terminal a key that comes before the next frame",
+    async (activation) => {
+      expect.hasAssertions();
+      const made = await notesOverReleaseReview(true);
+      await page.getByRole("button", { name: "Close notes.txt", exact: true }).click();
+      await expect.element(notesText()).not.toBeInTheDocument();
+      const row = page.getByRole("treeitem", { name: "Home", exact: true });
+      row.element().focus();
+      await settle();
+      window.tauminusSentToHost = [];
+      const release = holdFrames();
+      if (activation === "click") await row.click();
+      else await userEvent.keyboard("{Enter}");
+      await userEvent.keyboard("j");
+      release();
+      await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
+      await settle();
+      expect(sentToTerminals(made.backend)).toEqual(["j"]);
+      expect(made.app.workspace.activeTab?.id).toBe(made.work.tabId);
+    },
+  );
+
+  it.each(["click", "Enter"] as const)(
+    "by %s while plans.txt waits for its connection, still opens plans.txt behind the keyboard",
+    async (activation) => {
+      expect.hasAssertions();
+      const made = await notesOverReleaseReview(true);
+      made.app.tabs.fileTab("home", "plans.txt", "keep");
+      await page.getByRole("button", { name: "Close notes.txt", exact: true }).click();
+      await expect.element(notesText()).not.toBeInTheDocument();
+      let release!: () => void;
+      const lookup = new Promise<string>((resolve) => (release = () => resolve("test")));
+      const context = vi.spyOn(made.inspector!.client, "context").mockReturnValue(lookup);
+      onTestFinished(() => context.mockRestore());
+      await plansTab().click();
+      await waitFor(() => expect(context).toHaveBeenCalled());
+
+      const row = await chooseHostsRow("project", activation);
+      await settle();
+      release();
+      await waitFor(() =>
+        expect(made.editor!.getSnapshot().docs.get("home")).toMatchObject({
+          path: "plans.txt",
+          body: { kind: "text" },
+        }),
+      );
+      await settle();
+      await expect.element(row).toHaveFocus();
+      window.tauminusSentToHost = [];
+      await userEvent.keyboard("j");
+      await settle();
+      expect(sentToTerminals(made.backend)).toEqual([]);
+      expect(made.editor!.getSnapshot().docs.get("home")?.dirty).toBe(false);
+    },
+  );
 });
 
 describe("the Home project outside the docked Hosts tree with clean notes.txt in front", () => {
