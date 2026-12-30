@@ -1277,6 +1277,18 @@ async fn end_with(
     }
 }
 
+/// The attempt ends here, and the session was last seen in `folder`: a later
+/// list of it without the session means that it is over.
+async fn confirm_folder(shells: &Weak<Shared>, id: HeldId, folder: Option<&str>) {
+    if let Some(folder) = folder
+        && let Some(shells) = shells.upgrade()
+    {
+        let _ = HostShells(shells)
+            .remember_folder(id, folder.to_owned())
+            .await;
+    }
+}
+
 /// One try to end the session and clear what is left of it. Fine when there
 /// is none, if the host could know: it listened at `socket` or in `folder`.
 async fn end_attempt(
@@ -1307,8 +1319,8 @@ async fn end_attempt_with(
     let list = holders.listed().await?;
     let (more, sure) = (list.more, list.lost_is_over);
     // A partial list may leave the session out, then `stop` tells.
-    let elsewhere = !list.covers_with(socket, folder.as_deref())
-        && !(more && list.same_folder(socket, folder.as_deref()));
+    let covered = list.covers_with(socket, folder.as_deref())
+        || (more && list.same_folder(socket, folder.as_deref()));
     let seen = (list.place.as_ref())
         .filter(|(_, missing)| !missing)
         .map(|(folder, _)| folder.clone());
@@ -1335,7 +1347,7 @@ async fn end_attempt_with(
         }
         confirmed = false;
     }
-    if first.is_none() && elsewhere {
+    if first.is_none() && !covered {
         return Err("the host does not have its folder".to_owned().into());
     }
     let unknown = shells
@@ -1346,7 +1358,8 @@ async fn end_attempt_with(
     }
     if first.as_ref().is_some_and(|one| one.waiting) {
         // What starts its program may still be on its way. If nothing
-        // comes it ends by itself.
+        // comes it ends by itself, and a later list of its folder says so.
+        confirm_folder(shells, id, folder.as_deref()).await;
         return Err("nothing runs in it yet".to_owned().into());
     }
     let state = first.map(|one| one.session.state);
@@ -1371,11 +1384,7 @@ async fn end_attempt_with(
         _ => match holders.stop(id).await {
             Ok(Stopped::Over) => true,
             other => {
-                if let Some(folder) = folder.clone()
-                    && let Some(shells) = shells.upgrade()
-                {
-                    let _ = HostShells(shells).remember_folder(id, folder).await;
-                }
+                confirm_folder(shells, id, folder.as_deref()).await;
                 return match other {
                     Ok(Stopped::Ending) => Err("it takes its time to end".to_owned().into()),
                     Ok(Stopped::Refused) => Err(NotEnded::Refused),
@@ -1388,7 +1397,13 @@ async fn end_attempt_with(
     // An older helper may call a session lost when it cannot read what ran,
     // and forget it without knowing. Look again before any destructive forget.
     if !sure && stopped {
-        let checked = holders.listed().await?;
+        let checked = match holders.listed().await {
+            Ok(checked) => checked,
+            Err(why) => {
+                confirm_folder(shells, id, folder.as_deref()).await;
+                return Err(why.into());
+            }
+        };
         let seen = (checked.place.as_ref())
             .filter(|(_, missing)| !missing)
             .map(|(folder, _)| folder.clone());
@@ -1413,15 +1428,27 @@ async fn end_attempt_with(
         if !checked.covers_with(socket, folder.as_deref())
             || !checked.covers_folder(folder.as_deref())
         {
+            if observed {
+                confirm_folder(shells, id, folder.as_deref()).await;
+            }
             return Err("the host does not have its folder".to_owned().into());
         }
         match state {
             None | Some(KeptState::Ended { .. } | KeptState::Lost { .. }) => {}
+            // Its folder stays unconfirmed: such a helper may forget the
+            // session, and then its absence tells nothing.
             Some(_) => return Err(NotEnded::Refused),
         }
     }
     holders.forget(id, false).await;
-    let listed = holders.listed().await?;
+    let listed = match holders.listed().await {
+        Ok(listed) => listed,
+        Err(why) => {
+            // It is over by now, and nothing showed it in another folder.
+            confirm_folder(shells, id, folder.as_deref()).await;
+            return Err(why.into());
+        }
+    };
     let seen = listed
         .place
         .as_ref()
@@ -1447,15 +1474,12 @@ async fn end_attempt_with(
     }
     // What a helper that can tell said of the session also holds when a partial
     // list leaves it out.
-    if !listed.covers_with(socket, folder.as_deref())
-        && !(sure && listed.same_folder(socket, folder.as_deref()))
-    {
+    let covered = listed.covers_with(socket, folder.as_deref())
+        || (sure && listed.same_folder(socket, folder.as_deref()));
+    if !covered {
         // A different folder says nothing about the folder just observed.
-        if observed
-            && let Some(folder) = folder.clone()
-            && let Some(shells) = shells.upgrade()
-        {
-            let _ = HostShells(shells).remember_folder(id, folder).await;
+        if observed {
+            confirm_folder(shells, id, folder.as_deref()).await;
         }
         return Err("the host does not have its folder".to_owned().into());
     }
@@ -2195,6 +2219,53 @@ mod tests {
         assert_eq!(folder.as_deref(), Some("/saved"));
         assert_eq!(rows.load().unwrap()[0].folder.as_deref(), Some("/saved"));
         assert_eq!(shells.known()[0].folder.as_deref(), Some("/saved"));
+    }
+
+    /// All leave the attempt after the session was seen in the folder, and
+    /// its next list there no longer has it.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_gone_after_an_unfinished_attempt_leaves_no_row() {
+        let id = HeldId::from_bytes([27; 16]);
+        let saved = r#"{"folder":"/saved","missing":false,"lost_is_over":true}"#;
+        let older = r#"{"folder":"/saved","missing":false}"#;
+        let seen = |place: &str, state| {
+            whole(&format!(
+                "{place}\n{{\"id\":\"{id}\",\"state\":\"{state}\"}}"
+            ))
+        };
+        let given_up = vec![("hold-list", seen(saved, "waiting"))];
+        let unanswered = vec![
+            ("hold-list", seen(saved, "running")),
+            ("hold-stop", whole("")),
+            ("hold-forget", whole("")),
+            ("hold-list", String::new()),
+        ];
+        // One that cannot tell is asked again before anything is forgotten.
+        let unsure = vec![
+            ("hold-list", seen(older, "running")),
+            ("hold-stop", whole("")),
+            ("hold-list", String::new()),
+        ];
+        for (what, mut replies) in [
+            ("nothing ran in it yet", given_up),
+            ("the last list failed", unanswered),
+            ("the second look failed", unsure),
+        ] {
+            let rows = Arc::new(Rows::default());
+            let shells = shells_with(rows.clone(), &ending_row(id, true));
+            replies.push(("hold-list", whole(saved)));
+            let ending = end(
+                Arc::downgrade(&shells.0),
+                scripted(replies),
+                id,
+                Some("/saved/one.sock".into()),
+                None,
+            );
+            let over = tokio::time::timeout(Duration::from_secs(10), ending).await;
+            assert!(over.is_ok(), "{what}");
+            assert_eq!(rows.load().unwrap(), [], "{what}");
+            assert!(shells.known().is_empty(), "{what}");
+        }
     }
 
     #[tokio::test]
