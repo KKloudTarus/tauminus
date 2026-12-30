@@ -1786,21 +1786,25 @@ describe("opening an Agents row", () => {
     it.each(["closed", "open already"])(
       "shows Find with the keyboard from the expanded Command on a phone, with Find %s before",
       async (before) => {
-        const { lifecycle, command, terminal } = await attachedUnsavedOnPhone(
+        const { app, lifecycle, command, terminal } = await attachedUnsavedOnPhone(
           "another tab cannot be read",
         );
+        const shell = app.workspace.getSnapshot().tabs.find((tab) => tab.id === "shell")!;
+        const terminals = [terminal, app.workspace.terminal(shell.focused)!];
+        const sent: string[][] = terminals.map(() => []);
+        const pasted = terminals.map((one, index) => {
+          const data = one.terminal.onData((text) => sent[index]!.push(text));
+          onTestFinished(() => data.dispose());
+          return vi.spyOn(one, "inputToPane");
+        });
         if (before === "open already") terminal.find.open();
         const find = page.getByRole("textbox", { name: "Find", exact: true });
         await settle();
-        lifecycle.doneClicks.splice(0);
+        expect(lifecycle.doneClicks).toEqual(before === "closed" ? [] : [1]);
         await command.click();
         await userEvent.keyboard("dev");
         await page.getByRole("button", { name: "Expand input" }).click();
         await settle();
-        const sent: string[] = [];
-        const data = terminal.terminal.onData((text) => sent.push(text));
-        onTestFinished(() => data.dispose());
-        const pasted = vi.spyOn(terminal, "inputToPane");
 
         await userEvent.keyboard("{Control>}{Shift>}F{/Shift}{/Control}q");
 
@@ -1809,16 +1813,20 @@ describe("opening an Agents row", () => {
         await expect.element(find).toHaveValue("q");
         await expect.element(command).toHaveValue("dev");
         await settle();
-        expect(sent).toEqual([]);
-        expect(pasted).not.toHaveBeenCalled();
+        expect(sent).toEqual([[], []]);
+        for (const paste of pasted) expect(paste).not.toHaveBeenCalled();
         // A bar that was open took the keyboard then, which ended the click.
-        expect(lifecycle.doneClicks).toEqual(before === "closed" ? [1] : []);
+        expect(lifecycle.doneClicks).toEqual([1]);
 
         // The input can be expanded again while Find is open.
         await page.getByRole("button", { name: "Expand input" }).click();
         const expanded = page.getByPlaceholder("Message the agent");
         await expect.element(expanded).toHaveFocus();
         await expect.element(expanded).toHaveValue("dev");
+        await settle();
+        expect(lifecycle.doneClicks).toEqual([1]);
+        expect(sent).toEqual([[], []]);
+        for (const paste of pasted) expect(paste).not.toHaveBeenCalled();
       },
     );
 
