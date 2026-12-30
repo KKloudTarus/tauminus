@@ -640,3 +640,37 @@ async fn upstream_settings_written_as_the_agent_checkout_is_added_stop_it() {
     assert_eq!(branch, "task/late");
     assert!(registered(&f.repo, Path::new(&path)).await);
 }
+
+#[tokio::test]
+async fn upstream_settings_only_the_new_branch_includes_stop_an_agent() {
+    let f = fixture(|_| {}).await;
+    let included = f.repo.join(".git/cart.config");
+    std::fs::write(
+        &included,
+        "[branch \"task/cart\"]\n\tremote = .\n\tmerge = refs/heads/main\n",
+    )
+    .unwrap();
+    let key = "includeIf.onbranch:task/cart.path";
+    git(&f.repo, &["config", key, "cart.config"]).await;
+
+    let made = f
+        .projects
+        .create_agent_worktree(&f.folder, Some("cart"), "1a2b3c4d")
+        .await;
+
+    let Err(error) = made else { panic!("{made:?}") };
+    let TaskWorktreeError::Interrupted { branch, path, .. } = &error else {
+        panic!("{error:?}")
+    };
+    assert_eq!(branch, "task/cart");
+    assert!(registered(&f.repo, Path::new(path)).await);
+    let message = error.to_string();
+    assert!(
+        message.contains(branch) && message.contains(path),
+        "{message}"
+    );
+    f.projects
+        .create_agent_worktree(&f.folder, Some("other"), "1a2b3c4d")
+        .await
+        .unwrap();
+}
