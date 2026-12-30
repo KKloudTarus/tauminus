@@ -233,9 +233,11 @@ exactly these keys, checked by a serialization test against an allowlist:
 | `observationId` | Opaque string |
 | `sessionId` | The pane's `SessionHandle` |
 | `generation` | Number |
+| `startOrder` | Immutable chronological string, compared lexically |
 | `cliId` | The catalog id |
 | `activity` | `ActivityView` |
 | `inputKind`, `result`, `source` | As on managed rows, or `null` |
+| `rule` | Nullable rule reference: `ObservedRuleView` with its id and version |
 | `resultSerial` | The turn-end serial, as decimal text |
 | `unseen` | Boolean: a result, not Cancelled, this device has not shown |
 | `stale` | Boolean |
