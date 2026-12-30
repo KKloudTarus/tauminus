@@ -310,7 +310,7 @@ mod tests {
                     std::sync::atomic::AtomicBool::new(true),
                     KeptState::Orphaned { pid: Some(4711) },
                 ),
-                refusals: std::sync::atomic::AtomicUsize::new(1),
+                refusals: std::sync::atomic::AtomicUsize::new(if close { 2 } else { 1 }),
             });
             let id = SessionId::new(4711);
             let app = shells();
@@ -321,6 +321,10 @@ mod tests {
                 .await
                 .unwrap();
             let result = if close {
+                assert!(matches!(
+                    app.sessions.confirm_display(id, attached.view).await,
+                    Err(SessionError::RecoveryRecord(_))
+                ));
                 app.sessions.close_and_wait(id).await
             } else {
                 app.sessions.confirm_display(id, attached.view).await
@@ -337,6 +341,10 @@ mod tests {
                 .await
                 .unwrap();
             if close {
+                app.sessions
+                    .confirm_display(id, attached.view)
+                    .await
+                    .unwrap();
                 app.sessions.close_and_wait(id).await.unwrap();
                 assert_eq!(app.sessions.list().len(), 0);
             } else {
@@ -743,48 +751,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn closing_an_unopened_lost_tab_releases_its_record() {
+    async fn closing_an_unopened_lost_tab_keeps_its_record_until_displayed() {
         let record: Arc<dyn KeptShells> = Arc::new(DurableLost(
             std::sync::atomic::AtomicBool::new(true),
             KeptState::Orphaned { pid: Some(4711) },
         ));
         let app = shells();
         assert!(app.restore(&record, None));
-        app.sessions.close(SessionId::new(4711)).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !record.list().unwrap().is_empty() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        let id = SessionId::new(4711);
+        assert!(matches!(
+            app.sessions.close(id),
+            Err(SessionError::RecoveryRecord(_))
+        ));
+        assert_eq!(record.list().unwrap().len(), 1);
+        drop(app);
+        let app = shells();
+        assert!(app.restore(&record, None));
+        let attached = app
+            .sessions
+            .attach_view(id, RecoveryView(true, None))
+            .await
+            .unwrap();
+        app.sessions
+            .confirm_display(id, attached.view)
+            .await
+            .unwrap();
+        app.sessions.close(id).unwrap();
+        assert!(record.list().unwrap().is_empty());
     }
 
     #[test]
-    fn closing_a_lost_tab_does_not_require_an_entered_runtime() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+    fn closing_an_unread_lost_tab_without_a_runtime_keeps_its_record() {
         let record: Arc<dyn KeptShells> = Arc::new(DurableLost(
             std::sync::atomic::AtomicBool::new(true),
             KeptState::Orphaned { pid: Some(4711) },
         ));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let app = shells();
         runtime.block_on(async {
             assert!(app.restore(&record, None));
         });
         assert!(tokio::runtime::Handle::try_current().is_err());
-        app.sessions.close(SessionId::new(4711)).unwrap();
-        runtime.block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while !record.list().unwrap().is_empty() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-        });
+        assert!(matches!(
+            app.sessions.close(SessionId::new(4711)),
+            Err(SessionError::RecoveryRecord(_))
+        ));
+        assert_eq!(record.list().unwrap().len(), 1);
     }
 
     #[tokio::test]

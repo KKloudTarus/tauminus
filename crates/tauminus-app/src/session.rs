@@ -1554,7 +1554,11 @@ impl SessionManager {
             control.closed.notify_one();
             return Ok(());
         }
-        if lock(&self.ended).forget(id) {
+        let mut ended = lock(&self.ended);
+        if ended.has_recovery(id) {
+            return Err(view::unread_recovery());
+        }
+        if ended.forget(id) {
             Ok(())
         } else {
             Err(SessionError::NotFound(id))

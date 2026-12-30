@@ -147,8 +147,8 @@ struct Ended {
 #[derive(Clone)]
 struct RecoveryRecord {
     cleanup: Arc<dyn SessionRecovery>,
-    runtime: tokio::runtime::Handle,
     delivered: Option<(u32, u64)>,
+    acknowledged: bool,
 }
 
 struct KeptRecovery {
@@ -240,13 +240,17 @@ impl EndedSessions {
         }
     }
 
+    pub(super) fn has_recovery(&self, id: SessionId) -> bool {
+        self.kept
+            .get(&id)
+            .is_some_and(|ended| ended.record.is_some())
+    }
+
     pub(super) fn forget(&mut self, id: SessionId) -> bool {
-        if let Some(mut ended) = self.kept.remove(&id) {
-            release_record(id, ended.record.take());
-            true
-        } else {
-            false
+        if self.has_recovery(id) {
+            return false;
         }
+        self.kept.remove(&id).is_some()
     }
 
     /// An automatic close found this session, but cannot dismiss its warning.
@@ -323,8 +327,8 @@ impl EndedSessions {
             }
             ended.record = Some(RecoveryRecord {
                 cleanup,
-                runtime: tokio::runtime::Handle::current(),
                 delivered: view.map(|view| (view, self.page)),
+                acknowledged: false,
             });
         }
     }
@@ -333,10 +337,27 @@ impl EndedSessions {
         self.kept.contains_key(&id)
     }
 
-    fn recovery(&self, id: SessionId, view: Option<u32>) -> Option<RecoveryRecord> {
-        let record = self.kept.get(&id)?.record.as_ref()?;
-        view.is_none_or(|view| record.delivered == Some((view, self.page)))
-            .then(|| record.clone())
+    fn recovery(
+        &mut self,
+        id: SessionId,
+        view: Option<u32>,
+    ) -> Result<Option<RecoveryRecord>, SessionError> {
+        let Some(record) = self
+            .kept
+            .get_mut(&id)
+            .and_then(|ended| ended.record.as_mut())
+        else {
+            return Ok(None);
+        };
+        if let Some(view) = view {
+            if record.delivered != Some((view, self.page)) {
+                return Ok(None);
+            }
+            record.acknowledged = true;
+        } else if !record.acknowledged {
+            return Err(unread_recovery());
+        }
+        Ok(Some(record.clone()))
     }
 
     fn dismissed(&mut self, id: SessionId, record: &RecoveryRecord, shown: bool) {
@@ -355,15 +376,10 @@ impl EndedSessions {
     }
 }
 
-fn release_record(id: SessionId, record: Option<RecoveryRecord>) {
-    if let Some(RecoveryRecord {
-        cleanup, runtime, ..
-    }) = record
-    {
-        runtime.spawn(async move {
-            let _ = cleanup.dismiss(id).await;
-        });
-    }
+pub(super) fn unread_recovery() -> SessionError {
+    SessionError::RecoveryRecord(
+        "The session is closed; its unread recovery warning is kept. Restore and view the warning before dismissing it".into(),
+    )
 }
 
 impl SessionManager {
@@ -381,7 +397,7 @@ impl SessionManager {
         id: SessionId,
         view: Option<u32>,
     ) -> Result<(), SessionError> {
-        let record = lock(&self.ended).recovery(id, view);
+        let record = lock(&self.ended).recovery(id, view)?;
         if let Some(record) = record {
             record
                 .cleanup
@@ -413,8 +429,8 @@ impl SessionManager {
                 kept,
                 words: words.to_owned(),
             }),
-            runtime: tokio::runtime::Handle::current(),
             delivered: None,
+            acknowledged: false,
         });
         if entry.record.is_some() {
             entry.warning = Some(words.to_owned());

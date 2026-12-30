@@ -578,7 +578,7 @@ impl Ends {
             self.events.flush().await;
             return;
         }
-        let retain = (preserve || !self.ended()) && (unsure || orphan.is_some());
+        let retain = unsure || orphan.is_some();
         if retain {
             if preserve {
                 dial.keep_recovery().await;
@@ -2004,6 +2004,8 @@ pub(crate) mod testing {
                 assert_eq!(sessions.list().len(), 1);
                 assert!(!record.cleared.load(Ordering::SeqCst));
                 if close {
+                    let attached = sessions.attach_view(id, WarningView).await.unwrap();
+                    sessions.confirm_display(id, attached.view).await.unwrap();
                     sessions.close_and_wait(id).await.unwrap();
                 } else {
                     let attached = sessions.attach_view(id, WarningView).await.unwrap();
@@ -2035,6 +2037,7 @@ pub(crate) mod testing {
         /// Holds the first survivor check until notified, when set.
         gate: Option<Arc<tokio::sync::Notify>>,
         gate_used: std::sync::atomic::AtomicBool,
+        gate_on_second: bool,
         /// Cleanup confirmations that fail before clearing.
         clear_failures: std::sync::atomic::AtomicUsize,
     }
@@ -2053,6 +2056,7 @@ pub(crate) mod testing {
             self.orphaned.notify_one();
             let gate = self.gate.clone();
             let first = !self.gate_used.swap(true, Ordering::SeqCst);
+            let gate_this_check = first != self.gate_on_second;
             let delay = if first {
                 self.delay
             } else {
@@ -2065,7 +2069,7 @@ pub(crate) mod testing {
             };
             Box::pin(async move {
                 // The close comes while this is on its way.
-                if let (Some(gate), true) = (gate, first) {
+                if let (Some(gate), true) = (gate, gate_this_check) {
                     gate.notified().await;
                 } else {
                     tokio::time::sleep(delay).await;
@@ -2143,6 +2147,7 @@ pub(crate) mod testing {
                 second_survivor: None,
                 gate: None,
                 gate_used: std::sync::atomic::AtomicBool::new(false),
+                gate_on_second: false,
                 clear_failures: std::sync::atomic::AtomicUsize::new(0),
             });
             let dial: Arc<dyn HolderDial> = record.clone();
@@ -2212,6 +2217,7 @@ pub(crate) mod testing {
             second_survivor: None,
             gate: None,
             gate_used: std::sync::atomic::AtomicBool::new(false),
+            gate_on_second: false,
             clear_failures: std::sync::atomic::AtomicUsize::new(0),
         });
         let dial: Arc<dyn HolderDial> = record.clone();
@@ -2245,6 +2251,7 @@ pub(crate) mod testing {
                 second_survivor: None,
                 gate: None,
                 gate_used: std::sync::atomic::AtomicBool::new(false),
+                gate_on_second: false,
                 clear_failures: std::sync::atomic::AtomicUsize::new(0),
             });
             let dial: Arc<dyn HolderDial> = record.clone();
@@ -2305,6 +2312,7 @@ pub(crate) mod testing {
                 second_survivor: None,
                 gate: None,
                 gate_used: std::sync::atomic::AtomicBool::new(false),
+                gate_on_second: false,
                 clear_failures: std::sync::atomic::AtomicUsize::new(0),
             });
             let dial: Arc<dyn HolderDial> = record.clone();
@@ -2355,6 +2363,7 @@ pub(crate) mod testing {
                     second_survivor: None,
                     gate: None,
                     gate_used: std::sync::atomic::AtomicBool::new(false),
+                    gate_on_second: false,
                     clear_failures: std::sync::atomic::AtomicUsize::new(0),
                 });
                 let dial: Arc<dyn HolderDial> = record.clone();
@@ -2428,6 +2437,7 @@ pub(crate) mod testing {
                     second_survivor,
                     gate: None,
                     gate_used: std::sync::atomic::AtomicBool::new(false),
+                    gate_on_second: false,
                     clear_failures: std::sync::atomic::AtomicUsize::new(0),
                 });
                 let dial: Arc<dyn HolderDial> = record.clone();
@@ -2493,57 +2503,99 @@ pub(crate) mod testing {
 
     #[tokio::test]
     async fn an_explicit_close_takes_over_a_pending_survivor_check() {
-        let record = Arc::new(Refusing {
-            survivor: Some(4711),
-            cleared: std::sync::atomic::AtomicBool::new(false),
-            end_later: std::sync::atomic::AtomicUsize::new(0),
-            orphaned: tokio::sync::Notify::new(),
-            delay: Duration::ZERO,
-            second_delay: None,
-            second_survivor: None,
-            gate: Some(Arc::new(tokio::sync::Notify::new())),
-            gate_used: std::sync::atomic::AtomicBool::new(false),
-            clear_failures: std::sync::atomic::AtomicUsize::new(0),
-        });
-        let dial: Arc<dyn HolderDial> = record.clone();
-        let (stream, mut ends) = ends(&dial);
-        let sessions = Arc::new(SessionManager::new(crate::session::SessionConfig::default()));
-        let slot = sessions
-            .reserve_as(tauminus_domain::SessionId::new(4711))
-            .unwrap();
-        let id = slot.id();
-        sessions.attach_kept(slot, stream, tauminus_domain::SessionMeta::local(), None);
-        let leaving = tokio::spawn(async move {
-            ends.leave(dial.as_ref(), &Stop::Gone).await;
-        });
-        record.orphaned.notified().await;
-        let automatic = {
-            let sessions = Arc::clone(&sessions);
-            tokio::spawn(async move { sessions.close_preserving_recovery(id).await })
-        };
-        while !sessions.list().is_empty() {
-            tokio::task::yield_now().await;
+        for second in [false, true] {
+            let record = Arc::new(Refusing {
+                survivor: Some(4711),
+                cleared: std::sync::atomic::AtomicBool::new(false),
+                end_later: std::sync::atomic::AtomicUsize::new(0),
+                orphaned: tokio::sync::Notify::new(),
+                delay: Duration::ZERO,
+                second_delay: None,
+                second_survivor: None,
+                gate: Some(Arc::new(tokio::sync::Notify::new())),
+                gate_used: std::sync::atomic::AtomicBool::new(false),
+                gate_on_second: second,
+                clear_failures: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let dial: Arc<dyn HolderDial> = record.clone();
+            let (stream, mut ends) = ends(&dial);
+            let sessions = Arc::new(SessionManager::new(crate::session::SessionConfig::default()));
+            let slot = sessions
+                .reserve_as(tauminus_domain::SessionId::new(4711))
+                .unwrap();
+            let id = slot.id();
+            sessions.attach_kept(slot, stream, tauminus_domain::SessionMeta::local(), None);
+            let leaving = tokio::spawn(async move {
+                ends.leave(dial.as_ref(), &Stop::Gone).await;
+            });
+            record.orphaned.notified().await;
+            if second {
+                record.orphaned.notified().await;
+            }
+            let automatic = {
+                let sessions = Arc::clone(&sessions);
+                tokio::spawn(async move { sessions.close_preserving_recovery(id).await })
+            };
+            while !sessions.list().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            let explicit = {
+                let sessions = Arc::clone(&sessions);
+                tokio::spawn(async move { sessions.close_and_wait(id).await })
+            };
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !explicit.is_finished(),
+                "an explicit close waits for the unresolved close"
+            );
+            record.gate.as_ref().unwrap().notify_one();
+            automatic.await.unwrap().unwrap();
+            assert!(matches!(
+                explicit.await.unwrap(),
+                Err(crate::SessionError::RecoveryRecord(_))
+            ));
+            timeout(Duration::from_secs(5), leaving)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!record.cleared.load(Ordering::SeqCst));
+            assert_eq!(sessions.list().len(), 1);
+            assert!(!sessions.list()[0].seen);
+            assert!(matches!(
+                sessions.close(id),
+                Err(crate::SessionError::RecoveryRecord(_))
+            ));
+            assert!(matches!(
+                sessions.close_and_wait(id).await,
+                Err(crate::SessionError::RecoveryRecord(_))
+            ));
+            assert!(!record.cleared.load(Ordering::SeqCst));
+            let restarted = Arc::new(SessionManager::new(crate::session::SessionConfig::default()));
+            let shells = crate::LocalShells::new(Arc::new(NoNewShell), Arc::clone(&restarted));
+            let kept: Arc<dyn crate::ports::KeptShells> = record.clone();
+            assert!(shells.restore(&kept, None));
+            assert_eq!(restarted.list().len(), 1);
+            let attached = sessions.attach_view(id, WarningView).await.unwrap();
+            assert!(attached.recovery);
+            record.clear_failures.store(1, Ordering::SeqCst);
+            assert!(matches!(
+                sessions.confirm_display(id, attached.view).await,
+                Err(crate::SessionError::RecoveryRecord(_))
+            ));
+            assert!(!record.cleared.load(Ordering::SeqCst));
+            sessions.confirm_display(id, attached.view).await.unwrap();
+            sessions.close_and_wait(id).await.unwrap();
+            assert!(record.cleared.load(Ordering::SeqCst));
+            assert_eq!(sessions.list().len(), 0);
+            let after_dismissal =
+                Arc::new(SessionManager::new(crate::session::SessionConfig::default()));
+            let shells =
+                crate::LocalShells::new(Arc::new(NoNewShell), Arc::clone(&after_dismissal));
+            assert!(shells.restore(&kept, None));
+            assert!(after_dismissal.list().is_empty());
         }
-        let explicit = {
-            let sessions = Arc::clone(&sessions);
-            tokio::spawn(async move { sessions.close_and_wait(id).await })
-        };
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
-        assert!(
-            !explicit.is_finished(),
-            "an explicit close waits for the unresolved close"
-        );
-        record.gate.as_ref().unwrap().notify_one();
-        automatic.await.unwrap().unwrap();
-        explicit.await.unwrap().unwrap();
-        timeout(Duration::from_secs(5), leaving)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(record.cleared.load(Ordering::SeqCst));
-        assert_eq!(sessions.list().len(), 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2558,6 +2610,7 @@ pub(crate) mod testing {
             second_survivor: None,
             gate: None,
             gate_used: std::sync::atomic::AtomicBool::new(false),
+            gate_on_second: false,
             clear_failures: std::sync::atomic::AtomicUsize::new(0),
         });
         let dial: Arc<dyn HolderDial> = record.clone();
@@ -2587,7 +2640,12 @@ pub(crate) mod testing {
         assert_eq!(sessions.list().len(), 1);
         assert!(sessions.list()[0].end.is_some());
         assert!(!record.cleared.load(Ordering::SeqCst));
-        record.clear_failures.store(1, Ordering::SeqCst);
+        let attached = sessions.attach_view(id, WarningView).await.unwrap();
+        record.clear_failures.store(2, Ordering::SeqCst);
+        assert!(matches!(
+            sessions.confirm_display(id, attached.view).await,
+            Err(crate::SessionError::RecoveryRecord(_))
+        ));
         assert!(matches!(
             sessions.close_and_wait(id).await,
             Err(crate::SessionError::RecoveryRecord(_))
@@ -2610,6 +2668,7 @@ pub(crate) mod testing {
             second_survivor: None,
             gate: None,
             gate_used: std::sync::atomic::AtomicBool::new(false),
+            gate_on_second: false,
             clear_failures: std::sync::atomic::AtomicUsize::new(0),
         });
         let dial: Arc<dyn HolderDial> = record.clone();
@@ -2637,7 +2696,12 @@ pub(crate) mod testing {
         .await
         .unwrap();
         assert!(!record.cleared.load(Ordering::SeqCst));
-        record.clear_failures.store(1, Ordering::SeqCst);
+        let attached = sessions.attach_view(id, WarningView).await.unwrap();
+        record.clear_failures.store(2, Ordering::SeqCst);
+        assert!(matches!(
+            sessions.confirm_display(id, attached.view).await,
+            Err(crate::SessionError::RecoveryRecord(_))
+        ));
         assert!(matches!(
             sessions.close_and_wait(id).await,
             Err(crate::SessionError::RecoveryRecord(_))
@@ -2706,7 +2770,7 @@ pub(crate) mod testing {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn closing_during_loss_retires_the_record_transferred_by_the_pump() {
+    async fn closing_during_loss_keeps_the_record_until_display_confirmation() {
         let record = Arc::new(Orphaned {
             cleared: std::sync::atomic::AtomicBool::new(false),
         });
@@ -2730,14 +2794,20 @@ pub(crate) mod testing {
         .unwrap();
         ends.events.give(TerminalEvent::Lost);
         ends.events.flush().await;
-        timeout(Duration::from_secs(5), closing)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        assert!(matches!(
+            timeout(Duration::from_secs(5), closing)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(crate::SessionError::RecoveryRecord(_))
+        ));
+        assert!(!record.cleared.load(Ordering::SeqCst));
+        let attached = sessions.attach_view(id, QuietView).await.unwrap();
+        sessions.confirm_display(id, attached.view).await.unwrap();
+        sessions.close_and_wait(id).await.unwrap();
         assert!(
             record.cleared.load(Ordering::SeqCst),
-            "explicit close must also confirm a record transferred during the close"
+            "display confirmation permits removal of the transferred record"
         );
         assert_eq!(sessions.list().len(), 0);
     }
