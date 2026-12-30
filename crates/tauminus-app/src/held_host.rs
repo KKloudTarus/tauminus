@@ -39,6 +39,25 @@ const WHOLE: &str = "tauminus-list-is-whole";
 /// off.
 const FAILED: &str = "tauminus-it-failed";
 
+/// Repeated uncertainty offers a warning, never authority to remove a row.
+#[derive(Default)]
+struct UnconfirmedAbsence {
+    first: Option<tokio::time::Instant>,
+    observations: u32,
+}
+
+impl UnconfirmedAbsence {
+    fn observe(&mut self, qualifies: bool) -> bool {
+        if !qualifies {
+            *self = Self::default();
+            return false;
+        }
+        self.observations = self.observations.saturating_add(1);
+        let first = self.first.get_or_insert_with(tokio::time::Instant::now);
+        self.observations >= 3 && first.elapsed() >= Duration::from_secs(60)
+    }
+}
+
 pub use shells::{
     HostAgent, HostLinks, HostSession, HostSessionStore, HostShells, NewNonce, NoHelper, NotKept,
     SessionSecret,
@@ -280,6 +299,7 @@ impl HostHolders {
             joined: AtomicBool::new(false),
             explained: AtomicBool::new(false),
             absence_confirmed: AtomicBool::new(true),
+            unconfirmed: Mutex::default(),
         })
     }
 }
@@ -313,6 +333,7 @@ pub struct HostDial {
     explained: AtomicBool,
     /// The saved folder still authorizes an absence-only discovery result.
     absence_confirmed: AtomicBool,
+    unconfirmed: Mutex<UnconfirmedAbsence>,
 }
 
 #[derive(Clone, Copy)]
@@ -330,6 +351,12 @@ impl std::fmt::Debug for HostDial {
 }
 
 impl HostDial {
+    fn reset_unconfirmed(&self) {
+        self.unconfirmed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .observe(false);
+    }
     fn id(&self) -> HeldId {
         self.id
     }
@@ -381,9 +408,14 @@ impl HostDial {
         let Some(socket) = self.known() else {
             return Ok(None);
         };
-        let Some(stream) = self.direct(&socket).await? else {
+        let Some(stream) = self
+            .direct(&socket)
+            .await
+            .inspect_err(|_| self.reset_unconfirmed())?
+        else {
             return Ok(None);
         };
+        self.reset_unconfirmed();
         if let Some((folder, _)) = socket.rsplit_once('/')
             && self.folder().is_none_or(|known| known == folder)
         {
@@ -408,7 +440,10 @@ impl HostDial {
     /// connect to sockets: only the helper can tell then.
     async fn connect_listed(&self) -> Result<Box<dyn Duplex>, DialError> {
         let known = self.known();
-        let list = self.holders.listed().await.map_err(down)?;
+        let list = self.holders.listed().await.map_err(|why| {
+            self.reset_unconfirmed();
+            down(why)
+        })?;
         // Without a socket nobody can tell whether it was this folder.
         let whole = !list.more && known.is_some();
         let covers = list.covers_with(known.as_deref(), self.folder().as_deref())
@@ -419,6 +454,21 @@ impl HostDial {
             .filter(|(_, missing)| !missing)
             .map(|(folder, _)| folder.clone());
         let here = list.find(self.id);
+        let uncertain = here.is_none()
+            && covers
+            && !list.more
+            && !self.absence_confirmed.load(Ordering::Acquire);
+        let warn = self
+            .unconfirmed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .observe(uncertain);
+        if warn {
+            // Gone ends only the connection attempt. The survivor check still
+            // refuses absence, preserving the unread recovery warning.
+            self.explained.store(false, Ordering::Relaxed);
+            return Err(DialError::Gone);
+        }
         if here.is_none() && (!covers || !self.absence_confirmed.load(Ordering::Acquire)) {
             return Err(down("the host does not have this session's folder".into()));
         }

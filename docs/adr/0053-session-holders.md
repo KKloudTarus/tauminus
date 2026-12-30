@@ -465,8 +465,11 @@ Windows 10 was not measured.
   confirmed, and confirms it again when no list showed the session in a folder. So
   a found folder that could not be saved never lets the earlier one end the retry.
   The next try writes a confirmation again that could not be saved. If the app exits
-  before that, or during a try, the row can stay unconfirmed. When the session is
-  gone by then, the app goes on asking the host, every 60 seconds at most.
+  before that, or during a try, the row can stay unconfirmed. Three consecutive
+  complete lists of its saved folder that omit the session, spanning at least a
+  minute, stop the ending retry but keep its row. With the existing backoff and
+  immediate answers this takes 62 seconds. The next app start shows the retained
+  warning; this does not reopen the closed tab in the current run.
 - Looking for a session that is still in use follows the same rule. The app takes
   the confirmation back before it asks the host for a list, and gives it back when
   the list does not name another folder, also when the tab closes meanwhile. A
@@ -474,6 +477,20 @@ Windows 10 was not measured.
   that fails, the app tries again while the session stays connected, at first after
   2 seconds and then every 60 seconds at most. All lookups of one session, with
   those that end it, take turns.
+- An unconfirmed session being reconnected uses the same three-observation,
+  one-minute rule before showing an uncertain-loss warning. Until then it stays
+  out of reach and can reconnect if discovered again. Immediate answers reach
+  the warning after 61.15 seconds with the reconnect waits. Any failed, partial,
+  missing-folder or different-folder answer resets either series; a successful
+  connection or rediscovery also resets the reconnect series.
+  These observations never prove that a program ended and never authorize a
+  stop or forget. The warning says that the program may still run. Only after
+  the current view acknowledges it can confirmed cleanup remove the local row.
+  That can discard the app's reference to a program still running in another
+  folder that could never be saved; the user has been told, and the host's
+  `hold-list` in that folder can still find it. A failed cleanup retains the row.
+  No new stored field is needed; older apps can read the unchanged row, but may
+  continue retrying instead of offering this warning.
 - The helper names the socket of a session it just started, and a socket that
   answers belongs to the session. Both confirm the folder of the socket, unless a
   list named another one. The app tries the socket before it takes anything back,

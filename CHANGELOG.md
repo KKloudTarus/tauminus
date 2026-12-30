@@ -118,6 +118,11 @@ and this project adheres to
 
 ### Fixed
 
+- A host session whose folder confirmation was lost during a restart stops
+  retrying after repeated complete but inconclusive lists spanning a minute.
+  Its warning stays for review at the next start, before it can be dismissed
+  ([#1294](https://github.com/KKloudTarus/tauminus/issues/1294)).
+
 - A running session on a saved host keeps its recovery record when saving a
   newly found folder fails, for example on a full disk. The app saves it again
   while the session stays connected
