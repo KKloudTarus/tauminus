@@ -229,7 +229,7 @@ impl BoundHostExec for LocalBoundExec {
     fn idle_checkout<'a>(&'a self, admin: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
         let admin = PathBuf::from(admin);
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || idle_checkout(&admin))
+            tokio::task::spawn_blocking(move || idle_checkout(&admin, None))
                 .await
                 .map_err(|error| ExecError::ScopeChanged(error.to_string()))?
                 .map_err(not_removed)
@@ -239,14 +239,18 @@ impl BoundHostExec for LocalBoundExec {
     fn remove_emptied_checkout<'a>(
         &'a self,
         folder: &'a str,
+        (admin, aside): (&'a str, &'a str),
         pins: &'a [PathPin],
     ) -> BoxFuture<'a, Result<bool, ExecError>> {
         let folder = PathBuf::from(folder);
+        let (admin, aside) = (PathBuf::from(admin), PathBuf::from(aside));
         let pins = pins.to_vec();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || remove_emptied_checkout(&folder, &pins))
-                .await
-                .map_err(|error| ExecError::ScopeChanged(error.to_string()))?
+            tokio::task::spawn_blocking(move || {
+                remove_emptied_checkout(&folder, (&admin, &aside), &pins)
+            })
+            .await
+            .map_err(|error| ExecError::ScopeChanged(error.to_string()))?
         })
     }
 
@@ -341,7 +345,8 @@ impl Drop for CheckoutIndexLock {
     }
 }
 
-fn idle_checkout(admin: &Path) -> std::io::Result<bool> {
+/// `held`: the lock file in `admin` that is ours.
+fn idle_checkout(admin: &Path, held: Option<&str>) -> std::io::Result<bool> {
     let mut folders = vec![admin.to_owned()];
     while let Some(folder) = folders.pop() {
         for entry in std::fs::read_dir(&folder)? {
@@ -351,6 +356,9 @@ fn idle_checkout(admin: &Path) -> std::io::Result<bool> {
             let Some(name) = name.to_str() else {
                 return Ok(false);
             };
+            if folder == admin && Some(name) == held && kind.is_file() {
+                continue;
+            }
             if entry.path().extension().is_some_and(|end| end == "lock") || kind.is_symlink() {
                 return Ok(false);
             }
@@ -397,7 +405,7 @@ fn only_idle_worktree_metadata_allows_cleanup() {
     ] {
         std::fs::write(admin.join(file), "").unwrap();
     }
-    assert!(idle_checkout(admin).unwrap());
+    assert!(idle_checkout(admin, None).unwrap());
     for file in [
         "logs/other",
         "refs/worktree/deep/note",
@@ -411,23 +419,28 @@ fn only_idle_worktree_metadata_allows_cleanup() {
     ] {
         let path = admin.join(file);
         std::fs::write(&path, "keep").unwrap();
-        assert!(!idle_checkout(admin).unwrap(), "{file}");
+        assert!(!idle_checkout(admin, None).unwrap(), "{file}");
         assert_eq!(std::fs::read(&path).unwrap(), b"keep");
         std::fs::remove_file(path).unwrap();
     }
     std::fs::create_dir(admin.join("rebase-merge")).unwrap();
-    assert!(!idle_checkout(admin).unwrap());
+    assert!(!idle_checkout(admin, None).unwrap());
 }
 
 // Only the link is deleted. Folders go by plain `rmdir`, which keeps one that holds a file.
-fn remove_emptied_checkout(folder: &Path, pins: &[PathPin]) -> Result<bool, ExecError> {
-    use std::io::Write as _;
-
+fn remove_emptied_checkout(
+    folder: &Path,
+    (admin, aside): (&Path, &Path),
+    pins: &[PathPin],
+) -> Result<bool, ExecError> {
     let link = folder.join(".git");
     let changed = || ExecError::ScopeChanged("The checkout link changed.".into());
-    if !pins
-        .iter()
-        .any(|pin| matches!(pin, PathPin::Dir { path, .. } if Path::new(path) == folder))
+    let pinned = |folder: &Path| {
+        pins.iter()
+            .any(|pin| matches!(pin, PathPin::Dir { path, .. } if Path::new(path) == folder))
+    };
+    if !pinned(folder)
+        || !pinned(admin)
         || !pins
             .iter()
             .any(|pin| matches!(pin, PathPin::FileSnapshot { path, .. } if Path::new(path) == link))
@@ -444,18 +457,106 @@ fn remove_emptied_checkout(folder: &Path, pins: &[PathPin]) -> Result<bool, Exec
     }
     let saved = inspect_file(link.to_str().ok_or_else(changed)?)?.ok_or_else(changed)?;
     verify_pins(pins)?;
-    std::fs::remove_file(&link).map_err(not_removed)?;
-    let Err(error) = std::fs::remove_dir(folder) else {
+    // Git deletes a checkout's record with whatever a late command put there. Under
+    // another name it gets nothing more, so what it holds now is all there is.
+    std::fs::rename(admin, aside).map_err(not_removed)?;
+    let mut moved = pins.to_vec();
+    moved.retain_mut(|pin| match pin {
+        PathPin::FileSnapshot { path, .. } => match Path::new(path).strip_prefix(admin) {
+            Ok(file) => {
+                *path = aside.join(file).to_string_lossy().into_owned();
+                true
+            }
+            Err(_) => false,
+        },
+        _ => false,
+    });
+    let removed = match verify_pins(&moved) {
+        Ok(()) => {
+            remove_unrecorded(folder, &link, &saved.bytes, (admin, aside)).map_err(not_removed)
+        }
+        Err(error) => Err(error),
+    };
+    if matches!(removed, Ok(true)) {
+        let _ = std::fs::remove_file(aside.join(INDEX_LOCK));
+    } else {
+        put_back(aside, admin).map_err(|error| {
+            ExecError::Unresolved(format!(
+                "{} could not get its name back from {}. {error}",
+                admin.display(),
+                aside.display()
+            ))
+        })?;
+    }
+    removed
+}
+
+const INDEX_LOCK: &str = "index.lock";
+
+fn remove_unrecorded(
+    folder: &Path,
+    link: &Path,
+    saved: &[u8],
+    (admin, aside): (&Path, &Path),
+) -> std::io::Result<bool> {
+    use std::io::Write as _;
+
+    if !idle_checkout(aside, Some(INDEX_LOCK))? {
+        return Ok(false);
+    }
+    std::fs::remove_file(link)?;
+    // A command that ran before the rename makes the folder anew.
+    let error = if admin.symlink_metadata().is_ok() {
+        std::io::ErrorKind::DirectoryNotEmpty.into()
+    } else if let Err(error) = std::fs::remove_dir(folder) {
+        error
+    } else {
         return Ok(true);
     };
-    std::fs::File::create_new(link)
-        .and_then(|mut file| file.write_all(&saved.bytes))
-        .map_err(not_removed)?;
+    std::fs::File::create_new(link).and_then(|mut file| file.write_all(saved))?;
     if error.kind() == std::io::ErrorKind::DirectoryNotEmpty {
         Ok(false)
     } else {
-        Err(not_removed(error))
+        Err(error)
     }
+}
+
+/// Gives `aside` its name `admin` back, with what a late command put there meanwhile.
+fn put_back(aside: &Path, admin: &Path) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        let Err(error) = std::fs::rename(aside, admin) else {
+            return Ok(());
+        };
+        tries += 1;
+        if tries == 5 || !admin.is_dir() {
+            return Err(error);
+        }
+        for entry in std::fs::read_dir(admin)? {
+            let entry = entry?;
+            let place = aside.join(entry.file_name());
+            if place.symlink_metadata().is_ok() {
+                return Err(error);
+            }
+            std::fs::rename(entry.path(), place)?;
+        }
+        std::fs::remove_dir(admin)?;
+    }
+}
+
+#[test]
+fn a_record_gets_its_name_back_with_what_came_meanwhile() {
+    let temp = tempfile::tempdir().unwrap();
+    let (admin, aside) = (temp.path().join("task"), temp.path().join("aside"));
+    std::fs::create_dir(&aside).unwrap();
+    std::fs::write(aside.join("HEAD"), "head").unwrap();
+    std::fs::create_dir_all(admin.join("NOTES_MERGE_WORKTREE")).unwrap();
+    std::fs::write(admin.join("NOTES_MERGE_WORKTREE/note"), "edit").unwrap();
+    put_back(&aside, &admin).unwrap();
+    assert_eq!(std::fs::read(admin.join("HEAD")).unwrap(), b"head");
+    let note = admin.join("NOTES_MERGE_WORKTREE/note");
+    assert_eq!(std::fs::read(note).unwrap(), b"edit");
+    assert!(!aside.exists());
 }
 
 fn remove_empty_folders(folder: &Path) -> std::io::Result<()> {

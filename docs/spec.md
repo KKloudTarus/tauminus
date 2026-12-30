@@ -1616,7 +1616,8 @@ The app can update itself. It only checks agent CLIs on a host.
   removes an unchanged checkout and its branch. Changes, ignored files or
   unfinished operations stop cleanup. After a move the checkout stays at its
   hidden path if cleanup stops. Task worktrees lists hidden checkouts and
-  private branches with their commits. An uncertain location is marked as such.
+  private branches with their commits. A branch that could not be deleted keeps
+  its private name. An uncertain location is marked as such.
 - Worktrees isolate files, not shared resources: two worktrees can still
   compete for a port, a database or a service, and the app says so when it
   sees a conflict.

@@ -2619,9 +2619,10 @@ impl BoundHostExec for FaultyCheckout {
     fn remove_emptied_checkout<'a>(
         &'a self,
         folder: &'a str,
+        folders: (&'a str, &'a str),
         pins: &'a [PathPin],
     ) -> BoxFuture<'a, Result<bool, ExecError>> {
-        self.inner.remove_emptied_checkout(folder, pins)
+        self.inner.remove_emptied_checkout(folder, folders, pins)
     }
 
     fn remove_lock_file<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), ExecError>> {
@@ -3532,7 +3533,7 @@ fn failed_private_config_cleanup_names_the_section_after_deletion() {
 }
 
 #[test]
-fn an_unconfirmed_private_rename_reports_both_names_and_the_commit() {
+fn a_private_branch_lost_from_sight_reports_its_name_and_the_commit() {
     let f = AgentFixture::new("agent-worktree-unknown");
     run_test_git(&f.root, &["config", "core.logAllRefUpdates", "false"]);
     let made = f.create("lost");
@@ -3551,12 +3552,7 @@ fn an_unconfirmed_private_rename_reports_both_names_and_the_commit() {
         panic!("{end:?}");
     };
     let message = error.to_string();
-    for part in [
-        "uncertain",
-        "task/lost",
-        "tauminus-removing/lost-",
-        &made.base,
-    ] {
+    for part in ["uncertain", "tauminus-removing/lost-", &made.base] {
         assert!(message.contains(part), "{message}");
     }
     assert_eq!(git_text(&f.root, &["rev-parse", "elsewhere"]), made.base);
@@ -3588,14 +3584,15 @@ fn agent_worktree_branch_git_does_not_delete_is_reported() {
         None
     });
     let end = f.finish(&late);
-    let AgentWorktreeEnd::BranchLeft { branch, .. } = end else {
+    let AgentWorktreeEnd::Kept { path, branch, .. } = end else {
         panic!("{end:?}")
     };
+    assert!(Path::new(path.as_str()).join("tracked.txt").is_file());
     assert_eq!(
         git_text(&f.root, &["log", "-1", "--format=%s", &branch]),
         "late"
     );
-    assert_eq!(f.task_branches(), "task/late\ntask/locked\ntask/lost");
+    assert_eq!(f.task_branches(), "task/locked\ntask/lost");
 }
 
 #[test]

@@ -4290,11 +4290,13 @@ pub trait BoundHostExec: Send + Sync + 'static {
         Box::pin(async { Ok(false) })
     }
 
-    /// Removes `folder` with its `.git` link and empty folders. `false` when it holds any
-    /// other file: that file and the link stay.
+    /// Removes `folder` with its `.git` link and empty folders, and leaves its Git directory
+    /// `admin` under the name `aside`, where no other command writes. `false` when the folder
+    /// holds any other file or `admin` an operation: they, the link and `admin` stay.
     fn remove_emptied_checkout<'a>(
         &'a self,
         _folder: &'a str,
+        _admin_aside: (&'a str, &'a str),
         _pins: &'a [PathPin],
     ) -> BoxFuture<'a, Result<bool, ExecError>> {
         Box::pin(async {

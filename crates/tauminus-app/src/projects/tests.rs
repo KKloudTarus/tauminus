@@ -1841,6 +1841,7 @@ impl crate::ports::BoundHostExec for WorktreeGit {
     fn remove_emptied_checkout<'a>(
         &'a self,
         _: &'a str,
+        _: (&'a str, &'a str),
         _: &'a [crate::ports::PathPin],
     ) -> BoxFuture<'a, Result<bool, ExecError>> {
         Box::pin(async { Ok(true) })

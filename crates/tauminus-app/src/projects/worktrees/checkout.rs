@@ -97,12 +97,7 @@ pub(super) async fn register(
         return Err(TaskWorktreeError::BranchExists);
     }
     if start != "HEAD" {
-        let pattern = format!(r"^branch\.{}\.", tree.branch);
-        let args = ["config", "--name-only", "--get-regexp", &pattern];
-        let settings = optional_read(bound, root, &args, origin)
-            .await
-            .ok_or(TaskWorktreeError::Check)?;
-        if !settings.is_empty() {
+        if has_settings(bound, root, tree, origin).await? {
             return Err(TaskWorktreeError::StaleBranchConfig {
                 branch: tree.branch.clone(),
             });
@@ -122,6 +117,10 @@ pub(super) async fn register(
     if output.code == Some(0) {
         if start != "HEAD" {
             made_at(bound, tree, start, origin).await?;
+            if !matches!(has_settings(bound, root, tree, origin).await, Ok(false)) {
+                let why = format!("Check the Git section branch.{}.", tree.branch);
+                return Err(interrupted(tree, ExecError::Unresolved(why)));
+            }
         }
         return Ok(super::task_agent_identity(bound, &tree.path).await);
     }
@@ -132,6 +131,20 @@ pub(super) async fn register(
         Err(source) => source,
     };
     Err(interrupted(tree, source))
+}
+
+async fn has_settings(
+    bound: &dyn BoundHostExec,
+    root: &HostPath,
+    tree: &TaskWorktree,
+    origin: &[PathPin],
+) -> Result<bool, TaskWorktreeError> {
+    let pattern = format!(r"^branch\.{}\.", tree.branch);
+    let args = ["config", "--name-only", "--get-regexp", &pattern];
+    optional_read(bound, root, &args, origin)
+        .await
+        .map(|settings| !settings.is_empty())
+        .ok_or(TaskWorktreeError::Check)
 }
 
 pub(super) async fn optional_read(

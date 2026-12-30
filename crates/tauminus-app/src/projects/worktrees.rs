@@ -661,17 +661,18 @@ impl Projects {
             match directory_identity(bound, &path).await {
                 Ok(dir) if identity.starts_with(&directory_prefix(dir)) => {
                     let link = git_path(&path, ".git")?;
-                    if !bound
+                    let unlinked = bound
                         .path_absent(link.as_str())
                         .await
-                        .map_err(exec_failure)?
+                        .map_err(exec_failure)?;
+                    // A move can rewrite .git. At the original path it distinguishes reused inodes.
+                    if !unlinked
+                        && path == tree.path
+                        && checked_identity(bound, &path).await? != identity
                     {
-                        // A move can rewrite .git. At the original path it distinguishes reused inodes.
-                        if path == tree.path && checked_identity(bound, &path).await? != identity {
-                            continue;
-                        }
-                        return Ok((Some(path), Some(head.unwrap_or("detached HEAD").to_owned())));
+                        continue;
                     }
+                    return Ok((Some(path), Some(head.unwrap_or("detached HEAD").to_owned())));
                 }
                 Ok(_) => {}
                 Err(_) => uncertain |= !matches!(bound.path_absent(path.as_str()).await, Ok(true)),
@@ -754,7 +755,7 @@ impl Projects {
         let link = git_path(waiting, ".git")?;
         pins.retain(|pin| {
             !matches!(pin, PathPin::Dir { path, .. } | PathPin::FileSnapshot { path, .. }
-                if path == waiting.as_str() || path == link.as_str())
+                if path == waiting.as_str() || path == link.as_str() || path.starts_with(admin.as_str()))
         });
         pins.push(PathPin::Absent {
             path: link.to_string(),
@@ -1732,7 +1733,7 @@ async fn delete_task_branch(
 ) -> Result<(), TaskWorktreeError> {
     let (_, private) = names;
     match delete_reserved(bound, common, names, commit, pins).await {
-        Err(why) => Err(restore_name(bound, common, names, commit, pins, why).await),
+        Err(why) => Err(left_branch(bound, common, private, commit, pins, why).await),
         Ok(false) => Ok(()),
         Ok(true) => {
             let section = format!("branch.{private}");
@@ -1814,25 +1815,20 @@ async fn delete_reserved(
     }
 }
 
-async fn restore_name(
+/// The private name stays: the list of interrupted removals finds it.
+async fn left_branch(
     bound: &dyn BoundHostExec,
     common: &HostPath,
-    (branch, private): (&str, &str),
+    private: &str,
     commit: &str,
     pins: &[PathPin],
     why: String,
 ) -> TaskWorktreeError {
-    let args = ["branch", "-m", private, branch];
-    if checkout_write(bound, common, &args, pins).await.is_ok()
-        && branch_present(bound, common, branch, pins).await
-    {
-        return branch_left(branch, commit, why);
-    }
     if let Ok(Some(name)) = surviving_branch(bound, common, private, pins).await {
         return branch_left(&name, commit, why);
     }
     TaskWorktreeError::BranchUnknown {
-        names: format!("{branch} and {private}"),
+        names: private.to_owned(),
         commit: commit.to_owned(),
         reason: why,
     }
@@ -1949,7 +1945,11 @@ async fn empty_checkout(
     let base = base.to_owned();
     let mut pins = pins.to_vec();
     let lock = git_path(admin, "index.lock")?;
-    let scratch = git_path(admin, &format!("empty-{:016x}.lock", nonce()))?;
+    let id = admin.file_name().ok_or(TaskWorktreeError::Selection)?;
+    let records = admin.parent().ok_or(TaskWorktreeError::Selection)?;
+    let aside = git_path(&records, &format!("{id}-removing-{:016x}", nonce()))?;
+    let admin = admin.clone();
+    let scratch = git_path(&admin, &format!("empty-{:016x}.lock", nonce()))?;
     let (owner, _alive) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
         let bound = host.as_ref();
@@ -1973,9 +1973,17 @@ async fn empty_checkout(
             if owner.is_closed() {
                 return Err(TaskWorktreeError::Execution(ExecError::Cancelled));
             }
-            match bound.remove_emptied_checkout(place.as_str(), &pins).await {
+            let folders = (admin.as_str(), aside.as_str());
+            match bound
+                .remove_emptied_checkout(place.as_str(), folders, &pins)
+                .await
+            {
                 Ok(true) => Ok(guard),
-                Ok(false) => Err(TaskWorktreeError::Dirty),
+                Ok(false) => {
+                    drop(guard);
+                    idle_checkout(bound, &admin).await?;
+                    Err(TaskWorktreeError::Dirty)
+                }
                 Err(error) => Err(TaskWorktreeError::Execution(error)),
             }
         }
@@ -2404,12 +2412,8 @@ fn interrupted_checkout(
         .file_name()?
         .strip_prefix('.')?
         .rsplit_once("-removing-")?;
-    if !removal_nonce(suffix)
-        || !stem.contains("-task-")
-        || head
-            .and_then(|branch| branch.strip_prefix("task/"))
-            .is_some_and(|name| !task_name(name) || !stem.ends_with(&format!("-task-{name}")))
-    {
+    // Its branch can have another name by now.
+    if !removal_nonce(suffix) || !stem.contains("-task-") {
         return None;
     }
     let branch = head.unwrap_or("detached HEAD").to_owned();
