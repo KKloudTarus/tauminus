@@ -355,6 +355,11 @@ function WorkbenchView({ shell, inspector, editor, stateNotice }: RootProps) {
     if (!editor) return undefined;
     return shell.tabs.onProjectChoice((projectId) => editor.leaveKeyboard(projectId));
   }, [shell, editor]);
+  // A remaining file tab covers no terminal while the editor has no file.
+  useLayoutEffect(() => {
+    if (!editor) return undefined;
+    return shell.tabs.watchOpenFile((id) => editor.getSnapshot().docs.has(id));
+  }, [shell, editor]);
   const projectId = project?.id;
   // Leaving the project, or its file for a terminal, ends an open that still waits.
   useLayoutEffect(() => {
