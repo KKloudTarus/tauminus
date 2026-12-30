@@ -4,6 +4,7 @@
 //! One agent pane's screen and what it shows, with no I/O: the worker in
 //! [`crate::tap`] feeds it and asks when to evaluate.
 
+use std::hash::{BuildHasher as _, BuildHasherDefault, DefaultHasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -91,6 +92,10 @@ pub struct PaneScreen {
     idle: Option<(Arc<RuleSet>, Box<str>, Instant)>,
     /// A CLI typed by hand: no rule matching for long means Idle.
     typed_by_hand: bool,
+    /// The question last asked, until the rules report something else.
+    asked: Option<u64>,
+    /// A question not yet taken as `asked`, and since when it shows.
+    asking: Option<(u64, Instant)>,
     /// Since when no rule has matched, on a CLI typed by hand.
     silent: Option<Instant>,
     /// Output was lost and the screen has not been read in sync since.
@@ -113,6 +118,8 @@ impl PaneScreen {
             withdrawn: None,
             idle: None,
             typed_by_hand: false,
+            asked: None,
+            asking: None,
             silent: None,
         }
     }
@@ -219,13 +226,14 @@ impl PaneScreen {
                     // A prompt, or the rules taking back what they said.
                     let prompt = matches!(
                         screen,
-                        PaneSignal::Evidence {
-                            evidence: Evidence::Screen(
-                                _,
-                                ScreenReport::NeedsInput(_) | ScreenReport::Withdrawn
-                            ),
-                            ..
-                        }
+                        PaneSignal::AnotherQuestion { .. }
+                            | PaneSignal::Evidence {
+                                evidence: Evidence::Screen(
+                                    _,
+                                    ScreenReport::NeedsInput(_) | ScreenReport::Withdrawn
+                                ),
+                                ..
+                            }
                     );
                     // Only the first: a later one would pass an older read of
                     // the screen, which then drops it.
@@ -326,6 +334,8 @@ impl PaneScreen {
     /// O(rows * cols).
     pub fn resize(&mut self, size: TerminalSize) {
         self.screen.resize(size);
+        // The CLI can cut the same question differently at another size.
+        self.asked = None;
         self.dirty = true;
     }
 
@@ -370,7 +380,8 @@ impl PaneScreen {
             .silent
             .filter(|_| !told)
             .map(|since| since + SILENCE_AFTER);
-        [changed, idle, silent].into_iter().flatten().min()
+        let asking = self.asking.map(|(_, since)| since + IDLE_AFTER);
+        [changed, idle, silent, asking].into_iter().flatten().min()
     }
 
     /// Runs `rules` (the set and whether it is an override) over the screen,
@@ -381,6 +392,9 @@ impl PaneScreen {
     ///   set has matched for [`IDLE_AFTER`];
     /// - for a CLI typed by hand, Idle after [`SILENCE_AFTER`] in which no
     ///   rule matched.
+    ///
+    /// The same rule with another question in its box, still there after
+    /// [`IDLE_AFTER`], returns [`PaneSignal::AnotherQuestion`].
     ///
     /// A screen no rule matches forgets the last outcome, and one a rule only
     /// holds keeps it. A screen that is not whole, or no rules at all, stop
@@ -411,6 +425,7 @@ impl PaneScreen {
     ) -> Option<PaneSignal> {
         self.dirty = false;
         self.last_evaluated = Some(now);
+        let asking = self.asking.take();
         let off = rules.is_some_and(|(set, _)| set.rules().is_empty());
         let Some((set, overridden)) = rules.filter(|_| !off) else {
             self.forget();
@@ -441,8 +456,8 @@ impl PaneScreen {
             .is_some_and(|last| last.is(report, set, rule.name(), *overridden))
         {
             // A timer or typed prompt can change the matched text on every
-            // redraw. Only a different rule or report is a new outcome.
-            return None;
+            // redraw. Only a different rule, report or question is new.
+            return self.another_question(asking, now, at, report);
         }
         if report == ScreenReport::Idle {
             // Another set's rule of the same name starts its own wait.
@@ -454,7 +469,40 @@ impl PaneScreen {
                 return None;
             }
         }
-        Some(self.tell(at, report, set, rule.name(), *overridden, false))
+        let signal = self.tell(at, report, set, rule.name(), *overridden, false);
+        if matches!(report, ScreenReport::NeedsInput(_)) {
+            self.asking = question(&self.content).map(|question| (question, now));
+        } else {
+            self.asked = None;
+        }
+        Some(signal)
+    }
+
+    /// A box drawn in parts shows half a question, so one counts only once it
+    /// has stayed for [`IDLE_AFTER`].
+    fn another_question(
+        &mut self,
+        asking: Option<(u64, Instant)>,
+        now: Instant,
+        at: HostTime,
+        report: ScreenReport,
+    ) -> Option<PaneSignal> {
+        if !matches!(report, ScreenReport::NeedsInput(_)) {
+            return None;
+        }
+        let question = question(&self.content).filter(|&new| self.asked != Some(new))?;
+        let since = asking
+            .filter(|&(held, _)| held == question)
+            .map_or(now, |(_, since)| since);
+        if now < since + IDLE_AFTER {
+            self.asking = Some((question, since));
+            return None;
+        }
+        self.asked.replace(question)?;
+        Some(PaneSignal::AnotherQuestion {
+            evidence: Evidence::Screen(self.stamp(at), report),
+            rule: self.reported.as_ref()?.rule.clone(),
+        })
     }
 
     /// Takes back what the rules said, which may be an earlier reader's: also
@@ -527,6 +575,51 @@ impl PaneScreen {
             rule: Some(rule),
         }
     }
+}
+
+/// A fingerprint of the question in the last box with a marked or numbered
+/// answer: the text above its answers, without spaces, so neither the
+/// selection, nor what is outside the box, nor a wrap changes it. `None`
+/// without such a box.
+pub(crate) fn question(screen: &str) -> Option<u64> {
+    let bordered = |line: &str| line.trim_start().starts_with(['│', '┃']);
+    let inner = |line: &str| {
+        let line = line.trim().trim_matches(['│', '┃']);
+        line.split_whitespace().collect::<String>()
+    };
+    let lines: Vec<&str> = screen.lines().collect();
+    let last = lines
+        .iter()
+        .rposition(|line| bordered(line) && marked_answer(&inner(line)))?;
+    let top = lines[..last]
+        .iter()
+        .rposition(|line| !bordered(line))
+        .map_or(0, |edge| edge + 1);
+    let text: Vec<String> = lines[top..=last].iter().map(|line| inner(line)).collect();
+    let mut end = text.iter().position(|line| marked_answer(line))?;
+    // Without numbers, only the selected answer is marked.
+    while end > 0 && answer(&text[end - 1]) && !text[end - 1].ends_with('?') {
+        end -= 1;
+    }
+    let text = text[..end].concat();
+    (!text.is_empty()).then(|| BuildHasherDefault::<DefaultHasher>::default().hash_one(text))
+}
+
+fn marked_answer(line: &str) -> bool {
+    let rest = line.trim_start_matches(['❯', '›', '>', '●']);
+    let digits = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+    let unnumbered = digits
+        .strip_prefix('.')
+        .filter(|_| digits.len() < rest.len())
+        .unwrap_or(rest);
+    unnumbered.len() < line.len() && answer(unnumbered)
+}
+
+fn answer(line: &str) -> bool {
+    let line = line.to_lowercase();
+    ["yes", "no", "allow", "deny"]
+        .iter()
+        .any(|word| line.starts_with(word))
 }
 
 #[cfg(test)]

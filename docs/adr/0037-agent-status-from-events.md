@@ -640,6 +640,11 @@ Both run on a timer, not on new output.
 - **Idle** needs the same rule of the same loaded set to match for 0.3 s: a
   redraw can show an idle screen for a moment. A new version or override
   starts the wait over. Working and Needs input count at once.
+- **Another question** under the rule that already asked needs its text to stay
+  for 0.3 s, since a box can be drawn in parts. The text is what a bordered
+  dialog shows above its answers, so neither the selection nor a timer outside
+  the box counts. It is a new request. A dialog without a border, or with
+  unmarked answers, is told apart only by its rule. A resize starts over.
 - **Silence**, for a CLI typed by hand only: 3 s in which no rule matches, on a
   screen that is whole, while the CLI does not report itself with OSC 7501,
   mean Idle. Outside a turn that is plain Idle; inside one, the turn ends

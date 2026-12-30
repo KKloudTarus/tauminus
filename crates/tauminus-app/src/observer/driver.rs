@@ -494,6 +494,13 @@ impl Driver {
         else {
             return;
         };
+        let (signal, another) = match signal {
+            PaneSignal::AnotherQuestion { evidence, rule } => {
+                let rule = Some(rule);
+                (PaneSignal::Evidence { evidence, rule }, true)
+            }
+            other => (other, false),
+        };
         match signal {
             PaneSignal::Evidence {
                 evidence: AgentEvidence::Screen(stamp, report),
@@ -514,6 +521,9 @@ impl Driver {
                 // A pane the hub let go of since takes nothing.
                 let restored = self.tracker.take_screen_restore(session);
                 self.hub.batch(|batch| {
+                    if another {
+                        let _ = batch.asks_again(session, generation, process);
+                    }
                     let applied =
                         batch.screen_report(session, generation, process, report, stamp, rule);
                     if restored && applied.is_ok() {

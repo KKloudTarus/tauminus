@@ -663,9 +663,9 @@ fn reports_of(agent: &str) -> PaneStatus {
 /// Applies the evidence in `signals`, in order.
 fn applied(state: AgentState, signals: &[PaneSignal]) -> AgentState {
     signals.iter().fold(state, |state, signal| match signal {
-        PaneSignal::Evidence { evidence, .. } | PaneSignal::Question { evidence, .. } => {
-            state.apply(*evidence)
-        }
+        PaneSignal::Evidence { evidence, .. }
+        | PaneSignal::Question { evidence, .. }
+        | PaneSignal::AnotherQuestion { evidence, .. } => state.apply(*evidence),
         PaneSignal::StillWorking(evidence) => state.apply(*evidence),
         PaneSignal::Gap
         | PaneSignal::ReportsLost
@@ -1103,9 +1103,15 @@ const GEMINI_ASKS: &str = "│ Allow execution of: ping?\r\n│ 1. Yes, allow on
 
 #[tokio::test(start_paused = true)]
 async fn only_the_question_still_on_the_kept_gemini_screen_is_restored() {
+    const KEPT: &str = "│ Allow execution of: ping?\r\n│ ● 1. Yes, allow once\r\n│   2. No (esc)\x1b[24;1HElapsed: 01";
     const PING: &str = "\x1b[2J\x1b[H│ Allow execution of: ping?\r\n│ 1. Yes, allow once";
     const DATE: &str = "\x1b[2J\x1b[H│ Allow execution of: date?\r\n│ 1. Yes, allow once";
     let outputs = [
+        ("\x1b[24;1HElapsed: 02", true),
+        (
+            "\x1b[H\n\x1b[2K│   1. Yes, allow once\r\n│ ● 2. No (esc)",
+            true,
+        ),
         ("", true),
         ("\x1b[?25h", true),
         ("\x1b]2;Gemini\x07", true),
@@ -1125,16 +1131,14 @@ async fn only_the_question_still_on_the_kept_gemini_screen_is_restored() {
             ForegroundRead::Candidate(candidate("gemini-cli")),
         );
         typed.paints(Repaint::Start { fresh: true }).await;
-        typed.draws(&format!("\x1b[?1049h{GEMINI_ASKS}")).await;
+        typed.draws(&format!("\x1b[?1049h{KEPT}")).await;
         typed.paints(Repaint::End { same: false }).await;
         if !output.is_empty() {
             typed.output(output.as_bytes()).await;
         }
         if replayed {
             typed.paints(Repaint::Start { fresh: true }).await;
-            typed
-                .draws(&format!("\x1b[?1049h{GEMINI_ASKS}{output}"))
-                .await;
+            typed.draws(&format!("\x1b[?1049h{KEPT}{output}")).await;
             typed.paints(Repaint::End { same: true }).await;
         }
         wait(3000).await;
@@ -1157,6 +1161,49 @@ async fn only_the_question_still_on_the_kept_gemini_screen_is_restored() {
         );
         assert_eq!(mark(), restored.then_some((1, 0)), "{output:?} {replayed}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_gemini_question_under_the_same_rule_is_a_new_request() {
+    let ask = |command: &str, yes: &str, no: &str, seconds: u32| {
+        format!(
+            "\x1b[2J\x1b[H│ Allow execution of: {command}?\r\n│ {yes} 1. Yes, allow once\r\n│ {no} 2. No (esc)\x1b[24;1HElapsed: {seconds}"
+        )
+    };
+    let typed = Typed::open(TerminalSize::new(80, 24).unwrap()).await;
+    typed
+        .types(ForegroundRead::Candidate(candidate("gemini-cli")))
+        .await;
+    typed.shows(&format!("\x1b[?1049h{GEMINI_WORKING}")).await;
+    wait(1500).await;
+    for (screen, request) in [
+        (ask("ping", "●", " ", 1), 1),
+        (ask("ping", "●", " ", 2), 1),
+        (ask("ping", " ", "●", 3), 1),
+        // Half a box, then the whole one.
+        (
+            "\x1b[2J\x1b[H│ Allow execution of: da\r\n│ ● 1. Yes".into(),
+            1,
+        ),
+        (ask("date", "●", " ", 4), 1),
+        (ask("date", " ", "●", 5), 2),
+        ("\x1b[2J".into(), 2),
+        (ask("date", "●", " ", 6), 2),
+        ("\x1b[2J".into(), 2),
+        (ask("whoami", "●", " ", 7), 2),
+    ] {
+        typed.shows(&screen).await;
+        wait(250).await;
+        assert_eq!(
+            asked(&typed),
+            (Activity::NeedsInput, 0, request),
+            "{screen}"
+        );
+    }
+    wait(1000).await;
+    assert_eq!(asked(&typed), (Activity::NeedsInput, 0, 3));
+    wait(60_000).await;
+    assert_eq!(asked(&typed), (Activity::NeedsInput, 0, 3));
 }
 
 #[tokio::test(start_paused = true)]

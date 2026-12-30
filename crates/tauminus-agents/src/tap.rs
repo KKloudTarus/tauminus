@@ -120,9 +120,13 @@ impl AgentScreens {
     }
 }
 
+/// Of the question in its box, or of the whole text without one.
 fn text_hash(screen: &Screen) -> u64 {
     let mut text = String::new();
     screen.content(&mut text);
+    if let Some(question) = crate::pane::question(&text) {
+        return question;
+    }
     BuildHasherDefault::<DefaultHasher>::default().hash_one(text)
 }
 
@@ -578,7 +582,7 @@ impl Worker {
                     let rules = read(&self.book).rules_for(&self.host, &self.agent);
                     let decision = self.pane.evaluate(Instant::now(), now(), rules.as_ref());
                     if let Some(signal) = decision {
-                        // Only the same visible text as the kept picture is old news.
+                        // Only the question or text of the kept picture is old news.
                         if restored.take().is_some_and(|old| old != text_hash(self.pane.screen()))
                             && self.signals.send(PaneSignal::Restore(false)).await.is_err()
                         {

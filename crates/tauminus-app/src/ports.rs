@@ -2241,7 +2241,8 @@ pub trait OutputFileStore: Send + Sync + 'static {
 /// into evidence (ADR 0037): screen rules, and OSC 7501, OSC 9, OSC 777 and
 /// BEL from the same bytes.
 pub trait ScreenModel: Send + Sync + 'static {
-    /// A fingerprint of the visible text the reader would see in this picture.
+    /// A fingerprint of the question this picture shows in a box, or of its
+    /// visible text without one.
     fn screen_hash(&self, _size: TerminalSize, _contents: &[u8]) -> Option<u64> {
         None
     }
@@ -2280,7 +2281,7 @@ pub trait ScreenModel: Send + Sync + 'static {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScreenCheckpoint {
     pub size: TerminalSize,
-    /// The visible text hash of a kept picture awaiting its first screen decision.
+    /// The [`ScreenModel::screen_hash`] of a kept picture awaiting its first screen decision.
     pub restored_text: Option<u64>,
     /// Draws the screen on a blank terminal, the parser's state included.
     pub contents: Vec<u8>,
@@ -2309,6 +2310,8 @@ pub enum PaneSignal {
         evidence: Evidence,
         question: tauminus_domain::osc_status::AgentQuestion,
     },
+    /// The rule that already asked matches another question: a new request.
+    AnotherQuestion { evidence: Evidence, rule: RuleRef },
     /// Output was dropped before the model read it. Screen evidence stops
     /// until the program redraws its whole screen; the state should be
     /// marked with a gap in the screen source.

@@ -3119,6 +3119,39 @@ async fn current_question_text_and_time_follow_the_accepted_request() {
     assert_eq!(row(&world.agents, &key).question, None);
 }
 
+#[tokio::test]
+async fn another_question_on_the_screen_is_a_new_request_unless_the_agent_reported_it() {
+    let world = world();
+    let web = host("web");
+    let key = started(&world, &web, 1);
+    let screen = |seq| Evidence::Screen(stamp(seq), ScreenReport::NeedsInput(None));
+    let rule = || RuleRef {
+        agent: "claude-code".into(),
+        version: "1".into(),
+        rule: "ask".into(),
+        overridden: false,
+    };
+    let another = |seq| {
+        let (evidence, rule) = (screen(seq), rule());
+        let signal = PaneSignal::AnotherQuestion { evidence, rule };
+        world.agents.pane(SessionId::new(1), &signal).unwrap();
+        let row = row(&world.agents, &key);
+        (row.request, row.state.prompt_revision())
+    };
+    evidence(&world, 1, screen(1));
+    let first = row(&world.agents, &key);
+    let (request, revision) = another(2);
+    assert_eq!(request, first.request + 1);
+    assert_ne!(revision, first.state.prompt_revision());
+    // An old report changes nothing.
+    assert_eq!(another(1), (request, revision));
+
+    reports(&world, 1, 3, StatusState::Working);
+    reports(&world, 1, 4, StatusState::Blocked(None));
+    let told = row(&world.agents, &key).request;
+    assert_eq!(another(5).0, told);
+}
+
 /// The hook still says Needs input while OSC 7501 moved on (#1181): Send
 /// text is refused, with no prompt to confirm, until an OSC 7501 `working`.
 #[tokio::test]

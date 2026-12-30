@@ -717,6 +717,7 @@ impl AgentSessions {
                 self.publish(&mut book, &key);
                 return Ok(());
             }
+            let mut another = false;
             let mut state = match signal {
                 PaneSignal::Evidence { evidence, rule } => {
                     let state = record.state.apply(*evidence);
@@ -735,6 +736,19 @@ impl AgentSessions {
                     state
                 }
                 PaneSignal::Question { evidence, .. } => record.state.apply(*evidence),
+                PaneSignal::AnotherQuestion { evidence, rule } => {
+                    let state = record.state.apply(*evidence);
+                    // Another source told of its own new question already.
+                    if state.confirmed_evidence() == Some(*evidence)
+                        && record.state.source() == Some(Source::Screen)
+                    {
+                        record.confirmed_rule = Some((*evidence, rule.clone()));
+                        another = true;
+                        state.question_changed()
+                    } else {
+                        state
+                    }
+                }
                 PaneSignal::Gap => record.state.mark_gap(Source::Screen),
                 PaneSignal::ReportsLost => record.state.mark_gap(Source::Osc7501),
                 PaneSignal::Redrawn => record.state.screen_redrawn(),
@@ -773,6 +787,7 @@ impl AgentSessions {
             }
             if state.activity().needs_input()
                 && (new_question
+                    || another
                     || !record.state.activity().needs_input()
                     || state.input_kind() != record.state.input_kind())
             {
