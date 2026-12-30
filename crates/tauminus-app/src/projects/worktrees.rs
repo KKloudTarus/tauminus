@@ -989,9 +989,9 @@ impl Projects {
                 .await
                 .map_err(exec_failure)?;
             for row in hidden {
-                let link = git_path(&row.path, ".git")?;
+                // A crash can leave the folder without its `.git` link.
                 if !host
-                    .path_absent(link.as_str())
+                    .path_absent(row.path.as_str())
                     .await
                     .map_err(exec_failure)?
                 {

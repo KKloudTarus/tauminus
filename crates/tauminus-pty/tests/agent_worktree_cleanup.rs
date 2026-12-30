@@ -524,6 +524,54 @@ async fn a_saved_host_runs_approved_setup_only_while_its_commands_stay() {
 }
 
 #[tokio::test]
+async fn a_saved_host_names_the_new_folder_when_its_source_switched() {
+    for switched in [false, true] {
+        let created = Arc::new(Mutex::new(None::<PathBuf>));
+        let hook = {
+            let created = Arc::clone(&created);
+            move |request: &ExecRequest| {
+                if has(request, "worktree") && has(request, "add") {
+                    *created.lock().unwrap() = Some(folder_of(request));
+                } else if has(request, "--git-dir")
+                    && let Some(repo) = created.lock().unwrap().take()
+                    && switched
+                {
+                    git_sync(&repo, &["switch", "-q", "source"]);
+                }
+            }
+        };
+        let f = fixture(hook).await;
+        let host = HostRef::Saved(HostId::parse("saved").unwrap());
+        let root = f.folder.as_str();
+        let saved = f
+            .projects
+            .add(host.clone(), root, None, ProjectOrigin::Manual)
+            .await
+            .unwrap()
+            .project;
+        git(&f.repo, &["branch", "source"]).await;
+        git(&f.repo, &["branch", "--set-upstream-to=source"]).await;
+        git(&f.repo, &["config", "branch.autoSetupMerge", "inherit"]).await;
+        let origin = f
+            .projects
+            .remote_worktree_source(&saved.id, root, &host)
+            .await
+            .unwrap();
+        let made = f
+            .projects
+            .create_remote_task_worktree(&saved.id, root, &host, "plain", &origin)
+            .await;
+        assert!(created.lock().unwrap().is_none(), "the check did not run");
+        let path = match made {
+            Ok(tree) if !switched => tree.path.to_string(),
+            Err(TaskWorktreeError::Interrupted { path, .. }) if switched => path,
+            other => panic!("{switched}: {other:?}"),
+        };
+        assert!(registered(&f.repo, Path::new(&path)).await);
+    }
+}
+
+#[tokio::test]
 async fn an_ignored_file_written_as_the_removal_starts_keeps_the_checkout() {
     let f = fixture(|request| {
         if has(request, "move") {
@@ -1679,6 +1727,14 @@ async fn interrupted_checkout_and_private_branch_are_listed_without_actions() {
     let note = checkout.recovery.as_deref().unwrap();
     assert!(note.contains("detached HEAD"), "{note}");
     assert!(note.contains(&made.base));
+
+    std::fs::write(old.join(".env"), "late").unwrap();
+    std::fs::remove_file(old.join(".git")).unwrap();
+    let rows = f.projects.task_worktrees(&f.project).await.unwrap();
+    assert!(
+        rows.iter().any(|row| Path::new(row.path.as_str()) == old),
+        "{rows:?}"
+    );
 }
 
 #[tokio::test]

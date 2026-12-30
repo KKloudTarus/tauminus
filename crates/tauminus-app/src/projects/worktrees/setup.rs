@@ -222,6 +222,21 @@ impl Projects {
             .add_task_checkout(id, host, root, (name, "HEAD"), &setup.pins, bound)
             .await?;
         if approved.is_none() {
+            // Git may have written the new branch's upstream to the pinned config.
+            let mut pins = setup.pins.clone();
+            pins.retain(|pin| !matches!(pin, PathPin::RemoteGitConfig { .. }));
+            if super::pinned_read(bound, root, &["rev-parse", "--git-dir"], 4096, &pins)
+                .await
+                .is_err()
+            {
+                return Err(TaskWorktreeError::Interrupted {
+                    branch: tree.branch,
+                    path: tree.path.to_string(),
+                    source: crate::ports::ExecError::Unresolved(
+                        "The source checkout could not be confirmed.".into(),
+                    ),
+                });
+            }
             return Ok((tree, Ok(())));
         }
         if let Err(error) = Self::repin_config(&mut declaration).await {
