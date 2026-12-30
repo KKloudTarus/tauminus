@@ -9,13 +9,11 @@ use std::hash::{BuildHasher as _, BuildHasherDefault, DefaultHasher};
 /// of `screen` without one.
 pub fn fingerprint(screen: &str) -> u64 {
     let hasher = BuildHasherDefault::<DefaultHasher>::default();
-    match boxed(screen) {
-        Some(question) => hasher.hash_one(question),
-        None => {
-            let lines: Vec<&str> = screen.trim_end().lines().map(str::trim_end).collect();
-            hasher.hash_one(lines)
-        }
+    if let Some(question) = boxed(screen) {
+        return hasher.hash_one(question);
     }
+    let lines: Vec<&str> = screen.trim_end().lines().map(str::trim_end).collect();
+    hasher.hash_one(lines)
 }
 
 /// The question in the last box with a marked or numbered answer: the text
