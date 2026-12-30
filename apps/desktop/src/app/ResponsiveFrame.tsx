@@ -52,9 +52,9 @@ export function ResponsiveFrame({
       className={phone ? "flex w-full flex-col" : "flex h-full min-h-0 w-full flex-1 flex-col"}
     />
   );
-  const dismissHosts = () => {
+  const dismissHosts = (keyboard = true) => {
     desktop.onNavSheetChange(false);
-    desktop.onDismiss?.();
+    if (keyboard) desktop.onDismiss?.();
   };
   return (
     <>

@@ -65,8 +65,11 @@ interface FrameApi {
   /** Synchronous visibility for read-only Inspector consumers, including covered startup. */
   inspectorVisible?: boolean;
   mode: FrameMode;
-  /** Closes the sidebar sheet of a narrow window, so the work area shows. A no-op when docked. */
-  dismiss: () => void;
+  /**
+   * Closes the sidebar sheet of a narrow window, so the work area shows, and hands it the keyboard
+   * unless `keyboard` is false.
+   */
+  dismiss: (keyboard?: boolean) => void;
 }
 
 export const FrameContext = createContext<FrameApi>({ mode: "wide", dismiss: () => {} });
@@ -303,10 +306,13 @@ export function Frame({
   const [inspectorDrag, setInspectorDrag] = useState<number | undefined>();
   if (!inspectorDocked && inspectorDrag !== undefined) setInspectorDrag(undefined);
   const inspectorPx = clampInspector(inspectorDrag ?? inspectorWidth, maxInspector);
-  const dismiss = useCallback(() => {
-    onNavSheetChange(false);
-    onDismiss?.();
-  }, [onDismiss, onNavSheetChange]);
+  const dismiss = useCallback(
+    (keyboard = true) => {
+      onNavSheetChange(false);
+      if (keyboard) onDismiss?.();
+    },
+    [onDismiss, onNavSheetChange],
+  );
   const closeInspectorSheet = useCallback(() => {
     setInspectorSheet(false);
     if (overlayOpen) onCloseInspectorOverlay?.();

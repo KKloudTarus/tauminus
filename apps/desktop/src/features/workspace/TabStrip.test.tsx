@@ -1914,6 +1914,7 @@ describe("file tabs", () => {
     const { app, home } = await setup();
     const [terminal] = open(app, home, 1);
     const behind = () => app.getState().filesBehind.has(home.id);
+    app.tabs.fileTab(home.id, "notes.md", "keep");
     app.tabs.setFileBehind(home.id, false);
     app.tabs.selectProject(home);
     expect(app.workspace.activeTab?.id).toBe(terminal);

@@ -60,7 +60,7 @@ export function paletteCommands(
       target: project.path ? `${project.path} on ${host}` : host,
       keywords: ["project", "folder"],
       available: () => (project.hostKnown ? undefined : "This project's saved host was removed"),
-      run: () => shell.tabs.selectProject(project),
+      run: () => void shell.tabs.selectProject(project),
     };
   });
   if (scope === "projects") return [...openTabs, ...savedProjects];

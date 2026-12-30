@@ -131,10 +131,12 @@ export class TabController {
   /**
    * Selects a project from the host tree: shows the tab it showed last, else
    * its first tab, else marks it picked. A project's tabs are the ones the
-   * tree lists under it. `chosen` is false for a return that is part of another
-   * choice. O(P) for P panes.
+   * tree lists under it. What the project had in front stays there. `chosen`
+   * is false for a return that is part of another choice. Returns whether the
+   * keyboard may go to the work area: not for a file, which the next key would
+   * edit. O(P) for P panes.
    */
-  selectProject(project: ProjectView, { chosen = true }: { chosen?: boolean } = {}): void {
+  selectProject(project: ProjectView, { chosen = true }: { chosen?: boolean } = {}): boolean {
     const { tabs } = this.#app.workspace.getSnapshot();
     const mine = tabs.filter((t) => {
       const place = this.tabPlace(t);
@@ -143,13 +145,11 @@ export class TabController {
     const last = this.#lastTab.get(placeKey(project.host, project.id));
     const tab = mine.find((t) => t.id === last) ?? mine[0];
     // Choosing a project with no tab shown returns to its file without a terminal choice.
-    // Choosing one while a terminal is shown brings its terminal in front of its open files.
     const active = this.#app.workspace.activeTab !== undefined;
     if (tab) {
-      if (chosen && active && this.openFiles(project.id).length > 0)
-        this.showTab(tab.id, undefined, { chosen: true });
-      else this.#show(tab.id, undefined, { chosen: chosen && active });
-      return;
+      const file = this.#fileInFront(tab);
+      this.#show(tab.id, file ? () => false : undefined, { chosen: chosen && active && !file });
+      return !file;
     }
     this.#app.savedWorkspaces.supersede();
     this.#app.workspace.noteChoice();
@@ -158,6 +158,20 @@ export class TabController {
     // takes the keys meant for the shown one.
     this.#app.workspace.deactivate();
     this.#app.setState({ ...this.#state, pickedProject: project.id, pickedHost: undefined });
+    return this.#app.windowLayout.isPhone || this.openFiles(project.id).length === 0;
+  }
+
+  /** Whether an open file of the project of `tab` covers it, once it shows. */
+  #fileInFront(tab: Tab): boolean {
+    const { filesBehind, fileOverView } = this.#state;
+    const { project } = this.tabPlace(tab);
+    // On the phone files are under More.
+    if (this.#app.windowLayout.isPhone || project === null || filesBehind.has(project))
+      return false;
+    if (this.openFiles(project).length === 0) return false;
+    // A preview or a diff covers the file, unless the file was picked over it.
+    if (tab.kind !== "preview" && !tab.diff) return true;
+    return fileOverView !== undefined && this.#app.workspace.activeTab?.id === tab.id;
   }
 
   /**
@@ -839,8 +853,12 @@ export class TabController {
    * Splits the focused pane. At the pane limit it opens nothing and says
    * why.
    */
-  splitPane(direction: Direction): Opened {
-    const tab = this.#app.workspace.activeTab;
+  splitPane(direction: Direction, tabId?: string): Opened {
+    const { workspace } = this.#app;
+    const tab =
+      tabId === undefined
+        ? workspace.activeTab
+        : workspace.getSnapshot().tabs.find((entry) => entry.id === tabId);
     if (tab && this.#workArea) {
       // The panes keep their minimum sizes: a split they cannot fit opens nothing.
       const next = splitLayout(tab.root, tab.focused, direction, "\u0000pane", "\u0000split");
@@ -850,7 +868,7 @@ export class TabController {
       }
     }
     // The agent's launch is single-use. Split opens a shell beside it in the same place.
-    const spec = this.#app.workspace.focusedSpec();
+    const spec = tab && workspace.terminal(tab.focused)?.spec;
     let sibling: SessionSpec | undefined;
     if (spec?.kind === "plain-agent") {
       const project = spec.project ?? HOME_PROJECT;
@@ -866,10 +884,12 @@ export class TabController {
         sibling = { ...ssh, ...(project !== HOME_PROJECT && { project }), ...folder };
       }
     }
+    // Only now: a refused split leaves the shown tab, and a file that waits to open, as they were.
+    if (tab && workspace.activeTab?.id !== tab.id) workspace.activateTab(tab.id, { chosen: false });
     // The new pane shows beside the others, so a maximised pane gives way.
     if (this.#state.maximized !== undefined)
       this.#app.setState({ ...this.#state, maximized: undefined });
-    const opened = this.#app.workspace.split(direction, sibling);
+    const opened = workspace.split(direction, sibling);
     if (opened.ok) this.#completeChoice();
     return this.#app.say(opened);
   }

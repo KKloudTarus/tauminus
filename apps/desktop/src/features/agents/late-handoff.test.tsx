@@ -165,6 +165,7 @@ async function paneless({
   inspectNotes = false,
   autoSave = false,
   remoteShop = false,
+  width = 1400,
 }: {
   agentIn?: "Home" | "shop";
   notes?: boolean;
@@ -173,6 +174,7 @@ async function paneless({
   inspectNotes?: boolean;
   autoSave?: boolean;
   remoteShop?: boolean;
+  width?: number;
 } = {}) {
   const backend = new Listed();
   const hosts = fakeHosts();
@@ -256,7 +258,7 @@ async function paneless({
         })
       : undefined;
   const content = (
-    <div style={{ width: 1400, height: 700 }}>
+    <div style={{ width, height: 700 }}>
       <Root shell={app} {...(editor ? { editor } : {})} {...(inspector ? { inspector } : {})} />
     </div>
   );
@@ -448,6 +450,9 @@ async function enterTogglesDev() {
   await settle();
   expect(devRow().element().getAttribute("aria-expanded")).not.toBe(open);
 }
+
+/** Narrower than a docked sidebar needs, and wider than a phone. */
+const NARROW_WIDTH = 540;
 
 type From = "its row" | "a notice";
 type Where = "a pane" | "no pane";
@@ -795,8 +800,13 @@ describe("Home's open file, with shop shown, when a Home agent is picked", () =>
   });
 });
 
-async function notesOverReleaseReview(inspectNotes = false, strict = false, autoSave = false) {
-  const made = await paneless({ notes: true, inspectNotes, strict, autoSave });
+async function notesOverReleaseReview(
+  inspectNotes = false,
+  strict = false,
+  autoSave = false,
+  width = 1400,
+) {
+  const made = await paneless({ notes: true, inspectNotes, strict, autoSave, width });
   const work = await openedWork(made.app);
   made.app.workspace.renameTab(work.tabId, "Release review");
   made.app.tabs.showTab(work.tabId);
@@ -1619,9 +1629,9 @@ describe("an observed permission notice on the phone's Agents screen", () => {
 });
 
 /** On the phone's Agents screen, the agent asked for from `from`; with `a pane` it runs in "work". */
-async function askOnPhone(from: From, where: Where, strict = false) {
+async function askOnPhone(from: From, where: Where, strict = false, notes = false) {
   await onPhone();
-  const made = await paneless({ strict });
+  const made = await paneless({ strict, notes, inspectNotes: notes });
   const work = where === "a pane" ? await openedWork(made.app) : undefined;
   await phoneView("Agents").click();
   await waitFor(() => expect(made.app.agentActivity.phoneTerminalVisible).toBe(false));
@@ -1783,8 +1793,24 @@ describe("an agent picked in the palette from the phone's Agents", () => {
     await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
   });
 
-  it("leaves the project's file in front when a terminal tab is chosen", async () => {
-    const made = await askOnPhone("its row", "a pane");
+  it("leaves the project's edited file under More when a terminal tab is chosen", async () => {
+    const made = await askOnPhone("its row", "a pane", false, true);
+    const openNotes = async () => {
+      await phoneView("More").click();
+      await page.getByRole("button", { name: "Files", exact: true }).click();
+      await expect.element(notesText()).toBeVisible();
+    };
+    await openNotes();
+    await notesText().click();
+    await userEvent.keyboard("{Control>}{Home}{/Control}u");
+    const edited = "ulist (\nlist two\n";
+    const text = () => {
+      const content = notesText().element();
+      return content instanceof HTMLElement
+        ? EditorView.findFromDOM(content)?.state.doc.toString()
+        : undefined;
+    };
+    expect(text()).toBe(edited);
     const tab = made.app.workspace.getSnapshot().tabs.find(({ id }) => id === made.work!.tabId)!;
     expect(made.app.tabs.tabPlace(tab).project).toBe("home");
     made.app.workspace.renameTab(tab.id, "Release review");
@@ -1794,6 +1820,15 @@ describe("an agent picked in the palette from the phone's Agents", () => {
     await waitFor(() => expect(made.app.agentActivity.phoneTerminalVisible).toBe(true));
     // Only the desktop sends the file behind the terminal: on the phone it is under More.
     expect(made.app.getState().filesBehind.has("home")).toBe(false);
+    window.tauminusSentToHost = [];
+    await waitFor(() =>
+      expect(paneView(made.work!.pane)?.contains(document.activeElement)).toBe(true),
+    );
+    await userEvent.keyboard("j");
+    await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
+    await openNotes();
+    expect(text()).toBe(edited);
+    expect(made.editor!.getSnapshot().docs.get("home")?.dirty).toBe(true);
   });
 
   describe("under StrictMode, choosing Release review in the palette", () => {
@@ -2735,7 +2770,7 @@ async function startManualNotesSave(saving: ReturnType<typeof holdFileSave>) {
 }
 
 /** Home's notes.txt over a local terminal; `panes` 2 splits it to the right once. */
-async function desktopNotesBehindTerminal(autoSave: boolean, panes: 1 | 2 = 1) {
+async function desktopNotesBehindTerminal(autoSave: boolean, panes: 1 | 2 = 1, inactive = false) {
   const made = await paneless({ notes: true, inspectNotes: true, autoSave });
   expect(made.app.workspace.newTab(HOME_TERMINAL).ok).toBe(true);
   const terminalId = made.app.workspace.activeTab?.id;
@@ -2747,19 +2782,20 @@ async function desktopNotesBehindTerminal(autoSave: boolean, panes: 1 | 2 = 1) {
     for (const pane of paneIds(tab.root))
       expect(made.app.workspace.terminal(pane)?.getStatus().kind).toBe("running");
   });
+  expect(!inactive || made.app.workspace.newTab(HOME_TERMINAL).ok).toBe(true);
   made.app.tabs.setFileBehind("home", false);
   await expect.element(notesText()).toBeVisible();
-  const current = made.app.workspace.activeTab!;
   return {
     ...made,
-    oldPanes: paneIds(current.root),
-    focusedBefore: current.focused,
+    tabId: tab.id,
+    oldPanes: paneIds(tab.root),
+    focusedBefore: tab.focused,
   };
 }
 
 /** Edits notes.txt ("u" then "v"), holds its save, and clicks kept plans.txt with its lookup held. */
-async function desktopKeptPlansBehindSave(autoSave: boolean, panes: 1 | 2 = 1) {
-  const made = await desktopNotesBehindTerminal(autoSave, panes);
+async function desktopKeptPlansBehindSave(autoSave: boolean, panes: 1 | 2 = 1, inactive = false) {
+  const made = await desktopNotesBehindTerminal(autoSave, panes, inactive);
   made.app.tabs.fileTab("home", "plans.txt", "keep");
   const content = notesText().element();
   const view = content instanceof HTMLElement ? EditorView.findFromDOM(content) : null;
@@ -3072,9 +3108,9 @@ describe("opens that must not cancel an incoming file choice", () => {
   });
 });
 
-/** Opens the real actions menu of the active terminal tab. */
-async function openTerminalMenu(app: Workbench) {
-  const name = app.tabNames.nameOf(app.workspace.activeTab!.id) || "Terminal";
+/** Opens the real actions menu of a terminal tab, by default the active one. */
+async function openTerminalMenu(app: Workbench, tabId = app.workspace.activeTab!.id) {
+  const name = app.tabNames.nameOf(tabId) || "Terminal";
   await page.getByRole("tab", { name, exact: true }).click({ button: "right" });
   const menu = page.getByRole("menu", { name: `Actions for ${name}` });
   await expect.element(menu).toBeVisible();
@@ -3082,25 +3118,37 @@ async function openTerminalMenu(app: Workbench) {
 }
 
 describe("real terminal tab menu splits refused for room keep the save question", () => {
-  it.each([
-    ["Split Right", { width: 0, height: 1000 }, "No room for another pane side by side"],
-    ["Split Down", { width: 1000, height: 0 }, "No room for another pane top and bottom"],
-  ] as const)(
-    "%s keeps both panes, the visible question and only u saved",
-    async (item, area, reason) => {
+  it.each(
+    [
+      ["Split Right", { width: 0, height: 1000 }, "No room for another pane side by side"] as const,
+      [
+        "Split Down",
+        { width: 1000, height: 0 },
+        "No room for another pane top and bottom",
+      ] as const,
+    ].flatMap(([item, area, reason]) =>
+      (["active", "inactive"] as const).flatMap((target) =>
+        (["before", "after"] as const).map((lookup) => ({ item, area, reason, target, lookup })),
+      ),
+    ),
+  )(
+    "$item on the $target tab, with the lookup done $lookup the refusal, keeps both panes and saves only u",
+    async ({ item, area, reason, target, lookup }) => {
       expect.hasAssertions();
-      const made = await desktopKeptPlansBehindSave(true);
-      await releaseLookupBeforePaneChoice(made);
+      const made = await desktopKeptPlansBehindSave(true, 2, target === "inactive");
+      if (lookup === "before") await releaseLookupBeforePaneChoice(made);
       made.app.tabs.setWorkArea({ width: area.width, height: area.height });
-      const before = made.app.workspace.activeTab!;
-      const panes = paneIds(before.root);
-      const menu = await openTerminalMenu(made.app);
+      const shown = made.app.workspace.activeTab!.id;
+      expect(shown === made.tabId).toBe(target === "active");
+      const menu = await openTerminalMenu(made.app, made.tabId);
       await menu.getByRole("menuitem", { name: item }).click();
       await expect.element(page.getByRole("alert").filter({ hasText: reason })).toBeVisible();
-      expect(paneIds(made.app.workspace.activeTab!.root)).toEqual(panes);
-      expect(made.app.workspace.activeTab!.id).toBe(before.id);
+      const split = made.app.workspace.getSnapshot().tabs.find(({ id }) => id === made.tabId)!;
+      expect(paneIds(split.root)).toEqual(made.oldPanes);
+      expect(made.app.workspace.activeTab!.id).toBe(shown);
       await expect.element(notesText()).toBeVisible();
       expect(made.app.getState().filesBehind.has("home")).toBe(false);
+      if (lookup === "after") await releaseLookupBeforePaneChoice(made);
       made.saving.release();
       await expectSaveSettled(made);
       await settle();
@@ -3119,16 +3167,22 @@ describe("real terminal tab menu splits refused for room keep the save question"
 });
 
 describe("real terminal tab menu splits with plans.txt waiting behind notes.txt", () => {
-  it.each(["Split Right", "Split Down"] as const)(
-    "%s sends the file behind and gives only the chosen pane one key",
-    async (item) => {
+  it.each([
+    ["Split Right", "active"],
+    ["Split Down", "active"],
+    ["Split Right", "inactive"],
+    ["Split Down", "inactive"],
+  ] as const)(
+    "%s on the %s tab sends the file behind and gives only the chosen pane one key",
+    async (item, target) => {
       expect.hasAssertions();
-      const made = await desktopKeptPlansBehindSave(true);
+      const made = await desktopKeptPlansBehindSave(true, 1, target === "inactive");
       await releaseLookupBeforePaneChoice(made);
       const oldPanes = made.oldPanes;
-      const menu = await openTerminalMenu(made.app);
+      const menu = await openTerminalMenu(made.app, made.tabId);
       await menu.getByRole("menuitem", { name: item }).click();
       const tab = made.app.workspace.activeTab!;
+      expect(tab.id).toBe(made.tabId);
       const chosen = paneIds(tab.root).find((pane) => !oldPanes.includes(pane))!;
       const other = oldPanes[0]!;
       expect(tab.focused).toBe(chosen);
@@ -3138,21 +3192,17 @@ describe("real terminal tab menu splits with plans.txt waiting behind notes.txt"
   );
 });
 
-/** Picks Home or the Release review tab row in the real Hosts tree. */
-async function chooseHostsHomeTerminal(
-  surface: "expanded Home tab row" | "collapsed Home project row",
-  activation: "click" | "Enter",
-) {
-  const expanded = surface.startsWith("expanded");
-  if (expanded) await page.getByRole("button", { name: "Show tabs in Home" }).click();
-  const row = expanded
-    ? page.getByRole("treeitem", { name: "Release review", exact: true })
-    : page.getByRole("treeitem", { name: "Home", exact: true });
+/** Picks the Release review tab row, or the Home project row, in the real Hosts tree. */
+async function chooseHostsRow(what: "tab" | "project", activation: "click" | "Enter") {
+  if (what === "tab") await page.getByRole("button", { name: "Show tabs in Home" }).click();
+  const name = what === "tab" ? "Release review" : "Home";
+  const row = page.getByRole("treeitem", { name, exact: true });
   await settle();
   row.element().focus();
   await expect.element(row).toHaveFocus();
   if (activation === "click") await row.click();
   else await userEvent.keyboard("{Enter}");
+  return row;
 }
 
 /** The selected Release review pane is focused, gets one j, and the file is behind. */
@@ -3201,21 +3251,14 @@ async function releaseReviewQueuedSave() {
   return { ...made, base, saving, timers };
 }
 
-const HOSTS_HOME_CHOICES = [
-  ["expanded Home tab row", "click"],
-  ["expanded Home tab row", "Enter"],
-  ["collapsed Home project row", "click"],
-  ["collapsed Home project row", "Enter"],
-] as const;
-
 describe("Hosts selections of Release review with a clean notes.txt in front", () => {
-  it.each(HOSTS_HOME_CHOICES)(
-    "%s chosen by %s sends the file behind and gives the terminal one key",
-    async (surface, activation) => {
+  it.each(["click", "Enter"] as const)(
+    "the tab row chosen by %s sends the file behind and gives the terminal one key",
+    async (activation) => {
       expect.hasAssertions();
       const made = await notesOverReleaseReview(true);
       const text = made.view.state.doc.toString();
-      await chooseHostsHomeTerminal(surface, activation);
+      await chooseHostsRow("tab", activation);
       await expectReleaseReviewTakesOnlyJ(made);
       expect(made.view.state.doc.toString()).toBe(text);
       expect(made.editor!.getSnapshot().asking).toBeUndefined();
@@ -3228,12 +3271,12 @@ describe("Hosts selections of Release review with a clean notes.txt in front", (
 });
 
 describe("Hosts selections of Release review with plans.txt queued behind notes.txt", () => {
-  it.each(HOSTS_HOME_CHOICES)(
-    "%s chosen by %s sends the file behind, saves uv and leaves no question",
-    async (surface, activation) => {
+  it.each(["click", "Enter"] as const)(
+    "the tab row chosen by %s sends the file behind, saves uv and leaves no question",
+    async (activation) => {
       expect.hasAssertions();
       const made = await releaseReviewQueuedSave();
-      await chooseHostsHomeTerminal(surface, activation);
+      await chooseHostsRow("tab", activation);
       await expectReleaseReviewTakesOnlyJ(made);
       made.saving.release();
       await waitFor(() => expect(made.editor!.getSnapshot().docs.get("home")?.saving).toBe(false));
@@ -3246,6 +3289,116 @@ describe("Hosts selections of Release review with plans.txt queued behind notes.
       expect(new TextDecoder().decode(saved.bytes)).toBe(`${made.base}uv`);
     },
   );
+});
+
+describe("the Home project row in Hosts brings back what Home had in front", () => {
+  it.each(["click", "Enter"] as const)(
+    "chosen by %s, notes.txt stays in front and the keyboard stays on Hosts",
+    async (activation) => {
+      expect.hasAssertions();
+      const made = await notesOverReleaseReview(true);
+      await waitFor(() => expect(made.app.tabs.openFiles("home")).toEqual(["notes.txt"]));
+      const row = await chooseHostsRow("project", activation);
+      await settle();
+      await settle();
+      await expect.element(row).toHaveFocus();
+      await expect.element(notesText()).toBeVisible();
+      window.tauminusSentToHost = [];
+      await userEvent.keyboard("j");
+      await settle();
+      expect(sentToTerminals(made.backend)).toEqual([]);
+      expect(made.view.state.doc.toString()).toBe(made.text);
+      expect(made.app.workspace.activeTab?.id).toBe(made.work.tabId);
+    },
+  );
+
+  it.each(["click", "Enter"] as const)(
+    "chosen by %s after another project, notes.txt is in front again",
+    async (activation) => {
+      expect.hasAssertions();
+      const made = await notesOverReleaseReview(true);
+      await page.getByRole("treeitem", { name: /^shop/u }).click();
+      await expect.element(notesText()).not.toBeInTheDocument();
+      const row = await chooseHostsRow("project", activation);
+      await expect.element(notesText()).toBeVisible();
+      await settle();
+      await settle();
+      await expect.element(row).toHaveFocus();
+      window.tauminusSentToHost = [];
+      await userEvent.keyboard("j");
+      await settle();
+      expect(sentToTerminals(made.backend)).toEqual([]);
+      expect(made.editor!.getSnapshot().docs.get("home")?.dirty).toBe(false);
+    },
+  );
+
+  it.each(["click", "Enter"] as const)(
+    "chosen by %s, a file that waits for the save of notes.txt still asks",
+    async (activation) => {
+      expect.hasAssertions();
+      const made = await releaseReviewQueuedSave();
+      await chooseHostsRow("project", activation);
+      await settle();
+      made.saving.release();
+      await expectSaveSettled(made);
+      await settle();
+      expectPlansQuestion(made);
+      expect(made.view.state.doc.toString()).toBe(`${made.base}uv`);
+    },
+  );
+
+  it.each(["click", "Enter"] as const)(
+    "chosen by %s, a terminal in front stays there and takes the keyboard",
+    async (activation) => {
+      expect.hasAssertions();
+      const made = await notesOverReleaseReview(true);
+      made.app.tabs.setFileBehind("home", true);
+      await waitFor(() => expect(notesText().query()?.checkVisibility() ?? false).toBe(false));
+      await chooseHostsRow("project", activation);
+      await expectReleaseReviewTakesOnlyJ(made);
+      expect(made.view.state.doc.toString()).toBe(made.text);
+    },
+  );
+});
+
+describe("the Home project outside the docked Hosts tree with clean notes.txt in front", () => {
+  it("chosen in the collapsed sidebar, leaves the keyboard on the rail", async () => {
+    expect.hasAssertions();
+    const made = await notesOverReleaseReview(true);
+    made.app.windowLayout.setSidebar({ form: "rail", width: 300 });
+    const rail = page.getByRole("button", { name: /^This computer, local/u });
+    await rail.click();
+    const fly = page.getByRole("dialog", { name: "This computer projects and tabs" });
+    await fly.getByRole("button", { name: "Home", exact: true }).click();
+    await expect.element(fly).not.toBeInTheDocument();
+    await settle();
+    await settle();
+    await expect.element(rail).toHaveFocus();
+    await expect.element(notesText()).toBeVisible();
+    window.tauminusSentToHost = [];
+    await userEvent.keyboard("j");
+    await settle();
+    expect(sentToTerminals(made.backend)).toEqual([]);
+    expect(made.view.state.doc.toString()).toBe(made.text);
+  });
+
+  it("chosen in the sheet of a narrow window, closes it and edits nothing", async () => {
+    expect.hasAssertions();
+    const made = await notesOverReleaseReview(true, false, false, NARROW_WIDTH);
+    await page.getByRole("button", { name: "Show hosts" }).click();
+    await waitFor(() => expect(made.app.getState().navSheet).toBe(true));
+    await page.getByRole("treeitem", { name: "Home", exact: true }).click();
+    await waitFor(() => expect(made.app.getState().navSheet).toBe(false));
+    await settle();
+    await settle();
+    await expect.element(notesText()).toBeVisible();
+    window.tauminusSentToHost = [];
+    await userEvent.keyboard("j");
+    await settle();
+    expect(sentToTerminals(made.backend)).toEqual([]);
+    expect(made.view.state.doc.toString()).toBe(made.text);
+    expect(document.activeElement).not.toBe(document.body);
+  });
 });
 
 describe("a new local terminal from This computer after picking remote shop", () => {
