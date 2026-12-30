@@ -118,6 +118,10 @@ and this project adheres to
 
 ### Fixed
 
+- A running session on a saved host keeps its recovery record when saving a
+  newly found folder fails, for example on a full disk. The app saves it again
+  while the session stays connected
+  ([#1287](https://github.com/KKloudTarus/tauminus/issues/1287)).
 - Dismissing a session warning returns an error after 15 seconds if its host
   leaves a forget command unanswered. The warning stays available for a retry
   ([#1290](https://github.com/KKloudTarus/tauminus/issues/1290)).
