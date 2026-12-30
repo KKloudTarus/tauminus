@@ -735,12 +735,12 @@ impl Listing {
             "waiting" | "running" | "exited" => KeptState::Here,
             "ended" => KeptState::Ended { code },
             "orphaned" => KeptState::Orphaned { pid },
-            // Its record may be broken, or its program another user's.
-            "lost" if self.place.is_some() && !self.lost_is_over && !line.restarted => {
-                KeptState::Orphaned { pid: None }
-            }
             // The helper could not read what it ran, so that may still run.
             "lost" if !readable && !line.restarted => KeptState::Unreadable,
+            // The first helpers say this also when they could not tell.
+            "lost" if self.place.is_some() && !self.lost_is_over && !line.restarted => {
+                KeptState::Unreadable
+            }
             "lost" => KeptState::Lost {
                 restarted: line.restarted,
             },
@@ -1188,7 +1188,7 @@ mod tests {
                 (6, KeptState::Orphaned { pid: Some(42) }),
                 (7, KeptState::Unreachable),
                 (8, KeptState::Unreachable),
-                (9, KeptState::Orphaned { pid: None }),
+                (9, KeptState::Unreadable),
             ]
         );
         assert_eq!(listed(&text).place, Some(("/h".to_owned(), false)));

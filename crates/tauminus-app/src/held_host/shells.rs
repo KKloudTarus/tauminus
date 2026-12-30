@@ -1272,29 +1272,30 @@ async fn end_attempt_with(
             return Ok(EndResult::KeptWarning);
         }
     }
-    match state {
+    let stopped = match state {
         None if !more => return Ok(EndResult::Ended),
-        Some(KeptState::Ended { .. } | KeptState::Lost { .. }) => {}
+        Some(KeptState::Ended { .. } | KeptState::Lost { .. }) => false,
         _ => {
             match holders.stop(id).await? {
                 Stopped::Over => {}
                 Stopped::Ending => return Err("it takes its time to end".to_owned().into()),
                 Stopped::Refused => return Err(NotEnded::Refused),
             }
-            // The first helpers do not say when they could not read what the
-            // holder ran, and forget that when they are asked to.
-            if !sure
-                && matches!(
-                    holders
-                        .listed()
-                        .await?
-                        .find(id)
-                        .map(|one| one.session.state),
-                    Some(KeptState::Orphaned { pid: None })
-                )
-            {
-                return Err(NotEnded::Refused);
-            }
+            true
+        }
+    };
+    // An older helper may call a session lost when it cannot read what ran,
+    // and forget it without knowing. Look again before any destructive forget.
+    if !sure && stopped {
+        let observed = holders.listed().await?;
+        if !observed.covers_with(socket, folder.as_deref())
+            || !observed.covers_folder(folder.as_deref())
+        {
+            return Err("the host does not have its folder".to_owned().into());
+        }
+        match observed.find(id).map(|one| one.session.state) {
+            None | Some(KeptState::Ended { .. } | KeptState::Lost { .. }) => {}
+            Some(_) => return Err(NotEnded::Refused),
         }
     }
     holders.forget(id, false).await;
@@ -1302,7 +1303,18 @@ async fn end_attempt_with(
     if !listed.covers_with(socket, folder.as_deref()) || !listed.covers_folder(folder.as_deref()) {
         return Err("the host does not have its folder".to_owned().into());
     }
-    match listed.find(id).map(|one| one.session.state) {
+    let left = listed.find(id).map(|one| one.session.state);
+    // A helper that cannot tell whether the session is over is not trusted to
+    // confirm that it ended.
+    if !sure
+        && matches!(
+            left,
+            Some(KeptState::Orphaned { pid: None } | KeptState::Unreadable)
+        )
+    {
+        return Err(NotEnded::Refused);
+    }
+    match left {
         Some(
             KeptState::Here
             | KeptState::Unreachable
@@ -1664,7 +1676,7 @@ mod tests {
         let id = HeldId::from_bytes([11; 16]);
         let rows = Arc::new(Rows::default());
         rows.save(&saved_row(id, true, true)).unwrap();
-        let folder = r#"{"folder":"/saved","missing":false}"#;
+        let folder = r#"{"folder":"/saved","missing":false,"lost_is_over":true}"#;
         let present = format!(
             "{folder}\n{{\"id\":\"{id}\",\"state\":\"orphaned\",\"record\":{{\"pid\":4711}}}}"
         );
@@ -1680,7 +1692,7 @@ mod tests {
         let id = HeldId::from_bytes([12; 16]);
         let rows = Arc::new(Rows::default());
         rows.save(&saved_row(id, true, false)).unwrap();
-        let folder = r#"{"folder":"/saved","missing":false}"#;
+        let folder = r#"{"folder":"/saved","missing":false,"lost_is_over":true}"#;
         let present = format!(
             "{folder}\n{{\"id\":\"{id}\",\"state\":\"orphaned\",\"record\":{{\"pid\":4711}}}}"
         );
@@ -1704,7 +1716,7 @@ mod tests {
         let id = HeldId::from_bytes([13; 16]);
         let rows = Arc::new(Rows::default());
         rows.save(&saved_row(id, true, true)).unwrap();
-        let folder = r#"{"folder":"/saved","missing":false}"#;
+        let folder = r#"{"folder":"/saved","missing":false,"lost_is_over":true}"#;
         let present = format!("{folder}\n{{\"id\":\"{id}\",\"state\":\"running\"}}");
         let shells = scripted_shells(
             rows.clone(),
@@ -1773,7 +1785,7 @@ mod tests {
     #[tokio::test]
     async fn a_discovered_folder_survives_for_the_next_start() {
         let id = HeldId::from_bytes([2; 16]);
-        let folder = r#"{"folder":"/saved","missing":false}"#;
+        let folder = r#"{"folder":"/saved","missing":false,"lost_is_over":true}"#;
         let present = format!(
             "{folder}\n{{\"id\":\"{id}\",\"state\":\"orphaned\",\"record\":{{\"pid\":4711}}}}"
         );
@@ -1815,7 +1827,7 @@ mod tests {
         let saved = rows.load().unwrap().remove(0);
         let shells = start();
         shells.0.known.lock().unwrap().push(saved.clone());
-        let elsewhere = r#"{"folder":"/elsewhere","missing":false}"#;
+        let elsewhere = r#"{"folder":"/elsewhere","missing":false,"lost_is_over":true}"#;
         let holders = scripted(vec![("hold-list", whole(elsewhere))]);
         let dial = shells.dial(&holders, id, saved.socket.clone(), saved.folder.clone());
         assert!(dial.orphan().await.is_err());
@@ -1836,9 +1848,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_pending_close_keeps_its_discovered_folder_between_attempts() {
         let id = HeldId::from_bytes([3; 16]);
-        let saved = r#"{"folder":"/saved","missing":false}"#;
+        let saved = r#"{"folder":"/saved","missing":false,"lost_is_over":true}"#;
         let present = format!("{saved}\n{{\"id\":\"{id}\",\"state\":\"running\"}}");
-        let elsewhere = r#"{"folder":"/elsewhere","missing":false}"#;
+        let elsewhere = r#"{"folder":"/elsewhere","missing":false,"lost_is_over":true}"#;
         let rows = Arc::new(Rows::default());
         let shells = HostShells::new(
             Arc::new(NoLinks),
@@ -1904,7 +1916,7 @@ mod tests {
     #[tokio::test]
     async fn an_orphan_check_saves_its_folder_for_other_folders_and_restarts() {
         let id = HeldId::from_bytes([6; 16]);
-        let folder = r#"{"folder":"/saved","missing":false}"#;
+        let folder = r#"{"folder":"/saved","missing":false,"lost_is_over":true}"#;
         let present = format!(
             "{folder}\n{{\"id\":\"{id}\",\"state\":\"orphaned\",\"record\":{{\"pid\":4711}}}}"
         );
@@ -1933,7 +1945,7 @@ mod tests {
 
             let saved = rows.load().unwrap()[0].clone();
             let restarted = shells_with(rows.clone(), &saved);
-            let elsewhere = r#"{"folder":"/elsewhere","missing":false}"#;
+            let elsewhere = r#"{"folder":"/elsewhere","missing":false,"lost_is_over":true}"#;
             let holders = scripted(vec![
                 ("hold-list", whole(elsewhere)),
                 ("hold-list", whole(elsewhere)),
@@ -1947,7 +1959,7 @@ mod tests {
             }
             let holders = scripted(vec![(
                 "hold-list",
-                whole(r#"{"folder":"/saved","missing":true}"#),
+                whole(r#"{"folder":"/saved","missing":true,"lost_is_over":true}"#),
             )]);
             let dial = restarted.dial(&holders, id, None, saved.folder.clone());
             assert!(dial.orphan().await.is_err(), "partial: {partial}");
@@ -1969,7 +1981,7 @@ mod tests {
     #[tokio::test]
     async fn two_positive_orphan_checks_let_display_confirmation_clear_the_row() {
         let id = HeldId::from_bytes([7; 16]);
-        let folder = r#"{"folder":"/saved","missing":false}"#;
+        let folder = r#"{"folder":"/saved","missing":false,"lost_is_over":true}"#;
         let present = format!(
             "{folder}\n{{\"id\":\"{id}\",\"state\":\"orphaned\",\"record\":{{\"pid\":4711}}}}"
         );
@@ -1997,7 +2009,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_pending_close_saves_the_folder_its_partial_list_identified() {
         let id = HeldId::from_bytes([8; 16]);
-        let folder = r#"{"folder":"/saved","missing":false}"#;
+        let folder = r#"{"folder":"/saved","missing":false,"lost_is_over":true}"#;
         let present = format!(
             "{folder}\n{{\"id\":\"{id}\",\"state\":\"orphaned\",\"record\":{{\"pid\":4711}}}}\n{{\"more\":true}}"
         );
@@ -2050,7 +2062,7 @@ mod tests {
     #[tokio::test]
     async fn a_learned_folder_replaces_the_socket_parent_at_every_lookup() {
         let id = HeldId::from_bytes([15; 16]);
-        let folder = r#"{"folder":"/new","missing":false}"#;
+        let folder = r#"{"folder":"/new","missing":false,"lost_is_over":true}"#;
         let rows = Arc::new(Rows::default());
         let mut row = ending_row(id, false);
         row.socket = Some("/old/x.sock".into());
@@ -2099,7 +2111,7 @@ mod tests {
     async fn an_explicit_close_during_an_automatic_lookup_stops_the_orphan() {
         let id = HeldId::from_bytes([17; 16]);
         let host_id = HostId::parse("test").unwrap();
-        let folder = r#"{"folder":"/saved","missing":false}"#;
+        let folder = r#"{"folder":"/saved","missing":false,"lost_is_over":true}"#;
         let present = format!(
             "{folder}\n{{\"id\":\"{id}\",\"state\":\"orphaned\",\"record\":{{\"pid\":4711}}}}"
         );
@@ -2208,12 +2220,14 @@ mod tests {
         let id = HeldId::from_bytes([4; 16]);
         let rows = Arc::new(Rows::default());
         let shells = shells_with(rows.clone(), &ending_row(id, true));
-        let saved = r#"{"folder":"/saved","missing":false}"#;
+        let saved = r#"{"folder":"/saved","missing":false,"lost_is_over":true}"#;
         let present = format!("{saved}\n{{\"id\":\"{id}\",\"state\":\"running\"}}");
         let holders = scripted(vec![
             (
                 "hold-list",
-                whole("{\"folder\":\"/elsewhere\",\"missing\":false}\n{\"more\":true}"),
+                whole(
+                    "{\"folder\":\"/elsewhere\",\"missing\":false,\"lost_is_over\":true}\n{\"more\":true}",
+                ),
             ),
             ("hold-list", whole(&present)),
             ("hold-stop", whole("")),
@@ -2289,13 +2303,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_pending_close_survives_missing_folders_at_either_lookup() {
         let id = HeldId::from_bytes([1; 16]);
-        let folder = r#"{"folder":"/saved","missing":false}"#;
+        let folder = r#"{"folder":"/saved","missing":false,"lost_is_over":true}"#;
         let present = format!("{folder}\n{{\"id\":\"{id}\",\"state\":\"running\"}}");
         for socket in [None, Some(format!("/saved/{id}.sock"))] {
             for last in [false, true] {
                 for absent in [
-                    r#"{"folder":"/saved","missing":true}"#,
-                    r#"{"folder":"/elsewhere","missing":false}"#,
+                    r#"{"folder":"/saved","missing":true,"lost_is_over":true}"#,
+                    r#"{"folder":"/elsewhere","missing":false,"lost_is_over":true}"#,
                 ] {
                     // Without an original folder or socket, a first lookup of
                     // a different folder cannot yet be recognized as different.
@@ -2454,6 +2468,8 @@ mod tests {
         Ending,
         CutOff,
         Ends,
+        /// It says it ended the session, but the list still cannot tell.
+        ClaimsEnds,
     }
 
     /// A host with one session, as its helper tells of it.
@@ -2466,6 +2482,10 @@ mod tests {
         forgets: std::sync::atomic::AtomicUsize,
         /// Only an older release of the helper is there.
         older: std::sync::atomic::AtomicBool,
+        /// An older list does not turn its orphaned row into a lost row.
+        keep_orphaned: std::sync::atomic::AtomicBool,
+        /// Its forget removes the record, as an older helper can.
+        forget_erases: std::sync::atomic::AtomicBool,
         /// The program that the list names, `None` when it names none.
         pid: Mutex<Option<u32>>,
         /// What the list says of the session, `None` when it has none.
@@ -2483,6 +2503,8 @@ mod tests {
                 lists: std::sync::atomic::AtomicUsize::new(0),
                 forgets: std::sync::atomic::AtomicUsize::new(0),
                 older: std::sync::atomic::AtomicBool::new(false),
+                keep_orphaned: std::sync::atomic::AtomicBool::new(false),
+                forget_erases: std::sync::atomic::AtomicBool::new(false),
                 pid: Mutex::new(Some(4711)),
                 state: Mutex::new(state),
                 stops: Mutex::new(stops.iter().copied().collect()),
@@ -2493,6 +2515,10 @@ mod tests {
 
         fn stops_left(&self) -> usize {
             self.0.stops.lock().unwrap().len()
+        }
+
+        fn forgets(&self) -> usize {
+            self.0.forgets.load(Ordering::SeqCst)
         }
 
         fn says(&self, command: &str) -> String {
@@ -2517,7 +2543,8 @@ mod tests {
                 let id = HeldId::from_bytes([1; 16]);
                 let row = state.map_or_else(String::new, |state| {
                     // The first helpers call a session lost also when nobody could tell.
-                    let state = if older && state == "orphaned" {
+                    let keep = self.0.keep_orphaned.load(Ordering::SeqCst);
+                    let state = if older && !keep && state == "orphaned" {
                         "lost"
                     } else {
                         state
@@ -2539,6 +2566,9 @@ mod tests {
             }
             if command.contains("hold-forget") {
                 self.0.forgets.fetch_add(1, Ordering::SeqCst);
+                if self.0.forget_erases.load(Ordering::SeqCst) {
+                    *state = None;
+                }
                 return WHOLE.into();
             }
             assert!(command.contains("hold-stop"), "{command}");
@@ -2551,6 +2581,7 @@ mod tests {
                     *state = None;
                     WHOLE.into()
                 }
+                Stop::ClaimsEnds => WHOLE.into(),
             }
         }
     }
@@ -2702,6 +2733,51 @@ mod tests {
                 assert!(over.is_ok(), "{what}: it is tried for ever");
                 assert_eq!((store.ending(), host.stops_left()), (left, 0), "{what}");
             }
+        }
+    }
+
+    /// A legacy helper may erase an unknown loss on forget. If the stop says
+    /// it is over but the list still cannot tell, it must not be forgotten.
+    #[tokio::test(start_paused = true)]
+    async fn a_legacy_helper_cannot_destroy_an_ambiguous_loss_before_forget() {
+        use Stop::ClaimsEnds;
+        for (state, keep_orphaned) in [("lost", false), ("orphaned", true)] {
+            let what = format!("legacy {state}");
+            let host = FakeHost::new(Some(state), &[ClaimsEnds; 3]);
+            host.0.older.store(true, Ordering::SeqCst);
+            host.0.keep_orphaned.store(keep_orphaned, Ordering::SeqCst);
+            host.0.forget_erases.store(true, Ordering::SeqCst);
+            *host.0.pid.lock().unwrap() = None;
+            let store = Arc::new(PausedStore::default());
+            store.go(true);
+            let shells = shells(Arc::new(host.clone()), &store);
+            let saved = saved_host();
+            let id = HeldId::from_bytes([1; 16]);
+            let mut record = HostSession::new(id, &saved, &HeldNote::default());
+            record.helper = Some("0.0.6".to_owned());
+            shells.save(record).await.unwrap();
+            shells.end_later(id, &saved.id, false).await;
+            let over = async {
+                while store.ending() == Some(true) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            };
+            let over = tokio::time::timeout(Duration::from_secs(300), over).await;
+            assert!(over.is_ok(), "{what}: it is tried for ever");
+            assert_eq!(host.forgets(), 0, "{what}: hidden record is not erased");
+            assert_eq!(
+                *host.0.state.lock().unwrap(),
+                Some(state),
+                "{what}: the session's record stays"
+            );
+            assert!(
+                store
+                    .load()
+                    .unwrap()
+                    .iter()
+                    .any(|one| one.id == id.to_string()),
+                "{what}: the local row stays for the next start"
+            );
         }
     }
 

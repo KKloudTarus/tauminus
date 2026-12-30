@@ -2304,8 +2304,9 @@ mod unix_tests {
     }
 
     /// A start that is refused takes the lock file of the dead holder with it.
+    /// The same-boot loss stays until it is confirmed or its tab is closed.
     #[test]
-    fn a_dead_session_gets_old_also_without_its_lock_file() {
+    fn a_dead_session_without_its_lock_file_keeps_its_loss_until_confirmed() {
         let dir = TestDir::new();
         let folder = dir.path().join("hold");
         sys::create_private_dir(&folder).unwrap();
@@ -2327,7 +2328,9 @@ mod unix_tests {
         files.note_record(&record).unwrap();
         assert_eq!(entries(&folder).unwrap().0[0].state, State::Orphaned);
         drop(program);
-        assert_eq!(entries(&folder).unwrap().0.len(), 0);
-        assert_eq!(files.known(), Known::Nothing);
+        let listed = entries(&folder).unwrap().0;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].state, State::Lost);
+        assert!(files.known().record().is_some());
     }
 }

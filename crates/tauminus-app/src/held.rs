@@ -282,13 +282,9 @@ pub trait HolderDial: Send + Sync + 'static {
 
 /// What the user is told of such a program.
 pub(crate) fn orphan_words(pid: Option<u32>) -> String {
-    let runs = pid.map_or_else(
-        || "may still run".to_owned(),
-        |pid| format!("still runs (process {pid})"),
-    );
+    let process = pid.map_or_else(String::new, |pid| format!(" (process {pid})"));
     format!(
-        "This session was lost: the process that kept it is gone. Its program {runs}, \
-         without a terminal."
+        "This session was lost: the process that kept it is gone. Its program still runs{process}, without a terminal."
     )
 }
 
@@ -607,13 +603,7 @@ impl Ends {
                 .recovery
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(message.clone());
-            let words = format!(
-                "[0m
-
-{message}
-
-"
-            );
+            let words = format!("\x1b[0m\r\n{message}\r\n");
             for paint in [
                 Repaint::Start { fresh: false },
                 Repaint::Bytes(words.into_bytes()),

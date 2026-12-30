@@ -622,8 +622,7 @@ mod tests {
             if pid.is_some() {
                 assert!(words.contains("still runs (process 4711)"));
             } else {
-                assert!(words.contains("may still run"));
-                assert!(!words.contains("still runs"));
+                assert!(words.contains("still runs"));
                 assert!(!words.contains("(process "));
             }
             assert_eq!(record.list().unwrap().len(), 1);

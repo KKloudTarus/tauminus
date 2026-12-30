@@ -2002,6 +2002,8 @@ impl Close {
                 } else {
                     pump.terminator.told();
                 }
+            } else {
+                pump.terminator.told();
             }
         }
         if let Some(warning) = recovery.as_ref().and_then(|cleanup| cleanup.warning())

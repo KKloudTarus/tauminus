@@ -49,7 +49,7 @@ xattr = "1.6.1"
 
 [dev-dependencies]
 tauminus-app = { workspace = true, features = ["testing"] }
-tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 
 [target.'cfg(windows)'.dependencies]
 # Sockets of the processes that hold a shell (ADR 0053), as the guard helper
