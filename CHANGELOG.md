@@ -122,6 +122,10 @@ and this project adheres to
   retrying after repeated complete but inconclusive lists spanning a minute.
   Its warning stays for review at the next start, before it can be dismissed
   ([#1294](https://github.com/KKloudTarus/tauminus/issues/1294)).
+- Closing a tab on a saved host no longer forgets a session that still runs when
+  the app does not know its folder, or when another lookup found it in a new
+  folder during the close
+  ([#1297](https://github.com/KKloudTarus/tauminus/issues/1297)).
 
 - A running session on a saved host keeps its recovery record when saving a
   newly found folder fails, for example on a full disk. The app saves it again

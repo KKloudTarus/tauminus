@@ -470,6 +470,13 @@ Windows 10 was not measured.
   minute, stop the ending retry but keep its row. With the existing backoff and
   immediate answers this takes 62 seconds. The next app start shows the retained
   warning; this does not reopen the closed tab in the current run.
+- Each try to end a session asks about the folder its row names by then, not the
+  one it had when the tab closed: another lookup may have found the session
+  meanwhile. A row of an earlier run without any folder or socket says nothing
+  about where the session is, so a complete list without it does not end the
+  retry; the one-minute rule above applies. Only a session that this run opened,
+  and whose start no host answered yet, may be over without a known folder:
+  nobody attached to it, so its program never ran.
 - Looking for a session that is still in use follows the same rule. The app takes
   the confirmation back before it asks the host for a list, and gives it back when
   the list does not name another folder, also when the tab closes meanwhile. A
