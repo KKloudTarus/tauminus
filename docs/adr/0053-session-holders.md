@@ -211,9 +211,12 @@ The app says that a session is over only when it knows. These are different:
   group in front `SIGHUP`, and `SIGKILL` if the program stays. A job in it that
   ignores `SIGHUP`, as one started with `nohup` does, goes on after the shell is
   gone. Any terminal does the same.
-- A tab that closes while it still looks for its session ends it too. If the
-  session cannot be reached by then, the app says that its process may still run,
-  and it gets a tab again once the window reloads.
+- A tab that closes while it still looks for its session ends it too. If cleanup
+  leaves a recovery warning nobody has read, closing the tab does not acknowledge
+  it. The closed tab stays out of automatic restore during the current app run;
+  the durable warning is available after the app restarts. Display acknowledgement
+  and successful cleanup remove the warning. A refused informed cleanup can be
+  retried.
 - "Quit and end terminals" ends the terminals that the question names, and waits
   for that 10 seconds at most before the app is gone. One that a tab could not
   show, or that waits behind **Restore session**, was not named and goes on. What
