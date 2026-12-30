@@ -1770,8 +1770,10 @@ describe("opening an Agents row", () => {
         const next = await setup({ store: workspace, sessions });
         await show(next.app);
         await settle();
-        const front = next.app.workspace.activeTab!.id;
-        expect(front).not.toBe(next.app.agentActivity.agentPane(key)?.tab.id);
+        expect(next.app.workspace.activeTab?.id).toBe("shell");
+        const agent = next.app.agentActivity.agentPane(key);
+        expect(agent?.tab.id).toBe("agent");
+        expect(next.app.workspace.terminal(agent!.pane)?.getStatus().kind).toBe("running");
         expect(next.lifecycle.doneClicks).toEqual([]);
       },
     );
@@ -1800,23 +1802,97 @@ describe("opening an Agents row", () => {
       },
     );
 
-    it("keeps the click when the person presses its agent, with the keyboard nowhere before", async () => {
-      const { app, lifecycle, terminal, focused } = await attachedUnsaved(
-        "another tab cannot be read",
-      );
-      const { activeElement } = document;
-      if (activeElement instanceof HTMLElement) activeElement.blur();
-      expect(document.activeElement).toBe(document.body);
-      const { element } = terminal.terminal;
-      element!.dispatchEvent(new WheelEvent("wheel", { deltaY: 10, bubbles: true }));
-      await settle();
-      expect(lifecycle.doneClicks).toEqual([]);
-      await userEvent.click(element!);
+    it.each(["at once", "after a scroll"])(
+      "keeps the click when the person, with the keyboard nowhere, presses its agent %s",
+      async (how) => {
+        const { app, lifecycle, terminal, focused } = await attachedUnsaved(
+          "another tab cannot be read",
+        );
+        const { activeElement } = document;
+        if (activeElement instanceof HTMLElement) activeElement.blur();
+        expect(document.activeElement).toBe(document.body);
+        const { element } = terminal.terminal;
+        if (how === "after a scroll")
+          element!.dispatchEvent(new WheelEvent("wheel", { deltaY: 10, bubbles: true }));
+        await settle();
+        const typed: string[] = [];
+        terminal.terminal.onData((data) => typed.push(data));
+        expect(lifecycle.doneClicks).toEqual([]);
+        await userEvent.click(element!);
+        await focusIn(focused);
+        await userEvent.keyboard("dev");
+        await settle();
+        expect(typed.join("")).toBe("dev");
+        expect(app.workspace.activeTab?.focused).toBe(focused);
+        expect(lifecycle.doneClicks).toEqual([]);
+      },
+    );
+
+    it.each([
+      ["More host actions", "is there"],
+      ["Needs input", "is there"],
+      ["Search hosts", "is there"],
+      ["More host actions", "expired"],
+    ])(
+      "ends the click once the person goes to %s while the offer of Restore session %s",
+      async (where, offer) => {
+        const { app, lifecycle, answer, go, loaded } = await heldRestore();
+        await show(app);
+        await loaded();
+        await searchHostsShown();
+        const { focused } = app.workspace.activeTab!;
+        app.workspace.terminal(focused)!.focus();
+        await focusIn(focused);
+        lifecycle.openAgentNotice(key);
+        await expect.element(restoreButton()).toBeVisible();
+        const there = offer === "is there" ? 1 : 0;
+        await vi.waitUntil(() => restoreButton().elements().length === there, { timeout: 9000 });
+        await settle();
+        expect(lifecycle.doneClicks).toEqual([]);
+        await goTo(where);
+        await waitFor(() => expect(lifecycle.doneClicks).toEqual([1]));
+        // The offer still works, for no click.
+        await settle();
+        expect(restoreButton().elements()).toHaveLength(there);
+        go();
+        await userEvent.keyboard("{Escape}");
+        if (there === 1) await restoreButton().click();
+        answer.resolve?.(session());
+        const opened = () =>
+          app.workspace.activeTab?.id === app.agentActivity.agentPane(key)?.tab.id;
+        await vi.waitUntil(() => there === 0 || opened());
+        await settle();
+        expect(lifecycle.doneClicks).toEqual([1]);
+      },
+      20_000,
+    );
+
+    it("keeps the click while Tab passes Search hosts on the way to Restore session", async () => {
+      const { app, lifecycle, answer, go, loaded } = await heldRestore();
+      await show(app);
+      await loaded();
+      await searchHostsShown();
+      const { focused } = app.workspace.activeTab!;
+      app.workspace.terminal(focused)!.focus();
       await focusIn(focused);
-      await userEvent.keyboard("dev");
+      lifecycle.openAgentNotice(key);
+      await expect.element(restoreButton()).toBeVisible();
+      await tabTo(searchHosts().element());
       await settle();
-      expect(app.workspace.activeTab?.focused).toBe(focused);
       expect(lifecycle.doneClicks).toEqual([]);
+      // A press on what the offer says is no press elsewhere.
+      await userEvent.click(
+        restoreButton().element().closest(".tm-toast")!.querySelector(".tm-toast-text")!,
+      );
+      await tabTo(restoreButton().element());
+      await userEvent.keyboard("{Enter}");
+      go();
+      await waitFor(() => expect(app.agentActivity.agentPane(key)).toBeDefined());
+      await settle();
+      expect(lifecycle.doneClicks).toEqual([]);
+      answer.resolve?.(session());
+      await waitFor(() => expect(lifecycle.doneClicks).toEqual([1]));
+      expect(app.workspace.activeTab?.id).toBe(app.agentActivity.agentPane(key)?.tab.id);
     });
 
     it("ends the click that waits for a save once its agent ended", async () => {
@@ -4682,6 +4758,14 @@ async function goTo(where: string) {
   }
   const name = where === "Needs input" ? "Nothing needs attention" : where;
   await page.getByRole("button", { name, exact: true }).click();
+}
+
+/** Goes to `target` with Tab, from the element before it. */
+async function tabTo(target: Element) {
+  const all = Array.from(document.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(onScreen);
+  all[all.findIndex((one) => one === target) - 1]!.focus();
+  await userEvent.keyboard("{Tab}");
+  expect(document.activeElement).toBe(target);
 }
 
 /** Closes the page as a reload does, with nothing said about the click by that. */

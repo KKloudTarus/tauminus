@@ -314,31 +314,41 @@ export class AgentActivityController {
       setTimeout(check);
     };
     const wheel = ({ target }: Event) => void touched(target);
+    // Tab may pass a field on the way to Retry or to the offer.
+    let tabbing = false;
+    const key = ({ key: pressedKey }: KeyboardEvent) => {
+      if (pressedKey !== "Tab" || !(this.offersRetry || this.offersRestore)) return;
+      tabbing = true;
+      setTimeout(() => (tabbing = false));
+    };
     const moved = () => {
+      if (tabbing) return;
       const field = isTextField(document.activeElement) && !overlayHasFocus();
       if (field || this.#click?.used) check();
     };
     window.addEventListener("pointerdown", pressed, true);
     window.addEventListener("click", pressed, true);
     window.addEventListener("wheel", wheel, { capture: true, passive: true });
+    window.addEventListener("keydown", key, true);
     window.addEventListener("focusin", moved, true);
     return () => {
       window.removeEventListener("pointerdown", pressed, true);
       window.removeEventListener("click", pressed, true);
       window.removeEventListener("wheel", wheel, true);
+      window.removeEventListener("keydown", key, true);
       window.removeEventListener("focusin", moved, true);
     };
   }
 
   #checkPlace(): void {
     const click = this.#click;
-    // The offer of Restore session stays there, wherever the person goes.
-    if (!click || click.offered || this.noneSinceNotice()) return;
+    if (!click || this.noneSinceNotice()) return;
     if (this.#atAgent(click)) {
       click.used = true;
       return;
     }
-    if (click.waitsForPane || click.stopPane) this.#endClick();
+    // An offer of Restore session stays there and still works, but no later page makes it again.
+    if (click.offered || click.waitsForPane || click.stopPane) this.#endClick();
     // Its agent may still open, but behind.
     else click.done();
   }
@@ -357,7 +367,7 @@ export class AgentActivityController {
 
   /** Whether Restore session is there for a clicked notice, so that keys may be on their way to it. */
   get offersRestore(): boolean {
-    return this.#click?.offered === true;
+    return this.#click?.offered === true && document.querySelector("[data-for-notice]") !== null;
   }
 
   /**
@@ -388,7 +398,8 @@ export class AgentActivityController {
       },
       decline: () => {
         if (click && this.#click === click) this.#endClick();
-        else this.#checkPlace();
+        // The press was on the older offer, not on something newer than this one.
+        else if (!this.#click?.offered) this.#checkPlace();
       },
     };
   }
