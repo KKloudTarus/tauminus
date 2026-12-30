@@ -3289,6 +3289,51 @@ mod tests {
         assert_eq!(remaining.front().unwrap().0, "hold-stop");
     }
 
+    /// The disk may refuse the confirmation that a failed try gives back.
+    #[tokio::test]
+    async fn the_next_try_saves_a_confirmation_that_could_not_be_given_back() {
+        let id = HeldId::from_bytes([73; 16]);
+        let rows = Arc::new(Rows::default());
+        let store = Arc::new(FlakyRows {
+            inner: rows.clone(),
+            fail: std::sync::atomic::AtomicBool::new(false),
+        });
+        let mut row = ending_row(id, true);
+        row.folder = Some("/old".into());
+        row.folder_confirmed = true;
+        let shells = shells_with(store.clone(), &row);
+        let weak = Arc::downgrade(&shells.0);
+        let (gate, asked) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let broken = || ("hold-list", "cut off".to_owned());
+        let holders = HostHolders::new(Arc::new(Open {
+            connection: Arc::new(ScriptedHost::gated(
+                vec![broken(), broken()],
+                gate.clone(),
+                asked.clone(),
+            )),
+            helper: "/guard".into(),
+            nonce: Arc::new(|| Ok([0; 32])),
+        }));
+        let mut folder = row.folder.clone();
+        let (first, ()) =
+            tokio::join!(end_attempt(&weak, &holders, id, None, &mut folder), async {
+                asked.notified().await;
+                store.fail.store(true, Ordering::SeqCst);
+                gate.notify_one();
+            });
+        assert!(first.is_err());
+        assert!(!rows.load().unwrap()[0].folder_confirmed);
+
+        store.fail.store(false, Ordering::SeqCst);
+        let mut folder = row.folder.clone();
+        let second = end_attempt(&weak, &holders, id, None, &mut folder).await;
+        assert!(second.is_err(), "the host still names nothing");
+        assert_eq!(rows.load().unwrap(), vec![row]);
+    }
+
     #[tokio::test]
     async fn an_explicit_ending_survives_a_late_preserving_clear() {
         let id = HeldId::from_bytes([18; 16]);

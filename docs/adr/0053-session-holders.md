@@ -464,7 +464,8 @@ Windows 10 was not measured.
   again. Before each try the app takes back on disk that the folder it knows is
   confirmed, and confirms it again when no list showed the session in a folder. So
   a found folder that could not be saved never lets the earlier one end the retry.
-  If the app exits during a try, the row can stay unconfirmed. When the session is
+  The next try writes a confirmation again that could not be saved. If the app exits
+  before that, or during a try, the row can stay unconfirmed. When the session is
   gone by then, the app goes on asking the host, every 60 seconds at most.
 - A local shell keeps `SSH_AUTH_SOCK` of the app that started it. On a host,
   `SSH_CONNECTION` and what belongs to it are removed, since they would name a
