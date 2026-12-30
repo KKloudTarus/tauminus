@@ -1181,6 +1181,18 @@ async fn end_with(
     ending_done(&shells, id);
 }
 
+/// The attempt ends here, and the session was last seen in `folder`: a later
+/// list of it without the session means that it is over.
+async fn confirm_folder(shells: &Weak<Shared>, id: HeldId, folder: Option<&str>) {
+    if let Some(folder) = folder
+        && let Some(shells) = shells.upgrade()
+    {
+        let _ = HostShells(shells)
+            .remember_folder(id, folder.to_owned())
+            .await;
+    }
+}
+
 /// One try to end the session and clear what is left of it. Fine when there
 /// is none, if the host could know: it listened at `socket` or in `folder`.
 async fn end_attempt(
@@ -1246,7 +1258,8 @@ async fn end_attempt_with(
     }
     if first.as_ref().is_some_and(|one| one.waiting) {
         // What starts its program may still be on its way. If nothing
-        // comes it ends by itself.
+        // comes it ends by itself, and a later list of its folder says so.
+        confirm_folder(shells, id, folder.as_deref()).await;
         return Err("nothing runs in it yet".into());
     }
     let state = first.map(|one| one.session.state);
@@ -1274,18 +1287,21 @@ async fn end_attempt_with(
             | KeptState::Orphaned { .. },
         ) => {
             if let Err(why) = holders.stop(id).await {
-                if let Some(folder) = folder.clone()
-                    && let Some(shells) = shells.upgrade()
-                {
-                    let _ = HostShells(shells).remember_folder(id, folder).await;
-                }
+                confirm_folder(shells, id, folder.as_deref()).await;
                 return Err(why);
             }
         }
         Some(KeptState::Ended { .. } | KeptState::Lost { .. }) => {}
     }
     holders.forget(id).await;
-    let listed = holders.listed().await?;
+    let listed = match holders.listed().await {
+        Ok(listed) => listed,
+        Err(why) => {
+            // It is over by now, and nothing showed it in another folder.
+            confirm_folder(shells, id, folder.as_deref()).await;
+            return Err(why);
+        }
+    };
     let seen = listed
         .place
         .as_ref()
@@ -1311,11 +1327,8 @@ async fn end_attempt_with(
     }
     if !listed.covers_with(socket, folder.as_deref()) || !listed.covers_folder(folder.as_deref()) {
         // A different folder says nothing about the folder just observed.
-        if observed
-            && let Some(folder) = folder.clone()
-            && let Some(shells) = shells.upgrade()
-        {
-            let _ = HostShells(shells).remember_folder(id, folder).await;
+        if observed {
+            confirm_folder(shells, id, folder.as_deref()).await;
         }
         return Err("the host does not have its folder".into());
     }
@@ -2040,6 +2053,45 @@ mod tests {
         assert_eq!(folder.as_deref(), Some("/saved"));
         assert_eq!(rows.load().unwrap()[0].folder.as_deref(), Some("/saved"));
         assert_eq!(shells.known()[0].folder.as_deref(), Some("/saved"));
+    }
+
+    /// Both leave the attempt after the session was seen in the folder, and
+    /// its next list there no longer has it.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_gone_after_an_unfinished_attempt_leaves_no_row() {
+        let id = HeldId::from_bytes([27; 16]);
+        let saved = r#"{"folder":"/saved","missing":false}"#;
+        let seen = |state| {
+            whole(&format!(
+                "{saved}\n{{\"id\":\"{id}\",\"state\":\"{state}\"}}"
+            ))
+        };
+        let given_up = vec![("hold-list", seen("waiting"))];
+        let unanswered = vec![
+            ("hold-list", seen("running")),
+            ("hold-stop", whole("")),
+            ("hold-forget", whole("")),
+            ("hold-list", String::new()),
+        ];
+        for (what, mut replies) in [
+            ("nothing ran in it yet", given_up),
+            ("the last list failed", unanswered),
+        ] {
+            let rows = Arc::new(Rows::default());
+            let shells = shells_with(rows.clone(), &ending_row(id, true));
+            replies.push(("hold-list", whole(saved)));
+            let ending = end(
+                Arc::downgrade(&shells.0),
+                scripted(replies),
+                id,
+                Some("/saved/one.sock".into()),
+                None,
+            );
+            let over = tokio::time::timeout(Duration::from_secs(10), ending).await;
+            assert!(over.is_ok(), "{what}");
+            assert_eq!(rows.load().unwrap(), [], "{what}");
+            assert!(shells.known().is_empty(), "{what}");
+        }
     }
 
     #[tokio::test]
