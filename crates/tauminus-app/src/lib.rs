@@ -100,8 +100,8 @@ pub use project_files::{
     ProjectListing, ProjectScope, RangeOutcome, ReadOutcome, SaveGate, WriteOptions, WriteOutcome,
 };
 pub use projects::{
-    AddedProject, BROWSE_LIMIT, Browse, BrowsedFolder, ForgeLookup, GitInfo, PathRefusal,
-    ProjectEntry, ProjectMark, Projects, ProjectsError, TaskCheckout, TaskWorktree,
+    AddedProject, AgentWorktree, BROWSE_LIMIT, Browse, BrowsedFolder, ForgeLookup, GitInfo,
+    PathRefusal, ProjectEntry, ProjectMark, Projects, ProjectsError, TaskCheckout, TaskWorktree,
     TaskWorktreeError,
 };
 pub use serial::SerialSessions;
