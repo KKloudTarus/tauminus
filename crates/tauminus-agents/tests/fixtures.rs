@@ -2044,22 +2044,18 @@ fn other_questions(steps: Vec<(u64, Then)>) -> usize {
     let mut now = tokio::time::Instant::now();
     let mut told = Vec::new();
     let end = (5000, Then::Shows(String::new()));
-    let mut on = true;
     for (after, then) in steps.into_iter().chain([end]) {
         let until = now + Duration::from_millis(after);
         while let Some(due) = pane.due(now).filter(|due| *due <= until) {
             now = now.max(due);
-            told.extend(pane.evaluate(now, HostTime(1), on.then_some(&rules)));
+            told.extend(pane.evaluate(now, HostTime(1), Some(&rules)));
         }
         now = until;
         match then {
             Then::Shows(screen) => pane.feed(screen.as_bytes(), HostTime(1), &mut told),
             Then::Resized(cols) => pane.resize(size(cols)),
             Then::RulesOff => {
-                on = false;
-                pane.rules_changed();
                 told.extend(pane.evaluate(now, HostTime(1), None));
-                on = true;
                 pane.rules_changed();
             }
         }

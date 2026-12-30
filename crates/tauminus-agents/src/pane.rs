@@ -92,10 +92,10 @@ pub struct PaneScreen {
     idle: Option<(Arc<RuleSet>, Box<str>, Instant)>,
     /// A CLI typed by hand: no rule matching for long means Idle.
     typed_by_hand: bool,
-    /// The question last asked, until the rules report something else.
-    asked: Option<String>,
-    /// `asked` may be half drawn, or cut for the size before a resize.
-    unsettled: bool,
+    /// The question last asked, until the rules report something else, and
+    /// whether it is settled: not half drawn, nor cut for the size before a
+    /// resize.
+    asked: Option<(String, bool)>,
     /// A question not yet taken as `asked`, and since when it shows.
     asking: Option<(String, Instant)>,
     /// Since when no rule has matched, on a CLI typed by hand.
@@ -121,7 +121,6 @@ impl PaneScreen {
             idle: None,
             typed_by_hand: false,
             asked: None,
-            unsettled: false,
             asking: None,
             silent: None,
         }
@@ -338,7 +337,9 @@ impl PaneScreen {
     pub fn resize(&mut self, size: TerminalSize) {
         self.screen.resize(size);
         // The CLI can cut the same question differently at another size.
-        self.unsettled = true;
+        if let Some((_, settled)) = &mut self.asked {
+            *settled = false;
+        }
         self.dirty = true;
     }
 
@@ -476,8 +477,7 @@ impl PaneScreen {
         if matches!(report, ScreenReport::NeedsInput(_)) {
             let question = question::boxed(&self.content);
             if self.asked.is_none() {
-                self.asked.clone_from(&question);
-                self.unsettled = true;
+                self.asked = question.clone().map(|question| (question, false));
             }
             self.asking = question.map(|question| (question, now));
         } else {
@@ -499,7 +499,7 @@ impl PaneScreen {
             return None;
         }
         let question = question::boxed(&self.content)?;
-        if !self.unsettled && self.asked.as_ref() == Some(&question) {
+        if matches!(&self.asked, Some((asked, true)) if *asked == question) {
             return None;
         }
         let since = asking
@@ -509,12 +509,11 @@ impl PaneScreen {
             self.asking = Some((question, since));
             return None;
         }
-        let unsettled = std::mem::replace(&mut self.unsettled, false);
         let same = self
             .asked
-            .as_deref()
-            .is_none_or(|asked| unsettled && same_drawn(asked, &question));
-        self.asked = Some(question);
+            .as_ref()
+            .is_none_or(|(asked, settled)| !settled && same_drawn(asked, &question));
+        self.asked = Some((question, true));
         if same {
             return None;
         }

@@ -43,7 +43,7 @@ struct Agent {
 }
 
 impl Agent {
-    async fn start(cli: AgentCli) -> Self {
+    fn start(cli: AgentCli) -> Self {
         let sessions = Arc::new(SessionManager::new(SessionConfig::default()));
         let agents = Arc::new(AgentSessions::new(Arc::clone(&sessions), || HostTime(1)));
         let screens = AgentScreens::new(RuleBook::built_in(), Handle::current());
@@ -167,10 +167,11 @@ enum Replaced {
 #[tokio::test(start_paused = true)]
 async fn a_confirmation_never_answers_another_question() {
     use Replaced::{After, AfterResize, AtTheWriter};
-    let gemini = |command: &str| gemini(command, NUMBERED, 1);
-    let clis: [(AgentCli, &dyn Fn(&str) -> String); 2] =
-        [(AgentCli::GeminiCli, &gemini), (AgentCli::Codex, &codex)];
-    for (cli, ask) in clis {
+    for cli in [AgentCli::GeminiCli, AgentCli::Codex] {
+        let ask = |command: &str| match cli {
+            AgentCli::Codex => codex(command),
+            _ => gemini(command, NUMBERED, 1),
+        };
         for how in [
             After(200, 6200),
             After(200, 0),
@@ -181,7 +182,7 @@ async fn a_confirmation_never_answers_another_question() {
             AfterResize,
             AtTheWriter,
         ] {
-            let mut agent = Agent::start(cli).await;
+            let mut agent = Agent::start(cli);
             agent.shows(&ask("ping")).await;
             wait(if let After(200, _) = how { 200 } else { 2000 }).await;
             let offer = agent.offered();
@@ -239,7 +240,7 @@ async fn an_unchanged_question_takes_its_confirmation_once() {
         Some(gemini("ping", NUMBERED_NO, 2)),
     ] {
         for resized in [false, true] {
-            let mut agent = Agent::start(AgentCli::GeminiCli).await;
+            let mut agent = Agent::start(AgentCli::GeminiCli);
             agent.shows(&gemini("ping", NUMBERED, 1)).await;
             wait(200).await;
             let offer = agent.offered();
