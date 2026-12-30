@@ -200,6 +200,11 @@ test("shows each run once beside a managed session and focuses the right pane by
   await page.keyboard.press("Enter");
   await expect(backgroundTab).toHaveAttribute("aria-selected", "true");
   await expect(f.terminalInput.first()).toBeFocused();
+  await page.evaluate(() => {
+    window.tauminusSentToHost = [];
+  });
+  await page.keyboard.press("x");
+  await expect.poll(() => page.evaluate(() => window.tauminusSentToHost)).toEqual(["x"]);
 });
 
 /** Writes `name`.png when TAUMINUS_SCREENS names a folder. */

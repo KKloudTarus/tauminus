@@ -114,6 +114,9 @@ and this project adheres to
 
 ### Fixed
 
+- Terminal keyboard focus survives view reattachment while newer focus choices
+  and hidden panes keep control of the keyboard.
+
 - Agent rows found in a terminal and sessions started from the app now share
   one start order inside each group: unread results first, then the oldest
   recorded start, with a stable tiebreak. Output and status updates leave the
