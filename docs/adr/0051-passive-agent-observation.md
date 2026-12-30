@@ -456,11 +456,16 @@ request, with the reason.
 
 ### Runs known by their reports alone
 
-A CLI typed into an SSH terminal, a WSL shell or, until #1052 reads macOS
-processes, any macOS terminal runs where no process can be read (#1184).
-There the report is the only evidence, so it makes the row. This is still
-only on this computer: the reports come out of the terminal's own output, and
-nothing is installed or asked on the host.
+A CLI typed into an SSH terminal, a WSL shell or a terminal whose local
+adapter has no usable process probe runs where no process can be read
+(#1184). On local macOS the adapter reads processes where it can (#1052);
+those panes are claimed by the observer. Report-only tracking is selected
+at attach when the probe root is absent or the backend is unsupported. A
+later process-read failure leaves the pane observer-owned; a report alone
+cannot identify its CLI before a process is bound. For a report-only pane
+the report is the only evidence, so it makes the row. This is still only on this computer: the
+reports come out of the terminal's own output, and nothing is installed or
+asked on the host.
 
 The session path picks the kind at attach. An SSH session, and a local one
 whose stream minted no probe root or whose backend is unsupported, is claimed

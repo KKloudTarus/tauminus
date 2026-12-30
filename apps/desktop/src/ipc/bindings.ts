@@ -3406,6 +3406,11 @@ export type ObservedAgentView = {
 	sessionId: SessionHandle,
 	/**  The observer's epoch for the pane binding. */
 	generation: number,
+	/**
+	 *  Stable chronological sort key, compared lexically. The same format as
+	 *  a managed session's `startOrder`.
+	 */
+	startOrder: string,
 	/**  The product catalog's id for the CLI. */
 	cliId: string,
 	activity: ActivityView,
