@@ -3125,7 +3125,7 @@ async fn another_question_on_the_screen_is_a_new_request_unless_the_agent_report
     let web = host("web");
     let key = started(&world, &web, 1);
     let screen = |seq| Evidence::Screen(stamp(seq), ScreenReport::NeedsInput(None));
-    let rule = || RuleRef {
+    let rule = || crate::ports::RuleRef {
         agent: "claude-code".into(),
         version: "1".into(),
         rule: "ask".into(),
