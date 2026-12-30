@@ -891,7 +891,7 @@ describe("a terminal tab chosen by name in the palette, with Home's notes.txt in
       await settle();
       expect(made.editor!.getSnapshot().asking).toBeUndefined();
       await expect
-        .element(page.getByRole("dialog", { name: /Save changes/u }))
+        .element(page.getByRole("dialog", { name: "Unsaved changes in notes.txt" }))
         .not.toBeInTheDocument();
       expect(made.editor!.getSnapshot().docs.get("home")).toMatchObject({
         path: "notes.txt",
@@ -942,7 +942,7 @@ describe("a terminal tab chosen by name in the palette, with Home's notes.txt in
     expect(opened).not.toHaveBeenCalled();
     expect(made.editor!.getSnapshot().docs.get("home")).toEqual(source);
     await expect
-      .element(page.getByRole("dialog", { name: /Save changes/u }))
+      .element(page.getByRole("dialog", { name: "Unsaved changes in notes.txt" }))
       .not.toBeInTheDocument();
     await userEvent.keyboard("j");
     await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
@@ -2138,7 +2138,7 @@ describe("a file chosen from Hosts on a phone while notes.txt saves by itself, t
       dirty: false,
     });
     await expect
-      .element(page.getByRole("dialog", { name: /Save changes/u }))
+      .element(page.getByRole("dialog", { name: "Unsaved changes in notes.txt" }))
       .not.toBeInTheDocument();
   });
 
@@ -2393,7 +2393,9 @@ async function expectSavedNotesAfterTerminalChoice(
     path: "notes.txt",
     dirty: false,
   });
-  await expect.element(page.getByRole("dialog", { name: /Save changes/u })).not.toBeInTheDocument();
+  await expect
+    .element(page.getByRole("dialog", { name: "Unsaved changes in notes.txt" }))
+    .not.toBeInTheDocument();
 }
 
 async function chooseTerminalAfterWrite(
@@ -2554,7 +2556,9 @@ async function expectPhoneNotesSavedAndVisible(
     path: "notes.txt",
     dirty: false,
   });
-  await expect.element(page.getByRole("dialog", { name: /Save changes/u })).not.toBeInTheDocument();
+  await expect
+    .element(page.getByRole("dialog", { name: "Unsaved changes in notes.txt" }))
+    .not.toBeInTheDocument();
 }
 
 type MadeWithEditor = Pick<Awaited<ReturnType<typeof behindSaveWithReleaseReview>>, "editor">;
@@ -2670,7 +2674,7 @@ describe("New local terminal on the desktop while a kept plans.txt waits behind 
     await settle();
     expect(made.editor!.getSnapshot().asking).toBeUndefined();
     await expect
-      .element(page.getByRole("dialog", { name: /Save changes/u }))
+      .element(page.getByRole("dialog", { name: "Unsaved changes in notes.txt" }))
       .not.toBeInTheDocument();
     expect(made.editor!.getSnapshot().docs.get("home")).toMatchObject({
       path: "notes.txt",
@@ -2682,6 +2686,313 @@ describe("New local terminal on the desktop while a kept plans.txt waits behind 
     window.tauminusSentToHost = [];
     await userEvent.keyboard("j");
     await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
+  });
+});
+
+/** Starts notes.txt's automatic save and holds its next timer. */
+async function startAutoNotesSave(saving: ReturnType<typeof holdFileSave>) {
+  await expect.poll(() => saving.save.mock.calls.length, { timeout: 3000 }).toBe(1);
+  return holdAutoSave();
+}
+
+/** Starts notes.txt's manual save. */
+async function startManualNotesSave(saving: ReturnType<typeof holdFileSave>) {
+  await userEvent.keyboard("{Control>}s{/Control}");
+  await waitFor(() => expect(saving.save).toHaveBeenCalled());
+  return undefined;
+}
+
+/** Home's notes.txt over a local terminal; `panes` 2 splits it to the right once. */
+async function desktopNotesBehindTerminal(autoSave: boolean, panes: 1 | 2 = 1) {
+  const made = await paneless({ notes: true, inspectNotes: true, autoSave });
+  expect(made.app.workspace.newTab(HOME_TERMINAL).ok).toBe(true);
+  const terminalId = made.app.workspace.activeTab?.id;
+  expect(terminalId).toBeDefined();
+  await waitFor(() => expect(made.app.workspace.activeTab?.id).toBe(terminalId));
+  expect(panes === 1 || made.app.workspace.split("row").ok).toBe(true);
+  const tab = made.app.workspace.activeTab!;
+  await waitFor(() => {
+    for (const pane of paneIds(tab.root))
+      expect(made.app.workspace.terminal(pane)?.getStatus().kind).toBe("running");
+  });
+  made.app.tabs.setFileBehind("home", false);
+  await expect.element(notesText()).toBeVisible();
+  const current = made.app.workspace.activeTab!;
+  return {
+    ...made,
+    oldPanes: paneIds(current.root),
+    focusedBefore: current.focused,
+  };
+}
+
+/** Edits notes.txt ("u" then "v"), holds its save, and clicks kept plans.txt with its lookup held. */
+async function desktopKeptPlansBehindSave(autoSave: boolean, panes: 1 | 2 = 1) {
+  const made = await desktopNotesBehindTerminal(autoSave, panes);
+  made.app.tabs.fileTab("home", "plans.txt", "keep");
+  const content = notesText().element();
+  const view = content instanceof HTMLElement ? EditorView.findFromDOM(content) : null;
+  if (!view) throw new Error("no editor view");
+  const base = view.state.doc.toString();
+  view.dispatch({ selection: { anchor: view.state.doc.length } });
+  view.focus();
+  const saving = holdFileSave(made.files!);
+  await userEvent.keyboard("u");
+  const timers = autoSave ? await startAutoNotesSave(saving) : await startManualNotesSave(saving);
+  await userEvent.keyboard("v");
+  expect(view.state.doc.toString()).toBe(`${base}uv`);
+  let releaseLookup!: () => void;
+  const lookup = new Promise<string>((resolve) => {
+    releaseLookup = () => resolve("test");
+  });
+  const context = vi.spyOn(made.inspector!.client, "context").mockReturnValue(lookup);
+  onTestFinished(() => context.mockRestore());
+  const opened = vi.spyOn(made.editor!, "open");
+  onTestFinished(() => opened.mockRestore());
+  await page.getByRole("tab", { name: "plans.txt, file", exact: true }).click();
+  await waitFor(() => expect(context).toHaveBeenCalled());
+  return { ...made, view, base, saving, timers, releaseLookup, opened };
+}
+
+/** Runs a desktop pane command from the palette and says which panes it chose. */
+async function chooseDesktopPane(
+  app: Workbench,
+  made: { oldPanes: readonly PaneId[]; focusedBefore: PaneId },
+  command: "Split pane down" | "Split pane right" | "Focus pane on the left",
+) {
+  const before = app.workspace.activeTab!;
+  await choosePaletteCommand(app, new RegExp(`^${command}`, "u"));
+  const after = app.workspace.activeTab!;
+  expect(after.id).toBe(before.id);
+  const chosen =
+    command === "Focus pane on the left"
+      ? made.oldPanes.find((pane) => pane !== made.focusedBefore)!
+      : paneIds(after.root).find((pane) => !made.oldPanes.includes(pane))!;
+  const other = command === "Focus pane on the left" ? made.focusedBefore : made.oldPanes[0]!;
+  expect(after.focused).toBe(chosen);
+  return { chosen, other };
+}
+
+/** The chosen pane is visible and focused, gets one `j`, and the other pane none. */
+async function expectChosenPaneOnlyJ(
+  made: { app: Workbench; backend: Listed },
+  chosen: PaneId,
+  other: PaneId,
+) {
+  await waitFor(() => expect(paneView(chosen)?.checkVisibility()).toBe(true));
+  await waitFor(() => expect(paneView(chosen)?.contains(document.activeElement)).toBe(true));
+  await waitFor(() => expect(notesText().query()?.checkVisibility() ?? false).toBe(false));
+  await settle();
+  window.tauminusSentToHost = [];
+  await userEvent.keyboard("j");
+  await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
+  await waitFor(() => expect(screen(made.app, chosen)).toContain("j"));
+  expect(screen(made.app, other)).not.toContain("j");
+}
+
+/** After an automatic save choice: both edits save, the file is clean, and no question opens. */
+async function expectAutoNotesSaved(made: Awaited<ReturnType<typeof desktopKeptPlansBehindSave>>) {
+  made.saving.release();
+  await waitFor(() => expect(made.editor!.getSnapshot().docs.get("home")?.saving).toBe(false));
+  made.timers!.run();
+  await expect.poll(() => made.saving.save.mock.calls.length, { timeout: 3000 }).toBe(2);
+  await waitFor(() => expect(made.editor!.getSnapshot().docs.get("home")?.dirty).toBe(false));
+  expect(made.editor!.getSnapshot().asking).toBeUndefined();
+  expect(made.view.state.doc.toString()).toBe(`${made.base}uv`);
+  const saved = await openedText(made.files!, "notes.txt");
+  expect(new TextDecoder().decode(saved.bytes)).toBe(`${made.base}uv`);
+}
+
+/** After a manual save choice: only the held write lands, v stays in the buffer, and no question opens. */
+async function expectManualNotesKept(made: Awaited<ReturnType<typeof desktopKeptPlansBehindSave>>) {
+  made.saving.release();
+  await waitFor(() => expect(made.editor!.getSnapshot().docs.get("home")?.saving).toBe(false));
+  await settle();
+  expect(made.editor!.getSnapshot().asking).toBeUndefined();
+  expect(made.editor!.getSnapshot().docs.get("home")).toMatchObject({
+    path: "notes.txt",
+    dirty: true,
+  });
+  expect(made.view.state.doc.toString()).toBe(`${made.base}uv`);
+  expect(made.saving.save).toHaveBeenCalledTimes(1);
+  const saved = await openedText(made.files!, "notes.txt");
+  expect(new TextDecoder().decode(saved.bytes)).toBe(`${made.base}u`);
+}
+
+/** Lets plans.txt's lookup finish; the open waits behind the held write. */
+async function releaseLookupBeforePaneChoice(
+  made: Awaited<ReturnType<typeof desktopKeptPlansBehindSave>>,
+) {
+  made.releaseLookup();
+  await waitFor(() =>
+    expect(made.opened).toHaveBeenCalledWith(expect.objectContaining({ path: "plans.txt" })),
+  );
+}
+
+/** Lets plans.txt's lookup finish after the pane choice and checks the open was dropped. */
+async function releaseLookupAfterPaneChoice(
+  made: Awaited<ReturnType<typeof desktopKeptPlansBehindSave>>,
+) {
+  made.releaseLookup();
+  await settle();
+  expect(made.opened).not.toHaveBeenCalled();
+}
+
+describe("desktop pane commands with plans.txt waiting behind notes.txt", () => {
+  it.each([
+    ["Split pane down", 1, true, "before"],
+    ["Split pane down", 1, false, "before"],
+    ["Split pane down", 1, true, "after"],
+    ["Split pane down", 1, false, "after"],
+    ["Split pane right", 1, true, "before"],
+    ["Split pane right", 1, false, "before"],
+    ["Split pane right", 1, true, "after"],
+    ["Split pane right", 1, false, "after"],
+    ["Focus pane on the left", 2, true, "before"],
+    ["Focus pane on the left", 2, false, "before"],
+    ["Focus pane on the left", 2, true, "after"],
+    ["Focus pane on the left", 2, false, "after"],
+  ] as const)(
+    "%s with auto save %s chosen %s the write returns keeps the file behind and gives only the chosen pane one key",
+    async (command, panes, autoSave, when) => {
+      expect.hasAssertions();
+      const made = await desktopKeptPlansBehindSave(autoSave, panes);
+      if (when === "before") await releaseLookupBeforePaneChoice(made);
+      else {
+        made.saving.release();
+        await expectSaveSettled(made);
+        await settle();
+      }
+      const { chosen, other } = await chooseDesktopPane(made.app, made, command);
+      if (when === "after") await releaseLookupAfterPaneChoice(made);
+      await expectChosenPaneOnlyJ(made, chosen, other);
+      if (autoSave) await expectAutoNotesSaved(made);
+      else await expectManualNotesKept(made);
+    },
+  );
+});
+
+describe("desktop pane commands with clean notes.txt in front", () => {
+  it.each([
+    ["Split pane down", 1],
+    ["Split pane right", 1],
+    ["Focus pane on the left", 2],
+  ] as const)(
+    "%s sends the clean file behind and gives only the chosen pane one key",
+    async (command, panes) => {
+      expect.hasAssertions();
+      const made = await desktopNotesBehindTerminal(false, panes);
+      const content = notesText().element();
+      const view = content instanceof HTMLElement ? EditorView.findFromDOM(content) : null;
+      if (!view) throw new Error("no editor view");
+      const text = view.state.doc.toString();
+      const save = vi.spyOn(made.files!, "save");
+      onTestFinished(() => save.mockRestore());
+      const { chosen, other } = await chooseDesktopPane(made.app, made, command);
+      await expectChosenPaneOnlyJ(made, chosen, other);
+      expect(view.state.doc.toString()).toBe(text);
+      expect(made.editor!.getSnapshot().asking).toBeUndefined();
+      expect(made.editor!.getSnapshot().docs.get("home")).toMatchObject({
+        path: "notes.txt",
+        dirty: false,
+      });
+      expect(save).not.toHaveBeenCalled();
+    },
+  );
+});
+
+describe("desktop pane commands that are refused or do not choose a pane", () => {
+  it("keeps notes.txt and its pending plans.txt open for a refused split", async () => {
+    const made = await desktopKeptPlansBehindSave(false);
+    made.releaseLookup();
+    await waitFor(() =>
+      expect(made.opened).toHaveBeenCalledWith(expect.objectContaining({ path: "plans.txt" })),
+    );
+    made.app.tabs.setWorkArea({ width: 0, height: 0 });
+    expect(made.app.commands.run("pane.splitDown")).toEqual({ status: "ran" });
+    await settle();
+    expect(made.app.getState().filesBehind.has("home")).toBe(false);
+    await expect.element(notesText()).toBeVisible();
+    made.saving.release();
+    await expectSaveSettled(made);
+    await settle();
+    expectPlansQuestion(made);
+    await expect
+      .element(page.getByRole("dialog", { name: "Unsaved changes in notes.txt" }))
+      .toBeVisible();
+  });
+
+  it("keeps notes.txt and its pending plans.txt open when there is no pane in that direction", async () => {
+    const made = await desktopKeptPlansBehindSave(false);
+    made.releaseLookup();
+    await waitFor(() =>
+      expect(made.opened).toHaveBeenCalledWith(expect.objectContaining({ path: "plans.txt" })),
+    );
+    expect(made.app.commands.run("pane.focusLeft")).toEqual({
+      status: "unavailable",
+      reason: "No pane in this direction",
+    });
+    await settle();
+    expect(made.app.getState().filesBehind.has("home")).toBe(false);
+    await expect.element(notesText()).toBeVisible();
+    made.saving.release();
+    await expectSaveSettled(made);
+    await settle();
+    expectPlansQuestion(made);
+    await expect
+      .element(page.getByRole("dialog", { name: "Unsaved changes in notes.txt" }))
+      .toBeVisible();
+  });
+
+  it("keeps notes.txt and its pending plans.txt open for a pane choice not made by the person", async () => {
+    const made = await desktopKeptPlansBehindSave(false, 2);
+    made.releaseLookup();
+    await waitFor(() =>
+      expect(made.opened).toHaveBeenCalledWith(expect.objectContaining({ path: "plans.txt" })),
+    );
+    const left = made.oldPanes.find((pane) => pane !== made.focusedBefore)!;
+    made.app.workspace.focusPane(left, { chosen: false, focusTerminal: false });
+    await settle();
+    expect(made.app.getState().filesBehind.has("home")).toBe(false);
+    await expect.element(notesText()).toBeVisible();
+    made.saving.release();
+    await expectSaveSettled(made);
+    await settle();
+    expectPlansQuestion(made);
+    await expect
+      .element(page.getByRole("dialog", { name: "Unsaved changes in notes.txt" }))
+      .toBeVisible();
+  });
+});
+
+describe("the Save changes question can be found by its exact dialog name", () => {
+  it("on the desktop", async () => {
+    const made = await desktopKeptPlansBehindSave(false);
+    made.releaseLookup();
+    await waitFor(() =>
+      expect(made.opened).toHaveBeenCalledWith(expect.objectContaining({ path: "plans.txt" })),
+    );
+    made.saving.release();
+    await expectSaveSettled(made);
+    await settle();
+    expectPlansQuestion(made);
+    const dialog = page.getByRole("dialog", { name: "Unsaved changes in notes.txt" });
+    await expect.element(dialog).toBeVisible();
+    await expect.element(dialog.getByRole("heading", { name: "Save changes?" })).toBeVisible();
+    expect(page.getByRole("dialog", { name: /Save changes/u }).query()).toBeNull();
+  });
+
+  it("on the phone", async () => {
+    const made = await chosenBehindAutoSave(() => holdAutoSave());
+    made.saving.release();
+    await waitFor(() => expect(made.editor!.getSnapshot().docs.get("home")?.saving).toBe(false));
+    await settle();
+    expect(made.editor!.getSnapshot().asking?.next).toBe("plans.txt");
+    await phoneView("More").click();
+    await page.getByRole("button", { name: "Files", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Unsaved changes in notes.txt" });
+    await expect.element(dialog).toBeVisible();
+    await expect.element(dialog.getByRole("heading", { name: "Save changes?" })).toBeVisible();
+    expect(page.getByRole("dialog", { name: /Save changes/u }).query()).toBeNull();
   });
 });
 

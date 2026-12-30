@@ -21,8 +21,10 @@ import {
   type Direction,
   type LayoutChoice,
   type PaneId,
+  type Side,
   layoutReason,
   minSpan,
+  neighbor,
   paneIds,
   splitPane as splitLayout,
 } from "@/features/workspace/layout.ts";
@@ -821,7 +823,32 @@ export class TabController {
     // The new pane shows beside the others, so a maximised pane gives way.
     if (this.#state.maximized !== undefined)
       this.#app.setState({ ...this.#state, maximized: undefined });
-    return this.opened(this.#app.workspace.split(direction, sibling));
+    const opened = this.#app.workspace.split(direction, sibling);
+    if (opened.ok) this.#showChosenPane();
+    return this.#app.say(opened);
+  }
+
+  /**
+   * Moves focus to the neighbouring pane. A desktop choice of a pane sends
+   * the open file behind it before asking for the keyboard.
+   */
+  focusNeighbor(side: Side): void {
+    if (this.#app.windowLayout.isPhone) {
+      this.#app.workspace.focusNeighbor(side);
+      return;
+    }
+    const tab = this.#app.workspace.activeTab;
+    if (!tab) return;
+    const next = neighbor(tab.root, tab.focused, side);
+    if (!next) return;
+    this.#app.workspace.focusPane(next, { focusTerminal: false });
+    this.#showChosenPane();
+  }
+
+  #showChosenPane(): void {
+    const tab = this.#app.workspace.activeTab;
+    if (!this.#app.windowLayout.isPhone && tab) this.sendFileBehind(tab.id);
+    this.#app.focusActivePane();
   }
 
   opened(opened: Opened): Opened {

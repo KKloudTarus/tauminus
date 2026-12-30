@@ -375,7 +375,7 @@ export function registerCommands(shell: Workbench): void {
         if (!tab) return NO_TAB;
         return neighbor(tab.root, tab.focused, side) ? undefined : "No pane in this direction";
       },
-      run: () => w.focusNeighbor(side),
+      run: () => shell.tabs.focusNeighbor(side),
     });
   }
   // Panes are arranged by swapping one with its neighbour and by turning a
