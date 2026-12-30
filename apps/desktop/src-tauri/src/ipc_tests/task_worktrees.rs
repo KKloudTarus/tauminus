@@ -2616,11 +2616,6 @@ fn has_words(request: &ExecRequest, words: &[&str]) -> bool {
     request.argv.windows(words.len()).any(|at| at == words)
 }
 
-fn folder_of(request: &ExecRequest) -> std::path::PathBuf {
-    let mut words = request.argv.iter().skip_while(|word| *word != "-C");
-    words.nth(1).unwrap().into()
-}
-
 fn git_now(folder: &Path, args: &[&str]) {
     let status = std::process::Command::new("git")
         .arg("-C")
