@@ -811,9 +811,7 @@ export function HostsPanel({
         <CloudMachinesDialog
           store={shell.cloudMachines}
           projects={projects.projects}
-          listCheckouts={async (id) =>
-            (await shell.projects.taskWorktrees(id)).filter((entry) => !entry.recovery)
-          }
+          listCheckouts={(id) => shell.projects.taskWorktrees(id)}
           onClose={() => setShowMachines(false)}
         />
       )}

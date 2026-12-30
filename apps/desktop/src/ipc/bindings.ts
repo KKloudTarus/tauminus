@@ -4414,14 +4414,12 @@ export type TaskWorktreeView_Deserialize = {
 	branch: string,
 	path: string,
 	identity: string | null,
-	recovery: string | null,
 };
 
 export type TaskWorktreeView_Serialize = {
 	branch: string,
 	path: string,
 	identity?: string | null,
-	recovery?: string | null,
 };
 
 /**  The colours the page draws terminals with, each as `#rrggbb`. */

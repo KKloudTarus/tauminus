@@ -127,13 +127,8 @@ export class ProjectsStore {
   publishTaskWorktrees(project: ProjectView, entries: readonly TaskWorktreeView[]): boolean {
     const current = this.#snapshot.projects.find((p) => p.id === project.id);
     if (current?.path !== project.path || current.host !== project.host) return false;
-    const checkouts = entries.filter((entry) => !entry.recovery);
-    this.#knownTasks.set(project.id, {
-      path: project.path,
-      host: project.host,
-      entries: checkouts,
-    });
-    for (const listener of this.#worktreesListeners) listener(project, checkouts);
+    this.#knownTasks.set(project.id, { path: project.path, host: project.host, entries });
+    for (const listener of this.#worktreesListeners) listener(project, entries);
     return true;
   }
 

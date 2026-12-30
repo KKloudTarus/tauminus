@@ -379,10 +379,6 @@ pub(super) fn open_pinned_file(
     Ok((file, id))
 }
 
-pub(super) fn created_file_id(file: &std::fs::File) -> io::Result<DirIdentity> {
-    file_identity(file.as_raw_handle()).map(|(_, id)| id)
-}
-
 fn file_identity(handle: RawHandle) -> io::Result<(FileInfo, DirIdentity)> {
     // SAFETY: FileInfo is the ABI-sized output buffer and contains only integers.
     let mut info: FileInfo = unsafe { std::mem::zeroed() };

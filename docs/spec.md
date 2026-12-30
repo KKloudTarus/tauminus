@@ -1611,13 +1611,10 @@ The app can update itself. It only checks agent CLIs on a host.
 - An agent run can be replayed from its recording, with its tool calls on the
   timeline (section 16).
 - Removing a worktree asks first and states whether its branch and changes
-  are kept. An agent starts at the caller's commit without an upstream or
-  setup commands. Stale branch settings block creation. On exit the app
-  removes an unchanged checkout and its branch. Changes, ignored files or
-  unfinished operations stop cleanup. After a move the checkout stays at its
-  hidden path if cleanup stops. Task worktrees lists hidden checkouts and
-  private branches with their commits. A branch that could not be deleted keeps
-  its private name. An uncertain location is marked as such.
+  are kept.
+- An agent's worktree starts at the caller's commit without an upstream or
+  setup commands. Stale branch settings block it. It stays until someone
+  removes it in Task worktrees.
 - Worktrees isolate files, not shared resources: two worktrees can still
   compete for a port, a database or a service, and the app says so when it
   sees a conflict.

@@ -8,7 +8,7 @@ mod setup;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tauminus_domain::git_status::{DiffScope, EMPTY_TREE_SHA1, EMPTY_TREE_SHA256, FileDiff};
+use tauminus_domain::git_status::{DiffScope, FileDiff};
 use tauminus_domain::{HostPath, HostRef, Project, ProjectId};
 use thiserror::Error;
 
@@ -16,7 +16,7 @@ use super::{Projects, ProjectsError};
 use crate::ProjectScope;
 use crate::git_changes::{GitChanges, GitError, ProjectAtDispatch};
 use crate::ports::{
-    BoundHostExec, DirIdentity, ExecError, ExecOutput, ExecRequest, PathPin, PinnedFile, ProjectFs,
+    BoundHostExec, DirIdentity, ExecError, ExecOutput, PathPin, PinnedFile, ProjectFs,
     ProjectStore, StoreLock, sha256_hex,
 };
 
@@ -25,8 +25,6 @@ pub struct TaskWorktree {
     pub branch: String,
     pub path: HostPath,
     pub identity: Option<String>,
-    /// Read-only information about an interrupted removal. Never a selectable checkout.
-    pub recovery: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,23 +32,6 @@ pub struct AgentWorktree {
     pub project: ProjectId,
     pub tree: TaskWorktree,
     pub base: String,
-}
-
-#[derive(Debug)]
-pub enum AgentWorktreeEnd {
-    Removed,
-    Kept {
-        path: HostPath,
-        branch: String,
-        why: TaskWorktreeError,
-    },
-    CleanupFailed {
-        error: TaskWorktreeError,
-    },
-    BranchLeft {
-        branch: String,
-        error: TaskWorktreeError,
-    },
 }
 
 /// A Git view scoped to one verified, registered checkout on the selected host.
@@ -79,7 +60,7 @@ impl crate::ports::HostExec for SelectedExec {
     fn run<'a>(
         &'a self,
         host: &'a HostRef,
-        request: ExecRequest,
+        request: crate::ports::ExecRequest,
     ) -> crate::ports::BoxFuture<'a, Result<ExecOutput, ExecError>> {
         Box::pin(async move { self.bind(host, true).await?.run(request).await })
     }
@@ -321,42 +302,6 @@ pub enum TaskWorktreeError {
         "Several saved projects share the Git repository of this folder. Keep one of them saved and try again."
     )]
     SeveralProjects,
-    #[error("The task branch no longer points at the commit it started at.")]
-    Committed,
-    #[error("Git could not finish removing the worktree. {0}")]
-    Remove(String),
-    #[error("The task ref stays as {name}. Starting commit {commit}. {reason}")]
-    BranchDelete {
-        name: String,
-        commit: String,
-        reason: String,
-    },
-    #[error(
-        "The branch name is uncertain. Last known refs {names}. Starting commit {commit}. {reason}"
-    )]
-    BranchUnknown {
-        names: String,
-        commit: String,
-        reason: String,
-    },
-    #[error("Git deleted the branch but could not clear the section branch.{name}.")]
-    BranchConfig { name: String },
-    #[error(
-        "Could not confirm the checkout location. Last known folder {path}, branch {branch}. {reason}"
-    )]
-    LocationUnknown {
-        path: HostPath,
-        branch: String,
-        reason: String,
-    },
-    #[error("Finish the Git operation in this checkout before removing it.")]
-    Operation,
-    #[error("Another worktree has the task branch checked out. Inspect it in Git.")]
-    BranchInUse,
-    #[error(
-        "The worktree holds a junction or folder link, which Git would delete through. Remove the link first."
-    )]
-    Linked,
     #[error("Git could not list the project's worktrees.")]
     List,
     #[error("The selected task worktree changed. Reopen Task worktrees and select it again.")]
@@ -443,7 +388,6 @@ async fn free_destination(
         branch: format!("task/{name}"),
         path,
         identity: None,
-        recovery: None,
     })
 }
 
@@ -598,217 +542,6 @@ impl Projects {
         found.ok_or(TaskWorktreeError::NoProject)
     }
 
-    pub async fn finish_agent_worktree(&self, worktree: &AgentWorktree) -> AgentWorktreeEnd {
-        let mut last = worktree.tree.clone();
-        let Err(why) = self.remove_agent_checkout(worktree, &mut last).await else {
-            return AgentWorktreeEnd::Removed;
-        };
-        match &why {
-            TaskWorktreeError::BranchDelete { name, .. } => {
-                return AgentWorktreeEnd::BranchLeft {
-                    branch: name.clone(),
-                    error: why,
-                };
-            }
-            TaskWorktreeError::BranchUnknown { .. } | TaskWorktreeError::BranchConfig { .. } => {
-                return AgentWorktreeEnd::CleanupFailed { error: why };
-            }
-            _ => {}
-        }
-        let reason = match &why {
-            TaskWorktreeError::Execution(source) => source.to_string(),
-            other => other.to_string(),
-        };
-        match self.current_registration(worktree, &last.branch).await {
-            Ok((Some(path), Some(branch))) => AgentWorktreeEnd::Kept { path, branch, why },
-            Ok((None, Some(branch))) => AgentWorktreeEnd::BranchLeft {
-                error: branch_left(&branch, &worktree.base, reason),
-                branch,
-            },
-            Ok((_, None)) => AgentWorktreeEnd::CleanupFailed { error: why },
-            Err(_) => AgentWorktreeEnd::CleanupFailed {
-                error: TaskWorktreeError::LocationUnknown {
-                    path: last.path,
-                    branch: last.branch,
-                    reason,
-                },
-            },
-        }
-    }
-
-    async fn current_registration(
-        &self,
-        worktree: &AgentWorktree,
-        branch: &str,
-    ) -> Result<(Option<HostPath>, Option<String>), TaskWorktreeError> {
-        let tree = &worktree.tree;
-        let identity = tree
-            .identity
-            .as_deref()
-            .ok_or(TaskWorktreeError::Selection)?;
-        let root = self.local_task_root(&worktree.project, None).await?;
-        let bound = self
-            .exec
-            .bind(&HostRef::Local, false)
-            .await
-            .map_err(exec_failure)?;
-        let bound = bound.as_ref();
-        let pins = [directory_pin(bound, &root).await?];
-        let args = ["worktree", "list", "--porcelain", "-z"];
-        let list = pinned_read(bound, &root, &args, 1024 * 1024, &pins).await?;
-        let mut uncertain = false;
-        for (path, head, _) in listed_checkouts(&root, &list.stdout) {
-            match directory_identity(bound, &path).await {
-                Ok(dir) if identity.starts_with(&directory_prefix(dir)) => {
-                    let link = git_path(&path, ".git")?;
-                    let unlinked = bound
-                        .path_absent(link.as_str())
-                        .await
-                        .map_err(exec_failure)?;
-                    // A move can rewrite .git. At the original path it distinguishes reused inodes.
-                    if !unlinked
-                        && path == tree.path
-                        && checked_identity(bound, &path).await? != identity
-                    {
-                        continue;
-                    }
-                    return Ok((Some(path), Some(head.unwrap_or("detached HEAD").to_owned())));
-                }
-                Ok(_) => {}
-                Err(_) => uncertain |= !matches!(bound.path_absent(path.as_str()).await, Ok(true)),
-            }
-        }
-        if uncertain {
-            return Err(TaskWorktreeError::List);
-        }
-        let branch = surviving_branch(bound, &root, branch, &pins).await?;
-        Ok((None, branch))
-    }
-
-    async fn remove_agent_checkout(
-        &self,
-        worktree: &AgentWorktree,
-        last: &mut TaskWorktree,
-    ) -> Result<(), TaskWorktreeError> {
-        let AgentWorktree {
-            project: id,
-            tree,
-            base,
-        } = worktree;
-        let identity = tree
-            .identity
-            .as_deref()
-            .ok_or(TaskWorktreeError::Selection)?;
-        let root = self.local_task_root(id, None).await?;
-        let checkout = selected_path(&root, &tree.branch, tree.path.as_str())?;
-        let writers = self.hold_task_project(id, &root).await?;
-        let host = self
-            .exec
-            .bind(&HostRef::Local, false)
-            .await
-            .map_err(exec_failure)?;
-        let bound = host.as_ref();
-        let (mut pins, checkout_id, _) =
-            checkout_pins(bound, &root, &checkout, Some(identity)).await?;
-        let repository =
-            Self::verify_registered_checkout(bound, &root, &checkout, &tree.branch, &pins).await?;
-        let common = &repository.common_dir;
-        let admin = &repository.git_dir;
-        let parent = checkout.parent().ok_or(TaskWorktreeError::Selection)?;
-        let shared = [
-            directory_pin(bound, &root).await?,
-            directory_pin(bound, common).await?,
-        ];
-        let mut fixed = shared.to_vec();
-        fixed.push(directory_pin(bound, admin).await?);
-        fixed.push(directory_pin(bound, &parent).await?);
-        pins.extend_from_slice(&fixed);
-        pin_selected_head(bound, &checkout, admin, &tree.branch, &mut pins).await?;
-        only_user(bound, common, tree, &pins).await?;
-        self.verify_left_nothing(id, bound, (&checkout, &repository), base, &pins)
-            .await?;
-        idle_checkout(bound, admin).await?;
-
-        let name = checkout.file_name().ok_or(TaskWorktreeError::Selection)?;
-        let hidden = git_path(&parent, &format!(".{name}-removing-{:016x}", nonce()))?;
-        let request = move_request(&root, &checkout, &hidden, pins);
-        move_checkout(bound, admin, request)
-            .await
-            .map_err(TaskWorktreeError::Execution)?;
-        last.path = hidden;
-        let mut pins = pins_at(bound, last, checkout_id, &repository, &fixed).await?;
-        self.verify_left_nothing(id, bound, (&last.path, &repository), base, &pins)
-            .await?;
-        idle_checkout(bound, admin).await?;
-
-        let private = private_branch(&tree.branch);
-        let args = ["branch", "-m", &tree.branch, &private];
-        checkout_write(bound, common, &args, &pins).await?;
-        last.branch = private;
-        pins = pins_at(bound, last, checkout_id, &repository, &fixed).await?;
-        let waiting = &last.path;
-        self.verify_left_nothing(id, bound, (waiting, &repository), base, &pins)
-            .await?;
-        checkout_write(bound, waiting, &["update-index", "-q", "--refresh"], &pins).await?;
-        idle_checkout(bound, admin).await?;
-        let (guard, _writers) = empty_checkout(&host, waiting, admin, base, &pins, writers).await?;
-        let link = git_path(waiting, ".git")?;
-        pins.retain(|pin| {
-            !matches!(pin, PathPin::Dir { path, .. } | PathPin::FileSnapshot { path, .. }
-                if path == waiting.as_str() || path == link.as_str() || path.starts_with(admin.as_str()))
-        });
-        pins.push(PathPin::Absent {
-            path: link.to_string(),
-        });
-        let args = ["worktree", "remove", "--", waiting.as_str()];
-        checkout_write(bound, &root, &args, &pins).await?;
-        drop(guard);
-        delete_task_branch(bound, common, (&tree.branch, &last.branch), base, &shared).await
-    }
-
-    async fn verify_left_nothing(
-        &self,
-        id: &ProjectId,
-        bound: &dyn BoundHostExec,
-        (place, repository): (&HostPath, &WorktreeRepository),
-        base: &str,
-        pins: &[PathPin],
-    ) -> Result<(), TaskWorktreeError> {
-        let head = pinned_read(
-            bound,
-            place,
-            &["rev-parse", "--verify", "HEAD^{commit}"],
-            256,
-            pins,
-        )
-        .await?;
-        if object_id(&head.stdout) != Some(base) {
-            return Err(TaskWorktreeError::Committed);
-        }
-        verify_index_flags(bound, place, pins).await?;
-        let scope = ProjectScope {
-            host: HostRef::Local,
-            root: place.clone(),
-        };
-        if !GitChanges::new(Arc::clone(&self.exec))
-            .task_checkout_is_clean(id, &scope, pins)
-            .await
-            .map_err(TaskWorktreeError::Policy)?
-        {
-            return Err(TaskWorktreeError::Dirty);
-        }
-        for folder in [place, &repository.git_dir] {
-            if bound
-                .has_folder_links(folder.as_str())
-                .await
-                .map_err(|_| TaskWorktreeError::Check)?
-            {
-                return Err(TaskWorktreeError::Linked);
-            }
-        }
-        Ok(())
-    }
-
     /// Creates a new branch and sibling checkout without reusing an existing branch.
     pub async fn create_task_worktree(
         &self,
@@ -956,7 +689,7 @@ impl Projects {
                 .bind(&HostRef::Local, false)
                 .await
                 .map_err(TaskWorktreeError::Execution)?;
-            for entry in entries.iter_mut().filter(|entry| entry.recovery.is_none()) {
+            for entry in &mut entries {
                 entry.identity = checkout_identity(bound.as_ref(), &entry.path).await;
             }
         }
@@ -981,49 +714,7 @@ impl Projects {
         if output.code != Some(0) || output.truncated {
             return Err(TaskWorktreeError::List);
         }
-        let mut entries = registered_tasks(root, &output.stdout);
-        let hidden = interrupted_checkouts(root, &output.stdout);
-        if !hidden.is_empty() {
-            let host = self
-                .exec
-                .bind(&HostRef::Local, false)
-                .await
-                .map_err(exec_failure)?;
-            for row in hidden {
-                // A crash can leave the folder without its `.git` link.
-                if !host
-                    .path_absent(row.path.as_str())
-                    .await
-                    .map_err(exec_failure)?
-                {
-                    entries.push(row);
-                }
-            }
-        }
-        let branches = crate::project_git::request(
-            root,
-            &[
-                "for-each-ref",
-                "--format=%(refname) %(objectname)",
-                "refs/heads/tauminus-removing/",
-            ],
-            1024 * 1024,
-            Duration::from_secs(15),
-        );
-        let refs = self
-            .exec
-            .run(&HostRef::Local, branches)
-            .await
-            .map_err(TaskWorktreeError::Execution)?;
-        if !complete_read(&refs) {
-            return Err(TaskWorktreeError::List);
-        }
-        for row in interrupted_branches(root, &refs.stdout) {
-            if !entries.iter().any(|entry| entry.branch == row.branch) {
-                entries.push(row);
-            }
-        }
-        Ok(entries)
+        Ok(registered_tasks(root, &output.stdout))
     }
 
     async fn hold_task_project(
@@ -1116,7 +807,7 @@ impl Projects {
                 "/usr/local/bin/git".into(),
                 "/opt/homebrew/bin/git".into(),
             ];
-            let mut probe = ExecRequest::new(argv)
+            let mut probe = crate::ports::ExecRequest::new(argv)
                 .limited(8192, Duration::from_secs(10))
                 .with_stderr(1024);
             probe.trusted_launch = true;
@@ -1442,14 +1133,36 @@ impl WorktreeRecovery {
         git_dir: &HostPath,
         mut pins: Vec<PathPin>,
     ) -> Result<(), TaskWorktreeError> {
-        pins.push(self.folder_pin.clone());
-        let request = move_request(root, checkout, &self.saved, pins);
-        move_checkout(bound, git_dir, request)
+        let mut relocate = crate::project_git::request(
+            root,
+            &[
+                "worktree",
+                "move",
+                "--",
+                checkout.as_str(),
+                self.saved.as_str(),
+            ],
+            16_384,
+            Duration::from_secs(120),
+        );
+        pins.extend([
+            self.folder_pin.clone(),
+            PathPin::Absent {
+                path: self.saved.as_str().to_owned(),
+            },
+        ]);
+        relocate.dispatch_pins = pins;
+        let moved = bound
+            .run_worktree_move(relocate, git_dir.as_str().to_owned())
             .await
             .map_err(|error| match error {
                 ExecError::ScopeChanged(_) => TaskWorktreeError::Selection,
                 _ => self.interrupted(checkout),
-            })
+            })?;
+        if moved.code != Some(0) {
+            return Err(self.interrupted(checkout));
+        }
+        Ok(())
     }
 
     async fn detach(
@@ -1595,165 +1308,6 @@ async fn symbolic_branch(
     }
 }
 
-async fn only_user(
-    bound: &dyn BoundHostExec,
-    common: &HostPath,
-    tree: &TaskWorktree,
-    pins: &[PathPin],
-) -> Result<(), TaskWorktreeError> {
-    let paths = branch_users(bound, common, &tree.branch, pins).await?;
-    if paths.len() != 1
-        || super::parse_root(tree.path.family(), &paths[0]).as_ref() != Some(&tree.path)
-    {
-        return Err(TaskWorktreeError::BranchInUse);
-    }
-    Ok(())
-}
-
-async fn pins_at(
-    bound: &dyn BoundHostExec,
-    tree: &TaskWorktree,
-    checkout_id: DirIdentity,
-    repository: &WorktreeRepository,
-    fixed: &[PathPin],
-) -> Result<Vec<PathPin>, TaskWorktreeError> {
-    let place = &tree.path;
-    let (mut pins, directory, _) =
-        checkout_pins(bound, &repository.common_dir, place, None).await?;
-    if directory != checkout_id {
-        return Err(TaskWorktreeError::Selection);
-    }
-    pins.extend_from_slice(fixed);
-    pin_selected_head(bound, place, &repository.git_dir, &tree.branch, &mut pins).await?;
-    let reference = format!("refs/heads/{}", tree.branch);
-    if worktree_repository(bound, place, &pins, Some(&reference)).await? != *repository {
-        return Err(TaskWorktreeError::Selection);
-    }
-    only_user(bound, &repository.common_dir, tree, &pins).await?;
-    Ok(pins)
-}
-
-fn move_request(
-    root: &HostPath,
-    from: &HostPath,
-    to: &HostPath,
-    mut pins: Vec<PathPin>,
-) -> ExecRequest {
-    let mut request = crate::project_git::request(
-        root,
-        &["worktree", "move", "--", from.as_str(), to.as_str()],
-        16_384,
-        Duration::from_secs(120),
-    );
-    pins.push(PathPin::Absent {
-        path: to.as_str().to_owned(),
-    });
-    request.dispatch_pins = pins;
-    request
-}
-
-async fn move_checkout(
-    bound: &dyn BoundHostExec,
-    git_dir: &HostPath,
-    request: ExecRequest,
-) -> Result<(), ExecError> {
-    let moved = bound
-        .run_worktree_move(request, git_dir.as_str().to_owned())
-        .await?;
-    if moved.code == Some(0) {
-        Ok(())
-    } else {
-        Err(ExecError::Unresolved(
-            "Git could not move the worktree.".into(),
-        ))
-    }
-}
-
-/// A case-only spelling may address the same loose ref on Windows and macOS.
-async fn branch_users(
-    bound: &dyn BoundHostExec,
-    common: &HostPath,
-    branch: &str,
-    pins: &[PathPin],
-) -> Result<Vec<String>, TaskWorktreeError> {
-    let list = pinned_read(
-        bound,
-        common,
-        &["worktree", "list", "--porcelain", "-z"],
-        1024 * 1024,
-        pins,
-    )
-    .await?;
-    let line = format!("branch refs/heads/{branch}");
-    let mut paths = Vec::new();
-    let mut current = None;
-    for field in list.stdout.split(|byte| *byte == 0) {
-        if let Some(path) = field.strip_prefix(b"worktree ") {
-            current = Some(path);
-        } else if field.is_empty() {
-            current = None;
-        } else if field.eq_ignore_ascii_case(line.as_bytes()) {
-            let path = current.ok_or(TaskWorktreeError::List)?;
-            paths.push(String::from_utf8_lossy(path).into_owned());
-        }
-    }
-    Ok(paths)
-}
-
-fn nonce() -> u64 {
-    use std::hash::{BuildHasher as _, Hasher as _};
-    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-    hasher.write_u128(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |time| time.as_nanos()),
-    );
-    hasher.finish()
-}
-
-fn private_branch(branch: &str) -> String {
-    let name = branch.strip_prefix("task/").unwrap_or(branch);
-    format!("tauminus-removing/{name}-{:016x}", nonce())
-}
-
-fn branch_left(name: &str, commit: &str, reason: String) -> TaskWorktreeError {
-    TaskWorktreeError::BranchDelete {
-        name: name.to_owned(),
-        commit: commit.to_owned(),
-        reason,
-    }
-}
-
-async fn delete_task_branch(
-    bound: &dyn BoundHostExec,
-    common: &HostPath,
-    names: (&str, &str),
-    commit: &str,
-    pins: &[PathPin],
-) -> Result<(), TaskWorktreeError> {
-    let (_, private) = names;
-    match delete_reserved(bound, common, names, commit, pins).await {
-        Err(why) => Err(left_branch(bound, common, private, commit, pins, why).await),
-        Ok(false) => Ok(()),
-        Ok(true) => {
-            let section = format!("branch.{private}");
-            let args = ["config", "--local", "--remove-section", &section];
-            let mut request =
-                crate::project_git::request(common, &args, 4096, Duration::from_secs(15))
-                    .with_stderr(4096);
-            request.pins = pins.to_vec();
-            let cleared = bound.run(request).await;
-            if cleared.is_ok_and(|out| complete_read(&out) || missing_setting(&out)) {
-                Ok(())
-            } else {
-                Err(TaskWorktreeError::BranchConfig {
-                    name: private.to_owned(),
-                })
-            }
-        }
-    }
-}
-
 fn missing_setting(output: &ExecOutput) -> bool {
     output.code == Some(1)
         && output.post_pin_error.is_none()
@@ -1761,279 +1315,6 @@ fn missing_setting(output: &ExecOutput) -> bool {
         && output.stdout.is_empty()
         && !output.truncated
         && !output.stopped_at_cap
-}
-
-// A locked reservation keeps other checkouts off the ref during the guarded delete.
-async fn delete_reserved(
-    bound: &dyn BoundHostExec,
-    common: &HostPath,
-    (branch, private): (&str, &str),
-    commit: &str,
-    pins: &[PathPin],
-) -> Result<bool, String> {
-    let spec = format!("refs/heads/{private}^{{commit}}");
-    let read = pinned_read(bound, common, &["rev-parse", "--verify", &spec], 256, pins)
-        .await
-        .map_err(|error| error.to_string())?;
-    let users = branch_users(bound, common, private, pins)
-        .await
-        .map_err(|error| error.to_string())?;
-    if let Some(path) = users.first() {
-        return Err(format!("The branch is checked out in {path}."));
-    }
-    if object_id(&read.stdout) != Some(commit) {
-        return Err(TaskWorktreeError::Committed.to_string());
-    }
-    let pattern = format!(r"^branch\.({branch}|{private})\.");
-    let args = ["config", "--local", "--name-only", "--get-regexp", &pattern];
-    let lock = git_path(common, "config.lock").map_err(|error| error.to_string())?;
-    let mut config_pins = pins.to_vec();
-    config_pins.push(PathPin::Absent {
-        path: lock.to_string(),
-    });
-    let settings = checkout::optional_read(bound, common, &args, &config_pins)
-        .await
-        .ok_or_else(|| "Git could not read the branch settings.".to_owned())?;
-    let prefix = format!("branch.{private}.");
-    if settings.lines().any(|key| !key.starts_with(&prefix)) {
-        return Err(format!("Git left settings under branch.{branch}."));
-    }
-
-    let args = ["update-ref", "--no-deref", "--stdin"];
-    let mut request = crate::project_git::request(common, &args, 4096, Duration::from_secs(120));
-    let transaction = format!("start\ndelete refs/heads/{private} {commit}\nprepare\ncommit\n");
-    request.stdin = Some(transaction.into_bytes());
-    request.atomic_stdin = true;
-    request.pins = pins.to_vec();
-    let result = bound
-        .run_git_branch_merge(request, common.to_string(), private.to_owned())
-        .await;
-    match result {
-        Ok(output) if complete_read(&output) => Ok(!settings.is_empty()),
-        Err(error) => Err(error.to_string()),
-        _ => Err("Git could not reserve the branch and delete it at its starting commit.".into()),
-    }
-}
-
-/// The private name stays: the list of interrupted removals finds it.
-async fn left_branch(
-    bound: &dyn BoundHostExec,
-    common: &HostPath,
-    private: &str,
-    commit: &str,
-    pins: &[PathPin],
-    why: String,
-) -> TaskWorktreeError {
-    if let Ok(Some(name)) = surviving_branch(bound, common, private, pins).await {
-        return branch_left(&name, commit, why);
-    }
-    TaskWorktreeError::BranchUnknown {
-        names: private.to_owned(),
-        commit: commit.to_owned(),
-        reason: why,
-    }
-}
-
-async fn branch_present(
-    bound: &dyn BoundHostExec,
-    common: &HostPath,
-    name: &str,
-    pins: &[PathPin],
-) -> bool {
-    let reference = format!("refs/heads/{name}");
-    let args = ["show-ref", "--verify", "--quiet", &reference];
-    pinned_read(bound, common, &args, 256, pins).await.is_ok()
-}
-
-// Several branches can share the base commit. Only the rename identifies ours.
-async fn surviving_branch(
-    bound: &dyn BoundHostExec,
-    common: &HostPath,
-    private: &str,
-    pins: &[PathPin],
-) -> Result<Option<String>, TaskWorktreeError> {
-    let reference = format!("refs/heads/{private}");
-    let args = ["rev-parse", "--verify", "--quiet", &reference];
-    let tip = checkout::optional_read(bound, common, &args, pins)
-        .await
-        .ok_or(TaskWorktreeError::Check)?;
-    if !tip.is_empty() {
-        return object_id(tip.as_bytes())
-            .map(|_| Some(private.to_owned()))
-            .ok_or(TaskWorktreeError::Check);
-    }
-    let prefix = format!("Branch: renamed refs/heads/{private} to refs/heads/");
-    let filter = format!("--grep-reflog={prefix}");
-    let args = [
-        "log",
-        "-g",
-        "--branches",
-        "--format=%gs",
-        "--fixed-strings",
-        &filter,
-    ];
-    let log = pinned_read(bound, common, &args, 16_384, pins).await?;
-    let mut names = std::str::from_utf8(&log.stdout)
-        .map_err(|_| TaskWorktreeError::Check)?
-        .lines()
-        .filter_map(|line| line.strip_prefix(&prefix));
-    let Some(name) = names.next() else {
-        return Ok(None);
-    };
-    if names.any(|other| other != name) || !branch_present(bound, common, name, pins).await {
-        return Err(TaskWorktreeError::Check);
-    }
-    Ok(Some(name.to_owned()))
-}
-
-async fn checkout_write(
-    bound: &dyn BoundHostExec,
-    path: &HostPath,
-    args: &[&str],
-    pins: &[PathPin],
-) -> Result<(), TaskWorktreeError> {
-    let mut request = crate::project_git::request(path, args, 16_384, Duration::from_secs(120));
-    request.dispatch_pins = pins.to_vec();
-    let out = bound
-        .run(request.with_stderr(4096))
-        .await
-        .map_err(|error| TaskWorktreeError::Remove(error.to_string()))?;
-    if let Some(error) = out.post_pin_error {
-        return Err(TaskWorktreeError::Remove(error.to_string()));
-    }
-    if out.code == Some(0) {
-        return Ok(());
-    }
-    let detail = String::from_utf8_lossy(&out.stderr);
-    Err(TaskWorktreeError::Remove(if detail.trim().is_empty() {
-        format!("The {} command failed.", args[0])
-    } else {
-        detail.trim().to_owned()
-    }))
-}
-
-fn empty_tree(commit: &str) -> &'static str {
-    if commit.len() == EMPTY_TREE_SHA1.len() {
-        EMPTY_TREE_SHA1
-    } else {
-        EMPTY_TREE_SHA256
-    }
-}
-
-async fn idle_checkout(
-    bound: &dyn BoundHostExec,
-    admin: &HostPath,
-) -> Result<(), TaskWorktreeError> {
-    if matches!(bound.idle_checkout(admin.as_str()).await, Ok(true)) {
-        Ok(())
-    } else {
-        Err(TaskWorktreeError::Operation)
-    }
-}
-
-// Cancellation must not strand a scratch index or leave tracked files missing.
-async fn empty_checkout(
-    host: &Arc<dyn BoundHostExec>,
-    place: &HostPath,
-    admin: &HostPath,
-    base: &str,
-    pins: &[PathPin],
-    writers: StoreLock,
-) -> Result<(StoreLock, StoreLock), TaskWorktreeError> {
-    let host = Arc::clone(host);
-    let place = place.clone();
-    let base = base.to_owned();
-    let mut pins = pins.to_vec();
-    let lock = git_path(admin, "index.lock")?;
-    let id = admin.file_name().ok_or(TaskWorktreeError::Selection)?;
-    let records = admin.parent().ok_or(TaskWorktreeError::Selection)?;
-    let aside = git_path(&records, &format!("{id}-removing-{:016x}", nonce()))?;
-    let admin = admin.clone();
-    let scratch = git_path(&admin, &format!("empty-{:016x}.lock", nonce()))?;
-    let (owner, _alive) = tokio::sync::oneshot::channel::<()>();
-    tokio::spawn(async move {
-        let bound = host.as_ref();
-        if owner.is_closed() {
-            return Err(TaskWorktreeError::Execution(ExecError::Cancelled));
-        }
-        let result = async {
-            let output = format!("--index-output={scratch}");
-            let args = ["read-tree", "-m", "-u", &output, &base, empty_tree(&base)];
-            pins.push(PathPin::Absent {
-                path: scratch.to_string(),
-            });
-            let read = checkout_write(bound, &place, &args, &pins).await;
-            pins.pop();
-            read?;
-            bound
-                .remove_lock_file(scratch.as_str())
-                .await
-                .map_err(exec_failure)?;
-            let guard = hold_clean_index(bound, &place, &lock, &base, &pins).await?;
-            if owner.is_closed() {
-                return Err(TaskWorktreeError::Execution(ExecError::Cancelled));
-            }
-            let folders = (admin.as_str(), aside.as_str());
-            match bound
-                .remove_emptied_checkout(place.as_str(), folders, &pins)
-                .await
-            {
-                Ok(true) => Ok(guard),
-                Ok(false) => {
-                    drop(guard);
-                    idle_checkout(bound, &admin).await?;
-                    Err(TaskWorktreeError::Dirty)
-                }
-                Err(error) => Err(TaskWorktreeError::Execution(error)),
-            }
-        }
-        .await;
-        if result.is_err() {
-            // Restoring .git changes its file identity. Never overwrite a late file.
-            let link = git_path(&place, ".git")?;
-            if let Ok(file) = inspect_git_file(bound, &link).await {
-                for pin in &mut pins {
-                    if let PathPin::FileSnapshot { path, id, sha256 } = pin
-                        && path == link.as_str()
-                        && *sha256 == sha256_hex(&file.bytes)
-                    {
-                        *id = file.id;
-                    }
-                }
-                let _ = checkout_write(bound, &place, &["checkout-index", "-a", "-q"], &pins).await;
-            }
-        }
-        result.map(|guard| (guard, writers))
-    })
-    .await
-    .map_err(|error| TaskWorktreeError::Remove(error.to_string()))?
-}
-
-async fn hold_clean_index(
-    bound: &dyn BoundHostExec,
-    place: &HostPath,
-    lock: &HostPath,
-    base: &str,
-    pins: &[PathPin],
-) -> Result<StoreLock, TaskWorktreeError> {
-    let args = [
-        "diff-index",
-        "--cached",
-        "--quiet",
-        "--ignore-submodules=none",
-        base,
-        "--",
-    ];
-    let mut request = crate::project_git::request(place, &args, 4096, Duration::from_secs(15));
-    request.pins = pins.to_vec();
-    match bound.check_locked_index(request, lock.to_string()).await {
-        Ok((output, guard)) if complete_read(&output) => Ok(guard),
-        Ok((output, _)) if output.code == Some(1) => Err(TaskWorktreeError::Dirty),
-        Err(_) if matches!(bound.path_absent(lock.as_str()).await, Ok(false)) => {
-            Err(TaskWorktreeError::Operation)
-        }
-        _ => Err(TaskWorktreeError::Check),
-    }
 }
 
 /// A busy SSH connection refused the command before the host ran it. Report that
@@ -2090,18 +1371,15 @@ async fn checked_identity(
     Ok(selection_identity(directory, &file))
 }
 
-fn directory_prefix(directory: DirIdentity) -> String {
-    format!("{:x}-{:x}-", directory.device, directory.inode)
-}
-
 fn selection_identity(directory: DirIdentity, link: &PinnedFile) -> String {
     let generation = link
         .generation
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |duration| duration.as_nanos());
     format!(
-        "{}{:x}-{:x}-{generation:x}-{}",
-        directory_prefix(directory),
+        "{:x}-{:x}-{:x}-{:x}-{generation:x}-{}",
+        directory.device,
+        directory.inode,
         link.id.device,
         link.id.inode,
         sha256_hex(&link.bytes)
@@ -2341,92 +1619,6 @@ fn complete_read(output: &ExecOutput) -> bool {
         && output.stderr.is_empty()
 }
 
-fn removal_nonce(value: &str) -> bool {
-    value.len() == 16 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-fn interrupted_branches(root: &HostPath, output: &[u8]) -> Vec<TaskWorktree> {
-    output
-        .split(|byte| *byte == b'\n')
-        .filter_map(|line| {
-            let line = std::str::from_utf8(line).ok()?;
-            let (branch, tip) = line.strip_prefix("refs/heads/")?.split_once(' ')?;
-            let (name, suffix) = branch
-                .strip_prefix("tauminus-removing/")?
-                .rsplit_once('-')?;
-            if !task_name(name) || !removal_nonce(suffix) {
-                return None;
-            }
-            let commit = object_id(tip.as_bytes())?;
-            Some(TaskWorktree {
-                path: root.clone(),
-                branch: branch.to_owned(),
-                identity: None,
-                recovery: Some(format!("Interrupted removal. Branch {branch} at {commit}.")),
-            })
-        })
-        .collect()
-}
-
-fn interrupted_checkouts(root: &HostPath, output: &[u8]) -> Vec<TaskWorktree> {
-    listed_checkouts(root, output)
-        .into_iter()
-        .filter_map(|(path, head, commit)| interrupted_checkout(&path, head, commit))
-        .collect()
-}
-
-fn listed_checkouts<'a>(
-    root: &HostPath,
-    output: &'a [u8],
-) -> Vec<(HostPath, Option<&'a str>, Option<&'a str>)> {
-    let mut entries = Vec::new();
-    let mut fields = output.split(|byte| *byte == 0);
-    while let Some(raw) = fields.next() {
-        let Some(path) = raw
-            .strip_prefix(b"worktree ")
-            .and_then(|s| std::str::from_utf8(s).ok())
-            .and_then(|s| super::parse_root(root.family(), s))
-        else {
-            continue;
-        };
-        let mut commit = None;
-        let mut head = None;
-        for field in fields.by_ref().take_while(|field| !field.is_empty()) {
-            if let Some(id) = field.strip_prefix(b"HEAD ") {
-                commit = object_id(id);
-            } else if let Some(branch) = field.strip_prefix(b"branch refs/heads/") {
-                head = std::str::from_utf8(branch).ok();
-            }
-        }
-        entries.push((path, head, commit));
-    }
-    entries
-}
-
-fn interrupted_checkout(
-    path: &HostPath,
-    head: Option<&str>,
-    commit: Option<&str>,
-) -> Option<TaskWorktree> {
-    let (stem, suffix) = path
-        .file_name()?
-        .strip_prefix('.')?
-        .rsplit_once("-removing-")?;
-    // Its branch can have another name by now.
-    if !removal_nonce(suffix) || !stem.contains("-task-") {
-        return None;
-    }
-    let branch = head.unwrap_or("detached HEAD").to_owned();
-    let tip = commit.unwrap_or("unknown");
-    let note = format!("Interrupted removal. {branch} at {tip}. Checkout");
-    Some(TaskWorktree {
-        path: path.clone(),
-        branch,
-        identity: None,
-        recovery: Some(note),
-    })
-}
-
 fn registered_tasks(root: &HostPath, output: &[u8]) -> Vec<TaskWorktree> {
     let mut path = None;
     let mut trees = Vec::new();
@@ -2452,7 +1644,6 @@ fn registered_tasks(root: &HostPath, output: &[u8]) -> Vec<TaskWorktree> {
                     branch: format!("task/{name}"),
                     path,
                     identity: None,
-                    recovery: None,
                 });
             }
         }
@@ -2579,7 +1770,6 @@ mod tests {
             registered_tasks(&root, data),
             [TaskWorktree {
                 identity: None,
-                recovery: None,
                 branch: "task/review".into(),
                 path: HostPath::parse(OsFamily::Windows, "C:/Work/notes-task-review").unwrap(),
             }]

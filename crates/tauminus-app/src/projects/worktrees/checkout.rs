@@ -147,7 +147,7 @@ async fn has_settings(
         .ok_or(TaskWorktreeError::Check)
 }
 
-pub(super) async fn optional_read(
+async fn optional_read(
     bound: &dyn BoundHostExec,
     root: &HostPath,
     args: &[&str],
@@ -254,7 +254,6 @@ mod tests {
             branch: "task/review".into(),
             path: HostPath::parse(OsFamily::Posix, "/project-task-review").unwrap(),
             identity: None,
-            recovery: None,
         };
         let error = register(&bound, &root, &tree, start, &[])
             .await

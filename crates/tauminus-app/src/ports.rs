@@ -4271,51 +4271,6 @@ pub trait BoundHostExec: Send + Sync + 'static {
         Box::pin(async { Ok(false) })
     }
 
-    /// Cancellation must not release the index while the child is using it.
-    fn check_locked_index(
-        &self,
-        _request: ExecRequest,
-        _lock: String,
-    ) -> BoxFuture<'_, Result<(ExecOutput, StoreLock), ExecError>> {
-        Box::pin(async {
-            Err(ExecError::Unresolved(
-                "Cannot lock this checkout's index.".into(),
-            ))
-        })
-    }
-
-    /// Whether the checkout's Git directory holds only what an idle checkout has: no lock,
-    /// no operation in progress and nothing unknown.
-    fn idle_checkout<'a>(&'a self, _admin: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
-        Box::pin(async { Ok(false) })
-    }
-
-    /// Removes `folder` with its `.git` link and empty folders, and leaves its Git directory
-    /// `admin` under the name `aside`, where no other command writes. `false` when the folder
-    /// holds any other file or `admin` an operation: they, the link and `admin` stay.
-    fn remove_emptied_checkout<'a>(
-        &'a self,
-        _folder: &'a str,
-        _admin_aside: (&'a str, &'a str),
-        _pins: &'a [PathPin],
-    ) -> BoxFuture<'a, Result<bool, ExecError>> {
-        Box::pin(async {
-            Err(ExecError::Unresolved(
-                "guarded checkout removal unavailable".into(),
-            ))
-        })
-    }
-
-    /// Whether a junction or folder link lies in or below `folder`: Git for Windows deletes
-    /// through one.
-    fn has_folder_links<'a>(&'a self, _folder: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
-        Box::pin(async { Ok(false) })
-    }
-
-    fn remove_lock_file<'a>(&'a self, _path: &'a str) -> BoxFuture<'a, Result<(), ExecError>> {
-        Box::pin(async { Err(ExecError::Unresolved("Git locks unavailable".into())) })
-    }
-
     fn run_cancellable(
         &self,
         request: ExecRequest,
