@@ -1038,21 +1038,36 @@ describe("a page that loads while sessions run", () => {
     expect(fresh.start.getSnapshot().restore).toEqual({ kind: "held" });
   });
 
-  it("does not count a lost terminal of the last workspace among those that run", async () => {
-    const backend = new Backend();
-    const store = fakeWorkspace();
-    const lost = backend.run({ outlives: true });
-    backend.run({ outlives: true });
-    await load(backend, store);
-    await settle();
-    backend.sessions.set(lost.view.id, {
-      ...lost,
-      view: { ...lost.view, end: { exitCode: null, lost: true } },
-    });
-    store.relaunch();
-    const app = await load(backend, store, false);
-    expect(app.hosts.getSnapshot().notice).toContain("1 terminal of the last workspace still runs");
-  });
+  it.each([false, true])(
+    "does not count a lost terminal as running (another running: %s)",
+    async (hasRunning) => {
+      const backend = new Backend();
+      const store = fakeWorkspace();
+      const lost = backend.run({ outlives: true });
+      if (hasRunning) backend.run({ outlives: true });
+      await load(backend, store);
+      await settle();
+      const warning = "This session was lost. Its program still runs (process 4711).";
+      backend.sessions.set(lost.view.id, {
+        ...lost,
+        warning,
+        screen: warning,
+        view: { ...lost.view, end: { exitCode: null, lost: true } },
+      });
+      store.relaunch();
+      const app = await load(backend, store, false);
+      const notice = app.hosts.getSnapshot().notice ?? "";
+      expect(notice.match(/(\d+) terminals? of the last workspace still runs?/)?.[1]).toBe(
+        hasRunning ? "1" : undefined,
+      );
+      expect(app.start.getSnapshot().restore).toEqual({ kind: "held" });
+      await app.savedWorkspaces.restoreSession();
+      const restored = terminals(app).find((one) => one.keptSession === lost.view.id);
+      expect(restored).toBeDefined();
+      await vi.waitFor(() => expect(lines(restored!).join("\n")).toContain(warning));
+      expect(restored!.unreadRecovery).toBe(true);
+    },
+  );
 
   it("opens a new terminal at launch although one of the last workspace still runs", async () => {
     const backend = new Backend();
