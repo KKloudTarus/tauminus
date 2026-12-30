@@ -39,12 +39,18 @@ export interface PaneTerminal {
   readonly keepAfterExit?: boolean;
   /** It failed to show a session that may go on, so it is not over. */
   readonly mayStillRun?: boolean;
-  getStatus(): { kind: string; code?: unknown };
+  /** It tells of a program that may still run, and nobody was seen to read it. */
+  readonly unreadRecovery?: boolean;
+  getStatus(): { kind: string; code?: unknown; lost?: boolean };
   subscribe(listener: () => void): () => void;
   focus(): void;
-  dispose(): void;
-  /** Settles once the terminal's session is closed, after `dispose`. */
+  dispose(options?: { preserveRecovery?: boolean }): void;
+  /** The id of the session it shows, or is yet to show. */
+  readonly keptSession?: string | undefined;
+  /** Settles once the terminal's session is closed or that was refused, after `dispose`. */
   readonly closed?: Promise<void>;
+  /** Settles once a refused close was repeated with success as well. */
+  readonly released?: Promise<void>;
 }
 
 /** What a tab shows. */
@@ -519,7 +525,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
    * was opened from becomes active if it is in the same group, else the
    * last tab of the group; a group left empty leaves no tab active. O(t).
    */
-  closeTab(tabId: string): void {
+  closeTab(tabId: string, options?: { preserveRecovery?: boolean }): void {
     const { tabs, activeTabId } = this.#snapshot;
     const tab = this.#byId.get(tabId);
     if (!tab) {
@@ -532,7 +538,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
       activeTabId === tabId ? (opener ?? group[group.length - 1])?.id : activeTabId;
     this.#update({ tabs: remaining, activeTabId: nextActive });
     for (const paneId of paneIds(tab.root)) {
-      this.#disposePane(paneId);
+      this.#disposePane(paneId, options?.preserveRecovery);
     }
     // The layout changed before its terminals went: whoever keeps state for
     // them reads it again now that they are gone.
@@ -671,7 +677,9 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
 
   /**
    * Shows `spec` where `paneId` is, with the same place and size. The old
-   * terminal is disposed at once. Returns the new pane.
+   * terminal is disposed at once. That is no word that its warning about a
+   * lost session was read: such a session stays for the next start. Returns
+   * the new pane.
    */
   replacePane(paneId: PaneId, spec: S): PaneId | undefined {
     const tab = this.#tabOf(paneId);
@@ -679,7 +687,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     const fresh = this.#newPane(spec);
     const root = renamePane(tab.root, paneId, fresh);
     this.#replaceTab({ ...tab, root, focused: tab.focused === paneId ? fresh : tab.focused });
-    this.#disposePane(paneId);
+    this.#disposePane(paneId, true);
     return fresh;
   }
 
@@ -687,13 +695,13 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
    * Closes a pane, the focused one by default. Closing the last pane closes
    * its tab.
    */
-  closePane(paneId?: PaneId): void {
+  closePane(paneId?: PaneId, options?: { preserveRecovery?: boolean }): void {
     const tab = paneId ? this.#tabOf(paneId) : this.#byId.get(this.#snapshot.activeTabId ?? "");
     const target = paneId ?? tab?.focused;
     if (!tab || !target) return;
     const root = closePane(tab.root, target);
     if (!root) {
-      this.closeTab(tab.id);
+      this.closeTab(tab.id, options);
       return;
     }
     const remaining = paneIds(root);
@@ -703,7 +711,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
         ? (paneReceivingSpace(tab.root, target) ?? remaining[0] ?? tab.focused)
         : tab.focused;
     this.#replaceTab({ ...tab, root, focused });
-    this.#disposePane(target);
+    this.#disposePane(target, options?.preserveRecovery);
   }
 
   /** Keeps surviving terminal panes reachable after their saved host's project is gone. */
@@ -891,7 +899,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     for (const [id, entry] of this.#terminals) {
       const tab = this.#tabOf(id);
       if (!tab || !keep(entry.terminal)) {
-        this.#disposePane(id);
+        this.#disposePane(id, true);
         continue;
       }
       this.#terminals.delete(id);
@@ -899,7 +907,11 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
       const terminal = entry.terminal;
       const unsubscribe = terminal.subscribe(() => {
         const kind = terminal.getStatus().kind;
-        if (kind === "exited" || (kind === "failed" && !terminal.mayStillRun)) {
+        if (terminal.unreadRecovery) return;
+        if (
+          (kind === "exited" && !terminal.getStatus().lost) ||
+          (kind === "failed" && !terminal.mayStillRun)
+        ) {
           this.#releaseBackground(id);
           this.#update(this.#snapshot);
         }
@@ -943,7 +955,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     this.#paneNames.delete(id);
     this.#refreshRetained();
     entry.unsubscribe();
-    entry.terminal.dispose();
+    this.#disposeTerminal(entry.terminal, true);
   }
 
   dispose(): void {
@@ -967,7 +979,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
       const status = terminal.getStatus();
       if (status.kind === "exited" && status.code === 0 && !terminal.keepAfterExit) {
         // Close after the current notification finishes.
-        queueMicrotask(() => this.closePane(paneId));
+        queueMicrotask(() => this.closePane(paneId, { preserveRecovery: true }));
       }
     });
     this.#terminals.set(paneId, { terminal, spec, unsubscribe });
@@ -1034,13 +1046,36 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     return tab.id;
   }
 
-  #disposePane(paneId: PaneId): void {
+  #disposePane(paneId: PaneId, preserveRecovery = false): void {
     const entry = this.#terminals.get(paneId);
     if (!entry) return;
     this.#terminals.delete(paneId);
     this.#paneNames.delete(paneId);
     entry.unsubscribe();
-    entry.terminal.dispose();
+    this.#disposeTerminal(entry.terminal, preserveRecovery);
+  }
+
+  /** Terminals that left their tab and whose sessions are not closed yet. */
+  readonly #closing = new Map<T, string | undefined>();
+
+  /**
+   * The terminals whose sessions are still being closed, each with the id its
+   * session had. Without one, a session may yet start and then close.
+   */
+  getClosingTerminals(): ReadonlyMap<T, string | undefined> {
+    return new Map(
+      [...this.#closing].map(([terminal, id]) => [terminal, terminal.keptSession ?? id]),
+    );
+  }
+
+  #disposeTerminal(terminal: T, preserveRecovery: boolean): void {
+    this.#closing.set(terminal, terminal.keptSession);
+    if (preserveRecovery) terminal.dispose({ preserveRecovery: true });
+    else terminal.dispose();
+    const done = () => this.#closing.delete(terminal);
+    const released = terminal.released ?? terminal.closed;
+    if (released) void released.then(done, done);
+    else done();
   }
 
   #tabOf(paneId: PaneId): Tab | undefined {

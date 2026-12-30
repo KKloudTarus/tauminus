@@ -1,0 +1,7 @@
+{
+  "contents": "This session was lost: the process that kept it is gone. Its program still runs (process 4711), without a terminal\r\n\u001b[0m\u001b[2;35H\u001b[0m.",
+  "size": {
+    "cols": 80,
+    "rows": 24
+  }
+}

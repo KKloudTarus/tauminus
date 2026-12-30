@@ -734,6 +734,16 @@ impl ForegroundAgent {
     }
 }
 
+/// Durable evidence that an ended session still needs to show or dismiss.
+pub trait SessionRecovery: Send + Sync + 'static {
+    /// Plain warning text, separate from any older terminal output.
+    fn warning(&self) -> Option<&str> {
+        None
+    }
+    /// Remove the record only once its durable removal is confirmed.
+    fn dismiss(&self, id: tauminus_domain::SessionId) -> BoxFuture<'_, Result<(), String>>;
+}
+
 /// Ends a terminal stream from outside its input queue.
 ///
 /// Termination cannot wait behind queued input: when the remote process stops
@@ -741,8 +751,24 @@ impl ForegroundAgent {
 /// on the process or channel directly, and both methods must be idempotent and
 /// safe to call after the stream has ended.
 pub trait Terminator: Send + Sync + 'static {
+    /// A holder lost while this stream was connected can leave a live orphan.
+    /// Consuming its stream is not evidence that anybody read its warning.
+    fn recovery(&self) -> Option<Arc<dyn SessionRecovery>> {
+        None
+    }
     /// Asks the remote side to end, as closing a terminal window does.
     fn terminate(&self);
+
+    /// Latches automatic-close preservation before the pump can request an end.
+    /// This only records intent; it must not stop the stream. Once set, a later
+    /// explicit close cannot revoke the evidence of the pending lookup.
+    fn preserve_recovery(&self) {}
+
+    /// Ends the session for an automatic close, which must not end a surviving
+    /// program or dismiss an unread recovery warning when `preserve_recovery`.
+    fn close(&self, _preserve_recovery: bool) {
+        self.terminate();
+    }
 
     /// Ends the remote side forcibly, for when `terminate` was ignored.
     fn kill(&self) {
@@ -1244,6 +1270,8 @@ pub enum KeptState {
     Ended { code: Option<u32> },
     /// Nothing says how it ended. `restarted`: the computer started again.
     Lost { restarted: bool },
+    /// Its record could not be read, so its program may still run.
+    Unreadable,
     /// What held it is gone, and its program goes on without a terminal.
     Orphaned { pid: Option<u32> },
     /// Something holds it and does not answer. It may still run.
@@ -1256,6 +1284,11 @@ pub trait KeptShells: Send + Sync + 'static {
     /// The reason, for the log, when nobody can tell which there are.
     fn list(&self) -> Result<Vec<KeptSession>, String>;
 
+    /// The discovered sessions and whether absence from the list is conclusive.
+    fn listing(&self) -> Result<(Vec<KeptSession>, bool), String> {
+        self.list().map(|sessions| (sessions, true))
+    }
+
     /// Goes on with one: its note, the size of its screen and its stream.
     ///
     /// # Errors
@@ -1267,6 +1300,12 @@ pub trait KeptShells: Send + Sync + 'static {
 
     /// Drops what is left of one that is over and known to be.
     fn forget(&self, id: tauminus_domain::SessionId);
+
+    /// Dismisses a record only after durable cleanup has been confirmed.
+    fn forget_confirmed(&self, id: tauminus_domain::SessionId) -> Result<(), String> {
+        self.forget(id);
+        Ok(())
+    }
 
     /// The colours of the terminals from now on, also of those that run.
     fn set_looks(&self, looks: &crate::held::Looks);
@@ -1318,6 +1357,10 @@ pub trait OutputSink: Send + Sync + 'static {
     /// The connection was lost; the view may connect again.
     fn send_lost(&self) {
         self.send_exit(None);
+    }
+    /// The connected holder left a durable orphan warning in this view.
+    fn send_recovery_lost(&self, _warning: &str) {
+        self.send_lost();
     }
     /// Apply only after parsing preceding bytes, before the following bytes.
     fn send_grid(&self, _size: TerminalSize) {}

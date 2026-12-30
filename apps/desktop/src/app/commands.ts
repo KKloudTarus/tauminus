@@ -441,7 +441,7 @@ export function registerCommands(shell: Workbench): void {
       "terminal.clear",
       "Clear scrollback",
       ["reset"],
-      () => shell.activeController()?.terminal.clear(),
+      () => shell.activeController()?.clearScrollback(),
     ],
   ] as const) {
     registry.register({

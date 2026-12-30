@@ -75,11 +75,11 @@ fn a_reloaded_page_finds_its_session_attaches_and_goes_on() {
     let listed = call(&app, "session_list", json!({})).unwrap();
     assert_eq!(
         listed,
-        json!([{
+        json!({"complete": true, "sessions": [{
             "id": id.hex(), "kind": "ssh", "hostId": null, "outlives": false, "runsAgent": false,
             "agent": null,
             "end": null, "seen": false,
-        }])
+        }]})
     );
     let attach = |id: &str, output: u32| {
         call(
@@ -99,6 +99,7 @@ fn a_reloaded_page_finds_its_session_attaches_and_goes_on() {
     assert_eq!(attached["view"], 2);
     assert_eq!(attached["at"], printed);
     assert_eq!(attached["end"], Value::Null);
+    assert_eq!(attached["recovery"], false);
     assert_eq!(attached["inputEpoch"], 4);
     let shell = &attached["shell"];
     assert_eq!(shell["title"], "deploy");
@@ -154,19 +155,22 @@ fn a_reloaded_page_finds_its_session_attaches_and_goes_on() {
     // and once the tab closes it is gone. The view hears of the end a moment
     // before it is recorded.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while call(&app, "session_list", json!({})).unwrap()[0]["end"].is_null() {
+    while call(&app, "session_list", json!({})).unwrap()["sessions"][0]["end"].is_null() {
         assert!(std::time::Instant::now() < deadline, "the end is recorded");
         std::thread::park_timeout(Duration::from_millis(5));
     }
     crate::host_opens::page_reloaded(app.get_webview_window("main").unwrap().as_ref());
     let listed = call(&app, "session_list", json!({})).unwrap();
-    assert_eq!(listed[0]["seen"], true);
+    assert_eq!(listed["sessions"][0]["seen"], true);
     let attached = attach(&id.hex(), 80).unwrap();
     assert_eq!(attached["end"], json!({"exitCode": 7, "lost": false}));
     assert_eq!(next(&messages).0, 80);
     assert_eq!(next(&messages), (81, Err(ended)));
     call(&app, "session_close", json!({"id": id.hex()})).unwrap();
-    assert_eq!(call(&app, "session_list", json!({})).unwrap(), json!([]));
+    assert_eq!(
+        call(&app, "session_list", json!({})).unwrap(),
+        json!({"sessions": [], "complete": true})
+    );
     assert_eq!(attach(&id.hex(), 90).unwrap_err()["code"], "not_found");
 }
 

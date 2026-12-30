@@ -199,10 +199,23 @@ pub trait HolderDial: Send + Sync + 'static {
         Box::pin(std::future::ready(()))
     }
 
+    /// A displayed warning or explicit close may dismiss its durable record.
+    fn clear_confirmed(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async {
+            self.clear().await;
+            Ok(())
+        })
+    }
+
     /// The program of a holder that is gone, if it goes on without a
     /// terminal. An error when nobody can tell now.
     fn orphan(&self) -> BoxFuture<'_, Result<Option<u32>, String>> {
         Box::pin(std::future::ready(Ok(None)))
+    }
+
+    /// The last conclusive discovery result. An error when none was known.
+    fn known_orphan(&self) -> Result<Option<u32>, String> {
+        Err("no conclusive discovery result was kept".into())
     }
 
     /// Called once the holder was told that the end of its program is known.
@@ -217,10 +230,35 @@ pub trait HolderDial: Send + Sync + 'static {
         Box::pin(std::future::ready(()))
     }
 
+    /// The session ends, and `preserve_recovery` is an automatic close that
+    /// must keep an unread warning.
+    fn closing(&self, preserve_recovery: bool) -> BoxFuture<'_, ()> {
+        if preserve_recovery {
+            Box::pin(std::future::ready(()))
+        } else {
+            self.ending()
+        }
+    }
+
     /// The user ended the session while its holder cannot be reached. True
     /// when this sees to it later, so nobody has to wait.
     fn end_later(&self) -> BoxFuture<'_, bool> {
         Box::pin(std::future::ready(false))
+    }
+
+    /// The same for a close that keeps any survivor warning.
+    fn end_later_for(&self, preserve_recovery: bool) -> BoxFuture<'_, bool> {
+        if preserve_recovery {
+            // No ordinary ending for a close that must keep a warning.
+            Box::pin(std::future::ready(true))
+        } else {
+            self.end_later()
+        }
+    }
+
+    /// A warning is retained: its saved row must not stay marked as ending.
+    fn keep_recovery(&self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
     }
 
     /// What runs in front of the program `pid`, where that can be read.
@@ -377,6 +415,10 @@ pub fn attach_later(dial: Arc<dyn HolderDial>, session: HeldSession) -> Terminal
 
 /// The holder's side of a session's stream.
 struct Ends {
+    recovery: Arc<std::sync::Mutex<Option<String>>>,
+    /// An automatic close must not end a surviving program or clean up its
+    /// warning.
+    preserve_recovery: Arc<std::sync::atomic::AtomicBool>,
     events: events::Events,
     inputs: mpsc::Receiver<TerminalInput>,
     ending: watch::Receiver<bool>,
@@ -499,6 +541,10 @@ impl Ends {
         *self.ending.borrow()
     }
 
+    fn preserving_recovery(&self) -> bool {
+        self.preserve_recovery.load(Ordering::Acquire)
+    }
+
     async fn away(&mut self) {
         self.away = true;
         self.events.give(TerminalEvent::Away(true));
@@ -510,8 +556,17 @@ impl Ends {
         if matches!(why, Stop::Left) {
             return;
         }
+        // A close that arrives during discovery cannot acknowledge the warning
+        // that this lookup has not delivered yet.
+        let closing_before_lookup = self.ended();
         let gone = matches!(why, Stop::Gone);
-        let mut left = if gone { dial.orphan().await } else { Ok(None) };
+        let mut left = if gone {
+            dial.orphan()
+                .await
+                .or_else(|why| dial.known_orphan().map_err(|_| why))
+        } else {
+            Ok(None)
+        };
         if matches!(left, Ok(Some(_))) {
             // Its terminal just closed, and most programs end with that.
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -520,13 +575,28 @@ impl Ends {
         // What is left of it stays then, and the next start of the app tells.
         let unsure = left.is_err();
         let orphan = left.ok().flatten();
-        if (unsure || orphan.is_some()) && self.ended() && dial.end_later().await {
+        let preserve = self.preserving_recovery() || !closing_before_lookup;
+        if (unsure || orphan.is_some()) && self.ended() && !preserve && dial.end_later().await {
             self.events.give(TerminalEvent::Closed);
             self.events.flush().await;
             return;
         }
-        if let Some(pid) = orphan.filter(|_| !self.ended()) {
-            let words = format!("\x1b[0m\r\n{}\r\n", orphan_words(Some(pid)));
+        let retain = unsure || orphan.is_some();
+        if retain {
+            if preserve {
+                dial.keep_recovery().await;
+            }
+            let message = if unsure {
+                "This session was lost. Its program may still run; its state could not be checked."
+                    .to_owned()
+            } else {
+                orphan_words(orphan)
+            };
+            *self
+                .recovery
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(message.clone());
+            let words = format!("\x1b[0m\r\n{message}\r\n");
             for paint in [
                 Repaint::Start { fresh: false },
                 Repaint::Bytes(words.into_bytes()),
@@ -535,13 +605,13 @@ impl Ends {
                 self.events.give(TerminalEvent::Repaint(paint));
             }
         }
-        self.events.give(if self.ended() {
+        self.events.give(if self.ended() && !retain {
             TerminalEvent::Closed
         } else {
             TerminalEvent::Lost
         });
         let told = self.events.flush().await;
-        if gone && !unsure && (told || self.ended()) {
+        if gone && !unsure && !retain && (told || self.ended()) {
             // If the app dies before that, its next start tells.
             self.events.closed().await;
             dial.clear().await;
@@ -588,6 +658,8 @@ impl Renewal {
 }
 
 fn ends(dial: &Arc<dyn HolderDial>) -> (TerminalStream, Ends) {
+    let recovery = Arc::new(std::sync::Mutex::new(None));
+    let preserve_recovery = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (events, received) = events::Events::channel();
     let (input, inputs) = mpsc::channel(INPUTS);
     let (end, ending) = watch::channel(false);
@@ -600,6 +672,8 @@ fn ends(dial: &Arc<dyn HolderDial>) -> (TerminalStream, Ends) {
         input,
         events: received,
         terminator: Box::new(HeldTerminator {
+            recovery: Arc::clone(&recovery),
+            preserve_recovery: Arc::clone(&preserve_recovery),
             end,
             pid,
             dial,
@@ -610,6 +684,8 @@ fn ends(dial: &Arc<dyn HolderDial>) -> (TerminalStream, Ends) {
         }),
     };
     let ends = Ends {
+        recovery,
+        preserve_recovery,
         events,
         inputs,
         ending,
@@ -640,6 +716,8 @@ impl HeldSession {
 
 /// Ends the program and its holder, only when asked to.
 struct HeldTerminator {
+    recovery: Arc<std::sync::Mutex<Option<String>>>,
+    preserve_recovery: Arc<std::sync::atomic::AtomicBool>,
     end: watch::Sender<bool>,
     pid: watch::Receiver<u32>,
     dial: Arc<dyn HolderDial>,
@@ -650,9 +728,32 @@ struct HeldTerminator {
 }
 
 impl Terminator for HeldTerminator {
+    fn recovery(&self) -> Option<Arc<dyn crate::ports::SessionRecovery>> {
+        let warning = self
+            .recovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
+        Some(Arc::new(HeldRecovery {
+            dial: Arc::clone(&self.dial),
+            warning,
+        }))
+    }
+
     fn terminate(&self) {
         // The holder kills a program that ignores the hang-up by itself.
         self.end.send_replace(true);
+    }
+
+    fn preserve_recovery(&self) {
+        self.preserve_recovery.store(true, Ordering::Release);
+    }
+
+    fn close(&self, preserve_recovery: bool) {
+        if preserve_recovery {
+            self.preserve_recovery();
+        }
+        self.terminate();
     }
 
     fn outlives(&self) -> bool {
@@ -708,6 +809,20 @@ impl Terminator for HeldTerminator {
                 Err(_) => Err("it did not answer in time".into()),
             }
         })
+    }
+}
+
+struct HeldRecovery {
+    dial: Arc<dyn HolderDial>,
+    warning: String,
+}
+
+impl crate::ports::SessionRecovery for HeldRecovery {
+    fn warning(&self) -> Option<&str> {
+        Some(&self.warning)
+    }
+    fn dismiss(&self, _: tauminus_domain::SessionId) -> BoxFuture<'_, Result<(), String>> {
+        self.dial.clear_confirmed()
     }
 }
 
@@ -1185,15 +1300,14 @@ impl Driver {
                 Err(stop) => return stop,
             }
             self.renewed();
-            // Output the session had already gives it nothing, and still
-            // takes room in what the holder may send.
+            // Output already given counts for nothing, but takes room in what a holder may send.
             if self.taken() != self.acked {
                 self.acknowledge();
             }
             let ended = self.ends.ended();
             if ended && !killed {
                 killed = true;
-                self.dial.ending().await;
+                self.dial.closing(self.ends.preserving_recovery()).await;
                 self.link.queue(&Frame::Kill);
                 overdue = Some(Instant::now() + ENDING);
             }
@@ -1205,8 +1319,7 @@ impl Driver {
             let waiting = self.ends.events.waiting().len();
             let room = waiting < WAITING;
             let typing = self.unwritten_cost < UNWRITTEN && self.link.unsent() < UNWRITTEN;
-            // While the session is painted, those who ask are served by that.
-            // An update ends with a new connection of its own.
+            // Painters are served by a picture; an update ends with a new connection.
             let whole = self.offset.is_some() && self.painting.is_none() && self.live_from == 0;
             let paint = whole && !self.asked && self.renewal.is_none() && !killed;
             let flow = Arc::clone(&self.ends.events.flow);
@@ -1266,7 +1379,8 @@ impl Driver {
                 }
                 Turn::Overdue => {
                     // It stands still, or the link is dead without a word.
-                    if self.dial.end_later().await {
+                    let preserve = self.ends.preserving_recovery();
+                    if self.dial.end_later_for(preserve).await {
                         return Stop::Later;
                     }
                     overdue = Some(Instant::now() + ENDING);
@@ -1663,7 +1777,7 @@ async fn connect(
                 // The app may be gone before this is over.
                 Ok(()) = async { wish.wait_for(|ended| *ended).await.map(drop) }, if !noted => {
                     noted = true;
-                    dial.ending().await;
+                    dial.closing(ends.preserving_recovery()).await;
                 }
             }
         };
@@ -1678,7 +1792,7 @@ async fn connect(
             Ok(Err(error)) => debug!(%id, %error, "not connected yet"),
             Err(_) => debug!(%id, "no answer yet"),
         }
-        if ends.ended() && dial.end_later().await {
+        if ends.ended() && dial.end_later_for(ends.preserving_recovery()).await {
             return Err(Stop::Later);
         }
         if refusals == REFUSALS || Instant::now() + wait > until {
@@ -1718,8 +1832,1258 @@ async fn next_profile(profile: &mut Option<watch::Receiver<Option<Profile>>>) ->
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
+    use crate::SessionManager;
 
     pub(crate) struct Nowhere;
+
+    struct Orphaned {
+        cleared: std::sync::atomic::AtomicBool,
+    }
+
+    impl HolderDial for Orphaned {
+        fn dial(&self) -> BoxFuture<'_, Result<Dialled, DialError>> {
+            Box::pin(std::future::ready(Err(DialError::Gone)))
+        }
+        fn patience(&self) -> Duration {
+            Duration::ZERO
+        }
+        fn nonce(&self) -> Result<Nonce, DialError> {
+            Err(DialError::Gone)
+        }
+        fn orphan(&self) -> BoxFuture<'_, Result<Option<u32>, String>> {
+            Box::pin(std::future::ready(Ok(Some(4711))))
+        }
+        fn clear(&self) -> BoxFuture<'_, ()> {
+            self.cleared.store(true, Ordering::SeqCst);
+            Box::pin(std::future::ready(()))
+        }
+    }
+
+    impl crate::ports::KeptShells for Orphaned {
+        fn list(&self) -> Result<Vec<crate::ports::KeptSession>, String> {
+            Ok(if self.cleared.load(Ordering::SeqCst) {
+                vec![]
+            } else {
+                vec![crate::ports::KeptSession {
+                    id: tauminus_domain::SessionId::new(4711),
+                    state: crate::ports::KeptState::Orphaned { pid: Some(4711) },
+                }]
+            })
+        }
+        fn attach(
+            &self,
+            _: tauminus_domain::SessionId,
+        ) -> Result<(crate::ports::HeldNote, TerminalSize, TerminalStream), String> {
+            unreachable!("the orphan has no holder to attach to")
+        }
+        fn forget(&self, _: tauminus_domain::SessionId) {
+            self.cleared.store(true, Ordering::SeqCst);
+        }
+        fn set_looks(&self, _: &Looks) {}
+        fn release(&self) -> Result<Upgrade, String> {
+            unreachable!("no holder is upgraded")
+        }
+    }
+
+    struct NoNewShell;
+    impl crate::ports::PtyLauncher for NoNewShell {
+        fn launch(
+            &self,
+            _: &tauminus_domain::LocalShell,
+            _: TerminalSize,
+        ) -> Result<TerminalStream, crate::ports::LaunchError> {
+            unreachable!("restoring an orphan must not start a replacement shell")
+        }
+    }
+
+    struct WarningView;
+    impl crate::ports::OutputSink for WarningView {
+        fn send_output(&self, _: u64, _: Vec<u8>) -> Result<(), crate::ports::SinkClosed> {
+            Ok(())
+        }
+        fn send_exit(&self, _: Option<u32>) {}
+        fn send_screen(&self, _: u64, snapshot: crate::ScreenSnapshot) -> bool {
+            assert!(snapshot.contents.contains("4711"));
+            true
+        }
+    }
+
+    struct PageQuiet(Option<u64>);
+    impl crate::ports::OutputSink for PageQuiet {
+        fn send_output(&self, _: u64, _: Vec<u8>) -> Result<(), crate::ports::SinkClosed> {
+            Ok(())
+        }
+        fn send_exit(&self, _: Option<u32>) {}
+        fn send_screen(&self, _: u64, _: crate::ScreenSnapshot) -> bool {
+            true
+        }
+        fn page(&self) -> Option<u64> {
+            self.0
+        }
+    }
+
+    struct QuietView;
+    impl crate::ports::OutputSink for QuietView {
+        fn send_output(&self, _: u64, _: Vec<u8>) -> Result<(), crate::ports::SinkClosed> {
+            Ok(())
+        }
+        fn send_exit(&self, _: Option<u32>) {}
+        fn send_screen(&self, _: u64, _: crate::ScreenSnapshot) -> bool {
+            true
+        }
+    }
+
+    #[derive(Default)]
+    struct OutcomeView {
+        exits: std::sync::Mutex<Vec<Option<u32>>>,
+        lost: std::sync::atomic::AtomicUsize,
+        recovery: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl crate::ports::OutputSink for Arc<OutcomeView> {
+        fn send_output(&self, _: u64, _: Vec<u8>) -> Result<(), crate::ports::SinkClosed> {
+            Ok(())
+        }
+        fn send_exit(&self, code: Option<u32>) {
+            self.exits.lock().unwrap().push(code);
+        }
+        fn send_lost(&self) {
+            self.lost.fetch_add(1, Ordering::SeqCst);
+        }
+        fn send_recovery_lost(&self, warning: &str) {
+            self.recovery.lock().unwrap().push(warning.to_owned());
+        }
+        fn send_screen(&self, _: u64, _: crate::ScreenSnapshot) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connected_holder_lost_without_a_view_keeps_its_record_until_confirmed() {
+        for restarts in [0, 2] {
+            for close in [false, true] {
+                let record = Arc::new(Orphaned {
+                    cleared: std::sync::atomic::AtomicBool::new(false),
+                });
+                let dial: Arc<dyn HolderDial> = record.clone();
+                let (stream, mut ends) = ends(&dial);
+                let mut sessions =
+                    Arc::new(SessionManager::new(crate::session::SessionConfig::default()));
+                let slot = sessions
+                    .reserve_as(tauminus_domain::SessionId::new(4711))
+                    .unwrap();
+                let id = slot.id();
+                sessions.attach_kept(slot, stream, tauminus_domain::SessionMeta::local(), None);
+                let leaving = tokio::spawn(async move {
+                    ends.leave(dial.as_ref(), &Stop::Gone).await;
+                });
+                timeout(Duration::from_secs(5), leaving)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    !record.cleared.load(Ordering::SeqCst),
+                    "consuming a loss without a view is not display confirmation"
+                );
+                sessions.close_preserving_recovery(id).await.unwrap();
+                assert!(!record.cleared.load(Ordering::SeqCst));
+                timeout(Duration::from_secs(5), async {
+                    while sessions.open_count() != 0 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                for _ in 0..restarts {
+                    drop(sessions);
+                    sessions =
+                        Arc::new(SessionManager::new(crate::session::SessionConfig::default()));
+                    let shells =
+                        crate::LocalShells::new(Arc::new(NoNewShell), Arc::clone(&sessions));
+                    let kept: Arc<dyn crate::ports::KeptShells> = record.clone();
+                    assert!(shells.restore(&kept, None));
+                    assert!(!record.cleared.load(Ordering::SeqCst));
+                    assert_eq!(
+                        sessions.list().iter().map(|one| one.id).collect::<Vec<_>>(),
+                        [id]
+                    );
+                }
+                sessions.close_preserving_recovery(id).await.unwrap();
+                assert_eq!(sessions.list().len(), 1);
+                assert!(!record.cleared.load(Ordering::SeqCst));
+                if close {
+                    let attached = sessions.attach_view(id, WarningView).await.unwrap();
+                    sessions.confirm_display(id, attached.view).await.unwrap();
+                    sessions.close_and_wait(id).await.unwrap();
+                } else {
+                    let attached = sessions.attach_view(id, WarningView).await.unwrap();
+                    assert!(attached.recovery);
+                    assert!(!record.cleared.load(Ordering::SeqCst));
+                    sessions.confirm_display(id, attached.view).await.unwrap();
+                }
+                assert!(record.cleared.load(Ordering::SeqCst));
+            }
+        }
+    }
+
+    struct Refusing {
+        /// What discovery finds of its program.
+        survivor: Option<u32>,
+        cleared: std::sync::atomic::AtomicBool,
+        end_later: std::sync::atomic::AtomicUsize,
+        accept_stop: bool,
+        forget_calls: std::sync::atomic::AtomicUsize,
+        orphaned: tokio::sync::Notify,
+        /// How long the first survivor check takes.
+        delay: Duration,
+        /// How long the second check takes; the first delay when unset.
+        second_delay: Option<Duration>,
+        /// What the second check finds; the first result when unset.
+        #[expect(
+            clippy::option_option,
+            reason = "the second check can agree, find it gone, or find another pid"
+        )]
+        second_survivor: Option<Option<u32>>,
+        /// Holds the first survivor check until notified, when set.
+        gate: Option<Arc<tokio::sync::Notify>>,
+        gate_used: std::sync::atomic::AtomicBool,
+        gate_on_second: bool,
+        /// Cleanup confirmations that fail before clearing.
+        clear_failures: std::sync::atomic::AtomicUsize,
+    }
+
+    impl HolderDial for Refusing {
+        fn dial(&self) -> BoxFuture<'_, Result<Dialled, DialError>> {
+            Box::pin(std::future::ready(Err(DialError::Gone)))
+        }
+        fn patience(&self) -> Duration {
+            Duration::ZERO
+        }
+        fn nonce(&self) -> Result<Nonce, DialError> {
+            Err(DialError::Gone)
+        }
+        fn orphan(&self) -> BoxFuture<'_, Result<Option<u32>, String>> {
+            self.orphaned.notify_one();
+            let gate = self.gate.clone();
+            let first = !self.gate_used.swap(true, Ordering::SeqCst);
+            let gate_this_check = first != self.gate_on_second;
+            let delay = if first {
+                self.delay
+            } else {
+                self.second_delay.unwrap_or(self.delay)
+            };
+            let survivor = if first {
+                self.survivor
+            } else {
+                self.second_survivor.unwrap_or(self.survivor)
+            };
+            Box::pin(async move {
+                // The close comes while this is on its way.
+                if let (Some(gate), true) = (gate, gate_this_check) {
+                    gate.notified().await;
+                } else {
+                    tokio::time::sleep(delay).await;
+                }
+                Ok(survivor)
+            })
+        }
+        fn end_later(&self) -> BoxFuture<'_, bool> {
+            self.end_later.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::ready(self.accept_stop))
+        }
+        fn clear(&self) -> BoxFuture<'_, ()> {
+            self.forget_calls.fetch_add(1, Ordering::SeqCst);
+            self.cleared.store(true, Ordering::SeqCst);
+            Box::pin(std::future::ready(()))
+        }
+        fn clear_confirmed(&self) -> BoxFuture<'_, Result<(), String>> {
+            let failures = self.clear_failures.load(Ordering::SeqCst);
+            if failures > 0 {
+                self.clear_failures.fetch_sub(1, Ordering::SeqCst);
+                return Box::pin(std::future::ready(Err(
+                    "the warning of this session is still kept on its host".into(),
+                )));
+            }
+            self.forget_calls.fetch_add(1, Ordering::SeqCst);
+            self.cleared.store(true, Ordering::SeqCst);
+            Box::pin(std::future::ready(Ok(())))
+        }
+    }
+
+    impl crate::ports::KeptShells for Refusing {
+        fn list(&self) -> Result<Vec<crate::ports::KeptSession>, String> {
+            Ok(if self.cleared.load(Ordering::SeqCst) {
+                vec![]
+            } else {
+                vec![crate::ports::KeptSession {
+                    id: tauminus_domain::SessionId::new(4711),
+                    state: crate::ports::KeptState::Orphaned { pid: Some(4711) },
+                }]
+            })
+        }
+        fn attach(
+            &self,
+            _: tauminus_domain::SessionId,
+        ) -> Result<(crate::ports::HeldNote, TerminalSize, TerminalStream), String> {
+            unreachable!("the orphan has no holder to attach to")
+        }
+        fn forget(&self, _: tauminus_domain::SessionId) {
+            self.forget_calls.fetch_add(1, Ordering::SeqCst);
+            self.cleared.store(true, Ordering::SeqCst);
+        }
+        fn set_looks(&self, _: &Looks) {}
+        fn release(&self) -> Result<Upgrade, String> {
+            unreachable!("no holder is upgraded")
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_automatic_close_during_the_survivor_check_keeps_the_warning() {
+        struct Quiet;
+        impl crate::ports::OutputSink for Quiet {
+            fn send_output(&self, _: u64, _: Vec<u8>) -> Result<(), crate::ports::SinkClosed> {
+                Ok(())
+            }
+            fn send_exit(&self, _: Option<u32>) {}
+            fn send_screen(&self, _: u64, _: crate::ScreenSnapshot) -> bool {
+                true
+            }
+        }
+        for attached in [false, true] {
+            let record = Arc::new(Refusing {
+                survivor: Some(4711),
+                cleared: std::sync::atomic::AtomicBool::new(false),
+                end_later: std::sync::atomic::AtomicUsize::new(0),
+                accept_stop: false,
+                forget_calls: std::sync::atomic::AtomicUsize::new(0),
+                orphaned: tokio::sync::Notify::new(),
+                delay: Duration::from_millis(100),
+                second_delay: None,
+                second_survivor: None,
+                gate: None,
+                gate_used: std::sync::atomic::AtomicBool::new(false),
+                gate_on_second: false,
+                clear_failures: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let dial: Arc<dyn HolderDial> = record.clone();
+            let (stream, mut ends) = ends(&dial);
+            let sessions = Arc::new(SessionManager::new(crate::session::SessionConfig::default()));
+            let slot = sessions
+                .reserve_as(tauminus_domain::SessionId::new(4711))
+                .unwrap();
+            let id = slot.id();
+            sessions.attach_kept(slot, stream, tauminus_domain::SessionMeta::local(), None);
+            if attached {
+                sessions.attach_view(id, Quiet).await.unwrap();
+            }
+            let leaving = tokio::spawn(async move {
+                ends.leave(dial.as_ref(), &Stop::Gone).await;
+            });
+            record.orphaned.notified().await;
+            sessions.close_preserving_recovery(id).await.unwrap();
+            tokio::task::yield_now().await;
+            timeout(Duration::from_secs(5), leaving)
+                .await
+                .unwrap()
+                .unwrap();
+            timeout(Duration::from_secs(5), async {
+                while sessions.open_count() != 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                record.end_later.load(Ordering::SeqCst),
+                0,
+                "attached: {attached}"
+            );
+            assert!(
+                !record.cleared.load(Ordering::SeqCst),
+                "attached: {attached}"
+            );
+            let attached_view = sessions.attach_view(id, WarningView).await.unwrap();
+            assert!(attached_view.recovery, "attached: {attached}");
+            drop(sessions);
+
+            let sessions = Arc::new(SessionManager::new(crate::session::SessionConfig::default()));
+            let shells = crate::LocalShells::new(Arc::new(NoNewShell), Arc::clone(&sessions));
+            let kept: Arc<dyn crate::ports::KeptShells> = record;
+            assert!(shells.restore(&kept, None), "attached: {attached}");
+            assert!(!kept.list().unwrap().is_empty(), "attached: {attached}");
+            assert_eq!(
+                sessions.list().iter().map(|one| one.id).collect::<Vec<_>>(),
+                [id],
+                "attached: {attached}"
+            );
+        }
+    }
+
+    /// With no survivor there is nothing to warn of, now or at the next start.
+    #[tokio::test(start_paused = true)]
+    async fn an_automatic_close_without_a_survivor_leaves_no_record() {
+        let record = Arc::new(Refusing {
+            survivor: None,
+            cleared: std::sync::atomic::AtomicBool::new(false),
+            end_later: std::sync::atomic::AtomicUsize::new(0),
+            accept_stop: false,
+            forget_calls: std::sync::atomic::AtomicUsize::new(0),
+            orphaned: tokio::sync::Notify::new(),
+            delay: Duration::from_millis(100),
+            second_delay: None,
+            second_survivor: None,
+            gate: None,
+            gate_used: std::sync::atomic::AtomicBool::new(false),
+            gate_on_second: false,
+            clear_failures: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let dial: Arc<dyn HolderDial> = record.clone();
+        let (mut stream, mut ends) = ends(&dial);
+        let leaving = tokio::spawn(async move {
+            ends.leave(dial.as_ref(), &Stop::Gone).await;
+        });
+        record.orphaned.notified().await;
+        stream.terminator.close(true);
+        assert!(matches!(
+            stream.events.recv().await,
+            Some(TerminalEvent::Closed)
+        ));
+        drop(stream);
+        leaving.await.unwrap();
+        assert!(record.cleared.load(Ordering::SeqCst));
+        assert_eq!(record.end_later.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_page_closing_a_fresh_session_keeps_a_survivor_warning_and_ends_a_healthy_one()
+    {
+        for survivor in [Some(4711), None] {
+            let record = Arc::new(Refusing {
+                survivor,
+                cleared: std::sync::atomic::AtomicBool::new(false),
+                end_later: std::sync::atomic::AtomicUsize::new(0),
+                accept_stop: false,
+                forget_calls: std::sync::atomic::AtomicUsize::new(0),
+                orphaned: tokio::sync::Notify::new(),
+                delay: Duration::from_millis(100),
+                second_delay: None,
+                second_survivor: None,
+                gate: None,
+                gate_used: std::sync::atomic::AtomicBool::new(false),
+                gate_on_second: false,
+                clear_failures: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let dial: Arc<dyn HolderDial> = record.clone();
+            let (stream, mut ends) = ends(&dial);
+            let sessions = SessionManager::new(crate::session::SessionConfig::default());
+            let old_page = sessions.page();
+            sessions.page_gone();
+            let slot = sessions
+                .reserve_as(tauminus_domain::SessionId::new(4711))
+                .unwrap();
+            let id = slot.id();
+            sessions.attach(
+                slot,
+                stream,
+                PageQuiet(Some(old_page)),
+                tauminus_domain::SessionMeta::local(),
+            );
+            timeout(Duration::from_secs(5), ends.ending.wait_for(|ended| *ended))
+                .await
+                .unwrap()
+                .unwrap();
+            let leaving = tokio::spawn(async move {
+                ends.leave(dial.as_ref(), &Stop::Gone).await;
+            });
+            timeout(Duration::from_secs(5), leaving)
+                .await
+                .unwrap()
+                .unwrap();
+            timeout(Duration::from_secs(5), async {
+                while sessions.list().first().is_some_and(|one| one.end.is_none()) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(record.end_later.load(Ordering::SeqCst), 0, "{survivor:?}");
+            if survivor.is_some() {
+                assert!(!record.cleared.load(Ordering::SeqCst));
+                let attached = sessions.attach_view(id, WarningView).await.unwrap();
+                assert!(attached.recovery);
+            } else {
+                assert!(record.cleared.load(Ordering::SeqCst));
+                assert_eq!(sessions.list().len(), 0);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_survivor_check_past_the_old_grace_keeps_the_warning() {
+        for attached in [false, true] {
+            let record = Arc::new(Refusing {
+                survivor: Some(4711),
+                cleared: std::sync::atomic::AtomicBool::new(false),
+                end_later: std::sync::atomic::AtomicUsize::new(0),
+                accept_stop: false,
+                forget_calls: std::sync::atomic::AtomicUsize::new(0),
+                orphaned: tokio::sync::Notify::new(),
+                delay: Duration::from_secs(3),
+                second_delay: None,
+                second_survivor: None,
+                gate: None,
+                gate_used: std::sync::atomic::AtomicBool::new(false),
+                gate_on_second: false,
+                clear_failures: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let dial: Arc<dyn HolderDial> = record.clone();
+            let (stream, mut ends) = ends(&dial);
+            let sessions = Arc::new(SessionManager::new(crate::session::SessionConfig::default()));
+            let slot = sessions
+                .reserve_as(tauminus_domain::SessionId::new(4711))
+                .unwrap();
+            let id = slot.id();
+            sessions.attach_kept(slot, stream, tauminus_domain::SessionMeta::local(), None);
+            if attached {
+                sessions.attach_view(id, QuietView).await.unwrap();
+            }
+            let leaving = tokio::spawn(async move {
+                ends.leave(dial.as_ref(), &Stop::Gone).await;
+            });
+            record.orphaned.notified().await;
+            sessions.close_preserving_recovery(id).await.unwrap();
+            timeout(Duration::from_secs(5), leaving)
+                .await
+                .unwrap()
+                .unwrap();
+            timeout(Duration::from_secs(5), async {
+                while sessions.open_count() != 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(record.end_later.load(Ordering::SeqCst), 0, "{attached}");
+            assert!(!record.cleared.load(Ordering::SeqCst), "{attached}");
+            let shown = sessions.attach_view(id, WarningView).await.unwrap();
+            assert!(shown.recovery, "{attached}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_survivor_outcome_past_the_close_wait_reaches_the_original_pane() {
+        for (first, second) in [(31_u64, 0_u64), (0, 31), (31, 31)] {
+            for attached in [false, true] {
+                let record = Arc::new(Refusing {
+                    survivor: Some(4711),
+                    cleared: std::sync::atomic::AtomicBool::new(false),
+                    end_later: std::sync::atomic::AtomicUsize::new(0),
+                    accept_stop: false,
+                    forget_calls: std::sync::atomic::AtomicUsize::new(0),
+                    orphaned: tokio::sync::Notify::new(),
+                    delay: Duration::from_secs(first),
+                    second_delay: Some(Duration::from_secs(second)),
+                    second_survivor: None,
+                    gate: None,
+                    gate_used: std::sync::atomic::AtomicBool::new(false),
+                    gate_on_second: false,
+                    clear_failures: std::sync::atomic::AtomicUsize::new(0),
+                });
+                let dial: Arc<dyn HolderDial> = record.clone();
+                let (stream, mut ends) = ends(&dial);
+                let sessions =
+                    Arc::new(SessionManager::new(crate::session::SessionConfig::default()));
+                let slot = sessions
+                    .reserve_as(tauminus_domain::SessionId::new(4711))
+                    .unwrap();
+                let id = slot.id();
+                sessions.attach_kept(slot, stream, tauminus_domain::SessionMeta::local(), None);
+                let view = Arc::new(OutcomeView::default());
+                if attached {
+                    sessions.attach_view(id, Arc::clone(&view)).await.unwrap();
+                }
+                let leaving = tokio::spawn(async move {
+                    ends.leave(dial.as_ref(), &Stop::Gone).await;
+                });
+                record.orphaned.notified().await;
+                let closing = sessions.close_preserving_recovery(id).await;
+                assert!(closing.is_ok(), "{first}/{second} {attached}");
+                timeout(Duration::from_secs(90), leaving)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                timeout(Duration::from_secs(90), async {
+                    while sessions.open_count() != 0 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(
+                    record.end_later.load(Ordering::SeqCst),
+                    0,
+                    "{first}/{second} {attached}"
+                );
+                assert!(
+                    !record.cleared.load(Ordering::SeqCst),
+                    "{first}/{second} {attached}"
+                );
+                if attached {
+                    let warnings = view.recovery.lock().unwrap();
+                    assert_eq!(warnings.len(), 1, "{first}/{second} {attached}");
+                    assert!(warnings[0].contains("4711"), "{first}/{second} {attached}");
+                    assert_eq!(
+                        view.lost.load(Ordering::SeqCst),
+                        0,
+                        "{first}/{second} {attached}"
+                    );
+                }
+                let shown = sessions.attach_view(id, WarningView).await.unwrap();
+                assert!(shown.recovery, "{first}/{second} {attached}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_healthy_outcome_past_the_close_wait_ends_ordinarily() {
+        for (first, second, survivor, second_survivor) in
+            [(31_u64, 0_u64, None, None), (0, 31, Some(4711), Some(None))]
+        {
+            for attached in [false, true] {
+                let record = Arc::new(Refusing {
+                    survivor,
+                    cleared: std::sync::atomic::AtomicBool::new(false),
+                    end_later: std::sync::atomic::AtomicUsize::new(0),
+                    accept_stop: false,
+                    forget_calls: std::sync::atomic::AtomicUsize::new(0),
+                    orphaned: tokio::sync::Notify::new(),
+                    delay: Duration::from_secs(first),
+                    second_delay: Some(Duration::from_secs(second)),
+                    second_survivor,
+                    gate: None,
+                    gate_used: std::sync::atomic::AtomicBool::new(false),
+                    gate_on_second: false,
+                    clear_failures: std::sync::atomic::AtomicUsize::new(0),
+                });
+                let dial: Arc<dyn HolderDial> = record.clone();
+                let (stream, mut ends) = ends(&dial);
+                let sessions =
+                    Arc::new(SessionManager::new(crate::session::SessionConfig::default()));
+                let slot = sessions
+                    .reserve_as(tauminus_domain::SessionId::new(4711))
+                    .unwrap();
+                let id = slot.id();
+                sessions.attach_kept(slot, stream, tauminus_domain::SessionMeta::local(), None);
+                let view = Arc::new(OutcomeView::default());
+                if attached {
+                    sessions.attach_view(id, Arc::clone(&view)).await.unwrap();
+                }
+                let leaving = tokio::spawn(async move {
+                    ends.leave(dial.as_ref(), &Stop::Gone).await;
+                });
+                record.orphaned.notified().await;
+                let closing = sessions.close_preserving_recovery(id).await;
+                assert!(closing.is_ok(), "{first}/{second} {attached}");
+                timeout(Duration::from_secs(90), leaving)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                timeout(Duration::from_secs(90), async {
+                    while sessions.open_count() != 0 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(
+                    record.end_later.load(Ordering::SeqCst),
+                    0,
+                    "{first}/{second} {attached}"
+                );
+                assert!(
+                    record.cleared.load(Ordering::SeqCst),
+                    "{first}/{second} {attached}"
+                );
+                if attached {
+                    assert_eq!(
+                        *view.exits.lock().unwrap(),
+                        [None],
+                        "{first}/{second} {attached}"
+                    );
+                    assert_eq!(
+                        view.lost.load(Ordering::SeqCst),
+                        0,
+                        "{first}/{second} {attached}"
+                    );
+                    assert_eq!(
+                        view.recovery.lock().unwrap().len(),
+                        0,
+                        "{first}/{second} {attached}"
+                    );
+                }
+                assert_eq!(sessions.list().len(), 0, "{first}/{second} {attached}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_timed_out_explicit_join_keeps_the_late_receipt_hidden_until_restart() {
+        for synchronous in [false, true] {
+            let record = Arc::new(Refusing {
+                survivor: Some(4711),
+                cleared: std::sync::atomic::AtomicBool::new(false),
+                end_later: std::sync::atomic::AtomicUsize::new(0),
+                accept_stop: true,
+                forget_calls: std::sync::atomic::AtomicUsize::new(0),
+                orphaned: tokio::sync::Notify::new(),
+                delay: Duration::ZERO,
+                second_delay: Some(Duration::ZERO),
+                second_survivor: None,
+                gate: Some(Arc::new(tokio::sync::Notify::new())),
+                gate_used: std::sync::atomic::AtomicBool::new(false),
+                gate_on_second: false,
+                clear_failures: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let dial: Arc<dyn HolderDial> = record.clone();
+            let (stream, mut ends) = ends(&dial);
+            let sessions = Arc::new(SessionManager::new(crate::session::SessionConfig::default()));
+            let slot = sessions
+                .reserve_as(tauminus_domain::SessionId::new(4711))
+                .unwrap();
+            let id = slot.id();
+            sessions.attach_kept(slot, stream, tauminus_domain::SessionMeta::local(), None);
+            let leaving = tokio::spawn(async move {
+                ends.leave(dial.as_ref(), &Stop::Gone).await;
+            });
+            record.orphaned.notified().await;
+            let mut automatic = Box::pin(sessions.close_preserving_recovery(id));
+            std::future::poll_fn(|cx| {
+                assert!(Future::poll(automatic.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            if synchronous {
+                sessions.close(id).unwrap();
+                tokio::time::advance(Duration::from_secs(11)).await;
+                automatic.await.unwrap();
+            } else {
+                let mut explicit = Box::pin(sessions.close_and_wait(id));
+                std::future::poll_fn(|cx| {
+                    assert!(Future::poll(explicit.as_mut(), cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                // Both release timers are registered, while the outcome remains gated.
+                tokio::time::advance(Duration::from_secs(11)).await;
+                automatic.await.unwrap();
+                assert!(matches!(
+                    explicit.await,
+                    Err(crate::SessionError::RecoveryRecord(_))
+                ));
+            }
+            record.gate.as_ref().unwrap().notify_one();
+            timeout(Duration::from_secs(5), leaving)
+                .await
+                .unwrap()
+                .unwrap();
+            timeout(Duration::from_secs(5), async {
+                while sessions.open_count() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(record.end_later.load(Ordering::SeqCst), 0);
+            assert_eq!(record.forget_calls.load(Ordering::SeqCst), 0);
+            assert!(!record.cleared.load(Ordering::SeqCst));
+            // Do not call close again here: that would hide the receipt and mask the bug.
+            assert!(
+                sessions.list().iter().all(|one| one.id != id),
+                "sync: {synchronous}"
+            );
+            let restarted = Arc::new(SessionManager::new(crate::session::SessionConfig::default()));
+            let shells = crate::LocalShells::new(Arc::new(NoNewShell), Arc::clone(&restarted));
+            let kept: Arc<dyn crate::ports::KeptShells> = record.clone();
+            assert!(shells.restore(&kept, None));
+            let summary = restarted
+                .list()
+                .into_iter()
+                .find(|one| one.id == id)
+                .unwrap();
+            assert!(summary.end.unwrap().lost);
+            assert!(!summary.seen);
+            let shown = restarted.attach_view(id, WarningView).await.unwrap();
+            assert!(shown.recovery);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_automatic_close_succeeds_after_the_explicit_one_was_told_of_the_warning() {
+        let record = Arc::new(Refusing {
+            survivor: Some(4711),
+            cleared: std::sync::atomic::AtomicBool::new(false),
+            end_later: std::sync::atomic::AtomicUsize::new(0),
+            accept_stop: true,
+            forget_calls: std::sync::atomic::AtomicUsize::new(0),
+            orphaned: tokio::sync::Notify::new(),
+            delay: Duration::ZERO,
+            second_delay: None,
+            second_survivor: None,
+            gate: Some(Arc::new(tokio::sync::Notify::new())),
+            gate_used: std::sync::atomic::AtomicBool::new(false),
+            gate_on_second: false,
+            clear_failures: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let dial: Arc<dyn HolderDial> = record.clone();
+        let (stream, mut ends) = ends(&dial);
+        let sessions = Arc::new(SessionManager::new(crate::session::SessionConfig::default()));
+        let slot = sessions
+            .reserve_as(tauminus_domain::SessionId::new(4711))
+            .unwrap();
+        let id = slot.id();
+        sessions.attach_kept(slot, stream, tauminus_domain::SessionMeta::local(), None);
+        let leaving = tokio::spawn(async move {
+            ends.leave(dial.as_ref(), &Stop::Gone).await;
+        });
+        record.orphaned.notified().await;
+        let mut automatic = Box::pin(sessions.close_preserving_recovery(id));
+        let mut explicit = Box::pin(sessions.close_and_wait(id));
+        std::future::poll_fn(|cx| {
+            assert!(Future::poll(automatic.as_mut(), cx).is_pending());
+            assert!(Future::poll(explicit.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        record.gate.as_ref().unwrap().notify_one();
+        // The explicit caller hears its answer before the automatic one runs again.
+        assert!(matches!(
+            explicit.await,
+            Err(crate::SessionError::RecoveryKept)
+        ));
+        automatic.await.unwrap();
+        leaving.await.unwrap();
+        assert_eq!(record.end_later.load(Ordering::SeqCst), 0);
+        assert!(!record.cleared.load(Ordering::SeqCst));
+        assert_eq!(sessions.list(), []);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one takeover followed through its refusal, restart and dismissal"
+    )]
+    async fn an_explicit_close_takes_over_a_pending_survivor_check() {
+        for (second, accept_stop) in [(false, false), (false, true), (true, false), (true, true)] {
+            let record = Arc::new(Refusing {
+                survivor: Some(4711),
+                cleared: std::sync::atomic::AtomicBool::new(false),
+                end_later: std::sync::atomic::AtomicUsize::new(0),
+                accept_stop,
+                forget_calls: std::sync::atomic::AtomicUsize::new(0),
+                orphaned: tokio::sync::Notify::new(),
+                delay: Duration::ZERO,
+                second_delay: None,
+                second_survivor: None,
+                gate: Some(Arc::new(tokio::sync::Notify::new())),
+                gate_used: std::sync::atomic::AtomicBool::new(false),
+                gate_on_second: second,
+                clear_failures: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let dial: Arc<dyn HolderDial> = record.clone();
+            let (stream, mut ends) = ends(&dial);
+            let sessions = Arc::new(SessionManager::new(crate::session::SessionConfig::default()));
+            let slot = sessions
+                .reserve_as(tauminus_domain::SessionId::new(4711))
+                .unwrap();
+            let id = slot.id();
+            sessions.attach_kept(slot, stream, tauminus_domain::SessionMeta::local(), None);
+            let leaving = tokio::spawn(async move {
+                ends.leave(dial.as_ref(), &Stop::Gone).await;
+            });
+            record.orphaned.notified().await;
+            if second {
+                record.orphaned.notified().await;
+            }
+            let automatic = {
+                let sessions = Arc::clone(&sessions);
+                tokio::spawn(async move { sessions.close_preserving_recovery(id).await })
+            };
+            while !sessions.list().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            let explicit = {
+                let sessions = Arc::clone(&sessions);
+                tokio::spawn(async move { sessions.close_and_wait(id).await })
+            };
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !explicit.is_finished(),
+                "an explicit close waits for the unresolved close"
+            );
+            record.gate.as_ref().unwrap().notify_one();
+            automatic.await.unwrap().unwrap();
+            assert!(matches!(
+                explicit.await.unwrap(),
+                Err(crate::SessionError::RecoveryKept)
+            ));
+            timeout(Duration::from_secs(5), leaving)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                record.end_later.load(Ordering::SeqCst),
+                0,
+                "no stop before acknowledgement"
+            );
+            assert_eq!(
+                record.forget_calls.load(Ordering::SeqCst),
+                0,
+                "no forget before acknowledgement"
+            );
+            assert!(!record.cleared.load(Ordering::SeqCst));
+            assert_eq!(
+                sessions.list().len(),
+                0,
+                "a closed tab must not be restored by a page reload"
+            );
+            assert!(matches!(
+                sessions.close(id),
+                Err(crate::SessionError::RecoveryRecord(_))
+            ));
+            assert!(matches!(
+                sessions.close_and_wait(id).await,
+                Err(crate::SessionError::RecoveryKept)
+            ));
+            assert!(!record.cleared.load(Ordering::SeqCst));
+            let restarted = Arc::new(SessionManager::new(crate::session::SessionConfig::default()));
+            let shells = crate::LocalShells::new(Arc::new(NoNewShell), Arc::clone(&restarted));
+            let kept: Arc<dyn crate::ports::KeptShells> = record.clone();
+            assert!(shells.restore(&kept, None));
+            assert_eq!(restarted.list().len(), 1);
+            assert!(!restarted.list()[0].seen);
+            let attached = sessions.attach_view(id, WarningView).await.unwrap();
+            assert!(attached.recovery);
+            record.clear_failures.store(1, Ordering::SeqCst);
+            assert!(matches!(
+                sessions.confirm_display(id, attached.view).await,
+                Err(crate::SessionError::RecoveryRecord(_))
+            ));
+            assert!(!record.cleared.load(Ordering::SeqCst));
+            sessions.confirm_display(id, attached.view).await.unwrap();
+            sessions.close_and_wait(id).await.unwrap();
+            assert!(record.cleared.load(Ordering::SeqCst));
+            assert_eq!(sessions.list().len(), 0);
+            let after_dismissal =
+                Arc::new(SessionManager::new(crate::session::SessionConfig::default()));
+            let shells =
+                crate::LocalShells::new(Arc::new(NoNewShell), Arc::clone(&after_dismissal));
+            assert!(shells.restore(&kept, None));
+            assert_eq!(after_dismissal.list(), []);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_explicit_close_after_the_late_handoff_retries_a_refused_cleanup() {
+        let record = Arc::new(Refusing {
+            survivor: Some(4711),
+            cleared: std::sync::atomic::AtomicBool::new(false),
+            end_later: std::sync::atomic::AtomicUsize::new(0),
+            accept_stop: false,
+            forget_calls: std::sync::atomic::AtomicUsize::new(0),
+            orphaned: tokio::sync::Notify::new(),
+            delay: Duration::from_secs(11),
+            second_delay: Some(Duration::ZERO),
+            second_survivor: None,
+            gate: None,
+            gate_used: std::sync::atomic::AtomicBool::new(false),
+            gate_on_second: false,
+            clear_failures: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let dial: Arc<dyn HolderDial> = record.clone();
+        let (stream, mut ends) = ends(&dial);
+        let sessions = Arc::new(SessionManager::new(crate::session::SessionConfig::default()));
+        let slot = sessions
+            .reserve_as(tauminus_domain::SessionId::new(4711))
+            .unwrap();
+        let id = slot.id();
+        sessions.attach_kept(slot, stream, tauminus_domain::SessionMeta::local(), None);
+        let leaving = tokio::spawn(async move {
+            ends.leave(dial.as_ref(), &Stop::Gone).await;
+        });
+        record.orphaned.notified().await;
+        sessions.close_preserving_recovery(id).await.unwrap();
+        timeout(Duration::from_secs(90), leaving)
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(5), async {
+            while sessions.open_count() != 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(sessions.list().len(), 1);
+        assert!(sessions.list()[0].end.is_some());
+        assert!(!record.cleared.load(Ordering::SeqCst));
+        let attached = sessions.attach_view(id, WarningView).await.unwrap();
+        record.clear_failures.store(2, Ordering::SeqCst);
+        assert!(matches!(
+            sessions.confirm_display(id, attached.view).await,
+            Err(crate::SessionError::RecoveryRecord(_))
+        ));
+        assert!(matches!(
+            sessions.close_and_wait(id).await,
+            Err(crate::SessionError::RecoveryRecord(_))
+        ));
+        assert_eq!(sessions.list().len(), 0);
+        sessions.close_and_wait(id).await.unwrap();
+        assert!(record.cleared.load(Ordering::SeqCst));
+        assert_eq!(sessions.list().len(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_explicit_close_after_a_kept_warning_retries_a_refused_cleanup() {
+        let record = Arc::new(Refusing {
+            survivor: Some(4711),
+            cleared: std::sync::atomic::AtomicBool::new(false),
+            end_later: std::sync::atomic::AtomicUsize::new(0),
+            accept_stop: false,
+            forget_calls: std::sync::atomic::AtomicUsize::new(0),
+            orphaned: tokio::sync::Notify::new(),
+            delay: Duration::from_millis(100),
+            second_delay: None,
+            second_survivor: None,
+            gate: None,
+            gate_used: std::sync::atomic::AtomicBool::new(false),
+            gate_on_second: false,
+            clear_failures: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let dial: Arc<dyn HolderDial> = record.clone();
+        let (stream, mut ends) = ends(&dial);
+        let sessions = Arc::new(SessionManager::new(crate::session::SessionConfig::default()));
+        let slot = sessions
+            .reserve_as(tauminus_domain::SessionId::new(4711))
+            .unwrap();
+        let id = slot.id();
+        sessions.attach_kept(slot, stream, tauminus_domain::SessionMeta::local(), None);
+        let leaving = tokio::spawn(async move {
+            ends.leave(dial.as_ref(), &Stop::Gone).await;
+        });
+        record.orphaned.notified().await;
+        sessions.close_preserving_recovery(id).await.unwrap();
+        timeout(Duration::from_secs(5), leaving)
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(5), async {
+            while sessions.open_count() != 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!record.cleared.load(Ordering::SeqCst));
+        let attached = sessions.attach_view(id, WarningView).await.unwrap();
+        record.clear_failures.store(2, Ordering::SeqCst);
+        assert!(matches!(
+            sessions.confirm_display(id, attached.view).await,
+            Err(crate::SessionError::RecoveryRecord(_))
+        ));
+        assert!(matches!(
+            sessions.close_and_wait(id).await,
+            Err(crate::SessionError::RecoveryRecord(_))
+        ));
+        assert!(!record.cleared.load(Ordering::SeqCst));
+        assert_eq!(sessions.list().len(), 0);
+        sessions.close_and_wait(id).await.unwrap();
+        assert!(record.cleared.load(Ordering::SeqCst));
+        assert_eq!(sessions.list().len(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restored_local_loss_with_an_inconclusive_lookup_reports_its_warning() {
+        struct Uncertain;
+        impl HolderDial for Uncertain {
+            fn dial(&self) -> BoxFuture<'_, Result<Dialled, DialError>> {
+                Box::pin(async { Err(DialError::Gone) })
+            }
+            fn patience(&self) -> Duration {
+                Duration::ZERO
+            }
+            fn nonce(&self) -> Result<Nonce, DialError> {
+                Err(DialError::Gone)
+            }
+            fn orphan(&self) -> BoxFuture<'_, Result<Option<u32>, String>> {
+                Box::pin(async { Err("the record cannot be read".into()) })
+            }
+        }
+        struct Warning(Arc<std::sync::Mutex<Option<String>>>);
+        impl crate::ports::OutputSink for Warning {
+            fn send_output(&self, _: u64, _: Vec<u8>) -> Result<(), crate::ports::SinkClosed> {
+                Ok(())
+            }
+            fn send_exit(&self, _: Option<u32>) {}
+            fn send_screen(&self, _: u64, _: crate::ScreenSnapshot) -> bool {
+                true
+            }
+            fn send_recovery_lost(&self, warning: &str) {
+                *self.0.lock().unwrap() = Some(warning.to_owned());
+            }
+        }
+        let dial: Arc<dyn HolderDial> = Arc::new(Uncertain);
+        let (stream, mut ends) = ends(&dial);
+        let sessions = SessionManager::new(crate::SessionConfig::default());
+        let slot = sessions.reserve().unwrap();
+        let id = slot.id();
+        sessions.attach_kept(slot, stream, tauminus_domain::SessionMeta::local(), None);
+        ends.leave(&*dial, &Stop::Gone).await;
+        timeout(Duration::from_secs(5), async {
+            while sessions.list().first().is_none_or(|one| one.end.is_none()) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let warning = Arc::new(std::sync::Mutex::new(None));
+        let attached = sessions
+            .attach_view(id, Warning(Arc::clone(&warning)))
+            .await
+            .unwrap();
+        assert!(attached.recovery);
+        let words = warning.lock().unwrap();
+        let words = words.as_deref().expect("generated uncertainty warning");
+        assert!(words.contains("may still run"));
+        assert!(!words.contains("(process "));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_during_loss_keeps_the_record_until_display_confirmation() {
+        let record = Arc::new(Orphaned {
+            cleared: std::sync::atomic::AtomicBool::new(false),
+        });
+        let dial: Arc<dyn HolderDial> = record.clone();
+        let (stream, mut ends) = ends(&dial);
+        *ends.recovery.lock().unwrap() = Some(orphan_words(Some(4711)));
+        let sessions = Arc::new(SessionManager::new(crate::session::SessionConfig::default()));
+        let slot = sessions.reserve().unwrap();
+        let id = slot.id();
+        sessions.attach_kept(slot, stream, tauminus_domain::SessionMeta::local(), None);
+        let closing = {
+            let sessions = Arc::clone(&sessions);
+            tokio::spawn(async move { sessions.close_and_wait(id).await })
+        };
+        timeout(Duration::from_secs(5), async {
+            while sessions.open_count() != 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        ends.events.give(TerminalEvent::Lost);
+        ends.events.flush().await;
+        assert!(matches!(
+            timeout(Duration::from_secs(5), closing)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(crate::SessionError::RecoveryKept)
+        ));
+        assert!(!record.cleared.load(Ordering::SeqCst));
+        let attached = sessions.attach_view(id, QuietView).await.unwrap();
+        sessions.confirm_display(id, attached.view).await.unwrap();
+        sessions.close_and_wait(id).await.unwrap();
+        assert!(
+            record.cleared.load(Ordering::SeqCst),
+            "display confirmation permits removal of the transferred record"
+        );
+        assert_eq!(sessions.list().len(), 0);
+    }
+
+    struct Watching {
+        io: bool,
+        ending: std::sync::atomic::AtomicUsize,
+        end_later: std::sync::atomic::AtomicUsize,
+    }
+
+    impl HolderDial for Watching {
+        fn dial(&self) -> BoxFuture<'_, Result<Dialled, DialError>> {
+            if self.io {
+                Box::pin(std::future::ready(Err(DialError::Io(io::Error::other(
+                    "the host is down",
+                )))))
+            } else {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        fn patience(&self) -> Duration {
+            Duration::ZERO
+        }
+
+        fn nonce(&self) -> Result<Nonce, DialError> {
+            Err(DialError::Gone)
+        }
+
+        fn ending(&self) -> BoxFuture<'_, ()> {
+            self.ending.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::ready(()))
+        }
+
+        fn end_later(&self) -> BoxFuture<'_, bool> {
+            self.end_later.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::ready(false))
+        }
+    }
+
+    fn watching_session() -> HeldSession {
+        HeldSession {
+            id: HeldId::from_bytes([9; 16]),
+            secret: Secret::from_bytes([0; 32]),
+            size: None,
+            client: [0; 16],
+            profile: None,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_automatic_close_while_connecting_does_not_mark_the_session_ending() {
+        let record = Arc::new(Watching {
+            io: false,
+            ending: std::sync::atomic::AtomicUsize::new(0),
+            end_later: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let dial: Arc<dyn HolderDial> = record.clone();
+        let (stream, mut ends) = ends(&dial);
+        stream.terminator.close(true);
+        let session = watching_session();
+        let ask = session.ask(None, None, false);
+        let _ = timeout(
+            Duration::from_millis(50),
+            connect(&*dial, &session, ask, &mut ends),
+        )
+        .await;
+        assert_eq!(record.ending.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_automatic_close_with_a_dial_error_does_not_request_an_ending() {
+        let record = Arc::new(Watching {
+            io: true,
+            ending: std::sync::atomic::AtomicUsize::new(0),
+            end_later: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let dial: Arc<dyn HolderDial> = record.clone();
+        let (stream, mut ends) = ends(&dial);
+        stream.terminator.close(true);
+        let session = watching_session();
+        let ask = session.ask(None, None, false);
+        let _ = connect(&*dial, &session, ask, &mut ends).await;
+        assert_eq!(record.ending.load(Ordering::SeqCst), 0);
+        assert_eq!(record.end_later.load(Ordering::SeqCst), 0);
+    }
 
     impl HolderDial for Nowhere {
         fn dial(&self) -> BoxFuture<'_, Result<Dialled, DialError>> {

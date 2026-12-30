@@ -26,7 +26,7 @@ use tauminus_app::held::{
     DialError, Dialled, HeldError, HeldSession, HeldTerminal, HistoryLimit, HolderDial, Looks,
     attach, profile,
 };
-use tauminus_app::held_host::kept_sessions;
+use tauminus_app::held_host::kept_session_listing;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use tauminus_app::ports::ProbeRoot;
 use tauminus_app::ports::{
@@ -104,6 +104,10 @@ impl Holders {
     }
 
     fn list(&self, limit: Duration) -> Result<Vec<KeptSession>, String> {
+        self.listing(limit).map(|(sessions, _)| sessions)
+    }
+
+    fn listing(&self, limit: Duration) -> Result<(Vec<KeptSession>, bool), String> {
         let command = self
             .command("hold-list", None)
             .ok_or("this build has no helper")?;
@@ -121,7 +125,7 @@ impl Holders {
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
         }
-        Ok(kept_sessions(&String::from_utf8_lossy(&out.stdout)))
+        Ok(kept_session_listing(&String::from_utf8_lossy(&out.stdout)))
     }
 
     fn run(&self, mode: &str, id: HeldId) -> bool {
@@ -343,6 +347,24 @@ impl PtyLauncher for HeldPtyLauncher {
 }
 
 impl KeptShells for HeldPtyLauncher {
+    fn forget_confirmed(&self, id: SessionId) -> Result<(), String> {
+        if self
+            .holders
+            .forget(HeldId::from_bytes(id.get().to_be_bytes()))
+        {
+            Ok(())
+        } else {
+            Err("The session warning could not be dismissed; its record is still kept".into())
+        }
+    }
+
+    fn listing(&self) -> Result<(Vec<KeptSession>, bool), String> {
+        if !self.holders.folder.exists() {
+            return Ok((Vec::new(), true));
+        }
+        self.holders.listing(LISTING)
+    }
+
     fn set_looks(&self, looks: &Looks) {
         let new = Some(profile(looks));
         self.profile.send_if_modified(|now| {
@@ -793,18 +815,39 @@ impl HolderDial for SocketDial {
         })
     }
 
+    fn clear_confirmed(&self) -> BoxFuture<'_, Result<(), String>> {
+        let (holders, id) = (self.holders.clone(), self.id);
+        Box::pin(async move {
+            let removed = tokio::task::spawn_blocking(move || holders.forget(id))
+                .await
+                .map_err(|error| error.to_string())?;
+            if removed {
+                Ok(())
+            } else {
+                Err("The session warning could not be dismissed; its record is still kept".into())
+            }
+        })
+    }
+
     fn orphan(&self) -> BoxFuture<'_, Result<Option<u32>, String>> {
         let (holders, id) = (self.holders.clone(), self.id);
         Box::pin(async move {
             let session = SessionId::new(u128::from_be_bytes(*id.as_bytes()));
-            let all = tokio::task::spawn_blocking(move || holders.list(LISTING))
+            let (all, complete) = tokio::task::spawn_blocking(move || holders.listing(LISTING))
                 .await
                 .map_err(|error| error.to_string())??;
-            let mut states = all.into_iter().filter(|one| one.id == session);
-            Ok(match states.next().map(|one| one.state) {
-                Some(KeptState::Orphaned { pid }) => pid,
-                _ => None,
-            })
+            let found = all.into_iter().find(|one| one.id == session);
+            match found.map(|one| one.state) {
+                Some(KeptState::Orphaned { pid: Some(pid) }) => Ok(Some(pid)),
+                Some(KeptState::Ended { .. } | KeptState::Lost { .. }) => Ok(None),
+                Some(_) => {
+                    Err("The helper cannot confirm whether the previous program ended".into())
+                }
+                None if complete => Ok(None),
+                None => Err(
+                    "The holder list is incomplete; the previous program warning is kept".into(),
+                ),
+            }
         })
     }
 
@@ -1261,6 +1304,83 @@ mod tracking_tests {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_partial_second_lookup_cannot_erase_a_known_orphan_pid() {
+        use std::fmt::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        for earlier in [511, 512] {
+            let folder = tempfile::tempdir().unwrap();
+            let helper = folder.path().join("helper");
+            let listing = folder.path().join("listing");
+            std::fs::write(
+                &helper,
+                format!("#!/bin/sh\nexec cat \"{}\"\n", listing.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let id = HeldId::from_bytes(999_u128.to_be_bytes());
+            let mut rows = String::new();
+            for number in 0_u128..earlier {
+                writeln!(
+                    rows,
+                    "{{\"id\":\"{number:032x}\",\"state\":\"orphaned\",\"record\":{{\"pid\":1}}}}"
+                )
+                .unwrap();
+            }
+            let dial = SocketDial {
+                holders: Holders {
+                    helper: Arc::new(move || Some(helper.clone())),
+                    folder: folder.path().to_owned(),
+                    fake: None,
+                },
+                id,
+                observed: AtomicBool::new(false),
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                root: std::sync::OnceLock::new(),
+            };
+            std::fs::write(&listing, format!("{{\"id\":\"{id}\",\"state\":\"orphaned\",\"record\":{{\"pid\":4711}}}}\n{rows}{{\"more\":true}}\n")).unwrap();
+            assert_eq!(dial.orphan().await.unwrap(), Some(4711));
+            std::fs::write(&listing, format!("{rows}{{\"more\":true}}\n")).unwrap();
+            assert!(
+                dial.orphan().await.is_err(),
+                "{earlier} earlier rows: an incomplete list cannot establish that PID 4711 is gone"
+            );
+            for state in ["lost", "orphaned", "unreachable", "running"] {
+                std::fs::write(
+                    &listing,
+                    format!("{{\"id\":\"{id}\",\"state\":\"{state}\",\"restarted\":false}}\n"),
+                )
+                .unwrap();
+                assert!(
+                    dial.orphan().await.is_err(),
+                    "{state} without evidence of an exit is inconclusive"
+                );
+            }
+            for row in [
+                format!(
+                    "{{\"id\":\"{id}\",\"state\":\"ended\",\"record\":{{\"exit\":{{\"code\":0}}}}}}\n"
+                ),
+                format!("{{\"id\":\"{id}\",\"state\":\"lost\",\"restarted\":true}}\n"),
+                format!(
+                    "{{\"id\":\"{id}\",\"state\":\"lost\",\"restarted\":false,\"record\":{{\"pid\":4711}}}}\n"
+                ),
+            ] {
+                std::fs::write(&listing, row).unwrap();
+                assert_eq!(
+                    dial.orphan().await.unwrap(),
+                    None,
+                    "a confirmed exit, reboot or loss is conclusive"
+                );
+            }
+            std::fs::write(&listing, "").unwrap();
+            assert_eq!(
+                dial.orphan().await.unwrap(),
+                None,
+                "complete absence is still meaningful"
+            );
+        }
+    }
 
     #[test]
     fn a_helper_that_hangs_does_not_hold_up_the_app() {
