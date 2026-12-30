@@ -157,10 +157,13 @@ export class TabController {
     const last = this.#lastTab.get(placeKey(project.host, project.id));
     const tab = mine.find((t) => t.id === last) ?? mine[0];
     // Choosing a project with no tab shown returns to its file without a terminal choice.
-    const active = this.#app.workspace.activeTab !== undefined;
+    const shown = this.#app.workspace.activeTab?.id;
+    const active = shown !== undefined;
     if (tab) {
       const file = this.#fileInFront(tab);
       this.#show(tab.id, file ? () => false : undefined, { chosen: chosen && active && !file });
+      // Its terminal is there already, so the next key need not wait for a frame.
+      if (chosen && !file && shown === tab.id) this.#app.focusDrawnPane();
       return !file;
     }
     this.#app.savedWorkspaces.supersede();

@@ -3457,6 +3457,29 @@ describe("Home chosen after its selected file closed over a terminal", () => {
   );
 
   it.each(["click", "Enter"] as const)(
+    "by %s, gives the terminal a key that comes before the next frame",
+    async (activation) => {
+      expect.hasAssertions();
+      const made = await notesOverReleaseReview(true);
+      await page.getByRole("button", { name: "Close notes.txt", exact: true }).click();
+      await expect.element(notesText()).not.toBeInTheDocument();
+      const row = page.getByRole("treeitem", { name: "Home", exact: true });
+      row.element().focus();
+      await settle();
+      window.tauminusSentToHost = [];
+      const release = holdFrames();
+      if (activation === "click") await row.click();
+      else await userEvent.keyboard("{Enter}");
+      await userEvent.keyboard("j");
+      release();
+      await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
+      await settle();
+      expect(sentToTerminals(made.backend)).toEqual(["j"]);
+      expect(made.app.workspace.activeTab?.id).toBe(made.work.tabId);
+    },
+  );
+
+  it.each(["click", "Enter"] as const)(
     "by %s while plans.txt waits for its connection, still opens plans.txt behind the keyboard",
     async (activation) => {
       expect.hasAssertions();

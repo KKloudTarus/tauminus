@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tauminus contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { composing, handKeyboard, noFieldSince } from "@/design/focus.ts";
+import { composing, handKeyboard, noFieldSince, overlayHasFocus } from "@/design/focus.ts";
 import {
   agentKeyId,
   agentsClient,
@@ -542,6 +542,17 @@ export class Workbench {
       if (late && this.#late === late) this.#late = undefined;
       if (may) this.finishPick(() => this.focusShownPane());
     });
+  }
+
+  /**
+   * Focuses the active pane now if it is drawn and nothing is over it, for a key that comes before
+   * the frame of {@link focusActivePane}.
+   */
+  focusDrawnPane(): void {
+    if (this.workAreaCovered() || overlayHasFocus() || this.start.getSnapshot().open) return;
+    if (!this.mayTakeKeyboard() || this.#questionWithKeyboard()) return;
+    if (!this.activeController()?.terminal.element?.checkVisibility()) return;
+    this.finishPick(() => this.focusShownPane());
   }
 
   /**
