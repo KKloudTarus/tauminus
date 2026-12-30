@@ -2118,8 +2118,12 @@ pub(crate) mod testing {
             self.end_later.fetch_add(1, Ordering::SeqCst);
             Box::pin(std::future::ready(false))
         }
-        fn clear(&self, _: bool) -> BoxFuture<'_, ()> {
-            self.cleared.store(true, Ordering::SeqCst);
+        fn clear(&self, told: bool) -> BoxFuture<'_, ()> {
+            // The real helper keeps a survivor until its warning was acknowledged.
+            let survivor = self.second_survivor.unwrap_or(self.survivor);
+            if told || survivor.is_none() {
+                self.cleared.store(true, Ordering::SeqCst);
+            }
             Box::pin(std::future::ready(()))
         }
         fn clear_confirmed(&self) -> BoxFuture<'_, Result<(), String>> {
