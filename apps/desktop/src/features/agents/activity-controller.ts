@@ -44,8 +44,17 @@ interface Click {
   waitsForPane?: boolean;
   /** Restore session is offered for it. */
   offered?: boolean;
-  /** Its agent is in front and attaches: stops following its pane. */
+  /** Its agent is in front: stops following its pane and the save. */
   stopPane?: () => void;
+  /** The pane in front, once its agent attached there. */
+  shownIn?: PaneId;
+}
+
+/** Whether the agent of `terminal` ended. One on a host may go on after its connection was lost. */
+function hasEnded(terminal: TerminalController): boolean {
+  const { spec } = terminal;
+  if (terminal.getStatus().kind !== "exited" || spec.kind !== "plain-agent") return false;
+  return spec.exited === true || spec.hostId === null;
 }
 
 /** Follows live agent sessions and marks the results shown in this window. */
@@ -129,7 +138,13 @@ export class AgentActivityController {
     this.#app.savedWorkspaces.supersede(key);
     this.#endClick();
     const stopChoices = this.#app.workspace.onChoice(() => {
-      if (!this.#app.savedWorkspaces.restoringTabs && !this.#opensClicked) this.#endClick();
+      if (this.#app.savedWorkspaces.restoringTabs || this.#opensClicked) return;
+      const click = this.#click;
+      if (!click?.shownIn) return this.#endClick();
+      // It is counted before what it picks is in front.
+      queueMicrotask(() => {
+        if (this.#click === click && !this.#atAgent(click)) this.#endClick();
+      });
     });
     const stopPlaces = this.#watchPlaces();
     let told = false;
@@ -208,7 +223,7 @@ export class AgentActivityController {
   /**
    * The agent `key` was looked for: `found` is `undefined` when nobody could say where it is. Then
    * a clicked notice for it goes on waiting, for its pane or for the next page, unless the person
-   * went elsewhere since. One whose agent is in front now waits until that attached.
+   * went elsewhere since. One whose agent is in front now waits until that attached and is saved.
    */
   lookedFor(key: AgentKeyView, found: boolean | undefined): void {
     const click = this.#clickFor(key);
@@ -226,27 +241,37 @@ export class AgentActivityController {
 
   /**
    * Ends `click` once the pane in front, which has its agent, attached and is saved as the one in
-   * front. A page that reloads before may still show another.
+   * front, or once the agent ended. A page that reloads before may still show another, as it does
+   * while the tabs cannot be saved.
    */
   #awaitAttached(click: Click): void {
     const pane = this.#app.workspace.activeTab?.focused;
     click.stopPane?.();
-    let stop: (() => void) | undefined;
+    delete click.shownIn;
+    const end = () => {
+      if (this.#click === click) this.#endClick();
+    };
+    let stopSave: (() => void) | undefined;
     const check = () => {
       const terminal = pane && this.#app.workspace.terminal(pane);
-      if (terminal && !hasAnswered(terminal)) return false;
-      stop?.();
-      stop = undefined;
-      const end = () => {
-        if (this.#click === click) this.#endClick();
-      };
-      if (terminal) void this.#app.savedWorkspaces.saved().then(end);
-      else end();
-      return true;
+      if (!terminal || hasEnded(terminal)) return end();
+      if (stopSave || !hasAnswered(terminal)) return;
+      click.shownIn = pane;
+      stopSave = this.#app.savedWorkspaces.whenSaved(end);
     };
-    if (check()) return;
-    stop = this.subscribePanes(check);
-    click.stopPane = () => stop?.();
+    const stopPanes = this.subscribePanes(check);
+    click.stopPane = () => {
+      stopPanes();
+      stopSave?.();
+    };
+    check();
+  }
+
+  /** Whether the person is in the pane that shows the agent of `click`: using it is no newer choice. */
+  #atAgent({ shownIn }: Click): boolean {
+    if (shownIn === undefined || this.#app.workspace.activeTab?.focused !== shownIn) return false;
+    const at = document.activeElement?.closest<HTMLElement>("[data-pane-id]");
+    return at?.dataset["paneId"] === shownIn && !this.#app.start.getSnapshot().open;
   }
 
   /**
@@ -277,7 +302,7 @@ export class AgentActivityController {
   #checkPlace(): void {
     const click = this.#click;
     // The offer of Restore session stays there, wherever the person goes.
-    if (!click || click.offered || this.noneSinceNotice()) return;
+    if (!click || click.offered || this.noneSinceNotice() || this.#atAgent(click)) return;
     if (click.waitsForPane || click.stopPane) this.#endClick();
     // Its agent may still open, but behind.
     else click.done();

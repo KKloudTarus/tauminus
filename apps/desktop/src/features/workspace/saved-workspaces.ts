@@ -124,6 +124,12 @@ export class SavedWorkspaces {
 
   #drainWorkspace: (() => Promise<void>) | undefined;
 
+  /** Whether the open tabs are saved as they are. None while they are not to be. */
+  #isSaved: (() => boolean) | undefined;
+
+  /** What waits for that. */
+  readonly #untilSaved = new Set<() => void>();
+
   #stopSaving: (() => void) | undefined;
 
   /** Tells the saver that what is kept of a pane changed by itself. */
@@ -1092,15 +1098,21 @@ export class SavedWorkspaces {
             : "Workspace changes could not be saved. The next change will retry the save.",
         );
       },
+      () => {
+        if (this.#drainWorkspace !== drain) return;
+        for (const told of this.#untilSaved) told();
+      },
     );
     const drain = () => saver.drain();
     this.#drainWorkspace = drain;
+    this.#isSaved = () => saver.saved;
     const stop = this.#app.workspace.subscribe(() => saver.changed());
     this.paneSpecChanged = () => saver.changed();
     this.#stopSaving = () => {
       stop();
       this.paneSpecChanged = undefined;
       this.#drainWorkspace = undefined;
+      this.#isSaved = undefined;
     };
     saver.changed();
     // A change still on its way when the window closes reaches the backend
@@ -1114,9 +1126,20 @@ export class SavedWorkspaces {
       });
   }
 
-  /** Resolves once the open tabs are saved, also when that failed. */
-  async saved(): Promise<void> {
-    await this.#drainWorkspace?.();
+  /**
+   * Runs `done` once the open tabs are saved as they are then. A save that fails, or a window that
+   * does not save its tabs, leaves it waiting. Returns what stops it.
+   */
+  whenSaved(done: () => void): () => void {
+    const told = () => {
+      if (this.#untilSaved.delete(told)) done();
+    };
+    this.#untilSaved.add(told);
+    // A change made in the same turn is not known to the saver yet.
+    queueMicrotask(() => {
+      if (this.#isSaved?.()) told();
+    });
+    return () => this.#untilSaved.delete(told);
   }
 
   get namedWorkspaces(): WorkspacesClient | undefined {

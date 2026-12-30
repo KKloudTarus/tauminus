@@ -34,6 +34,7 @@ import {
   type TerminalSession,
 } from "@/ipc/index.ts";
 import type { SessionClient, SessionEvents } from "@/ipc/sessions.ts";
+import type { SavedTabSpec } from "@/ipc/workspaces.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
@@ -1587,6 +1588,164 @@ describe("opening an Agents row", () => {
         expect(attached).toBe(true);
       },
     );
+
+    /**
+     * A shell in front of the running agent, in a window that cannot save the agent in front: the
+     * saves are rejected, or a third tab cannot be read. The agent's notice is clicked, and it
+     * attached.
+     */
+    async function attachedUnsaved(why: string, when = "before the page appears") {
+      const { workspace, sessions, answer } = await kept("plainAgent");
+      const refused = { on: why === "the saves are rejected" };
+      if (!refused.on) {
+        const { workspace: saved } = await workspace.load();
+        const broken: SavedTabSpec = { ...saved.tabs[1]!, id: "broken" };
+        Object.assign(broken, { tree: { kind: "split", children: [] } });
+        await workspace.save({ ...saved, tabs: [...saved.tabs, broken] });
+      }
+      const ends: { agent?: (code: number) => void } = {};
+      const old = sessions.attach!.bind(sessions);
+      sessions.attach = (id, events, ...rest) => {
+        if (id === AGENT) ends.agent = (code) => events.onExit(code);
+        return old(id, events, ...rest);
+      };
+      const save = workspace.save.bind(workspace);
+      const asked = vi
+        .spyOn(workspace, "save")
+        .mockImplementation((spec) =>
+          refused.on && spec.activeTab !== "shell"
+            ? Promise.reject(new Error("disk full"))
+            : save(spec),
+        );
+      const made = await setup({ store: workspace, sessions });
+      const { app, lifecycle } = made;
+      if (when === "before the page appears") lifecycle.openAgentNotice(key);
+      const shownPage = await show(app);
+      if (when !== "before the page appears") {
+        await settle();
+        lifecycle.openAgentNotice(key);
+      }
+      const inFront = () => {
+        const pane = app.agentActivity.agentPane(key);
+        return pane !== undefined && app.workspace.activeTab?.id === pane.tab.id;
+      };
+      await vi.waitUntil(inFront);
+      answer.resolve?.(session());
+      const { focused } = app.workspace.activeTab!;
+      const terminal = app.workspace.terminal(focused)!;
+      await vi.waitUntil(() => terminal.getStatus().kind === "running");
+      await settle();
+      expect(inFront()).toBe(true);
+      expect(workspace.saved?.activeTab).toBe("shell");
+      expect(lifecycle.doneClicks).toEqual([]);
+      const opened = { shownPage, terminal, focused, ends };
+      return { ...made, workspace, sessions, asked, refused, ...opened };
+    }
+
+    /** The next page can save again: it opens the agent and is done with the click once. */
+    async function recovers(workspace: ReturnType<typeof fakeWorkspace>, sessions: SessionClient) {
+      let attach!: (one: TerminalSession) => void;
+      const held = new Promise<TerminalSession>((resolve) => (attach = resolve));
+      const old = sessions.attach!.bind(sessions);
+      sessions.attach = (id, ...rest) => (id === AGENT ? held : old(id, ...rest));
+      await opensOnNextPage(workspace, sessions, () => attach(session()));
+      expect(workspace.saved?.activeTab).toBe("agent");
+    }
+
+    it.each(["before the page appears", "while the agent attaches"])(
+      "keeps the click for the next page when the saves are rejected, clicked %s",
+      async (when) => {
+        const first = await attachedUnsaved("the saves are rejected", when);
+        expect(first.asked).toHaveBeenCalled();
+        await leavePage(first, first.shownPage);
+        first.asked.mockRestore();
+        await recovers(first.workspace, first.sessions);
+      },
+    );
+
+    it.each(["before the page appears", "while the agent attaches"])(
+      "keeps the click for each next page while another tab cannot be read, clicked %s",
+      async (when) => {
+        const first = await attachedUnsaved("another tab cannot be read", when);
+        const { workspace, sessions } = first;
+        await leavePage(first, first.shownPage);
+
+        const second = await setup({ store: workspace, sessions });
+        second.lifecycle.openAgentNotice(key);
+        const page2 = await show(second.app);
+        await waitFor(() =>
+          expect(second.app.workspace.activeTab?.id).toBe(
+            second.app.agentActivity.agentPane(key)?.tab.id,
+          ),
+        );
+        await settle();
+        expect(second.lifecycle.doneClicks).toEqual([]);
+        await leavePage(second, page2);
+        expect(first.asked).not.toHaveBeenCalled();
+        const saved = workspace.saved!;
+        expect(saved.tabs[2]).toMatchObject({
+          id: "broken",
+          tree: { kind: "split", children: [] },
+        });
+
+        await workspace.save({ ...saved, tabs: saved.tabs.slice(0, 2) });
+        await recovers(workspace, sessions);
+      },
+    );
+
+    it("ends the click on the same page once a later save succeeds", async () => {
+      const { app, lifecycle, workspace, refused, focused } =
+        await attachedUnsaved("the saves are rejected");
+      refused.on = false;
+      app.workspace.renamePane(focused, "work");
+      await waitFor(() => expect(lifecycle.doneClicks).toEqual([1]));
+      expect(workspace.saved?.activeTab).toBe("agent");
+    });
+
+    it.each(["the saves are rejected", "another tab cannot be read"])(
+      "keeps the click while the person types in its agent, and ends it for another tab, when %s",
+      async (why) => {
+        const { app, lifecycle, terminal, focused } = await attachedUnsaved(why);
+        terminal.focus();
+        await focusIn(focused);
+        await userEvent.click(document.querySelector(`[data-pane-id="${focused}"]`)!);
+        await userEvent.keyboard("dev");
+        await settle();
+        expect(lifecycle.doneClicks).toEqual([]);
+        const shell = app.workspace.getSnapshot().tabs[1]!.id;
+        await userEvent.click(document.querySelector(`[role="tab"][data-tab-id="${shell}"]`)!);
+        await waitFor(() => expect(lifecycle.doneClicks).toEqual([1]));
+        expect(app.workspace.activeTab?.id).toBe(shell);
+      },
+    );
+
+    it.each(["Search hosts", "More host actions", "Start", "its tab closed"])(
+      "ends the click that waits for a save for %s",
+      async (newer) => {
+        const { app, lifecycle, terminal, focused } = await attachedUnsaved(
+          "another tab cannot be read",
+        );
+        await searchHostsShown();
+        expect(lifecycle.doneClicks).toEqual([1]);
+        lifecycle.openAgentNotice(key);
+        await settle();
+        terminal.focus();
+        await focusIn(focused);
+        await settle();
+        expect(lifecycle.doneClicks).toEqual([1]);
+        if (newer === "Start") app.savedWorkspaces.openStart();
+        else if (newer === "its tab closed") app.workspace.closeTab(app.workspace.activeTab!.id);
+        else await goTo(newer);
+        await waitFor(() => expect(lifecycle.doneClicks).toEqual([1, 2]));
+      },
+    );
+
+    it("ends the click that waits for a save once its agent ended", async () => {
+      const { lifecycle, terminal, ends } = await attachedUnsaved("another tab cannot be read");
+      ends.agent?.(1);
+      await vi.waitUntil(() => terminal.getStatus().kind === "exited");
+      await waitFor(() => expect(lifecycle.doneClicks).toEqual([1]));
+    });
 
     it.each(["{Enter}", " ", "the mouse"])(
       "keeps the click for a page that reloads while the agent of Restore session, accepted with %j, attaches",
