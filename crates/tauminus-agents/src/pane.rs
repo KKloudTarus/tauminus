@@ -545,8 +545,11 @@ impl PaneScreen {
             return None;
         }
         self.reported = None;
-        (now >= since + SILENCE_AFTER)
-            .then(|| self.tell(at, ScreenReport::Idle, set, NO_MATCH, overridden, true))
+        if now < since + SILENCE_AFTER {
+            return None;
+        }
+        self.asked = None;
+        Some(self.tell(at, ScreenReport::Idle, set, NO_MATCH, overridden, true))
     }
 
     fn tell(
@@ -578,48 +581,49 @@ impl PaneScreen {
 }
 
 /// A fingerprint of the question in the last box with a marked or numbered
-/// answer: the text above its answers, without spaces, so neither the
-/// selection, nor what is outside the box, nor a wrap changes it. `None`
-/// without such a box.
+/// answer: the text above its answers, so neither the selection, nor what is
+/// outside the box, nor a wrap between words changes it. `None` without such
+/// a box.
 pub(crate) fn question(screen: &str) -> Option<u64> {
+    fn inner(line: &str) -> &str {
+        line.trim().trim_matches(['│', '┃']).trim()
+    }
+
     let bordered = |line: &str| line.trim_start().starts_with(['│', '┃']);
-    let inner = |line: &str| {
-        let line = line.trim().trim_matches(['│', '┃']);
-        line.split_whitespace().collect::<String>()
-    };
     let lines: Vec<&str> = screen.lines().collect();
     let last = lines
         .iter()
-        .rposition(|line| bordered(line) && marked_answer(&inner(line)))?;
+        .rposition(|line| bordered(line) && marked_answer(inner(line)))?;
     let top = lines[..last]
         .iter()
         .rposition(|line| !bordered(line))
         .map_or(0, |edge| edge + 1);
-    let text: Vec<String> = lines[top..=last].iter().map(|line| inner(line)).collect();
+    let text: Vec<&str> = lines[top..=last].iter().map(|line| inner(line)).collect();
     let mut end = text.iter().position(|line| marked_answer(line))?;
     // Without numbers, only the selected answer is marked.
-    while end > 0 && answer(&text[end - 1]) && !text[end - 1].ends_with('?') {
+    while end > 0 && answer(text[end - 1]) && !text[end - 1].ends_with('?') {
         end -= 1;
     }
-    let text = text[..end].concat();
-    (!text.is_empty()).then(|| BuildHasherDefault::<DefaultHasher>::default().hash_one(text))
+    let text = text[..end].join(" ");
+    (!text.trim().is_empty()).then(|| BuildHasherDefault::<DefaultHasher>::default().hash_one(text))
 }
 
 fn marked_answer(line: &str) -> bool {
-    let rest = line.trim_start_matches(['❯', '›', '>', '●']);
+    let rest = line.trim_start_matches(['❯', '›', '>', '●']).trim_start();
     let digits = rest.trim_start_matches(|c: char| c.is_ascii_digit());
     let unnumbered = digits
         .strip_prefix('.')
         .filter(|_| digits.len() < rest.len())
         .unwrap_or(rest);
-    unnumbered.len() < line.len() && answer(unnumbered)
+    unnumbered.len() < line.len() && answer(unnumbered.trim_start())
 }
 
 fn answer(line: &str) -> bool {
     let line = line.to_lowercase();
     ["yes", "no", "allow", "deny"]
         .iter()
-        .any(|word| line.starts_with(word))
+        .filter_map(|word| line.strip_prefix(word))
+        .any(|rest| !rest.starts_with(char::is_alphanumeric))
 }
 
 #[cfg(test)]

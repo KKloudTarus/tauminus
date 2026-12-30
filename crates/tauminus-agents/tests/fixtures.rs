@@ -1207,6 +1207,30 @@ async fn another_gemini_question_under_the_same_rule_is_a_new_request() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_question_after_a_silence_is_one_request() {
+    let ask = |command: &str| {
+        format!(
+            "\x1b[2J\x1b[H│ Allow execution of: {command}?\r\n│ ● 1. Yes, allow once\r\n│   2. No"
+        )
+    };
+    let typed = Typed::open(TerminalSize::new(80, 24).unwrap()).await;
+    typed
+        .types(ForegroundRead::Candidate(candidate("gemini-cli")))
+        .await;
+    typed.shows(&format!("\x1b[?1049h{GEMINI_WORKING}")).await;
+    wait(1500).await;
+    typed.shows(&ask("ping")).await;
+    wait(1000).await;
+    assert_eq!(asked(&typed), (Activity::NeedsInput, 0, 1));
+    typed.shows("\x1b[2J\x1b[HReady").await;
+    wait(5000).await;
+    assert_eq!(typed.activity(), Some(Activity::Idle));
+    typed.shows(&ask("date")).await;
+    wait(1000).await;
+    assert_eq!(asked(&typed).2, 2);
+}
+
+#[tokio::test(start_paused = true)]
 async fn gemini_waits_for_a_selection_but_not_a_quoted_answer() {
     for cols in [80, 60] {
         let typed = Typed::open(TerminalSize::new(cols, 24).unwrap()).await;
