@@ -597,7 +597,7 @@ export class TerminalController {
   readonly #specChanged: (() => void) | undefined;
 
   readonly #leftRunning: (() => void) | undefined;
-  readonly #closeFailed: ((retry: () => Promise<void>) => void) | undefined;
+  readonly #closeFailed: ((retry: () => Promise<void>, error?: unknown) => void) | undefined;
 
   /** Nobody could say whether the session it was made for runs. */
   #unsure = false;
@@ -964,7 +964,7 @@ export class TerminalController {
       specChanged?: () => void;
       /** Called after its tab closed when its session could not be ended: nobody could say whether it runs. */
       leftRunning?: () => void;
-      closeFailed?: (retry: () => Promise<void>) => void;
+      closeFailed?: (retry: () => Promise<void>, error?: unknown) => void;
       /** Files hosts send with `sz`, or take with `rz`. */
       zmodem?: ZmodemHub;
       /** The Terminal settings for this pane's host; the shipped values without it. */
@@ -4645,7 +4645,7 @@ export class TerminalController {
           release();
         } catch (error) {
           if (!isEndedSession(error) && this.#closeFailed) {
-            this.#closeFailed(retry);
+            this.#closeFailed(retry, error);
             return;
           }
           release();

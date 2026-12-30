@@ -1555,8 +1555,8 @@ impl SessionManager {
             return Ok(());
         }
         let mut ended = lock(&self.ended);
-        if ended.has_recovery(id) {
-            return Err(view::unread_recovery());
+        if ended.close_recovery(id) {
+            return Err(view::pending_recovery());
         }
         if ended.forget(id) {
             Ok(())
@@ -2135,6 +2135,9 @@ impl Close {
                 );
                 if let Some(cleanup) = recovery.clone() {
                     ended.retain_recovery(id, cleanup, pump.view.as_ref().map(|view| view.number));
+                    if pump.closing && !pump.control.preserve_recovery.load(Ordering::Acquire) {
+                        ended.close_recovery(id);
+                    }
                 }
             }
         }

@@ -330,7 +330,11 @@ mod tests {
                 app.sessions.confirm_display(id, attached.view).await
             };
             assert!(matches!(result, Err(SessionError::RecoveryRecord(_))));
-            assert!(!app.sessions.list()[0].seen);
+            if close {
+                assert_eq!(app.sessions.list(), []);
+            } else {
+                assert!(!app.sessions.list()[0].seen);
+            }
             assert_eq!(record.list().unwrap().len(), 1);
             drop(app);
             let app = shells();

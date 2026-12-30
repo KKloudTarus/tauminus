@@ -1799,6 +1799,7 @@ describe("agent sleep during a survivor check", () => {
     late = false,
     hold = false,
     refuseExplicit = false,
+    unreadClose = false,
   ) {
     fakeAgents.reset();
     const hostId = where === "host" ? "web" : null;
@@ -1829,9 +1830,12 @@ describe("agent sleep during a survivor check", () => {
     const explicitCloses: ({ preserveRecovery?: boolean } | undefined)[] = [];
     let stops = 0;
     let cleanups = 0;
+    const hiddenWarnings = new Set<string>();
     const page = backend.page.bind(backend);
     backend.page = () => {
       const made = page();
+      const list = made.client.list!.bind(made.client);
+      made.client.list = async () => (await list()).filter((one) => !hiddenWarnings.has(one.id));
       let here = true;
       const gone = made.gone;
       made.gone = () => {
@@ -1844,7 +1848,10 @@ describe("agent sleep during a survivor check", () => {
         return {
           ...session,
           shown: async () => {
-            if (one) one.shown += 1;
+            if (one) {
+              one.shown += 1;
+              hiddenWarnings.delete(session.id);
+            }
           },
           close: async (options) => {
             if (!here) return;
@@ -1882,6 +1889,14 @@ describe("agent sleep during a survivor check", () => {
             }
             explicitCloses.push(options);
             if (hold) await check;
+            if (unreadClose && one?.shown === 0) {
+              hiddenWarnings.add(session.id);
+              throw new SessionCommandError({
+                code: "unavailable",
+                message:
+                  "Its unread recovery warning is kept and shows again after Tauminus restarts",
+              });
+            }
             if (explicitCloses.length === 1 && refuseExplicit) {
               throw new SessionCommandError({
                 code: "unavailable",
@@ -1943,6 +1958,7 @@ describe("agent sleep during a survivor check", () => {
       finishCheck: () => finishCheck?.(),
       stops: () => stops,
       cleanups: () => cleanups,
+      restartBackend: () => hiddenWarnings.clear(),
     };
   }
 
@@ -2159,6 +2175,76 @@ describe("agent sleep during a survivor check", () => {
       await vi.waitFor(() => expect(run.terminal.getStatus().kind).toBe("exited"));
       expect(run.terminal.sleeping).toBe(true);
       expect(run.terminal.unreadRecovery).toBe(false);
+    },
+  );
+
+  it.each(["local", "host"] as const)(
+    "keeps an unread closed %s warning out of automatic resume",
+    async (where) => {
+      const run = await sleepingAgent(where, true, false, true, false, true);
+      fakeAgents.report(run.key, { source: "hook", activity: "idle", result: "completed" });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      try {
+        run.app.workspace.deactivate();
+        await vi.advanceTimersByTimeAsync(16 * 60_000);
+      } finally {
+        vi.useRealTimers();
+      }
+      await vi.waitFor(() => expect(run.closes.length).toBe(1));
+      const starts = fakeAgents.starts.length;
+      const view = await render(<Root shell={run.app} />);
+      run.app.workspace.closeTab(run.tab);
+      await vi.waitFor(() => expect(run.explicitCloses.length).toBe(1));
+      run.finishCheck();
+      await expect.element(view.getByRole("button", { name: "Try again" })).toBeVisible();
+      expect(run.app.workspace.getSnapshot().tabs.some((tab) => tab.id === run.tab)).toBe(false);
+      expect(run.backend.sessions.has(run.agent.view.id)).toBe(true);
+      expect(run.agent.shown).toBe(0);
+      await expect.element(view.getByText(/shows again after Tauminus restarts/)).toBeVisible();
+      await view.getByRole("button", { name: "Try again" }).click();
+      await vi.waitFor(() => expect(run.explicitCloses.length).toBe(2));
+      expect(run.backend.sessions.has(run.agent.view.id)).toBe(true);
+      expect(run.agent.shown).toBe(0);
+      await view.unmount();
+      run.store.relaunch();
+      const next = await load(run.backend, run.store, true, {
+        settings: run.settings,
+        agentSessions: fakeAgents,
+        hosts: run.hosts,
+      });
+      expect(terminals(next).some((one) => one.keptSession === run.agent.view.id)).toBe(false);
+      expect(fakeAgents.starts.length).toBe(starts);
+      expect(run.backend.sessions.has(run.agent.view.id)).toBe(true);
+      run.restartBackend();
+      run.store.relaunch();
+      const restarted = await load(run.backend, run.store, true, {
+        settings: run.settings,
+        agentSessions: fakeAgents,
+        hosts: run.hosts,
+      });
+      const warning = terminals(restarted).find((one) => one.keptSession === run.agent.view.id)!;
+      expect(warning.getRecoveryWarning()).toContain("4711");
+      expect(run.agent.shown).toBe(0);
+      const restoredTab = restarted.workspace
+        .getSnapshot()
+        .tabs.find((tab) =>
+          paneIds(tab.root).some((id) => restarted.workspace.terminal(id) === warning),
+        )!;
+      const restoredView = await render(<Root shell={restarted} />);
+      restarted.tabs.showTab(restoredTab.id);
+      await vi.waitFor(() => expect(run.agent.shown).toBe(1));
+      restarted.workspace.closeTab(restoredTab.id);
+      await warning.released;
+      expect(run.backend.sessions.has(run.agent.view.id)).toBe(false);
+      await restoredView.unmount();
+      run.store.relaunch();
+      const final = await load(run.backend, run.store, true, {
+        settings: run.settings,
+        agentSessions: fakeAgents,
+        hosts: run.hosts,
+      });
+      expect(terminals(final).some((one) => one.keptSession === run.agent.view.id)).toBe(false);
+      expect(fakeAgents.starts.length).toBe(starts);
     },
   );
 

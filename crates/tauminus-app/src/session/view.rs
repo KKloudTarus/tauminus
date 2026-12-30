@@ -140,6 +140,8 @@ struct Ended {
     meta: SessionMeta,
     end: SessionEnd,
     seen: bool,
+    /// Closed in this app run; its durable warning is restored on the next start.
+    closed: bool,
     /// Orders the sessions by when they ended.
     order: u64,
 }
@@ -220,6 +222,7 @@ impl EndedSessions {
                 meta,
                 end,
                 seen,
+                closed: false,
                 order: self.order,
             },
         );
@@ -244,6 +247,18 @@ impl EndedSessions {
         self.kept
             .get(&id)
             .is_some_and(|ended| ended.record.is_some())
+    }
+
+    pub(super) fn close_recovery(&mut self, id: SessionId) -> bool {
+        let Some(ended) = self
+            .kept
+            .get_mut(&id)
+            .filter(|ended| ended.record.is_some())
+        else {
+            return false;
+        };
+        ended.closed = true;
+        true
     }
 
     pub(super) fn forget(&mut self, id: SessionId) -> bool {
@@ -308,6 +323,7 @@ impl EndedSessions {
             shell,
             meta: ended.meta.clone(),
         };
+        ended.closed = false;
         self.trim();
         Ok(attached)
     }
@@ -342,11 +358,10 @@ impl EndedSessions {
         id: SessionId,
         view: Option<u32>,
     ) -> Result<Option<RecoveryRecord>, SessionError> {
-        let Some(record) = self
-            .kept
-            .get_mut(&id)
-            .and_then(|ended| ended.record.as_mut())
-        else {
+        let Some(ended) = self.kept.get_mut(&id) else {
+            return Ok(None);
+        };
+        let Some(record) = ended.record.as_mut() else {
             return Ok(None);
         };
         if let Some(view) = view {
@@ -354,8 +369,11 @@ impl EndedSessions {
                 return Ok(None);
             }
             record.acknowledged = true;
-        } else if !record.acknowledged {
-            return Err(unread_recovery());
+        } else {
+            ended.closed = true;
+            if !record.acknowledged {
+                return Err(unread_recovery());
+            }
         }
         Ok(Some(record.clone()))
     }
@@ -378,8 +396,12 @@ impl EndedSessions {
 
 pub(super) fn unread_recovery() -> SessionError {
     SessionError::RecoveryRecord(
-        "The session is closed; its unread recovery warning is kept. Restore and view the warning before dismissing it".into(),
+        "Its unread recovery warning is kept and shows again after Tauminus restarts".into(),
     )
+}
+
+pub(super) fn pending_recovery() -> SessionError {
+    SessionError::RecoveryRecord("The cleanup of its recovery warning is still unresolved".into())
 }
 
 impl SessionManager {
@@ -548,6 +570,9 @@ impl SessionManager {
             })
             .collect();
         for (id, session) in &lock(&self.ended).kept {
+            if session.closed {
+                continue;
+            }
             // One that ended since the first look is in both.
             if !list.iter().any(|one| one.id == *id) {
                 list.push(SessionSummary {

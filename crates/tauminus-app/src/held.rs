@@ -2561,8 +2561,11 @@ pub(crate) mod testing {
                 .unwrap()
                 .unwrap();
             assert!(!record.cleared.load(Ordering::SeqCst));
-            assert_eq!(sessions.list().len(), 1);
-            assert!(!sessions.list()[0].seen);
+            assert_eq!(
+                sessions.list().len(),
+                0,
+                "a closed tab must not be restored by a page reload"
+            );
             assert!(matches!(
                 sessions.close(id),
                 Err(crate::SessionError::RecoveryRecord(_))
@@ -2577,6 +2580,7 @@ pub(crate) mod testing {
             let kept: Arc<dyn crate::ports::KeptShells> = record.clone();
             assert!(shells.restore(&kept, None));
             assert_eq!(restarted.list().len(), 1);
+            assert!(!restarted.list()[0].seen);
             let attached = sessions.attach_view(id, WarningView).await.unwrap();
             assert!(attached.recovery);
             record.clear_failures.store(1, Ordering::SeqCst);
@@ -2650,7 +2654,7 @@ pub(crate) mod testing {
             sessions.close_and_wait(id).await,
             Err(crate::SessionError::RecoveryRecord(_))
         ));
-        assert_eq!(sessions.list().len(), 1);
+        assert_eq!(sessions.list().len(), 0);
         sessions.close_and_wait(id).await.unwrap();
         assert!(record.cleared.load(Ordering::SeqCst));
         assert_eq!(sessions.list().len(), 0);
@@ -2707,7 +2711,7 @@ pub(crate) mod testing {
             Err(crate::SessionError::RecoveryRecord(_))
         ));
         assert!(!record.cleared.load(Ordering::SeqCst));
-        assert_eq!(sessions.list().len(), 1);
+        assert_eq!(sessions.list().len(), 0);
         sessions.close_and_wait(id).await.unwrap();
         assert!(record.cleared.load(Ordering::SeqCst));
         assert_eq!(sessions.list().len(), 0);
