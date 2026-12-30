@@ -1332,6 +1332,7 @@ mod tests {
                 holders: Holders {
                     helper: Arc::new(move || Some(helper.clone())),
                     folder: folder.path().to_owned(),
+                    fake: None,
                 },
                 id,
                 observed: AtomicBool::new(false),
