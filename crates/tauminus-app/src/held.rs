@@ -194,23 +194,30 @@ pub trait HolderDial: Send + Sync + 'static {
     fn nonce(&self) -> Result<Nonce, DialError>;
 
     /// Clears what a holder that is gone left behind. Called once, after the
-    /// session has recorded that it was lost.
-    fn clear(&self) -> BoxFuture<'_, ()> {
+    /// session has recorded that it was lost. `told`: a program of it goes on,
+    /// and the user knows.
+    fn clear(&self, _told: bool) -> BoxFuture<'_, ()> {
         Box::pin(std::future::ready(()))
     }
 
     /// A displayed warning or explicit close may dismiss its durable record.
     fn clear_confirmed(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async {
-            self.clear().await;
+            self.clear(true).await;
             Ok(())
         })
     }
 
     /// The program of a holder that is gone, if it goes on without a
-    /// terminal. An error when nobody can tell now.
+    /// terminal. An error when nobody can tell whether the holder is gone.
     fn orphan(&self) -> BoxFuture<'_, Result<Option<u32>, String>> {
         Box::pin(std::future::ready(Ok(None)))
+    }
+
+    /// Whether the last look at a holder that is gone said how it ended: with
+    /// its program or with its machine, or found nothing left that tells of it.
+    fn explained(&self) -> bool {
+        false
     }
 
     /// The last conclusive discovery result. An error when none was known.
@@ -277,8 +284,7 @@ pub trait HolderDial: Send + Sync + 'static {
 pub(crate) fn orphan_words(pid: Option<u32>) -> String {
     let process = pid.map_or_else(String::new, |pid| format!(" (process {pid})"));
     format!(
-        "This session was lost: the process that kept it is gone. Its program still \
-         runs{process}, without a terminal."
+        "This session was lost: the process that kept it is gone. Its program still runs{process}, without a terminal."
     )
 }
 
@@ -419,6 +425,7 @@ struct Ends {
     /// An automatic close must not end a surviving program or clean up its
     /// warning.
     preserve_recovery: Arc<std::sync::atomic::AtomicBool>,
+    /// The user closed the session explicitly, not by an automatic close.
     events: events::Events,
     inputs: mpsc::Receiver<TerminalInput>,
     ending: watch::Receiver<bool>,
@@ -428,6 +435,8 @@ struct Ends {
     renewals: mpsc::Receiver<Renewal>,
     /// Counts the views that lack the scrollback.
     replays: watch::Receiver<u64>,
+    /// The user closed the tab that says how the session ended.
+    told: watch::Receiver<bool>,
     /// The session was told that its holder cannot be reached.
     away: bool,
 }
@@ -576,13 +585,14 @@ impl Ends {
         let unsure = left.is_err();
         let orphan = left.ok().flatten();
         let preserve = self.preserving_recovery() || !closing_before_lookup;
-        if (unsure || orphan.is_some()) && self.ended() && !preserve && dial.end_later().await {
+        let ended = self.ended();
+        let goes_on = unsure || orphan.is_some();
+        if goes_on && ended && !preserve && dial.end_later().await {
             self.events.give(TerminalEvent::Closed);
             self.events.flush().await;
             return;
         }
-        let retain = unsure || orphan.is_some();
-        if retain {
+        if goes_on {
             if preserve {
                 dial.keep_recovery().await;
             }
@@ -605,16 +615,24 @@ impl Ends {
                 self.events.give(TerminalEvent::Repaint(paint));
             }
         }
-        self.events.give(if self.ended() && !retain {
+        self.events.give(if ended && !goes_on {
             TerminalEvent::Closed
         } else {
             TerminalEvent::Lost
         });
-        let told = self.events.flush().await;
-        if gone && !unsure && !retain && (told || self.ended()) {
+        let taken = self.events.flush().await;
+        // A conclusive end tells nothing that may still run, so its record can
+        // go once the user was told. A surviving or unsure program keeps its
+        // row until its warning was read and dismissed.
+        if gone && !goes_on && (taken || self.ended()) {
             // If the app dies before that, its next start tells.
             self.events.closed().await;
-            dial.clear().await;
+            let mut told = self.told.clone();
+            let wonder = !ended && !dial.explained();
+            if wonder && told.wait_for(|told| *told).await.is_err() {
+                return;
+            }
+            dial.clear(false).await;
         }
     }
 
@@ -667,6 +685,7 @@ fn ends(dial: &Arc<dyn HolderDial>) -> (TerminalStream, Ends) {
     let (release, now) = watch::channel(None);
     let (renew, renewals) = mpsc::channel(1);
     let (replay, replays) = watch::channel(0);
+    let (tell, told) = watch::channel(false);
     let dial = Arc::clone(dial);
     let stream = TerminalStream {
         input,
@@ -680,6 +699,7 @@ fn ends(dial: &Arc<dyn HolderDial>) -> (TerminalStream, Ends) {
             release: now,
             renew,
             replay,
+            tell,
             flow: Arc::clone(&events.flow),
         }),
     };
@@ -693,6 +713,7 @@ fn ends(dial: &Arc<dyn HolderDial>) -> (TerminalStream, Ends) {
         release,
         renewals,
         replays,
+        told,
         away: false,
     };
     (stream, ends)
@@ -724,6 +745,7 @@ struct HeldTerminator {
     release: watch::Receiver<Option<String>>,
     renew: mpsc::Sender<Renewal>,
     replay: watch::Sender<u64>,
+    tell: watch::Sender<bool>,
     flow: Arc<Flow>,
 }
 
@@ -776,6 +798,10 @@ impl Terminator for HeldTerminator {
 
     fn replay(&self) {
         self.replay.send_modify(|views| *views += 1);
+    }
+
+    fn told(&self) {
+        self.tell.send_replace(true);
     }
 
     fn unpainted(&self) -> bool {
@@ -1853,7 +1879,7 @@ pub(crate) mod testing {
         fn orphan(&self) -> BoxFuture<'_, Result<Option<u32>, String>> {
             Box::pin(std::future::ready(Ok(Some(4711))))
         }
-        fn clear(&self) -> BoxFuture<'_, ()> {
+        fn clear(&self, _: bool) -> BoxFuture<'_, ()> {
             self.cleared.store(true, Ordering::SeqCst);
             Box::pin(std::future::ready(()))
         }
@@ -2091,9 +2117,13 @@ pub(crate) mod testing {
             self.end_later.fetch_add(1, Ordering::SeqCst);
             Box::pin(std::future::ready(self.accept_stop))
         }
-        fn clear(&self) -> BoxFuture<'_, ()> {
-            self.forget_calls.fetch_add(1, Ordering::SeqCst);
-            self.cleared.store(true, Ordering::SeqCst);
+        fn clear(&self, told: bool) -> BoxFuture<'_, ()> {
+            // The real helper keeps a survivor until its warning was acknowledged.
+            let survivor = self.second_survivor.unwrap_or(self.survivor);
+            if told || survivor.is_none() {
+                self.forget_calls.fetch_add(1, Ordering::SeqCst);
+                self.cleared.store(true, Ordering::SeqCst);
+            }
             Box::pin(std::future::ready(()))
         }
         fn clear_confirmed(&self) -> BoxFuture<'_, Result<(), String>> {

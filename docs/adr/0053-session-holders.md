@@ -49,16 +49,55 @@ Without the final marker it rejects the list so a live session cannot look lost.
 
 ### Where it is found
 
-`~/.tauminus/hold`, with a folder for each machine below it on Linux, where home
-folders are shared. A session has three files: a lock the holder keeps for its
-whole life, a socket, and a record. The record says when the program started and
-how it ended. It names both processes by number and start time, so that a number
-the system has given to another process is never taken for one of them, and never
-killed. It holds no secret and nothing the terminal showed. Terminal
-content is never written to a disk.
+`~/.tauminus/hold`, with a folder for each machine below it on Linux, where home folders
+are shared. A session has three files: a lock the holder keeps for its whole life, a
+socket, and a record. A stop adds a fourth for as long as it runs. The record says when
+the program started and how it ended. It names both processes by number and start time,
+so that a number the system has given to another process is told apart from them. The
+start is the one that the system says, which on macOS is a whole second from `ps`.
+Earlier releases noted the clock's time there. That is only near, and fits another
+process that got the number within a minute, so it is no proof. Where a start cannot be
+read or is only near, the process counts as running and is not killed, unless it is a
+holder whose first connection is still open. It holds no secret and nothing the terminal
+showed. Terminal content is never written to a disk.
 
 The folder and its files are for their owner only, and a holder accepts only
 connections of the same user.
+
+Only the record tells of a program that outlived its holder. `hold-forget` keeps it
+while that program may run, until the app confirms that the current view displayed
+the warning and informed cleanup succeeds. Attaching a view is not acknowledgement:
+a restored background tab can receive the words without anybody seeing them.
+Switching saved workspaces and automatic close preserve an unread warning. An
+explicit close before display closes the tab for this app run without acknowledging
+the survivor; its durable warning is available after Tauminus restarts. A refused
+informed cleanup remains retryable. This also applies when a lost session has no
+program left, unless the end is known from an ordinary exit, a machine restart or
+conclusive discovery. A partial inventory that omits an automatically closing
+session is not such discovery and does not authorize stop or forget.
+
+`hold-stop` locks a file of its own, `<id>.stop`, while it runs. Meanwhile not even
+an app whose user was told removes the record of a program that goes on, as the stop may
+not have read yet which one to end. A second stop of the session waits for the first.
+
+`hold-stop` succeeds once nothing of the session runs. When there was nothing to end it
+fails and says that. Any other failure means that the program may still run, for example
+because the record cannot be read. It is about the holder that has the session as it
+begins. Another one may take the session's name meanwhile, and even the number. So a
+record that is read later counts only when that holder wrote it, by its number and
+start, or while its first connection is still open. A start that is only near has to
+match a record that was read before. Where nobody can tell, `hold-stop` signals nobody
+else and fails.
+
+When `hold-stop` fails on this computer, the app opens no other shell in its place. On a
+host it goes on trying to end the session. When the host has answered three times in a
+row that it cannot end it, the app gives up and its next start tells the user. A stop
+that is still on its way says so and does not count, nor does an answer that was cut
+off. A helper that does not know those words yet only fails, which counts.
+A list that leaves sessions out is no proof that one of them is over. Neither is one
+without `lost_is_over` in its first line: the first helpers call a session lost also
+when its record cannot be read or its program is another user's. The app then says that
+the program may still run.
 
 ### Who may connect
 
@@ -141,19 +180,25 @@ The app says that a session is over only when it knows. These are different:
   it, and its tab opens a new shell. The session goes on on the host, where
   `tauminus-guard hold-list` finds it.
 - **The holder is gone and its program is not.** The tab says so, with the number
-  of the process. If the person closed the tab before the app looked for the
-  program, the program is ended. An automatic close, or a close that comes while
-  the app still looks, leaves the program running and keeps the warning.
+  of the process, or that it may still run if nobody can tell. If the person
+  closed the tab before the app looked for the program, the program is ended.
+  Where that fails, for example because the program is another user's or nobody
+  can tell which one it is, the next start shows the tab again and says so. An
+  automatic close, or a close that comes while the app still looks, leaves the
+  program running and keeps the warning.
 - **The app starts while a local holder is silent.** Its tab shows the session as
   ended in this run of the app. The next start finds it again.
 - **The same host name leads to another machine, or the home folder is not
   mounted.** The app compares the folder and the socket with its record. The
-  session counts as out of reach.
+  session counts as out of reach. So it does when the folder goes away while the app
+  asks what is left of a session: it keeps its record, or tells what it learned last.
 - **The keychain cannot be read.** The tab says that the session may still run.
 - **A saved host is deleted.** The question before that also counts the kept
   terminals that have no tab. The app connects to the host, deletes it, and only
   then ends its sessions, so a host that could not be deleted keeps them. That
-  takes at most 10 seconds, three at a time. What cannot be reached by then goes
+  takes at most 10 seconds, three at a time, and it asks again after a refusal until
+  then. A session that was just starting stays forgotten when its host answers late, and
+  its program does not run. What cannot be reached or ended by then goes
   on on the host, where `tauminus-guard hold-list` and `hold-stop` find it. A host
   that sync removes, since it was deleted on another device, keeps its sessions
   running.
@@ -220,7 +265,9 @@ The holder is the same program with the same files, in
 - The program starts suspended, already in a job of its own session that ends
   every process in it when the holder ends. The holder writes its number down,
   then lets it run. Whatever ends the holder ends the session: nothing runs
-  that nobody can show, and a session on Windows is never orphaned.
+  that nobody can show, and a session on Windows is never orphaned. So once
+  the holder is gone, a record that cannot be read, or names no program, is no sign
+  there of one that still runs.
 - When the program ends, the holder closes the pseudoconsole, which passes on
   what is still in it and then says it has no more. Output is read until then,
   for at most 1 s, since the console passes it on in its own time.
@@ -236,11 +283,12 @@ The holder is the same program with the same files, in
   its start, which only the same user can open, as `SIGTERM` asks on Unix. Any
   account may make a name in session 0 first; with the start in it, nobody can
   make one ahead for a number. A holder still there 5 s later is ended.
-  `hold-stop` opens the holder once, checks its start against its record, and
-  keeps that handle for both steps: the event is named by it, and only it is
-  ended, so a process that got the number meanwhile is never reached. A holder
-  that waits for its first client has no record yet: once its handle is open,
-  its socket must still give its number, or it is left alone.
+  `hold-stop` opens the holder once, checks its start, and keeps that handle for
+  both steps: the event is named by it, and only it is ended, so a process that got
+  the number meanwhile is never reached. The start to compare is read while the
+  holder's socket is open. When nobody listens it comes from the record. Where it
+  cannot be read, the first connection must still be open once the handle is, or that
+  process is left alone.
 - Ctrl+C is the byte the key types. Windows cannot signal only what runs in
   front, so Interrupt and Terminate are both Ctrl+C, which the holder writes
   before typed input that is still waiting. A hang-up closes the

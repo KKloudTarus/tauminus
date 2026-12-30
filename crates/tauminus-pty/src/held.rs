@@ -26,7 +26,7 @@ use tauminus_app::held::{
     DialError, Dialled, HeldError, HeldSession, HeldTerminal, HistoryLimit, HolderDial, Looks,
     attach, profile,
 };
-use tauminus_app::held_host::kept_session_listing;
+use tauminus_app::held_host::{kept_session_listing, nothing_runs};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use tauminus_app::ports::ProbeRoot;
 use tauminus_app::ports::{
@@ -34,7 +34,7 @@ use tauminus_app::ports::{
     TerminalStream,
 };
 use tauminus_domain::hold::{
-    FOLDER, HeldId, Launch, Launched, Nonce, Profile, Secret, StartFailure, Upgrade,
+    FOLDER, HeldId, Launch, Launched, Nonce, Profile, Secret, StartFailure, TOLD, Upgrade,
 };
 use tauminus_domain::{LocalShell, SessionId, TerminalSize};
 #[cfg(unix)]
@@ -91,16 +91,32 @@ impl Holders {
     }
 
     /// Removes what is left of `id`. The helper refuses while its holder may
-    /// live. Blocks.
-    fn forget(&self, id: HeldId) -> bool {
-        self.run("hold-forget", id)
+    /// live, or its program, unless the user was `told` of that. Blocks.
+    fn forget(&self, id: HeldId, told: bool) -> bool {
+        if told
+            && self
+                .run("hold-forget", id, Some(TOLD))
+                .is_some_and(|(done, _)| done)
+        {
+            return true;
+        }
+        // An older helper does not know the option.
+        self.run("hold-forget", id, None)
+            .is_some_and(|(done, _)| done)
     }
 
     /// Ends whatever holds `id`. True when nothing of it runs any more.
     /// Blocks, for some seconds when it does not react.
     fn end(&self, id: HeldId) -> bool {
-        let stopped = self.run("hold-stop", id);
-        self.forget(id) || stopped
+        // Only the stop itself can say that nothing was left to end. A list may
+        // leave the session out.
+        let over = self
+            .run("hold-stop", id, None)
+            .is_some_and(|(done, said)| done || nothing_runs(&said));
+        if over {
+            self.forget(id, false);
+        }
+        over
     }
 
     fn list(&self, limit: Duration) -> Result<Vec<KeptSession>, String> {
@@ -128,24 +144,27 @@ impl Holders {
         Ok(kept_session_listing(&String::from_utf8_lossy(&out.stdout)))
     }
 
-    fn run(&self, mode: &str, id: HeldId) -> bool {
-        let Some(mut command) = self.command(mode, Some(id)) else {
-            return false;
-        };
+    /// Whether the helper did it, and what it printed. `None` when it did not
+    /// run.
+    fn run(&self, mode: &str, id: HeldId, option: Option<&str>) -> Option<(bool, String)> {
+        let mut command = self.command(mode, Some(id))?;
+        command.args(option);
         #[expect(
             clippy::disallowed_methods,
             reason = "callers run this off the async workers"
         )]
         match command.output() {
-            Ok(out) if out.status.success() => true,
             Ok(out) => {
-                let why = String::from_utf8_lossy(&out.stderr);
-                debug!(%id, mode, why = why.trim(), "the helper refused");
-                false
+                let done = out.status.success();
+                if !done {
+                    let why = String::from_utf8_lossy(&out.stderr);
+                    debug!(%id, mode, why = why.trim(), "the helper refused");
+                }
+                Some((done, String::from_utf8_lossy(&out.stdout).into_owned()))
             }
             Err(error) => {
                 warn!(%id, mode, %error, "the helper did not start");
-                false
+                None
             }
         }
     }
@@ -350,7 +369,7 @@ impl KeptShells for HeldPtyLauncher {
     fn forget_confirmed(&self, id: SessionId) -> Result<(), String> {
         if self
             .holders
-            .forget(HeldId::from_bytes(id.get().to_be_bytes()))
+            .forget(HeldId::from_bytes(id.get().to_be_bytes()), true)
         {
             Ok(())
         } else {
@@ -409,7 +428,7 @@ impl KeptShells for HeldPtyLauncher {
 
     fn forget(&self, id: SessionId) {
         self.holders
-            .forget(HeldId::from_bytes(id.get().to_be_bytes()));
+            .forget(HeldId::from_bytes(id.get().to_be_bytes()), false);
     }
 }
 
@@ -808,17 +827,17 @@ impl HolderDial for SocketDial {
         Ok(random()?)
     }
 
-    fn clear(&self) -> BoxFuture<'_, ()> {
+    fn clear(&self, told: bool) -> BoxFuture<'_, ()> {
         let (holders, id) = (self.holders.clone(), self.id);
         Box::pin(async move {
-            let _ = tokio::task::spawn_blocking(move || holders.forget(id)).await;
+            let _ = tokio::task::spawn_blocking(move || holders.forget(id, told)).await;
         })
     }
 
     fn clear_confirmed(&self) -> BoxFuture<'_, Result<(), String>> {
         let (holders, id) = (self.holders.clone(), self.id);
         Box::pin(async move {
-            let removed = tokio::task::spawn_blocking(move || holders.forget(id))
+            let removed = tokio::task::spawn_blocking(move || holders.forget(id, true))
                 .await
                 .map_err(|error| error.to_string())?;
             if removed {
@@ -1303,7 +1322,26 @@ mod tracking_tests {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use tauminus_domain::hold::NOTHING_RUNS;
+
     use super::*;
+    use crate::ShellIntegration;
+
+    /// A helper that is this script.
+    fn helped(script: &str) -> (tempfile::TempDir, Holders) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let folder = tempfile::tempdir().unwrap();
+        let helper = folder.path().join("helper");
+        std::fs::write(&helper, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let holders = Holders {
+            helper: Arc::new(move || Some(helper.clone())),
+            folder: folder.path().to_owned(),
+            fake: None,
+        };
+        (folder, holders)
+    }
 
     #[tokio::test]
     async fn a_partial_second_lookup_cannot_erase_a_known_orphan_pid() {
@@ -1382,19 +1420,84 @@ mod tests {
         }
     }
 
+    /// A list that calls the session lost, or leaves it out, is no proof that
+    /// it is over: only the helper's stop can tell.
+    #[test]
+    fn a_shell_starts_beside_no_session_that_may_still_run() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let id = HeldId::from_bytes([7; 16]);
+        let entry = |id: HeldId, state: &str| {
+            format!(r#"echo '{{"id":"{id}","state":"{state}","restarted":false,"socket":"/s"}}'"#)
+        };
+        let lost = entry(id, "lost");
+        let cut = format!(
+            r#"{}; echo '{{"more":true}}'"#,
+            entry(HeldId::from_bytes([8; 16]), "lost")
+        );
+        let nothing = format!("echo {NOTHING_RUNS}; exit 1");
+        for (stop, list, over) in [
+            ("exit 0", "exit 1", true),
+            (nothing.as_str(), "exit 1", true),
+            ("exit 1", lost.as_str(), false),
+            ("exit 1", cut.as_str(), false),
+            ("exit 1", "exit 1", false),
+        ] {
+            let what = format!("{stop}, {list}");
+            // Its holder says that it listens, and nobody does.
+            let ready = Launched::Ready {
+                pid: 1,
+                socket: b"/s".to_vec(),
+            };
+            let ready = ready.encode();
+            let (folder, holders) = helped(&format!(
+                r#"here=$(dirname "$0")
+case "$1" in
+hold) cat > /dev/null; cat "$here/ready" ;;
+hold-stop) {stop} ;;
+hold-list) {list} ;;
+hold-forget) echo "$4 $5" > "$here/forgotten" ;;
+esac"#
+            ));
+            std::fs::write(folder.path().join("ready"), ready).unwrap();
+            let launcher = HeldPtyLauncher {
+                plain: IntegratedPtyLauncher::new(ShellIntegration::new(
+                    folder.path().join("integration"),
+                )),
+                holders,
+                key: Arc::new(|| Ok(Secret::from_bytes([1; 32]))),
+                history: Arc::new(|_| Launch::HISTORY),
+                known: Mutex::default(),
+                client: [2; 16],
+                profile: watch::Sender::new(None),
+            };
+            let shell = LocalShell {
+                program: Some("/bin/sh".into()),
+                ..LocalShell::default()
+            };
+            let session = SessionId::new(u128::from_be_bytes(*id.as_bytes()));
+            let size = TerminalSize::default();
+            let note = HeldNote::default();
+            let opened = std::thread::scope(|scope| {
+                let open = || {
+                    let _entered = runtime.enter();
+                    launcher.launch_kept(session, &shell, size, &note)
+                };
+                scope.spawn(open).join().unwrap()
+            });
+            match &opened {
+                Ok(stream) => stream.terminator.terminate(),
+                Err(error) => assert!(error.to_string().contains("may still run"), "{error}"),
+            }
+            assert_eq!(opened.is_ok(), over, "{what}");
+            let forgotten = std::fs::read_to_string(folder.path().join("forgotten")).ok();
+            assert_eq!(forgotten, over.then(|| format!("{id} \n")), "{what}");
+        }
+    }
+
     #[test]
     fn a_helper_that_hangs_does_not_hold_up_the_app() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let folder = tempfile::tempdir().unwrap();
-        let helper = folder.path().join("helper");
-        std::fs::write(&helper, "#!/bin/sh\nexec /bin/sleep 60\n").unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let holders = Holders {
-            helper: Arc::new(move || Some(helper.clone())),
-            folder: folder.path().to_owned(),
-            fake: None,
-        };
+        let (_folder, holders) = helped("exec /bin/sleep 60");
         let started = std::time::Instant::now();
         let listed = holders.list(Duration::from_millis(300));
         assert_eq!(listed, Err("the helper does not answer".to_owned()));

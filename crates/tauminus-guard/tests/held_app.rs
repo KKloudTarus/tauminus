@@ -672,7 +672,7 @@ fn an_agent_is_in_the_list_again_and_a_shell_is_not() {
 }
 
 #[test]
-fn a_lost_holder_is_told_once() {
+fn a_lost_holder_is_told_until_its_tab_is_closed() {
     use nix::sys::signal::Signal::SIGKILL;
     let home = Home::new();
     let app = App::start(&home);
@@ -683,7 +683,10 @@ fn a_lost_holder_is_told_once() {
     eventually("the loss", || view.0.lock().unwrap().lost.then_some(()));
     // Not only when the app has tried for as long as it waits for an answer.
     assert!(killed.elapsed() < Duration::from_secs(4));
-    // It was told, so the next start has nothing to tell.
+    // The view may be in a tab that nobody looks at.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(app.kept().len(), 1);
+    app.sessions.close(seen).unwrap();
     eventually("nothing left", || app.kept().is_empty().then_some(()));
     let (unseen, view) = app.open("echo up; exec sleep 1000");
     view.wait("up");
@@ -1596,7 +1599,10 @@ fn a_program_that_goes_on_is_told_while_the_app_runs() {
 struct Left {
     there: Arc<Breaking>,
     program: Result<Option<u32>, String>,
-    cleared: AtomicBool,
+    /// Whether its program can be ended.
+    ends: bool,
+    /// Whether the user was told of a program, once what is left goes.
+    cleared: Mutex<Option<bool>>,
 }
 
 impl HolderDial for Left {
@@ -1619,8 +1625,12 @@ impl HolderDial for Left {
         Box::pin(std::future::ready(self.program.clone()))
     }
 
-    fn clear(&self) -> BoxFuture<'_, ()> {
-        self.cleared.store(true, Ordering::Relaxed);
+    fn end_later(&self) -> BoxFuture<'_, bool> {
+        Box::pin(std::future::ready(self.ends))
+    }
+
+    fn clear(&self, told: bool) -> BoxFuture<'_, ()> {
+        *self.cleared.lock().unwrap() = Some(told);
         Box::pin(std::future::ready(()))
     }
 }
@@ -1694,36 +1704,187 @@ fn the_wish_to_end_a_session_is_noted_while_its_holder_is_silent() {
     });
 }
 
+/// Ends what it started, also where a test fails.
+struct Program(std::process::Child);
+
+impl Program {
+    /// One that leads a session of its own, as that of a holder does.
+    fn start() -> Self {
+        let script = "use POSIX; setsid() > 0 or die; print qq(up\\n); close STDOUT; sleep 120";
+        let mut command = std::process::Command::new("/usr/bin/perl");
+        command
+            .args(["-e", script])
+            .stdout(std::process::Stdio::piped());
+        let mut program = Self(command.spawn().unwrap());
+        let mut said = String::new();
+        let mut from = program.0.stdout.take().unwrap();
+        io::Read::read_to_string(&mut from, &mut said).unwrap();
+        assert_eq!(said, "up\n");
+        program
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A holder starts and is gone before the app reaches it. What it left says
+/// whether the app may open another shell in its place.
+#[test]
+fn no_shell_opens_beside_a_program_that_may_still_run() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = Home::new();
+    // The record of a session as the helper writes it, with its program.
+    let app = App::start(&home);
+    let (id, view) = app.open("echo up; read a");
+    view.wait("up");
+    let record = std::fs::read(home.folder().join(format!("{}.json", id.hex()))).unwrap();
+    app.sessions.close(id).unwrap();
+    eventually("its end", || app.kept().is_empty().then_some(()));
+    drop(app);
+    let mut program = Program::start();
+    let mut record: serde_json::Value = serde_json::from_slice(&record).unwrap();
+    let fields = record.as_object_mut().unwrap();
+    fields.insert("holder".into(), 0.into());
+    fields.insert("pid".into(), program.0.id().into());
+    // The system did not say when it started, so nobody can tell that it is
+    // the program, and nobody may end it.
+    fields.remove("pid_start");
+    fields.remove("exit");
+    let undated = record.to_string();
+
+    // It starts a holder, ends it, and leaves `left` in its place.
+    let left = home.0.join("left");
+    let folder = home.folder();
+    let script = format!(
+        r#"#!/bin/sh
+[ "$1" = hold ] || exec "{GUARD}" "$@"
+"{GUARD}" hold > "{home}/answer" || exit
+lock=$(ls "{folder}" | grep 'lock$')
+"{GUARD}" hold-stop --folder "{folder}" "${{lock%.lock}}" || exit
+[ ! -e "{left}" ] || cp "{left}" "{folder}/${{lock%.lock}}.json"
+cat "{home}/answer"
+"#,
+        home = home.0.display(),
+        folder = folder.display(),
+        left = left.display(),
+    );
+    let helper = home.0.join("helper");
+    std::fs::write(&helper, script).unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let helper: &'static str = helper.to_str().unwrap().to_owned().leak();
+
+    let older = |at: u128| folder.join(format!("{}.json", SessionId::new(at).hex()));
+    for (what, record, crowded) in [
+        ("nothing", None, false),
+        ("a record nobody can read", Some(""), false),
+        ("a program without its start", Some(undated.as_str()), false),
+        ("one that the list leaves out", Some(&undated), true),
+    ] {
+        let _ = std::fs::remove_file(&left);
+        if let Some(record) = record {
+            std::fs::write(&left, record).unwrap();
+        }
+        for at in (1..=600).filter(|_| crowded) {
+            std::fs::write(older(at), &undated).unwrap();
+        }
+        let app = App::with(launcher(&home.0, Some(helper), KEY));
+        let shell = LocalShell {
+            program: Some("/bin/sh".into()),
+            args: vec!["-c".into(), "echo up; read a".into()],
+            ..LocalShell::default()
+        };
+        let opened = app.try_open(shell);
+        for at in (1..=600).filter(|_| crowded) {
+            std::fs::remove_file(older(at)).unwrap();
+        }
+        let kept: Vec<_> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|file| file.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|end| end == "json"))
+            .collect();
+        match opened {
+            Ok((_, view)) => {
+                assert_eq!((record, kept), (None, vec![]), "{what}");
+                view.wait("up");
+            }
+            Err(error) => {
+                assert!(error.to_string().contains("may still run"), "{error}");
+                assert!(record.is_some(), "{what}: {error}");
+                assert_eq!(kept.len(), 1, "{what}: its record is not forgotten");
+                std::fs::remove_file(&kept[0]).unwrap();
+            }
+        }
+        assert!(program.0.try_wait().unwrap().is_none(), "{what}");
+    }
+}
+
 /// The next start of the app tells then.
 #[test]
-fn what_is_left_stays_while_nobody_can_tell_whether_its_program_runs() {
+fn what_is_left_of_a_lost_session_stays_until_the_user_was_told() {
     let home = Home::new();
     let app = App::start(&home);
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    for (program, kept) in [(Ok(None), false), (Err("no answer".to_owned()), true)] {
+    let unsure = || Err("no answer".to_owned());
+    let orphan = |pid: u32| Ok(Some(pid));
+    for (program, closed, ends, told) in [
+        (Ok(None), false, false, Some(false)),
+        (orphan(7), false, false, Some(true)),
+        (unsure(), false, false, Some(true)),
+        // The user closed its tab.
+        (Ok(None), true, false, Some(false)),
+        (orphan(7), true, false, Some(true)),
+        (unsure(), true, false, Some(true)),
+        // Whoever ended the program has cleared up.
+        (orphan(7), true, true, None),
+    ] {
+        let what = format!("{program:?}, closed: {closed}, ends: {ends}");
         let (id, view) = app.open("echo up; read a");
         view.wait("up");
         let there = Breaking::new(&home, id, usize::MAX);
         let dial = Arc::new(Left {
             there: Arc::clone(&there),
             program,
-            cleared: AtomicBool::new(false),
+            ends,
+            cleared: Mutex::default(),
         });
         runtime.block_on(async {
             let mut held = attach(dial.clone(), session_of(id)).await.unwrap();
             let input = held.stream.input.clone();
             there.cut.store(true, Ordering::Relaxed);
-            let _ = input.send(TerminalInput::Data(b"x".to_vec())).await;
-            loop {
-                let event = tokio::time::timeout(SOON, held.stream.events.recv()).await;
-                if matches!(event.unwrap(), Some(TerminalEvent::Lost) | None) {
-                    break;
-                }
+            if closed {
+                held.stream.terminator.terminate();
             }
-            drop(held);
+            let _ = input.send(TerminalInput::Data(b"x".to_vec())).await;
+            let last = loop {
+                let event = tokio::time::timeout(SOON, held.stream.events.recv()).await;
+                match event.unwrap() {
+                    Some(event @ (TerminalEvent::Lost | TerminalEvent::Closed)) => break event,
+                    Some(_) => {}
+                    None => panic!("{what}: nothing told the end"),
+                }
+            };
+            // The warning of one that goes on outlasts its tab.
+            let warned = told == Some(true);
+            let over = matches!(last, TerminalEvent::Closed);
+            assert_eq!(over, closed && !warned, "{what}");
+            let terminator = held.stream.terminator;
+            drop((held.stream.events, held.stream.input));
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            // Whoever did not close its tab has to be told first.
+            let before = told.filter(|_| over);
+            assert_eq!(*dial.cleared.lock().unwrap(), before, "{what}");
+            terminator.told();
+            if let Some(cleanup) = terminator.recovery() {
+                cleanup.dismiss(SessionId::new(0)).await.unwrap();
+            }
             tokio::time::sleep(Duration::from_millis(500)).await;
         });
-        assert_eq!(dial.cleared.load(Ordering::Relaxed), !kept);
+        assert_eq!(*dial.cleared.lock().unwrap(), told, "{what}");
     }
 }
 

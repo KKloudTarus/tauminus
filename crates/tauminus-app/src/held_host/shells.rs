@@ -20,7 +20,7 @@ use tauminus_domain::{
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
-use super::{HostDial, HostHolders, HostWay, Reached};
+use super::{HostDial, HostHolders, HostWay, Reached, Stopped};
 use crate::agents::AgentSessions;
 use crate::held::{
     DialError, Dialled, HeldError, HeldSession, HistoryLimit, HolderDial, Looks, attach_later,
@@ -35,6 +35,9 @@ use crate::{SessionEnd, SessionError, SessionManager};
 /// Between two tries to end a session whose host was away, at first and later.
 const SOONEST: Duration = Duration::from_secs(2);
 const LATEST: Duration = Duration::from_secs(60);
+/// How often in a row a host has to say that it cannot end a program. A look
+/// at its processes may have failed once.
+const GIVE_UP: u32 = 3;
 /// How long the removal of a host waits for its sessions to end.
 const REMOVAL: Duration = Duration::from_secs(10);
 /// How long the way to it may take before that.
@@ -206,9 +209,9 @@ struct Shared {
     profile: watch::Sender<Option<Profile>>,
     /// What this run knows of the sessions, as it is on the disk.
     known: Mutex<Vec<HostSession>>,
-    /// One write at a time, so that the disk ends with what is known last.
-    writing: Arc<tokio::sync::Mutex<()>>,
-    /// Folders learned in memory whose write did not reach the disk.
+    /// Serializes record updates and removals, including their store calls.
+    writing: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    /// Folders learned in memory whose write did not reach the disk (yet).
     unsaved_folders: Mutex<HashSet<HeldId>>,
     /// The hosts the helper was seen on, once they were read.
     helped: tokio::sync::Mutex<Option<Vec<String>>>,
@@ -334,7 +337,7 @@ impl HostShells {
             client,
             profile: watch::Sender::new(None),
             known: Mutex::default(),
-            writing: Arc::default(),
+            writing: Mutex::default(),
             unsaved_folders: Mutex::default(),
             helped: tokio::sync::Mutex::default(),
             ending: Mutex::default(),
@@ -464,14 +467,14 @@ impl HostShells {
         launch.note = serde_json::to_vec(note).map_err(|error| plain(error.to_string()))?;
         let looks = self.0.profile.borrow().clone();
         launch.profile = looks.unwrap_or_else(|| profile(&Looks::default()));
-        let mut record = HostSession::new(id, host, note);
+        let record = HostSession::new(id, host, note);
         let mut opening = Opening {
             shells: self,
             id,
             host: &host.id,
             over: false,
         };
-        if let Err(why) = self.save(record.clone()).await {
+        if let Err(why) = self.save(record).await {
             opening.over = true;
             self.forget(id).await;
             return Err(plain(why));
@@ -487,11 +490,12 @@ impl HostShells {
                 return Err(plain(why));
             }
         };
-        record.socket = Some(waiting.socket);
-        if let Err(why) = self.save(record.clone()).await {
-            debug!(%id, why, "the socket of a session is asked for again later");
+        if !self.note_socket(id, &waiting.socket).await {
+            // Nobody attaches, so it ends with nothing run.
+            opening.over = true;
+            return Err(failed("the host was removed".into()));
         }
-        let dial = self.dial(&holders, id, record.socket, record.folder);
+        let dial = self.dial(&holders, id, Some(waiting.socket), None);
         let fenced = fence.map(|fence| fence as &dyn QueueFence);
         let attached = attach_under(dial, session, fenced).await;
         opening.over = true;
@@ -592,7 +596,7 @@ impl HostShells {
                         lost: true,
                         ..SessionEnd::default()
                     };
-                    sessions.keep_ended(slot, meta, words, end);
+                    sessions.keep_ended(slot, meta, words, end, None);
                     continue;
                 }
             };
@@ -683,40 +687,52 @@ impl HostShells {
     }
 
     async fn remember_folder(&self, id: HeldId, folder: String) -> bool {
+        self.write_folder(id, folder, true).await
+    }
+
+    /// Saves an observed folder without claiming it can prove absence alone.
+    async fn remember_folder_unconfirmed(&self, id: HeldId, folder: String) -> bool {
+        self.write_folder(id, folder, false).await
+    }
+
+    async fn write_folder(&self, id: HeldId, folder: String, confirmed: bool) -> bool {
         let name = id.to_string();
-        {
+        let writing = self.writing(&name).lock_owned().await;
+        let record = {
             let mut known = self.known();
             let Some(record) = known.iter_mut().find(|one| one.id == name) else {
                 return true;
             };
-            let unsaved = self
+            let mut unsaved = self
                 .0
                 .unsaved_folders
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .contains(&id);
-            if record.folder.as_ref() == Some(&folder) && record.folder_confirmed && !unsaved {
+                .unwrap_or_else(PoisonError::into_inner);
+            let same = record.folder.as_ref() == Some(&folder);
+            if same && record.folder_confirmed == confirmed && !unsaved.contains(&id) {
                 return true;
             }
+            // Until the disk has it, nothing may take the folder as confirmed.
+            unsaved.insert(id);
             record.folder = Some(folder);
-            record.folder_confirmed = true;
-        }
-        if let Err(why) = self.write(name).await {
-            self.0
-                .unsaved_folders
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(id);
+            record.folder_confirmed = confirmed;
+            record.clone()
+        };
+        let saved = self
+            .save_under_lock(record, writing, move |shared, saved| {
+                if saved {
+                    shared
+                        .unsaved_folders
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&id);
+                }
+            })
+            .await;
+        if let Err(why) = &saved {
             warn!(%id, why, "a session's folder is not written down");
-            false
-        } else {
-            self.0
-                .unsaved_folders
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&id);
-            true
         }
+        saved.is_ok()
     }
 
     fn folder_confirmed(&self, id: HeldId, folder: Option<&str>) -> bool {
@@ -734,7 +750,6 @@ impl HostShells {
         !unsaved && record.folder_confirmed && record.folder.as_deref() == folder
     }
 
-    /// Saves an observed folder without claiming it can prove absence alone.
     fn folder_unknown(&self, id: HeldId) -> bool {
         let name = id.to_string();
         let known = self.known();
@@ -744,94 +759,101 @@ impl HostShells {
             .is_some_and(|one| one.folder.is_none())
     }
 
-    async fn remember_folder_unconfirmed(&self, id: HeldId, folder: String) -> bool {
-        let name = id.to_string();
-        {
-            let mut known = self.known();
-            let Some(record) = known.iter_mut().find(|one| one.id == name) else {
-                return true;
-            };
-            let unsaved = self
-                .0
-                .unsaved_folders
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .contains(&id);
-            if record.folder.as_ref() == Some(&folder) && !record.folder_confirmed && !unsaved {
-                return true;
-            }
-            record.folder = Some(folder);
-            record.folder_confirmed = false;
-        }
-        if let Err(why) = self.write(name).await {
-            self.0
-                .unsaved_folders
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(id);
-            warn!(%id, why, "a session's folder is not written down");
-            false
-        } else {
-            self.0
-                .unsaved_folders
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&id);
-            true
-        }
-    }
-
     fn known(&self) -> std::sync::MutexGuard<'_, Vec<HostSession>> {
         self.0.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn writing(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut writing = self
+            .0
+            .writing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(lock) = writing.get(id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        writing.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        writing.insert(id.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+
     async fn save(&self, record: HostSession) -> Result<(), String> {
+        let writing = self.writing(&record.id).lock_owned().await;
+        self.save_under_lock(record, writing, |_, _| {}).await
+    }
+
+    /// The caller holds `writing` through the in-memory and store changes.
+    /// `outcome` runs in the blocking writer before that ownership is released.
+    async fn save_under_lock<F>(
+        &self,
+        record: HostSession,
+        writing: tokio::sync::OwnedMutexGuard<()>,
+        outcome: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(&Shared, bool) + Send + 'static,
+    {
         let name = record.id.clone();
         {
             let mut known = self.known();
             known.retain(|one| one.id != name);
-            known.push(record);
+            known.push(record.clone());
         }
-        self.write(name).await
-    }
-
-    /// Writes down what is known of a session now, unless it was removed.
-    async fn write(&self, name: String) -> Result<(), String> {
-        let turn = Arc::clone(&self.0.writing).lock_owned().await;
-        let record = self.known().iter().find(|one| one.id == name).cloned();
-        let Some(record) = record else { return Ok(()) };
         let store = Arc::clone(&self.0.store);
-        let saved = blocking(move || {
-            let _turn = turn;
-            store.save(&record)
+        let shared = Arc::clone(&self.0);
+        blocking(move || {
+            let _writing = writing;
+            let saved = store
+                .save(&record)
+                .map_err(|error| format!("the session could not be written down: {error}"));
+            outcome(&shared, saved.is_ok());
+            saved
         })
-        .await?;
-        saved.map_err(|error| format!("the session could not be written down: {error}"))
+        .await?
     }
 
     async fn forget(&self, id: HeldId) {
         if let Err(why) = self.remove(id).await {
-            warn!(%id, why, "a session's record stays");
+            warn!(%id, %why, "a session's record stays");
         }
     }
 
     async fn remove(&self, id: HeldId) -> Result<(), String> {
         let name = id.to_string();
+        let writing = self.writing(&name).lock_owned().await;
         self.known().retain(|one| one.id != name);
-        let turn = Arc::clone(&self.0.writing).lock_owned().await;
         let store = Arc::clone(&self.0.store);
         let removed = blocking(move || {
-            let _turn = turn;
+            let _writing = writing;
             store.remove(&name)
         })
         .await?;
         removed.map_err(|error| format!("the session's record stays: {error}"))
     }
 
+    /// Writes down where a session that was just started listens. `false` when
+    /// it was forgotten meanwhile, as its host was removed: that stays so.
+    async fn note_socket(&self, id: HeldId, socket: &str) -> bool {
+        let name = id.to_string();
+        let writing = self.writing(&name).lock_owned().await;
+        // Not the record it began with: the session may be about to end by now.
+        let record = self.known().iter().find(|one| one.id == name).cloned();
+        let Some(mut record) = record else {
+            return false;
+        };
+        record.socket = Some(socket.to_owned());
+        if let Err(why) = self.save_under_lock(record, writing, |_, _| {}).await {
+            debug!(%id, why, "the socket of a session is asked for again later");
+        }
+        true
+    }
+
     /// Writes down that the session is to end, so that a later run of the app
     /// sees to it if this one cannot. False when nothing is known of it.
     async fn mark_ending(&self, id: HeldId, automatic: bool) -> bool {
         let name = id.to_string();
+        let writing = self.writing(&name).lock_owned().await;
         let (changed, previous) = {
             let mut known = self.known();
             let Some(record) = known.iter_mut().find(|one| one.id == name) else {
@@ -853,12 +875,28 @@ impl HostShells {
             }
             (changed, previous)
         };
-        if changed && let Err(why) = self.write(name.clone()).await {
-            warn!(%id, why, "a session is only ended while this app runs");
-            if let Some(record) = self.known().iter_mut().find(|one| one.id == name) {
-                (record.ending, record.automatic, record.folder_confirmed) = previous;
+        if changed {
+            let record = self.known().iter().find(|one| one.id == name).cloned();
+            let Some(record) = record else { return true };
+            let rollback = name.clone();
+            let saved = self
+                .save_under_lock(record, writing, move |shared, saved| {
+                    if !saved
+                        && let Some(record) = shared
+                            .known
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .iter_mut()
+                            .find(|one| one.id == rollback)
+                    {
+                        (record.ending, record.automatic, record.folder_confirmed) = previous;
+                    }
+                })
+                .await;
+            if let Err(why) = saved {
+                warn!(%id, why, "a session is only ended while this app runs");
+                return false;
             }
-            return false;
         }
         true
     }
@@ -867,7 +905,8 @@ impl HostShells {
     /// automatic mark is cleared: an explicit close must survive this.
     async fn clear_ending(&self, id: HeldId) -> bool {
         let name = id.to_string();
-        {
+        let writing = self.writing(&name).lock_owned().await;
+        let record = {
             let mut known = self.known();
             let Some(record) = known.iter_mut().find(|one| one.id == name) else {
                 return false;
@@ -877,11 +916,26 @@ impl HostShells {
             }
             record.ending = false;
             record.automatic = false;
-        }
-        if let Err(why) = self.write(name).await {
+            record.clone()
+        };
+        if let Err(why) = self.save_under_lock(record, writing, |_, _| {}).await {
             warn!(%id, why, "a session's ending mark is not written down");
         }
         true
+    }
+
+    /// The host cannot end it. The record stays, so the next start shows the
+    /// session again, and its tab says what goes on.
+    async fn give_up(&self, id: HeldId) {
+        let name = id.to_string();
+        let writing = self.writing(&name).lock_owned().await;
+        let record = self.known().iter().find(|one| one.id == name).cloned();
+        if let Some(mut record) = record {
+            record.ending = false;
+            if let Err(why) = self.save_under_lock(record, writing, |_, _| {}).await {
+                warn!(%id, why, "the next start tries to end the session again");
+            }
+        }
     }
 
     /// Ends a session as soon as its host can be reached, also in a later run
@@ -997,6 +1051,8 @@ impl Removing {
                     let Some(holders) = holders else {
                         return false;
                     };
+                    // Also after refusals: a later look at the processes may
+                    // tell more, and nothing here can say so once this is over.
                     loop {
                         // Given back before the wait, so that one that cannot
                         // end yet does not hold up the others.
@@ -1007,7 +1063,7 @@ impl Removing {
                             return true;
                         };
                         drop(turn);
-                        debug!(%id, why, "a session on a removed host is not ended yet");
+                        debug!(%id, %why, "a session on a removed host is not ended yet");
                         tokio::time::sleep(AGAIN).await;
                     }
                 };
@@ -1073,6 +1129,33 @@ impl Drop for Opening<'_> {
     }
 }
 
+/// Why a session on a host is not ended yet.
+#[derive(Debug, thiserror::Error)]
+enum NotEnded {
+    /// Its program is another user's, or nobody can tell which process it or
+    /// its holder is.
+    #[error("the host cannot end its program")]
+    Refused,
+    #[error("{0}")]
+    Other(String),
+}
+
+impl NotEnded {
+    /// How often in a row the host has refused by now.
+    fn refused(&self, before: u32) -> u32 {
+        match self {
+            Self::Refused => before + 1,
+            Self::Other(_) => 0,
+        }
+    }
+}
+
+impl From<String> for NotEnded {
+    fn from(why: String) -> Self {
+        Self::Other(why)
+    }
+}
+
 fn folder_of_socket(socket: Option<&str>) -> Option<String> {
     socket
         .and_then(|path| path.rsplit_once('/'))
@@ -1115,7 +1198,7 @@ async fn end_with(
     folder: Option<String>,
     automatic: bool,
 ) {
-    let mut wait = SOONEST;
+    let (mut wait, mut refused) = (SOONEST, 0u32);
     let name = id.to_string();
     let mut folder = folder.or_else(|| folder_of_socket(socket.as_deref()));
     loop {
@@ -1138,7 +1221,14 @@ async fn end_with(
         )
         .await
         {
-            Ok(EndResult::Ended) => break,
+            Ok(EndResult::Ended) => {
+                info!(%id, "ended a session on a host that was away");
+                if let Some(shells) = shells.upgrade() {
+                    HostShells(shells).forget(id).await;
+                }
+                ending_done(&shells, id);
+                return;
+            }
             Ok(EndResult::KeptWarning) => {
                 info!(%id, "kept a survivor warning after an automatic close");
                 ending_done(&shells, id);
@@ -1164,7 +1254,18 @@ async fn end_with(
                 }
                 return;
             }
-            Err(why) => debug!(%id, why, "a session on a host is not ended yet"),
+            Err(why) => {
+                debug!(%id, %why, "a session on a host is not ended yet");
+                refused = why.refused(refused);
+            }
+        }
+        if refused == GIVE_UP {
+            warn!(%id, "a session on a host cannot be ended, the next start of the app says so");
+            if let Some(shells) = shells.upgrade() {
+                HostShells(shells).give_up(id).await;
+            }
+            ending_done(&shells, id);
+            return;
         }
         tokio::time::sleep(wait).await;
         wait = (wait * 2).min(LATEST);
@@ -1174,11 +1275,6 @@ async fn end_with(
             return;
         }
     }
-    info!(%id, "ended a session on a host that was away");
-    if let Some(shells) = shells.upgrade() {
-        HostShells(shells).forget(id).await;
-    }
-    ending_done(&shells, id);
 }
 
 /// The attempt ends here, and the session was last seen in `folder`: a later
@@ -1202,7 +1298,9 @@ async fn end_attempt(
     socket: Option<&str>,
     folder: &mut Option<String>,
 ) -> Result<(), String> {
-    let _ = end_attempt_with(shells, holders, id, socket, folder, false).await?;
+    let _ = end_attempt_with(shells, holders, id, socket, folder, false)
+        .await
+        .map_err(|why| why.to_string())?;
     Ok(())
 }
 
@@ -1217,10 +1315,13 @@ async fn end_attempt_with(
     socket: Option<&str>,
     folder: &mut Option<String>,
     automatic: bool,
-) -> Result<EndResult, String> {
+) -> Result<EndResult, NotEnded> {
     let list = holders.listed().await?;
-    let elsewhere =
-        !list.covers_with(socket, folder.as_deref()) || !list.covers_folder(folder.as_deref());
+    let (more, sure) = (list.more, list.lost_is_over);
+    // An explicit stop can check a partial omission. Automatic cleanup must
+    // discover the session first: stop can also terminate an unread survivor.
+    let covered = list.covers_with(socket, folder.as_deref())
+        || (more && list.same_folder(socket, folder.as_deref()));
     let seen = (list.place.as_ref())
         .filter(|(_, missing)| !missing)
         .map(|(folder, _)| folder.clone());
@@ -1243,26 +1344,31 @@ async fn end_attempt_with(
             false
         };
         if !saved {
-            return Err("the session's folder is not written down".into());
+            return Err("the session's folder is not written down".to_owned().into());
         }
         confirmed = false;
     }
-    if first.is_none() && elsewhere {
-        return Err("the host does not have its folder".into());
+    if first.is_none() && !covered {
+        return Err("the host does not have its folder".to_owned().into());
     }
     let unknown = shells
         .upgrade()
         .is_some_and(|shells| HostShells(shells).folder_unknown(id));
     if first.is_none() && folder.is_some() && !confirmed && !unknown {
-        return Err("the host's folder is not confirmed".into());
+        return Err("the host's folder is not confirmed".to_owned().into());
     }
     if first.as_ref().is_some_and(|one| one.waiting) {
         // What starts its program may still be on its way. If nothing
         // comes it ends by itself, and a later list of its folder says so.
         confirm_folder(shells, id, folder.as_deref()).await;
-        return Err("nothing runs in it yet".into());
+        return Err("nothing runs in it yet".to_owned().into());
     }
     let state = first.map(|one| one.session.state);
+    if automatic && more && state.is_none() {
+        return Err("the host's list may leave this session out"
+            .to_owned()
+            .into());
+    }
     if automatic
         && matches!(
             state,
@@ -1278,28 +1384,75 @@ async fn end_attempt_with(
             return Ok(EndResult::KeptWarning);
         }
     }
-    match state {
-        None => return Ok(EndResult::Ended),
-        Some(
-            KeptState::Here
-            | KeptState::Unreachable
-            | KeptState::Unreadable
-            | KeptState::Orphaned { .. },
-        ) => {
-            if let Err(why) = holders.stop(id).await {
+    let stopped = match state {
+        None if !more => return Ok(EndResult::Ended),
+        Some(KeptState::Ended { .. } | KeptState::Lost { .. }) => false,
+        _ => match holders.stop(id).await {
+            Ok(Stopped::Over) => true,
+            other => {
                 confirm_folder(shells, id, folder.as_deref()).await;
-                return Err(why);
+                return match other {
+                    Ok(Stopped::Ending) => Err("it takes its time to end".to_owned().into()),
+                    Ok(Stopped::Refused) => Err(NotEnded::Refused),
+                    Err(why) => Err(why.into()),
+                    Ok(Stopped::Over) => unreachable!(),
+                };
+            }
+        },
+    };
+    // An older helper may call a session lost when it cannot read what ran,
+    // and forget it without knowing. Look again before any destructive forget.
+    if !sure && stopped {
+        let checked = match holders.listed().await {
+            Ok(checked) => checked,
+            Err(why) => {
+                confirm_folder(shells, id, folder.as_deref()).await;
+                return Err(why.into());
+            }
+        };
+        let seen = (checked.place.as_ref())
+            .filter(|(_, missing)| !missing)
+            .map(|(folder, _)| folder.clone());
+        let state = checked.find(id).map(|one| one.session.state);
+        if state.is_some()
+            && let Some(seen) = seen
+        {
+            *folder = Some(seen.clone());
+            observed = true;
+            confirmed = false;
+            let saved = if let Some(shells) = shells.upgrade() {
+                HostShells(shells)
+                    .remember_folder_unconfirmed(id, seen)
+                    .await
+            } else {
+                false
+            };
+            if !saved {
+                return Err("the session's folder is not written down".to_owned().into());
             }
         }
-        Some(KeptState::Ended { .. } | KeptState::Lost { .. }) => {}
+        if !checked.covers_with(socket, folder.as_deref())
+            || !checked.covers_folder(folder.as_deref())
+        {
+            if observed {
+                confirm_folder(shells, id, folder.as_deref()).await;
+            }
+            return Err("the host does not have its folder".to_owned().into());
+        }
+        match state {
+            None | Some(KeptState::Ended { .. } | KeptState::Lost { .. }) => {}
+            // Its folder stays unconfirmed: such a helper may forget the
+            // session, and then its absence tells nothing.
+            Some(_) => return Err(NotEnded::Refused),
+        }
     }
-    holders.forget(id).await;
+    holders.forget(id, false).await;
     let listed = match holders.listed().await {
         Ok(listed) => listed,
         Err(why) => {
             // It is over by now, and nothing showed it in another folder.
             confirm_folder(shells, id, folder.as_deref()).await;
-            return Err(why);
+            return Err(why.into());
         }
     };
     let seen = listed
@@ -1321,16 +1474,30 @@ async fn end_attempt_with(
             false
         };
         if !saved {
-            return Err("the session's folder is not written down".into());
+            return Err("the session's folder is not written down".to_owned().into());
         }
         confirmed = true;
     }
-    if !listed.covers_with(socket, folder.as_deref()) || !listed.covers_folder(folder.as_deref()) {
+    // What a helper that can tell said of the session also holds when a partial
+    // list leaves it out.
+    let covered = listed.covers_with(socket, folder.as_deref())
+        || (sure && listed.same_folder(socket, folder.as_deref()));
+    if !covered {
         // A different folder says nothing about the folder just observed.
         if observed {
             confirm_folder(shells, id, folder.as_deref()).await;
         }
-        return Err("the host does not have its folder".into());
+        return Err("the host does not have its folder".to_owned().into());
+    }
+    // A helper that cannot tell whether the session is over is not trusted to
+    // confirm that it ended.
+    if !sure
+        && matches!(
+            state,
+            Some(KeptState::Orphaned { pid: None } | KeptState::Unreadable)
+        )
+    {
+        return Err(NotEnded::Refused);
     }
     if matches!(
         state,
@@ -1341,10 +1508,10 @@ async fn end_attempt_with(
                 | KeptState::Orphaned { .. }
         )
     ) {
-        return Err("it still runs".into());
+        return Err("it still runs".to_owned().into());
     }
     if folder.is_some() && !confirmed && !observed && !unknown {
-        return Err("the host's folder is not confirmed".into());
+        return Err("the host's folder is not confirmed".to_owned().into());
     }
     Ok(EndResult::Ended)
 }
@@ -1435,9 +1602,9 @@ impl HolderDial for Kept {
         self.dial.nonce()
     }
 
-    fn clear(&self) -> BoxFuture<'_, ()> {
+    fn clear(&self, told: bool) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            self.dial.clear().await;
+            self.dial.clear(told).await;
             self.over().await;
         })
     }
@@ -1467,6 +1634,10 @@ impl HolderDial for Kept {
 
     fn known_orphan(&self) -> Result<Option<u32>, String> {
         self.dial.known_orphan()
+    }
+
+    fn explained(&self) -> bool {
+        self.dial.explained()
     }
 
     fn over(&self) -> BoxFuture<'_, ()> {
@@ -1529,6 +1700,7 @@ impl HolderDial for Kept {
 mod tests {
     use super::super::tests::{scripted, whole};
     use super::*;
+    use std::sync::atomic::Ordering;
     use tokio::io::AsyncWriteExt as _;
 
     struct ScriptedHost {
@@ -1695,7 +1867,7 @@ mod tests {
         let id = HeldId::from_bytes([11; 16]);
         let rows = Arc::new(Rows::default());
         rows.save(&saved_row(id, true, true)).unwrap();
-        let folder = r#"{"folder":"/saved","missing":false}"#;
+        let folder = r#"{"folder":"/saved","missing":false,"lost_is_over":true}"#;
         let present = format!(
             "{folder}\n{{\"id\":\"{id}\",\"state\":\"orphaned\",\"record\":{{\"pid\":4711}}}}"
         );
@@ -1711,7 +1883,7 @@ mod tests {
         let id = HeldId::from_bytes([12; 16]);
         let rows = Arc::new(Rows::default());
         rows.save(&saved_row(id, true, false)).unwrap();
-        let folder = r#"{"folder":"/saved","missing":false}"#;
+        let folder = r#"{"folder":"/saved","missing":false,"lost_is_over":true}"#;
         let present = format!(
             "{folder}\n{{\"id\":\"{id}\",\"state\":\"orphaned\",\"record\":{{\"pid\":4711}}}}"
         );
@@ -1735,7 +1907,7 @@ mod tests {
         let id = HeldId::from_bytes([13; 16]);
         let rows = Arc::new(Rows::default());
         rows.save(&saved_row(id, true, true)).unwrap();
-        let folder = r#"{"folder":"/saved","missing":false}"#;
+        let folder = r#"{"folder":"/saved","missing":false,"lost_is_over":true}"#;
         let present = format!("{folder}\n{{\"id\":\"{id}\",\"state\":\"running\"}}");
         let shells = scripted_shells(
             rows.clone(),
@@ -1804,7 +1976,7 @@ mod tests {
     #[tokio::test]
     async fn a_discovered_folder_survives_for_the_next_start() {
         let id = HeldId::from_bytes([2; 16]);
-        let folder = r#"{"folder":"/saved","missing":false}"#;
+        let folder = r#"{"folder":"/saved","missing":false,"lost_is_over":true}"#;
         let present = format!(
             "{folder}\n{{\"id\":\"{id}\",\"state\":\"orphaned\",\"record\":{{\"pid\":4711}}}}"
         );
@@ -1847,7 +2019,7 @@ mod tests {
         let saved = rows.load().unwrap().remove(0);
         let shells = start();
         shells.0.known.lock().unwrap().push(saved.clone());
-        let elsewhere = r#"{"folder":"/elsewhere","missing":false}"#;
+        let elsewhere = r#"{"folder":"/elsewhere","missing":false,"lost_is_over":true}"#;
         let holders = scripted(vec![("hold-list", whole(elsewhere))]);
         let dial = shells.dial(&holders, id, saved.socket.clone(), saved.folder.clone());
         assert!(dial.orphan().await.is_err());
@@ -1868,9 +2040,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_pending_close_keeps_its_discovered_folder_between_attempts() {
         let id = HeldId::from_bytes([3; 16]);
-        let saved = r#"{"folder":"/saved","missing":false}"#;
+        let saved = r#"{"folder":"/saved","missing":false,"lost_is_over":true}"#;
         let present = format!("{saved}\n{{\"id\":\"{id}\",\"state\":\"running\"}}");
-        let elsewhere = r#"{"folder":"/elsewhere","missing":false}"#;
+        let elsewhere = r#"{"folder":"/elsewhere","missing":false,"lost_is_over":true}"#;
         let rows = Arc::new(Rows::default());
         let shells = HostShells::new(
             Arc::new(NoLinks),
@@ -1937,7 +2109,7 @@ mod tests {
     #[tokio::test]
     async fn an_orphan_check_saves_its_folder_for_other_folders_and_restarts() {
         let id = HeldId::from_bytes([6; 16]);
-        let folder = r#"{"folder":"/saved","missing":false}"#;
+        let folder = r#"{"folder":"/saved","missing":false,"lost_is_over":true}"#;
         let present = format!(
             "{folder}\n{{\"id\":\"{id}\",\"state\":\"orphaned\",\"record\":{{\"pid\":4711}}}}"
         );
@@ -1967,7 +2139,7 @@ mod tests {
 
             let saved = rows.load().unwrap()[0].clone();
             let restarted = shells_with(rows.clone(), &saved);
-            let elsewhere = r#"{"folder":"/elsewhere","missing":false}"#;
+            let elsewhere = r#"{"folder":"/elsewhere","missing":false,"lost_is_over":true}"#;
             let holders = scripted(vec![
                 ("hold-list", whole(elsewhere)),
                 ("hold-list", whole(elsewhere)),
@@ -1981,7 +2153,7 @@ mod tests {
             }
             let holders = scripted(vec![(
                 "hold-list",
-                whole(r#"{"folder":"/saved","missing":true}"#),
+                whole(r#"{"folder":"/saved","missing":true,"lost_is_over":true}"#),
             )]);
             let dial = restarted.dial(&holders, id, None, saved.folder.clone());
             assert!(dial.orphan().await.is_err(), "partial: {partial}");
@@ -2003,7 +2175,7 @@ mod tests {
     #[tokio::test]
     async fn two_positive_orphan_checks_let_display_confirmation_clear_the_row() {
         let id = HeldId::from_bytes([7; 16]);
-        let folder = r#"{"folder":"/saved","missing":false}"#;
+        let folder = r#"{"folder":"/saved","missing":false,"lost_is_over":true}"#;
         let present = format!(
             "{folder}\n{{\"id\":\"{id}\",\"state\":\"orphaned\",\"record\":{{\"pid\":4711}}}}"
         );
@@ -2031,7 +2203,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_pending_close_saves_the_folder_its_partial_list_identified() {
         let id = HeldId::from_bytes([8; 16]);
-        let folder = r#"{"folder":"/saved","missing":false}"#;
+        let folder = r#"{"folder":"/saved","missing":false,"lost_is_over":true}"#;
         let present = format!(
             "{folder}\n{{\"id\":\"{id}\",\"state\":\"orphaned\",\"record\":{{\"pid\":4711}}}}\n{{\"more\":true}}"
         );
@@ -2055,27 +2227,35 @@ mod tests {
         assert_eq!(shells.known()[0].folder.as_deref(), Some("/saved"));
     }
 
-    /// Both leave the attempt after the session was seen in the folder, and
+    /// All leave the attempt after the session was seen in the folder, and
     /// its next list there no longer has it.
     #[tokio::test(start_paused = true)]
     async fn a_session_gone_after_an_unfinished_attempt_leaves_no_row() {
         let id = HeldId::from_bytes([27; 16]);
-        let saved = r#"{"folder":"/saved","missing":false}"#;
-        let seen = |state| {
+        let saved = r#"{"folder":"/saved","missing":false,"lost_is_over":true}"#;
+        let older = r#"{"folder":"/saved","missing":false}"#;
+        let seen = |place: &str, state| {
             whole(&format!(
-                "{saved}\n{{\"id\":\"{id}\",\"state\":\"{state}\"}}"
+                "{place}\n{{\"id\":\"{id}\",\"state\":\"{state}\"}}"
             ))
         };
-        let given_up = vec![("hold-list", seen("waiting"))];
+        let given_up = vec![("hold-list", seen(saved, "waiting"))];
         let unanswered = vec![
-            ("hold-list", seen("running")),
+            ("hold-list", seen(saved, "running")),
             ("hold-stop", whole("")),
             ("hold-forget", whole("")),
+            ("hold-list", String::new()),
+        ];
+        // One that cannot tell is asked again before anything is forgotten.
+        let unsure = vec![
+            ("hold-list", seen(older, "running")),
+            ("hold-stop", whole("")),
             ("hold-list", String::new()),
         ];
         for (what, mut replies) in [
             ("nothing ran in it yet", given_up),
             ("the last list failed", unanswered),
+            ("the second look failed", unsure),
         ] {
             let rows = Arc::new(Rows::default());
             let shells = shells_with(rows.clone(), &ending_row(id, true));
@@ -2098,8 +2278,8 @@ mod tests {
     async fn a_positive_final_list_saves_its_folder_before_coverage() {
         for partial in [false, true] {
             let id = HeldId::from_bytes([21; 16]);
-            let saved = r#"{"folder":"/saved","missing":false}"#;
-            let new = r#"{"folder":"/new","missing":false}"#;
+            let saved = r#"{"folder":"/saved","missing":false,"lost_is_over":true}"#;
+            let new = r#"{"folder":"/new","missing":false,"lost_is_over":true}"#;
             let present_old = format!("{saved}\n{{\"id\":\"{id}\",\"state\":\"running\"}}");
             let present_new = format!(
                 "{new}\n{{\"id\":\"{id}\",\"state\":\"running\"}}{}",
@@ -2144,8 +2324,8 @@ mod tests {
     #[tokio::test]
     async fn an_empty_old_final_list_keeps_pending_until_new_confirms_absence() {
         let id = HeldId::from_bytes([23; 16]);
-        let saved = r#"{"folder":"/saved","missing":false}"#;
-        let new = r#"{"folder":"/new","missing":false}"#;
+        let saved = r#"{"folder":"/saved","missing":false,"lost_is_over":true}"#;
+        let new = r#"{"folder":"/new","missing":false,"lost_is_over":true}"#;
         let present_new = format!("{new}\n{{\"id\":\"{id}\",\"state\":\"running\"}}");
         let rows = Arc::new(Rows::default());
         let shells = shells_with(rows.clone(), &ending_row(id, true));
@@ -2178,8 +2358,8 @@ mod tests {
         for partial in [false, true] {
             for confirmed_seed in [false, true] {
                 let id = HeldId::from_bytes([24; 16]);
-                let old = r#"{"folder":"/old","missing":false}"#;
-                let new = r#"{"folder":"/new","missing":false}"#;
+                let old = r#"{"folder":"/old","missing":false,"lost_is_over":true}"#;
+                let new = r#"{"folder":"/new","missing":false,"lost_is_over":true}"#;
                 let present_old = format!("{old}\n{{\"id\":\"{id}\",\"state\":\"running\"}}");
                 let present_new = format!(
                     "{new}\n{{\"id\":\"{id}\",\"state\":\"running\"}}{}",
@@ -2251,8 +2431,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_failed_save_from_the_start_cannot_be_cleared_by_old_folder_after_restart() {
         let id = HeldId::from_bytes([26; 16]);
-        let old = r#"{"folder":"/old","missing":false}"#;
-        let new = r#"{"folder":"/new","missing":false}"#;
+        let old = r#"{"folder":"/old","missing":false,"lost_is_over":true}"#;
+        let new = r#"{"folder":"/new","missing":false,"lost_is_over":true}"#;
         let present_old = format!(
             "{old}
 {{\"id\":\"{id}\",\"state\":\"running\"}}"
@@ -2269,7 +2449,7 @@ mod tests {
         let mut row = ending_row(id, true);
         row.folder = Some("/old".into());
         let shells = shells_with(store.clone(), &row);
-        store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        store.fail.store(true, Ordering::SeqCst);
         let holders = scripted(vec![
             ("hold-list", whole(&present_old)),
             ("hold-stop", whole("")),
@@ -2305,7 +2485,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_failed_folder_write_before_remote_effects_dispatches_nothing() {
         let id = HeldId::from_bytes([25; 16]);
-        let old = r#"{"folder":"/old","missing":false}"#;
+        let old = r#"{"folder":"/old","missing":false,"lost_is_over":true}"#;
         let present_old = format!("{old}\n{{\"id\":\"{id}\",\"state\":\"running\"}}");
         let rows = Arc::new(Rows::default());
         let store = Arc::new(FlakyRows {
@@ -2317,7 +2497,7 @@ mod tests {
         row.folder_confirmed = true;
         let shells = shells_with(store.clone(), &row);
         assert_eq!(rows.load().unwrap(), vec![row.clone()]);
-        store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        store.fail.store(true, Ordering::SeqCst);
         // No stop or forget answers are scripted: dispatching either fails.
         let holders = scripted(vec![("hold-list", whole(&present_old))]);
         let mut folder = row.folder.clone();
@@ -2333,8 +2513,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_failed_save_of_a_positive_final_folder_keeps_the_row_pending() {
         let id = HeldId::from_bytes([22; 16]);
-        let saved = r#"{"folder":"/saved","missing":false}"#;
-        let new = r#"{"folder":"/new","missing":false}"#;
+        let saved = r#"{"folder":"/saved","missing":false,"lost_is_over":true}"#;
+        let new = r#"{"folder":"/new","missing":false,"lost_is_over":true}"#;
         let present_old = format!("{saved}\n{{\"id\":\"{id}\",\"state\":\"running\"}}");
         let present_new = format!("{new}\n{{\"id\":\"{id}\",\"state\":\"running\"}}");
         let rows = Arc::new(Rows::default());
@@ -2370,7 +2550,7 @@ mod tests {
         let persisted = rows.load().unwrap().remove(0);
         assert_eq!(persisted.folder.as_deref(), Some("/saved"));
         assert!(!persisted.folder_confirmed);
-        store.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        store.fail.store(false, Ordering::SeqCst);
         drop(shells);
         let fresh_rows = Arc::new(Rows::default());
         let restarted = shells_with(fresh_rows.clone(), &persisted);
@@ -2421,7 +2601,7 @@ mod tests {
             self.inner.load()
         }
         fn save(&self, row: &HostSession) -> io::Result<()> {
-            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            if self.fail.load(Ordering::SeqCst) {
                 return Err(io::Error::other("disk full"));
             }
             self.inner.save(row)
@@ -2447,9 +2627,7 @@ mod tests {
             self.inner.load()
         }
         fn save(&self, row: &HostSession) -> io::Result<()> {
-            if self.fail.load(std::sync::atomic::Ordering::SeqCst)
-                && row.folder.as_deref() == Some("/new")
-            {
+            if self.fail.load(Ordering::SeqCst) && row.folder.as_deref() == Some("/new") {
                 return Err(io::Error::other("disk full"));
             }
             self.inner.save(row)
@@ -2468,7 +2646,7 @@ mod tests {
     #[tokio::test]
     async fn a_learned_folder_replaces_the_socket_parent_at_every_lookup() {
         let id = HeldId::from_bytes([15; 16]);
-        let folder = r#"{"folder":"/new","missing":false}"#;
+        let folder = r#"{"folder":"/new","missing":false,"lost_is_over":true}"#;
         let rows = Arc::new(Rows::default());
         let mut row = ending_row(id, false);
         row.socket = Some("/old/x.sock".into());
@@ -2517,7 +2695,7 @@ mod tests {
     async fn an_explicit_close_during_an_automatic_lookup_keeps_the_orphan() {
         let id = HeldId::from_bytes([17; 16]);
         let host_id = HostId::parse("test").unwrap();
-        let folder = r#"{"folder":"/saved","missing":false}"#;
+        let folder = r#"{"folder":"/saved","missing":false,"lost_is_over":true}"#;
         let present = format!(
             "{folder}\n{{\"id\":\"{id}\",\"state\":\"orphaned\",\"record\":{{\"pid\":4711}}}}"
         );
@@ -2595,7 +2773,7 @@ mod tests {
         shells.remember_folder(id, "/saved".into()).await;
         assert_eq!(shells.known()[0].folder.as_deref(), Some("/saved"));
         assert_eq!(rows.load().unwrap()[0].folder, None);
-        store.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        store.fail.store(false, Ordering::SeqCst);
         shells.remember_folder(id, "/saved".into()).await;
         assert_eq!(rows.load().unwrap()[0].folder.as_deref(), Some("/saved"));
     }
@@ -2632,18 +2810,136 @@ mod tests {
         shells
     }
 
+    /// A partial list may leave the session out. The host is asked to end it
+    /// when the list is of its confirmed folder, and only a helper that says
+    /// what it could not tell is believed.
+    #[tokio::test]
+    async fn a_session_that_a_partial_list_leaves_out_is_ended_in_its_own_folder() {
+        for (listed, sure, ended) in [
+            ("/saved", true, true),
+            ("/saved", false, false),
+            ("/elsewhere", true, false),
+        ] {
+            let id = HeldId::from_bytes([25; 16]);
+            let list = format!(
+                "{{\"folder\":\"{listed}\",\"missing\":false,\"lost_is_over\":{sure}}}\n{{\"more\":true}}"
+            );
+            let rows = Arc::new(Rows::default());
+            let mut row = ending_row(id, true);
+            row.folder = Some("/saved".into());
+            row.folder_confirmed = true;
+            let shells = shells_with(rows.clone(), &row);
+            let mut script = vec![("hold-list", whole(&list))];
+            if listed == "/saved" {
+                script.push(("hold-stop", whole("")));
+                if sure {
+                    script.push(("hold-forget", whole("")));
+                }
+                script.push(("hold-list", whole(&list)));
+            }
+            let mut folder = row.folder.clone();
+            let holders = scripted(script);
+            let result =
+                end_attempt(&Arc::downgrade(&shells.0), &holders, id, None, &mut folder).await;
+            assert_eq!(result.is_ok(), ended, "{listed}, sure: {sure}, {result:?}");
+            assert_eq!(folder.as_deref(), Some("/saved"));
+        }
+    }
+
+    /// A modern stop may end an orphan too: omission is not permission to
+    /// dispatch it for an automatic close whose warning nobody has read.
+    #[tokio::test]
+    async fn an_automatic_partial_inventory_keeps_omitted_survivors_until_discovery() {
+        let mut pending = Vec::new();
+        for saved_socket in [false, true] {
+            let id = HeldId::from_bytes([68; 16]);
+            let rows = Arc::new(Rows::default());
+            let mut row = ending_row(id, true);
+            row.automatic = true;
+            if saved_socket {
+                row.socket = Some("/saved/one.sock".into());
+            } else {
+                row.folder = Some("/saved".into());
+                row.folder_confirmed = true;
+            }
+            let shells = shells_with(rows.clone(), &row);
+            let partial = r#"{"folder":"/saved","missing":false,"lost_is_over":true}
+{"more":true}"#;
+            let host = Arc::new(ScriptedHost::new(vec![
+                ("hold-list", whole(partial)),
+                ("hold-stop", whole("")),
+                ("hold-forget", whole("")),
+                ("hold-list", whole(partial)),
+            ]));
+            let holders = HostHolders::new(Arc::new(Open {
+                connection: host.clone(),
+                helper: "/guard".into(),
+                nonce: Arc::new(|| Ok([0; 32])),
+            }));
+            let mut folder = row.folder.clone();
+            let outcome = end_attempt_with(
+                &Arc::downgrade(&shells.0),
+                &holders,
+                id,
+                row.socket.as_deref(),
+                &mut folder,
+                true,
+            )
+            .await;
+            let commands_left = host.replies.lock().unwrap().len();
+            pending.push((saved_socket, outcome.is_err(), commands_left));
+            assert_eq!(rows.load().unwrap(), vec![row.clone()]);
+            drop(shells);
+
+            // The next discovery after a fresh registry must recover this PID,
+            // rather than treating the omitted session as an ordinary end.
+            let restarted = shells_with(rows.clone(), &row);
+            let present = format!(
+                "{{\"folder\":\"/saved\",\"missing\":false,\"lost_is_over\":true}}\n{{\"id\":\"{id}\",\"state\":\"orphaned\",\"record\":{{\"pid\":4711}}}}"
+            );
+            let holders = scripted(vec![("hold-list", whole(&present))]);
+            let mut folder = row.folder.clone();
+            let outcome = end_attempt_with(
+                &Arc::downgrade(&restarted.0),
+                &holders,
+                id,
+                row.socket.as_deref(),
+                &mut folder,
+                true,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(outcome, EndResult::KeptWarning));
+            let saved = rows.load().unwrap()[0].clone();
+            assert!(!saved.ending);
+            let holders = scripted(vec![("hold-list", whole(&present))]);
+            let restored = shells_with(rows.clone(), &saved);
+            let dial = restored.dial(&holders, id, saved.socket, saved.folder);
+            assert_eq!(dial.orphan().await.unwrap(), Some(4711));
+            assert_eq!(rows.load().unwrap().len(), 1);
+        }
+        assert!(
+            pending
+                .iter()
+                .all(|(_, refused, left)| *refused && *left == 3),
+            "{pending:?}"
+        );
+    }
+
     /// Only a list that has the session tells which folder is its own.
     #[tokio::test(start_paused = true)]
     async fn a_pending_close_learns_no_folder_from_a_list_without_its_session() {
         let id = HeldId::from_bytes([4; 16]);
         let rows = Arc::new(Rows::default());
         let shells = shells_with(rows.clone(), &ending_row(id, true));
-        let saved = r#"{"folder":"/saved","missing":false}"#;
+        let saved = r#"{"folder":"/saved","missing":false,"lost_is_over":true}"#;
         let present = format!("{saved}\n{{\"id\":\"{id}\",\"state\":\"running\"}}");
         let holders = scripted(vec![
             (
                 "hold-list",
-                whole("{\"folder\":\"/elsewhere\",\"missing\":false}\n{\"more\":true}"),
+                whole(
+                    "{\"folder\":\"/elsewhere\",\"missing\":false,\"lost_is_over\":true}\n{\"more\":true}",
+                ),
             ),
             ("hold-list", whole(&present)),
             ("hold-stop", whole("")),
@@ -2719,13 +3015,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_pending_close_survives_missing_folders_at_either_lookup() {
         let id = HeldId::from_bytes([1; 16]);
-        let folder = r#"{"folder":"/saved","missing":false}"#;
+        let folder = r#"{"folder":"/saved","missing":false,"lost_is_over":true}"#;
         let present = format!("{folder}\n{{\"id\":\"{id}\",\"state\":\"running\"}}");
         for socket in [None, Some(format!("/saved/{id}.sock"))] {
             for last in [false, true] {
                 for absent in [
-                    r#"{"folder":"/saved","missing":true}"#,
-                    r#"{"folder":"/elsewhere","missing":false}"#,
+                    r#"{"folder":"/saved","missing":true,"lost_is_over":true}"#,
+                    r#"{"folder":"/elsewhere","missing":false,"lost_is_over":true}"#,
                 ] {
                     // Without an original folder or socket, a first lookup of
                     // a different folder cannot yet be recognized as different.
@@ -2800,5 +3096,1131 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[derive(Default)]
+    struct PausedStore {
+        records: Mutex<Vec<HostSession>>,
+        saving: tokio::sync::Notify,
+        proceed: (Mutex<bool>, std::sync::Condvar),
+    }
+
+    impl HostSessionStore for PausedStore {
+        fn load(&self) -> io::Result<Vec<HostSession>> {
+            Ok(self.records.lock().unwrap().clone())
+        }
+
+        fn save(&self, record: &HostSession) -> io::Result<()> {
+            self.saving.notify_one();
+            let (ready, wake) = &self.proceed;
+            let mut ready = ready.lock().unwrap();
+            while !*ready {
+                ready = wake.wait(ready).unwrap();
+            }
+            let mut records = self.records.lock().unwrap();
+            records.retain(|one| one.id != record.id);
+            records.push(record.clone());
+            Ok(())
+        }
+
+        fn remove(&self, id: &str) -> io::Result<()> {
+            self.records.lock().unwrap().retain(|one| one.id != id);
+            Ok(())
+        }
+
+        fn helped(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn set_helped(&self, _: &[String]) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl PausedStore {
+        /// Whether a save goes on until the end from now on.
+        fn go(&self, on: bool) {
+            *self.proceed.0.lock().unwrap() = on;
+            self.proceed.1.notify_all();
+        }
+
+        fn ending(&self) -> Option<bool> {
+            self.load().unwrap().first().map(|one| one.ending)
+        }
+    }
+
+    fn shells(links: Arc<dyn HostLinks>, store: &Arc<PausedStore>) -> HostShells {
+        HostShells::new(
+            links,
+            store.clone(),
+            Arc::new(|_| Ok(Secret::from_bytes([0; 32]))),
+            Arc::new(|| Ok([0; 32])),
+            Arc::new(|_| Launch::HISTORY),
+        )
+        .unwrap()
+    }
+
+    fn saved_host() -> SavedHost {
+        SavedHost {
+            id: HostId::parse("test").unwrap(),
+            identity: None,
+            login: Endpoint::new(
+                UserName::parse("test").unwrap(),
+                HostName::parse("localhost").unwrap(),
+                22,
+            )
+            .unwrap(),
+        }
+    }
+
+    /// What `hold-stop` does on a [`FakeHost`].
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Stop {
+        /// It fails and gives no reason, as the first helpers do.
+        Refused,
+        Ending,
+        CutOff,
+        Ends,
+        /// It says it ended the session, but the list still cannot tell.
+        ClaimsEnds,
+    }
+
+    /// A host with one session, as its helper tells of it.
+    #[derive(Clone)]
+    struct FakeHost(Arc<FakeState>);
+
+    struct FakeState {
+        missing_after: std::sync::atomic::AtomicUsize,
+        lists: std::sync::atomic::AtomicUsize,
+        forgets: std::sync::atomic::AtomicUsize,
+        /// Only an older release of the helper is there.
+        older: std::sync::atomic::AtomicBool,
+        /// An older list does not turn its orphaned row into a lost row.
+        keep_orphaned: std::sync::atomic::AtomicBool,
+        /// Its forget removes the record, as an older helper can.
+        forget_erases: std::sync::atomic::AtomicBool,
+        /// The program that the list names, `None` when it names none.
+        pid: Mutex<Option<u32>>,
+        /// What the list says of the session, `None` when it has none.
+        state: Mutex<Option<&'static str>>,
+        stops: Mutex<std::collections::VecDeque<Stop>>,
+        /// A session was asked for, and may be there now.
+        launching: tokio::sync::Notify,
+        launched: tokio::sync::Notify,
+    }
+
+    impl FakeHost {
+        fn new(state: Option<&'static str>, stops: &[Stop]) -> Self {
+            Self(Arc::new(FakeState {
+                missing_after: std::sync::atomic::AtomicUsize::new(usize::MAX),
+                lists: std::sync::atomic::AtomicUsize::new(0),
+                forgets: std::sync::atomic::AtomicUsize::new(0),
+                older: std::sync::atomic::AtomicBool::new(false),
+                keep_orphaned: std::sync::atomic::AtomicBool::new(false),
+                forget_erases: std::sync::atomic::AtomicBool::new(false),
+                pid: Mutex::new(Some(4711)),
+                state: Mutex::new(state),
+                stops: Mutex::new(stops.iter().copied().collect()),
+                launching: tokio::sync::Notify::new(),
+                launched: tokio::sync::Notify::new(),
+            }))
+        }
+
+        fn stops_left(&self) -> usize {
+            self.0.stops.lock().unwrap().len()
+        }
+
+        fn forgets(&self) -> usize {
+            self.0.forgets.load(Ordering::SeqCst)
+        }
+
+        fn says(&self, command: &str) -> String {
+            const FAILED: &str = "tauminus-it-failed\n";
+            const WHOLE: &str = "tauminus-list-is-whole\n";
+            let older = self.0.older.load(Ordering::SeqCst);
+            let mut state = self.0.state.lock().unwrap();
+            if command.contains("hold-connect") {
+                // Its holder does not answer.
+                return String::new();
+            }
+            if command.contains("hold-list") {
+                let look = self.0.lists.fetch_add(1, Ordering::SeqCst);
+                if look >= self.0.missing_after.load(Ordering::SeqCst) {
+                    let place = if older {
+                        r#"{"folder":"/h","missing":true}"#
+                    } else {
+                        r#"{"folder":"/h","missing":true,"lost_is_over":true}"#
+                    };
+                    return format!("{place}\n{WHOLE}");
+                }
+                let id = HeldId::from_bytes([1; 16]);
+                let row = state.map_or_else(String::new, |state| {
+                    // The first helpers call a session lost also when nobody could tell.
+                    let keep = self.0.keep_orphaned.load(Ordering::SeqCst);
+                    let state = if older && !keep && state == "orphaned" {
+                        "lost"
+                    } else {
+                        state
+                    };
+                    let record = self
+                        .0
+                        .pid
+                        .lock()
+                        .unwrap()
+                        .map_or_else(|| "null".to_owned(), |pid| format!(r#"{{"pid":{pid}}}"#));
+                    format!(r#"{{"id":"{id}","state":"{state}","record":{record}}}"#) + "\n"
+                });
+                let place = if older {
+                    r#"{"folder":"/h","missing":false}"#
+                } else {
+                    r#"{"folder":"/h","missing":false,"lost_is_over":true}"#
+                };
+                return format!("{place}\n{row}{WHOLE}");
+            }
+            if command.contains("hold-forget") {
+                self.0.forgets.fetch_add(1, Ordering::SeqCst);
+                if self.0.forget_erases.load(Ordering::SeqCst) {
+                    *state = None;
+                }
+                return WHOLE.into();
+            }
+            assert!(command.contains("hold-stop"), "{command}");
+            let stop = self.0.stops.lock().unwrap().pop_front();
+            match stop.expect("no more stops") {
+                Stop::Refused => FAILED.into(),
+                Stop::Ending => format!("tauminus-still-ending\n{FAILED}"),
+                Stop::CutOff => String::new(),
+                Stop::Ends => {
+                    *state = None;
+                    WHOLE.into()
+                }
+                Stop::ClaimsEnds => WHOLE.into(),
+            }
+        }
+    }
+
+    impl SshConnection for FakeHost {
+        fn open_pipe<'a>(
+            &'a self,
+            command: &'a str,
+        ) -> BoxFuture<'a, Result<Box<dyn crate::held::Duplex>, ConnectError>> {
+            use tokio::io::AsyncWriteExt as _;
+            let (near, mut far) = tokio::io::duplex(64 * 1024);
+            if command.ends_with(" hold") {
+                let host = self.clone();
+                tokio::spawn(async move {
+                    host.0.launching.notify_one();
+                    host.0.launched.notified().await;
+                    let ready = tauminus_domain::hold::Launched::Ready {
+                        pid: 7,
+                        socket: b"/h/one.sock".to_vec(),
+                    };
+                    let _ = far.write_all(&ready.encode()).await;
+                });
+            } else {
+                let said = self.says(command);
+                tokio::spawn(async move { far.write_all(said.as_bytes()).await });
+            }
+            Box::pin(async { Ok(Box::new(near) as Box<dyn crate::held::Duplex>) })
+        }
+
+        fn open_shell<'a>(
+            &'a self,
+            _: TerminalSize,
+            _: &'a SessionOptions,
+        ) -> BoxFuture<'a, Result<TerminalStream, ConnectError>> {
+            unreachable!()
+        }
+
+        fn start_forward<'a>(
+            &'a self,
+            _: &'a tauminus_domain::Forward,
+        ) -> BoxFuture<'a, Result<crate::ports::ForwardHandle, crate::ports::TunnelError>> {
+            unreachable!()
+        }
+
+        fn open_sftp(
+            &self,
+        ) -> BoxFuture<'_, Result<Arc<dyn crate::ports::SftpPort>, ConnectError>> {
+            unreachable!()
+        }
+
+        fn is_open(&self) -> bool {
+            true
+        }
+
+        fn closed(&self) -> BoxFuture<'_, ()> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    impl HostLinks for FakeHost {
+        fn link<'a>(
+            &'a self,
+            _: &'a HostId,
+        ) -> BoxFuture<'a, Result<Arc<dyn SshConnection>, String>> {
+            Box::pin(async { Ok(Arc::new(self.clone()) as Arc<dyn SshConnection>) })
+        }
+
+        fn helper<'a>(
+            &'a self,
+            _: &'a HostId,
+            _: Option<&'a Arc<dyn SshConnection>>,
+        ) -> BoxFuture<'a, Result<String, NoHelper>> {
+            let found = if self.0.older.load(Ordering::SeqCst) {
+                Err(NoHelper::Absent)
+            } else {
+                Ok("/h/guard".into())
+            };
+            Box::pin(async move { found })
+        }
+
+        fn older_helper<'a>(
+            &'a self,
+            _: &'a HostId,
+            _: Option<&'a Arc<dyn SshConnection>>,
+            version: &'a str,
+        ) -> BoxFuture<'a, Result<String, NoHelper>> {
+            let found = if self.0.older.load(Ordering::SeqCst) && version != HELPER_VERSION {
+                Ok("/h/older".into())
+            } else {
+                Err(NoHelper::Absent)
+            };
+            Box::pin(async move { found })
+        }
+    }
+
+    /// What a first view of a session showed.
+    #[derive(Default)]
+    struct Views {
+        words: Mutex<Vec<u8>>,
+        screens: Mutex<Vec<crate::ScreenSnapshot>>,
+    }
+
+    impl crate::ports::OutputSink for Arc<Views> {
+        fn send_output(&self, _: u64, bytes: Vec<u8>) -> Result<(), crate::ports::SinkClosed> {
+            self.words.lock().unwrap().extend(bytes);
+            Ok(())
+        }
+
+        fn send_exit(&self, _: Option<u32>) {}
+
+        fn send_screen(&self, _: u64, snapshot: crate::ScreenSnapshot) -> bool {
+            self.screens.lock().unwrap().push(snapshot);
+            true
+        }
+    }
+
+    /// Whatever the list said before: a holder that answers nobody may be one
+    /// that the host cannot tell from another process.
+    #[tokio::test(start_paused = true)]
+    async fn refusals_count_and_a_stop_on_its_way_does_not() {
+        use Stop::{CutOff, Ending, Ends, Refused};
+        // What the next start of the app finds: `false` shows the session.
+        for (stops, left) in [
+            (&[Refused; 3][..], Some(false)),
+            // Success on the third attempt must not be given up on.
+            (&[Refused, Refused, Ends], None),
+            (&[Ending, Ending, Ending, Ending, Ends], None),
+            (&[CutOff, CutOff, CutOff, CutOff, Ends], None),
+            (&[Refused, Refused, CutOff, Refused, Refused, Ends], None),
+            (&[Ending, Refused, Refused, Refused], Some(false)),
+        ] {
+            for state in ["unreachable", "running", "orphaned"] {
+                let what = format!("{state}, {stops:?}");
+                let host = FakeHost::new(Some(state), stops);
+                let store = Arc::new(PausedStore::default());
+                store.go(true);
+                let shells = shells(Arc::new(host.clone()), &store);
+                let (id, saved) = (HeldId::from_bytes([1; 16]), saved_host());
+                let record = HostSession::new(id, &saved, &HeldNote::default());
+                shells.save(record).await.unwrap();
+                shells.end_later(id, &saved.id, false).await;
+                assert_eq!(store.ending(), Some(true), "{what}");
+                let over = async {
+                    while store.ending() == Some(true) {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                };
+                let over = tokio::time::timeout(Duration::from_secs(300), over).await;
+                assert!(over.is_ok(), "{what}: it is tried for ever");
+                assert_eq!((store.ending(), host.stops_left()), (left, 0), "{what}");
+            }
+        }
+    }
+
+    /// A legacy helper may erase an unknown loss on forget. If the stop says
+    /// it is over but the list still cannot tell, it must not be forgotten.
+    #[tokio::test(start_paused = true)]
+    async fn a_legacy_helper_cannot_destroy_an_ambiguous_loss_before_forget() {
+        use Stop::ClaimsEnds;
+        for (state, keep_orphaned) in [("lost", false), ("orphaned", true)] {
+            let what = format!("legacy {state}");
+            let host = FakeHost::new(Some(state), &[ClaimsEnds; 3]);
+            host.0.older.store(true, Ordering::SeqCst);
+            host.0.keep_orphaned.store(keep_orphaned, Ordering::SeqCst);
+            host.0.forget_erases.store(true, Ordering::SeqCst);
+            *host.0.pid.lock().unwrap() = None;
+            let store = Arc::new(PausedStore::default());
+            store.go(true);
+            let shells = shells(Arc::new(host.clone()), &store);
+            let saved = saved_host();
+            let id = HeldId::from_bytes([1; 16]);
+            let mut record = HostSession::new(id, &saved, &HeldNote::default());
+            record.helper = Some("0.0.6".to_owned());
+            shells.save(record).await.unwrap();
+            shells.end_later(id, &saved.id, false).await;
+            let over = async {
+                while store.ending() == Some(true) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            };
+            let over = tokio::time::timeout(Duration::from_secs(300), over).await;
+            assert!(over.is_ok(), "{what}: it is tried for ever");
+            assert_eq!(host.forgets(), 0, "{what}: hidden record is not erased");
+            assert_eq!(
+                *host.0.state.lock().unwrap(),
+                Some(state),
+                "{what}: the session's record stays"
+            );
+            assert!(
+                store
+                    .load()
+                    .unwrap()
+                    .iter()
+                    .any(|one| one.id == id.to_string()),
+                "{what}: the local row stays for the next start"
+            );
+        }
+    }
+
+    /// A legacy refusal keeps the newly observed folder, and an empty old
+    /// folder cannot clear the pending row after a restart.
+    #[tokio::test(start_paused = true)]
+    async fn a_legacy_refusal_keeps_the_new_folder_when_an_old_folder_cannot_clear_it() {
+        use Stop::ClaimsEnds;
+        let host = FakeHost::new(Some("lost"), &[ClaimsEnds; 3]);
+        host.0.older.store(true, Ordering::SeqCst);
+        host.0.forget_erases.store(true, Ordering::SeqCst);
+        *host.0.pid.lock().unwrap() = None;
+        let store = Arc::new(PausedStore::default());
+        store.go(true);
+        let shells = shells(Arc::new(host.clone()), &store);
+        let saved = saved_host();
+        let id = HeldId::from_bytes([1; 16]);
+        let mut record = HostSession::new(id, &saved, &HeldNote::default());
+        record.folder = Some("/old".into());
+        record.helper = Some("0.0.6".to_owned());
+        shells.save(record).await.unwrap();
+        shells.end_later(id, &saved.id, false).await;
+        let over = async {
+            while store.ending() == Some(true) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let over = tokio::time::timeout(Duration::from_secs(300), over).await;
+        assert!(over.is_ok(), "it is tried for ever");
+        assert_eq!(host.forgets(), 0, "the ambiguous record is not erased");
+        assert_eq!(*host.0.state.lock().unwrap(), Some("lost"));
+        let persisted = store.load().unwrap().remove(0);
+        assert_eq!(persisted.folder.as_deref(), Some("/h"));
+        assert!(!persisted.folder_confirmed);
+        assert!(!persisted.ending);
+
+        let fresh_rows = Arc::new(Rows::default());
+        let restarted = shells_with(fresh_rows.clone(), &persisted);
+        let holders = scripted(vec![(
+            "hold-list",
+            whole(r#"{"folder":"/old","missing":false,"lost_is_over":true}"#),
+        )]);
+        let _ = tokio::time::timeout(
+            Duration::from_millis(1),
+            end(
+                Arc::downgrade(&restarted.0),
+                holders,
+                id,
+                persisted.socket.clone(),
+                persisted.folder.clone(),
+            ),
+        )
+        .await;
+        assert_eq!(fresh_rows.load().unwrap(), vec![persisted]);
+        assert_eq!(restarted.known().len(), 1);
+    }
+
+    struct GatedSave {
+        ok: bool,
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
+    struct GatedSaveHandle {
+        entered: std::sync::mpsc::Receiver<()>,
+        release: std::sync::mpsc::Sender<()>,
+    }
+
+    fn gated_saves(outcomes: &[bool]) -> (Vec<GatedSave>, Vec<GatedSaveHandle>) {
+        let mut saves = Vec::new();
+        let mut handles = Vec::new();
+        for &ok in outcomes {
+            let (entered, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release) = std::sync::mpsc::channel();
+            saves.push(GatedSave {
+                ok,
+                entered,
+                release,
+            });
+            handles.push(GatedSaveHandle {
+                entered: entered_rx,
+                release: release_tx,
+            });
+        }
+        (saves, handles)
+    }
+
+    struct GatedStore {
+        rows: Mutex<Vec<HostSession>>,
+        gates: Mutex<std::collections::VecDeque<GatedSave>>,
+        saves: std::sync::atomic::AtomicUsize,
+    }
+
+    impl GatedStore {
+        fn new(rows: Vec<HostSession>, gates: Vec<GatedSave>) -> Self {
+            Self {
+                rows: Mutex::new(rows),
+                gates: Mutex::new(gates.into()),
+                saves: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn rows(&self) -> Vec<HostSession> {
+            self.rows.lock().unwrap().clone()
+        }
+
+        fn saves(&self) -> usize {
+            self.saves.load(Ordering::SeqCst)
+        }
+    }
+
+    impl HostSessionStore for GatedStore {
+        fn load(&self) -> io::Result<Vec<HostSession>> {
+            Ok(self.rows())
+        }
+
+        fn save(&self, row: &HostSession) -> io::Result<()> {
+            let gate = self
+                .gates
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("an expected save");
+            self.saves.fetch_add(1, Ordering::SeqCst);
+            let _ = gate.entered.send(());
+            gate.release
+                .recv()
+                .map_err(|_| io::Error::other("the save gate closed"))?;
+            if !gate.ok {
+                return Err(io::Error::other("disk full"));
+            }
+            let mut rows = self.rows.lock().unwrap();
+            rows.retain(|one| one.id != row.id);
+            rows.push(row.clone());
+            Ok(())
+        }
+
+        fn remove(&self, id: &str) -> io::Result<()> {
+            self.rows.lock().unwrap().retain(|one| one.id != id);
+            Ok(())
+        }
+
+        fn helped(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn set_helped(&self, _: &[String]) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn gated_shells(store: &Arc<GatedStore>, row: &HostSession) -> HostShells {
+        let store: Arc<dyn HostSessionStore> = store.clone();
+        let shells = HostShells::new(
+            Arc::new(NoLinks),
+            store,
+            Arc::new(|_| Ok(Secret::from_bytes([0; 32]))),
+            Arc::new(|| Ok([0; 32])),
+            Arc::new(|_| Launch::HISTORY),
+        )
+        .unwrap();
+        shells.known().push(row.clone());
+        shells
+    }
+
+    fn unsaved_has(shells: &HostShells, id: HeldId) -> bool {
+        shells.0.unsaved_folders.lock().unwrap().contains(&id)
+    }
+
+    fn poll_pinned<F: Future>(fut: &mut std::pin::Pin<Box<F>>) -> std::task::Poll<F::Output> {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        fut.as_mut().poll(&mut cx)
+    }
+
+    fn drive_pinned<F: Future>(fut: &mut std::pin::Pin<Box<F>>) -> F::Output {
+        loop {
+            if let std::task::Poll::Ready(value) = poll_pinned(fut) {
+                return value;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    fn drive_to_gate_or_done<F: Future>(
+        fut: &mut std::pin::Pin<Box<F>>,
+        gate: &GatedSaveHandle,
+    ) -> Option<F::Output> {
+        loop {
+            if let std::task::Poll::Ready(value) = poll_pinned(fut) {
+                return Some(value);
+            }
+            if gate.entered.try_recv().is_ok() {
+                return None;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    fn finish_second<F: Future>(
+        second: &mut std::pin::Pin<Box<F>>,
+        handle: &GatedSaveHandle,
+    ) -> F::Output {
+        if let Some(value) = drive_to_gate_or_done(second, handle) {
+            return value;
+        }
+        let _ = handle.release.send(());
+        drive_pinned(second)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_gated_confirmed_folder_failure_finishes_before_the_next_writer() {
+        let id = HeldId::from_bytes([31; 16]);
+        let mut row = ending_row(id, true);
+        row.folder = Some("/old".into());
+        row.folder_confirmed = true;
+        let (gates, handles) = gated_saves(&[false, true]);
+        let store = Arc::new(GatedStore::new(vec![row.clone()], gates));
+        let shells = gated_shells(&store, &row);
+
+        let mut first = Box::pin(shells.remember_folder(id, "/new".into()));
+        assert!(matches!(poll_pinned(&mut first), std::task::Poll::Pending));
+        handles[0].entered.recv().unwrap();
+        let mut second = Box::pin(shells.remember_folder(id, "/new".into()));
+        assert!(matches!(poll_pinned(&mut second), std::task::Poll::Pending));
+        handles[0].release.send(()).unwrap();
+
+        let second_result = finish_second(&mut second, &handles[1]);
+        let first_result = drive_pinned(&mut first);
+        assert!(second_result, "the later observation reports success");
+        assert!(!first_result, "the failed save reports failure");
+        assert_eq!(store.saves(), 2, "the later observation writes again");
+        let durable = store.rows();
+        assert_eq!(durable[0].folder.as_deref(), Some("/new"));
+        assert!(durable[0].folder_confirmed);
+        let known = shells.known();
+        assert_eq!(known[0].folder.as_deref(), Some("/new"));
+        assert!(known[0].folder_confirmed);
+        assert!(!unsaved_has(&shells, id));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_gated_unconfirmed_folder_failure_finishes_before_the_next_writer() {
+        let id = HeldId::from_bytes([32; 16]);
+        let mut row = ending_row(id, true);
+        row.folder = Some("/old".into());
+        row.folder_confirmed = true;
+        let (gates, handles) = gated_saves(&[false, true]);
+        let store = Arc::new(GatedStore::new(vec![row.clone()], gates));
+        let shells = gated_shells(&store, &row);
+
+        let mut first = Box::pin(shells.remember_folder_unconfirmed(id, "/new".into()));
+        assert!(matches!(poll_pinned(&mut first), std::task::Poll::Pending));
+        handles[0].entered.recv().unwrap();
+        let mut second = Box::pin(shells.remember_folder_unconfirmed(id, "/new".into()));
+        assert!(matches!(poll_pinned(&mut second), std::task::Poll::Pending));
+        handles[0].release.send(()).unwrap();
+
+        let second_result = finish_second(&mut second, &handles[1]);
+        let first_result = drive_pinned(&mut first);
+        assert!(second_result, "the later observation reports success");
+        assert!(!first_result, "the failed save reports failure");
+        assert_eq!(store.saves(), 2, "the later observation writes again");
+        let durable = store.rows();
+        assert_eq!(durable[0].folder.as_deref(), Some("/new"));
+        assert!(!durable[0].folder_confirmed);
+        let known = shells.known();
+        assert_eq!(known[0].folder.as_deref(), Some("/new"));
+        assert!(!known[0].folder_confirmed);
+        assert!(!unsaved_has(&shells, id));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_gated_late_failed_automatic_ending_does_not_roll_back_a_newer_explicit_one() {
+        let id = HeldId::from_bytes([33; 16]);
+        let mut row = ending_row(id, false);
+        row.folder = Some("/old".into());
+        row.folder_confirmed = true;
+        let (gates, handles) = gated_saves(&[false, true]);
+        let store = Arc::new(GatedStore::new(vec![row.clone()], gates));
+        let shells = gated_shells(&store, &row);
+
+        let mut automatic = Box::pin(shells.mark_ending(id, true));
+        assert!(matches!(
+            poll_pinned(&mut automatic),
+            std::task::Poll::Pending
+        ));
+        handles[0].entered.recv().unwrap();
+        let mut explicit = Box::pin(shells.mark_ending(id, false));
+        assert!(matches!(
+            poll_pinned(&mut explicit),
+            std::task::Poll::Pending
+        ));
+        handles[0].release.send(()).unwrap();
+
+        let explicit_result = finish_second(&mut explicit, &handles[1]);
+        let automatic_result = drive_pinned(&mut automatic);
+        assert!(explicit_result, "the explicit ending succeeds");
+        assert!(
+            !automatic_result,
+            "the failed automatic ending reports failure"
+        );
+        assert_eq!(store.saves(), 2);
+        let durable = store.rows();
+        assert!(durable[0].ending);
+        assert!(!durable[0].automatic);
+        assert!(!durable[0].folder_confirmed);
+        let known = shells.known();
+        assert!(known[0].ending, "the newer explicit ending stays in memory");
+        assert!(!known[0].automatic);
+        assert!(!known[0].folder_confirmed);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_gated_cancelled_folder_save_keeps_ownership_until_outcome_is_final() {
+        let id = HeldId::from_bytes([34; 16]);
+        let mut row = ending_row(id, true);
+        row.folder = Some("/old".into());
+        row.folder_confirmed = true;
+        let (gates, handles) = gated_saves(&[false, true]);
+        let store = Arc::new(GatedStore::new(vec![row.clone()], gates));
+        let shells = gated_shells(&store, &row);
+
+        let mut first = Box::pin(shells.remember_folder(id, "/new".into()));
+        assert!(matches!(poll_pinned(&mut first), std::task::Poll::Pending));
+        handles[0].entered.recv().unwrap();
+        drop(first);
+
+        let mut second = Box::pin(shells.remember_folder(id, "/new".into()));
+        assert!(
+            matches!(poll_pinned(&mut second), std::task::Poll::Pending),
+            "the held blocking write still owns the session"
+        );
+        assert_eq!(store.saves(), 1);
+        handles[0].release.send(()).unwrap();
+        let second_result = finish_second(&mut second, &handles[1]);
+        assert!(second_result, "the later observation writes and succeeds");
+        assert_eq!(
+            store.saves(),
+            2,
+            "the cancelled save's outcome was final first"
+        );
+        let durable = store.rows();
+        assert_eq!(durable[0].folder.as_deref(), Some("/new"));
+        assert!(durable[0].folder_confirmed);
+        let known = shells.known();
+        assert_eq!(known[0].folder.as_deref(), Some("/new"));
+        assert!(known[0].folder_confirmed);
+        assert!(!unsaved_has(&shells, id));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_folder_is_not_confirmed_while_its_write_is_still_held() {
+        for ok in [true, false] {
+            let id = HeldId::from_bytes([35; 16]);
+            let mut row = ending_row(id, true);
+            row.folder = Some("/old".into());
+            row.folder_confirmed = true;
+            let (gates, handles) = gated_saves(&[ok]);
+            let store = Arc::new(GatedStore::new(vec![row.clone()], gates));
+            let shells = gated_shells(&store, &row);
+
+            let mut save = Box::pin(shells.remember_folder(id, "/new".into()));
+            assert!(matches!(poll_pinned(&mut save), std::task::Poll::Pending));
+            handles[0].entered.recv().unwrap();
+            assert_eq!(store.rows()[0].folder.as_deref(), Some("/old"));
+            assert!(!shells.folder_confirmed(id, Some("/new")));
+            assert!(!shells.folder_confirmed(id, Some("/old")));
+
+            handles[0].release.send(()).unwrap();
+            assert_eq!(drive_pinned(&mut save), ok);
+            assert_eq!(shells.folder_confirmed(id, Some("/new")), ok);
+        }
+    }
+
+    /// Three refusals leave the session for the next start of the app.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_refused_its_end_comes_back_with_its_warning_at_the_restart() {
+        use Stop::Refused;
+        for (state, older) in [("unreachable", false), ("orphaned", true)] {
+            let what = format!("{state}, older {older}");
+            let host = FakeHost::new(Some(state), &[Refused, Refused, Refused]);
+            host.0.older.store(older, Ordering::SeqCst);
+            *host.0.pid.lock().unwrap() = (!older).then_some(4711);
+            let store = Arc::new(PausedStore::default());
+            store.go(true);
+            let shells = shells(Arc::new(host.clone()), &store);
+            let saved = saved_host();
+            let id = HeldId::from_bytes([1; 16]);
+            let mut record = HostSession::new(id, &saved, &HeldNote::default());
+            if older {
+                record.helper = Some("0.0.6".to_owned());
+            }
+            shells.save(record).await.unwrap();
+            shells.end_later(id, &saved.id, false).await;
+            let over = async {
+                while store.ending() == Some(true) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            };
+            let over = tokio::time::timeout(Duration::from_secs(300), over).await;
+            assert!(over.is_ok(), "{what}: it is tried for ever");
+            assert_eq!(store.ending(), Some(false), "{what}");
+            assert_eq!(host.stops_left(), 0, "{what}");
+            drop(shells);
+
+            let restored = self::shells(Arc::new(host.clone()), &store);
+            let sessions = SessionManager::new(crate::SessionConfig::default());
+            assert!(restored.restore(&sessions, None).await, "{what}");
+            let shown = SessionId::new(u128::from_be_bytes(*id.as_bytes()));
+            assert!(
+                sessions.list().iter().any(|one| one.id == shown),
+                "{what}: the session comes back"
+            );
+            let kept = || {
+                store
+                    .load()
+                    .unwrap()
+                    .iter()
+                    .any(|one| one.id == id.to_string())
+            };
+            assert!(kept(), "{what}: the record is not lost");
+
+            if older {
+                let views = Arc::new(Views::default());
+                sessions.attach_view(shown, views.clone()).await.unwrap();
+                let warned = async {
+                    loop {
+                        let words = || {
+                            views
+                                .screens
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .any(|screen| screen.contents.contains("may still run"))
+                                || String::from_utf8_lossy(&views.words.lock().unwrap())
+                                    .contains("may still run")
+                        };
+                        let lost = sessions
+                            .list()
+                            .into_iter()
+                            .find(|one| one.id == shown)
+                            .is_some_and(|one| one.end.is_some_and(|end| end.lost));
+                        if words() && lost {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                };
+                let warned = tokio::time::timeout(Duration::from_secs(5), warned).await;
+                assert!(
+                    warned.is_ok(),
+                    "{what}: it says that its program may still run"
+                );
+                assert!(kept(), "{what}: the record stays until its tab is closed");
+            } else {
+                let away = async {
+                    loop {
+                        if sessions.away(shown).unwrap_or(false) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                };
+                let away = tokio::time::timeout(Duration::from_secs(5), away).await;
+                assert!(away.is_ok(), "{what}: it is out of reach again");
+                assert!(
+                    sessions
+                        .list()
+                        .into_iter()
+                        .find(|one| one.id == shown)
+                        .is_some_and(|one| one.end.is_none()),
+                    "{what}: the session is not lost"
+                );
+            }
+        }
+    }
+
+    /// A missing folder says nothing about the session's pending close.
+    #[tokio::test(start_paused = true)]
+    async fn a_missing_host_folder_keeps_the_close_until_its_session_returns() {
+        for socket in [None, Some("/h/one.sock".to_owned())] {
+            for (present, missing_after) in [(false, 0), (true, 0), (true, 1)] {
+                let host = FakeHost::new(
+                    present.then_some("running"),
+                    if present { &[Stop::Ends] } else { &[] },
+                );
+                host.0.missing_after.store(missing_after, Ordering::SeqCst);
+                let store = Arc::new(PausedStore::default());
+                store.go(true);
+                let shells = shells(Arc::new(host.clone()), &store);
+                let saved = saved_host();
+                let id = HeldId::from_bytes([1; 16]);
+                let mut record = HostSession::new(id, &saved, &HeldNote::default());
+                record.socket.clone_from(&socket);
+                shells.save(record).await.unwrap();
+                shells.end_later(id, &saved.id, false).await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                assert_eq!(
+                    store.ending(),
+                    Some(true),
+                    "missing folder, socket {socket:?}"
+                );
+                assert_eq!(
+                    host.stops_left(),
+                    usize::from(present && missing_after == 0)
+                );
+                // A new app reads the still-pending close and retries it.
+                drop(shells);
+                host.0.missing_after.store(usize::MAX, Ordering::SeqCst);
+                let restored = self::shells(Arc::new(host.clone()), &store);
+                let sessions = SessionManager::new(crate::SessionConfig::default());
+                assert!(restored.restore(&sessions, None).await);
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    while store.ending().is_some() {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(host.stops_left(), 0);
+                assert_eq!(*host.0.state.lock().unwrap(), None);
+            }
+        }
+    }
+
+    /// Nothing of the app can tell of it later, so it goes on while it may.
+    #[tokio::test(start_paused = true)]
+    async fn a_removed_host_is_asked_again_after_refusals() {
+        use Stop::{Ends, Refused};
+        let host = FakeHost::new(Some("orphaned"), &[Refused, Refused, Refused, Ends]);
+        let store = Arc::new(PausedStore::default());
+        store.go(true);
+        let shells = shells(Arc::new(host.clone()), &store);
+        let saved = saved_host();
+        let id = HeldId::from_bytes([1; 16]);
+        let record = HostSession::new(id, &saved, &HeldNote::default());
+        shells.save(record).await.unwrap();
+        assert_eq!(shells.removing(&saved.id).await.end().await, 0);
+        assert_eq!((host.stops_left(), store.ending()), (0, None));
+        assert_eq!(*host.0.state.lock().unwrap(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_removed_host_reports_a_session_still_refused_at_the_deadline() {
+        let host = FakeHost::new(Some("orphaned"), &[Stop::Refused; 100]);
+        let store = Arc::new(PausedStore::default());
+        store.go(true);
+        let shells = shells(Arc::new(host.clone()), &store);
+        let saved = saved_host();
+        let id = HeldId::from_bytes([1; 16]);
+        shells
+            .save(HostSession::new(id, &saved, &HeldNote::default()))
+            .await
+            .unwrap();
+        let removing = shells.removing(&saved.id).await;
+        let began = tokio::time::Instant::now();
+        assert_eq!(
+            removing.end().await,
+            1,
+            "one remote session remains unresolved"
+        );
+        assert_eq!(began.elapsed(), Duration::from_secs(10));
+        assert!(
+            host.stops_left() < 97,
+            "removal must continue past three refusals"
+        );
+        assert!(host.stops_left() > 0, "the deadline must stop retries");
+        assert_eq!(*host.0.state.lock().unwrap(), Some("orphaned"));
+        assert_eq!(
+            store.ending(),
+            None,
+            "the removed host has no local reference"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_folder_lost_during_the_one_second_recheck_keeps_the_known_program() {
+        for socket in [None, Some("/h/one.sock".to_owned())] {
+            let host = FakeHost::new(Some("orphaned"), &[]);
+            host.0.missing_after.store(2, Ordering::SeqCst);
+            let holders = HostHolders::new(Arc::new(Open {
+                connection: Arc::new(host.clone()),
+                helper: "/h/guard".into(),
+                nonce: Arc::new(|| Ok([0; 32])),
+            }));
+            let id = HeldId::from_bytes([1; 16]);
+            let session = HeldSession {
+                id,
+                secret: Secret::from_bytes([0; 32]),
+                size: None,
+                client: [0; 16],
+                profile: None,
+            };
+            let began = tokio::time::Instant::now();
+            let mut stream = attach_later(holders.dial(id, socket), session);
+            let mut words = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(event) = stream.events.recv().await {
+                    match event {
+                        crate::ports::TerminalEvent::Repaint(crate::ports::Repaint::Bytes(
+                            bytes,
+                        )) => words.extend(bytes),
+                        crate::ports::TerminalEvent::Lost => break,
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert!(began.elapsed() >= Duration::from_secs(1));
+            assert!(host.0.lists.load(Ordering::SeqCst) >= 3);
+            let words = String::from_utf8(words).unwrap();
+            assert!(words.contains("4711"), "{words}");
+            drop(stream);
+            tokio::task::yield_now().await;
+            assert_eq!(host.0.forgets.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    /// The host is removed from the app while a session starts on it.
+    #[tokio::test]
+    async fn a_late_answer_does_not_bring_back_a_session_of_a_removed_host() {
+        for when in ["before the answer", "while it is saved", "after that"] {
+            let host = FakeHost::new(None, &[]);
+            let store = Arc::new(PausedStore::default());
+            store.go(true);
+            let shells = shells(Arc::new(host.clone()), &store);
+            let saved = saved_host();
+            let opening = tokio::spawn({
+                let (shells, saved, host) = (shells.clone(), saved.clone(), host.clone());
+                async move {
+                    let id = SessionId::new(u128::from_be_bytes([1; 16]));
+                    let options = SessionOptions::default();
+                    let (size, note) = (TerminalSize::default(), HeldNote::default());
+                    let opened = shells
+                        .open(id, &saved, Arc::new(host), &options, size, &note)
+                        .await;
+                    opened
+                        .map(|_| ())
+                        .map_err(|why| matches!(why, NotKept::Failed(_)))
+                }
+            });
+            store.saving.notified().await;
+            host.0.launching.notified().await;
+            assert_eq!(store.ending(), Some(false), "{when}: it is written down");
+            let remove = async || shells.removing(&saved.id).await.end().await;
+            let opened = match when {
+                "before the answer" => {
+                    assert_eq!(remove().await, 0, "{when}");
+                    host.0.launched.notify_one();
+                    let opened = opening.await.unwrap();
+                    assert_eq!(opened, Err(true), "{when}: nobody attaches");
+                    opened
+                }
+                "while it is saved" => {
+                    store.go(false);
+                    host.0.launched.notify_one();
+                    store.saving.notified().await;
+                    let (left, ()) = tokio::join!(remove(), async {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        store.go(true);
+                    });
+                    assert_eq!(left, 0, "{when}");
+                    opening.await.unwrap()
+                }
+                _ => {
+                    host.0.launched.notify_one();
+                    let opened = opening.await.unwrap();
+                    assert_eq!(remove().await, 0, "{when}");
+                    opened
+                }
+            };
+            assert!(opened.is_err(), "{when}");
+            // What ends it in the background may still be removing the record.
+            let writing = shells.writing(&HeldId::from_bytes([1; 16]).to_string());
+            drop(writing.lock().await);
+            assert!(shells.known().is_empty(), "{when}");
+            assert_eq!(store.load().unwrap(), [], "{when}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_answer_does_not_undo_the_wish_to_end_a_session() {
+        let store = Arc::new(PausedStore::default());
+        store.go(true);
+        let shells = shells(Arc::new(NoLinks), &store);
+        let id = HeldId::from_bytes([1; 16]);
+        let record = HostSession::new(id, &saved_host(), &HeldNote::default());
+        shells.save(record).await.unwrap();
+        assert!(shells.mark_ending(id, false).await);
+        assert!(shells.note_socket(id, "/h/one.sock").await);
+        let saved = store.load().unwrap().remove(0);
+        assert_eq!(
+            (saved.ending, saved.socket.as_deref()),
+            (true, Some("/h/one.sock"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_host_removed_while_giving_up_does_not_return() {
+        let store = Arc::new(PausedStore::default());
+        let shells = shells(Arc::new(NoLinks), &store);
+        let (id, host) = (HeldId::from_bytes([1; 16]), saved_host());
+        let mut record = HostSession::new(id, &host, &HeldNote::default());
+        record.ending = true;
+        shells.known().push(record.clone());
+        store.records.lock().unwrap().push(record);
+        let giving_up = tokio::spawn({
+            let shells = shells.clone();
+            async move { shells.give_up(id).await }
+        });
+        store.saving.notified().await;
+        let forgetting = tokio::spawn({
+            let shells = shells.clone();
+            async move { shells.forget(id).await }
+        });
+        // The save has the session's lock until it is through, and a removal
+        // takes that first.
+        let writing = shells.writing(&id.to_string());
+        assert!(writing.try_lock().is_err());
+        store.go(true);
+        giving_up.await.unwrap();
+        forgetting.await.unwrap();
+        assert!(shells.known().is_empty());
+        assert!(
+            store.load().unwrap().is_empty(),
+            "a later restore sees no session"
+        );
+        // A give-up that starts after removal must also leave it absent.
+        shells.give_up(id).await;
+        assert_eq!(store.load().unwrap(), []);
     }
 }

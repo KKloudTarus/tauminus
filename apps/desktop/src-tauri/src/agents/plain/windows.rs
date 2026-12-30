@@ -1012,6 +1012,14 @@ impl Terminator for StopFirst {
         self.inner.kill();
     }
 
+    fn outlives(&self) -> bool {
+        self.inner.outlives()
+    }
+
+    fn told(&self) {
+        self.inner.told();
+    }
+
     fn unpainted(&self) -> bool {
         self.inner.unpainted()
     }
@@ -1051,6 +1059,14 @@ impl Terminator for Holding {
 
     fn kill(&self) {
         self.inner.kill();
+    }
+
+    fn outlives(&self) -> bool {
+        self.inner.outlives()
+    }
+
+    fn told(&self) {
+        self.inner.told();
     }
 
     fn unpainted(&self) -> bool {
@@ -1914,6 +1930,31 @@ mod tests {
 
     /// A terminator that records what it was asked.
     struct Recorded(std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>);
+
+    #[test]
+    fn wrappers_keep_a_held_terminators_warning_until_tab_closure() {
+        struct Kept(bool);
+        impl Terminator for Kept {
+            fn terminate(&self) {}
+            fn kill(&self) {}
+            fn outlives(&self) -> bool {
+                self.0
+            }
+        }
+        for outlives in [true, false] {
+            let stop = StopFirst::new(String::new(), Box::new(Kept(outlives)));
+            #[cfg(windows)]
+            let actual = {
+                let holding = Holding::new(Vec::new(), Box::new(Kept(outlives)));
+                let held = holding.outlives();
+                let both = StopFirst::new(String::new(), Box::new(holding));
+                [stop.outlives(), held, both.outlives()]
+            };
+            #[cfg(not(windows))]
+            let actual = [stop.outlives()];
+            assert!(actual.iter().all(|&value| value == outlives), "{actual:?}");
+        }
+    }
 
     impl Terminator for Recorded {
         fn terminate(&self) {

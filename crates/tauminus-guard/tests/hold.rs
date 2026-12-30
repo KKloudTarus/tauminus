@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use tauminus_domain::TerminalSize;
 use tauminus_domain::hold::{
     Attach, Attached, Control, Decoder, Exit, Frame, Greeting, HeldId, Hello, Launch, Launched,
-    Profile, Resume, Role, Secret, SessionState, Side, Signal, StartFailure, VERSIONS,
+    NOTHING_RUNS, Profile, Resume, Role, Secret, SessionState, Side, Signal, StartFailure,
+    VERSIONS,
 };
 
 #[path = "hold/upgrade.rs"]
@@ -944,18 +945,83 @@ fn a_session_can_be_stopped_without_its_secret() {
     let again = stop(&held.session.to_string());
     assert!(!again.status.success());
     assert!(String::from_utf8_lossy(&again.stderr).contains("hold-failed"));
+    let said = String::from_utf8_lossy(&again.stdout);
+    assert_eq!(said.trim_end(), NOTHING_RUNS);
 }
 
 impl Place {
     fn stop(&self, held: &Held) -> bool {
+        self.stopped(held).0
+    }
+
+    /// Also whether it says that nothing of it runs.
+    fn stopped(&self, held: &Held) -> (bool, bool) {
         let out = Command::new(GUARD)
             .args(["hold-stop", "--folder"])
             .arg(self.folder())
             .arg(held.session.to_string())
             .output()
             .unwrap();
-        out.status.success()
+        let said = String::from_utf8(out.stdout).unwrap();
+        (out.status.success(), said.trim_end() == NOTHING_RUNS)
     }
+}
+
+fn forget(folder: &Path, session: &str) -> bool {
+    let out = Command::new(GUARD)
+        .args(["hold-forget", session, "--folder"])
+        .arg(folder)
+        .output()
+        .unwrap();
+    out.status.success()
+}
+
+/// Ends these where a test fails: they ignore what ends a session politely.
+struct Stubborn(Vec<u32>);
+
+impl Drop for Stubborn {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            for &pid in self.0.iter().filter(|&&pid| alive(pid)) {
+                signal(pid, nix::sys::signal::Signal::SIGKILL);
+            }
+        }
+    }
+}
+
+/// The holder has to be killed. Meanwhile its session is forgotten, as soon as
+/// that goes, or its record gets unreadable.
+#[test]
+fn a_program_that_goes_on_is_never_a_success() {
+    let stubborn = "trap '' HUP TERM; echo up; while :; do sleep 0.2; done 2>/dev/null";
+    let start = |place: &Place| {
+        let held = place.start(&place.sh(stubborn)).unwrap();
+        let (mut client, attached) = held.attach();
+        client.until("up");
+        signal(held.pid, nix::sys::signal::Signal::SIGSTOP);
+        let both = Stubborn(vec![held.pid, attached.pid]);
+        (held, client, both)
+    };
+    let place = Place::new();
+    let (held, _client, both) = start(&place);
+    let (folder, session) = (place.folder(), held.session.to_string());
+    let forgets = std::thread::spawn(move || {
+        eventually("the holder's end", || {
+            forget(&folder, &session).then_some(())
+        });
+    });
+    assert!(place.stop(&held));
+    assert!(!both.0.iter().any(|&pid| alive(pid)));
+    forgets.join().unwrap();
+    assert_eq!(place.state(&held), None);
+    assert_eq!(place.files(), Vec::<String>::new());
+
+    let (held, _client, both) = start(&place);
+    let record = place.folder().join(format!("{}.json", held.session));
+    std::fs::write(record, "{").unwrap();
+    assert!(!place.stop(&held));
+    assert!(!alive(both.0[0]) && alive(both.0[1]));
+    signal(both.0[1], nix::sys::signal::Signal::SIGKILL);
 }
 
 #[test]
@@ -971,6 +1037,24 @@ fn whatever_is_left_of_a_session_can_be_stopped() {
     eventually("both to end", || {
         (!alive(held.pid) && !alive(attached.pid)).then_some(())
     });
+
+    // Someone made the file again, and has the lock no more.
+    for listed in [false, true] {
+        let held = place.start(&place.sh(stubborn)).unwrap();
+        let (mut client, attached) = held.attach();
+        client.until("up");
+        let lock = place.folder().join(format!("{}.lock", held.session));
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::File::create(&lock).unwrap();
+        if listed {
+            assert_eq!(place.state(&held).as_deref(), Some("running"));
+            assert!(!lock.exists());
+        }
+        assert!(place.stop(&held));
+        eventually("both to end", || {
+            (!alive(held.pid) && !alive(attached.pid)).then_some(())
+        });
+    }
 
     // The holder died, and its program does not mind.
     let held = place.start(&place.sh(stubborn)).unwrap();
@@ -1013,13 +1097,13 @@ fn a_process_that_got_the_number_of_a_lost_program_is_left_alone() {
     record["holder"] = other.pid.into();
     std::fs::write(&file, record.to_string()).unwrap();
     assert_eq!(place.state(&held).as_deref(), Some("lost"));
-    assert!(!place.stop(&held));
+    assert_eq!(place.stopped(&held), (false, true));
     assert!(alive(other.pid));
     // Not even when someone else has the lock.
     let lock = place.folder().join(format!("{}.lock", held.session));
     let lock = std::fs::File::create(lock).unwrap();
     lock.lock().unwrap();
-    assert!(!place.stop(&held));
+    assert_eq!(place.stopped(&held), (false, false));
     assert!(alive(other.pid));
 }
 
@@ -1164,12 +1248,7 @@ fn a_session_starts_once() {
     let runs = std::fs::read_to_string(place.root.join("runs")).unwrap();
     assert_eq!(runs, "run\n");
     // The app takes note, and the name is free.
-    let forget = Command::new(GUARD)
-        .args(["hold-forget", &held.session.to_string(), "--folder"])
-        .arg(place.folder())
-        .status()
-        .unwrap();
-    assert!(forget.success());
+    assert!(forget(&place.folder(), &held.session.to_string()));
     assert_eq!(place.files(), Vec::<String>::new());
 }
 
@@ -1592,6 +1671,18 @@ fn a_holder_nobody_uses_ends_without_running_anything() {
     let start = Instant::now();
     clean(&place, &held);
     assert!(start.elapsed() > Duration::from_secs(5));
+    assert!(!place.root.join("ran").exists());
+}
+
+/// It never ran anything, so nobody has to wonder whether that goes on.
+#[test]
+fn a_holder_that_nobody_used_can_be_stopped() {
+    let place = Place::new();
+    for n in 0..20 {
+        let held = place.start(&place.sh("touch ran")).unwrap();
+        assert_eq!(place.stopped(&held), (true, false), "{n}");
+        clean(&place, &held);
+    }
     assert!(!place.root.join("ran").exists());
 }
 

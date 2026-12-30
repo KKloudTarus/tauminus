@@ -478,6 +478,7 @@ mod tests {
                 SessionMeta::local(),
                 "foreground",
                 SessionEnd::default(),
+                None,
             );
             app.sessions
                 .attach_view(foreground_id, ForegroundView)

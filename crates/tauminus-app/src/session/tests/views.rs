@@ -298,6 +298,7 @@ async fn ended_sessions_that_were_seen_are_kept_to_a_limit() {
             code: Some(0),
             ..SessionEnd::default()
         },
+        None,
     );
     let mut all = Vec::new();
     for _ in 0..66 {
@@ -554,6 +555,113 @@ async fn the_streams_end_reaches_its_follower_whoever_watches() {
         settle().await;
         assert_eq!(*lock(&ends.0), [lost]);
     }
+}
+
+/// What tells of a lost session stays until its tab is closed. A view in a tab
+/// that nobody looks at is given it too.
+#[tokio::test(start_paused = true)]
+async fn a_loss_is_told_once_its_tab_is_closed() {
+    struct Hears {
+        told: Arc<AtomicUsize>,
+        outlives: bool,
+    }
+    impl Terminator for Hears {
+        fn terminate(&self) {}
+        fn outlives(&self) -> bool {
+            self.outlives
+        }
+        fn told(&self) {
+            self.told.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let h = Harness::new(config());
+    let open = |outlives| {
+        let (events, received) = mpsc::channel(8);
+        let told = Arc::new(AtomicUsize::new(0));
+        let hears = Hears {
+            told: Arc::clone(&told),
+            outlives,
+        };
+        let stream = TerminalStream {
+            input: mpsc::channel(8).0,
+            events: received,
+            terminator: Box::new(hears),
+        };
+        let slot = h.sessions.reserve().unwrap();
+        let meta = SessionMeta::local();
+        let id = h.sessions.attach_kept(slot, stream, meta, None);
+        (id, events, move || told.load(Ordering::Relaxed))
+    };
+    let show = async |id| {
+        let view = RecordingSink::default();
+        h.sessions.attach_view(id, view).await.unwrap();
+    };
+
+    for (before, after) in [(false, false), (true, false), (false, true), (true, true)] {
+        let what = format!("shown before {before}, after {after}");
+        let (id, events, told) = open(true);
+        if before {
+            show(id).await;
+        }
+        events.send(TerminalEvent::Lost).await.unwrap();
+        flushed().await;
+        if after {
+            show(id).await;
+        }
+        assert_eq!(told(), 0, "{what}");
+        // A page that loads again would close one that was seen.
+        let listed = h.sessions.list().into_iter().find(|one| one.id == id);
+        assert!(!listed.unwrap().seen, "{what}");
+        h.sessions.close(id).unwrap();
+        assert_eq!(told(), 1, "{what}, closed");
+        h.sessions.close(id).unwrap_err();
+        assert_eq!(told(), 1, "{what}, once");
+    }
+
+    // Others that are over make no room of one that was not closed.
+    let (id, events, told) = open(true);
+    events.send(TerminalEvent::Lost).await.unwrap();
+    flushed().await;
+    show(id).await;
+    for _ in 0..70 {
+        let (other, events, _) = open(true);
+        events
+            .send(TerminalEvent::Exited {
+                code: Some(0),
+                signal: None,
+            })
+            .await
+            .unwrap();
+        flushed().await;
+        show(other).await;
+    }
+    h.sessions.close(id).unwrap();
+    assert_eq!(told(), 1, "after many others");
+
+    // Nothing waits for these.
+    for (end, outlives) in [
+        (
+            TerminalEvent::Exited {
+                code: Some(0),
+                signal: None,
+            },
+            true,
+        ),
+        (TerminalEvent::Closed, true),
+        (TerminalEvent::Lost, false),
+    ] {
+        let what = format!("{end:?}");
+        let (_, events, told) = open(outlives);
+        events.send(end).await.unwrap();
+        flushed().await;
+        assert_eq!(told(), 1, "{what}");
+    }
+
+    let (id, events, told) = open(true);
+    h.sessions.close(id).unwrap();
+    events.send(TerminalEvent::Lost).await.unwrap();
+    flushed().await;
+    assert_eq!(told(), 1, "it was closed before");
 }
 
 /// Only an end nobody asked for tells the follower of a failure: a status

@@ -18,7 +18,7 @@ use tracing::debug;
 
 use super::screen::ScreenHistory;
 use super::{Pump, SessionError, SessionManager, ShellState, lock};
-use crate::ports::{KeptShells, OutputSink, SessionRecovery};
+use crate::ports::{KeptShells, OutputSink, SessionRecovery, Told};
 
 /// The number of the view a session starts with. Later ones count up.
 pub const FIRST_VIEW: u32 = 1;
@@ -140,12 +140,16 @@ struct Ended {
     meta: SessionMeta,
     end: SessionEnd,
     seen: bool,
+    /// Runs once the user closed it.
+    untold: Option<Told>,
     /// Closed in this app run; its durable warning is restored on the next start.
     closed: bool,
     /// Orders the sessions by when they ended.
     order: u64,
 }
 
+/// Keeps all unseen exits, those that something waits to be closed for, and
+/// the latest others until closed.
 #[derive(Clone)]
 struct RecoveryRecord {
     cleanup: Arc<dyn SessionRecovery>,
@@ -222,6 +226,7 @@ impl EndedSessions {
                 meta,
                 end,
                 seen,
+                untold: None,
                 closed: false,
                 order: self.order,
             },
@@ -232,7 +237,8 @@ impl EndedSessions {
     /// Forgets the oldest sessions seen past the limit. O(kept).
     fn trim(&mut self) {
         loop {
-            let seen = self.kept.iter().filter(|(_, e)| e.seen);
+            let seen = self.kept.iter();
+            let seen = seen.filter(|(_, e)| e.seen && e.untold.is_none());
             if seen.clone().count() <= self.max_seen {
                 return;
             }
@@ -240,6 +246,14 @@ impl EndedSessions {
                 return;
             };
             self.kept.remove(&oldest);
+        }
+    }
+
+    /// `untold` runs once session `id` is closed. Not once a view was given
+    /// how it ended: its tab may never have been looked at.
+    pub(super) fn tell_once_closed(&mut self, id: SessionId, untold: Told) {
+        if let Some(ended) = self.kept.get_mut(&id) {
+            ended.untold = Some(untold);
         }
     }
 
@@ -265,7 +279,13 @@ impl EndedSessions {
         if self.has_recovery(id) {
             return false;
         }
-        self.kept.remove(&id).is_some()
+        let Some(ended) = self.kept.remove(&id) else {
+            return false;
+        };
+        if let Some(untold) = ended.untold {
+            untold();
+        }
+        true
     }
 
     /// An automatic close found this session, but cannot dismiss its warning.
@@ -579,7 +599,8 @@ impl SessionManager {
                     outlives: false,
                     keeper: None,
                     end: Some(session.end),
-                    seen: session.seen,
+                    // The page closes one that was seen when it loads again.
+                    seen: session.seen && session.untold.is_none(),
                 });
             }
         }

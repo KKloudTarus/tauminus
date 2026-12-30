@@ -23,7 +23,7 @@ use tracing::{debug, warn};
 use crate::pane_status::PaneStatus;
 use crate::ports::{
     Foreground, InputDelivery, LaunchError, OutputSink, OutputTap, ReaderHold, Repaint, Secret,
-    TerminalEvent, TerminalInput, TerminalStream, Terminator, TransferAnswer, TransferHost,
+    TerminalEvent, TerminalInput, TerminalStream, Terminator, Told, TransferAnswer, TransferHost,
 };
 
 /// Limits and timings for terminal sessions.
@@ -947,12 +947,23 @@ impl SessionManager {
     }
 
     /// Lists a session from before this run that is over, with `words` in
-    /// place of the last screen nobody has.
-    pub fn keep_ended(&self, slot: SessionSlot, meta: SessionMeta, words: &str, end: SessionEnd) {
+    /// place of the last screen nobody has. `told` runs once it is closed.
+    pub fn keep_ended(
+        &self,
+        slot: SessionSlot,
+        meta: SessionMeta,
+        words: &str,
+        end: SessionEnd,
+        told: Option<Told>,
+    ) {
         let (id, size) = slot.into_parts();
         let mut screen = screen::ScreenHistory::new(size);
         screen.output(words.as_bytes());
-        lock(&self.ended).keep(id, screen, 0, meta, end, false);
+        let mut ended = lock(&self.ended);
+        ended.keep(id, screen, 0, meta, end, false);
+        if let Some(told) = told {
+            ended.tell_once_closed(id, told);
+        }
     }
 
     #[expect(
@@ -2149,6 +2160,14 @@ impl Close {
                         ended.close_recovery(id);
                     }
                 }
+                if end.lost && pump.terminator.outlives() {
+                    let terminator = Arc::clone(&pump.terminator);
+                    ended.tell_once_closed(id, Box::new(move || terminator.told()));
+                } else {
+                    pump.terminator.told();
+                }
+            } else {
+                pump.terminator.told();
             }
         }
         if let Some(warning) = recovery.as_ref().and_then(|cleanup| cleanup.warning())

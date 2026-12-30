@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 use tauminus_domain::TerminalSize;
 use tauminus_domain::hold::{
     Attach, Attached, Control, Decoder, Exit, Frame, Greeting, HeldId, Hello, Launch, Launched,
-    Profile, Resume, Role, Secret, SessionState, Side, Signal, StartFailure, VERSIONS,
+    NOTHING_RUNS, Profile, Resume, Role, Secret, SessionState, Side, Signal, StartFailure,
+    VERSIONS,
 };
 use uds_windows::UnixStream;
 
@@ -584,6 +585,11 @@ fn a_session_can_be_stopped_without_its_secret() {
     let again = place.stop(&held);
     assert!(!again.status.success());
     assert!(String::from_utf8_lossy(&again.stderr).contains("hold-failed"));
+    // The app forgets a session only after a stop that worked, or that says so.
+    assert_eq!(
+        String::from_utf8_lossy(&again.stdout).trim_end(),
+        NOTHING_RUNS
+    );
 }
 
 #[test]

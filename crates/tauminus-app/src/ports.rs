@@ -806,6 +806,11 @@ pub trait Terminator: Send + Sync + 'static {
     /// included, for a view that has none of it.
     fn replay(&self) {}
 
+    /// The tab of a session that was lost is closed, or it ended otherwise.
+    /// Until then what tells of the loss stays for the next start of the app: a
+    /// view that was given it may be in a tab that nobody looks at.
+    fn told(&self) {}
+
     /// Whether the stream gave the session a picture, or what a new link
     /// brought first, that the session has not taken yet.
     fn unpainted(&self) -> bool {
@@ -1272,11 +1277,15 @@ pub enum KeptState {
     Lost { restarted: bool },
     /// Its record could not be read, so its program may still run.
     Unreadable,
-    /// What held it is gone, and its program goes on without a terminal.
+    /// What held it is gone, and its program goes on without a terminal. It may
+    /// have ended when no process is named.
     Orphaned { pid: Option<u32> },
     /// Something holds it and does not answer. It may still run.
     Unreachable,
 }
+
+/// Runs once the user knows how a session ended.
+pub type Told = Box<dyn FnOnce() + Send>;
 
 /// Finds the shells [`PtyLauncher::launch_kept`] started. Every call blocks.
 pub trait KeptShells: Send + Sync + 'static {

@@ -293,7 +293,7 @@ export class SavedWorkspaces {
         );
         launched = this.#app.workspace.getSnapshot().activeTabId;
       }
-      const count = waiting.length;
+      const count = waiting.filter((one) => one.end === null).length;
       this.#heldWorkspace = { client, launched, ...(live.unknown ? {} : { sessions: waiting }) };
       if (count > 0)
         this.#app.hosts.notify(

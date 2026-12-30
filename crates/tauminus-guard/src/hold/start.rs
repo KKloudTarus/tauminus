@@ -32,6 +32,7 @@ use nix::sys::signal::{SigSet, Signal};
 use nix::unistd::Pid;
 use tauminus_domain::hold::{Launch, Launched};
 
+use super::list::note_fault;
 use super::place::{self, Files, Record};
 #[cfg(unix)]
 use super::pty::own_program;
@@ -260,10 +261,7 @@ fn hold(files: &Files, held: impl FnOnce()) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     // The program ended with its terminal. Say where this failed.
-    if let Some(mut record) = files.known().record() {
-        record.fault = last_fault();
-        let _ = files.write_record(&record);
-    }
+    note_fault(files, last_fault());
     ExitCode::FAILURE
 }
 
@@ -293,10 +291,7 @@ pub(crate) fn resume() -> ExitCode {
         let parts = hands.parts();
         if let Err(error) = server::go_on(hands, session, files.clone(), parts) {
             // Its text names no secret and nothing the terminal showed.
-            if let Some(mut record) = files.known().record() {
-                record.fault = Some(format!("after an update: {error}"));
-                let _ = files.write_record(&record);
-            }
+            note_fault(&files, Some(format!("after an update: {error}")));
         }
     })
 }
@@ -357,6 +352,7 @@ fn prepare() -> Result<Prepared, String> {
         pid: None,
         holder_start: sys::noted_start(std::process::id()),
         pid_start: None,
+        exact_starts: true,
         started: place::now_ms(),
         boot: place::boot(),
         version: env!("CARGO_PKG_VERSION").into(),
@@ -552,6 +548,25 @@ mod tests {
     use std::process::{Command, Stdio};
 
     use super::*;
+    use crate::testdir::TestDir;
+
+    /// The holder has its lock until the panic, and needs it for the record.
+    #[test]
+    fn a_holder_that_panics_says_where_in_its_record() {
+        let dir = TestDir::new();
+        let id = tauminus_domain::hold::HeldId::from_bytes([1; 16]);
+        let place = place::claim(&dir.path().join("hold"), id).unwrap();
+        let files = place.files.clone();
+        files.note_record(&Record::of_this_process()).unwrap();
+        let hook = std::panic::take_hook();
+        hold(&files, move || {
+            let _place = place;
+            panic!("what the terminal shows");
+        });
+        std::panic::set_hook(hook);
+        let fault = files.known().record().unwrap().fault.unwrap();
+        assert!(fault.contains("start.rs:"), "{fault}");
+    }
 
     fn heard(script: &str, patience: u16) -> io::Result<Vec<u8>> {
         let mut child = Command::new("sh")
