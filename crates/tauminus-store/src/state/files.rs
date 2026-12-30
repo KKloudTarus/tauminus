@@ -434,7 +434,8 @@ fn no_writer(path: &Path) -> bool {
         .is_ok()
 }
 
-/// Elsewhere a write sets the file's times at once.
+/// Elsewhere a write call sets the file's times at once. A write through a
+/// shared mapping of another program may not, and is not noticed here.
 #[cfg(not(windows))]
 fn no_writer(_path: &Path) -> bool {
     true
