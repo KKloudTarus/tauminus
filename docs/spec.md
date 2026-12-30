@@ -1028,11 +1028,14 @@ What a session survives (the expected defaults):
   on a file row keeps its tab. Editing or saving the file, or double-clicking
   its tab, also keeps it. Picking a terminal tab sends the file behind it, and
   picking a file tab brings that file back; each project keeps which of them
-  was in front. Selecting the project shows that one again, and for a file the
-  keyboard stays in the host tree, so the next key does not edit it. One file is open in the editor at a time: picking another
-  file tab opens that file, asking first when the open one has unsaved
-  content. Closing a file tab, or the editor, returns to the session the user
-  was in. Unsaved content asks first. Changing view never loses edits.
+  was in front. Selecting the project shows that one again. For a file the
+  keyboard stays in the host tree, or goes to the file's tab when the tree
+  closes or the project was chosen on Start or in the palette, so the next
+  key does not edit it. One file is open in the editor at a time: picking
+  another file tab opens that file, asking first when the open one has
+  unsaved content. Closing a file tab, or the editor, returns to the session
+  the user was in. Unsaved content asks first. Changing view never loses
+  edits.
 
 ### 11.1 Markdown view and wrapping
 

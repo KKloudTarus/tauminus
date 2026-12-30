@@ -3348,6 +3348,34 @@ describe("the Home project row in Hosts brings back what Home had in front", () 
   );
 
   it.each(["click", "Enter"] as const)(
+    "chosen by %s after tabless shop ended a waiting open, does not focus the text",
+    async (activation) => {
+      expect.hasAssertions();
+      const made = await releaseReviewQueuedSave();
+      await page.getByRole("treeitem", { name: /^shop/u }).click();
+      await expect.element(notesText()).not.toBeInTheDocument();
+      const row = await chooseHostsRow("project", activation);
+      await expect.element(notesText()).toBeVisible();
+      await settle();
+      await settle();
+      window.tauminusSentToHost = [];
+      await userEvent.keyboard("j");
+      await settle();
+      expect(sentToTerminals(made.backend)).toEqual([]);
+      await expect.element(row).toHaveFocus();
+      expect(made.editor!.getSnapshot().asking).toBeUndefined();
+      made.saving.release();
+      await expectSaveSettled(made);
+      made.timers.run();
+      await expect.poll(() => made.saving.save.mock.calls.length, { timeout: 3000 }).toBe(2);
+      await waitFor(() => expect(made.editor!.getSnapshot().docs.get("home")?.dirty).toBe(false));
+      expect(made.editor!.getSnapshot().docs.get("home")?.path).toBe("notes.txt");
+      const saved = await openedText(made.files!, "notes.txt");
+      expect(new TextDecoder().decode(saved.bytes)).toBe(`${made.base}uv`);
+    },
+  );
+
+  it.each(["click", "Enter"] as const)(
     "chosen by %s, a terminal in front stays there and takes the keyboard",
     async (activation) => {
       expect.hasAssertions();
@@ -3382,23 +3410,117 @@ describe("the Home project outside the docked Hosts tree with clean notes.txt in
     expect(made.view.state.doc.toString()).toBe(made.text);
   });
 
-  it("chosen in the sheet of a narrow window, closes it and edits nothing", async () => {
-    expect.hasAssertions();
-    const made = await notesOverReleaseReview(true, false, false, NARROW_WIDTH);
-    await page.getByRole("button", { name: "Show hosts" }).click();
-    await waitFor(() => expect(made.app.getState().navSheet).toBe(true));
-    await page.getByRole("treeitem", { name: "Home", exact: true }).click();
-    await waitFor(() => expect(made.app.getState().navSheet).toBe(false));
-    await settle();
-    await settle();
-    await expect.element(notesText()).toBeVisible();
-    window.tauminusSentToHost = [];
-    await userEvent.keyboard("j");
-    await settle();
-    expect(sentToTerminals(made.backend)).toEqual([]);
-    expect(made.view.state.doc.toString()).toBe(made.text);
-    expect(document.activeElement).not.toBe(document.body);
+  it.each([
+    ["its button", "click"],
+    ["its button", "Enter"],
+    ["the shortcut in the text", "click"],
+    ["the shortcut in the text", "Enter"],
+  ] as const)(
+    "chosen in a narrow window's sheet, opened with %s, by %s, focuses the file's tab",
+    async (opener, activation) => {
+      expect.hasAssertions();
+      const made = await notesOverReleaseReview(true, false, false, NARROW_WIDTH);
+      if (opener === "its button") await page.getByRole("button", { name: "Show hosts" }).click();
+      else {
+        made.view.focus();
+        await userEvent.keyboard("{Control>}{Shift>}h{/Shift}{/Control}");
+      }
+      await waitFor(() => expect(made.app.getState().navSheet).toBe(true));
+      await chooseHostsRow("project", activation);
+      await waitFor(() => expect(made.app.getState().navSheet).toBe(false));
+      await settle();
+      await settle();
+      await expect.element(notesText()).toBeVisible();
+      window.tauminusSentToHost = [];
+      await userEvent.keyboard("j");
+      await settle();
+      expect(sentToTerminals(made.backend)).toEqual([]);
+      expect(made.view.state.doc.toString()).toBe(made.text);
+      await expect.element(page.getByRole("tab", { name: /^notes\.txt, file/u })).toHaveFocus();
+    },
+  );
+});
+
+/** A shop terminal with shop's notes.txt in front of it; `away` then shows a Home terminal. */
+async function shopNotesInFront(away: boolean) {
+  const made = await notesOverReleaseReview(true);
+  const shop = made.app.projects.getSnapshot().projects.find((p) => p.name === "shop")!;
+  await made.files!.write(shop.id, "notes.txt", "shop list\n");
+  expect(made.app.tabs.newTerminalIn(shop).ok).toBe(true);
+  const files = made.files!;
+  made.editor!.open({
+    projectId: shop.id,
+    projectName: "shop",
+    host: "This computer",
+    hostId: null,
+    scope: { host: null, root: "/home/me/shop", context: "test" },
+    files: {
+      read: (project, path) => files.read(project, path),
+      readRange: (project, path, offset, length) => files.readRange(project, path, offset, length),
+      write: (project, _scope, path, text, options) =>
+        files.save(project, path, text, options.expected),
+    },
+    path: "notes.txt",
   });
+  made.app.tabs.setFileBehind(shop.id, false);
+  await expect.element(notesText()).toHaveTextContent("shop list");
+  await settle();
+  if (away) made.app.tabs.showTab(made.work.tabId);
+  await settle();
+  return { ...made, shop };
+}
+
+/** shop's notes.txt is in front, its tab has the keyboard, and j changes nothing. */
+async function expectShopNotesTabKeepsKeyboard(made: Awaited<ReturnType<typeof shopNotesInFront>>) {
+  await expect.element(notesText()).toHaveTextContent("shop list");
+  await settle();
+  await settle();
+  window.tauminusSentToHost = [];
+  await userEvent.keyboard("j");
+  await settle();
+  expect(sentToTerminals(made.backend)).toEqual([]);
+  expect(made.editor!.getSnapshot().docs.get(made.shop.id)?.dirty).toBe(false);
+  await expect.element(page.getByRole("tab", { name: /^notes\.txt, file/u })).toHaveFocus();
+}
+
+describe("a project with a file in front, chosen where no Hosts row keeps the keyboard", () => {
+  it.each([
+    ["click", true],
+    ["click", false],
+    ["Enter", true],
+    ["Enter", false],
+  ] as const)(
+    "on Start by %s, with another project shown before: %s, focuses the file's tab",
+    async (activation, away) => {
+      expect.hasAssertions();
+      const made = await shopNotesInFront(away);
+      made.app.savedWorkspaces.openStart();
+      await settle();
+      made.app.start.setRecents({ kind: "ready", ids: [made.shop.id] });
+      const recent = page
+        .getByRole("list", { name: "Recent projects" })
+        .getByRole("button", { name: /^shop/u });
+      await expect.element(recent).toBeVisible();
+      recent.element().focus();
+      if (activation === "click") await recent.click();
+      else await userEvent.keyboard("{Enter}");
+      await expectShopNotesTabKeepsKeyboard(made);
+    },
+  );
+
+  it.each([true, false])(
+    "in the palette, with another project shown before: %s, focuses the file's tab",
+    async (away) => {
+      expect.hasAssertions();
+      const made = await shopNotesInFront(away);
+      made.app.setPaletteOpen(true);
+      await page.getByRole("combobox").fill("shop");
+      await page
+        .getByRole("option", { name: /^shop\s*\/home\/me\/shop on This computer/u })
+        .click();
+      await expectShopNotesTabKeepsKeyboard(made);
+    },
+  );
 });
 
 describe("a new local terminal from This computer after picking remote shop", () => {

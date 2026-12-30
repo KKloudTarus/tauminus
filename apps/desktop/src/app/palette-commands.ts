@@ -14,6 +14,7 @@ import type { Command } from "./commands.ts";
 import { type Workbench } from "@/app/workbench.ts";
 import { type PaletteScope } from "@/app/window-state.ts";
 import { specFor } from "@/features/workspace/session-place.ts";
+import { focusShownTab } from "@/features/workspace/focus-shown-tab.ts";
 
 export function paletteCommands(
   shell: Workbench,
@@ -60,7 +61,9 @@ export function paletteCommands(
       target: project.path ? `${project.path} on ${host}` : host,
       keywords: ["project", "folder"],
       available: () => (project.hostKnown ? undefined : "This project's saved host was removed"),
-      run: () => void shell.tabs.selectProject(project),
+      run: () => {
+        if (!shell.tabs.selectProject(project)) focusShownTab();
+      },
     };
   });
   if (scope === "projects") return [...openTabs, ...savedProjects];

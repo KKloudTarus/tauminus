@@ -153,8 +153,11 @@ export interface FrameProps {
   /** The app menu's entries. An entry with no `run` is unavailable and shows its reason. */
   menu: readonly MenuEntry[];
   onSearch: () => void;
-  /** The sidebar was dismissed. Return keyboard focus to the work area. */
-  onDismiss?: () => void;
+  /**
+   * The sidebar was dismissed. The work area takes the keyboard, unless `keyboard` is false: then
+   * its text must not.
+   */
+  onDismiss?: (keyboard: boolean) => void;
   /** Whether the narrow window's sidebar sheet is open. Held by the caller so a command can open it. */
   navSheet: boolean;
   onNavSheetChange: (open: boolean) => void;
@@ -309,7 +312,7 @@ export function Frame({
   const dismiss = useCallback(
     (keyboard = true) => {
       onNavSheetChange(false);
-      if (keyboard) onDismiss?.();
+      onDismiss?.(keyboard);
     },
     [onDismiss, onNavSheetChange],
   );

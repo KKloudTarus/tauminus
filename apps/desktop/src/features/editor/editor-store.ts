@@ -680,9 +680,11 @@ export class EditorStore {
   /**
    * Leaving the tab's work area drops a file open that waits for its
    * connection lookup or for a write; closing a file's tab, given as `path`,
-   * drops only that file's. A close waiting for the write stays.
+   * drops only that file's. A close waiting for the write stays. Text left
+   * this way does not take the keyboard when it shows again.
    */
   cancelTabOpen(projectId: string, path?: string): void {
+    if (path === undefined) this.#focus.delete(projectId);
     const intent = this.#waiting.get(projectId);
     if (intent?.opens !== undefined && (path === undefined || intent.opens === path)) {
       this.#waiting.delete(projectId);
@@ -710,14 +712,15 @@ export class EditorStore {
    */
   open(request: OpenRequest): void {
     const current = this.#snapshot.docs.get(request.projectId);
-    this.#focus.add(request.projectId);
     if (current?.path === request.path) {
       // A newer choice of the current file supersedes obsolete navigation.
       this.cancelTabOpen(request.projectId);
+      this.#focus.add(request.projectId);
       if (request.keepTab && !current.keepTab) this.#doc(request.projectId, { keepTab: true });
       this.#views.get(request.projectId)?.focus();
       return;
     }
+    this.#focus.add(request.projectId);
     this.#waiting.delete(request.projectId);
     // The write in flight may land text the user has undone since: the ask
     // waits for it, then the unsaved question applies to what the host holds.

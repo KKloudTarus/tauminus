@@ -54,7 +54,7 @@ export function ResponsiveFrame({
   );
   const dismissHosts = (keyboard = true) => {
     desktop.onNavSheetChange(false);
-    if (keyboard) desktop.onDismiss?.();
+    desktop.onDismiss?.(keyboard);
   };
   return (
     <>
