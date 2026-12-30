@@ -1406,28 +1406,61 @@ fn a_program_that_outlives_its_holder_is_told_with_its_process() {
     nix::sys::signal::kill(program, nix::sys::signal::Signal::SIGKILL).unwrap();
 }
 
+struct SurvivingProgram(nix::unistd::Pid, Option<String>);
+fn program_birth(pid: nix::unistd::Pid) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()?
+        .rsplit_once(") ")?
+        .1
+        .split_whitespace()
+        .nth(19)
+        .map(str::to_owned)
+}
+impl Drop for SurvivingProgram {
+    fn drop(&mut self) {
+        if !cfg!(target_os = "linux") || self.1.is_some() && program_birth(self.0) == self.1 {
+            let _ = nix::sys::signal::kill(self.0, nix::sys::signal::Signal::SIGKILL);
+        }
+    }
+}
+
+fn restart_after_unread_close(
+    home: &Home,
+    app: App,
+    id: SessionId,
+    record: &Path,
+    pid: nix::unistd::Pid,
+) -> App {
+    let refused = app
+        .runtime
+        .block_on(app.sessions.close_and_wait(id))
+        .unwrap_err();
+    assert!(refused.to_string().contains("warning is kept"));
+    assert!(record.exists());
+    assert!(
+        nix::sys::signal::kill(pid, None).is_ok(),
+        "an unread close cannot stop the survivor"
+    );
+    assert!(app.sessions.list().iter().all(|one| one.id != id));
+    drop(app);
+    let restarted = App::start(home);
+    restarted.restore();
+    let summary = restarted
+        .sessions
+        .list()
+        .into_iter()
+        .find(|one| one.id == id)
+        .unwrap();
+    assert!(summary.end.unwrap().lost);
+    assert!(!summary.seen);
+    assert!(record.exists());
+    restarted
+}
+
 #[test]
 fn a_connected_holder_lost_behind_restore_keeps_the_exact_pid_across_unopened_restarts() {
     use nix::sys::signal::{Signal::SIGKILL, kill};
     use nix::unistd::Pid;
-
-    struct Survivor(Pid, Option<String>);
-    fn birth(pid: Pid) -> Option<String> {
-        std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .ok()?
-            .rsplit_once(") ")?
-            .1
-            .split_whitespace()
-            .nth(19)
-            .map(str::to_owned)
-    }
-    impl Drop for Survivor {
-        fn drop(&mut self) {
-            if !cfg!(target_os = "linux") || self.1.is_some() && birth(self.0) == self.1 {
-                let _ = kill(self.0, SIGKILL);
-            }
-        }
-    }
 
     for close in [false, true] {
         let home = Home::new();
@@ -1444,7 +1477,7 @@ fn a_connected_holder_lost_behind_restore_keeps_the_exact_pid_across_unopened_re
                 .ok()
         });
         let pid = Pid::from_raw(pid);
-        let _survivor = Survivor(pid, birth(pid));
+        let _survivor = SurvivingProgram(pid, program_birth(pid));
         drop((first, view));
 
         // Startup connects the saved session but its tab waits behind Restore.
@@ -1497,17 +1530,21 @@ fn a_connected_holder_lost_behind_restore_keeps_the_exact_pid_across_unopened_re
 
         let last = App::start(&home);
         last.restore();
+        let last = if close {
+            restart_after_unread_close(&home, last, id, &record, pid)
+        } else {
+            last
+        };
+        let warning = last.show(id);
+        warning.wait(&format!("still runs (process {pid})"));
+        eventually("confirmed warning dismissal", || {
+            (!record.exists()).then_some(())
+        });
         if close {
             last.runtime
                 .block_on(last.sessions.close_and_wait(id))
                 .unwrap();
-        } else {
-            let warning = last.show(id);
-            warning.wait(&format!("still runs (process {pid})"));
         }
-        eventually("confirmed warning dismissal", || {
-            (!record.exists()).then_some(())
-        });
         assert!(
             kill(pid, None).is_ok(),
             "dismissal does not stop the surviving program"

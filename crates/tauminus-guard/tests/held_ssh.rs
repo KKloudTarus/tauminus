@@ -1480,7 +1480,8 @@ async fn all_lost(run: &Run, count: usize) -> SessionManager {
 }
 
 /// A tab in the background gets its view before anybody looks at it. Only a
-/// page that says the words were on screen, or a closed tab, ends the warning.
+/// page that confirms the words were on screen ends the warning. Closing it
+/// before display keeps the warning for the next app start.
 #[test]
 fn a_warning_of_a_host_nobody_saw_is_there_at_each_start() {
     let Some(host) = Host::start(&[]) else { return };
@@ -1524,10 +1525,36 @@ fn a_warning_of_a_host_nobody_saw_is_there_at_each_start() {
             run.files.load().unwrap().len() == 1
         })
         .await;
+        let refused = sessions.close_and_wait(closed).await.unwrap_err();
+        assert!(refused.to_string().contains("warning is kept"));
+        assert_eq!(run.files.load().unwrap().len(), 1);
+        assert!(sessions.list().iter().all(|one| one.id != closed));
+        nix::sys::signal::kill(programs[1].0, None).unwrap();
+        drop((sessions, run));
+
+        let run = host.run();
+        let sessions = all_lost(&run, 1).await;
+        let page = Page::default();
+        let attached = sessions.attach_view(closed, page.clone()).await.unwrap();
+        assert!(attached.recovery);
+        assert!(
+            page.0
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .contents
+                .contains(&programs[1].0.to_string())
+        );
+        sessions
+            .confirm_display(closed, attached.view)
+            .await
+            .unwrap();
         sessions.close_and_wait(closed).await.unwrap();
-        eventually("the end of the warning that was closed", || {
-            run.files.load().unwrap().is_empty() && host.sessions().is_empty()
-        })
+        eventually(
+            "the end of the warning that was read before closing",
+            || run.files.load().unwrap().is_empty() && host.sessions().is_empty(),
+        )
         .await;
         for program in &programs {
             nix::sys::signal::kill(program.0, None).unwrap();

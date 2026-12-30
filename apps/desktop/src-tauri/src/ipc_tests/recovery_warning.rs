@@ -97,11 +97,11 @@ fn native_display_and_close_report_cleanup_failure_and_allow_retry() {
     let refused =
         super::call(&app, "session_close", serde_json::json!({"id": id.hex()})).unwrap_err();
     assert_eq!(refused["code"], "unavailable");
-    assert_eq!(sessions.list().len(), 1);
+    assert_eq!(sessions.list().len(), 0);
     assert!(record.present.load(Ordering::SeqCst));
     super::call(&app, "session_acknowledge", confirm).unwrap();
     assert!(!record.present.load(Ordering::SeqCst));
-    assert!(sessions.list()[0].seen);
+    assert_eq!(sessions.list().len(), 0);
     super::call(&app, "session_close", serde_json::json!({"id": id.hex()})).unwrap();
     assert_eq!(sessions.list().len(), 0);
 }
@@ -128,7 +128,28 @@ fn automatic_close_keeps_an_unread_warning_until_explicit_dismissal() {
     assert!(record.present.load(Ordering::SeqCst));
     assert_eq!(sessions.list().len(), 1);
     assert!(!sessions.list()[0].seen);
-    super::call(&app, "session_close", serde_json::json!({"id": id.hex()})).unwrap();
+    let refused =
+        super::call(&app, "session_close", serde_json::json!({"id": id.hex()})).unwrap_err();
+    assert_eq!(refused["code"], "unavailable");
+    assert!(record.present.load(Ordering::SeqCst));
+    assert_eq!(sessions.list().len(), 0);
+    let attached = super::call(
+        &app,
+        "session_attach",
+        serde_json::json!({
+            "id": id.hex(), "kind": "local", "onOutput": "__CHANNEL__:54", "onExit": "__CHANNEL__:55"
+        }),
+    )
+    .unwrap();
+    assert_eq!(attached["recovery"], true);
+    assert!(record.present.load(Ordering::SeqCst));
+    super::call(
+        &app,
+        "session_acknowledge",
+        serde_json::json!({"id": id.hex(), "view": attached["view"], "bytes": 0}),
+    )
+    .unwrap();
     assert!(!record.present.load(Ordering::SeqCst));
+    super::call(&app, "session_close", serde_json::json!({"id": id.hex()})).unwrap();
     assert_eq!(sessions.list().len(), 0);
 }
