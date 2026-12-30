@@ -24,6 +24,8 @@ export interface LifecycleClient {
   requestQuit(): Promise<void>;
   /** Ends the sessions `end` too, which would go on without the app. */
   confirmQuit(end?: readonly string[]): Promise<void>;
+  /** This page is done with a clicked agent notification: no later page gets it again. */
+  agentNoticeDone(click: number): Promise<void>;
 }
 
 async function unwrap<T>(
@@ -68,5 +70,8 @@ export const tauriLifecycle: LifecycleClient = {
   },
   async confirmQuit(end = []) {
     await commands.appQuitConfirm([...end]);
+  },
+  async agentNoticeDone(click) {
+    await commands.appAgentNoticeDone(click);
   },
 };

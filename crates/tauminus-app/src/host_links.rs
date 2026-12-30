@@ -214,12 +214,19 @@ struct Control {
     handled: oneshot::Sender<()>,
 }
 
+/// Called with each status of a link as it is published, one at a time. It
+/// must not call back into the links.
+pub type StatusObserver = Box<dyn Fn(&LinkStatus) + Send + Sync>;
+
+type ObserverSlot = Arc<Mutex<Option<StatusObserver>>>;
+
 struct Link {
     // Only this entry owns the sender. Removing it retires outstanding launches
     // synchronously, even while the old status worker is being cancelled.
     lifetime: watch::Sender<()>,
     status: watch::Sender<LinkStatus>,
     fresh: Arc<Mutex<Fresh>>,
+    observer: ObserverSlot,
     runner: Option<Runner>,
     /// Which entry this is: numbers are taken from one counter of the
     /// [`HostLinks`], rise with each entry made and are never reused, so of two
@@ -233,6 +240,7 @@ impl Link {
             status: watch::Sender::new(LinkStatus::Idle),
             lifetime: watch::Sender::new(()),
             fresh: Arc::default(),
+            observer: Arc::default(),
             runner: None,
             incarnation,
         }
@@ -283,6 +291,7 @@ impl LinkWatch {
 struct StatusOut {
     status: watch::Sender<LinkStatus>,
     fresh: Arc<Mutex<Fresh>>,
+    observer: ObserverSlot,
 }
 
 impl StatusOut {
@@ -296,6 +305,9 @@ impl StatusOut {
         let mut fresh = self.fresh.lock().unwrap_or_else(PoisonError::into_inner);
         if next == LinkStatus::Connected {
             fresh.at_ms = Some(SystemClock.unix_ms());
+        }
+        if let Some(observe) = &*self.observer.lock().unwrap_or_else(PoisonError::into_inner) {
+            observe(&next);
         }
         let previous = self.status.send_replace(next);
         drop(fresh);
@@ -361,6 +373,18 @@ impl HostLinks {
         self.entry(host, |link| (link.status.subscribe(), link.incarnation))
     }
 
+    /// Has `observer` told the status of `host`'s link now and each one after,
+    /// also those a slow receiver would miss. It takes the place of the one
+    /// before, and is dropped when the host is removed.
+    pub fn observe(&self, host: &HostId, observer: StatusObserver) {
+        self.entry(host, |link| {
+            // Held while a status is published, so none comes between.
+            let _published = link.fresh.lock().unwrap_or_else(PoisonError::into_inner);
+            observer(&link.status.borrow());
+            *link.observer.lock().unwrap_or_else(PoisonError::into_inner) = Some(observer);
+        });
+    }
+
     /// Captures the lifetime of this saved host entry for dispatch and token recovery.
     pub fn agent_link(&self, host: &HostId) -> crate::ports::AgentLink {
         self.entry(host, |link| {
@@ -403,10 +427,17 @@ impl HostLinks {
     /// consumers keep their leases until their own operations end.
     pub fn remove(&self, host: &HostId) {
         let mut links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(runner) = links.remove(host).and_then(|link| link.runner) {
-            // Serialize retirement with the worker's disconnect and mode
-            // updates before allowing a replacement under the same ID.
-            *runner.active.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        if let Some(link) = links.remove(host) {
+            // The worker may still publish until it is gone.
+            link.observer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(runner) = link.runner {
+                // Serialize retirement with the worker's disconnect and mode
+                // updates before allowing a replacement under the same ID.
+                *runner.active.lock().unwrap_or_else(PoisonError::into_inner) = false;
+            }
         }
         self.connections.retire_host(host);
     }
@@ -420,6 +451,7 @@ impl HostLinks {
                         StatusOut {
                             status: link.status.clone(),
                             fresh: Arc::clone(&link.fresh),
+                            observer: Arc::clone(&link.observer),
                         },
                     )
                 })

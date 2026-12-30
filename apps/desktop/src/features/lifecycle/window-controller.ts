@@ -320,10 +320,15 @@ export class WindowLifecycle {
   }
 
   watchLifecycle(options: WorkbenchOptions): void {
-    if (options.lifecycle) {
-      this.#stopLifecycle = options.lifecycle.watch((event) => {
+    const { lifecycle } = options;
+    if (lifecycle) {
+      this.#stopLifecycle = lifecycle.watch((event) => {
         if (event.kind === "agentNoticeOpened") {
-          this.#app.agentActivity.queueNotification(event.key);
+          this.#app.agentActivity.queueNotification(event.key, () => {
+            lifecycle.agentNoticeDone(event.click).catch((error: unknown) => {
+              console.warn("an agent notification could not be marked done", error);
+            });
+          });
         } else if (event.kind === "observedNoticeOpened") {
           const { observationId, generation } = event;
           this.#app.agentActivity.openObservedNotice({ observationId, generation });
@@ -344,7 +349,7 @@ export class WindowLifecycle {
           this.#applyTrayAvailability(event.trayAvailable, event.linuxTrayFallback);
         }
       });
-      void options.lifecycle.status().then(
+      void lifecycle.status().then(
         (status) => this.#applyLifecycleStatus(status),
         (error: unknown) => console.warn("lifecycle status failed", error),
       );
