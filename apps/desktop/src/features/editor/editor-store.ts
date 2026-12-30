@@ -403,6 +403,16 @@ export function overwriteReady(doc: EditorDoc): boolean {
   return doc.comparing !== true || sameVersion(doc.compared, doc.conflict);
 }
 
+/** An open or close that waits for a connection lookup or a write. */
+interface Navigation {
+  /** The file it leads to; a waiting close has none. */
+  readonly opens?: string;
+  /** Runs when `cancelTabOpen` drops it. */
+  readonly onCancel?: () => void;
+  /** The person went elsewhere since, so its file shows without the keyboard. */
+  quiet?: boolean;
+}
+
 export class EditorStore {
   readonly #load: () => Promise<Editor>;
   readonly #autoSave: () => boolean;
@@ -433,7 +443,7 @@ export class EditorStore {
   /** The write in flight for a project, until it settles. */
   readonly #writing = new Map<string, Promise<boolean>>();
   /** Only the most recent navigation may resume after a project write. */
-  readonly #waiting = new Map<string, { opens?: string; onCancel?: () => void }>();
+  readonly #waiting = new Map<string, Navigation>();
   /** What a save compares the file with: the last confirmed save, or the open. */
   readonly #baselines = new Map<string, InspectorExpected>();
   /** A pending automatic save, 900 ms after the last change. */
@@ -639,17 +649,32 @@ export class EditorStore {
 
   /**
    * Claim a pending navigation unless a later open or close replaced it.
-   * `opens` is the file it leads to; a waiting close has none. `onCancel` runs
-   * when `cancelTabOpen` drops it.
    */
-  #deferNavigation(projectId: string, opens?: string, onCancel?: () => void): () => boolean {
-    const intent = { ...(opens !== undefined && { opens }), ...(onCancel && { onCancel }) };
+  #deferNavigation(
+    projectId: string,
+    opens?: string,
+    onCancel?: () => void,
+  ): () => Navigation | undefined {
+    const intent: Navigation = {
+      ...(opens !== undefined && { opens }),
+      ...(onCancel && { onCancel }),
+    };
     this.#waiting.set(projectId, intent);
     return () => {
-      if (this.#waiting.get(projectId) !== intent) return false;
+      if (this.#waiting.get(projectId) !== intent) return undefined;
       this.#waiting.delete(projectId);
-      return true;
+      return intent;
     };
+  }
+
+  /**
+   * The person chose the project itself: a file still opening shows once it is
+   * there, but its text no longer takes the keyboard from where they are.
+   */
+  leaveKeyboard(projectId: string): void {
+    this.#focus.delete(projectId);
+    const intent = this.#waiting.get(projectId);
+    if (intent) intent.quiet = true;
   }
 
   /**
@@ -674,15 +699,18 @@ export class EditorStore {
       if (latest()) throw error;
       return;
     }
-    if (latest() && request) this.open(request);
+    const intent = latest();
+    if (intent && request) this.#resume(intent, request);
   }
 
   /**
    * Leaving the tab's work area drops a file open that waits for its
    * connection lookup or for a write; closing a file's tab, given as `path`,
-   * drops only that file's. A close waiting for the write stays.
+   * drops only that file's. A close waiting for the write stays. Text left
+   * this way does not take the keyboard when it shows again.
    */
   cancelTabOpen(projectId: string, path?: string): void {
+    if (path === undefined) this.#focus.delete(projectId);
     const intent = this.#waiting.get(projectId);
     if (intent?.opens !== undefined && (path === undefined || intent.opens === path)) {
       this.#waiting.delete(projectId);
@@ -709,23 +737,37 @@ export class EditorStore {
    * it. Another file in place of one with unsaved text asks first.
    */
   open(request: OpenRequest): void {
+    this.#open(request, true);
+  }
+
+  /** Opens the file a wait led to, now that it is over. */
+  #resume(intent: Navigation, request: OpenRequest): void {
+    if (intent.quiet) this.#open(request, false);
+    else this.open(request);
+  }
+
+  /** Without `keyboard`, the text shows but does not take it. */
+  #open(request: OpenRequest, keyboard: boolean): void {
     const current = this.#snapshot.docs.get(request.projectId);
-    this.#focus.add(request.projectId);
     if (current?.path === request.path) {
       // A newer choice of the current file supersedes obsolete navigation.
       this.cancelTabOpen(request.projectId);
+      if (keyboard) this.#focus.add(request.projectId);
       if (request.keepTab && !current.keepTab) this.#doc(request.projectId, { keepTab: true });
-      this.#views.get(request.projectId)?.focus();
+      if (keyboard) this.#views.get(request.projectId)?.focus();
       return;
     }
+    if (keyboard) this.#focus.add(request.projectId);
     this.#waiting.delete(request.projectId);
     // The write in flight may land text the user has undone since: the ask
     // waits for it, then the unsaved question applies to what the host holds.
     const writing = this.#writing.get(request.projectId);
     if (writing) {
       const latest = this.#deferNavigation(request.projectId, request.path);
+      if (!keyboard) this.leaveKeyboard(request.projectId);
       void writing.then(() => {
-        if (latest()) this.open(request);
+        const intent = latest();
+        if (intent) this.#resume(intent, request);
       });
       return;
     }

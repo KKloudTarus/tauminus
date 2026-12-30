@@ -118,6 +118,10 @@ and this project adheres to
   succeeds. Automatic recovery and agent sleep keep unread warnings; closing
   an unread tab leaves its warning available after an app restart
   ([#1233](https://github.com/KKloudTarus/tauminus/issues/1233)).
+- Selecting a project brings back the file or terminal it had in front. For a
+  file the keyboard stays in the host tree or goes to the file's tab. A split
+  that has no room no longer drops a file waiting to open, also from the menu
+  of another tab ([#1269](https://github.com/KKloudTarus/tauminus/issues/1269)).
 
 - Terminal keyboard focus survives view reattachment while newer focus choices
   and hidden panes keep control of the keyboard.

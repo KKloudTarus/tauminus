@@ -11,6 +11,7 @@ import { FolderOpen, History, Server, TerminalMark } from "@/design/icons.tsx";
 
 import { recentRows } from "./recent.ts";
 import { restoreNote, restoreUnavailable } from "./start-store.ts";
+import { focusShownTab } from "@/features/workspace/focus-shown-tab.ts";
 
 /**
  * Start: four ways into work, and the projects used last (spec 3). It shows
@@ -118,8 +119,8 @@ export function StartScreen({ shell }: { shell: Workbench }) {
                     className="flex w-full items-baseline gap-1.5 rounded-sm px-1 py-1 text-left text-[12px] hover:bg-hover focus-visible:bg-hover"
                     onClick={() => {
                       shell.savedWorkspaces.closeStart(false);
-                      shell.tabs.selectProject(project);
-                      focusWork(shell);
+                      if (shell.tabs.selectProject(project)) focusWork(shell);
+                      else focusShownTab();
                     }}
                   >
                     <span className="truncate">{project.name}</span>
