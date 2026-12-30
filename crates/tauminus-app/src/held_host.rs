@@ -533,9 +533,8 @@ impl Listing {
         })
     }
 
-    fn find(self, id: HeldId) -> Option<Listed> {
-        let mut all = self.all.into_iter();
-        all.find(|one| one.session.id == session(id))
+    fn find(&self, id: HeldId) -> Option<&Listed> {
+        self.all.iter().find(|one| one.session.id == session(id))
     }
 }
 

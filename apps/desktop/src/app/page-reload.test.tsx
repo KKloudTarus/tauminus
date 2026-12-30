@@ -244,6 +244,13 @@ function gate(): { pass: () => void; passed: Promise<void> } {
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+/** Waits for `count` paint opportunities. */
+async function frames(count: number): Promise<void> {
+  for (let at = 0; at < count; at += 1) {
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+  }
+}
+
 describe("a page that loads while sessions run", () => {
   it("restores known unclaimed sessions while partial discovery keeps missing saved IDs uncertain", async () => {
     const backend = new Backend();
@@ -582,12 +589,14 @@ describe("a page that loads while sessions run", () => {
   });
 
   it.each(
-    [false, true].flatMap((complete) =>
-      (["before", "after"] as const).map((reply) => ({ complete, reply })),
+    [false, true].flatMap((covered) =>
+      [false, true].flatMap((complete) =>
+        (["before", "after"] as const).map((reply) => ({ covered, complete, reply })),
+      ),
     ),
   )(
-    "keeps every session of a closed tab closed, with complete=$complete and a list $reply the retry",
-    async ({ complete, reply }) => {
+    "keeps every session of a closed tab closed, covered=$covered complete=$complete and a list $reply the retry",
+    async ({ covered, complete, reply }) => {
       const backend = new Backend();
       const store = fakeWorkspace();
       const saved = backend.run({ outlives: true });
@@ -598,7 +607,7 @@ describe("a page that loads while sessions run", () => {
       const answer = gate();
       const answered = gate();
       const opened: { id: string; events: SessionEvents }[] = [];
-      let refusals = 1;
+      let refusals = covered ? 1 : 0;
       const discover = vi
         .fn<NonNullable<SessionClient["discovery"]>>()
         .mockResolvedValueOnce({ sessions: [], complete: false })
@@ -648,6 +657,7 @@ describe("a page that loads while sessions run", () => {
       const closing = terminals(app).at(-1)!;
       const host = document.body.appendChild(document.createElement("div"));
       closing.attach(host);
+      if (covered) closing.setUnseen(true);
       await vi.waitFor(() => expect(closing.status.kind).toBe("running"));
       // Its holder is lost while nobody looks, and a new shell takes its place.
       const old = backend.sessions.get(opened[0]!.id)!;
@@ -656,33 +666,62 @@ describe("a page that loads while sessions run", () => {
       opened[0]!.events.onScreenSnapshot?.(SIZE, old.warning, [], 0);
       opened[0]!.events.onExit(null, true, 0, old.warning);
       await vi.waitFor(() => expect(closing.offersNewShell).toBe(true));
-      expect(closing.unreadRecovery).toBe(true);
+      if (covered) expect(closing.unreadRecovery).toBe(true);
+      await frames(10);
+      expect(old.shown).toBe(covered ? 0 : 1);
+      expect(closing.unreadRecovery).toBe(covered);
       closing.startNewShell();
       await vi.waitFor(() => expect(opened).toHaveLength(2));
       await vi.waitFor(() => expect(closing.keptSession).toBe(opened[1]!.id));
       answer.pass();
       await vi.waitUntil(() => discover.mock.calls.length === 2);
-      app.workspace.closeTab(tab);
-      await vi.waitUntil(() => notices.length === 1);
-      if (reply === "before") {
-        answered.pass();
-        await vi.waitUntil(() => unrelated.attaches === 1);
-        await settle();
-      }
       const reopened = () =>
         terminals(app).some((one) => opened.some(({ id }) => id === one.keptSession));
-      expect(reopened()).toBe(false);
-      notices[0]!();
-      await closing.released;
-      answered.pass();
-      await vi.waitFor(() => expect(unrelated.attaches).toBe(1));
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      expect(reopened()).toBe(false);
-      expect(old.attaches).toBe(0);
-      expect(opened).toHaveLength(2);
-      expect(terminals(app)).toHaveLength(2);
-      expect(old.shown).toBe(0);
-      expect(backend.sessions.has(old.view.id)).toBe(false);
+      if (covered) {
+        app.workspace.closeTab(tab);
+        await vi.waitUntil(() => notices.length === 1);
+        if (reply === "before") {
+          answered.pass();
+          await vi.waitUntil(() => unrelated.attaches === 1);
+          await settle();
+        }
+        expect(reopened()).toBe(false);
+        notices[0]!();
+        await closing.released;
+        answered.pass();
+        await vi.waitFor(() => expect(unrelated.attaches).toBe(1));
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(reopened()).toBe(false);
+        expect(old.attaches).toBe(0);
+        expect(opened).toHaveLength(2);
+        expect(terminals(app)).toHaveLength(2);
+        expect(old.shown).toBe(0);
+        expect(backend.sessions.has(old.view.id)).toBe(false);
+      } else {
+        // The confirmed warning is closed with its old shell when the new one starts.
+        await vi.waitFor(() => expect(backend.sessions.has(old.view.id)).toBe(false));
+        if (reply === "before") {
+          answered.pass();
+          await vi.waitUntil(() => unrelated.attaches === 1);
+          await settle();
+        }
+        app.workspace.closeTab(tab);
+        await closing.closed;
+        await closing.released;
+        if (reply === "after") {
+          answered.pass();
+          await vi.waitUntil(() => unrelated.attaches === 1);
+          await settle();
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(reopened()).toBe(false);
+        expect(old.attaches).toBe(0);
+        expect(opened).toHaveLength(2);
+        expect(notices).toHaveLength(0);
+        expect(old.shown).toBe(1);
+        expect(backend.sessions.has(old.view.id)).toBe(false);
+        expect(backend.sessions.has(opened[1]!.id)).toBe(false);
+      }
       stopToast();
       host.remove();
     },
@@ -1751,7 +1790,13 @@ describe("agent sleep during a survivor check", () => {
   const CONVERSATION = "00112233-4455-4677-8899-aabbccddeeff";
   const WARNING = "This session was lost. Its program still runs (process 4711).";
 
-  async function sleepingAgent(where: "local" | "host", survivor: boolean, late = false) {
+  async function sleepingAgent(
+    where: "local" | "host",
+    survivor: boolean,
+    late = false,
+    hold = false,
+    refuseExplicit = false,
+  ) {
     fakeAgents.reset();
     const hostId = where === "host" ? "web" : null;
     const key = fakeAgents.openPlain({
@@ -1776,6 +1821,9 @@ describe("agent sleep during a survivor check", () => {
     await settings.set("agents.sleepAfter", "15");
     const closes: ({ preserveRecovery?: boolean } | undefined)[] = [];
     let lateLoss: (() => void) | undefined;
+    let finishCheck: (() => void) | undefined;
+    let check: Promise<void> | undefined;
+    const explicitCloses: ({ preserveRecovery?: boolean } | undefined)[] = [];
     let stops = 0;
     let cleanups = 0;
     const page = backend.page.bind(backend);
@@ -1801,19 +1849,45 @@ describe("agent sleep during a survivor check", () => {
             if (options?.preserveRecovery) {
               if (survivor) {
                 if (!one) throw new Error("missing session");
-                one.warning = WARNING;
-                one.screen = WARNING;
-                one.view = { ...one.view, end: { exitCode: null, lost: true } };
-                const events = one.viewer!;
                 const lose = () => {
+                  one.warning = WARNING;
+                  one.screen = WARNING;
+                  one.view = { ...one.view, end: { exitCode: null, lost: true } };
+                  const events = one.viewer!;
                   events.onScreenSnapshot?.(SIZE, WARNING, [], one.at);
                   events.onExit(null, true, one.at, WARNING);
                 };
-                if (late) lateLoss = lose;
+                if (hold) {
+                  check ??= new Promise<void>((resolve) => {
+                    finishCheck = () => {
+                      lose();
+                      resolve();
+                    };
+                  });
+                  await check;
+                } else if (late) lateLoss = lose;
                 else lose();
               } else {
-                backend.sessions.delete(session.id);
+                const finish = () => {
+                  backend.sessions.delete(session.id);
+                  one?.viewer?.onExit(null, false, one.at);
+                };
+                if (late) lateLoss = finish;
+                else finish();
               }
+              return;
+            }
+            explicitCloses.push(options);
+            if (hold) await check;
+            if (explicitCloses.length === 1 && refuseExplicit) {
+              throw new SessionCommandError({
+                code: "unavailable",
+                message:
+                  "The session is still closing; its recovery warning is kept. Try closing it again",
+              });
+            }
+            if (hold) {
+              backend.sessions.delete(session.id);
               return;
             }
             stops += 1;
@@ -1861,7 +1935,9 @@ describe("agent sleep during a survivor check", () => {
       tab,
       key,
       closes,
+      explicitCloses,
       emitLateLoss: () => lateLoss?.(),
+      finishCheck: () => finishCheck?.(),
       stops: () => stops,
       cleanups: () => cleanups,
     };
@@ -1932,6 +2008,102 @@ describe("agent sleep during a survivor check", () => {
     },
   );
 
+  it.each(["local", "host"] as const)(
+    "does not resume a slept %s agent opened before its delayed loss event",
+    async (where) => {
+      const run = await sleepingAgent(where, true, true);
+      fakeAgents.report(run.key, { source: "hook", activity: "idle", result: "completed" });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      try {
+        run.app.workspace.deactivate();
+        await vi.advanceTimersByTimeAsync(16 * 60_000);
+      } finally {
+        vi.useRealTimers();
+      }
+      await vi.waitFor(() => expect(run.closes.length).toBe(1));
+      const starts = fakeAgents.starts.length;
+      const view = await render(<Root shell={run.app} />);
+      run.app.workspace.activateTab(run.tab);
+      await settle();
+      await frames(10);
+      expect(terminals(run.app)).toEqual([run.terminal]);
+      expect(fakeAgents.starts.length).toBe(starts);
+      expect(run.terminal.getStatus().kind).toBe("running");
+
+      run.emitLateLoss();
+      await vi.waitFor(() => expect(run.terminal.unreadRecovery).toBe(true));
+      expect(run.terminal.sleeping).toBe(false);
+      await vi.waitFor(() => expect(run.agent.shown).toBe(1), { timeout: 3000 });
+      await vi.waitFor(() => expect(run.terminal.unreadRecovery).toBe(false));
+      await settle();
+      expect(run.agent.shown).toBe(1);
+      expect(run.terminal.getStatus()).toMatchObject({ kind: "exited", lost: true });
+      expect(terminals(run.app)).toEqual([run.terminal]);
+      expect(fakeAgents.starts.length).toBe(starts);
+      await view.unmount();
+    },
+  );
+
+  it.each(["local", "host"] as const)(
+    "resumes a healthy slept %s agent only after its late ordinary end",
+    async (where) => {
+      const run = await sleepingAgent(where, false, true);
+      fakeAgents.report(run.key, { source: "hook", activity: "idle", result: "completed" });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      try {
+        run.app.workspace.deactivate();
+        await vi.advanceTimersByTimeAsync(16 * 60_000);
+      } finally {
+        vi.useRealTimers();
+      }
+      await vi.waitFor(() => expect(run.closes.length).toBe(1));
+      const view = await render(<Root shell={run.app} />);
+      run.app.workspace.activateTab(run.tab);
+      await settle();
+      await frames(10);
+      expect(terminals(run.app)).toEqual([run.terminal]);
+      expect(run.terminal.sleepEnded).toBe(false);
+      expect(run.terminal.getStatus().kind).toBe("running");
+
+      run.emitLateLoss();
+      await vi.waitFor(() => expect(terminals(run.app)[0]).not.toBe(run.terminal));
+      expect(terminals(run.app)[0]!.spec).toMatchObject({
+        kind: "plain-agent",
+        conversation: { id: CONVERSATION },
+      });
+      expect(run.terminal.unreadRecovery).toBe(false);
+      await view.unmount();
+    },
+  );
+
+  it.each(["local", "host"] as const)(
+    "resumes a healthy slept %s agent when its tab is opened",
+    async (where) => {
+      const run = await sleepingAgent(where, false);
+      fakeAgents.report(run.key, { source: "hook", activity: "idle", result: "completed" });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      try {
+        run.app.workspace.deactivate();
+        await vi.advanceTimersByTimeAsync(16 * 60_000);
+      } finally {
+        vi.useRealTimers();
+      }
+      await vi.waitFor(() => expect(run.closes.length).toBe(1));
+      await vi.waitFor(() => expect(run.terminal.getStatus().kind).toBe("exited"));
+      expect(run.terminal.sleeping).toBe(true);
+      expect(run.terminal.sleepEnded).toBe(true);
+      const view = await render(<Root shell={run.app} />);
+      run.app.workspace.activateTab(run.tab);
+      await vi.waitFor(() => expect(terminals(run.app)[0]).not.toBe(run.terminal));
+      expect(terminals(run.app)[0]!.spec).toMatchObject({
+        kind: "plain-agent",
+        conversation: { id: CONVERSATION },
+      });
+      expect(run.terminal.unreadRecovery).toBe(false);
+      await view.unmount();
+    },
+  );
+
   it.each(
     (["local", "host"] as const).flatMap((where) =>
       ([false, true] as const).map((late) => ({ where, late })),
@@ -1984,6 +2156,78 @@ describe("agent sleep during a survivor check", () => {
       await vi.waitFor(() => expect(run.terminal.getStatus().kind).toBe("exited"));
       expect(run.terminal.sleeping).toBe(true);
       expect(run.terminal.unreadRecovery).toBe(false);
+    },
+  );
+
+  it.each(["local", "host"] as const)(
+    "offers Try again for an explicit %s close refusal and keeps the success closed after restart",
+    async (where) => {
+      const run = await sleepingAgent(where, true, false, true, true);
+      fakeAgents.report(run.key, { source: "hook", activity: "idle", result: "completed" });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      try {
+        run.app.workspace.deactivate();
+        await vi.advanceTimersByTimeAsync(16 * 60_000);
+      } finally {
+        vi.useRealTimers();
+      }
+      await vi.waitFor(() => expect(run.closes.length).toBe(1));
+      expect(run.closes).toEqual([{ preserveRecovery: true }]);
+      const view = await render(<Root shell={run.app} />);
+      run.app.workspace.closeTab(run.tab);
+      await vi.waitFor(() => expect(run.explicitCloses.length).toBe(1));
+      run.finishCheck();
+      await expect.element(view.getByRole("button", { name: "Try again" })).toBeVisible();
+      expect(run.backend.sessions.has(run.agent.view.id)).toBe(true);
+      await view.getByRole("button", { name: "Try again" }).click();
+      await run.terminal.released;
+      expect(run.explicitCloses.length).toBe(2);
+      expect(run.backend.sessions.has(run.agent.view.id)).toBe(false);
+      await expect.element(view.getByRole("button", { name: "Try again" })).not.toBeInTheDocument();
+      await view.unmount();
+
+      run.store.relaunch();
+      const next = await load(run.backend, run.store, true, {
+        settings: run.settings,
+        agentSessions: fakeAgents,
+      });
+      expect(terminals(next).some((one) => one.keptSession === run.agent.view.id)).toBe(false);
+      expect(terminals(next).some((one) => one.getRecoveryWarning()?.includes("4711"))).toBe(false);
+    },
+  );
+
+  it.each(["local", "host"] as const)(
+    "offers Try again for an explicit %s close after the warning handoff and stays closed",
+    async (where) => {
+      const run = await sleepingAgent(where, true, false, false, true);
+      fakeAgents.report(run.key, { source: "hook", activity: "idle", result: "completed" });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      try {
+        run.app.workspace.deactivate();
+        await vi.advanceTimersByTimeAsync(16 * 60_000);
+      } finally {
+        vi.useRealTimers();
+      }
+      await vi.waitFor(() => expect(run.closes.length).toBe(1));
+      await vi.waitFor(() => expect(run.terminal.unreadRecovery).toBe(true));
+      const view = await render(<Root shell={run.app} />);
+      run.app.workspace.closeTab(run.tab);
+      await expect.element(view.getByRole("button", { name: "Try again" })).toBeVisible();
+      expect(run.backend.sessions.has(run.agent.view.id)).toBe(true);
+      expect(run.explicitCloses.length).toBe(1);
+      await view.getByRole("button", { name: "Try again" }).click();
+      await run.terminal.released;
+      expect(run.explicitCloses.length).toBe(2);
+      expect(run.backend.sessions.has(run.agent.view.id)).toBe(false);
+      await view.unmount();
+
+      run.store.relaunch();
+      const next = await load(run.backend, run.store, true, {
+        settings: run.settings,
+        agentSessions: fakeAgents,
+      });
+      expect(terminals(next).some((one) => one.keptSession === run.agent.view.id)).toBe(false);
+      expect(terminals(next).some((one) => one.getRecoveryWarning()?.includes("4711"))).toBe(false);
     },
   );
 });

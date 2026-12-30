@@ -187,6 +187,8 @@ pub struct SessionManager {
     /// Sessions whose stream ended and whose view may still ask how. Taken
     /// after `sessions`.
     ended: Arc<Mutex<EndedSessions>>,
+    /// Sessions being closed, until the pump hands the outcome to `ended`.
+    closing: Arc<Mutex<HashMap<SessionId, Arc<Closing>>>>,
     /// Counts the pages the app's view has loaded: see [`Self::page_gone`].
     /// Changed under the `sessions` lock.
     page: AtomicU64,
@@ -231,6 +233,42 @@ impl SessionEntry {
                 .terminator
                 .upgrade()
                 .is_some_and(|terminator| terminator.unpainted())
+    }
+}
+
+impl std::fmt::Debug for Closing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Closing")
+            .field("explicit", &self.explicit.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+/// One close whose pump has not registered the outcome yet.
+struct Closing {
+    control: Arc<SessionControl>,
+    terminator: Option<Arc<dyn Terminator>>,
+    /// An explicit close took over or queued its intent.
+    explicit: AtomicBool,
+    /// Explicit close calls already waiting to finish it.
+    explicit_waiters: AtomicUsize,
+    /// Serializes what the waiters do with the ended record.
+    finish: tokio::sync::Mutex<()>,
+}
+
+impl Closing {
+    fn new(
+        control: Arc<SessionControl>,
+        terminator: Option<Arc<dyn Terminator>>,
+        explicit: bool,
+    ) -> Self {
+        Self {
+            control,
+            terminator,
+            explicit: AtomicBool::new(explicit),
+            explicit_waiters: AtomicUsize::new(0),
+            finish: tokio::sync::Mutex::new(()),
+        }
     }
 }
 
@@ -338,6 +376,9 @@ struct SessionControl {
     /// This close is an automatic replacement that preserves an unread
     /// recovery warning.
     preserve_recovery: AtomicBool,
+    /// The close began as an automatic one; an explicit takeover still waits
+    /// for its outcome instead of reporting an ordinary end.
+    automatic_close: AtomicBool,
     /// The agent slot of the taps was set: the pump of an agent's session
     /// stops holding its output.
     agent_tap_set: Notify,
@@ -768,6 +809,7 @@ impl SessionManager {
             used: Mutex::default(),
             sessions: Arc::default(),
             ended: Arc::new(Mutex::new(EndedSessions::new(64))),
+            closing: Arc::default(),
             page: AtomicU64::new(0),
             transfers: std::sync::OnceLock::new(),
             device_authorizer: Arc::default(),
@@ -911,6 +953,10 @@ impl SessionManager {
         lock(&self.ended).keep(id, screen, 0, meta, end, false);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "session startup and the stale page automatic close"
+    )]
     fn run(
         &self,
         slot: SessionSlot,
@@ -981,6 +1027,16 @@ impl SessionManager {
                 );
             } else {
                 debug!(%id, "the page that opened this session is gone; ending it");
+                // It is still an automatic replacement: a survivor warning must
+                // outlive this close. Set it before the pump can see the close.
+                control.preserve_recovery.store(true, Ordering::Release);
+                control.automatic_close.store(true, Ordering::Release);
+                let closing = Arc::new(Closing::new(
+                    Arc::clone(&control),
+                    Some(Arc::clone(&terminator)),
+                    false,
+                ));
+                lock(&self.closing).insert(id, closing);
                 control.closed.notify_one();
             }
         }
@@ -1013,6 +1069,7 @@ impl SessionManager {
         };
         let close = Close {
             registry: Arc::clone(&self.sessions),
+            ending: Arc::clone(&self.closing),
             ended: Arc::clone(&self.ended),
             authorizer: Arc::clone(&self.device_authorizer),
             follower,
@@ -1471,9 +1528,30 @@ impl SessionManager {
     /// paused; output already in flight and the exit notification still
     /// reach the sink. A session that ended already is forgotten.
     pub fn close(&self, id: SessionId) -> Result<(), SessionError> {
-        let mut sessions = lock(&self.sessions);
-        if let Some(entry) = sessions.remove(&id) {
-            entry.control.closed.notify_one();
+        let wake = {
+            let mut sessions = lock(&self.sessions);
+            if let Some(entry) = sessions.remove(&id) {
+                entry
+                    .control
+                    .preserve_recovery
+                    .store(false, Ordering::Release);
+                Some(Arc::clone(&entry.control))
+            } else if let Some(closing) = lock(&self.closing).get(&id).cloned() {
+                closing.explicit.store(true, Ordering::Release);
+                closing
+                    .control
+                    .preserve_recovery
+                    .store(false, Ordering::Release);
+                if let Some(terminator) = &closing.terminator {
+                    terminator.close(false);
+                }
+                Some(Arc::clone(&closing.control))
+            } else {
+                None
+            }
+        };
+        if let Some(control) = wake {
+            control.closed.notify_one();
             return Ok(());
         }
         if lock(&self.ended).forget(id) {
@@ -1547,15 +1625,20 @@ impl SessionManager {
         self.close_with_recovery(id, true).await
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one close path shared by live, closing and ended sessions"
+    )]
     async fn close_with_recovery(
         &self,
         id: SessionId,
         preserve_recovery: bool,
     ) -> Result<(), SessionError> {
-        // Pick running vs ended under the same registry lock that the pump
+        // Pick running vs closing vs ended under the registry lock that the pump
         // holds while transferring recovery ownership to EndedSessions.
-        let running = {
+        let (closing, wake) = {
             let mut sessions = lock(&self.sessions);
+            let mut closing_map = lock(&self.closing);
             if preserve_recovery
                 && sessions.get(&id).is_some_and(|entry| {
                     entry
@@ -1566,37 +1649,96 @@ impl SessionManager {
             {
                 return Ok(());
             }
-            sessions.remove(&id).map(|entry| {
+            if let Some(entry) = sessions.remove(&id) {
                 entry
                     .control
                     .preserve_recovery
                     .store(preserve_recovery, Ordering::Release);
-                entry.control.closed.notify_one();
-                (Arc::clone(&entry.control), entry.terminator.upgrade())
-            })
-        };
-        let was_running = running.is_some();
-        if let Some((control, terminator)) = running {
-            let released = tokio::time::timeout(RELEASE_WAIT, control.released()).await;
-            if released.is_err() && terminator.is_some_and(|terminal| terminal.recovery().is_some())
-            {
-                if preserve_recovery {
-                    return Ok(());
+                entry
+                    .control
+                    .automatic_close
+                    .store(preserve_recovery, Ordering::Release);
+                let terminator = entry.terminator.upgrade();
+                let closing = Arc::new(Closing::new(
+                    Arc::clone(&entry.control),
+                    terminator,
+                    !preserve_recovery,
+                ));
+                closing_map.insert(id, Arc::clone(&closing));
+                (Some(closing), true)
+            } else if let Some(closing) = closing_map.get(&id).cloned() {
+                let mut wake = false;
+                if !preserve_recovery {
+                    closing
+                        .control
+                        .preserve_recovery
+                        .store(false, Ordering::Release);
+                    if !closing.explicit.swap(true, Ordering::AcqRel)
+                        && let Some(terminator) = &closing.terminator
+                    {
+                        terminator.close(false);
+                        wake = true;
+                    }
                 }
-                return Err(SessionError::RecoveryRecord("The session is still closing; its recovery warning is kept. Try closing it again".into()));
+                (Some(closing), wake)
+            } else {
+                (None, false)
             }
-        }
-        let forgotten = if preserve_recovery {
-            lock(&self.ended).close_preserving_recovery(id)
-        } else {
-            self.dismiss_recovery(id, None).await?;
-            lock(&self.ended).forget(id)
         };
-        if was_running || forgotten {
+        let Some(closing) = closing else {
+            let forgotten = if preserve_recovery {
+                lock(&self.ended).close_preserving_recovery(id)
+            } else {
+                self.dismiss_recovery(id, None).await?;
+                lock(&self.ended).forget(id)
+            };
+            return if forgotten {
+                Ok(())
+            } else {
+                Err(SessionError::NotFound(id))
+            };
+        };
+        let control = &closing.control;
+        if wake {
+            control.closed.notify_one();
+        }
+        if !preserve_recovery {
+            closing.explicit_waiters.fetch_add(1, Ordering::AcqRel);
+        }
+        let released = tokio::time::timeout(RELEASE_WAIT, control.released()).await;
+        if released.is_err() {
+            if !preserve_recovery {
+                closing.explicit_waiters.fetch_sub(1, Ordering::AcqRel);
+            }
+            // The caller's wait is bounded. An automatic close keeps its
+            // outcome owner until the real end arrives; an explicit close says
+            // that the warning is still kept and can be retried.
+            if preserve_recovery {
+                return Ok(());
+            }
+            return Err(SessionError::RecoveryRecord(
+                "The session is still closing; its recovery warning is kept. Try closing it again"
+                    .into(),
+            ));
+        }
+        let _turn = closing.finish.lock().await;
+        let result = if preserve_recovery && !closing.explicit.load(Ordering::Acquire) {
+            let _ = lock(&self.ended).close_preserving_recovery(id);
+            Ok(())
+        } else if preserve_recovery && closing.explicit_waiters.load(Ordering::Acquire) > 0 {
+            // The explicit caller owns the dismissal and its refusal.
             Ok(())
         } else {
-            Err(SessionError::NotFound(id))
+            let dismissed = self.dismiss_recovery(id, None).await;
+            if dismissed.is_ok() {
+                lock(&self.ended).forget(id);
+            }
+            dismissed
+        };
+        if !preserve_recovery {
+            closing.explicit_waiters.fetch_sub(1, Ordering::AcqRel);
         }
+        result
     }
 
     /// The session's OSC 7501 scanner and records.
@@ -1656,7 +1798,9 @@ impl SessionManager {
     }
 
     pub fn open_count(&self) -> usize {
-        lock(&self.sessions).len()
+        let sessions = lock(&self.sessions);
+        let closing = lock(&self.closing);
+        sessions.len() + closing.len()
     }
 
     fn control(&self, id: SessionId) -> Result<Arc<SessionControl>, SessionError> {
@@ -1911,6 +2055,7 @@ fn query_input(
 /// What to do once a session's stream ended.
 struct Close {
     registry: Arc<Mutex<HashMap<SessionId, SessionEntry>>>,
+    ending: Arc<Mutex<HashMap<SessionId, Arc<Closing>>>>,
     ended: Arc<Mutex<EndedSessions>>,
     authorizer: Arc<std::sync::OnceLock<Arc<dyn DeviceAuthorizer>>>,
     follower: Option<Arc<dyn crate::ports::StreamFollower>>,
@@ -1965,6 +2110,8 @@ impl Close {
         let recovery = pump.terminator.recovery();
         {
             let mut sessions = lock(&self.registry);
+            // The live-to-ended handoff: reachable as closing until this point.
+            lock(&self.ending).remove(&id);
             // Absent: it was closed, and nobody may ask for it again.
             if sessions.remove(&id).is_some() || recovery.is_some() {
                 // An explicit close can remove the live entry before the loss
@@ -2107,11 +2254,16 @@ impl Pump {
     }
 
     /// Runs until the stream ends, and says how it did.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one select loop over the stream, view, timers and close"
+    )]
     async fn run(&mut self) -> SessionEnd {
         // One timer, re-armed with `reset`, instead of a new future per loop.
         let timer = tokio::time::sleep(Duration::ZERO);
         tokio::pin!(timer);
         let mut timer_armed = false;
+        let mut grace_armed = false;
         let grace = tokio::time::sleep(Duration::ZERO);
         tokio::pin!(grace);
         // While files come: nothing from the host for a while.
@@ -2126,6 +2278,7 @@ impl Pump {
                 biased;
                 () = self.control.closed.notified(), if !self.closing => {
                     self.begin_close();
+                    grace_armed = true;
                     grace.as_mut().reset(Instant::now() + self.closing_wait());
                     Step::Continue
                 }
@@ -2138,10 +2291,17 @@ impl Pump {
                     self.agent_tap = AgentTap::Ready;
                     Step::Continue
                 }
-                () = &mut grace, if self.closing => {
-                    warn!(id = %self.id, "stream ignored termination; killing it and releasing the session");
+                () = &mut grace, if self.closing && grace_armed => {
+                    grace_armed = false;
                     self.terminator.kill();
-                    self.finish(SessionEnd::default())
+                    if self.control.automatic_close.load(Ordering::Acquire) {
+                        // The outcome owner stays until the real end or recovery.
+                        warn!(id = %self.id, "automatic close waits for its stream's outcome");
+                        Step::Continue
+                    } else {
+                        warn!(id = %self.id, "stream ignored termination; killing it and releasing the session");
+                        self.finish(SessionEnd::default())
+                    }
                 }
                 () = self.control.view_gone.notified() => {
                     self.drop_gone_view();

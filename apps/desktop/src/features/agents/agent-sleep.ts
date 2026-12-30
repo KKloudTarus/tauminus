@@ -89,7 +89,12 @@ export class AgentSleep {
         );
       }
       if (terminal.sleeping) {
-        if (!terminal.unreadRecovery && terminal.watched && terminal.lostConversation)
+        if (
+          terminal.sleepEnded &&
+          !terminal.unreadRecovery &&
+          terminal.watched &&
+          terminal.lostConversation
+        )
           this.#resume(terminal, pane);
         return;
       }
@@ -156,6 +161,7 @@ export class AgentSleep {
     queueMicrotask(() => {
       if (
         !this.#disposed &&
+        terminal.sleepEnded &&
         !terminal.unreadRecovery &&
         this.#app.workspace.terminal(pane) === terminal
       ) {
