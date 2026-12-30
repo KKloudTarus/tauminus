@@ -1306,8 +1306,9 @@ async fn end_attempt_with(
 ) -> Result<EndResult, NotEnded> {
     let list = holders.listed().await?;
     let (more, sure) = (list.more, list.lost_is_over);
-    let elsewhere =
-        !list.covers_with(socket, folder.as_deref()) || !list.covers_folder(folder.as_deref());
+    // A partial list may leave the session out, then `stop` tells.
+    let elsewhere = !list.covers_with(socket, folder.as_deref())
+        && !(more && list.same_folder(socket, folder.as_deref()));
     let seen = (list.place.as_ref())
         .filter(|(_, missing)| !missing)
         .map(|(folder, _)| folder.clone());
@@ -1444,7 +1445,11 @@ async fn end_attempt_with(
         }
         confirmed = true;
     }
-    if !listed.covers_with(socket, folder.as_deref()) || !listed.covers_folder(folder.as_deref()) {
+    // What a helper that can tell said of the session also holds when a partial
+    // list leaves it out.
+    if !listed.covers_with(socket, folder.as_deref())
+        && !(sure && listed.same_folder(socket, folder.as_deref()))
+    {
         // A different folder says nothing about the folder just observed.
         if observed
             && let Some(folder) = folder.clone()
@@ -2726,6 +2731,42 @@ mod tests {
         .unwrap();
         shells.known().push(row.clone());
         shells
+    }
+
+    /// A partial list may leave the session out. The host is asked to end it
+    /// when the list is of its confirmed folder, and only a helper that says
+    /// what it could not tell is believed.
+    #[tokio::test]
+    async fn a_session_that_a_partial_list_leaves_out_is_ended_in_its_own_folder() {
+        for (listed, sure, ended) in [
+            ("/saved", true, true),
+            ("/saved", false, false),
+            ("/elsewhere", true, false),
+        ] {
+            let id = HeldId::from_bytes([25; 16]);
+            let list = format!(
+                "{{\"folder\":\"{listed}\",\"missing\":false,\"lost_is_over\":{sure}}}\n{{\"more\":true}}"
+            );
+            let rows = Arc::new(Rows::default());
+            let mut row = ending_row(id, true);
+            row.folder = Some("/saved".into());
+            row.folder_confirmed = true;
+            let shells = shells_with(rows.clone(), &row);
+            let mut script = vec![("hold-list", whole(&list))];
+            if listed == "/saved" {
+                script.push(("hold-stop", whole("")));
+                if sure {
+                    script.push(("hold-forget", whole("")));
+                }
+                script.push(("hold-list", whole(&list)));
+            }
+            let mut folder = row.folder.clone();
+            let holders = scripted(script);
+            let result =
+                end_attempt(&Arc::downgrade(&shells.0), &holders, id, None, &mut folder).await;
+            assert_eq!(result.is_ok(), ended, "{listed}, sure: {sure}, {result:?}");
+            assert_eq!(folder.as_deref(), Some("/saved"));
+        }
     }
 
     /// Only a list that has the session tells which folder is its own.

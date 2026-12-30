@@ -1837,8 +1837,8 @@ fn what_is_left_of_a_lost_session_stays_until_the_user_was_told() {
         (unsure(), false, false, Some(true)),
         // The user closed its tab.
         (Ok(None), true, false, Some(false)),
-        (orphan(7), true, false, None),
-        (unsure(), true, false, None),
+        (orphan(7), true, false, Some(true)),
+        (unsure(), true, false, Some(true)),
         // Whoever ended the program has cleared up.
         (orphan(7), true, true, None),
     ] {
@@ -1868,12 +1868,15 @@ fn what_is_left_of_a_lost_session_stays_until_the_user_was_told() {
                     None => panic!("{what}: nothing told the end"),
                 }
             };
-            assert_eq!(matches!(last, TerminalEvent::Closed), closed, "{what}");
+            // The warning of one that goes on outlasts its tab.
+            let warned = told == Some(true);
+            let over = matches!(last, TerminalEvent::Closed);
+            assert_eq!(over, closed && !warned, "{what}");
             let terminator = held.stream.terminator;
             drop((held.stream.events, held.stream.input));
             tokio::time::sleep(Duration::from_millis(500)).await;
             // Whoever did not close its tab has to be told first.
-            let before = told.filter(|_| closed);
+            let before = told.filter(|_| over);
             assert_eq!(*dial.cleared.lock().unwrap(), before, "{what}");
             terminator.told();
             if let Some(cleanup) = terminator.recovery() {

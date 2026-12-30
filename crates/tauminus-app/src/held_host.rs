@@ -619,6 +619,16 @@ impl Listing {
         })
     }
 
+    /// Whether it is of the folder the session is known by, also when it is
+    /// partial. Not when nothing is known of that folder.
+    fn same_folder(&self, socket: Option<&str>, folder: Option<&str>) -> bool {
+        let parent = || socket.and_then(|socket| Some(socket.rsplit_once('/')?.0));
+        let (Some(expected), Some((seen, false))) = (folder.or_else(parent), &self.place) else {
+            return false;
+        };
+        seen.trim_end_matches('/') == expected.trim_end_matches('/')
+    }
+
     fn find(&self, id: HeldId) -> Option<&Listed> {
         self.all.iter().find(|one| one.session.id == session(id))
     }

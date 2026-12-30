@@ -270,6 +270,12 @@ impl Screen {
         self.stream.input.send(input).await.unwrap();
     }
 
+    /// The user read the warning of what is left, and is done with it.
+    async fn dismiss(&self, id: SessionId) -> Result<(), String> {
+        let warning = self.stream.terminator.recovery().unwrap();
+        warning.dismiss(id).await
+    }
+
     /// The last event, or none while the text comes.
     async fn until(&mut self, words: &str) -> Option<TerminalEvent> {
         let come = async {
@@ -1533,7 +1539,7 @@ exec "$guard" "$@"
             let end = one.until("nothing more comes").await;
             assert!(matches!(end, Some(TerminalEvent::Lost)), "{what}: {end:?}");
             assert!(one.text.contains("may still run"), "{what}: {}", one.text);
-            one.stream.terminator.told();
+            one.dismiss(id).await.unwrap();
             drop(one);
             eventually(&what, || run.files.load().unwrap().is_empty()).await;
             eventually(&what, || !record.exists()).await;
@@ -1668,7 +1674,7 @@ exec "$guard" "$@"
                 let sessions = SessionManager::new(SessionConfig::default());
                 run.shells.restore(&sessions, None).await;
                 let page = Page::default();
-                sessions.attach_view(id, page.clone()).await.unwrap();
+                let attached = sessions.attach_view(id, page.clone()).await.unwrap();
                 eventually(&what, || {
                     let shots = page.0.lock().unwrap();
                     shots.iter().any(|shot| shot.contents.contains(words))
@@ -1681,7 +1687,8 @@ exec "$guard" "$@"
                 assert!(record.exists(), "{what}");
                 if closes {
                     // The next one has nothing to say.
-                    sessions.close(id).unwrap();
+                    sessions.confirm_display(id, attached.view).await.unwrap();
+                    sessions.close_and_wait(id).await.unwrap();
                     eventually(&what, || run.files.load().unwrap().is_empty()).await;
                 }
             }
@@ -1723,8 +1730,9 @@ fn a_stop_of_the_first_release_does_not_hide_an_unreadable_record() {
 fn a_folder_that_goes_away_meanwhile_does_not_end_a_session() {
     let Some(host) = Host::start(&[]) else { return };
     runtime().block_on(async {
-        // How many lists see the folder, and what the tab says then.
-        for (lists, words) in [(1, None), (2, Some("still runs (process "))] {
+        let words = "still runs (process ";
+        // How many lists see the folder.
+        for lists in [1, 2] {
             let what = format!("seen {lists} times");
             let script = format!(
                 r#"[ "$1" = hold-list ] || exec "$guard" "$@"
@@ -1741,14 +1749,10 @@ for n in $(seq {lists}); do mkdir "$0.$n" 2> /dev/null && exec "$guard" "$@"; do
             let program = Left(program);
             let end = one.until("nothing more comes").await;
             assert!(matches!(end, Some(TerminalEvent::Lost)), "{what}: {end:?}");
-            assert_eq!(one.text.contains("still run"), words.is_some(), "{what}");
-            assert!(words.is_none_or(|words| one.text.contains(words)), "{what}");
-            one.stream.terminator.told();
+            assert!(one.text.contains(words), "{what}: {}", one.text);
+            // The folder is gone, so nothing confirms that the warning is.
+            assert!(one.dismiss(id).await.is_err(), "{what}");
             drop(one);
-            if words.is_some() {
-                eventually(&what, || run.files.load().unwrap().is_empty()).await;
-                continue;
-            }
             tokio::time::sleep(Duration::from_secs(2)).await;
             assert_eq!(run.files.load().unwrap().len(), 1, "{what}");
             assert!(record.exists() && program.runs(), "{what}");
@@ -1759,15 +1763,15 @@ for n in $(seq {lists}); do mkdir "$0.$n" 2> /dev/null && exec "$guard" "$@"; do
             let sessions = SessionManager::new(SessionConfig::default());
             run.shells.restore(&sessions, None).await;
             let page = Page::default();
-            sessions.attach_view(id, page.clone()).await.unwrap();
+            let attached = sessions.attach_view(id, page.clone()).await.unwrap();
             eventually(&what, || {
                 let shots = page.0.lock().unwrap();
-                let words = "still runs (process ";
                 shots.iter().any(|shot| shot.contents.contains(words))
                     || String::from_utf8_lossy(&page.1.lock().unwrap()).contains(words)
             })
             .await;
-            sessions.close(id).unwrap();
+            sessions.confirm_display(id, attached.view).await.unwrap();
+            sessions.close_and_wait(id).await.unwrap();
             eventually(&what, || run.files.load().unwrap().is_empty()).await;
         }
     });
