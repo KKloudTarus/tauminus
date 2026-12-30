@@ -1770,6 +1770,13 @@ for n in $(seq {lists}); do mkdir "$0.$n" 2> /dev/null && exec "$guard" "$@"; do
                     || String::from_utf8_lossy(&page.1.lock().unwrap()).contains(words)
             })
             .await;
+            // The words come first: until the session is among the ended ones
+            // there is no warning to confirm.
+            eventually(&what, || {
+                let all = sessions.list();
+                all.iter().any(|one| one.id == id && one.end.is_some())
+            })
+            .await;
             sessions.confirm_display(id, attached.view).await.unwrap();
             sessions.close_and_wait(id).await.unwrap();
             eventually(&what, || run.files.load().unwrap().is_empty()).await;
