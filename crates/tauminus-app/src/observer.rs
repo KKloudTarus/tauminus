@@ -135,11 +135,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tauminus_domain::agent_product::AgentProduct;
 use tauminus_domain::agent_status::{
-    Activity, AgentState, Evidence, InputKind, ScreenReport, Source, Stamp, TurnResult,
+    Activity, AgentState, Evidence, HostTime, InputKind, ScreenReport, Source, Stamp, TurnResult,
     result_unseen,
 };
 use tauminus_domain::osc_status::{AgentQuestion, StatusReport, StatusState};
@@ -148,8 +148,8 @@ use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 
 use crate::ports::{
-    CliId, ObserverCapability, PaneBinding, ProbeRoot, ProcessIdentity, RuleRef, RunGeneration,
-    UnsupportedReason,
+    CliId, Clock as _, ObserverCapability, PaneBinding, ProbeRoot, ProcessIdentity, RuleRef,
+    RunGeneration, SystemClock, UnsupportedReason,
 };
 
 pub mod driver;
@@ -257,6 +257,9 @@ pub struct Observation {
     pub id: ObservationId,
     pub session: SessionId,
     pub generation: RunGeneration,
+    /// Stable chronological sort key, compared lexically: set once when the
+    /// run is created and never changed.
+    pub start_order: String,
     pub status: RunStatus,
     /// The result serial this device last showed.
     pub seen_serial: u64,
@@ -380,7 +383,7 @@ pub trait Observations: Send + Sync + 'static {
 }
 
 /// A shared hub is read the same way.
-impl<T: Observations + ?Sized> Observations for std::sync::Arc<T> {
+impl<T: Observations + ?Sized> Observations for Arc<T> {
     fn capability(&self, host: &HostRef) -> ObserverCapability {
         (**self).capability(host)
     }
@@ -445,6 +448,7 @@ pub struct ObservationHub {
     mode: ObserverMode,
     state: Mutex<HubState>,
     changes: broadcast::Sender<ObservationChange>,
+    clock: Arc<dyn Fn() -> HostTime + Send + Sync>,
 }
 
 #[derive(Default)]
@@ -476,6 +480,8 @@ struct Run {
     id: ObservationId,
     /// `None` for a run known by its reports alone.
     process: Option<ProcessIdentity>,
+    /// See [`Observation::start_order`].
+    start_order: String,
     status: RunStatus,
     /// The result serial this device last showed; 0 until it showed one.
     seen: u64,
@@ -490,6 +496,11 @@ struct Run {
     question: Option<AgentQuestion>,
 }
 
+/// This computer's wall clock, for the start order of a new run.
+fn wall_time() -> HostTime {
+    HostTime(SystemClock.unix_ms())
+}
+
 impl ObservationHub {
     pub fn new(mode: ObserverMode) -> Self {
         Self::with_capacity(mode, STREAM_CAPACITY)
@@ -497,11 +508,29 @@ impl ObservationHub {
 
     /// A hub whose subscribers may fall `capacity` changes behind.
     pub fn with_capacity(mode: ObserverMode, capacity: usize) -> Self {
+        Self::with_clock_and_capacity(mode, capacity, wall_time)
+    }
+
+    /// A hub that reads `clock` when it creates an observed run, for the
+    /// same host clock and format as managed registration.
+    pub fn with_clock(
+        mode: ObserverMode,
+        clock: impl Fn() -> HostTime + Send + Sync + 'static,
+    ) -> Self {
+        Self::with_clock_and_capacity(mode, STREAM_CAPACITY, clock)
+    }
+
+    fn with_clock_and_capacity(
+        mode: ObserverMode,
+        capacity: usize,
+        clock: impl Fn() -> HostTime + Send + Sync + 'static,
+    ) -> Self {
         let (changes, _) = broadcast::channel(capacity.max(1));
         Self {
             mode,
             state: Mutex::new(HubState::default()),
             changes,
+            clock: Arc::new(clock),
         }
     }
 
@@ -609,6 +638,7 @@ impl ObservationHub {
             touched: BTreeSet::new(),
             badges: BTreeSet::new(),
             changes: &self.changes,
+            clock: self.clock.as_ref(),
         };
         f(&mut batch)
     }
@@ -747,6 +777,7 @@ pub struct Batch<'a> {
     /// Sessions whose badge may have changed.
     badges: BTreeSet<SessionId>,
     changes: &'a broadcast::Sender<ObservationChange>,
+    clock: &'a (dyn Fn() -> HostTime + Send + Sync),
 }
 
 impl Drop for Batch<'_> {
@@ -790,11 +821,14 @@ impl Batch<'_> {
             }
             Some(_) => return Err(Rejected::IdentityChanged),
             None => {
+                let at = (self.clock)();
                 state.last_observation += 1;
                 let id = ObservationId(state.last_observation);
+                let start_order = crate::agents::order_of(at, state.last_observation);
                 pane.run = Some(Run {
                     id,
                     process: Some(process),
+                    start_order,
                     status,
                     seen: 0,
                     state: None,
@@ -1018,11 +1052,14 @@ impl Batch<'_> {
         let pane = current(&mut state.panes, &state.managed, session, generation)?;
         let opened = opens.is_some();
         if let Some(cli) = opens {
+            let at = (self.clock)();
             state.last_observation += 1;
             let id = ObservationId(state.last_observation);
+            let start_order = crate::agents::order_of(at, state.last_observation);
             pane.run = Some(Run {
                 id,
                 process: None,
+                start_order,
                 status: RunStatus::found(cli),
                 seen: 0,
                 state: None,
@@ -1434,6 +1471,7 @@ fn publish(
                 let unchanged = old.is_some_and(|old| {
                     old.session == pane.binding.session
                         && old.generation == pane.generation
+                        && old.start_order == run.start_order
                         && old.status == run.status
                         && old.seen_serial == run.seen
                         && old.request == run.request
@@ -1444,6 +1482,7 @@ fn publish(
                         id,
                         session: pane.binding.session,
                         generation: pane.generation,
+                        start_order: run.start_order.clone(),
                         status: run.status.clone(),
                         seen_serial: run.seen,
                         request: run.request,

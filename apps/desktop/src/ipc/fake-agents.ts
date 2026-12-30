@@ -406,7 +406,7 @@ export class FakeAgents implements AgentsClient {
       cancelReport: 0,
       conversation,
       tracked: plain ? ATTACHED_TRACKED : DETACHED_TRACKED,
-      startOrder: fakeStartOrder(this.#next),
+      startOrder: fakeStartOrder(this.#next, this.now),
     };
   }
 
@@ -441,9 +441,13 @@ export class FakeAgents implements AgentsClient {
   }
 }
 
-/** Order of a fake session created in the same second as its peers. */
-export function fakeStartOrder(sequence: number): string {
-  return `0000000000000000000l${sequence.toString(16).padStart(16, "0")}`;
+/** The backend's sortable start order for a fake run at `ms`. */
+export function fakeStartOrder(sequence: number, ms = 0): string {
+  const seconds = Math.floor(ms / 1000)
+    .toString(16)
+    .padStart(16, "0");
+  const millis = (ms % 1000).toString(16).padStart(3, "0");
+  return `${seconds}${millis}l${sequence.toString(16).padStart(16, "0")}`;
 }
 
 export const fakeAgents = new FakeAgents();

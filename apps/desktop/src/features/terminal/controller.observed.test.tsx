@@ -18,6 +18,7 @@ import type {
   SessionSpec,
   TerminalSession,
 } from "@/ipc/index.ts";
+import { fakeStartOrder } from "@/ipc/fake-agents.ts";
 import { FakeObservedSessions } from "@/ipc/fake-observed-sessions.ts";
 import { ObservedAgentsStore } from "@/features/agents/observed-store.ts";
 
@@ -110,6 +111,7 @@ function row(sessionId: string, cliId: string, generation = 1, n = 1): ObservedA
     rule: null,
     stale: false,
     revision: 1,
+    startOrder: fakeStartOrder(n),
   };
 }
 

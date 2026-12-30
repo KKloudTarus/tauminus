@@ -210,14 +210,18 @@ Sources, which hold the status as the rules after them say:
   after the shell's prompt comes back the screen counts only once the CLI is
   found running again. An agent started from the app is always read, and
   silence never makes it Idle.
-- In an SSH or WSL terminal, and in a macOS one, no process can be read. There
-  a CLI is known by its OSC 7501 reports alone: the report's `app` names it,
-  and it has no screen rules. The app answers the status query over SSH, never
-  over Telnet, serial or Mosh. A `clear` makes the status Unknown, and the row
-  goes 3 s later unless a report follows, or at the next prompt with shell
-  integration. Any program that prints a valid report can make such a row and
-  one notification for each cooldown; a report opens no gate, sends nothing
-  and starts nothing ([ADR 0051](adr/0051-passive-agent-observation.md)).
+- At attach, an SSH or WSL terminal, and a local terminal with no probe root
+  or an unsupported process backend, uses OSC 7501 reports alone: the report's
+  `app` names the CLI, and it has no screen rules. A local pane attached with
+  a probe root stays observer-owned if a later process read fails; a report
+  alone cannot identify its CLI before a process is bound. A local macOS
+  terminal with a usable process probe is read from its process and screen,
+  as on Windows and Linux. The app answers the status query over
+  SSH, never over Telnet, serial or Mosh. A `clear` makes the status Unknown,
+  and the row goes 3 s later unless a report follows, or at the next prompt
+  with shell integration. Any program that prints a valid report can make such
+  a row and one notification for each cooldown; a report opens no gate, sends
+  nothing and starts nothing ([ADR 0051](adr/0051-passive-agent-observation.md)).
 - Each agent's rule set is versioned, can be updated, and can be overridden
   per host (22.2).
 - **Explain status** in Session info shows the source in use, the rule that
@@ -580,6 +584,16 @@ host and shows none that it did not open.
 
 ### 7.2 New tab (the launcher)
 
+On Windows, New tab also offers installed user WSL distributions, labelled
+`<distribution> (WSL)`. Listing reads the user's registration without starting
+WSL. Helper distributions (`docker-desktop`, `docker-desktop-data`,
+`rancher-desktop`, `rancher-desktop-data` and `podman-machine-*`) and unfinished
+installations are hidden. No installed user distribution means no WSL choice.
+WSL never becomes the default shell. The chosen name is verified again at
+launch and passed as one argument. Like other explicit shell choices it is
+for this session only; restoring a saved tab uses the default shell. A kept
+WSL shell retains its report-only mode when the app attaches after restart.
+
 - The 36 by 32 px launcher opens a quick menu. Desktop project launches
   identify the host and project through the menu and action hints. Keep the
   explicit location for task checkouts, standalone hosts and phone launches.
@@ -829,8 +843,11 @@ rebound.
 - No filter bar and no search field in the Agents region; the command palette
   finds sessions by name, agent, host or project.
 - Within a group, unseen results come first, then the rest by start time,
-  oldest first. The order stays stable and never jumps with each line of
-  output.
+  oldest first. Start time is when Tauminus first recorded the run:
+  registration for an agent started from the app, and creation of the
+  observation for a run found in a terminal, including one known only by its
+  reports. A replacement run gets a new time; equal times keep a stable order.
+  The order stays stable and never jumps with each line of output.
 - Several sessions of one agent are several rows.
 - Clicking a row switches to that session: it focuses the pane that holds it,
   even when that pane is disconnected or its agent has ended. With no such pane

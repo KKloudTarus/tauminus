@@ -409,6 +409,9 @@ pub(crate) fn local_shells<R: tauri::Runtime>(
     let kept = tauri::Manager::try_state::<Arc<dyn KeptShells>>(app)
         .map(|injected| Arc::clone(&injected))
         .or(kept);
+    #[cfg(test)]
+    let launcher = tauri::Manager::try_state::<Arc<dyn PtyLauncher>>(app)
+        .map_or(launcher, |injected| Arc::clone(&injected));
     let shells =
         LocalShells::new(launcher, Arc::clone(sessions)).with_finder(Arc::new(NativeShellFinder));
     let resources = tauri::Manager::path(app).resource_dir().ok();
