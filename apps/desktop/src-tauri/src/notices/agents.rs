@@ -792,7 +792,7 @@ fn activate_click<R: Runtime>(app: &AppHandle<R>, target: Clicked) {
         Clicked::Agent(key) => activate_session(app, key),
         Clicked::Observed(click) => {
             if click.launch == app.state::<AgentNotices>().launch {
-                activate_observed(app, click.run);
+                activate_observed(app, click);
             }
         }
     }
@@ -811,13 +811,16 @@ pub(crate) fn activate_session<R: Runtime>(app: &AppHandle<R>, key: AgentKeyView
 
 /// Brings the app forward, and focuses the run's pane only while that run is
 /// there: a run that ended or was replaced has another id or none.
-fn activate_observed<R: Runtime>(app: &AppHandle<R>, run: ObservedRunView) {
+fn activate_observed<R: Runtime>(app: &AppHandle<R>, click: ObservedClick) {
     activate(app, move |app| {
         let rows = app.state::<ObservedAgents>().observations().snapshot().rows;
         rows.iter()
             .map(ObservedRunView::from)
-            .any(|now| now.observation_id == run.observation_id && now.generation >= run.generation)
-            .then_some(Clicked::Observed(run))
+            .any(|now| {
+                now.observation_id == click.run.observation_id
+                    && now.generation >= click.run.generation
+            })
+            .then_some(Clicked::Observed(click))
     });
 }
 
@@ -832,8 +835,8 @@ fn activate<R: Runtime>(
             let lifecycle = handle.state::<crate::lifecycle::LifecycleState>();
             match target {
                 Clicked::Agent(key) => lifecycle.open_agent_notice(key),
-                Clicked::Observed(run) => {
-                    lifecycle.open_observed_notice(run.observation_id, run.generation);
+                Clicked::Observed(click) => {
+                    lifecycle.open_observed_notice(click.run.observation_id, click.run.generation);
                 }
             }
         }
@@ -1210,6 +1213,15 @@ pub(crate) mod tests {
         _scratch: crate::ipc_tests::Scratch,
     }
 
+    /// A click on the notice this launch showed for `run`.
+    fn open_run(desk: &Desk, run: ObservedRunView) {
+        let notices = desk.app.state::<AgentNotices>();
+        activate_click(
+            desk.app.handle(),
+            notices.click(&NoticeTarget::Observed(run)),
+        );
+    }
+
     /// The desk and the runtime with the paused clock. Agents are opened
     /// before the runtime is entered, as their helpers block on the app's.
     fn desk(name: &str) -> (Desk, tokio::runtime::Runtime) {
@@ -1566,12 +1578,12 @@ pub(crate) mod tests {
                 let NoticeTarget::Observed(run) = target else {
                     unreachable!()
                 };
-                activate_observed(desk.app.handle(), run.clone());
+                open_run(&desk, run.clone());
                 assert!(desk.app.state::<LifecycleState>().in_tray());
                 if !matches!(case, Replaced) {
                     desk.producer.found(session, next, "codex", pid).unwrap();
                 }
-                activate_observed(desk.app.handle(), run);
+                open_run(&desk, run);
                 assert!(desk.app.state::<LifecycleState>().in_tray());
                 if matches!(case, Exited | CoolingDown | Replaced) {
                     desk.run_says(session, next, 2, StatusState::Blocked(None));
@@ -3118,7 +3130,7 @@ pub(crate) mod tests {
         for session in [1, 2] {
             let (id, _) = desk.find(session);
             let run = ObservedRunView::from(&observed_run(desk.app.handle(), id).unwrap());
-            activate_observed(desk.app.handle(), run.clone());
+            open_run(&desk, run.clone());
             clicks.push(LifecycleEvent::ObservedNoticeOpened {
                 observation_id: run.observation_id,
                 generation: run.generation,
