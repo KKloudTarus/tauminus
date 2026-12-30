@@ -34,10 +34,9 @@ function RetainedTerminals({ shell }: { shell: Workbench }) {
         <Button
           key={paneId}
           onClick={() => {
-            shell.workspace.returnRetained(paneId);
+            shell.tabs.returnRetained(paneId);
             close();
             shell.savedWorkspaces.closeStart();
-            shell.focusActivePane();
           }}
         >
           {tab.name || terminal.title || "Terminal"} ·{" "}

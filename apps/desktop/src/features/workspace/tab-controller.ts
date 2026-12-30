@@ -142,8 +142,10 @@ export class TabController {
     });
     const last = this.#lastTab.get(placeKey(project.host, project.id));
     const tab = mine.find((t) => t.id === last) ?? mine[0];
+    // Choosing a project with no tab shown returns to its file without a terminal choice.
+    const active = this.#app.workspace.activeTab !== undefined;
     if (tab) {
-      this.showTab(tab.id, undefined, { chosen });
+      this.showTab(tab.id, undefined, { chosen: chosen && active });
       return;
     }
     this.#app.savedWorkspaces.supersede();
@@ -172,7 +174,29 @@ export class TabController {
     if (this.#state.pickedProject !== undefined) {
       this.#app.setState({ ...this.#state, pickedProject: undefined });
     }
-    this.#app.focusActivePane(mayFocus);
+    if (chosen) this.#completeChoice(mayFocus);
+    else this.#app.focusActivePane(mayFocus);
+  }
+
+  /** Shows a tab and one of its panes as an explicit choice, then phases the keyboard in after it. */
+  showTabPane(tabId: string, paneId: PaneId, mayFocus?: () => boolean): void {
+    this.showTab(tabId, mayFocus);
+    if (this.#app.workspace.activeTab?.id !== tabId) return;
+    this.#app.finishPick(() => this.focusPane(paneId, { chosen: false, focusTerminal: true }));
+  }
+
+  /** Moves the active tab a step in its group, as an explicit choice. */
+  cycleTab(delta: number): void {
+    this.#app.workspace.cycleTab(delta);
+    if (this.#app.workspace.activeTab) this.#completeChoice();
+  }
+
+  /** Returns a retained terminal to a tab, as an explicit choice. */
+  returnRetained(paneId: PaneId): void {
+    this.#app.workspace.returnRetained(paneId);
+    const tab = this.#app.workspace.activeTab;
+    if (!tab || !paneIds(tab.root).includes(paneId)) return;
+    this.#completeChoice();
   }
 
   openPreview(project: Pick<ProjectView, "id" | "host">, rule?: string): void {
@@ -198,7 +222,6 @@ export class TabController {
   showTabFromPalette(tabId: string): void {
     this.showTab(tabId);
     if (this.#app.workspace.activeTab?.id !== tabId) return;
-    this.sendFileBehind(tabId);
     this.revealTab(tabId);
   }
 
@@ -824,7 +847,7 @@ export class TabController {
     if (this.#state.maximized !== undefined)
       this.#app.setState({ ...this.#state, maximized: undefined });
     const opened = this.#app.workspace.split(direction, sibling);
-    if (opened.ok) this.#showChosenPane();
+    if (opened.ok) this.#completeChoice();
     return this.#app.say(opened);
   }
 
@@ -842,17 +865,42 @@ export class TabController {
     const next = neighbor(tab.root, tab.focused, side);
     if (!next) return;
     this.#app.workspace.focusPane(next, { focusTerminal: false });
-    this.#showChosenPane();
+    this.#completeChoice();
   }
 
-  #showChosenPane(): void {
+  /** Chooses a pane by a direct gesture: explicit desktop choices complete through the shared rule. */
+  focusPane(
+    paneId: PaneId,
+    { focusTerminal = true, chosen = true }: { focusTerminal?: boolean; chosen?: boolean } = {},
+  ): void {
+    const known = this.#app.workspace
+      .getSnapshot()
+      .tabs.some((tab) => paneIds(tab.root).includes(paneId));
+    if (!known) return;
+    if (!chosen) {
+      this.#app.workspace.focusPane(paneId, { focusTerminal, chosen: false });
+      return;
+    }
+    if (this.#app.windowLayout.isPhone) {
+      this.#app.workspace.focusPane(paneId, { focusTerminal, chosen: true });
+      return;
+    }
+    this.#app.workspace.focusPane(paneId, { focusTerminal: false, chosen: true });
+    if (focusTerminal) this.#completeChoice();
+    else {
+      const tab = this.#app.workspace.activeTab;
+      if (tab) this.sendFileBehind(tab.id);
+    }
+  }
+
+  #completeChoice(mayFocus?: () => boolean): void {
     const tab = this.#app.workspace.activeTab;
     if (!this.#app.windowLayout.isPhone && tab) this.sendFileBehind(tab.id);
-    this.#app.focusActivePane();
+    this.#app.focusActivePane(mayFocus);
   }
 
   opened(opened: Opened): Opened {
-    if (opened.ok) this.#app.focusActivePane();
+    if (opened.ok) this.#completeChoice();
     return this.#app.say(opened);
   }
 

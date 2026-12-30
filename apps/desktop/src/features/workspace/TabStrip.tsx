@@ -532,8 +532,7 @@ function TabItem({
           {...menu.triggerProps}
           onClick={() => {
             onPick?.();
-            workspace.activateTab(tab.id);
-            shell.focusActivePane();
+            shell.tabs.showTab(tab.id);
           }}
           // After the frame in which the click focuses the pane, or the
           // field would open and at once lose its focus to the pane.
@@ -558,8 +557,7 @@ function TabItem({
             } else if (event.key === "Enter" || event.key === " ") {
               event.preventDefault();
               onPick?.();
-              workspace.activateTab(tab.id);
-              shell.focusActivePane();
+              shell.tabs.showTab(tab.id);
             } else {
               onKeyDown(event);
             }

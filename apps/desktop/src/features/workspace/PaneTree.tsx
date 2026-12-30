@@ -564,18 +564,33 @@ function TerminalPane({
         sharePreview &&
           "after:pointer-events-none after:absolute after:inset-0 after:z-[3] after:rounded-[inherit] after:border after:border-[var(--tm-share)]",
       )}
-      onPointerDown={() => workspace.focusPane(paneId)}
+      onPointerDown={(event) => {
+        const root = pane.current;
+        if (!root || !terminalOwnsTarget(event.target, root, false)) return;
+        if (shell) shell.tabs.focusPane(paneId);
+        else workspace.focusPane(paneId);
+      }}
       onFocusCapture={(event) => {
         // The person moved the keyboard here from another control. The pane and its question
         // take it by themselves, the rest of a pick was counted with it, and a window that comes
         // back names no control the focus left.
+        const root = pane.current;
+        const terminal = root !== null && terminalOwnsTarget(event.target, root, true);
         const chosen =
+          terminal &&
           !takingFocus.current &&
           !shell?.finishingPick &&
           event.relatedTarget !== null &&
           !event.target.closest("dialog");
-        if (!focused) workspace.focusPane(paneId, { focusTerminal: false, chosen });
-        else if (chosen) workspace.noteChoice();
+        if (terminal && chosen) {
+          if (shell) shell.tabs.focusPane(paneId, { focusTerminal: false, chosen: true });
+          else workspace.focusPane(paneId, { focusTerminal: false, chosen: true });
+        } else if (!focused) {
+          // A control in this pane or an automatic focus selects the pane only.
+          const options = { focusTerminal: false, chosen: false };
+          if (shell) shell.tabs.focusPane(paneId, options);
+          else workspace.focusPane(paneId, options);
+        }
       }}
     >
       {shell && <ShareBar shell={shell} tabId={tabId} paneId={paneId} />}
@@ -636,6 +651,21 @@ function TerminalPane({
 }
 
 const noSubscribe = (): (() => void) => () => {};
+
+/** Controls in a pane own their pointer and focus; only the terminal surface selects it. */
+const PANE_CONTROL =
+  "button, a[href], input, select, textarea, [contenteditable='true'], [role='button'], [role='dialog'], [role='combobox'], [role='listbox'], [role='menu'], [role='option'], dialog, [data-share-bar], [data-pane-controls], [data-block-obstacle]";
+
+function terminalOwnsTarget(
+  target: EventTarget | null,
+  pane: HTMLElement,
+  focusOnly: boolean,
+): boolean {
+  if (!(target instanceof Element) || !pane.contains(target)) return false;
+  if (target.closest(".xterm, .terminal-host")) return true;
+  if (focusOnly) return false;
+  return target.closest(PANE_CONTROL) === null;
+}
 
 /**
  * Maximize (or Restore) and Close in a pane's top right corner, over the

@@ -382,24 +382,6 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
       }
     }
   }, [projectId, openPath, shell, phone, activeTabId, openFromTab]);
-  // Selecting a session in the same project, including its first terminal,
-  // sends the open file behind the tabs. A diff or preview tab covers
-  // the file by itself, so going there and back leaves the file in front, as
-  // the tab that was selected. Each project keeps whether its file was in front.
-  const shownTab = useRef({ id: activeTabId, project: projectId, view: viewKey });
-  useEffect(() => {
-    const before = shownTab.current;
-    shownTab.current = { id: activeTabId, project: projectId, view: viewKey };
-    if (
-      before.id !== activeTabId &&
-      activeTabId !== undefined &&
-      before.project === projectId &&
-      before.view === undefined &&
-      viewKey === undefined &&
-      projectId
-    )
-      shell.tabs.setFileBehind(projectId, true);
-  }, [activeTabId, projectId, viewKey, shell, shownTab]);
   const diffProject = active?.diff
     ? projects.projects.find((p) => p.id === active.project)
     : undefined;
@@ -910,11 +892,17 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
                             // The corner buttons act on their own pane, focused first.
                             onMaximize: (paneId: string) => {
                               if (maximized !== active.id)
-                                workspace.focusPane(paneId, { focusTerminal: false });
+                                workspace.focusPane(paneId, {
+                                  focusTerminal: false,
+                                  chosen: false,
+                                });
                               shell.tabs.toggleMaximize(active.id);
                             },
                             onClosePane: (paneId: string) => {
-                              workspace.focusPane(paneId, { focusTerminal: false });
+                              workspace.focusPane(paneId, {
+                                focusTerminal: false,
+                                chosen: false,
+                              });
                               shell.tabs.requestClosePane();
                             },
                           })}

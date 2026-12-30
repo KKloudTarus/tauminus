@@ -1187,10 +1187,8 @@ export class SavedWorkspaces {
     if (!mayFocus()) return;
     // One that was open before would stay in front while the agent gets its keys.
     dismissFloating();
-    this.#app.tabs.showTab(tabId, mayFocus);
-    // Its project's open file would cover it, also when the tab was the selected one.
-    this.#app.tabs.sendFileBehind(tabId);
-    this.#app.finishPick(() => this.#app.workspace.focusPane(pane));
+    // The shared choice puts its project's file behind the tab before focusing its pane.
+    this.#app.tabs.showTabPane(tabId, pane, mayFocus);
   }
 
   /** The agents being given a tab, so a second click waits for the first. */

@@ -285,20 +285,13 @@ export function registerCommands(shell: Workbench): void {
     },
     needTab,
   );
-  add(
-    "tab.next",
-    "Next tab",
-    "Project & sessions",
-    [],
-    refocus(() => w.cycleTab(1)),
-    needTab,
-  );
+  add("tab.next", "Next tab", "Project & sessions", [], () => shell.tabs.cycleTab(1), needTab);
   add(
     "tab.previous",
     "Previous tab",
     "Project & sessions",
     [],
-    refocus(() => w.cycleTab(-1)),
+    () => shell.tabs.cycleTab(-1),
     needTab,
   );
   add(

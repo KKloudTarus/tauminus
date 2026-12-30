@@ -32,6 +32,7 @@ import { fakeVault } from "@/ipc/fake-vault.ts";
 import { fakeWorkspace } from "@/ipc/fake-workspace.ts";
 import { type PaneId, paneIds } from "@/features/workspace/layout.ts";
 import { HOME_TERMINAL } from "@/features/workspace/workspace.ts";
+import { sharesOf } from "@/features/workspace/share.ts";
 
 const shells: Workbench[] = [];
 beforeEach(() => fakeAgents.reset());
@@ -163,6 +164,7 @@ async function paneless({
   strict = false,
   inspectNotes = false,
   autoSave = false,
+  remoteShop = false,
 }: {
   agentIn?: "Home" | "shop";
   notes?: boolean;
@@ -170,20 +172,31 @@ async function paneless({
   strict?: boolean;
   inspectNotes?: boolean;
   autoSave?: boolean;
+  remoteShop?: boolean;
 } = {}) {
   const backend = new Listed();
   const hosts = fakeHosts();
   await hosts.saveHost({ label: "dev", address: "dev.test", tags: [] });
   const saved = (await hosts.list()).hosts;
+  const dev = saved[0]!;
   const projects = fakeProjects({
     home: "/home/me",
-    folders: [
-      { host: null, path: "/home/me" },
-      { host: null, path: "/home/me/shop" },
-    ],
+    folders: remoteShop
+      ? [
+          { host: null, path: "/home/me" },
+          { host: dev.id, path: "/srv/shop" },
+        ]
+      : [
+          { host: null, path: "/home/me" },
+          { host: null, path: "/home/me/shop" },
+        ],
     hosts: () => saved.map((host) => host.id),
   });
-  const { added: shop } = await projects.add({ path: "/home/me/shop", name: "shop" });
+  const { added: shop } = await projects.add(
+    remoteShop
+      ? { host: dev.id, path: "/srv/shop", name: "shop" }
+      : { path: "/home/me/shop", name: "shop" },
+  );
   const lifecycle = new FakeLifecycle();
   const observed = new FakeObservedAgents();
   const app = new Workbench({
@@ -259,6 +272,11 @@ const codexRow = () => rowButton(/^Codex\./u);
 const devRow = () => page.getByRole("treeitem", { name: /^dev/u });
 const find = () => page.getByRole("textbox", { name: "Find", exact: true });
 const notesText = () => page.getByRole("textbox", { name: "Edit notes.txt" });
+const currentHostsRow = () =>
+  page
+    .getByRole("treeitem")
+    .elements()
+    .find((el) => el.getAttribute("aria-current") === "page");
 const paneWithKeyboard = () => document.activeElement?.closest("[data-pane-id]") ?? undefined;
 const paneView = (pane: PaneId) => document.querySelector<HTMLElement>(`[data-pane-id="${pane}"]`);
 
@@ -776,8 +794,8 @@ describe("Home's open file, with shop shown, when a Home agent is picked", () =>
   });
 });
 
-async function notesOverReleaseReview(inspectNotes = false, strict = false) {
-  const made = await paneless({ notes: true, inspectNotes, strict });
+async function notesOverReleaseReview(inspectNotes = false, strict = false, autoSave = false) {
+  const made = await paneless({ notes: true, inspectNotes, strict, autoSave });
   const work = await openedWork(made.app);
   made.app.workspace.renameTab(work.tabId, "Release review");
   made.app.tabs.showTab(work.tabId);
@@ -2852,7 +2870,7 @@ describe("desktop pane commands with plans.txt waiting behind notes.txt", () => 
     ["Focus pane on the left", 2, true, "after"],
     ["Focus pane on the left", 2, false, "after"],
   ] as const)(
-    "%s with auto save %s chosen %s the write returns keeps the file behind and gives only the chosen pane one key",
+    "%s with pane count %s and auto save %s chosen %s the write returns keeps the file behind and gives only the chosen pane one key",
     async (command, panes, autoSave, when) => {
       expect.hasAssertions();
       const made = await desktopKeptPlansBehindSave(autoSave, panes);
@@ -3037,5 +3055,416 @@ describe("opens that must not cancel an incoming file choice", () => {
       expect(made.app.workspace.activeTab?.kind).toBe("preview");
       expect(made.app.workspace.split("column").ok).toBe(false);
     });
+  });
+});
+
+/** Opens the real actions menu of the active terminal tab. */
+async function openTerminalMenu(app: Workbench) {
+  const name = app.tabNames.nameOf(app.workspace.activeTab!.id) || "Terminal";
+  await page.getByRole("tab", { name, exact: true }).click({ button: "right" });
+  const menu = page.getByRole("menu", { name: `Actions for ${name}` });
+  await expect.element(menu).toBeVisible();
+  return menu;
+}
+
+describe("real terminal tab menu splits refused for room keep the save question", () => {
+  it.each([
+    ["Split Right", { width: 0, height: 1000 }, "No room for another pane side by side"],
+    ["Split Down", { width: 1000, height: 0 }, "No room for another pane top and bottom"],
+  ] as const)(
+    "%s keeps both panes, the visible question and only u saved",
+    async (item, area, reason) => {
+      expect.hasAssertions();
+      const made = await desktopKeptPlansBehindSave(true);
+      await releaseLookupBeforePaneChoice(made);
+      made.app.tabs.setWorkArea({ width: area.width, height: area.height });
+      const before = made.app.workspace.activeTab!;
+      const panes = paneIds(before.root);
+      const menu = await openTerminalMenu(made.app);
+      await menu.getByRole("menuitem", { name: item }).click();
+      await expect.element(page.getByRole("alert").filter({ hasText: reason })).toBeVisible();
+      expect(paneIds(made.app.workspace.activeTab!.root)).toEqual(panes);
+      expect(made.app.workspace.activeTab!.id).toBe(before.id);
+      await expect.element(notesText()).toBeVisible();
+      expect(made.app.getState().filesBehind.has("home")).toBe(false);
+      made.saving.release();
+      await expectSaveSettled(made);
+      await settle();
+      made.timers!.run();
+      await settle();
+      expect(made.saving.save).toHaveBeenCalledTimes(1);
+      const saved = await openedText(made.files!, "notes.txt");
+      expect(new TextDecoder().decode(saved.bytes)).toBe(`${made.base}u`);
+      expectPlansQuestion(made);
+      await expect
+        .element(page.getByRole("dialog", { name: "Unsaved changes in notes.txt" }))
+        .toBeVisible();
+      expect(made.view.state.doc.toString()).toBe(`${made.base}uv`);
+    },
+  );
+});
+
+describe("real terminal tab menu splits with plans.txt waiting behind notes.txt", () => {
+  it.each(["Split Right", "Split Down"] as const)(
+    "%s sends the file behind and gives only the chosen pane one key",
+    async (item) => {
+      expect.hasAssertions();
+      const made = await desktopKeptPlansBehindSave(true);
+      await releaseLookupBeforePaneChoice(made);
+      const oldPanes = made.oldPanes;
+      const menu = await openTerminalMenu(made.app);
+      await menu.getByRole("menuitem", { name: item }).click();
+      const tab = made.app.workspace.activeTab!;
+      const chosen = paneIds(tab.root).find((pane) => !oldPanes.includes(pane))!;
+      const other = oldPanes[0]!;
+      expect(tab.focused).toBe(chosen);
+      await expectChosenPaneOnlyJ(made, chosen, other);
+      await expectAutoNotesSaved(made);
+    },
+  );
+});
+
+/** Picks Home or the Release review tab row in the real Hosts tree. */
+async function chooseHostsHomeTerminal(
+  surface: "expanded Home tab row" | "collapsed Home project row",
+  activation: "click" | "Enter",
+) {
+  const expanded = surface.startsWith("expanded");
+  if (expanded) await page.getByRole("button", { name: "Show tabs in Home" }).click();
+  const row = expanded
+    ? page.getByRole("treeitem", { name: "Release review", exact: true })
+    : page.getByRole("treeitem", { name: "Home", exact: true });
+  await settle();
+  row.element().focus();
+  await expect.element(row).toHaveFocus();
+  if (activation === "click") await row.click();
+  else await userEvent.keyboard("{Enter}");
+}
+
+/** The selected Release review pane is focused, gets one j, and the file is behind. */
+async function expectReleaseReviewTakesOnlyJ(made: {
+  app: Workbench;
+  backend: Listed;
+  work: { pane: PaneId };
+}) {
+  const pane = made.work.pane;
+  await waitFor(() => expect(paneView(pane)?.checkVisibility()).toBe(true));
+  await waitFor(() => expect(paneView(pane)?.contains(document.activeElement)).toBe(true));
+  await waitFor(() => expect(notesText().query()?.checkVisibility() ?? false).toBe(false));
+  await settle();
+  window.tauminusSentToHost = [];
+  await userEvent.keyboard("j");
+  await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
+}
+
+/** Notes.txt with a held u auto save, v typed, and plans.txt queued behind the write. */
+async function releaseReviewQueuedSave() {
+  const made = await notesOverReleaseReview(true, false, true);
+  made.app.tabs.fileTab("home", "plans.txt", "keep");
+  made.view.dispatch({ selection: { anchor: made.view.state.doc.length } });
+  made.view.focus();
+  const saving = holdFileSave(made.files!);
+  await userEvent.keyboard("u");
+  await expect.poll(() => saving.save.mock.calls.length, { timeout: 3000 }).toBe(1);
+  const timers = holdAutoSave();
+  await userEvent.keyboard("v");
+  const base = made.text;
+  expect(made.view.state.doc.toString()).toBe(`${base}uv`);
+  let releaseLookup!: () => void;
+  const lookup = new Promise<string>((resolve) => {
+    releaseLookup = () => resolve("test");
+  });
+  const context = vi.spyOn(made.inspector!.client, "context").mockReturnValue(lookup);
+  onTestFinished(() => context.mockRestore());
+  const opened = vi.spyOn(made.editor!, "open");
+  onTestFinished(() => opened.mockRestore());
+  await page.getByRole("tab", { name: "plans.txt, file", exact: true }).click();
+  await waitFor(() => expect(context).toHaveBeenCalled());
+  releaseLookup();
+  await waitFor(() =>
+    expect(opened).toHaveBeenCalledWith(expect.objectContaining({ path: "plans.txt" })),
+  );
+  return { ...made, base, saving, timers };
+}
+
+const HOSTS_HOME_CHOICES = [
+  ["expanded Home tab row", "click"],
+  ["expanded Home tab row", "Enter"],
+  ["collapsed Home project row", "click"],
+  ["collapsed Home project row", "Enter"],
+] as const;
+
+describe("Hosts selections of Release review with a clean notes.txt in front", () => {
+  it.each(HOSTS_HOME_CHOICES)(
+    "%s chosen by %s sends the file behind and gives the terminal one key",
+    async (surface, activation) => {
+      expect.hasAssertions();
+      const made = await notesOverReleaseReview(true);
+      const text = made.view.state.doc.toString();
+      await chooseHostsHomeTerminal(surface, activation);
+      await expectReleaseReviewTakesOnlyJ(made);
+      expect(made.view.state.doc.toString()).toBe(text);
+      expect(made.editor!.getSnapshot().asking).toBeUndefined();
+      expect(made.editor!.getSnapshot().docs.get("home")).toMatchObject({
+        path: "notes.txt",
+        dirty: false,
+      });
+    },
+  );
+});
+
+describe("Hosts selections of Release review with plans.txt queued behind notes.txt", () => {
+  it.each(HOSTS_HOME_CHOICES)(
+    "%s chosen by %s sends the file behind, saves uv and leaves no question",
+    async (surface, activation) => {
+      expect.hasAssertions();
+      const made = await releaseReviewQueuedSave();
+      await chooseHostsHomeTerminal(surface, activation);
+      await expectReleaseReviewTakesOnlyJ(made);
+      made.saving.release();
+      await waitFor(() => expect(made.editor!.getSnapshot().docs.get("home")?.saving).toBe(false));
+      made.timers.run();
+      await expect.poll(() => made.saving.save.mock.calls.length, { timeout: 3000 }).toBe(2);
+      await waitFor(() => expect(made.editor!.getSnapshot().docs.get("home")?.dirty).toBe(false));
+      expect(made.editor!.getSnapshot().asking).toBeUndefined();
+      expect(made.view.state.doc.toString()).toBe(`${made.base}uv`);
+      const saved = await openedText(made.files!, "notes.txt");
+      expect(new TextDecoder().decode(saved.bytes)).toBe(`${made.base}uv`);
+    },
+  );
+});
+
+describe("a new local terminal from This computer after picking remote shop", () => {
+  it("sends Home's file behind and gives the new terminal one key", async () => {
+    expect.hasAssertions();
+    const made = await paneless({
+      notes: true,
+      inspectNotes: true,
+      autoSave: true,
+      remoteShop: true,
+    });
+    const work = await openedWork(made.app);
+    made.app.workspace.renameTab(work.tabId, "Release review");
+    made.app.tabs.showTab(work.tabId);
+    await waitFor(() => expect(made.app.workspace.activeTab?.id).toBe(work.tabId));
+    made.app.tabs.setFileBehind("home", false);
+    await expect.element(notesText()).toBeVisible();
+    const shop = made.app.projects.getSnapshot().projects.find((p) => p.name === "shop")!;
+    expect(shop.host).not.toBeNull();
+    await page.getByRole("treeitem", { name: "shop", exact: true }).click();
+    await waitFor(() => expect(made.app.getState().pickedProject).toBe(shop.id));
+    await page.getByRole("button", { name: "More actions for This computer" }).click();
+    await page.getByRole("menuitem", { name: "New terminal" }).click();
+    const tab = made.app.workspace.activeTab!;
+    expect(tab).toMatchObject({ host: null, project: "home", kind: "terminal" });
+    const pane = tab.focused;
+    await waitFor(() =>
+      expect(made.app.workspace.terminal(pane)?.getStatus().kind).toBe("running"),
+    );
+    await waitFor(() => expect(paneView(pane)?.checkVisibility()).toBe(true));
+    await waitFor(() => expect(paneView(pane)?.contains(document.activeElement)).toBe(true));
+    await waitFor(() => expect(notesText().query()?.checkVisibility() ?? false).toBe(false));
+    await settle();
+    window.tauminusSentToHost = [];
+    await userEvent.keyboard("j");
+    await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
+    expect(made.editor!.getSnapshot().asking).toBeUndefined();
+    expect(made.editor!.getSnapshot().docs.get("home")).toMatchObject({
+      path: "notes.txt",
+      dirty: false,
+    });
+    const saved = await openedText(made.files!, "notes.txt");
+    expect(new TextDecoder().decode(saved.bytes)).toBe("list (\nlist two\n");
+  });
+});
+
+async function chooseStripReleaseReview(activation: "click" | "Enter") {
+  const tab = page.getByRole("tab", { name: "Release review", exact: true });
+  await settle();
+  tab.element().focus();
+  await expect.element(tab).toHaveFocus();
+  if (activation === "click") await tab.click();
+  else await userEvent.keyboard("{Enter}");
+}
+
+describe("the selected Release review tab in the strip with clean notes.txt in front", () => {
+  it.each(["click", "Enter"] as const)(
+    "%s sends the file behind and gives the terminal one key",
+    async (activation) => {
+      expect.hasAssertions();
+      const made = await notesOverReleaseReview(true);
+      const text = made.view.state.doc.toString();
+      await chooseStripReleaseReview(activation);
+      await expectReleaseReviewTakesOnlyJ(made);
+      expect(made.view.state.doc.toString()).toBe(text);
+      expect(made.editor!.getSnapshot().asking).toBeUndefined();
+      expect(made.editor!.getSnapshot().docs.get("home")).toMatchObject({
+        path: "notes.txt",
+        dirty: false,
+      });
+    },
+  );
+});
+
+describe("the collapsed sidebar flyout with clean notes.txt in front", () => {
+  it("selecting Release review sends the file behind and gives the terminal one key", async () => {
+    expect.hasAssertions();
+    const made = await notesOverReleaseReview(true);
+    const text = made.view.state.doc.toString();
+    made.app.windowLayout.setSidebar({ form: "rail", width: 300 });
+    await expect.element(page.getByRole("navigation", { name: "Hosts (collapsed)" })).toBeVisible();
+    await page.getByRole("button", { name: /^This computer, local/u }).click();
+    const fly = page.getByRole("dialog", { name: "This computer projects and tabs" });
+    await expect.element(fly).toBeVisible();
+    await fly.getByRole("button", { name: "Release review", exact: true }).click();
+    await expectReleaseReviewTakesOnlyJ(made);
+    expect(made.view.state.doc.toString()).toBe(text);
+    expect(made.editor!.getSnapshot().asking).toBeUndefined();
+    expect(made.editor!.getSnapshot().docs.get("home")).toMatchObject({
+      path: "notes.txt",
+      dirty: false,
+    });
+  });
+});
+
+describe("the host tree after a startup notice's first agent list answers", () => {
+  it("does not report a missing row once the agent's row commits", async () => {
+    expect.hasAssertions();
+    const release = holdFirstList();
+    const made = await paneless({ startupNotice: true });
+    const missed: string[] = [];
+    const notify = made.app.hosts.notify.bind(made.app.hosts);
+    const spy = vi.spyOn(made.app.hosts, "notify").mockImplementation((text) => {
+      missed.push(text);
+      notify(text);
+    });
+    onTestFinished(() => spy.mockRestore());
+    release();
+    await waitFor(() => expect(made.backend.attached).toEqual(["session-1"]));
+    await waitFor(() => expect(made.app.workspace.activeTab?.kind).toBe("agent"));
+    await waitFor(() => expect(currentHostsRow()).toBeDefined());
+    await new Promise(requestAnimationFrame);
+    await settle();
+    expect(missed).not.toContain("The active tab has no row in the host tree");
+    expect(currentHostsRow()).toBeDefined();
+  });
+});
+
+async function twoPaneQueuedFileBehind() {
+  const made = await desktopKeptPlansBehindSave(true, 2);
+  await releaseLookupBeforePaneChoice(made);
+  made.app.tabs.setFileBehind("home", true);
+  await waitFor(() => expect(notesText().query()?.checkVisibility() ?? false).toBe(false));
+  const left = made.oldPanes.find((id) => id !== made.focusedBefore)!;
+  const right = made.focusedBefore;
+  await waitFor(() => expect(paneView(left)?.checkVisibility()).toBe(true));
+  return { ...made, left, right };
+}
+
+async function focusPaneLayoutControl() {
+  const control = page.getByRole("button", { name: "Pane layout", exact: true });
+  control.element().focus();
+  await expect.element(control).toHaveFocus();
+}
+
+async function expectQueuedQuestionKept(made: Awaited<ReturnType<typeof twoPaneQueuedFileBehind>>) {
+  made.saving.release();
+  await expectSaveSettled(made);
+  await settle();
+  expect(made.editor!.getSnapshot().asking?.next).toBe("plans.txt");
+  expect(made.app.getState().filesBehind.has("home")).toBe(true);
+  expect(made.view.state.doc.toString()).toBe(`${made.base}uv`);
+  made.timers!.run();
+  await settle();
+  expect(made.saving.save).toHaveBeenCalledTimes(1);
+  const saved = await openedText(made.files!, "notes.txt");
+  expect(new TextDecoder().decode(saved.bytes)).toBe(`${made.base}u`);
+  made.app.tabs.setFileBehind("home", false);
+  await expect
+    .element(page.getByRole("dialog", { name: "Unsaved changes in notes.txt" }))
+    .toBeVisible();
+}
+
+describe("controls inside a pane while a dirty file wait is queued", () => {
+  it("cancelling pane corner Close keeps the pending question, file and edit", async () => {
+    expect.hasAssertions();
+    const made = await twoPaneQueuedFileBehind();
+    const leftPane = page.elementLocator(paneView(made.left)!);
+    await leftPane.hover();
+    await focusPaneLayoutControl();
+    window.tauminusSentToHost = [];
+    await leftPane.getByRole("button", { name: "Close pane" }).click();
+    const dialog = page.getByRole("dialog");
+    await expect.element(dialog).toBeVisible();
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect.element(dialog).not.toBeInTheDocument();
+    expect(window.tauminusSentToHost).toEqual([]);
+    expect(paneIds(made.app.workspace.activeTab!.root)).toHaveLength(2);
+    await expectQueuedQuestionKept(made);
+  });
+
+  it("pane corner Maximize keeps the pending question, file and edit", async () => {
+    expect.hasAssertions();
+    const made = await twoPaneQueuedFileBehind();
+    const leftPane = page.elementLocator(paneView(made.left)!);
+    await leftPane.hover();
+    await focusPaneLayoutControl();
+    window.tauminusSentToHost = [];
+    await leftPane.getByRole("button", { name: "Maximize pane" }).click();
+    await waitFor(() =>
+      expect(made.app.getState().maximized).toBe(made.app.workspace.activeTab!.id),
+    );
+    expect(window.tauminusSentToHost).toEqual([]);
+    await expectQueuedQuestionKept(made);
+  });
+
+  it("closing the ShareBar Manage dialog keeps the pending question, file and edit", async () => {
+    expect.hasAssertions();
+    const made = await twoPaneQueuedFileBehind();
+    sharesOf(made.app).start(made.right, { scope: "now", linkExpiry: "1h" });
+    const bar = page.getByRole("region", { name: "Session sharing preview" });
+    await expect.element(bar).toBeVisible();
+    await focusPaneLayoutControl();
+    window.tauminusSentToHost = [];
+    await bar.getByRole("button", { name: "Manage…" }).click();
+    const dialog = page.getByRole("dialog", { name: "Session sharing preview" });
+    await expect.element(dialog).toBeVisible();
+    await dialog.getByRole("button", { name: "Done" }).click();
+    await expect.element(dialog).not.toBeInTheDocument();
+    expect(window.tauminusSentToHost).toEqual([]);
+    expect(sharesOf(made.app).get(made.right)?.active).toBe(true);
+    await expectQueuedQuestionKept(made);
+  });
+});
+
+describe("keyboard focus entering an already selected terminal with queued navigation", () => {
+  it("takes one exact j, cancels the pending open and keeps the file uv", async () => {
+    expect.hasAssertions();
+    const made = await releaseReviewQueuedSave();
+    made.app.tabs.setFileBehind("home", true);
+    await waitFor(() => expect(notesText().query()?.checkVisibility() ?? false).toBe(false));
+    const control = page.getByRole("button", { name: "Pane layout", exact: true });
+    control.element().focus();
+    await expect.element(control).toHaveFocus();
+    const pane = paneView(made.work.pane)!;
+    for (let step = 0; step < 8 && !pane.contains(document.activeElement); step += 1) {
+      // oxlint-disable-next-line no-await-in-loop -- keyboard focus moves one step at a time
+      await userEvent.tab();
+    }
+    expect(pane.contains(document.activeElement)).toBe(true);
+    expect(made.app.workspace.activeTab?.focused).toBe(made.work.pane);
+    window.tauminusSentToHost = [];
+    await userEvent.keyboard("j");
+    await waitFor(() => expect(sentToTerminals(made.backend)).toEqual(["j"]));
+    expect(made.view.state.doc.toString()).toBe(`${made.base}uv`);
+    made.saving.release();
+    await waitFor(() => expect(made.editor!.getSnapshot().docs.get("home")?.saving).toBe(false));
+    made.timers.run();
+    await expect.poll(() => made.saving.save.mock.calls.length, { timeout: 3000 }).toBe(2);
+    await waitFor(() => expect(made.editor!.getSnapshot().docs.get("home")?.dirty).toBe(false));
+    expect(made.editor!.getSnapshot().asking).toBeUndefined();
+    expect(made.view.state.doc.toString()).toBe(`${made.base}uv`);
+    const saved = await openedText(made.files!, "notes.txt");
+    expect(new TextDecoder().decode(saved.bytes)).toBe(`${made.base}uv`);
   });
 });
