@@ -114,6 +114,9 @@ and this project adheres to
 
 ### Fixed
 
+- Windows kept terminals no longer send input from a write reported as failed.
+  An oversized wake packet no longer stops the shared terminal bridge.
+
 - Agent rows found in a terminal and sessions started from the app now share
   one start order inside each group: unread results first, then the oldest
   recorded start, with a stable tiebreak. Output and status updates leave the
