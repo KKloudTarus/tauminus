@@ -3,6 +3,7 @@
 
 import "@/app/styles.css";
 
+import { StrictMode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
@@ -100,6 +101,7 @@ async function boot(
   lifecycle?: FakeLifecycle,
   width = 1400,
   observedSource: ObservedAgentSource = source,
+  strict = false,
 ) {
   const shell = new Workbench({
     sessions: fakeSessions,
@@ -115,11 +117,12 @@ async function boot(
   });
   shells.push(shell);
   shell.windowLayout.setSidebar({ form: "tree", width: 300 });
-  await render(
+  const root = (
     <div style={{ width, height: 700 }}>
       <Root shell={shell} />
-    </div>,
+    </div>
   );
+  await render(strict ? <StrictMode>{root}</StrictMode> : root);
   return shell;
 }
 
@@ -613,6 +616,41 @@ it("focuses an observed row by keyboard and opens no action menu for it", async 
   expect(page.getByRole("menu").elements()).toHaveLength(0);
   await userEvent.keyboard("{Enter}");
   expect(document.activeElement?.closest("[data-observed-row]")).toBeNull();
+});
+
+it("keeps requested terminal focus after Enter on a build shell row in StrictMode and sends x only there", async () => {
+  const shell = await boot(fakeAgents, undefined, 1400, source, true);
+  shell.workspace.newTab(HOME_TERMINAL);
+  const background = shell.workspace.activeTab!;
+  shell.workspace.renameTab(background.id, "build shell");
+  shell.workspace.newTab(HOME_TERMINAL);
+  const [backgroundSession] = await sessions(shell, 2);
+  const front = shell.workspace.activeTab!;
+  expect(front.id).not.toBe(background.id);
+  source.put(observed({ sessionId: backgroundSession! }));
+  const row = agents().getByRole("button", {
+    name: "build shell. Claude Code, found in terminal. Unknown",
+    exact: true,
+  });
+  await expect.element(row).toBeVisible();
+  row.element().focus();
+  await userEvent.keyboard("{Enter}");
+  expect(shell.workspace.activeTab?.id).toBe(background.id);
+  const selected = shell.workspace.terminal(background.focused)!;
+  const other = shell.workspace.terminal(front.focused)!;
+  await vi.waitFor(() => expect(document.activeElement).toBe(selected.terminal.textarea));
+  window.tauminusSentToHost = [];
+  await userEvent.keyboard("x");
+  await vi.waitFor(() => expect(window.tauminusSentToHost).toEqual(["x"]));
+  const shown = (terminal: typeof selected) => {
+    const { active } = terminal.terminal.buffer;
+    return Array.from(
+      { length: active.length },
+      (_, at) => active.getLine(at)?.translateToString(true) ?? "",
+    ).join("\n");
+  };
+  await vi.waitFor(() => expect(shown(selected)).toContain("x"));
+  expect(shown(other)).not.toContain("x");
 });
 
 it("tells a background tab's description of attention in its other panes", async () => {

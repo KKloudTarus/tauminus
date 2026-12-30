@@ -32,6 +32,7 @@ async function put(page: Page, rows: readonly Row[]): Promise<void> {
     for (const row of list)
       window.tauminusObserved!.source.put({
         generation: 1,
+        startOrder: "0000000000000000000l0000000000000001",
         result: null,
         resultSerial: "0",
         unseen: false,
@@ -199,6 +200,11 @@ test("shows each run once beside a managed session and focuses the right pane by
   await page.keyboard.press("Enter");
   await expect(backgroundTab).toHaveAttribute("aria-selected", "true");
   await expect(f.terminalInput.first()).toBeFocused();
+  await page.evaluate(() => {
+    window.tauminusSentToHost = [];
+  });
+  await page.keyboard.press("x");
+  await expect.poll(() => page.evaluate(() => window.tauminusSentToHost)).toEqual(["x"]);
 });
 
 /** Writes `name`.png when TAUMINUS_SCREENS names a folder. */

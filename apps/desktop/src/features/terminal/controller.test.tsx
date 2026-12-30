@@ -1224,6 +1224,154 @@ describe("TerminalController with TerminalView", () => {
     expect(controller.status).toEqual({ kind: "exited", code: 3 });
   });
 
+  it("keeps the keyboard on a terminal through detach and reattach", async () => {
+    const { controller } = await running("focus.test");
+    controller.setUnseen(false);
+    controller.focus();
+    expect(document.activeElement).toBe(controller.terminal.textarea);
+    const host = controller.terminal.element!.parentElement!;
+    controller.detach();
+    expect(document.activeElement).toBe(document.body);
+    controller.attach(host);
+    expect(document.activeElement).toBe(controller.terminal.textarea);
+  });
+
+  it("keeps the keyboard when the view reattaches to another host", async () => {
+    const { controller } = await running("focus.test");
+    controller.focus();
+    const host = document.body.appendChild(document.createElement("div"));
+    try {
+      controller.attach(host);
+      expect(controller.terminal.element?.parentElement).toBe(host);
+      expect(document.activeElement).toBe(controller.terminal.textarea);
+    } finally {
+      host.remove();
+    }
+  });
+
+  it("leaves the keyboard where it is when focus is asked for before attach", async () => {
+    const { controller } = setup();
+    const button = document.body.appendChild(document.createElement("button"));
+    const host = document.body.appendChild(document.createElement("div"));
+    try {
+      button.focus();
+      controller.focus();
+      controller.attach(host);
+      expect(document.activeElement).toBe(button);
+    } finally {
+      host.remove();
+      button.remove();
+    }
+  });
+
+  it("does not restore focus to a terminal hidden after detach", async () => {
+    const { controller } = await running("focus.test");
+    controller.focus();
+    const host = controller.terminal.element!.parentElement!;
+    controller.detach();
+    controller.setUnseen(true);
+    controller.attach(host);
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("does not restore focus to a terminal already hidden before detach", async () => {
+    const { controller } = await running("focus.test");
+    controller.focus();
+    controller.setUnseen(true);
+    const host = controller.terminal.element!.parentElement!;
+    controller.detach();
+    controller.attach(host);
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("does not take focus when a terminal hidden at attach becomes visible", async () => {
+    const { controller } = await running("focus.test");
+    controller.focus();
+    const host = controller.terminal.element!.parentElement!;
+    controller.detach();
+    controller.setUnseen(true);
+    controller.attach(host);
+    controller.setUnseen(false);
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("does not carry a hidden terminal's focus wait into reattach after it becomes visible", async () => {
+    const { controller } = await running("focus.test");
+    controller.focus();
+    const host = controller.terminal.element!.parentElement!;
+    controller.setUnseen(true);
+    controller.detach();
+    controller.setUnseen(false);
+    controller.attach(host);
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("cancels a focus wait when the terminal becomes hidden and visible again before attach", async () => {
+    const { controller } = await running("focus.test");
+    controller.focus();
+    const host = controller.terminal.element!.parentElement!;
+    controller.detach();
+    controller.setUnseen(true);
+    controller.setUnseen(false);
+    controller.attach(host);
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it.each(["a button", "an editor", "another pane"] as const)(
+    "lets a later focus on %s win over reattachment",
+    async (chosen) => {
+      const { controller } = await running("focus.test");
+      controller.focus();
+      const host = controller.terminal.element!.parentElement!;
+      controller.detach();
+      const temp =
+        chosen === "another pane"
+          ? undefined
+          : document.body.appendChild(
+              document.createElement(chosen === "a button" ? "button" : "textarea"),
+            );
+      let target: HTMLElement;
+      if (chosen === "another pane") {
+        const other = await running("other.test");
+        other.controller.focus();
+        target = other.controller.terminal.textarea!;
+      } else {
+        temp!.focus();
+        target = temp!;
+      }
+      try {
+        controller.attach(host);
+        expect(document.activeElement).toBe(target);
+      } finally {
+        temp?.remove();
+      }
+    },
+  );
+
+  it("never takes the keyboard on an automatic background attach", async () => {
+    const { controller } = setup();
+    const button = document.body.appendChild(document.createElement("button"));
+    const host = document.body.appendChild(document.createElement("div"));
+    try {
+      button.focus();
+      controller.attach(host);
+      expect(document.activeElement).toBe(button);
+    } finally {
+      host.remove();
+      button.remove();
+    }
+  });
+
+  it("does not restore focus after the controller is disposed", async () => {
+    const { controller } = await running("focus.test");
+    controller.focus();
+    const host = controller.terminal.element!.parentElement!;
+    controller.detach();
+    controller.dispose();
+    controller.attach(host);
+    expect(document.activeElement).toBe(document.body);
+  });
+
   it("sends typed input to the session in order", async () => {
     const { sessions, controller } = setup();
     const screen = await mount(controller);

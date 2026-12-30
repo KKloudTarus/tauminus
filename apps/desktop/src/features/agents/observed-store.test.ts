@@ -37,7 +37,7 @@ function row(
     rule: null,
     stale: false,
     revision,
-    startOrder: fakeStartOrder(revision),
+    startOrder: fakeStartOrder(Number(observationId.replace(/^o/u, ""))),
   };
 }
 
