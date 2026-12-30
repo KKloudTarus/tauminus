@@ -20,6 +20,7 @@ const FIELDS = [
   "sessionId",
   "source",
   "stale",
+  "startOrder",
   "unseen",
 ];
 

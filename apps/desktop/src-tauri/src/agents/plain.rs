@@ -391,6 +391,7 @@ pub(crate) async fn agent_open_plain<R: tauri::Runtime>(
     let session_slot = sessions.reserve()?;
     let conversation = conversation.reference();
     let note = HeldNote {
+        reports_only: false,
         agent: Some(HeldAgent::new(
             &token,
             request.cli,

@@ -637,6 +637,8 @@ export class TerminalController {
   #lastInteractionAt = Date.now();
   /** Agent sleep stopped this pane's agent, which has not resumed (spec 10-R10). */
   #sleeping = false;
+  /** The sleep's end event has not arrived yet, so its outcome is unresolved. */
+  #sleepPending: TerminalSession | undefined;
   #activity: PaneAttention = "idle";
   #recording: RecordingView | undefined;
   #serialize: SerializeAddon | undefined;
@@ -1532,6 +1534,11 @@ export class TerminalController {
     return this.#sleeping;
   }
 
+  /** The sleep's ordinary end is confirmed; opening the pane may resume its agent. */
+  get sleepEnded(): boolean {
+    return this.#sleeping && this.#sleepPending === undefined;
+  }
+
   /**
    * Stops a running plain agent that has a conversation to resume, and keeps
    * the pane as an exited agent so Resume conversation starts that
@@ -1552,6 +1559,7 @@ export class TerminalController {
     )
       return false;
     this.#sleeping = true;
+    this.#sleepPending = session;
     try {
       await session.close({ preserveRecovery: true });
     } catch (error) {
@@ -1559,20 +1567,26 @@ export class TerminalController {
         // Wait a whole interval again rather than retry at once.
         this.#lastInteractionAt = Date.now();
         this.#sleeping = false;
+        this.#sleepPending = undefined;
         this.#notify();
         return false;
       }
+      // The backend has no session or record left to report.
+      this.#sleepPending = undefined;
     }
     if (this.#disposed) return false;
-    // The exit report may arrive later than the close, or not at all.
-    if (this.#session === session) {
-      this.#ended ??= session;
-      this.#session = undefined;
-      this.#setStatus({ kind: "exited", code: null });
-    }
-    if (this.#spec.kind === "plain-agent" && !this.#spec.exited) {
-      this.#setSpec({ ...this.#spec, exited: true });
-      this.#specChanged?.();
+    // An unresolved close waits for its exit or recovery event. A close with
+    // no session left (not_found) has no later outcome to wait for.
+    if (this.#sleepPending === undefined) {
+      if (this.#session === session) {
+        this.#ended ??= session;
+        this.#session = undefined;
+        this.#setStatus({ kind: "exited", code: null });
+      }
+      if (this.#spec.kind === "plain-agent" && !this.#spec.exited) {
+        this.#setSpec({ ...this.#spec, exited: true });
+        this.#specChanged?.();
+      }
     }
     this.#notify();
     return true;
@@ -4842,6 +4856,13 @@ export class TerminalController {
         onExit: (code, lost, outputBytes, recovery) => {
           if (ended || !current()) return;
           ended = true;
+          if (this.#sleepPending !== undefined) {
+            this.#sleepPending = undefined;
+            if (this.#spec.kind === "plain-agent" && !this.#spec.exited) {
+              this.#setSpec({ ...this.#spec, exited: true });
+              this.#specChanged?.();
+            }
+          }
           if (lost || recovery) this.#sleeping = false;
           if (recovery) {
             if (!this.#recoveryConfirmed) this.#recoveryPending = true;
@@ -5531,7 +5552,10 @@ export class TerminalController {
   #setStatus(status: TerminalStatus): void {
     this.#status = status;
     // A session that opens again, as Start new agent does, is awake.
-    if (status.kind === "starting" || status.kind === "running") this.#sleeping = false;
+    if (status.kind === "starting" || status.kind === "running") {
+      this.#sleeping = false;
+      this.#sleepPending = undefined;
+    }
     // A sleep that ended in a loss is not a sleep: its warning stays.
     if (status.kind === "exited" && status.lost === true) this.#sleeping = false;
     if (status.kind !== "running") {

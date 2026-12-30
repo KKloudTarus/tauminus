@@ -1232,6 +1232,8 @@ pub trait PtyLauncher: Send + Sync + 'static {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct HeldNote {
+    /// This shell has no usable process probe; retain report-only tracking on reattach.
+    pub reports_only: bool,
     /// The agent CLI it runs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<HeldAgent>,

@@ -582,7 +582,7 @@ impl Listing {
     /// run where it was.
     fn look_up(self, id: HeldId, socket: Option<&str>) -> Result<Option<Listed>, String> {
         let elsewhere = !self.covers(socket);
-        let found = self.find(id);
+        let found = self.find(id).cloned();
         if found.is_none() && elsewhere {
             return Err("the host does not have this session's folder".into());
         }
@@ -619,12 +619,12 @@ impl Listing {
         })
     }
 
-    fn find(self, id: HeldId) -> Option<Listed> {
-        let mut all = self.all.into_iter();
-        all.find(|one| one.session.id == session(id))
+    fn find(&self, id: HeldId) -> Option<&Listed> {
+        self.all.iter().find(|one| one.session.id == session(id))
     }
 }
 
+#[derive(Clone)]
 struct Listed {
     session: KeptSession,
     /// Its program runs once somebody attaches.
