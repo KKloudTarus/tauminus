@@ -665,8 +665,8 @@ fn applied(state: AgentState, signals: &[PaneSignal]) -> AgentState {
     signals.iter().fold(state, |state, signal| match signal {
         PaneSignal::Evidence { evidence, .. }
         | PaneSignal::Question { evidence, .. }
-        | PaneSignal::AnotherQuestion { evidence, .. } => state.apply(*evidence),
-        PaneSignal::StillWorking(evidence) => state.apply(*evidence),
+        | PaneSignal::AnotherQuestion { evidence, .. }
+        | PaneSignal::StillWorking(evidence) => state.apply(*evidence),
         PaneSignal::Gap
         | PaneSignal::ReportsLost
         | PaneSignal::Redrawn
