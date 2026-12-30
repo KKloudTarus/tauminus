@@ -10,8 +10,9 @@ and this project adheres to
 
 ### Added
 
-- The Task worktrees dialog shows paths and commits for checkouts and branches
-  left after an interrupted agent cleanup
+- The Task worktrees dialog shows the path, branch and commit of a hidden
+  checkout after interrupted cleanup, or the private branch and commit if the
+  checkout is gone
   ([#1187](https://github.com/KKloudTarus/tauminus/issues/1187)).
 
 - A CLI typed into an SSH or WSL terminal, or a macOS one, shows in its row

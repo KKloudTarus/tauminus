@@ -512,8 +512,8 @@ function TaskWorktreesForm({
       )}
       {entries?.map((entry) =>
         entry.recovery ? (
-          <p className="break-all" key={entry.recovery}>
-            <span>{entry.recovery}</span> <code>{entry.path}</code>
+          <p className="break-all" key={entry.path + entry.branch}>
+            <span>{entry.recovery}</span> {entry.path !== project.path && <code>{entry.path}</code>}
           </p>
         ) : null,
       )}

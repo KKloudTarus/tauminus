@@ -226,65 +226,27 @@ impl BoundHostExec for LocalBoundExec {
         })
     }
 
-    fn redirect_emptied_checkout(
-        &self,
-        admin: String,
-        old: String,
-        new: String,
-        pins: Vec<PathPin>,
-    ) -> BoxFuture<'_, Result<(DirIdentity, StoreLock), ExecError>> {
+    fn idle_checkout<'a>(&'a self, admin: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
+        let admin = PathBuf::from(admin);
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                redirect_emptied_checkout(&admin, &old, &new, &pins)
-            })
-            .await
-            .map_err(|error| ExecError::ScopeChanged(error.to_string()))?
+            tokio::task::spawn_blocking(move || idle_checkout(&admin))
+                .await
+                .map_err(|error| ExecError::ScopeChanged(error.to_string()))?
+                .map_err(not_removed)
         })
     }
 
     fn remove_emptied_checkout<'a>(
         &'a self,
         folder: &'a str,
-        identity: DirIdentity,
-        aside: &'a str,
+        pins: &'a [PathPin],
     ) -> BoxFuture<'a, Result<bool, ExecError>> {
-        let (folder, aside) = (PathBuf::from(folder), PathBuf::from(aside));
+        let folder = PathBuf::from(folder);
+        let pins = pins.to_vec();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || remove_emptied_checkout(&folder, identity, &aside))
+            tokio::task::spawn_blocking(move || remove_emptied_checkout(&folder, &pins))
                 .await
                 .map_err(|error| ExecError::ScopeChanged(error.to_string()))?
-        })
-    }
-
-    fn settle_checkout_link<'a>(
-        &'a self,
-        folder: &'a str,
-        aside: &'a str,
-        restore: bool,
-    ) -> BoxFuture<'a, Result<(), ExecError>> {
-        let (folder, aside) = (PathBuf::from(folder), PathBuf::from(aside));
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || settle_checkout_link(&folder, &aside, restore))
-                .await
-                .map_err(|error| ExecError::ScopeChanged(error.to_string()))?
-        })
-    }
-
-    fn create_lock_file<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
-        let path = PathBuf::from(path);
-        Box::pin(async move {
-            let made = tokio::task::spawn_blocking(move || {
-                std::fs::File::options()
-                    .write(true)
-                    .create_new(true)
-                    .open(path)
-            });
-            match made.await {
-                Ok(Ok(_)) => Ok(true),
-                Ok(Err(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-                Ok(Err(error)) => Err(not_removed(error)),
-                Err(error) => Err(ExecError::ScopeChanged(error.to_string())),
-            }
         })
     }
 
@@ -379,75 +341,100 @@ impl Drop for CheckoutIndexLock {
     }
 }
 
-fn redirect_emptied_checkout(
-    admin: &str,
-    old: &str,
-    new: &str,
-    pins: &[PathPin],
-) -> Result<(DirIdentity, StoreLock), ExecError> {
+fn idle_checkout(admin: &Path) -> std::io::Result<bool> {
+    let mut folders = vec![admin.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                return Ok(false);
+            };
+            if name.ends_with(".lock") || kind.is_symlink() {
+                return Ok(false);
+            }
+            if folder == admin {
+                match name {
+                    "logs" | "refs" if kind.is_dir() => folders.push(entry.path()),
+                    "HEAD" | "ORIG_HEAD" | "FETCH_HEAD" | "index" | "commondir" | "gitdir"
+                        if kind.is_file() => {}
+                    _ if !kind.is_dir()
+                        && (name.starts_with("sharedindex.")
+                            || name.starts_with("fsmonitor--daemon")) => {}
+                    _ => return Ok(false),
+                }
+            } else if folder == admin.join("logs") {
+                if name != "HEAD" || !kind.is_file() {
+                    return Ok(false);
+                }
+            } else if kind.is_dir() {
+                folders.push(entry.path());
+            } else {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+#[test]
+fn only_idle_worktree_metadata_allows_cleanup() {
+    let temp = tempfile::tempdir().unwrap();
+    let admin = temp.path();
+    std::fs::create_dir_all(admin.join("refs/worktree/deep")).unwrap();
+    std::fs::create_dir(admin.join("logs")).unwrap();
+    for file in [
+        "HEAD",
+        "ORIG_HEAD",
+        "FETCH_HEAD",
+        "index",
+        "logs/HEAD",
+        "commondir",
+        "gitdir",
+        "sharedindex.abc",
+        "fsmonitor--daemon.ipc",
+    ] {
+        std::fs::write(admin.join(file), "").unwrap();
+    }
+    assert!(idle_checkout(admin).unwrap());
+    for file in [
+        "logs/other",
+        "refs/worktree/deep/note",
+        "locked",
+        "index.lock",
+        "sharedindex.abc.lock",
+        "fsmonitor--daemon.lock",
+        "BISECT_START",
+        "NOTES_MERGE_REF",
+        "unknown",
+    ] {
+        let path = admin.join(file);
+        std::fs::write(&path, "keep").unwrap();
+        assert!(!idle_checkout(admin).unwrap(), "{file}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+        std::fs::remove_file(path).unwrap();
+    }
+    std::fs::create_dir(admin.join("rebase-merge")).unwrap();
+    assert!(!idle_checkout(admin).unwrap());
+}
+
+// Only the link is deleted. Folders go by plain `rmdir`, which keeps one that holds a file.
+fn remove_emptied_checkout(folder: &Path, pins: &[PathPin]) -> Result<bool, ExecError> {
     use std::io::Write as _;
 
-    let changed = || ExecError::ScopeChanged("The worktree registration changed.".into());
-    verify_pins(pins)?;
-    let parent = Path::new(new).parent().ok_or_else(changed)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(parent)
-            .map_err(not_removed)?;
-    }
-    #[cfg(windows)]
-    crate::local_fs::create_private_directory(parent).map_err(not_removed)?;
-    let guard = Box::new(RemovalFolder(parent.to_owned()));
-    let id = directory_pin(parent)?;
-    let backlink = Path::new(admin).join("gitdir");
-    let lock = Path::new(admin).join("gitdir.lock");
-    let mut file = std::fs::File::create_new(&lock).map_err(not_removed)?;
-    let redirect = || {
-        let target = Path::new(new).join(".git");
-        let target = target.to_str().ok_or_else(changed)?;
-        #[cfg(windows)]
-        let target = target.replace('\\', "/");
-        writeln!(file, "{target}").map_err(not_removed)?;
-        drop(file);
-        verify_pins(pins)?;
-        let saved = inspect_file(backlink.to_str().ok_or_else(changed)?)?.ok_or_else(changed)?;
-        let current = std::str::from_utf8(saved.bytes.trim_ascii_end()).map_err(|_| changed())?;
-        if Path::new(current) != Path::new(old).join(".git") || directory_pin(parent)? != id {
-            return Err(changed());
-        }
-        std::fs::rename(&lock, &backlink).map_err(not_removed)
-    };
-    if let Err(error) = redirect() {
-        let _ = std::fs::remove_file(lock);
-        return Err(error);
-    }
-    Ok((id, guard))
-}
-
-struct RemovalFolder(PathBuf);
-
-impl Drop for RemovalFolder {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir(&self.0);
-    }
-}
-
-/// See `BoundHostExec::remove_emptied_checkout`. Nothing here deletes a file: every folder
-/// goes by plain `rmdir`, which keeps one that holds a file or a link.
-fn remove_emptied_checkout(
-    folder: &Path,
-    identity: DirIdentity,
-    aside: &Path,
-) -> Result<bool, ExecError> {
-    if directory_pin(folder)? != identity {
-        return Err(ExecError::ScopeChanged(
-            "the checkout folder changed".into(),
-        ));
-    }
     let link = folder.join(".git");
+    let changed = || ExecError::ScopeChanged("The checkout link changed.".into());
+    if !pins
+        .iter()
+        .any(|pin| matches!(pin, PathPin::Dir { path, .. } if Path::new(path) == folder))
+        || !pins
+            .iter()
+            .any(|pin| matches!(pin, PathPin::FileSnapshot { path, .. } if Path::new(path) == link))
+    {
+        return Err(changed());
+    }
+    verify_pins(pins)?;
     for entry in std::fs::read_dir(folder).map_err(not_removed)? {
         let entry = entry.map_err(not_removed)?;
         // A link to a folder is not a folder here, so it is not followed.
@@ -455,11 +442,15 @@ fn remove_emptied_checkout(
             remove_empty_folders(&entry.path()).map_err(not_removed)?;
         }
     }
-    move_unless_taken(&link, aside).map_err(not_removed)?;
+    let saved = inspect_file(link.to_str().ok_or_else(changed)?)?.ok_or_else(changed)?;
+    verify_pins(pins)?;
+    std::fs::remove_file(&link).map_err(not_removed)?;
     let Err(error) = std::fs::remove_dir(folder) else {
         return Ok(true);
     };
-    move_unless_taken(aside, &link).map_err(not_removed)?;
+    std::fs::File::create_new(link)
+        .and_then(|mut file| file.write_all(&saved.bytes))
+        .map_err(not_removed)?;
     if error.kind() == std::io::ErrorKind::DirectoryNotEmpty {
         Ok(false)
     } else {
@@ -467,7 +458,6 @@ fn remove_emptied_checkout(
     }
 }
 
-/// Removes `folder` and the folders in it, as far as they hold no file.
 fn remove_empty_folders(folder: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(folder)? {
         let entry = entry?;
@@ -480,29 +470,12 @@ fn remove_empty_folders(folder: &Path) -> std::io::Result<()> {
         _ => Ok(()),
     }
 }
-/// See `BoundHostExec::settle_checkout_link`.
-fn settle_checkout_link(folder: &Path, aside: &Path, restore: bool) -> Result<(), ExecError> {
-    if !restore {
-        return std::fs::remove_file(aside).map_err(not_removed);
-    }
-    match std::fs::create_dir(folder) {
-        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => Err(not_removed(error)),
-        _ => move_unless_taken(aside, &folder.join(".git")).map_err(not_removed),
-    }
-}
-
-/// Both names are on the same volume. Linking the file refuses an occupied name atomically.
-fn move_unless_taken(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::hard_link(from, to)?;
-    std::fs::remove_file(from)
-}
 
 #[expect(clippy::needless_pass_by_value, reason = "handed to `map_err`")]
 fn not_removed(error: std::io::Error) -> ExecError {
     ExecError::ScopeChanged(format!("could not remove the checkout: {error}"))
 }
 
-/// Whether a junction or folder link lies in or below `folder`. A link is not followed.
 #[cfg(windows)]
 fn folder_links(folder: &Path) -> Result<bool, ExecError> {
     use std::os::windows::fs::MetadataExt as _;
@@ -514,7 +487,6 @@ fn folder_links(folder: &Path) -> Result<bool, ExecError> {
     while let Some(folder) = folders.pop() {
         for entry in std::fs::read_dir(folder).map_err(unread)? {
             let entry = entry.map_err(unread)?;
-            // The entry's own metadata: a link is not followed.
             let metadata = entry.metadata().map_err(unread)?;
             if metadata.file_attributes() & DIRECTORY == 0 {
                 continue;

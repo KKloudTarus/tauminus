@@ -218,32 +218,37 @@ impl Projects {
         }
         let bound = declaration.bound.as_ref();
         let root = &declaration.root;
-        let (tree, tracking_changed) = self
+        let tree = self
             .add_task_checkout(id, host, root, (name, "HEAD"), &setup.pins, bound)
             .await?;
-        let result = if approved.is_some() {
-            if tracking_changed {
-                // Setting the upstream rewrites Git's config. Pin it again and verify the
-                // approved commands against that exact version before running any of them.
-                let pins = &mut declaration.setup.pins;
-                for pin in &mut *pins {
-                    if let PathPin::RemoteGitConfig { path, .. } = pin {
-                        *pin = bound
-                            .git_config_pin(path)
-                            .await
-                            .map_err(TaskWorktreeError::Execution)?;
-                    }
-                }
-                if Self::setup_at(bound, root, pins).await? != declaration.setup.commands {
-                    return Ok((tree, Err(TaskWorktreeError::SetupChanged.to_string())));
-                }
-            }
-            self.setup_remote_checkout(id, host, &declaration, &tree)
-                .await
-        } else {
-            Ok(())
-        };
+        if approved.is_none() {
+            return Ok((tree, Ok(())));
+        }
+        if let Err(error) = Self::repin_config(&mut declaration).await {
+            return Ok((tree, Err(error.to_string())));
+        }
+        let result = self
+            .setup_remote_checkout(id, host, &declaration, &tree)
+            .await;
         Ok((tree, result))
+    }
+
+    /// Git may have written the new branch's upstream to the pinned config. The commands in
+    /// it must still be the approved ones.
+    async fn repin_config(declaration: &mut RemoteDeclaration) -> Result<(), TaskWorktreeError> {
+        let RemoteDeclaration { bound, root, setup } = declaration;
+        for pin in &mut setup.pins {
+            if let PathPin::RemoteGitConfig { path, .. } = pin {
+                *pin = bound
+                    .git_config_pin(path)
+                    .await
+                    .map_err(TaskWorktreeError::Execution)?;
+            }
+        }
+        if Self::setup_at(bound.as_ref(), root, &setup.pins).await? != setup.commands {
+            return Err(TaskWorktreeError::SetupChanged);
+        }
+        Ok(())
     }
 
     async fn setup_remote_checkout(

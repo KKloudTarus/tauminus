@@ -859,6 +859,17 @@ fn project_worktree_setup_runs_only_the_reviewed_commands_in_the_new_checkout() 
             .is_file()
     );
     assert_inherited_matches_git(&f, "pruned");
+    run_test_git(&f.root, &["fetch", "origin"]);
+    tracking_cases(&f.root, |name| {
+        let result = create(name, &preview()).unwrap();
+        assert!(result[1].is_null(), "{result}");
+        assert!(
+            Path::new(result[0]["path"].as_str().unwrap())
+                .join("setup-marker.txt")
+                .is_file()
+        );
+        assert_inherited_matches_git(&f, name);
+    });
     set(&json!([
         executable,
         "rev-parse",
@@ -2524,7 +2535,6 @@ fn a_saved_plain_folder_cannot_create_worktrees_of_its_enclosing_repository() {
     assert!(!outer.join("notes-task-new").exists());
 }
 
-/// Stands in front of Git: an answer replaces the command, `None` runs it.
 type Fault = Box<dyn FnMut(&ExecRequest) -> Option<Result<ExecOutput, ExecError>> + Send>;
 
 #[derive(Clone)]
@@ -2582,14 +2592,8 @@ impl BoundHostExec for FaultyCheckout {
         self.inner.check_locked_index(request, lock)
     }
 
-    fn redirect_emptied_checkout(
-        &self,
-        admin: String,
-        old: String,
-        new: String,
-        pins: Vec<PathPin>,
-    ) -> BoxFuture<'_, Result<(DirIdentity, StoreLock), ExecError>> {
-        self.inner.redirect_emptied_checkout(admin, old, new, pins)
+    fn idle_checkout<'a>(&'a self, admin: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
+        self.inner.idle_checkout(admin)
     }
 
     fn run_git_branch_merge(
@@ -2615,35 +2619,9 @@ impl BoundHostExec for FaultyCheckout {
     fn remove_emptied_checkout<'a>(
         &'a self,
         folder: &'a str,
-        identity: DirIdentity,
-        aside: &'a str,
+        pins: &'a [PathPin],
     ) -> BoxFuture<'a, Result<bool, ExecError>> {
-        self.inner.remove_emptied_checkout(folder, identity, aside)
-    }
-
-    fn settle_checkout_link<'a>(
-        &'a self,
-        folder: &'a str,
-        aside: &'a str,
-        restore: bool,
-    ) -> BoxFuture<'a, Result<(), ExecError>> {
-        if !restore {
-            let request = ExecRequest::new(vec!["delete-link".into(), aside.into()]);
-            if let Some(Err(error)) = self
-                .fault
-                .lock()
-                .unwrap()
-                .as_mut()
-                .and_then(|fault| fault(&request))
-            {
-                return Box::pin(async move { Err(error) });
-            }
-        }
-        self.inner.settle_checkout_link(folder, aside, restore)
-    }
-
-    fn create_lock_file<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
-        self.inner.create_lock_file(path)
+        self.inner.remove_emptied_checkout(folder, pins)
     }
 
     fn remove_lock_file<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<(), ExecError>> {
@@ -2694,16 +2672,13 @@ fn has_words(request: &ExecRequest, words: &[&str]) -> bool {
     request.argv.windows(words.len()).any(|at| at == words)
 }
 
-/// Git takes the tracked files out of the checkout, which was moved aside by then.
 const EMPTYING: [&str; 3] = ["read-tree", "-m", "-u"];
 
-/// The folder a Git request runs in.
 fn folder_of(request: &ExecRequest) -> std::path::PathBuf {
     let mut words = request.argv.iter().skip_while(|word| *word != "-C");
     words.nth(1).unwrap().into()
 }
 
-/// Git from inside a fault, which already runs on the async runtime.
 fn git_now(folder: &Path, args: &[&str]) {
     let status = std::process::Command::new("git")
         .arg("-C")
@@ -2742,8 +2717,6 @@ fn create_in(
     ))
 }
 
-/// A saved project whose path has spaces and non-ASCII letters, and the use cases the
-/// agent call server reaches.
 struct AgentFixture {
     app: tauri::App<tauri::test::MockRuntime>,
     scratch: super::Scratch,
@@ -2805,17 +2778,28 @@ impl AgentFixture {
         )
     }
 
-    /// The checkout the end decided to keep: reported as made, and still there.
     fn assert_kept(&self, made: &AgentWorktree, end: AgentWorktreeEnd) -> TaskWorktreeError {
         let AgentWorktreeEnd::Kept { path, branch, why } = end else {
             panic!("{}: {end:?}", made.tree.branch);
         };
-        assert_eq!((&path, &branch), (&made.tree.path, &made.tree.branch));
-        assert!(Path::new(path.as_str()).join("tracked.txt").is_file());
-        git_text(
-            &self.root,
-            &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+        let checkout = Path::new(path.as_str());
+        assert!(checkout.join("tracked.txt").is_file());
+        let head = git_text(checkout, &["branch", "--show-current"]);
+        assert_eq!(
+            branch,
+            if head.is_empty() {
+                "detached HEAD"
+            } else {
+                head.as_str()
+            }
         );
+        let tip = git_text(checkout, &["rev-parse", "--verify", "HEAD"]);
+        if !head.is_empty() {
+            assert_eq!(
+                tip,
+                git_text(&self.root, &["rev-parse", &format!("refs/heads/{branch}")])
+            );
+        }
         why
     }
 }
@@ -2832,7 +2816,7 @@ fn agent_worktree_starts_at_the_callers_commit_from_a_subfolder_of_another_check
     run_test_git(&other, &["commit", "-am", "side"]);
     let commit = git_text(&other, &["rev-parse", "HEAD"]);
     assert_ne!(commit, git_text(&f.root, &["rev-parse", "HEAD"]));
-    // Neither the caller's edits nor the project's come along, and no setup runs.
+
     for folder in [&other, &f.root] {
         std::fs::write(folder.join("tracked.txt"), b"not committed").unwrap();
         std::fs::write(folder.join("untracked.txt"), b"not committed").unwrap();
@@ -2896,7 +2880,6 @@ fn agent_worktree_starts_at_the_callers_commit_from_a_subfolder_of_another_check
     assert_eq!(again.project, made.project);
     f.mend_git();
 
-    // A working folder keeps the letter case it was entered in.
     #[cfg(windows)]
     {
         let shouted = folder.to_str().unwrap().to_ascii_uppercase();
@@ -2977,7 +2960,6 @@ fn agent_worktree_needs_exactly_one_saved_project_of_the_folders_repository() {
         String::new()
     );
 
-    // A saved folder inside the repository is not a second checkout of it.
     let inside = f.root.join("inside");
     std::fs::create_dir(&inside).unwrap();
     call(&f.app, "project_add", json!({"input":{"path": inside}})).unwrap();
@@ -3047,6 +3029,22 @@ fn second_repo_url(parent: &Path) -> String {
     format!("file:///{}", text.trim_start_matches('/'))
 }
 
+fn tracking_cases(root: &Path, check: impl Fn(&str)) {
+    for source in ["origin/feature", "source"] {
+        run_test_git(
+            root,
+            &["branch", &format!("--set-upstream-to={source}"), "main"],
+        );
+        for mode in ["always", "inherit"] {
+            run_test_git(root, &["config", "branch.autoSetupMerge", mode]);
+            for rebase in ["always", "local", "remote"] {
+                run_test_git(root, &["config", "branch.autoSetupRebase", rebase]);
+                check(&format!("{}-{mode}-{rebase}", source.replace('/', "-")));
+            }
+        }
+    }
+}
+
 fn assert_inherited_matches_git(f: &RemovalFixture, name: &str) {
     let other_branch = format!("ref-{name}");
     let reference = f.scratch.0.join(format!("reference-{name}"));
@@ -3057,6 +3055,7 @@ fn assert_inherited_matches_git(f: &RemovalFixture, name: &str) {
             "add",
             "-b",
             &other_branch,
+            "--",
             reference.to_str().unwrap(),
             "HEAD",
         ],
@@ -3149,17 +3148,30 @@ fn ordinary_task_worktrees_follow_always_and_inherit() {
         &f.root,
         &["branch", "--set-upstream-to=origin/feature", "main"],
     );
-    for mode in ["always", "remote", "local"] {
-        run_test_git(&f.root, &["config", "branch.autoSetupRebase", mode]);
-        let name = format!("rebase-{mode}");
-        create(&name);
-        assert_inherited_matches_git(&f, &name);
-    }
+    tracking_cases(&f.root, |name| {
+        create(name);
+        assert_inherited_matches_git(&f, name);
+    });
 }
 
 #[test]
 fn an_agent_at_a_commit_ignores_always_and_refuses_stale_tracking() {
     let f = AgentFixture::new("agent-no-tracking");
+    run_test_git(&f.root, &["branch", "source"]);
+    let origin = second_repo_url(&f.scratch.0);
+    run_test_git(&f.root, &["remote", "add", "origin", &origin]);
+    run_test_git(&f.root, &["fetch", "origin"]);
+    tracking_cases(&f.root, |name| {
+        let made = f.create(name);
+        let args = [
+            "branch",
+            "--list",
+            "--format=%(upstream)",
+            &made.tree.branch,
+        ];
+        assert_eq!(git_text(&f.root, &args), "");
+        assert!(matches!(f.finish(&made), AgentWorktreeEnd::Removed));
+    });
     run_test_git(&f.root, &["config", "branch.autoSetupMerge", "always"]);
     let made = f.create("cart");
     let checkout = Path::new(made.tree.path.as_str());
@@ -3179,15 +3191,14 @@ fn an_agent_at_a_commit_ignores_always_and_refuses_stale_tracking() {
     std::fs::write(&lock, b"held").unwrap();
     let end = f.finish(&made);
     std::fs::remove_file(lock).unwrap();
-    let AgentWorktreeEnd::BranchLeft { branch, error } = end else {
-        panic!("{end:?}");
+    let AgentWorktreeEnd::Kept { path, branch, .. } = end else {
+        panic!("{end:?}")
     };
-    assert!(
-        !branch.is_empty() && error.to_string().contains(&branch),
-        "{error}"
+    assert!(Path::new(path.as_str()).join("tracked.txt").is_file());
+    assert_eq!(
+        git_text(Path::new(path.as_str()), &["branch", "--show-current"]),
+        branch
     );
-    assert_eq!(git_text(&f.root, &["rev-parse", &branch]), made.base);
-    assert!(error.to_string().contains(&made.base), "{error}");
     assert!(branch.starts_with("tauminus-removing/cart-"), "{branch}");
     let refused = create_in(&f.projects, &f.root, Some("cart")).unwrap_err();
     let message = refused.to_string();
@@ -3209,7 +3220,7 @@ fn agent_worktree_without_work_is_removed_with_its_branch() {
     let f = AgentFixture::new("agent-worktree-clean");
     let made = f.create("cart");
     let path = Path::new(made.tree.path.as_str());
-    // Other windows cannot move or remove the project while Git removes things.
+
     let lock = f.scratch.0.join("config").join("projects.json.lock");
     let held = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = Arc::clone(&held);
@@ -3232,7 +3243,10 @@ fn agent_worktree_without_work_is_removed_with_its_branch() {
     let listed = git_text(&f.root, &["worktree", "list", "--porcelain"]);
     assert!(!listed.contains("task-cart"), "{listed}");
     let again = f.finish(&made);
-    assert!(matches!(again, AgentWorktreeEnd::Kept { .. }), "{again:?}");
+    assert!(
+        matches!(again, AgentWorktreeEnd::CleanupFailed { .. }),
+        "{again:?}"
+    );
 }
 
 #[test]
@@ -3309,8 +3323,6 @@ fn agent_worktree_with_work_is_kept() {
 #[test]
 fn agent_worktree_is_kept_when_a_check_fails_or_its_answer_is_lost() {
     let f = AgentFixture::new("agent-worktree-doubt");
-    let mut made = f.create("cart");
-    let path = Path::new(made.tree.path.as_str()).to_owned();
     let checks: [&[&str]; 6] = [
         &["worktree", "list"],
         &["--verify", "HEAD^{commit}"],
@@ -3319,8 +3331,9 @@ fn agent_worktree_is_kept_when_a_check_fails_or_its_answer_is_lost() {
         &EMPTYING,
         &["worktree", "remove"],
     ];
-    for words in checks {
+    for (index, words) in checks.into_iter().enumerate() {
         for lost in [true, false] {
+            let made = f.create(&format!("check-{index}-{lost}"));
             f.break_git(move |request| {
                 has_words(request, words).then(|| {
                     if lost {
@@ -3337,23 +3350,46 @@ fn agent_worktree_is_kept_when_a_check_fails_or_its_answer_is_lost() {
                     }
                 })
             });
-            let why = f.assert_kept(&made, f.finish(&made));
-            // Each fault must be reached, not stopped at the look at the checkout.
-            assert!(
-                !matches!(why, TaskWorktreeError::Selection),
-                "{words:?} {lost}: {why:?}"
-            );
-            // The folder put back after Git did not drop its record is a new one.
+            let end = f.finish(&made);
+            f.mend_git();
             if words == ["worktree", "remove"] {
-                f.mend_git();
-                run_test_git(&f.root, &["worktree", "remove", made.tree.path.as_str()]);
-                run_test_git(&f.root, &["branch", "-d", "task/cart"]);
-                made = f.create("cart");
+                let AgentWorktreeEnd::BranchLeft { branch, error } = end else {
+                    panic!("{end:?}")
+                };
+                assert!(branch.starts_with("tauminus-removing/"));
+                assert_eq!(git_text(&f.root, &["rev-parse", &branch]), made.base);
+                assert!(
+                    error
+                        .to_string()
+                        .contains(if lost { "lost" } else { "injected" })
+                );
+            } else if words == ["worktree", "list"] {
+                let AgentWorktreeEnd::CleanupFailed { error } = end else {
+                    panic!("{end:?}")
+                };
+                assert!(error.to_string().contains("Could not confirm"));
+                assert!(error.to_string().contains(made.tree.path.as_str()));
+                assert!(error.to_string().contains(&made.tree.branch));
+                assert!(
+                    Path::new(made.tree.path.as_str())
+                        .join("tracked.txt")
+                        .is_file()
+                );
+            } else {
+                let why = f.assert_kept(&made, end);
+                assert!(
+                    !matches!(why, TaskWorktreeError::Selection),
+                    "{words:?} {lost}: {why:?}"
+                );
             }
         }
     }
+}
 
-    // Git changed under the checks: nothing is removed from another branch.
+#[test]
+fn a_switch_or_file_at_dispatch_and_a_lost_removal_are_reported() {
+    let f = AgentFixture::new("agent-worktree-late");
+    let made = f.create("switch");
     f.break_git(|request| {
         if has_words(request, &EMPTYING) {
             git_now(&folder_of(request), &["switch", "-c", "late"]);
@@ -3362,25 +3398,34 @@ fn agent_worktree_is_kept_when_a_check_fails_or_its_answer_is_lost() {
     });
     f.assert_kept(&made, f.finish(&made));
     f.mend_git();
-    run_test_git(&path, &["switch", "task/cart"]);
 
-    // A file written after the checks: its folder is not removed.
-    let written = path.join("late.txt");
+    let made = f.create("file");
     f.break_git(|request| {
         if has_words(request, &EMPTYING) {
             std::fs::write(folder_of(request).join("late.txt"), b"late").unwrap();
         }
         None
     });
-    f.assert_kept(&made, f.finish(&made));
+    let end = f.finish(&made);
+    let AgentWorktreeEnd::Kept { ref path, .. } = end else {
+        panic!("{end:?}")
+    };
+    assert_eq!(
+        std::fs::read(Path::new(path.as_str()).join("late.txt")).unwrap(),
+        b"late"
+    );
+    f.assert_kept(&made, end);
     f.mend_git();
-    std::fs::remove_file(written).unwrap();
 
+    let mut made = f.create("cart");
     let identity = made.tree.identity.take();
-    f.assert_kept(&made, f.finish(&made));
+    assert!(matches!(
+        f.finish(&made),
+        AgentWorktreeEnd::CleanupFailed { .. }
+    ));
+    assert!(Path::new(made.tree.path.as_str()).is_dir());
     made.tree.identity = identity;
 
-    // Git removed the checkout and its answer was lost: the branch stays.
     let root = f.root.clone();
     f.break_git(move |request| {
         has_words(request, &["worktree", "remove"]).then(|| {
@@ -3393,10 +3438,10 @@ fn agent_worktree_is_kept_when_a_check_fails_or_its_answer_is_lost() {
     let AgentWorktreeEnd::BranchLeft { branch, error } = end else {
         panic!("{end:?}");
     };
-    assert_eq!(branch, "task/cart");
+    assert!(branch.starts_with("tauminus-removing/cart-"));
     assert!(error.to_string().contains("lost"), "{error}");
-    assert!(!path.exists());
-    assert_eq!(f.task_branches(), "task/cart");
+    assert!(!Path::new(made.tree.path.as_str()).exists());
+    assert_eq!(git_text(&f.root, &["rev-parse", &branch]), made.base);
     f.mend_git();
 
     let other = f.create("other");
@@ -3406,8 +3451,14 @@ fn agent_worktree_is_kept_when_a_check_fails_or_its_answer_is_lost() {
         json!({"id": other.project.as_str()}),
     )
     .unwrap();
-    let why = f.assert_kept(&other, f.finish(&other));
-    assert!(matches!(why, TaskWorktreeError::ProjectChanged), "{why:?}");
+    let end = f.finish(&other);
+    assert!(matches!(
+        end,
+        AgentWorktreeEnd::CleanupFailed {
+            error: TaskWorktreeError::LocationUnknown { .. }
+        }
+    ));
+    assert!(Path::new(other.tree.path.as_str()).is_dir());
 }
 
 #[test]
@@ -3418,7 +3469,7 @@ fn agent_worktree_and_branch_stay_when_git_cannot_remove_the_worktree() {
 
     let why = f.assert_kept(&made, f.finish(&made));
 
-    assert!(matches!(why, TaskWorktreeError::Remove), "{why:?}");
+    assert!(matches!(why, TaskWorktreeError::Operation), "{why:?}");
     assert_eq!(f.task_branches(), "task/cart");
 }
 
@@ -3426,8 +3477,7 @@ fn agent_worktree_and_branch_stay_when_git_cannot_remove_the_worktree() {
 fn agent_worktree_emptied_before_git_fails_gets_its_files_back() {
     let f = AgentFixture::new("agent-worktree-index-held");
     let made = f.create("cart");
-    // `read-tree -u` takes the files out before it writes the index: a program that holds
-    // the index open on Windows makes that write fail, and Git ends with 128.
+    // An open index on Windows can make the final write fail after the files are gone.
     f.break_git(|request| {
         has_words(request, &EMPTYING).then(|| {
             std::fs::remove_file(folder_of(request).join("tracked.txt")).unwrap();
@@ -3442,47 +3492,18 @@ fn agent_worktree_emptied_before_git_fails_gets_its_files_back() {
         })
     });
 
-    let why = f.assert_kept(&made, f.finish(&made));
+    let end = f.finish(&made);
     f.mend_git();
-
-    assert!(matches!(why, TaskWorktreeError::Remove), "{why:?}");
-    let path = Path::new(made.tree.path.as_str());
+    let AgentWorktreeEnd::Kept { path, why, .. } = end else {
+        panic!("{end:?}")
+    };
+    assert!(
+        why.to_string().contains("unable to write new index"),
+        "{why:?}"
+    );
+    let path = Path::new(path.as_str());
     assert_eq!(std::fs::read(path.join("tracked.txt")).unwrap(), b"base");
     assert_eq!(git_text(path, &["status", "--porcelain"]), "");
-}
-
-#[test]
-fn failed_link_cleanup_reports_the_file_and_does_not_block_another_task() {
-    let f = AgentFixture::new("agent-worktree-link");
-    let first = f.create("cart");
-    let saved = Arc::new(std::sync::Mutex::new(String::new()));
-    let path = Arc::clone(&saved);
-    f.break_git(move |request| {
-        has_words(request, &["delete-link"]).then(|| {
-            path.lock().unwrap().clone_from(&request.argv[1]);
-            Err(ExecError::Unresolved("held".into()))
-        })
-    });
-    let end = f.finish(&first);
-    f.mend_git();
-    let AgentWorktreeEnd::BranchLeft { branch, error } = end else {
-        panic!("{end:?}");
-    };
-    let link = saved.lock().unwrap().clone();
-    assert!(
-        Path::new(&link)
-            .extension()
-            .is_some_and(|ext| ext == "link")
-    );
-    assert!(error.to_string().contains(&link), "{error}");
-    assert!(!Path::new(first.tree.path.as_str()).exists());
-    assert_eq!(branch, "task/cart");
-    let before = std::fs::read(&link).unwrap();
-    run_test_git(&f.root, &["branch", "-d", &branch]);
-    let second = f.create("cart");
-    let end = f.finish(&second);
-    assert!(matches!(end, AgentWorktreeEnd::Removed), "{end:?}");
-    assert_eq!(std::fs::read(link).unwrap(), before);
 }
 
 #[test]
@@ -3532,7 +3553,7 @@ fn an_unconfirmed_private_rename_reports_both_names_and_the_commit() {
         None
     });
     let end = f.finish(&made);
-    let AgentWorktreeEnd::BranchLeft { branch, error } = end else {
+    let AgentWorktreeEnd::CleanupFailed { error } = end else {
         panic!("{end:?}");
     };
     let message = error.to_string();
@@ -3542,7 +3563,6 @@ fn an_unconfirmed_private_rename_reports_both_names_and_the_commit() {
         "tauminus-removing/lost-",
         &made.base,
     ] {
-        assert!(branch.contains(part), "{branch}");
         assert!(message.contains(part), "{message}");
     }
     assert_eq!(git_text(&f.root, &["rev-parse", "elsewhere"]), made.base);
@@ -3551,34 +3571,20 @@ fn an_unconfirmed_private_rename_reports_both_names_and_the_commit() {
 #[test]
 fn agent_worktree_branch_git_does_not_delete_is_reported() {
     let f = AgentFixture::new("agent-worktree-branch-left");
-    let left = |made: &AgentWorktree| {
-        let end = f.finish(made);
-        let AgentWorktreeEnd::BranchLeft { branch, error } = end else {
-            panic!("{}: {end:?}", made.tree.branch);
-        };
-        assert_eq!(branch, made.tree.branch);
-        assert!(!Path::new(made.tree.path.as_str()).exists());
-        error
-    };
-
     let locked = f.create("locked");
     let lock = f.root.join(".git/refs/heads/task/locked.lock");
     std::fs::write(&lock, b"").unwrap();
-    let error = left(&locked);
-    assert!(
-        matches!(error, TaskWorktreeError::BranchDelete { .. }),
-        "{error:?}"
-    );
+    f.assert_kept(&locked, f.finish(&locked));
+    assert!(lock.is_file());
     std::fs::remove_file(lock).unwrap();
 
     let lost = f.create("lost");
     f.break_git(|request| {
         has_words(request, &["branch", "-m"]).then(|| Err(ExecError::Unresolved("lost".into())))
     });
-    left(&lost);
+    f.assert_kept(&lost, f.finish(&lost));
     f.mend_git();
 
-    // A commit made after the checks keeps its branch.
     let late = f.create("late");
     f.break_git(|request| {
         if has_words(request, &EMPTYING) {
@@ -3587,10 +3593,12 @@ fn agent_worktree_branch_git_does_not_delete_is_reported() {
         }
         None
     });
-    left(&late);
-    f.mend_git();
+    let end = f.finish(&late);
+    let AgentWorktreeEnd::BranchLeft { branch, .. } = end else {
+        panic!("{end:?}")
+    };
     assert_eq!(
-        git_text(&f.root, &["log", "-1", "--format=%s", "task/late"]),
+        git_text(&f.root, &["log", "-1", "--format=%s", &branch]),
         "late"
     );
     assert_eq!(f.task_branches(), "task/late\ntask/locked\ntask/lost");
@@ -3631,14 +3639,18 @@ fn agent_worktree_second_end_keeps_what_took_the_path() {
         (&second.tree.path, &second.base),
         (&first.tree.path, &first.base)
     );
-    f.assert_kept(&second, f.finish(&first));
+    let end = f.finish(&first);
+    assert!(matches!(end, AgentWorktreeEnd::BranchLeft { .. }));
+    assert!(
+        Path::new(second.tree.path.as_str())
+            .join("tracked.txt")
+            .is_file()
+    );
 
     let end = f.finish(&second);
     assert!(matches!(end, AgentWorktreeEnd::Removed), "{end:?}");
 }
 
-/// A clone of the project one commit behind it, with a `side` branch: every commit it
-/// names is also in the project.
 fn older_clone(f: &AgentFixture) -> std::path::PathBuf {
     run_test_git(&f.root, &["commit", "--allow-empty", "-m", "newer"]);
     let clone = f.scratch.0.join("clone");
@@ -3648,8 +3660,7 @@ fn older_clone(f: &AgentFixture) -> std::path::PathBuf {
     clone
 }
 
-/// Puts other contents in a file of Git's. A `.git` file is hidden on Windows, and a
-/// hidden file cannot be overwritten in place.
+// Windows refuses to overwrite a hidden .git file in place.
 fn replace_file(path: &Path, contents: &str) {
     std::fs::remove_file(path).unwrap();
     std::fs::write(path, contents).unwrap();
@@ -3675,7 +3686,6 @@ fn agent_worktree_takes_its_commit_only_from_the_callers_own_repository() {
     let link = f.scratch.0.join("via");
     link_folder(&other, &link);
 
-    // The caller's folder leads elsewhere when the commit is read, or when Git adds.
     for at in ["HEAD^{commit}", "add"] {
         let (link_now, elsewhere) = (link.clone(), clone.clone());
         f.break_git(move |request| {
@@ -3691,7 +3701,6 @@ fn agent_worktree_takes_its_commit_only_from_the_callers_own_repository() {
         link_folder(&other, &link);
     }
 
-    // The checkout names the clone only while the commit is read.
     let admin = git_text(&other, &["rev-parse", "--absolute-git-dir"]);
     let commondir = Path::new(&admin).join("commondir");
     let original = std::fs::read_to_string(&commondir).unwrap();
@@ -3711,12 +3720,10 @@ fn agent_worktree_takes_its_commit_only_from_the_callers_own_repository() {
     f.mend_git();
     assert_eq!(f.task_branches(), "");
 
-    // A repository that appears inside the caller's folder is not the one that was chosen.
     let folder = other.join("sub");
     std::fs::create_dir(&folder).unwrap();
     let (inside, source) = (folder.clone(), clone.clone());
     f.break_git(move |request| {
-        // The read of the caller's commit, not the look at the new checkout.
         if has_words(request, &["--verify", "HEAD^{commit}"]) {
             git_now(
                 &source,
@@ -3734,7 +3741,7 @@ fn agent_worktree_is_added_only_to_the_callers_repository() {
     let f = AgentFixture::new("agent-worktree-target");
     let clone = older_clone(&f);
     run_test_git(&clone, &["reset", "--quiet", "--hard", "origin/main"]);
-    // The one saved project is a linked checkout, so a file says where its repository is.
+
     let linked = f.scratch.0.join("linked");
     run_test_git(
         &f.root,
@@ -3762,7 +3769,6 @@ fn agent_worktree_is_added_only_to_the_callers_repository() {
         .collect();
     let root = host_path(&linked).as_str().to_owned();
 
-    // Before the project's repository is read again, and as Git adds the checkout.
     for (at, change) in [("--absolute-git-dir", 0), ("add", 0), ("add", 1)] {
         let (file, contents) = changes[change].clone();
         let root = root.clone();
@@ -3808,7 +3814,6 @@ fn agent_worktree_never_writes_through_a_symbolic_task_branch() {
     );
     assert_eq!(git_text(&f.root, &["branch", "--list", "victim"]), "");
 
-    // The branch becomes another name for `main` after the checks, while Git removes.
     let made = f.create("cart");
     let root = f.root.clone();
     f.break_git(move |request| {
@@ -3818,17 +3823,13 @@ fn agent_worktree_never_writes_through_a_symbolic_task_branch() {
         None
     });
     let end = f.finish(&made);
-    assert!(
-        matches!(&end, AgentWorktreeEnd::BranchLeft { branch, .. } if branch == "task/cart"),
-        "{end:?}"
-    );
+    assert!(matches!(end, AgentWorktreeEnd::Removed), "{end:?}");
     assert_eq!(git_text(&f.root, &["rev-parse", "refs/heads/main"]), main);
     assert_eq!(
         git_text(&f.root, &["symbolic-ref", "refs/heads/task/cart"]),
         "refs/heads/main"
     );
 
-    // Later still, as Git deletes: only the name goes.
     let made = f.create("late");
     let root = f.root.clone();
     f.break_git(move |request| {
@@ -3864,7 +3865,6 @@ fn agent_worktree_with_a_junction_is_kept() {
     let path = Path::new(beside.tree.path.as_str()).join("src");
     link_folder(&empty, &path.join("cache"));
 
-    // Git removes its own directory for the checkout the same way.
     let admin = f.create("admin");
     let git_dir = git_text(
         Path::new(admin.tree.path.as_str()),

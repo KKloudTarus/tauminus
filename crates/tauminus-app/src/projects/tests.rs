@@ -1722,9 +1722,6 @@ async fn the_folder_dialog_starts_only_at_a_folder_the_guarded_check_reads() {
     assert_eq!(r.folders.probes.load(Ordering::Relaxed), asked);
 }
 
-/// Git for task worktrees of `/srv/api`, on this computer and over SSH, whose checkouts hold
-/// no work: `task/clean` can be removed again. It keeps the arguments of each call. No folder
-/// it names is on this computer.
 #[derive(Clone, Default)]
 struct WorktreeGit {
     generation: Option<u64>,
@@ -1759,6 +1756,23 @@ impl HostExec for WorktreeGit {
     }
 }
 
+impl WorktreeGit {
+    fn checkout(&self) -> (String, String) {
+        let calls = self.calls.lock().unwrap();
+        let last = |command: [&str; 2]| {
+            calls
+                .iter()
+                .find(|args| args.windows(2).any(|pair| pair == command))
+                .and_then(|args| args.last())
+                .cloned()
+        };
+        (
+            last(["worktree", "move"]).unwrap_or_else(|| "/srv/api-task-clean".into()),
+            last(["branch", "-m"]).unwrap_or_else(|| "task/clean".into()),
+        )
+    }
+}
+
 impl crate::ports::BoundHostExec for WorktreeGit {
     fn ssh_connection_generation(&self) -> Option<u64> {
         self.generation
@@ -1779,9 +1793,9 @@ impl crate::ports::BoundHostExec for WorktreeGit {
         let policy = ["/config", "/config.worktree", "/info/attributes"];
         let found = !policy.iter().any(|end| path.ends_with(end));
         let branch = if path.ends_with("/worktrees/clean/HEAD") {
-            "task/clean"
+            self.checkout().1
         } else {
-            "main"
+            "main".to_owned()
         };
         Box::pin(async move {
             Ok(found.then(|| crate::ports::PinnedFile {
@@ -1811,15 +1825,8 @@ impl crate::ports::BoundHostExec for WorktreeGit {
         })
     }
 
-    fn redirect_emptied_checkout(
-        &self,
-        _: String,
-        _: String,
-        _: String,
-        _: Vec<crate::ports::PathPin>,
-    ) -> BoxFuture<'_, Result<(crate::ports::DirIdentity, crate::ports::StoreLock), ExecError>>
-    {
-        Box::pin(async { Ok((SAME, Box::new(()) as crate::ports::StoreLock)) })
+    fn idle_checkout<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
+        Box::pin(async { Ok(true) })
     }
 
     fn run_git_branch_merge(
@@ -1834,22 +1841,8 @@ impl crate::ports::BoundHostExec for WorktreeGit {
     fn remove_emptied_checkout<'a>(
         &'a self,
         _: &'a str,
-        _: crate::ports::DirIdentity,
-        _: &'a str,
+        _: &'a [crate::ports::PathPin],
     ) -> BoxFuture<'a, Result<bool, ExecError>> {
-        Box::pin(async { Ok(true) })
-    }
-
-    fn settle_checkout_link<'a>(
-        &'a self,
-        _: &'a str,
-        _: &'a str,
-        _: bool,
-    ) -> BoxFuture<'a, Result<(), ExecError>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn create_lock_file<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<bool, ExecError>> {
         Box::pin(async { Ok(true) })
     }
 
@@ -1884,6 +1877,7 @@ impl crate::ports::BoundHostExec for WorktreeGit {
         let folder = request.argv.iter().skip_while(|arg| *arg != "-C").nth(1);
         let folder = folder.map_or("", String::as_str);
         let last = request.argv.last().map_or("", String::as_str);
+        let (path, branch) = self.checkout();
         let answer = if last.ends_with("/config.worktree") || last == "config.worktree" {
             let admin = "/srv/api/.git/worktrees/clean";
             ok(
@@ -1902,7 +1896,7 @@ impl crate::ports::BoundHostExec for WorktreeGit {
                 0,
                 &format!(
                     "{folder}\n/srv/api/.git\n/srv/api/.git/worktrees/clean\n\
-                     refs/heads/task/clean\n"
+                     refs/heads/{branch}\n"
                 ),
             )
         } else if has("--is-inside-work-tree") {
@@ -1917,7 +1911,7 @@ impl crate::ports::BoundHostExec for WorktreeGit {
             } else {
                 ok(
                     0,
-                    "worktree /srv/api-task-clean\0branch refs/heads/task/clean\0\0",
+                    &format!("worktree {path}\0branch refs/heads/{branch}\0\0"),
                 )
             }
         } else if [
@@ -1987,12 +1981,14 @@ async fn only_an_agents_worktree_starts_anywhere_but_head() {
         .unwrap();
 
     assert_eq!(made.project, local.id);
-    // The task ref is made at what the call before it resolved.
     let calls = git.calls.lock().unwrap();
     let starts: Vec<_> = calls
-        .windows(2)
-        .filter(|pair| pair[1].iter().any(|arg| arg == "update-ref"))
-        .map(|pair| pair[0].last().unwrap().strip_suffix("^{commit}").unwrap())
+        .iter()
+        .filter(|argv| {
+            argv.windows(3)
+                .any(|args| args == ["worktree", "add", "-b"])
+        })
+        .map(|argv| argv.last().unwrap().as_str())
         .collect();
     assert_eq!(starts, ["HEAD", "HEAD", COMMIT]);
 }

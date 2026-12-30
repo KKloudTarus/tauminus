@@ -1492,14 +1492,23 @@ describe("HostsPanel", () => {
   });
 
   it("shows an interrupted removal without checkout actions", async () => {
-    const path = "/home/me/.notes-task-docs-removing";
-    const recovery = "Interrupted removal of task/docs. Commit abc123. Recovery path";
+    const path = "/home/me/.notes-task-docs-removing-0123456789abcdef";
+    const recovery = "Interrupted removal. task/docs at abc123. Checkout";
     const { app } = await setup({
-      taskWorktrees: async () => [{ branch: "task/docs", path, recovery }],
+      taskWorktrees: async () => [
+        { branch: "task/docs", path, recovery },
+        {
+          branch: "tauminus-removing/fix-0123456789abcdef",
+          path: "/home/me/notes",
+          recovery: "Interrupted removal. Branch tauminus-removing/fix-0123456789abcdef at def456.",
+        },
+      ],
     });
     const { added } = await app.projects.add({ path: "/home/me/notes", name: "Notes" });
     await render(<TaskWorktreesDialog shell={app} project={added} onClose={() => {}} />);
     await expect.element(page.getByText(recovery, { exact: true })).toBeVisible();
+    await expect.element(page.getByText(/tauminus-removing\/fix-.* at def456/)).toBeVisible();
+    await expect.element(page.getByText("/home/me/notes", { exact: true })).not.toBeInTheDocument();
     await expect.element(page.getByText(path)).toBeVisible();
     await expect
       .element(page.getByRole("button", { name: "Remove task/docs" }))
