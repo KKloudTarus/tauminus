@@ -65,8 +65,11 @@ interface FrameApi {
   /** Synchronous visibility for read-only Inspector consumers, including covered startup. */
   inspectorVisible?: boolean;
   mode: FrameMode;
-  /** Closes the sidebar sheet of a narrow window, so the work area shows. A no-op when docked. */
-  dismiss: () => void;
+  /**
+   * Closes the sidebar sheet of a narrow window, so the work area shows, and hands it the keyboard
+   * unless `keyboard` is false.
+   */
+  dismiss: (keyboard?: boolean) => void;
 }
 
 export const FrameContext = createContext<FrameApi>({ mode: "wide", dismiss: () => {} });
@@ -150,8 +153,11 @@ export interface FrameProps {
   /** The app menu's entries. An entry with no `run` is unavailable and shows its reason. */
   menu: readonly MenuEntry[];
   onSearch: () => void;
-  /** The sidebar was dismissed. Return keyboard focus to the work area. */
-  onDismiss?: () => void;
+  /**
+   * The sidebar was dismissed. The work area takes the keyboard, unless `keyboard` is false: then
+   * its text must not.
+   */
+  onDismiss?: (keyboard: boolean) => void;
   /** Whether the narrow window's sidebar sheet is open. Held by the caller so a command can open it. */
   navSheet: boolean;
   onNavSheetChange: (open: boolean) => void;
@@ -303,10 +309,13 @@ export function Frame({
   const [inspectorDrag, setInspectorDrag] = useState<number | undefined>();
   if (!inspectorDocked && inspectorDrag !== undefined) setInspectorDrag(undefined);
   const inspectorPx = clampInspector(inspectorDrag ?? inspectorWidth, maxInspector);
-  const dismiss = useCallback(() => {
-    onNavSheetChange(false);
-    onDismiss?.();
-  }, [onDismiss, onNavSheetChange]);
+  const dismiss = useCallback(
+    (keyboard = true) => {
+      onNavSheetChange(false);
+      onDismiss?.(keyboard);
+    },
+    [onDismiss, onNavSheetChange],
+  );
   const closeInspectorSheet = useCallback(() => {
     setInspectorSheet(false);
     if (overlayOpen) onCloseInspectorOverlay?.();

@@ -97,8 +97,11 @@ interface HostsPanelProps {
   shell: Workbench;
   /** Connects to a saved host. */
   onConnect: (host: HostView) => void;
-  /** Runs after the tree opened or showed a tab, so a sheet can put itself away. */
-  onDone?: () => void;
+  /**
+   * Runs after the tree opened or showed a tab, so a sheet can put itself away. The keyboard goes to
+   * the work area unless `keyboard` is false.
+   */
+  onDone?: (keyboard?: boolean) => void;
   /** Shows the terminal opened by the Add host wizard. */
   onHostOpened?: () => void;
   /** Opens a host's files; without it the host menu has no Files. */
@@ -604,8 +607,7 @@ export function HostsPanel({
                 defaultTitle: "Terminal",
               })}
               onSelectProject={(project) => {
-                shell.tabs.selectProject(project);
-                onDone();
+                onDone(shell.tabs.selectProject(project));
               }}
               onActivateTab={(tabId) => {
                 shell.tabs.showTab(tabId);
