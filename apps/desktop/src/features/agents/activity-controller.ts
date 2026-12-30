@@ -5,7 +5,7 @@ import { flushSync } from "react-dom";
 import type { AgentKeyView } from "@/ipc/index.ts";
 import type { PaneAttention } from "@/features/terminal/activity.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
-import { isTextField, overlayHasFocus, stillAtPick } from "@/design/focus.ts";
+import { focusFellBack, isTextField, overlayHasFocus, stillAtPick } from "@/design/focus.ts";
 import { isLive } from "@/features/workspace/close-tab.ts";
 import { hasAnswered } from "@/features/workspace/saved-workspaces.ts";
 import { type PaneId, paneIds } from "@/features/workspace/layout.ts";
@@ -48,6 +48,10 @@ interface Click {
   stopPane?: () => void;
   /** The pane in front, once its agent attached there. */
   shownIn?: PaneId;
+  /** The last press or scroll was in the terminal there. */
+  pressedIn?: boolean;
+  /** The person used that terminal since: where they go from there is a newer choice. */
+  used?: boolean;
 }
 
 /** Whether the agent of `terminal` ended. One on a host may go on after its connection was lost. */
@@ -141,9 +145,11 @@ export class AgentActivityController {
       if (this.#app.savedWorkspaces.restoringTabs || this.#opensClicked) return;
       const click = this.#click;
       if (!click?.shownIn) return this.#endClick();
-      // It is counted before what it picks is in front.
-      queueMicrotask(() => {
-        if (this.#click === click && !this.#atAgent(click)) this.#endClick();
+      // It is counted before what it picks is in front and has the keyboard.
+      setTimeout(() => {
+        if (this.#click !== click) return;
+        if (this.#atAgent(click)) click.used = true;
+        else this.#endClick();
       });
     });
     const stopPlaces = this.#watchPlaces();
@@ -248,6 +254,8 @@ export class AgentActivityController {
     const pane = this.#app.workspace.activeTab?.focused;
     click.stopPane?.();
     delete click.shownIn;
+    delete click.pressedIn;
+    delete click.used;
     const end = () => {
       if (this.#click === click) this.#endClick();
     };
@@ -267,11 +275,24 @@ export class AgentActivityController {
     check();
   }
 
-  /** Whether the person is in the pane that shows the agent of `click`: using it is no newer choice. */
-  #atAgent({ shownIn }: Click): boolean {
+  /**
+   * Whether the person is in the terminal that shows the agent of `click`: using it is no newer
+   * choice. Find, a button or a menu of its pane is.
+   */
+  #atAgent({ shownIn, pressedIn }: Click): boolean {
     if (shownIn === undefined || this.#app.workspace.activeTab?.focused !== shownIn) return false;
-    const at = document.activeElement?.closest<HTMLElement>("[data-pane-id]");
-    return at?.dataset["paneId"] === shownIn && !this.#app.start.getSnapshot().open;
+    if (this.#app.start.getSnapshot().open) return false;
+    const input = this.#app.workspace.terminal(shownIn)?.terminal.textarea;
+    return (
+      (input !== undefined && document.activeElement === input) ||
+      (pressedIn === true && focusFellBack())
+    );
+  }
+
+  /** Whether `target` is in the terminal that shows the agent of `click`. */
+  #inAgent({ shownIn }: Click, target: EventTarget | null): boolean {
+    const element = shownIn && this.#app.workspace.terminal(shownIn)?.terminal.element;
+    return element instanceof Element && target instanceof Node && element.contains(target);
   }
 
   /**
@@ -280,21 +301,31 @@ export class AgentActivityController {
    */
   #watchPlaces(): () => void {
     const check = () => this.#checkPlace();
+    // Whether it was in the terminal of the agent in front, which is remembered.
+    const touched = (target: EventTarget | null) => {
+      const click = this.#click;
+      return click !== undefined && (click.pressedIn = this.#inAgent(click, target));
+    };
     const pressed = ({ target }: Event) => {
       if (this.takesPress(target)) return;
-      check();
+      // The keyboard comes to the terminal after the press.
+      if (!touched(target)) check();
       // A menu it opens comes after it.
       setTimeout(check);
     };
+    const wheel = ({ target }: Event) => void touched(target);
     const moved = () => {
-      if (isTextField(document.activeElement) && !overlayHasFocus()) check();
+      const field = isTextField(document.activeElement) && !overlayHasFocus();
+      if (field || this.#click?.used) check();
     };
     window.addEventListener("pointerdown", pressed, true);
     window.addEventListener("click", pressed, true);
+    window.addEventListener("wheel", wheel, { capture: true, passive: true });
     window.addEventListener("focusin", moved, true);
     return () => {
       window.removeEventListener("pointerdown", pressed, true);
       window.removeEventListener("click", pressed, true);
+      window.removeEventListener("wheel", wheel, true);
       window.removeEventListener("focusin", moved, true);
     };
   }
@@ -302,7 +333,11 @@ export class AgentActivityController {
   #checkPlace(): void {
     const click = this.#click;
     // The offer of Restore session stays there, wherever the person goes.
-    if (!click || click.offered || this.noneSinceNotice() || this.#atAgent(click)) return;
+    if (!click || click.offered || this.noneSinceNotice()) return;
+    if (this.#atAgent(click)) {
+      click.used = true;
+      return;
+    }
     if (click.waitsForPane || click.stopPane) this.#endClick();
     // Its agent may still open, but behind.
     else click.done();

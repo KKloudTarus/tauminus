@@ -1740,6 +1740,85 @@ describe("opening an Agents row", () => {
       },
     );
 
+    it.each([
+      ["the saves are rejected", "before the page appears"],
+      ["the saves are rejected", "while the agent attaches"],
+      ["another tab cannot be read", "before the page appears"],
+      ["another tab cannot be read", "while the agent attaches"],
+    ])(
+      "ends the click once the person used its agent and went to Find, when %s, clicked %s",
+      async (why, when) => {
+        const first = await attachedUnsaved(why, when);
+        const { app, lifecycle, workspace, sessions, terminal, focused } = first;
+        const typed: string[] = [];
+        terminal.terminal.onData((data) => typed.push(data));
+        await userEvent.click(terminal.terminal.element!);
+        await focusIn(focused);
+        await settle();
+        expect(lifecycle.doneClicks).toEqual([]);
+        await userEvent.keyboard("{Control>}{Shift>}f{/Shift}{/Control}");
+        const find = page.getByRole("textbox", { name: "Find" });
+        await userEvent.click(find);
+        await userEvent.keyboard("dev");
+        await expect.element(find).toHaveValue("dev");
+        await waitFor(() => expect(lifecycle.doneClicks).toEqual([1]));
+        expect(typed).toEqual([]);
+        expect(app.workspace.activeTab?.focused).toBe(focused);
+        await leavePage(first, first.shownPage);
+
+        first.asked.mockRestore();
+        const next = await setup({ store: workspace, sessions });
+        await show(next.app);
+        await settle();
+        const front = next.app.workspace.activeTab!.id;
+        expect(front).not.toBe(next.app.agentActivity.agentPane(key)?.tab.id);
+        expect(next.lifecycle.doneClicks).toEqual([]);
+      },
+    );
+
+    it.each(["Find", "the command palette", "a button of the pane", "Hosts by a key"])(
+      "ends the click that waits for a save when the person goes from its agent to %s",
+      async (where) => {
+        const { app, lifecycle, terminal, focused } = await attachedUnsaved(
+          "another tab cannot be read",
+        );
+        terminal.focus();
+        await focusIn(focused);
+        await userEvent.keyboard("d");
+        await settle();
+        expect(lifecycle.doneClicks).toEqual([]);
+        if (where === "Find") app.commands.run("terminal.find");
+        else if (where === "the command palette") app.commands.run("palette.open");
+        else if (where === "a button of the pane") {
+          const pane = document.querySelector(`[data-pane-id="${focused}"]`)!;
+          const button = Object.assign(document.createElement("button"), { textContent: "Extra" });
+          pane.append(button);
+          onTestFinished(() => button.remove());
+          await userEvent.click(button);
+        } else document.querySelector<HTMLElement>('[role="treeitem"][tabindex="0"]')!.focus();
+        await waitFor(() => expect(lifecycle.doneClicks).toEqual([1]));
+      },
+    );
+
+    it("keeps the click when the person presses its agent, with the keyboard nowhere before", async () => {
+      const { app, lifecycle, terminal, focused } = await attachedUnsaved(
+        "another tab cannot be read",
+      );
+      const { activeElement } = document;
+      if (activeElement instanceof HTMLElement) activeElement.blur();
+      expect(document.activeElement).toBe(document.body);
+      const { element } = terminal.terminal;
+      element!.dispatchEvent(new WheelEvent("wheel", { deltaY: 10, bubbles: true }));
+      await settle();
+      expect(lifecycle.doneClicks).toEqual([]);
+      await userEvent.click(element!);
+      await focusIn(focused);
+      await userEvent.keyboard("dev");
+      await settle();
+      expect(app.workspace.activeTab?.focused).toBe(focused);
+      expect(lifecycle.doneClicks).toEqual([]);
+    });
+
     it("ends the click that waits for a save once its agent ended", async () => {
       const { lifecycle, terminal, ends } = await attachedUnsaved("another tab cannot be read");
       ends.agent?.(1);
