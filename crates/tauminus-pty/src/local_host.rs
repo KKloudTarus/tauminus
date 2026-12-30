@@ -351,7 +351,7 @@ fn idle_checkout(admin: &Path) -> std::io::Result<bool> {
             let Some(name) = name.to_str() else {
                 return Ok(false);
             };
-            if name.ends_with(".lock") || kind.is_symlink() {
+            if entry.path().extension().is_some_and(|end| end == "lock") || kind.is_symlink() {
                 return Ok(false);
             }
             if folder == admin {

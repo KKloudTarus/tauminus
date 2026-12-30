@@ -3451,14 +3451,8 @@ fn a_switch_or_file_at_dispatch_and_a_lost_removal_are_reported() {
         json!({"id": other.project.as_str()}),
     )
     .unwrap();
-    let end = f.finish(&other);
-    assert!(matches!(
-        end,
-        AgentWorktreeEnd::CleanupFailed {
-            error: TaskWorktreeError::LocationUnknown { .. }
-        }
-    ));
-    assert!(Path::new(other.tree.path.as_str()).is_dir());
+    let why = f.assert_kept(&other, f.finish(&other));
+    assert!(matches!(why, TaskWorktreeError::ProjectChanged), "{why:?}");
 }
 
 #[test]
