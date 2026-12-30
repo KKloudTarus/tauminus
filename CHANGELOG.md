@@ -118,6 +118,9 @@ and this project adheres to
   succeeds. Automatic recovery and agent sleep keep unread warnings; closing
   an unread tab leaves its warning available after an app restart
   ([#1233](https://github.com/KKloudTarus/tauminus/issues/1233)).
+- On a phone, typing in **Command** keeps the agent of a clicked notification in
+  front after a reload, also while the workspace cannot be saved
+  ([#1268](https://github.com/KKloudTarus/tauminus/issues/1268)).
 - Selecting a project brings back the file or terminal it had in front. For a
   file the keyboard stays in the host tree or goes to the file's tab. A split
   that has no room no longer drops a file waiting to open, also from the menu
