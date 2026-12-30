@@ -22,7 +22,6 @@ use tauri::{AppHandle, Manager, Runtime, State};
 use tokio::time::Instant;
 
 use crate::agents::{AgentKeyView, AgentsState};
-use crate::hosts::Hosts;
 use crate::ipc::{CommandError, SessionHandle};
 use crate::observed_agents::ObservedAgents;
 use crate::projects::ProjectsState;
@@ -705,16 +704,7 @@ struct AgentNotification {
 }
 
 fn notice_body<R: Runtime>(app: &AppHandle<R>, notice: &AgentNotification) -> String {
-    let host = notice.host.as_ref().map_or_else(
-        || "This computer".to_owned(),
-        |id| {
-            app.state::<Hosts>()
-                .book()
-                .ok()
-                .and_then(|book| book.label(id))
-                .map_or_else(|| id.as_str().to_owned(), |label| label.as_str().to_owned())
-        },
-    );
+    let host = super::host_label(app, notice.host.as_ref());
     let project = notice
         .project
         .as_ref()
@@ -799,7 +789,7 @@ pub(crate) fn activate_session<R: Runtime>(app: &AppHandle<R>, key: AgentKeyView
         app.state::<AgentsState>()
             .sessions
             .is_agent(&session)
-            .then_some(crate::lifecycle::LifecycleEvent::AgentNoticeOpened { key })
+            .then_some(Clicked::Agent(key))
     });
 }
 
@@ -811,28 +801,24 @@ fn activate_observed<R: Runtime>(app: &AppHandle<R>, run: ObservedRunView) {
         rows.iter()
             .map(ObservedRunView::from)
             .any(|now| now.observation_id == run.observation_id && now.generation >= run.generation)
-            .then_some(crate::lifecycle::LifecycleEvent::ObservedNoticeOpened {
-                observation_id: run.observation_id,
-                generation: run.generation,
-            })
+            .then_some(Clicked::Observed(run))
     });
 }
 
 fn activate<R: Runtime>(
     app: &AppHandle<R>,
-    event: impl FnOnce(&AppHandle<R>) -> Option<crate::lifecycle::LifecycleEvent> + Send + 'static,
+    target: impl FnOnce(&AppHandle<R>) -> Option<Clicked> + Send + 'static,
 ) {
     let handle = app.clone();
     if let Err(error) = app.run_on_main_thread(move || {
-        if let Some(event) = event(&handle) {
+        if let Some(target) = target(&handle) {
             crate::lifecycle::restore_main_window(&handle);
             let lifecycle = handle.state::<crate::lifecycle::LifecycleState>();
-            // An agent waits for a main page that has no channel yet.
-            match event {
-                crate::lifecycle::LifecycleEvent::AgentNoticeOpened { key } => {
-                    lifecycle.open_agent(key);
+            match target {
+                Clicked::Agent(key) => lifecycle.open_agent_notice(key),
+                Clicked::Observed(run) => {
+                    lifecycle.open_observed_notice(run.observation_id, run.generation);
                 }
-                event => lifecycle.open_notice(event),
             }
         }
     }) {
@@ -857,6 +843,7 @@ pub(crate) mod tests {
     use tauminus_domain::settings::Scope;
 
     use crate::agents::{Opened, Quiet, open_agent};
+    use crate::hosts::Hosts;
 
     pub(crate) fn enable_os_notices(app: &tauri::App<tauri::test::MockRuntime>) {
         let settings = app.state::<Settings>();
@@ -2678,7 +2665,8 @@ pub(crate) mod tests {
         assert_eq!(
             click(&agents[3]),
             [crate::lifecycle::LifecycleEvent::AgentNoticeOpened {
-                key: AgentKeyView::from(&agents[3].key)
+                key: AgentKeyView::from(&agents[3].key),
+                click: 1,
             }]
         );
     }

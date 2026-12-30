@@ -63,17 +63,27 @@ export function NeedsInputButton({
     onShowWorkspace(noneNewer);
     if (tab) shell.tabs.revealTab(tab.id);
   });
+  const listed = useSyncExternalStore(
+    shell.agentSessions?.subscribe ?? noSubscribe,
+    () =>
+      target !== undefined &&
+      shell.agentSessions
+        ?.backendRows()
+        .some((item) => agentKeyId(item.key) === agentKeyId(target)) === true,
+  );
+  const hasPane = useSyncExternalStore(
+    target ? shell.agentActivity.subscribePanes : noSubscribe,
+    () => target !== undefined && shell.agentActivity.agentPane(target) !== undefined,
+  );
   useEffect(() => {
     if (!target || !loaded) return;
     const { agentActivity } = shell;
-    const listed = shell.agentSessions
-      ?.backendRows()
-      .some((item) => agentKeyId(item.key) === agentKeyId(target));
     // The pane of an agent that has ended keeps its last screen.
-    const known = listed || agentActivity.agentPane(target) !== undefined;
+    const known = listed || hasPane;
     // A list that failed says nothing about other agents: the notice waits for Retry.
     if (!known && failed) return;
     if (known) {
+      if (!hasPane && agentActivity.waitsForPane) return;
       openNotice(
         { key: target },
         () => agentActivity.takeNotificationTarget(target),
@@ -83,7 +93,7 @@ export function NeedsInputButton({
       shell.savedWorkspaces.supersede();
       shell.toast("This agent session has ended");
     }
-  }, [failed, loaded, openNotice, shell, target]);
+  }, [failed, hasPane, listed, loaded, openNotice, shell, target]);
   const open = useSyncExternalStore(shell.subscribe, () => shell.getState().needsInputOpen);
   const snapshot = useSyncExternalStore(shell.agentSessions?.subscribe ?? noSubscribe, () =>
     shell.agentSessions?.getSnapshot(),

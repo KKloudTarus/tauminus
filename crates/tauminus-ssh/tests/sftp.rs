@@ -1656,7 +1656,7 @@ async fn a_disconnected_agent_upload_needs_a_new_selection_on_the_new_connection
 
     let Some(setup) = setup().await else { return };
     let (queue, login) = queue_over_sshd(&setup);
-    let mut notices = queue.notice_events();
+    let mut notices = queue.notice_events(|_| true);
     let temp = setup.remote("agent-temp");
     std::fs::create_dir(&temp).unwrap();
     let scope = ProjectScope {
@@ -1690,7 +1690,7 @@ async fn a_disconnected_agent_upload_needs_a_new_selection_on_the_new_connection
         notices.try_recv().unwrap(),
         (
             Some(login.host.clone()),
-            tauminus_app::notify::TransferNotice::Failed
+            tauminus_app::notify::TransferNotice::Failed.into()
         )
     );
     let (paused_id, paused_path) = queue
@@ -1750,7 +1750,7 @@ async fn a_disconnected_agent_upload_needs_a_new_selection_on_the_new_connection
         notices.try_recv().unwrap(),
         (
             Some(login.host),
-            tauminus_app::notify::TransferNotice::Completed
+            tauminus_app::notify::TransferNotice::Completed.into()
         )
     );
     assert_eq!(row.destination, new_path);
@@ -2088,14 +2088,14 @@ async fn verify_report_reconnect(setup: Setup) {
         )
         .await
         .unwrap();
-    let mut notices = files.notice_events();
+    let mut notices = files.notice_events(|_| true);
     let (remote, expected) = upload_report(&setup, &files, session, size).await;
     let mut expect_completion = || {
         assert_eq!(
             notices.try_recv().unwrap(),
             (
                 Some(login.host.clone()),
-                tauminus_app::notify::TransferNotice::Completed
+                tauminus_app::notify::TransferNotice::Completed.into()
             )
         );
     };
@@ -2163,7 +2163,7 @@ async fn verify_report_reconnect(setup: Setup) {
     expect_completion();
     assert!(matches!(
         notices.try_recv(),
-        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
     ));
     assert_eq!(prompts.asked().len(), 0, "unexpected authentication prompt");
     assert_eq!(sha256(&destination).await, expected);

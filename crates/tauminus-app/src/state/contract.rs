@@ -990,7 +990,10 @@ pub async fn recents_move_to_front_and_keep_the_newest(store: Arc<dyn StateStore
 /// When the store breaks the contract.
 pub async fn a_fresh_store_has_no_notice(store: Arc<dyn StateStore>) {
     assert_eq!(store.pending_notice().await.unwrap(), None);
-    store.dismiss_notice().await.unwrap();
+    store
+        .dismiss_notice("no-pending-notice".into())
+        .await
+        .unwrap();
     assert_eq!(store.pending_notice().await.unwrap(), None);
 }
 

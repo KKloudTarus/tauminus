@@ -140,7 +140,7 @@ export class TabController {
     const last = this.#lastTab.get(placeKey(project.host, project.id));
     const tab = mine.find((t) => t.id === last) ?? mine[0];
     if (tab) {
-      this.showTab(tab.id);
+      this.#show(tab.id);
       return;
     }
     this.#app.savedWorkspaces.supersede();
@@ -154,10 +154,20 @@ export class TabController {
 
   /**
    * Shows a tab the user chose and focuses its pane. A picked project gives
-   * way, also when the tab was active already and the workspace sees no
-   * change. `mayFocus` false leaves the keyboard where it is.
+   * way, and so does a file open over the terminal, also when the tab was
+   * active already and the workspace sees no change. A preview or a diff
+   * covers the file by itself, so the file is in front again once that is
+   * closed. `mayFocus` false leaves the keyboard where it is.
    */
   showTab(tabId: string, mayFocus?: () => boolean): void {
+    const tab = this.#app.workspace.getSnapshot().tabs.find((entry) => entry.id === tabId);
+    const project = tab && this.tabPlace(tab).project;
+    if (tab?.kind === "preview" || tab?.diff) this.setFileOverView(undefined);
+    else if (project) this.setFileBehind(project, true);
+    this.#show(tabId, mayFocus);
+  }
+
+  #show(tabId: string, mayFocus?: () => boolean): void {
     this.#app.savedWorkspaces.supersede();
     this.#app.workspace.activateTab(tabId);
     if (this.#app.workspace.activeTab?.id !== tabId) return;
@@ -435,6 +445,12 @@ export class TabController {
     if (behind) next.add(projectId);
     else next.delete(projectId);
     this.#app.setState({ ...this.#state, filesBehind: next });
+  }
+
+  /** Shows the open file over the preview or diff `view`, or over none. */
+  setFileOverView(view: string | undefined): void {
+    if (this.#state.fileOverView !== view)
+      this.#app.setState({ ...this.#state, fileOverView: view });
   }
 
   /**

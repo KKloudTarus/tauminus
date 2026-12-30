@@ -866,6 +866,19 @@ export class TerminalController {
   #ackInFlight = false;
   #ackRetry: ReturnType<typeof setTimeout> | undefined;
   #host: HTMLElement | undefined;
+  /**
+   * Focus kept from a detach that took the keyboard, for the next attach.
+   * The epoch and the control focused at the detach keep a later choice in
+   * charge.
+   */
+  #focusWait:
+    | {
+        readonly epoch: number;
+        readonly from: Element | null;
+        readonly onFocusIn: (event: FocusEvent) => void;
+      }
+    | undefined;
+  #focusEpoch = 0;
   #webgl: WebglAddon | undefined;
   readonly #checkWindowsAdapter: boolean;
   /**
@@ -4268,6 +4281,7 @@ export class TerminalController {
       this.#open();
     }
     this.#syncFind();
+    this.#restoreFocus();
   }
 
   /** The pane is out of sight (true), as a maximised tab's other pane or under the editor. */
@@ -4275,6 +4289,7 @@ export class TerminalController {
     if (unseen === this.#unseen) return;
     this.#unseen = unseen;
     if (unseen) {
+      this.#cancelFocusWait();
       this.#resetShownRetries();
       this.#cancelShown();
     }
@@ -4508,6 +4523,7 @@ export class TerminalController {
 
   /** Removes the terminal from its host. The session keeps running. */
   detach(): void {
+    const held = this.#terminalHasFocus();
     this.#resetShownRetries();
     this.#host?.ownerDocument.removeEventListener("visibilitychange", this.#visibilityChanged);
     this.#cancelShown();
@@ -4518,11 +4534,82 @@ export class TerminalController {
     cancelAnimationFrame(this.#frame);
     this.terminal.element?.remove();
     this.#host = undefined;
+    if (held && !this.#disposed) this.#waitForFocus();
   }
 
   /** Focuses the terminal, unless a prompt is open: the prompt keeps focus. */
   focus(): void {
-    if (this.#prompts.length > 0 || this.#pasteQueue.length > 0) return;
+    if (!this.#canFocus()) {
+      this.#cancelFocusWait();
+      return;
+    }
+    if (this.#host === undefined) return;
+    this.#cancelFocusWait();
+    this.terminal.focus();
+  }
+
+  #canFocus(): boolean {
+    return (
+      !this.#disposed &&
+      !this.#unseen &&
+      this.#prompts.length === 0 &&
+      this.#pasteQueue.length === 0
+    );
+  }
+
+  #terminalHasFocus(): boolean {
+    if (typeof document === "undefined") return false;
+    const element = this.terminal.element;
+    const active = document.activeElement;
+    return (
+      element !== undefined &&
+      active !== null &&
+      active !== document.body &&
+      element.contains(active)
+    );
+  }
+
+  #cancelFocusWait(): void {
+    const wait = this.#focusWait;
+    if (!wait) return;
+    this.#focusWait = undefined;
+    this.#focusEpoch += 1;
+    if (typeof document !== "undefined")
+      document.removeEventListener("focusin", wait.onFocusIn, true);
+  }
+
+  #waitForFocus(): void {
+    if (typeof document === "undefined" || !this.#canFocus()) {
+      this.#cancelFocusWait();
+      return;
+    }
+    this.#cancelFocusWait();
+    const epoch = this.#focusEpoch;
+    const from = document.activeElement instanceof Element ? document.activeElement : null;
+    const onFocusIn = (event: FocusEvent) => {
+      if (event.target instanceof Node && this.terminal.element?.contains(event.target)) return;
+      if (this.#focusWait?.epoch !== epoch) return;
+      this.#cancelFocusWait();
+    };
+    this.#focusWait = { epoch, from, onFocusIn };
+    document.addEventListener("focusin", onFocusIn, true);
+  }
+
+  #restoreFocus(): void {
+    const wait = this.#focusWait;
+    if (!wait) return;
+    const active = typeof document === "undefined" ? null : document.activeElement;
+    if (
+      !this.#canFocus() ||
+      (active !== null &&
+        active !== document.body &&
+        active !== wait.from &&
+        !this.#terminalHasFocus())
+    ) {
+      this.#cancelFocusWait();
+      return;
+    }
+    this.#cancelFocusWait();
     this.terminal.focus();
   }
 
@@ -4577,6 +4664,7 @@ export class TerminalController {
       return;
     }
     this.#disposed = true;
+    this.#cancelFocusWait();
     this.#taskPorts.reset();
     this.#foreground?.dispose();
     this.#stopObserving?.();
