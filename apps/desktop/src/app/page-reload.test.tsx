@@ -247,6 +247,7 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 /** Waits for `count` paint opportunities. */
 async function frames(count: number): Promise<void> {
   for (let at = 0; at < count; at += 1) {
+    // oxlint-disable-next-line no-await-in-loop -- one paint opportunity at a time
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
   }
 }
@@ -666,7 +667,7 @@ describe("a page that loads while sessions run", () => {
       opened[0]!.events.onScreenSnapshot?.(SIZE, old.warning, [], 0);
       opened[0]!.events.onExit(null, true, 0, old.warning);
       await vi.waitFor(() => expect(closing.offersNewShell).toBe(true));
-      if (covered) expect(closing.unreadRecovery).toBe(true);
+      expect(!covered || closing.unreadRecovery).toBe(true);
       await frames(10);
       expect(old.shown).toBe(covered ? 0 : 1);
       expect(closing.unreadRecovery).toBe(covered);
@@ -677,7 +678,7 @@ describe("a page that loads while sessions run", () => {
       await vi.waitUntil(() => discover.mock.calls.length === 2);
       const reopened = () =>
         terminals(app).some((one) => opened.some(({ id }) => id === one.keptSession));
-      if (covered) {
+      const coveredFinish = async () => {
         app.workspace.closeTab(tab);
         await vi.waitUntil(() => notices.length === 1);
         if (reply === "before") {
@@ -697,7 +698,8 @@ describe("a page that loads while sessions run", () => {
         expect(terminals(app)).toHaveLength(2);
         expect(old.shown).toBe(0);
         expect(backend.sessions.has(old.view.id)).toBe(false);
-      } else {
+      };
+      const visibleFinish = async () => {
         // The confirmed warning is closed with its old shell when the new one starts.
         await vi.waitFor(() => expect(backend.sessions.has(old.view.id)).toBe(false));
         if (reply === "before") {
@@ -721,7 +723,8 @@ describe("a page that loads while sessions run", () => {
         expect(old.shown).toBe(1);
         expect(backend.sessions.has(old.view.id)).toBe(false);
         expect(backend.sessions.has(opened[1]!.id)).toBe(false);
-      }
+      };
+      await (covered ? coveredFinish() : visibleFinish());
       stopToast();
       host.remove();
     },
