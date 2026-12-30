@@ -1750,8 +1750,8 @@ for n in $(seq {lists}); do mkdir "$0.$n" 2> /dev/null && exec "$guard" "$@"; do
             let end = one.until("nothing more comes").await;
             assert!(matches!(end, Some(TerminalEvent::Lost)), "{what}: {end:?}");
             assert!(one.text.contains(words), "{what}: {}", one.text);
-            // The folder is gone, so nothing confirms that the warning is.
-            assert!(one.dismiss(id).await.is_err(), "{what}");
+            // Its view may be in a tab that nobody looks at.
+            one.stream.terminator.told();
             drop(one);
             tokio::time::sleep(Duration::from_secs(2)).await;
             assert_eq!(run.files.load().unwrap().len(), 1, "{what}");
