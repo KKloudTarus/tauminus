@@ -65,15 +65,16 @@ The folder and its files are for their owner only, and a holder accepts only
 connections of the same user.
 
 Only the record tells of a program that outlived its holder. `hold-forget` keeps it
-while that program may run, until the app says that the user was told. The app says so
-once the user closed the tab with the words. That a view was given them is not enough: a
-restored tab in the background gets them before anybody looks at it. So each start says
-it again until the tab is closed. The app also waits for that with a session that was
-lost and of which nothing runs any more. It does not where the end is known, as the
-program ended by itself or with a restart of its machine, nor where a host has nothing
-left that tells of the session. Opening another saved workspace closes the tabs of this
-one, which still counts as well. To change that, and to take what was really shown for
-told, is part of #1233.
+while that program may run, until the app confirms that the current view displayed
+the warning and informed cleanup succeeds. Attaching a view is not acknowledgement:
+a restored background tab can receive the words without anybody seeing them.
+Switching saved workspaces and automatic close preserve an unread warning. An
+explicit close before display closes the tab for this app run without acknowledging
+the survivor; its durable warning is available after Tauminus restarts. A refused
+informed cleanup remains retryable. This also applies when a lost session has no
+program left, unless the end is known from an ordinary exit, a machine restart or
+conclusive discovery. A partial inventory that omits an automatically closing
+session is not such discovery and does not authorize stop or forget.
 
 `hold-stop` locks a file of its own, `<id>.stop`, while it runs. Meanwhile not even
 an app whose user was told removes the record of a program that goes on, as the stop may

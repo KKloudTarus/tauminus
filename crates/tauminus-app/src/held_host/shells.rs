@@ -1318,7 +1318,8 @@ async fn end_attempt_with(
 ) -> Result<EndResult, NotEnded> {
     let list = holders.listed().await?;
     let (more, sure) = (list.more, list.lost_is_over);
-    // A partial list may leave the session out, then `stop` tells.
+    // An explicit stop can check a partial omission. Automatic cleanup must
+    // discover the session first: stop can also terminate an unread survivor.
     let covered = list.covers_with(socket, folder.as_deref())
         || (more && list.same_folder(socket, folder.as_deref()));
     let seen = (list.place.as_ref())
@@ -1363,6 +1364,11 @@ async fn end_attempt_with(
         return Err("nothing runs in it yet".to_owned().into());
     }
     let state = first.map(|one| one.session.state);
+    if automatic && more && state.is_none() {
+        return Err("the host's list may leave this session out"
+            .to_owned()
+            .into());
+    }
     if automatic
         && matches!(
             state,
@@ -2838,6 +2844,86 @@ mod tests {
             assert_eq!(result.is_ok(), ended, "{listed}, sure: {sure}, {result:?}");
             assert_eq!(folder.as_deref(), Some("/saved"));
         }
+    }
+
+    /// A modern stop may end an orphan too: omission is not permission to
+    /// dispatch it for an automatic close whose warning nobody has read.
+    #[tokio::test]
+    async fn an_automatic_partial_inventory_keeps_omitted_survivors_until_discovery() {
+        let mut pending = Vec::new();
+        for saved_socket in [false, true] {
+            let id = HeldId::from_bytes([68; 16]);
+            let rows = Arc::new(Rows::default());
+            let mut row = ending_row(id, true);
+            row.automatic = true;
+            if saved_socket {
+                row.socket = Some("/saved/one.sock".into());
+            } else {
+                row.folder = Some("/saved".into());
+                row.folder_confirmed = true;
+            }
+            let shells = shells_with(rows.clone(), &row);
+            let partial = r#"{"folder":"/saved","missing":false,"lost_is_over":true}
+{"more":true}"#;
+            let host = Arc::new(ScriptedHost::new(vec![
+                ("hold-list", whole(partial)),
+                ("hold-stop", whole("")),
+                ("hold-forget", whole("")),
+                ("hold-list", whole(partial)),
+            ]));
+            let holders = HostHolders::new(Arc::new(Open {
+                connection: host.clone(),
+                helper: "/guard".into(),
+                nonce: Arc::new(|| Ok([0; 32])),
+            }));
+            let mut folder = row.folder.clone();
+            let outcome = end_attempt_with(
+                &Arc::downgrade(&shells.0),
+                &holders,
+                id,
+                row.socket.as_deref(),
+                &mut folder,
+                true,
+            )
+            .await;
+            let commands_left = host.replies.lock().unwrap().len();
+            pending.push((saved_socket, outcome.is_err(), commands_left));
+            assert_eq!(rows.load().unwrap(), vec![row.clone()]);
+            drop(shells);
+
+            // The next discovery after a fresh registry must recover this PID,
+            // rather than treating the omitted session as an ordinary end.
+            let restarted = shells_with(rows.clone(), &row);
+            let present = format!(
+                "{{\"folder\":\"/saved\",\"missing\":false,\"lost_is_over\":true}}\n{{\"id\":\"{id}\",\"state\":\"orphaned\",\"record\":{{\"pid\":4711}}}}"
+            );
+            let holders = scripted(vec![("hold-list", whole(&present))]);
+            let mut folder = row.folder.clone();
+            let outcome = end_attempt_with(
+                &Arc::downgrade(&restarted.0),
+                &holders,
+                id,
+                row.socket.as_deref(),
+                &mut folder,
+                true,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(outcome, EndResult::KeptWarning));
+            let saved = rows.load().unwrap()[0].clone();
+            assert!(!saved.ending);
+            let holders = scripted(vec![("hold-list", whole(&present))]);
+            let restored = shells_with(rows.clone(), &saved);
+            let dial = restored.dial(&holders, id, saved.socket, saved.folder);
+            assert_eq!(dial.orphan().await.unwrap(), Some(4711));
+            assert_eq!(rows.load().unwrap().len(), 1);
+        }
+        assert!(
+            pending
+                .iter()
+                .all(|(_, refused, left)| *refused && *left == 3),
+            "{pending:?}"
+        );
     }
 
     /// Only a list that has the session tells which folder is its own.
