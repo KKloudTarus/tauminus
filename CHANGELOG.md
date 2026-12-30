@@ -79,8 +79,9 @@ and this project adheres to
   bridge thread instead of two per session, so keeping many sessions no longer
   adds hundreds of bridge threads to the app
   ([#1213](https://github.com/KKloudTarus/tauminus/issues/1213)).
-- Starting with a healthy workspace and an undismissed recovery notice checks
-  the workspace file once instead of twice
+- Starting with an undismissed recovery notice checks a healthy workspace file
+  once instead of twice, when the file is unchanged and was not written just
+  before
   ([#1283](https://github.com/KKloudTarus/tauminus/issues/1283)).
 
 ### Security
@@ -125,6 +126,11 @@ and this project adheres to
   succeeds. Automatic recovery and agent sleep keep unread warnings; closing
   an unread tab leaves its warning available after an app restart
   ([#1233](https://github.com/KKloudTarus/tauminus/issues/1233)).
+- Closing a tab while Tauminus still checks whether its lost program runs now
+  says when that check takes too long, instead of reporting a finished close.
+  Ending a session on a host is also retried when its new folder could not be
+  saved ([#1277](https://github.com/KKloudTarus/tauminus/issues/1277),
+  [#1278](https://github.com/KKloudTarus/tauminus/issues/1278)).
 - On a phone, typing in **Command** keeps the agent of a clicked notification in
   front after a reload, also while the workspace cannot be saved
   ([#1268](https://github.com/KKloudTarus/tauminus/issues/1268)).

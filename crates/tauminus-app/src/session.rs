@@ -1605,22 +1605,33 @@ impl SessionManager {
     /// [`close_and_wait`](Self::close_and_wait) does. Before the host's
     /// holders are told to end what they keep there, so that each session
     /// knows its end was asked for. They stay listed until their tabs close.
+    /// A lost one whose program is still looked for has the close grace only:
+    /// the removal of the host waits for no more.
     pub async fn close_opened_from(&self, host: &tauminus_domain::HostId) {
         let ending: Vec<_> = {
             let sessions = lock(&self.sessions);
             let from = |entry: &&SessionEntry| entry.meta.opened_from.as_ref() == Some(host);
-            let controls = sessions.values().filter(from);
-            controls.map(|entry| Arc::clone(&entry.control)).collect()
+            let entries = sessions.values().filter(from);
+            entries
+                .map(|entry| {
+                    let terminator = entry.terminator.upgrade();
+                    let checking = terminator.is_some_and(|one| one.checking_survivor());
+                    let wait = if checking {
+                        self.config.close_grace
+                    } else {
+                        RELEASE_WAIT
+                    };
+                    (Arc::clone(&entry.control), wait)
+                })
+                .collect()
         };
-        for control in &ending {
+        let now = Instant::now();
+        for (control, _) in &ending {
             control.closed.notify_one();
         }
-        let ended = async {
-            for control in &ending {
-                control.released().await;
-            }
-        };
-        let _ = tokio::time::timeout(RELEASE_WAIT, ended).await;
+        for (control, wait) in &ending {
+            let _ = tokio::time::timeout_at(now + *wait, control.released()).await;
+        }
     }
 
     /// Ends the session and waits up to [`RELEASE_WAIT`] for its pump to finish.
@@ -1727,14 +1738,17 @@ impl SessionManager {
             }
             // The caller's wait is bounded. An automatic close keeps its
             // outcome owner until the real end arrives; an explicit close says
-            // that the warning is still kept and can be retried.
+            // that the outcome is still open and can be retried.
             if preserve_recovery {
                 return Ok(());
             }
-            return Err(SessionError::RecoveryRecord(
-                "The session is still closing; its recovery warning is kept. Try closing it again"
-                    .into(),
-            ));
+            let checking = (closing.terminator.as_ref()).is_some_and(|one| one.checking_survivor());
+            let why = if checking {
+                "Tauminus still checks whether its program runs. Try closing it again"
+            } else {
+                "The session is still closing. Try closing it again"
+            };
+            return Err(SessionError::RecoveryRecord(why.into()));
         }
         let _turn = closing.finish.lock().await;
         let result = if preserve_recovery && !closing.explicit.load(Ordering::Acquire) {
@@ -2330,9 +2344,11 @@ impl Pump {
                 () = &mut grace, if self.closing && grace_armed => {
                     grace_armed = false;
                     self.terminator.kill();
-                    if self.control.automatic_close.load(Ordering::Acquire) {
+                    if self.control.automatic_close.load(Ordering::Acquire)
+                        || self.terminator.checking_survivor()
+                    {
                         // The outcome owner stays until the real end or recovery.
-                        warn!(id = %self.id, "automatic close waits for its stream's outcome");
+                        warn!(id = %self.id, "close waits for its stream's outcome");
                         Step::Continue
                     } else {
                         warn!(id = %self.id, "stream ignored termination; killing it and releasing the session");

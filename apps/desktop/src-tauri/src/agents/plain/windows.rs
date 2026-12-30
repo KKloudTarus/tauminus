@@ -997,8 +997,24 @@ impl StopFirst {
 }
 
 impl Terminator for StopFirst {
+    fn recovery(&self) -> Option<std::sync::Arc<dyn tauminus_app::ports::SessionRecovery>> {
+        self.inner.recovery()
+    }
+
+    fn checking_survivor(&self) -> bool {
+        self.inner.checking_survivor()
+    }
+
     fn preserve_recovery(&self) {
         self.inner.preserve_recovery();
+    }
+
+    fn close(&self, preserve_recovery: bool) {
+        if preserve_recovery {
+            self.preserve_recovery();
+        }
+        // Asks the script first, which the inner close would not.
+        self.terminate();
     }
 
     fn terminate(&self) {
@@ -1049,8 +1065,20 @@ impl Holding {
 
 #[cfg(windows)]
 impl Terminator for Holding {
+    fn recovery(&self) -> Option<std::sync::Arc<dyn tauminus_app::ports::SessionRecovery>> {
+        self.inner.recovery()
+    }
+
+    fn checking_survivor(&self) -> bool {
+        self.inner.checking_survivor()
+    }
+
     fn preserve_recovery(&self) {
         self.inner.preserve_recovery();
+    }
+
+    fn close(&self, preserve_recovery: bool) {
+        self.inner.close(preserve_recovery);
     }
 
     fn terminate(&self) {
@@ -1954,6 +1982,79 @@ mod tests {
             let actual = [stop.outlives()];
             assert!(actual.iter().all(|&value| value == outlives), "{actual:?}");
         }
+    }
+
+    impl tauminus_app::ports::SessionRecovery for Recorded {
+        fn dismiss(
+            &self,
+            _: tauminus_domain::SessionId,
+        ) -> tauminus_app::ports::BoxFuture<'_, Result<(), String>> {
+            Box::pin(std::future::ready(Ok(())))
+        }
+    }
+
+    #[test]
+    fn wrappers_pass_on_a_running_survivor_check_and_its_warning() {
+        struct Lost(std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>);
+        impl Terminator for Lost {
+            fn terminate(&self) {
+                self.0.lock().unwrap().push("terminate");
+            }
+            fn preserve_recovery(&self) {
+                self.0.lock().unwrap().push("preserve");
+            }
+            fn checking_survivor(&self) -> bool {
+                true
+            }
+            fn recovery(&self) -> Option<std::sync::Arc<dyn tauminus_app::ports::SessionRecovery>> {
+                Some(std::sync::Arc::new(Recorded(std::sync::Arc::clone(
+                    &self.0,
+                ))))
+            }
+            fn close(&self, preserve_recovery: bool) {
+                if preserve_recovery {
+                    self.preserve_recovery();
+                }
+                self.terminate();
+            }
+        }
+        let calls = std::sync::Arc::default();
+        let lost = || Box::new(Lost(std::sync::Arc::clone(&calls)));
+        #[cfg_attr(
+            not(windows),
+            expect(unused_mut, reason = "only Windows has more wrappers")
+        )]
+        let mut wrapped: Vec<Box<dyn Terminator>> =
+            vec![Box::new(StopFirst::new(String::new(), lost()))];
+        #[cfg(windows)]
+        {
+            wrapped.push(Box::new(Holding::new(Vec::new(), lost())));
+            let holding = Holding::new(Vec::new(), lost());
+            wrapped.push(Box::new(StopFirst::new(String::new(), Box::new(holding))));
+        }
+        for one in wrapped {
+            assert!(one.checking_survivor());
+            assert!(one.recovery().is_some());
+            one.close(true);
+            assert_eq!(
+                std::mem::take(&mut *calls.lock().unwrap()),
+                ["preserve", "terminate"]
+            );
+            one.close(false);
+            assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), ["terminate"]);
+        }
+    }
+
+    #[test]
+    fn a_close_asks_the_script_before_it_ends_the_launch() {
+        let listening = std::env::temp_dir().join(format!("tauminus-stop-test-{}", unique()));
+        std::fs::write(&listening, b"").unwrap();
+        let (stop, calls) = stop_first(&listening);
+        stop.close(true);
+        assert!(calls.lock().unwrap().is_empty());
+        stop.close(false);
+        assert_eq!(*calls.lock().unwrap(), ["terminate"]);
+        let _ = std::fs::remove_file(&listening);
     }
 
     impl Terminator for Recorded {
