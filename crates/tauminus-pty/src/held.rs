@@ -328,6 +328,12 @@ impl PtyLauncher for HeldPtyLauncher {
             Ok(stream) => Ok(stream),
             Err(Unheld::Failed(error)) => Err(error),
             Err(Unheld::Plain(why)) => {
+                #[cfg(test)]
+                if self.holders.fake.is_some() {
+                    return Err(LaunchError::Io(io::Error::other(format!(
+                        "fake holder failed: {why}"
+                    ))));
+                }
                 // The user gets a terminal whatever is wrong with holders.
                 warn!(%id, %why, "this shell ends with the app");
                 self.plain.launch(shell, size)
@@ -1029,7 +1035,73 @@ mod tracking_tests {
         {}
     }
 
-    fn launcher(fake: Arc<FakeHolder>) -> HeldPtyLauncher {
+    #[derive(Clone, Copy, Debug)]
+    enum Refusal {
+        Start,
+        Handshake,
+    }
+
+    struct RefusingHolder {
+        refusal: Refusal,
+    }
+
+    impl TestHolder for RefusingHolder {
+        fn start(&self, _launch: &Launch) -> Result<u32, String> {
+            match self.refusal {
+                Refusal::Start => Err("the fake holder refused to start".into()),
+                Refusal::Handshake => Ok(std::process::id()),
+            }
+        }
+
+        fn connect(&self, _id: HeldId) -> BoxFuture<'_, Result<Dialled, DialError>> {
+            let refusal = self.refusal;
+            Box::pin(async move {
+                if matches!(refusal, Refusal::Start) {
+                    return Err(DialError::Gone);
+                }
+                let (ours, mut theirs) = tokio::io::duplex(64 * 1024);
+                std::thread::spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    runtime.block_on(async move {
+                        // A valid greeting, then a second Hello where Proof is expected.
+                        let hello = || {
+                            Frame::Hello(Hello {
+                                versions: VERSIONS,
+                                features: Vec::new(),
+                                nonce: [5; 32],
+                            })
+                        };
+                        send_frames(&mut theirs, &[hello(), hello()]).await;
+                        let mut buffer = [0; 1024];
+                        while theirs.read(&mut buffer).await.unwrap_or(0) > 0 {}
+                    });
+                });
+                Ok(Dialled {
+                    stream: Box::new(ours),
+                    process: std::process::id(),
+                })
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    fn inert_executable(folder: &Path, name: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let path = folder.join(name);
+        std::fs::write(&path, b"").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert!(metadata.is_file());
+        assert_eq!(metadata.len(), 0);
+        assert_ne!(metadata.permissions().mode() & 0o111, 0);
+        path
+    }
+
+    fn launcher(fake: Arc<dyn TestHolder>) -> HeldPtyLauncher {
         let mut launcher = HeldPtyLauncher::new(
             IntegratedPtyLauncher::new(crate::ShellIntegration::new(PathBuf::from("hold-test"))),
             Path::new("hold-test"),
@@ -1064,16 +1136,26 @@ mod tracking_tests {
     #[test]
     fn launch_derived_note_leaves_a_process_root_only_for_observable_shells() {
         let fake = Arc::new(FakeHolder::new());
-        let launcher = Arc::new(launcher(Arc::clone(&fake)));
+        let launcher = Arc::new(launcher(Arc::clone(&fake) as Arc<dyn TestHolder>));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
+        #[cfg(unix)]
+        let placeholders = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let wsl_program = inert_executable(placeholders.path(), "wsl.exe");
+        #[cfg(unix)]
+        let powershell_program = inert_executable(placeholders.path(), "powershell.exe");
+        #[cfg(not(unix))]
+        let wsl_program = PathBuf::from("wsl.exe");
+        #[cfg(not(unix))]
+        let powershell_program = PathBuf::from("powershell.exe");
         let cases = [
             (
                 SessionId::new(1),
                 LocalShell {
-                    program: Some("wsl.exe".into()),
+                    program: Some(wsl_program.to_string_lossy().into_owned()),
                     args: vec!["--distribution".into(), "Ubuntu Work 研究".into()],
                     integration: false,
                     typed: true,
@@ -1084,7 +1166,7 @@ mod tracking_tests {
             (
                 SessionId::new(2),
                 LocalShell {
-                    program: Some("powershell.exe".into()),
+                    program: Some(powershell_program.to_string_lossy().into_owned()),
                     integration: false,
                     typed: true,
                     ..LocalShell::default()
@@ -1127,6 +1209,51 @@ mod tracking_tests {
                 "{id:?}"
             );
             drop(stream);
+        }
+    }
+
+    #[test]
+    fn fake_holder_refusals_fail_closed_without_native_launch() {
+        let folder = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let program = inert_executable(folder.path(), "missing-holder-program");
+        #[cfg(not(unix))]
+        let program =
+            std::path::absolute(folder.path().join("missing-holder-program.exe")).unwrap();
+        assert!(program.is_absolute());
+        #[cfg(not(unix))]
+        assert!(!program.exists());
+        let shell = LocalShell {
+            program: Some(program.to_string_lossy().into_owned()),
+            integration: false,
+            typed: true,
+            ..LocalShell::default()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for refusal in [Refusal::Start, Refusal::Handshake] {
+            let launcher = Arc::new(launcher(Arc::new(RefusingHolder { refusal })));
+            let (launcher, shell) = (Arc::clone(&launcher), shell.clone());
+            let result = runtime.block_on(async {
+                tokio::task::spawn_blocking(move || {
+                    launcher.launch_kept(
+                        SessionId::new(3),
+                        &shell,
+                        TerminalSize::default(),
+                        &HeldNote::default(),
+                    )
+                })
+                .await
+                .unwrap()
+            });
+            let error = result.expect_err("the fake holder refuses");
+            let message = error.to_string();
+            assert!(
+                matches!(&error, LaunchError::Io(_)) && message.contains("fake holder"),
+                "{refusal:?}: expected fake holder failure, got {error:?} ({message})"
+            );
         }
     }
 }
