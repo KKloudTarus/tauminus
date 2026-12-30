@@ -285,20 +285,13 @@ export function registerCommands(shell: Workbench): void {
     },
     needTab,
   );
-  add(
-    "tab.next",
-    "Next tab",
-    "Project & sessions",
-    [],
-    refocus(() => w.cycleTab(1)),
-    needTab,
-  );
+  add("tab.next", "Next tab", "Project & sessions", [], () => shell.tabs.cycleTab(1), needTab);
   add(
     "tab.previous",
     "Previous tab",
     "Project & sessions",
     [],
-    refocus(() => w.cycleTab(-1)),
+    () => shell.tabs.cycleTab(-1),
     needTab,
   );
   add(
@@ -375,7 +368,7 @@ export function registerCommands(shell: Workbench): void {
         if (!tab) return NO_TAB;
         return neighbor(tab.root, tab.focused, side) ? undefined : "No pane in this direction";
       },
-      run: () => w.focusNeighbor(side),
+      run: () => shell.tabs.focusNeighbor(side),
     });
   }
   // Panes are arranged by swapping one with its neighbour and by turning a

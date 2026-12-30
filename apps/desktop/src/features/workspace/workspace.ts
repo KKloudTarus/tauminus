@@ -153,6 +153,8 @@ interface TabOptions {
   readonly opener?: string;
   /** The tab opens behind the shown one, which stays active. */
   readonly behind?: boolean;
+  /** False for a tab the app opens by itself, which is not a choice. */
+  readonly chosen?: boolean;
 }
 
 /** Whether a tab or pane opened, and why not when it did not. */
@@ -229,6 +231,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
   #nextId = 1;
   #disposed = false;
   #choices = 0;
+  #terminalChoiceListeners = new Set<(projectId: string) => void>();
 
   /**
    * `create` makes a pane's terminal, for the running `session` if one is
@@ -263,6 +266,17 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
   onChoice(listener: () => void): () => void {
     this.#choiceListeners.add(listener);
     return () => this.#choiceListeners.delete(listener);
+  }
+
+  /** Calls `listener` after an explicit choice of a terminal or agent project succeeds. */
+  onTerminalChoice(listener: (projectId: string) => void): () => void {
+    this.#terminalChoiceListeners.add(listener);
+    return () => this.#terminalChoiceListeners.delete(listener);
+  }
+
+  #terminalChosen(tab: Tab): void {
+    if (tab.kind !== "terminal" && tab.kind !== "agent") return;
+    for (const listener of this.#terminalChoiceListeners) listener(tab.project);
   }
 
   /** The strip `tab` shows in. O(1) plus the group function's cost. */
@@ -545,9 +559,11 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
 
   /** `chosen` is false where the app, not the person, puts a tab back in front. */
   activateTab(tabId: string, { chosen = true }: { chosen?: boolean } = {}): void {
-    if (this.#byId.has(tabId)) {
+    const tab = this.#byId.get(tabId);
+    if (tab) {
       if (chosen) this.noteChoice();
       this.#update({ ...this.#snapshot, activeTabId: tabId });
+      if (chosen) this.#terminalChosen(tab);
     }
   }
 
@@ -647,7 +663,9 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
     if (countPanes(tab.root) >= MAX_PANES_PER_TAB) return TAB_FULL;
     const paneId = this.#newPane(spec ?? this.#terminals.get(tab.focused)?.spec);
     const root = splitPane(tab.root, tab.focused, direction, paneId, this.#id("split"));
-    this.#replaceTab({ ...tab, root, focused: paneId });
+    const next = { ...tab, root, focused: paneId };
+    this.#replaceTab(next);
+    this.#terminalChosen(next);
     return OPENED;
   }
 
@@ -719,6 +737,7 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
         activeTabId: tab.id,
       });
     }
+    if (chosen) this.#terminalChosen(tab);
     if (focusTerminal) this.terminal(paneId)?.focus();
   }
 
@@ -1016,6 +1035,8 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
       tabs: [...this.#snapshot.tabs, tab],
       activeTabId: options?.behind ? this.#snapshot.activeTabId : tab.id,
     });
+    if (options?.behind !== true && options?.restored !== true && options?.chosen !== false)
+      this.#terminalChosen(tab);
     return tab.id;
   }
 
