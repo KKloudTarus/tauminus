@@ -141,31 +141,31 @@ impl AsyncWrite for Bridged {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        let written = {
-            let mut state = this.session.lock();
-            if let Some(error) = &state.write_error {
-                return Poll::Ready(Err(error.to_io()));
-            }
-            if state.shutdown != ShutdownState::None {
-                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-            }
-            if buf.is_empty() {
-                return Poll::Ready(Ok(0));
-            }
-            let free = BUFFER - state.to_holder.len();
-            if free == 0 {
-                state.write_waker = Some(cx.waker().clone());
-                return Poll::Pending;
-            }
-            let n = free.min(buf.len());
-            state.to_holder.extend(&buf[..n]);
-            n
-        };
+        let mut state = this.session.lock();
+        if let Some(error) = &state.write_error {
+            return Poll::Ready(Err(error.to_io()));
+        }
+        if state.shutdown != ShutdownState::None {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let old_len = state.to_holder.len();
+        let free = BUFFER - old_len;
+        if free == 0 {
+            state.write_waker = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        let n = free.min(buf.len());
+        state.to_holder.extend(&buf[..n]);
         if let Err(error) = this.hub.wake() {
+            state.to_holder.truncate(old_len);
+            drop(state);
             this.hub.fail(&error);
             return Poll::Ready(Err(error));
         }
-        Poll::Ready(Ok(written))
+        Poll::Ready(Ok(n))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -252,6 +252,76 @@ struct Hub {
     next: AtomicU64,
     #[cfg(test)]
     wake_failure: AtomicBool,
+    #[cfg(test)]
+    wake_gate: Gate,
+}
+
+#[cfg(test)]
+struct Gate {
+    state: Mutex<GateState>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct GateState {
+    armed: bool,
+    entered: bool,
+    release: Option<bool>,
+}
+
+#[cfg(test)]
+impl Gate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(GateState::default()),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn hold_next(&self) {
+        let mut state = self.lock();
+        state.armed = true;
+        state.entered = false;
+        state.release = None;
+    }
+
+    fn wait_entered(&self) {
+        let mut state = self.lock();
+        while !state.entered {
+            let (guard, timeout) = self
+                .cv
+                .wait_timeout(state, std::time::Duration::from_secs(5))
+                .unwrap_or_else(PoisonError::into_inner);
+            state = guard;
+            assert!(!timeout.timed_out(), "the code did not reach its gate");
+        }
+    }
+
+    fn release(&self, fail: bool) {
+        let mut state = self.lock();
+        state.release = Some(fail);
+        self.cv.notify_all();
+    }
+
+    fn check(&self) -> Option<bool> {
+        let mut state = self.lock();
+        if !state.armed {
+            return None;
+        }
+        state.armed = false;
+        state.entered = true;
+        self.cv.notify_all();
+        while state.release.is_none() {
+            state = self.cv.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        state.entered = false;
+        state.release.take()
+    }
 }
 
 struct HubState {
@@ -267,6 +337,8 @@ impl Hub {
             socket: stream,
             dropped: AtomicBool::new(false),
             state: Mutex::new(SessionState::default()),
+            #[cfg(test)]
+            send_gate: Gate::new(),
         });
         {
             let mut state = hub.lock();
@@ -303,6 +375,8 @@ impl Hub {
             next: AtomicU64::new(0),
             #[cfg(test)]
             wake_failure: AtomicBool::new(false),
+            #[cfg(test)]
+            wake_gate: Gate::new(),
         })
     }
 
@@ -338,6 +412,12 @@ impl Hub {
     }
 
     fn wake(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(fail) = self.wake_gate.check()
+            && fail
+        {
+            return Err(io::Error::other("injected wake socket failure"));
+        }
         #[cfg(test)]
         if self.wake_failure.load(Ordering::Acquire) {
             return Err(io::Error::other("injected wake socket failure"));
@@ -392,6 +472,8 @@ struct Session {
     socket: UnixStream,
     dropped: AtomicBool,
     state: Mutex<SessionState>,
+    #[cfg(test)]
+    send_gate: Gate,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -526,13 +608,13 @@ impl Session {
             }
             count
         };
+        #[cfg(test)]
+        let _ = self.send_gate.check();
         let mut socket = &self.socket;
         match socket.write(&scratch[..count]) {
-            Ok(0) => {
-                self.write_failed(StoredError::capture(&io::Error::from(
-                    io::ErrorKind::WriteZero,
-                )));
-            }
+            Ok(0) => self.write_failed(StoredError::capture(&io::Error::from(
+                io::ErrorKind::WriteZero,
+            ))),
             Ok(written) => {
                 let waker = {
                     let mut state = self.lock();
@@ -727,6 +809,10 @@ fn drain_wake(rx: &UdpSocket) -> io::Result<()> {
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            // An oversized wake carries no bytes; the datagram is gone.
+            Err(error)
+                if error.raw_os_error()
+                    == Some(windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE) => {}
             Err(error) => return Err(error),
         }
     }
@@ -890,6 +976,7 @@ fn same_account(pid: u32) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future as _;
     use std::sync::atomic::AtomicUsize;
     use std::task::Wake;
     use std::time::{Duration, Instant};
@@ -1506,6 +1593,330 @@ mod tests {
     #[tokio::test]
     async fn a_full_buffered_read_survives_a_wake_failure() {
         buffered_read_progress_survives_a_wake_failure(BUFFER).await;
+    }
+
+    fn holder_bytes(holder: &mut UnixStream) -> Vec<u8> {
+        holder.set_nonblocking(true).unwrap();
+        let mut got = Vec::new();
+        let mut chunk = [0_u8; 64];
+        loop {
+            match holder.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => got.extend_from_slice(&chunk[..n]),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => panic!("holder read failed: {error}"),
+            }
+        }
+        got
+    }
+
+    /// A failed wake publishes no new bytes, even with older queued bytes or
+    /// an older send already in flight.
+    async fn admission_failed_write_with_old(send_old: usize) {
+        let hub = Hub::start_without_thread().unwrap();
+        let (stream, mut holder) = UnixStream::pair().unwrap();
+        let app = Hub::open(Arc::clone(&hub), stream).unwrap();
+        let session = Arc::clone(&app.session);
+        let old = [1_u8, 2, 3, 4, 5, 6, 7];
+        let new = [11_u8, 12, 13, 14, 15];
+        app.session.lock().to_holder.extend(old);
+        let (mut waiters, _holders) =
+            pending_waiters(&hub, &[Waiter::Read, Waiter::Write, Waiter::Shutdown]);
+        let sender = if send_old > 0 {
+            session.send_gate.hold_next();
+            let sender_session = Arc::clone(&session);
+            let sender = std::thread::spawn(move || {
+                let mut scratch = vec![0_u8; send_old];
+                sender_session.write_socket(&mut scratch);
+            });
+            session.send_gate.wait_entered();
+            Some(sender)
+        } else {
+            None
+        };
+        hub.wake_gate.hold_next();
+        let coordinator = {
+            let hub = Arc::clone(&hub);
+            std::thread::spawn(move || {
+                hub.wake_gate.wait_entered();
+                hub.wake_gate.release(true);
+            })
+        };
+        let woken = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let waker = Waker::from(woken);
+        let mut cx = Context::from_waker(&waker);
+        let mut app = app;
+        let result = Pin::new(&mut app).poll_write(&mut cx, new.as_slice());
+        coordinator.join().unwrap();
+        if let Some(sender) = sender {
+            session.send_gate.release(false);
+            sender.join().unwrap();
+        }
+        assert!(
+            session.lock().to_holder.is_empty(),
+            "failed bridge kept queued bytes"
+        );
+        match result {
+            Poll::Ready(Err(error)) => assert!(
+                error.to_string().contains("injected wake socket failure"),
+                "unexpected write error: {error}"
+            ),
+            other => panic!("a failed write returned {other:?}"),
+        }
+        assert!(hub.is_failed());
+        for waiter in &mut waiters {
+            waiter.assert_failed_after_wake();
+        }
+        assert_eq!(
+            holder_bytes(&mut holder),
+            old[..send_old].to_vec(),
+            "the holder got other bytes"
+        );
+        let write_after = tokio::time::timeout(Duration::from_secs(1), app.write(b"z"))
+            .await
+            .expect("a write after the failure waited");
+        assert!(write_after.is_err());
+        assert!(app.flush().await.is_err());
+        assert!(app.shutdown().await.is_err());
+        let (stream, _holder) = UnixStream::pair().unwrap();
+        assert!(Hub::open(Arc::clone(&hub), stream).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_write_whose_wake_fails_before_any_new_byte_reports_no_progress() {
+        admission_failed_write_with_old(0).await;
+    }
+
+    #[tokio::test]
+    async fn a_write_whose_wake_fails_never_sends_a_partial_new_prefix() {
+        admission_failed_write_with_old(3).await;
+    }
+
+    #[tokio::test]
+    async fn a_write_whose_wake_fails_never_sends_all_new_bytes() {
+        admission_failed_write_with_old(7).await;
+    }
+
+    /// Dropping a write future after a failed wake must not leave its new
+    /// bytes observable to the holder.
+    #[tokio::test]
+    async fn a_canceled_write_does_not_send_its_new_bytes() {
+        let hub = Hub::start_without_thread().unwrap();
+        let (stream, mut holder) = UnixStream::pair().unwrap();
+        let app = Hub::open(Arc::clone(&hub), stream).unwrap();
+        let session = Arc::clone(&app.session);
+        let old = [1_u8, 2, 3, 4, 5, 6, 7];
+        let new = [11_u8, 12, 13, 14, 15];
+        app.session.lock().to_holder.extend(old);
+        let (mut waiters, _holders) =
+            pending_waiters(&hub, &[Waiter::Read, Waiter::Write, Waiter::Shutdown]);
+        session.send_gate.hold_next();
+        let old_len = old.len();
+        let sender_session = Arc::clone(&session);
+        let sender = std::thread::spawn(move || {
+            let mut scratch = vec![0_u8; old_len];
+            sender_session.write_socket(&mut scratch);
+        });
+        session.send_gate.wait_entered();
+        hub.wake_gate.hold_next();
+        let coordinator = {
+            let hub = Arc::clone(&hub);
+            std::thread::spawn(move || {
+                hub.wake_gate.wait_entered();
+                hub.wake_gate.release(true);
+            })
+        };
+        let woken = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let waker = Waker::from(woken);
+        let mut cx = Context::from_waker(&waker);
+        let mut app = app;
+        let mut future = Box::pin(app.write(new.as_slice()));
+        let first = future.as_mut().poll(&mut cx);
+        drop(future);
+        coordinator.join().unwrap();
+        session.send_gate.release(false);
+        sender.join().unwrap();
+        let got = holder_bytes(&mut holder);
+        assert_eq!(got, old.to_vec(), "canceled write sent new bytes: {got:?}");
+        assert!(
+            matches!(first, Poll::Ready(Err(_))),
+            "a failed write returned {first:?}"
+        );
+        assert!(hub.is_failed());
+        for waiter in &mut waiters {
+            waiter.assert_failed_after_wake();
+        }
+        assert!(app.flush().await.is_err());
+        assert!(app.shutdown().await.is_err());
+        let (stream, _holder) = UnixStream::pair().unwrap();
+        assert!(Hub::open(Arc::clone(&hub), stream).is_err());
+    }
+
+    /// Reusing the canceled buffer allocation and length with new bytes must
+    /// not report the canceled prefix as progress for the new write.
+    #[tokio::test]
+    async fn a_reused_buffer_after_cancel_reports_no_old_progress() {
+        let hub = Hub::start_without_thread().unwrap();
+        let (stream, mut holder) = UnixStream::pair().unwrap();
+        let app = Hub::open(Arc::clone(&hub), stream).unwrap();
+        let session = Arc::clone(&app.session);
+        let old = [1_u8, 2, 3, 4, 5, 6, 7];
+        let mut data = vec![11_u8, 12, 13, 14, 15];
+        app.session.lock().to_holder.extend(old);
+        let (mut waiters, _holders) =
+            pending_waiters(&hub, &[Waiter::Read, Waiter::Write, Waiter::Shutdown]);
+        session.send_gate.hold_next();
+        let old_len = old.len();
+        let sender_session = Arc::clone(&session);
+        let sender = std::thread::spawn(move || {
+            let mut scratch = vec![0_u8; old_len];
+            sender_session.write_socket(&mut scratch);
+        });
+        session.send_gate.wait_entered();
+        hub.wake_gate.hold_next();
+        let coordinator = {
+            let hub = Arc::clone(&hub);
+            std::thread::spawn(move || {
+                hub.wake_gate.wait_entered();
+                hub.wake_gate.release(true);
+            })
+        };
+        let woken = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let waker = Waker::from(woken);
+        let mut cx = Context::from_waker(&waker);
+        let mut app = app;
+        let mut future = Box::pin(app.write(data.as_slice()));
+        let first = future.as_mut().poll(&mut cx);
+        drop(future);
+        coordinator.join().unwrap();
+        session.send_gate.release(false);
+        sender.join().unwrap();
+        assert!(
+            matches!(first, Poll::Ready(Err(_))),
+            "first failed write returned {first:?}"
+        );
+        let addr = data.as_ptr() as usize;
+        for byte in &mut data {
+            *byte += 10;
+        }
+        assert_eq!(data.as_ptr() as usize, addr);
+        let second = Pin::new(&mut app).poll_write(&mut cx, data.as_slice());
+        let got = holder_bytes(&mut holder);
+        assert!(
+            matches!(second, Poll::Ready(Err(_))),
+            "reused buffer reported progress: {second:?}"
+        );
+        assert_eq!(got, old.to_vec(), "canceled write sent old bytes: {got:?}");
+        assert!(hub.is_failed());
+        for waiter in &mut waiters {
+            waiter.assert_failed_after_wake();
+        }
+        assert!(app.flush().await.is_err());
+        assert!(app.shutdown().await.is_err());
+        let (stream, _holder) = UnixStream::pair().unwrap();
+        assert!(Hub::open(Arc::clone(&hub), stream).is_err());
+    }
+
+    struct ReentrantWake {
+        app: Arc<Mutex<Option<Bridged>>>,
+        result: Arc<Mutex<Option<Poll<io::Result<usize>>>>>,
+        data: Arc<Vec<u8>>,
+    }
+
+    impl Wake for ReentrantWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            let mut app = self.app.lock().unwrap().take().expect("an app to poll");
+            let woken = Arc::new(WakeCount(AtomicUsize::new(0)));
+            let waker = Waker::from(woken);
+            let mut cx = Context::from_waker(&waker);
+            let result = Pin::new(&mut app).poll_write(&mut cx, self.data.as_slice());
+            *self.result.lock().unwrap() = Some(result);
+            *self.app.lock().unwrap() = Some(app);
+        }
+    }
+
+    /// Hub failure wakes a synchronous custom waker that reenters `poll_write`
+    /// on another session, without holding locks or deadlocking.
+    #[tokio::test]
+    async fn a_reentrant_waiter_gets_hub_failure_without_deadlock() {
+        let hub = Hub::start_without_thread().unwrap();
+        let (waiter_stream, _waiter_holder) = UnixStream::pair().unwrap();
+        let mut waiter = Hub::open(Arc::clone(&hub), waiter_stream).unwrap();
+        waiter.session.lock().to_holder.extend(vec![0_u8; BUFFER]);
+        let slot = Arc::new(Mutex::new(None));
+        let result = Arc::new(Mutex::new(None));
+        let data = Arc::new(vec![b'z']);
+        let waker = Waker::from(Arc::new(ReentrantWake {
+            app: Arc::clone(&slot),
+            result: Arc::clone(&result),
+            data: Arc::clone(&data),
+        }));
+        let mut cx = Context::from_waker(&waker);
+        let first = Pin::new(&mut waiter).poll_write(&mut cx, b"x");
+        assert!(
+            matches!(first, Poll::Pending),
+            "a full waiter did not wait: {first:?}"
+        );
+        *slot.lock().unwrap() = Some(waiter);
+        let (mut waiters, _holders) = pending_waiters(&hub, &[Waiter::Read, Waiter::Shutdown]);
+        let (primary_stream, _primary_holder) = UnixStream::pair().unwrap();
+        let mut primary = Hub::open(Arc::clone(&hub), primary_stream).unwrap();
+        hub.fail_wake();
+        let primary_woken = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let primary_waker = Waker::from(primary_woken);
+        let mut primary_cx = Context::from_waker(&primary_waker);
+        let primary_result = Pin::new(&mut primary).poll_write(&mut primary_cx, b"new");
+        assert!(
+            matches!(
+                primary_result,
+                Poll::Ready(Err(ref error)) if error.to_string().contains("injected wake socket failure")
+            ),
+            "primary write returned {primary_result:?}"
+        );
+        assert!(hub.is_failed());
+        for waiter in &mut waiters {
+            waiter.assert_failed_after_wake();
+        }
+        let reentered = result
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the reentrant waiter was not woken");
+        assert!(
+            matches!(reentered, Poll::Ready(Err(_))),
+            "the reentrant waiter got {reentered:?}"
+        );
+        assert!(slot.lock().unwrap().is_some());
+        let (stream, _holder) = UnixStream::pair().unwrap();
+        assert!(Hub::open(Arc::clone(&hub), stream).is_err());
+    }
+
+    /// An oversized packet from the paired sender carries no wake bytes and
+    /// is discarded without failing the hub.
+    #[test]
+    fn an_oversized_wake_packet_is_discarded() {
+        let hub = Hub::start_without_thread().unwrap();
+        hub.wake_tx.send(&[0_u8; 65]).unwrap();
+        assert!(
+            wake_readable(&hub.wake_rx, 2000),
+            "the oversized wake did not arrive"
+        );
+        drain_wake(&hub.wake_rx).unwrap();
+        assert!(!hub.is_failed());
+        hub.wake().unwrap();
+        assert!(
+            wake_readable(&hub.wake_rx, 2000),
+            "the paired wake did not arrive"
+        );
+        drain_wake(&hub.wake_rx).unwrap();
+        assert!(!hub.is_failed());
+        let (stream, _holder) = UnixStream::pair().unwrap();
+        assert!(Hub::open(Arc::clone(&hub), stream).is_ok());
     }
 
     struct WakeCount(AtomicUsize);
