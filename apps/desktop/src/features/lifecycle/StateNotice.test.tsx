@@ -281,9 +281,7 @@ it.each([
       body.scrollTop = body.scrollHeight;
       await dialog().getByRole("button", { name: "Don't show again" }).click();
       await dialog().getByRole("button", { name: "Read current notice" }).click();
-      await expect
-        .element(dialog().getByText(`${files[0]} (missing at this path)`))
-        .toBeVisible();
+      await expect.element(dialog().getByText(`${files[0]} (missing at this path)`)).toBeVisible();
       expect(dismiss).toHaveBeenCalledTimes(1);
       expect(dialog().element().contains(document.activeElement)).toBe(true);
       await userEvent.keyboard("{Enter}");
@@ -562,20 +560,17 @@ it.each([false, true])(
     if (fails) reject(new Error("the retry failed"));
     else resolve(newer);
     await expect.element(primary).not.toBeDisabled();
-    if (fails) {
-      await expect.element(primary).toHaveFocus();
-    } else {
-      // A refreshed generation moves focus to its non-action text.
-      await expect.element(dialog().getByText(newer.files[0]!)).toBeVisible();
-      expect(dialog().element().contains(document.activeElement)).toBe(true);
-      expect(document.activeElement).not.toBe(primary.element());
-    }
     const outcome = fails
       ? dialog().getByRole("alert")
       : dialog().getByText("state.db.broken-newer");
+    await expect.element(outcome).toBeVisible();
     await expect
       .element(outcome)
       .toHaveTextContent(fails ? "the retry failed" : "state.db.broken-newer");
+    // A refreshed generation moves focus to its non-action text; a failed
+    // refresh keeps the primary action focused inside the dialog.
+    expect(dialog().element().contains(document.activeElement)).toBe(true);
+    expect(document.activeElement === primary.element()).toBe(fails);
   },
 );
 

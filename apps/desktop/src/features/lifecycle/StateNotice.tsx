@@ -46,6 +46,7 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
   // Warnings and refreshed generations put focus on the non-action text.
   useLayoutEffect(() => {
     if (screen) (focusContent ? contentRef.current : primary.current)?.focus();
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- A new generation replaces the notice text even when its kind and focus target stay the same.
   }, [screen, generation, focusContent]);
 
   useLayoutEffect(() => {
@@ -213,13 +214,7 @@ function changedFiles(
   );
 }
 
-function NoticeBody({
-  notice,
-  changes,
-}: {
-  notice: StateNoticeView;
-  changes: string[] | null;
-}) {
+function NoticeBody({ notice, changes }: { notice: StateNoticeView; changes: string[] | null }) {
   if (notice.kind === "restartNeeded") {
     return (
       <p>
