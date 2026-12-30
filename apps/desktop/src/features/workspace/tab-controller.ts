@@ -33,6 +33,7 @@ import {
   HOME_TERMINAL,
   type Opened,
   type Placement,
+  splitRefusal,
   type Tab,
 } from "@/features/workspace/workspace.ts";
 import { THIS_COMPUTER } from "@/features/hosts/host-nodes.ts";
@@ -83,6 +84,9 @@ export class TabController {
   /** The tab each project showed last, keyed by host and project. */
   readonly #lastTab = new Map<string, string>();
   readonly #projectChoiceListeners = new Set<(projectId: string) => void>();
+
+  /** Whether the editor has a file of the project open. */
+  #hasOpenFile: (projectId: string) => boolean = () => false;
 
   readonly #projects: ProjectsClient | undefined;
 
@@ -166,7 +170,19 @@ export class TabController {
     // takes the keys meant for the shown one.
     this.#app.workspace.deactivate();
     this.#app.setState({ ...this.#state, pickedProject: project.id, pickedHost: undefined });
-    return this.#app.windowLayout.isPhone || this.openFiles(project.id).length === 0;
+    return this.#app.windowLayout.isPhone || !this.#hasOpenFile(project.id);
+  }
+
+  /**
+   * Says how to tell whether a project has a file open in the editor. A file
+   * tab can stay in the strip after the editor closed. Returns the call that
+   * ends it.
+   */
+  watchOpenFile(hasOpenFile: (projectId: string) => boolean): () => void {
+    this.#hasOpenFile = hasOpenFile;
+    return () => {
+      if (this.#hasOpenFile === hasOpenFile) this.#hasOpenFile = () => false;
+    };
   }
 
   /** Whether an open file of the project of `tab` covers it, once it shows. */
@@ -176,7 +192,7 @@ export class TabController {
     // On the phone files are under More.
     if (this.#app.windowLayout.isPhone || project === null || filesBehind.has(project))
       return false;
-    if (this.openFiles(project).length === 0) return false;
+    if (!this.#hasOpenFile(project)) return false;
     // A preview or a diff covers the file, unless the file was picked over it.
     if (tab.kind !== "preview" && !tab.diff) return true;
     return fileOverView !== undefined && this.#app.workspace.activeTab?.id === tab.id;
@@ -867,6 +883,8 @@ export class TabController {
       tabId === undefined
         ? workspace.activeTab
         : workspace.getSnapshot().tabs.find((entry) => entry.id === tabId);
+    const refused = tab && splitRefusal(tab);
+    if (refused) return this.#app.say(refused);
     if (tab && this.#workArea) {
       // The panes keep their minimum sizes: a split they cannot fit opens nothing.
       const next = splitLayout(tab.root, tab.focused, direction, "\u0000pane", "\u0000split");

@@ -171,6 +171,13 @@ const TAB_FULL: Opened = {
   reason: `A tab holds at most ${String(MAX_PANES_PER_TAB)} panes`,
 };
 
+/** Why a tab takes no other pane, whichever tab is shown. O(n). */
+export function splitRefusal(tab: Tab): Opened | undefined {
+  const reason = splitReason(tab);
+  if (reason !== undefined) return { ok: false, reason };
+  return countPanes(tab.root) >= MAX_PANES_PER_TAB ? TAB_FULL : undefined;
+}
+
 /**
  * Tabs, their pane layouts, and the terminal in each pane.
  *
@@ -652,9 +659,8 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
   split(direction: Direction, spec?: S): Opened {
     const tab = this.#byId.get(this.#snapshot.activeTabId ?? "");
     if (!tab) return NO_TAB;
-    if (tab.diff) return { ok: false, reason: "A diff tab cannot be split." };
-    if (tab.kind === "preview") return { ok: false, reason: PREVIEW_SPLIT_REASON };
-    if (countPanes(tab.root) >= MAX_PANES_PER_TAB) return TAB_FULL;
+    const refused = splitRefusal(tab);
+    if (refused) return refused;
     const paneId = this.#newPane(spec ?? this.#terminals.get(tab.focused)?.spec);
     const root = splitPane(tab.root, tab.focused, direction, paneId, this.#id("split"));
     const next = { ...tab, root, focused: paneId };
