@@ -72,6 +72,8 @@ pub enum SessionError {
     ViewReplaced,
     #[error("{0}")]
     RecoveryRecord(String),
+    #[error("Its unread recovery warning is kept and shows again after Tauminus restarts")]
+    RecoveryKept,
 }
 
 /// Host-issued proof of one control grant. A relay retains this on the
@@ -1031,6 +1033,7 @@ impl SessionManager {
                 // outlive this close. Set it before the pump can see the close.
                 control.preserve_recovery.store(true, Ordering::Release);
                 control.automatic_close.store(true, Ordering::Release);
+                terminator.preserve_recovery();
                 let closing = Arc::new(Closing::new(
                     Arc::clone(&control),
                     Some(Arc::clone(&terminator)),
@@ -1531,19 +1534,16 @@ impl SessionManager {
         let wake = {
             let mut sessions = lock(&self.sessions);
             if let Some(entry) = sessions.remove(&id) {
-                entry
-                    .control
-                    .preserve_recovery
-                    .store(false, Ordering::Release);
+                if entry.control.preserve_recovery.load(Ordering::Acquire)
+                    && let Some(terminator) = entry.terminator.upgrade()
+                {
+                    terminator.preserve_recovery();
+                }
                 Some(Arc::clone(&entry.control))
             } else if let Some(closing) = lock(&self.closing).get(&id).cloned() {
                 closing.explicit.store(true, Ordering::Release);
-                closing
-                    .control
-                    .preserve_recovery
-                    .store(false, Ordering::Release);
                 if let Some(terminator) = &closing.terminator {
-                    terminator.close(false);
+                    terminator.close(closing.control.preserve_recovery.load(Ordering::Acquire));
                 }
                 Some(Arc::clone(&closing.control))
             } else {
@@ -1657,12 +1657,17 @@ impl SessionManager {
                 entry
                     .control
                     .preserve_recovery
-                    .store(preserve_recovery, Ordering::Release);
+                    .fetch_or(preserve_recovery, Ordering::AcqRel);
                 entry
                     .control
                     .automatic_close
-                    .store(preserve_recovery, Ordering::Release);
+                    .fetch_or(preserve_recovery, Ordering::AcqRel);
                 let terminator = entry.terminator.upgrade();
+                if entry.control.preserve_recovery.load(Ordering::Acquire)
+                    && let Some(terminator) = &terminator
+                {
+                    terminator.preserve_recovery();
+                }
                 let closing = Arc::new(Closing::new(
                     Arc::clone(&entry.control),
                     terminator,
@@ -1672,17 +1677,12 @@ impl SessionManager {
                 (Some(closing), true)
             } else if let Some(closing) = closing_map.get(&id).cloned() {
                 let mut wake = false;
-                if !preserve_recovery {
-                    closing
-                        .control
-                        .preserve_recovery
-                        .store(false, Ordering::Release);
-                    if !closing.explicit.swap(true, Ordering::AcqRel)
-                        && let Some(terminator) = &closing.terminator
-                    {
-                        terminator.close(false);
-                        wake = true;
-                    }
+                if !preserve_recovery
+                    && !closing.explicit.swap(true, Ordering::AcqRel)
+                    && let Some(terminator) = &closing.terminator
+                {
+                    terminator.close(closing.control.preserve_recovery.load(Ordering::Acquire));
+                    wake = true;
                 }
                 (Some(closing), wake)
             } else {
@@ -1737,7 +1737,12 @@ impl SessionManager {
             if dismissed.is_ok() {
                 lock(&self.ended).forget(id);
             }
-            dismissed
+            match dismissed {
+                // The explicit caller has its answer already, and keeping the
+                // unread warning is what an automatic close is for.
+                Err(SessionError::RecoveryKept) if preserve_recovery => Ok(()),
+                dismissed => dismissed,
+            }
         };
         if !preserve_recovery {
             closing.explicit_waiters.fetch_sub(1, Ordering::AcqRel);
@@ -2115,7 +2120,12 @@ impl Close {
         {
             let mut sessions = lock(&self.registry);
             // The live-to-ended handoff: reachable as closing until this point.
-            lock(&self.ending).remove(&id);
+            let closing = lock(&self.ending).remove(&id);
+            // Whether its tab is gone for good. Preserving the warning says
+            // nothing about that: an explicit close can join an automatic one.
+            let explicit = closing.map_or(pump.closing, |closing| {
+                closing.explicit.load(Ordering::Acquire)
+            });
             // Absent: it was closed, and nobody may ask for it again.
             if sessions.remove(&id).is_some() || recovery.is_some() {
                 // An explicit close can remove the live entry before the loss
@@ -2135,7 +2145,7 @@ impl Close {
                 );
                 if let Some(cleanup) = recovery.clone() {
                     ended.retain_recovery(id, cleanup, pump.view.as_ref().map(|view| view.number));
-                    if pump.closing && !pump.control.preserve_recovery.load(Ordering::Acquire) {
+                    if explicit {
                         ended.close_recovery(id);
                     }
                 }

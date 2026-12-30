@@ -1892,7 +1892,7 @@ describe("agent sleep during a survivor check", () => {
             if (unreadClose && one?.shown === 0) {
               hiddenWarnings.add(session.id);
               throw new SessionCommandError({
-                code: "unavailable",
+                code: "recovery_kept",
                 message:
                   "Its unread recovery warning is kept and shows again after Tauminus restarts",
               });
@@ -2196,13 +2196,13 @@ describe("agent sleep during a survivor check", () => {
       run.app.workspace.closeTab(run.tab);
       await vi.waitFor(() => expect(run.explicitCloses.length).toBe(1));
       run.finishCheck();
-      await expect.element(view.getByRole("button", { name: "Try again" })).toBeVisible();
       expect(run.app.workspace.getSnapshot().tabs.some((tab) => tab.id === run.tab)).toBe(false);
       expect(run.backend.sessions.has(run.agent.view.id)).toBe(true);
       expect(run.agent.shown).toBe(0);
       await expect.element(view.getByText(/shows again after Tauminus restarts/)).toBeVisible();
-      await view.getByRole("button", { name: "Try again" }).click();
-      await vi.waitFor(() => expect(run.explicitCloses.length).toBe(2));
+      await expect.element(view.getByRole("button", { name: "Try again" })).not.toBeInTheDocument();
+      await run.terminal.released;
+      expect(run.explicitCloses).toHaveLength(1);
       expect(run.backend.sessions.has(run.agent.view.id)).toBe(true);
       expect(run.agent.shown).toBe(0);
       await view.unmount();

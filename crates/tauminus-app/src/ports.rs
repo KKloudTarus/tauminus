@@ -759,6 +759,11 @@ pub trait Terminator: Send + Sync + 'static {
     /// Asks the remote side to end, as closing a terminal window does.
     fn terminate(&self);
 
+    /// Latches automatic-close preservation before the pump can request an end.
+    /// This only records intent; it must not stop the stream. Once set, a later
+    /// explicit close cannot revoke the evidence of the pending lookup.
+    fn preserve_recovery(&self) {}
+
     /// Ends the session for an automatic close, which must not end a surviving
     /// program or dismiss an unread recovery warning when `preserve_recovery`.
     fn close(&self, _preserve_recovery: bool) {

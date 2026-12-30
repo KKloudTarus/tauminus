@@ -130,7 +130,7 @@ fn automatic_close_keeps_an_unread_warning_until_explicit_dismissal() {
     assert!(!sessions.list()[0].seen);
     let refused =
         super::call(&app, "session_close", serde_json::json!({"id": id.hex()})).unwrap_err();
-    assert_eq!(refused["code"], "unavailable");
+    assert_eq!(refused["code"], "recovery_kept");
     assert!(record.present.load(Ordering::SeqCst));
     assert_eq!(sessions.list().len(), 0);
     let attached = super::call(

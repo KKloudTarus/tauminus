@@ -195,6 +195,13 @@ export function createWorkspace(
         mac: app.platform === "mac",
         ...(app.zmodem ? { zmodem: app.zmodem } : {}),
         specChanged: () => app.savedWorkspaces.paneSpecChanged?.(),
+        recoveryKept: (error) =>
+          app.toast(
+            error instanceof Error
+              ? error.message
+              : "Its unread recovery warning is kept and shows again after Tauminus restarts",
+            { kind: "info" },
+          ),
         closeFailed: (retry, error) =>
           app.toast(
             error instanceof Error

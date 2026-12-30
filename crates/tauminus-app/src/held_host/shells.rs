@@ -839,11 +839,11 @@ impl HostShells {
             };
             let previous = (record.ending, record.automatic, record.folder_confirmed);
             let first = !std::mem::replace(&mut record.ending, true);
+            // The first close owns the pending discovery. A later close only
+            // closes its tab; it cannot turn an unread survivor into permission
+            // to stop it. An ordinary explicit close still starts as false.
             let changed = if first {
                 record.automatic = automatic;
-                true
-            } else if !automatic && record.automatic {
-                record.automatic = false;
                 true
             } else {
                 false
@@ -2462,7 +2462,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_explicit_close_during_an_automatic_lookup_stops_the_orphan() {
+    async fn an_explicit_close_during_an_automatic_lookup_keeps_the_orphan() {
         let id = HeldId::from_bytes([17; 16]);
         let host_id = HostId::parse("test").unwrap();
         let folder = r#"{"folder":"/saved","missing":false}"#;
@@ -2484,17 +2484,28 @@ mod tests {
             gate.clone(),
             asked.clone(),
         ));
-        let shells = shells_with_host(rows.clone(), host);
+        let shells = shells_with_host(rows.clone(), host.clone());
         shells.known().push(row);
         shells.end_later(id, &host_id, true).await;
         asked.notified().await;
         shells.end_later(id, &host_id, false).await;
         let saved = rows.load().unwrap();
         assert!(saved[0].ending);
-        assert!(!saved[0].automatic);
+        assert!(
+            saved[0].automatic,
+            "a pending discovery keeps its preservation provenance"
+        );
         gate.notify_one();
-        wait_for_row(&rows, <[HostSession]>::is_empty).await;
-        assert!(shells.known().is_empty());
+        wait_for_row(&rows, |saved| saved.len() == 1 && !saved[0].ending).await;
+        assert_eq!(shells.known().len(), 1);
+        assert!(!rows.load().unwrap()[0].automatic);
+        let remaining = host.replies.lock().unwrap();
+        assert_eq!(
+            remaining.len(),
+            3,
+            "no stop, forget or follow-up list before acknowledgement"
+        );
+        assert_eq!(remaining.front().unwrap().0, "hold-stop");
     }
 
     #[tokio::test]

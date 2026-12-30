@@ -556,6 +556,9 @@ impl Ends {
         if matches!(why, Stop::Left) {
             return;
         }
+        // A close that arrives during discovery cannot acknowledge the warning
+        // that this lookup has not delivered yet.
+        let closing_before_lookup = self.ended();
         let gone = matches!(why, Stop::Gone);
         let mut left = if gone {
             dial.orphan()
@@ -572,7 +575,7 @@ impl Ends {
         // What is left of it stays then, and the next start of the app tells.
         let unsure = left.is_err();
         let orphan = left.ok().flatten();
-        let preserve = self.preserving_recovery();
+        let preserve = self.preserving_recovery() || !closing_before_lookup;
         if (unsure || orphan.is_some()) && self.ended() && !preserve && dial.end_later().await {
             self.events.give(TerminalEvent::Closed);
             self.events.flush().await;
@@ -742,9 +745,14 @@ impl Terminator for HeldTerminator {
         self.end.send_replace(true);
     }
 
+    fn preserve_recovery(&self) {
+        self.preserve_recovery.store(true, Ordering::Release);
+    }
+
     fn close(&self, preserve_recovery: bool) {
-        self.preserve_recovery
-            .store(preserve_recovery, Ordering::Release);
+        if preserve_recovery {
+            self.preserve_recovery();
+        }
         self.terminate();
     }
 
@@ -2023,6 +2031,8 @@ pub(crate) mod testing {
         survivor: Option<u32>,
         cleared: std::sync::atomic::AtomicBool,
         end_later: std::sync::atomic::AtomicUsize,
+        accept_stop: bool,
+        forget_calls: std::sync::atomic::AtomicUsize,
         orphaned: tokio::sync::Notify,
         /// How long the first survivor check takes.
         delay: Duration,
@@ -2079,9 +2089,10 @@ pub(crate) mod testing {
         }
         fn end_later(&self) -> BoxFuture<'_, bool> {
             self.end_later.fetch_add(1, Ordering::SeqCst);
-            Box::pin(std::future::ready(false))
+            Box::pin(std::future::ready(self.accept_stop))
         }
         fn clear(&self) -> BoxFuture<'_, ()> {
+            self.forget_calls.fetch_add(1, Ordering::SeqCst);
             self.cleared.store(true, Ordering::SeqCst);
             Box::pin(std::future::ready(()))
         }
@@ -2093,6 +2104,7 @@ pub(crate) mod testing {
                     "the warning of this session is still kept on its host".into(),
                 )));
             }
+            self.forget_calls.fetch_add(1, Ordering::SeqCst);
             self.cleared.store(true, Ordering::SeqCst);
             Box::pin(std::future::ready(Ok(())))
         }
@@ -2116,6 +2128,7 @@ pub(crate) mod testing {
             unreachable!("the orphan has no holder to attach to")
         }
         fn forget(&self, _: tauminus_domain::SessionId) {
+            self.forget_calls.fetch_add(1, Ordering::SeqCst);
             self.cleared.store(true, Ordering::SeqCst);
         }
         fn set_looks(&self, _: &Looks) {}
@@ -2141,6 +2154,8 @@ pub(crate) mod testing {
                 survivor: Some(4711),
                 cleared: std::sync::atomic::AtomicBool::new(false),
                 end_later: std::sync::atomic::AtomicUsize::new(0),
+                accept_stop: false,
+                forget_calls: std::sync::atomic::AtomicUsize::new(0),
                 orphaned: tokio::sync::Notify::new(),
                 delay: Duration::from_millis(100),
                 second_delay: None,
@@ -2211,6 +2226,8 @@ pub(crate) mod testing {
             survivor: None,
             cleared: std::sync::atomic::AtomicBool::new(false),
             end_later: std::sync::atomic::AtomicUsize::new(0),
+            accept_stop: false,
+            forget_calls: std::sync::atomic::AtomicUsize::new(0),
             orphaned: tokio::sync::Notify::new(),
             delay: Duration::from_millis(100),
             second_delay: None,
@@ -2245,6 +2262,8 @@ pub(crate) mod testing {
                 survivor,
                 cleared: std::sync::atomic::AtomicBool::new(false),
                 end_later: std::sync::atomic::AtomicUsize::new(0),
+                accept_stop: false,
+                forget_calls: std::sync::atomic::AtomicUsize::new(0),
                 orphaned: tokio::sync::Notify::new(),
                 delay: Duration::from_millis(100),
                 second_delay: None,
@@ -2306,6 +2325,8 @@ pub(crate) mod testing {
                 survivor: Some(4711),
                 cleared: std::sync::atomic::AtomicBool::new(false),
                 end_later: std::sync::atomic::AtomicUsize::new(0),
+                accept_stop: false,
+                forget_calls: std::sync::atomic::AtomicUsize::new(0),
                 orphaned: tokio::sync::Notify::new(),
                 delay: Duration::from_secs(3),
                 second_delay: None,
@@ -2357,6 +2378,8 @@ pub(crate) mod testing {
                     survivor: Some(4711),
                     cleared: std::sync::atomic::AtomicBool::new(false),
                     end_later: std::sync::atomic::AtomicUsize::new(0),
+                    accept_stop: false,
+                    forget_calls: std::sync::atomic::AtomicUsize::new(0),
                     orphaned: tokio::sync::Notify::new(),
                     delay: Duration::from_secs(first),
                     second_delay: Some(Duration::from_secs(second)),
@@ -2431,6 +2454,8 @@ pub(crate) mod testing {
                     survivor,
                     cleared: std::sync::atomic::AtomicBool::new(false),
                     end_later: std::sync::atomic::AtomicUsize::new(0),
+                    accept_stop: false,
+                    forget_calls: std::sync::atomic::AtomicUsize::new(0),
                     orphaned: tokio::sync::Notify::new(),
                     delay: Duration::from_secs(first),
                     second_delay: Some(Duration::from_secs(second)),
@@ -2501,13 +2526,160 @@ pub(crate) mod testing {
         }
     }
 
-    #[tokio::test]
-    async fn an_explicit_close_takes_over_a_pending_survivor_check() {
-        for second in [false, true] {
+    #[tokio::test(start_paused = true)]
+    async fn a_timed_out_explicit_join_keeps_the_late_receipt_hidden_until_restart() {
+        for synchronous in [false, true] {
             let record = Arc::new(Refusing {
                 survivor: Some(4711),
                 cleared: std::sync::atomic::AtomicBool::new(false),
                 end_later: std::sync::atomic::AtomicUsize::new(0),
+                accept_stop: true,
+                forget_calls: std::sync::atomic::AtomicUsize::new(0),
+                orphaned: tokio::sync::Notify::new(),
+                delay: Duration::ZERO,
+                second_delay: Some(Duration::ZERO),
+                second_survivor: None,
+                gate: Some(Arc::new(tokio::sync::Notify::new())),
+                gate_used: std::sync::atomic::AtomicBool::new(false),
+                gate_on_second: false,
+                clear_failures: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let dial: Arc<dyn HolderDial> = record.clone();
+            let (stream, mut ends) = ends(&dial);
+            let sessions = Arc::new(SessionManager::new(crate::session::SessionConfig::default()));
+            let slot = sessions
+                .reserve_as(tauminus_domain::SessionId::new(4711))
+                .unwrap();
+            let id = slot.id();
+            sessions.attach_kept(slot, stream, tauminus_domain::SessionMeta::local(), None);
+            let leaving = tokio::spawn(async move {
+                ends.leave(dial.as_ref(), &Stop::Gone).await;
+            });
+            record.orphaned.notified().await;
+            let mut automatic = Box::pin(sessions.close_preserving_recovery(id));
+            std::future::poll_fn(|cx| {
+                assert!(Future::poll(automatic.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            if synchronous {
+                sessions.close(id).unwrap();
+                tokio::time::advance(Duration::from_secs(11)).await;
+                automatic.await.unwrap();
+            } else {
+                let mut explicit = Box::pin(sessions.close_and_wait(id));
+                std::future::poll_fn(|cx| {
+                    assert!(Future::poll(explicit.as_mut(), cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                // Both release timers are registered, while the outcome remains gated.
+                tokio::time::advance(Duration::from_secs(11)).await;
+                automatic.await.unwrap();
+                assert!(matches!(
+                    explicit.await,
+                    Err(crate::SessionError::RecoveryRecord(_))
+                ));
+            }
+            record.gate.as_ref().unwrap().notify_one();
+            timeout(Duration::from_secs(5), leaving)
+                .await
+                .unwrap()
+                .unwrap();
+            timeout(Duration::from_secs(5), async {
+                while sessions.open_count() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(record.end_later.load(Ordering::SeqCst), 0);
+            assert_eq!(record.forget_calls.load(Ordering::SeqCst), 0);
+            assert!(!record.cleared.load(Ordering::SeqCst));
+            // Do not call close again here: that would hide the receipt and mask the bug.
+            assert!(
+                sessions.list().iter().all(|one| one.id != id),
+                "sync: {synchronous}"
+            );
+            let restarted = Arc::new(SessionManager::new(crate::session::SessionConfig::default()));
+            let shells = crate::LocalShells::new(Arc::new(NoNewShell), Arc::clone(&restarted));
+            let kept: Arc<dyn crate::ports::KeptShells> = record.clone();
+            assert!(shells.restore(&kept, None));
+            let summary = restarted
+                .list()
+                .into_iter()
+                .find(|one| one.id == id)
+                .unwrap();
+            assert!(summary.end.unwrap().lost);
+            assert!(!summary.seen);
+            let shown = restarted.attach_view(id, WarningView).await.unwrap();
+            assert!(shown.recovery);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_automatic_close_succeeds_after_the_explicit_one_was_told_of_the_warning() {
+        let record = Arc::new(Refusing {
+            survivor: Some(4711),
+            cleared: std::sync::atomic::AtomicBool::new(false),
+            end_later: std::sync::atomic::AtomicUsize::new(0),
+            accept_stop: true,
+            forget_calls: std::sync::atomic::AtomicUsize::new(0),
+            orphaned: tokio::sync::Notify::new(),
+            delay: Duration::ZERO,
+            second_delay: None,
+            second_survivor: None,
+            gate: Some(Arc::new(tokio::sync::Notify::new())),
+            gate_used: std::sync::atomic::AtomicBool::new(false),
+            gate_on_second: false,
+            clear_failures: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let dial: Arc<dyn HolderDial> = record.clone();
+        let (stream, mut ends) = ends(&dial);
+        let sessions = Arc::new(SessionManager::new(crate::session::SessionConfig::default()));
+        let slot = sessions
+            .reserve_as(tauminus_domain::SessionId::new(4711))
+            .unwrap();
+        let id = slot.id();
+        sessions.attach_kept(slot, stream, tauminus_domain::SessionMeta::local(), None);
+        let leaving = tokio::spawn(async move {
+            ends.leave(dial.as_ref(), &Stop::Gone).await;
+        });
+        record.orphaned.notified().await;
+        let mut automatic = Box::pin(sessions.close_preserving_recovery(id));
+        let mut explicit = Box::pin(sessions.close_and_wait(id));
+        std::future::poll_fn(|cx| {
+            assert!(Future::poll(automatic.as_mut(), cx).is_pending());
+            assert!(Future::poll(explicit.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        record.gate.as_ref().unwrap().notify_one();
+        // The explicit caller hears its answer before the automatic one runs again.
+        assert!(matches!(
+            explicit.await,
+            Err(crate::SessionError::RecoveryKept)
+        ));
+        automatic.await.unwrap();
+        leaving.await.unwrap();
+        assert_eq!(record.end_later.load(Ordering::SeqCst), 0);
+        assert!(!record.cleared.load(Ordering::SeqCst));
+        assert_eq!(sessions.list(), []);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one takeover followed through its refusal, restart and dismissal"
+    )]
+    async fn an_explicit_close_takes_over_a_pending_survivor_check() {
+        for (second, accept_stop) in [(false, false), (false, true), (true, false), (true, true)] {
+            let record = Arc::new(Refusing {
+                survivor: Some(4711),
+                cleared: std::sync::atomic::AtomicBool::new(false),
+                end_later: std::sync::atomic::AtomicUsize::new(0),
+                accept_stop,
+                forget_calls: std::sync::atomic::AtomicUsize::new(0),
                 orphaned: tokio::sync::Notify::new(),
                 delay: Duration::ZERO,
                 second_delay: None,
@@ -2554,12 +2726,22 @@ pub(crate) mod testing {
             automatic.await.unwrap().unwrap();
             assert!(matches!(
                 explicit.await.unwrap(),
-                Err(crate::SessionError::RecoveryRecord(_))
+                Err(crate::SessionError::RecoveryKept)
             ));
             timeout(Duration::from_secs(5), leaving)
                 .await
                 .unwrap()
                 .unwrap();
+            assert_eq!(
+                record.end_later.load(Ordering::SeqCst),
+                0,
+                "no stop before acknowledgement"
+            );
+            assert_eq!(
+                record.forget_calls.load(Ordering::SeqCst),
+                0,
+                "no forget before acknowledgement"
+            );
             assert!(!record.cleared.load(Ordering::SeqCst));
             assert_eq!(
                 sessions.list().len(),
@@ -2572,7 +2754,7 @@ pub(crate) mod testing {
             ));
             assert!(matches!(
                 sessions.close_and_wait(id).await,
-                Err(crate::SessionError::RecoveryRecord(_))
+                Err(crate::SessionError::RecoveryKept)
             ));
             assert!(!record.cleared.load(Ordering::SeqCst));
             let restarted = Arc::new(SessionManager::new(crate::session::SessionConfig::default()));
@@ -2608,6 +2790,8 @@ pub(crate) mod testing {
             survivor: Some(4711),
             cleared: std::sync::atomic::AtomicBool::new(false),
             end_later: std::sync::atomic::AtomicUsize::new(0),
+            accept_stop: false,
+            forget_calls: std::sync::atomic::AtomicUsize::new(0),
             orphaned: tokio::sync::Notify::new(),
             delay: Duration::from_secs(11),
             second_delay: Some(Duration::ZERO),
@@ -2666,6 +2850,8 @@ pub(crate) mod testing {
             survivor: Some(4711),
             cleared: std::sync::atomic::AtomicBool::new(false),
             end_later: std::sync::atomic::AtomicUsize::new(0),
+            accept_stop: false,
+            forget_calls: std::sync::atomic::AtomicUsize::new(0),
             orphaned: tokio::sync::Notify::new(),
             delay: Duration::from_millis(100),
             second_delay: None,
@@ -2803,7 +2989,7 @@ pub(crate) mod testing {
                 .await
                 .unwrap()
                 .unwrap(),
-            Err(crate::SessionError::RecoveryRecord(_))
+            Err(crate::SessionError::RecoveryKept)
         ));
         assert!(!record.cleared.load(Ordering::SeqCst));
         let attached = sessions.attach_view(id, QuietView).await.unwrap();
