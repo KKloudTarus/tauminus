@@ -764,6 +764,12 @@ pub trait Terminator: Send + Sync + 'static {
     /// explicit close cannot revoke the evidence of the pending lookup.
     fn preserve_recovery(&self) {}
 
+    /// Whether the stream is lost and a check for a surviving program still
+    /// runs. A close waits for that outcome past its grace.
+    fn checking_survivor(&self) -> bool {
+        false
+    }
+
     /// Ends the session for an automatic close, which must not end a surviving
     /// program or dismiss an unread recovery warning when `preserve_recovery`.
     fn close(&self, _preserve_recovery: bool) {

@@ -184,8 +184,10 @@ The app says that a session is over only when it knows. These are different:
   closed the tab before the app looked for the program, the program is ended.
   Where that fails, for example because the program is another user's or nobody
   can tell which one it is, the next start shows the tab again and says so. An
-  automatic close, or a close that comes while the app still looks, leaves the
-  program running and keeps the warning.
+  automatic close, or an explicit close that comes while the app still looks,
+  leaves the program running and keeps the warning. The explicit close waits up
+  to 10 seconds for that look, and then says that it goes on and that closing
+  can be tried again. Removing the host waits 2 seconds for it.
 - **The app starts while a local holder is silent.** Its tab shows the session as
   ended in this run of the app. The next start finds it again.
 - **The same host name leads to another machine, or the home folder is not
@@ -459,7 +461,11 @@ Windows 10 was not measured.
 - A kept shell on a host shows no message of the day and no "Last login" line,
   since it does not start through the SSH server.
 - A session closed while its host is out of reach ends when the host is connected
-  again.
+  again. Before each try the app takes back on disk that the folder it knows is
+  confirmed, and confirms it again when no list showed the session in a folder. So
+  a found folder that could not be saved never lets the earlier one end the retry.
+  If the app exits during a try, the row can stay unconfirmed. When the session is
+  gone by then, the app goes on asking the host, every 60 seconds at most.
 - A local shell keeps `SSH_AUTH_SOCK` of the app that started it. On a host,
   `SSH_CONNECTION` and what belongs to it are removed, since they would name a
   connection that is gone.

@@ -4322,9 +4322,14 @@ export class TerminalController {
   #recoveryResizing = false;
   #recoveryGrid: GridSize | undefined;
   #keptRecovery: TerminalSession[] = [];
-  #closingSessions = new Map<string, Promise<void>>();
-  /** One for each session it closes, settled once no retry of that is left. */
-  readonly #releases: Promise<void>[] = [];
+  /**
+   * The sessions it closes. `released` settles once no retry is left. One that
+   * is closed for good goes, unless the controller could still ask for its id.
+   */
+  readonly #closingSessions = new Map<
+    string,
+    { attempt: Promise<void>; released: Promise<void> }
+  >();
   #closingSessionId: string | undefined;
   #coveringControls: MutationObserver | undefined;
   #coveringSizes: ResizeObserver | undefined;
@@ -4633,18 +4638,18 @@ export class TerminalController {
     preserveRecovery = false,
   ): Promise<void> {
     const previous = this.#closingSessions.get(session.id);
-    if (previous) return previous;
+    if (previous) return previous.attempt;
     let release!: () => void;
-    this.#releases.push(
-      new Promise((resolve) => {
-        release = resolve;
-      }),
-    );
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     const retry = (): Promise<void> => {
+      let over = false;
       const attempt = (async () => {
         try {
           if (preserveRecovery) await session.close({ preserveRecovery: true });
           else await session.close();
+          over = true;
           release();
         } catch (error) {
           if (error instanceof SessionCommandError && error.code === "recovery_kept") {
@@ -4656,11 +4661,18 @@ export class TerminalController {
             this.#closeFailed(retry, error);
             return;
           }
+          over = isEndedSession(error);
           release();
           ignoreEndedSession(error);
         }
       })();
-      this.#closingSessions.set(session.id, attempt);
+      this.#closingSessions.set(session.id, { attempt, released });
+      void attempt.then(() => {
+        // After disposal, or for the id it was made with, another close of the
+        // same session may follow and must find this one.
+        if (over && !this.#disposed && session.id !== this.#adopt && session.id !== this.#replaced)
+          this.#closingSessions.delete(session.id);
+      });
       return attempt;
     };
     return retry();
@@ -4759,7 +4771,7 @@ export class TerminalController {
     this.closed = Promise.all([this.#inflight, closing, ending]).then(() => undefined);
     // Every close has started by then, that of a late open too.
     this.released = this.closed.then(async () => {
-      await Promise.all(this.#releases);
+      await Promise.all([...this.#closingSessions.values()].map((one) => one.released));
     });
     this.#session = undefined;
     this.#settleOpened?.(undefined);

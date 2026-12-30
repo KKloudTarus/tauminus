@@ -137,6 +137,14 @@ impl HostHolders {
             .map_err(|_| "the helper did not answer".to_owned())?
     }
 
+    /// Whether the host can be asked now.
+    async fn reached(&self) -> Result<(), String> {
+        timeout(ANSWER, self.way.helper())
+            .await
+            .map_err(|_| "the helper did not answer".to_owned())?
+            .map(|_| ())
+    }
+
     async fn listed(&self) -> Result<Listing, String> {
         let work = async {
             let pipe = self.run(&format!("hold-list && echo {WHOLE}")).await?;

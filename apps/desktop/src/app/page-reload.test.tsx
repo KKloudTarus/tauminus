@@ -1931,8 +1931,7 @@ describe("agent sleep during a survivor check", () => {
             if (explicitCloses.length === 1 && refuseExplicit) {
               throw new SessionCommandError({
                 code: "unavailable",
-                message:
-                  "The session is still closing; its recovery warning is kept. Try closing it again",
+                message: "Tauminus still checks whether its program runs. Try closing it again",
               });
             }
             if (hold) {

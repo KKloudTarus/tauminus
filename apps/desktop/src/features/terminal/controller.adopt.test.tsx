@@ -1921,6 +1921,76 @@ describe("a terminal that shows a session already running", () => {
     await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
   });
 
+  it("names no closed session after several new shells, but each one that is not closed", async () => {
+    const sessions = new LiveSession("$ ");
+    const refused = new SessionCommandError({ code: "unavailable", message: "cleanup failed" });
+    const kept = new SessionCommandError({ code: "recovery_kept", message: "still unread" });
+    const answers = new Map<string, unknown[]>([
+      ["shell-2", [refused]],
+      ["shell-3", [kept]],
+      ["shell-4", [gone()]],
+    ]);
+    const closed: string[] = [];
+    const made = (id: string): TerminalSession => {
+      const { shown: _shown, ...session } = sessions.session;
+      return {
+        ...session,
+        id,
+        close: async () => {
+          closed.push(id);
+          const failure = answers.get(id)?.shift();
+          if (failure) throw failure;
+        },
+      };
+    };
+    const attach = sessions.attach.bind(sessions);
+    sessions.attach = async (...args) => {
+      await attach(...args);
+      return made(ID);
+    };
+    const open = sessions.open.bind(sessions);
+    sessions.open = async (...args) => {
+      await open(...args);
+      return made(`shell-${sessions.opened.length}`);
+    };
+    const retries: (() => Promise<void>)[] = [];
+    const controller = adopt(sessions, {
+      renderer: "dom",
+      spec: { kind: "local", project: "home" },
+      closeFailed: (again) => retries.push(again),
+      recoveryKept: () => {},
+    });
+    await render(<TerminalView controller={controller} className="h-[300px] w-[600px]" />);
+    await painted(controller);
+    const replace = async (shell: number) => {
+      sessions.events.onExit(null, true);
+      await vi.waitFor(() => expect(controller.status.kind).toBe("exited"));
+      controller.startNewShell();
+      await vi.waitFor(() => expect(controller.sessionId).toBe(`shell-${shell}`));
+      await vi.waitFor(() => expect(controller.status.kind).toBe("running"));
+    };
+    await replace(1);
+    await replace(2);
+    await replace(3);
+    await replace(4);
+    await replace(5);
+    expect(closed).toEqual([ID, "shell-1", "shell-2", "shell-3", "shell-4"]);
+    expect(new Set(controller.keptSessions)).toEqual(new Set(["shell-2", "shell-3", "shell-5"]));
+
+    controller.dispose();
+    await controller.closed;
+    let released = false;
+    void controller.released.then(() => {
+      released = true;
+    });
+    await frames();
+    expect(released).toBe(false);
+    expect(retries).toHaveLength(1);
+    await retries[0]!();
+    await controller.released;
+    expect(closed).toEqual([ID, "shell-1", "shell-2", "shell-3", "shell-4", "shell-5", "shell-2"]);
+  });
+
   it("offers a new shell where one was lost, below what it showed", async () => {
     const sessions = new LiveSession("$ make\r\ndone\r\n");
     const specChanged = vi.fn<() => void>();
