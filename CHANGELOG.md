@@ -226,6 +226,10 @@ and this project adheres to
   shows its folder until you dismiss the notice. If the file cannot be set
   aside, it says why and offers to start empty, without deleting anything
   ([#1168](https://github.com/KKloudTarus/tauminus/issues/1168)).
+- A workspace from a newer version is refused without rewriting an older recovery
+  record beside it. The recovery notice lists a preserved file as missing only
+  when nothing is at its path
+  ([#1271](https://github.com/KKloudTarus/tauminus/issues/1271)).
 - **New tab** works while a diff tab is shown, and opens in the diff's project
   ([#1216](https://github.com/KKloudTarus/tauminus/issues/1216)).
 - A terminal that ended with its connection no longer offers **Reconnect host**
