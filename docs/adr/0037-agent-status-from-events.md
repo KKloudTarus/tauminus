@@ -635,7 +635,7 @@ and the set in force stays.
 
 ### The waits
 
-Both run on a timer, not on new output.
+They run on a timer, not on new output.
 
 - **Idle** needs the same rule of the same loaded set to match for 0.3 s: a
   redraw can show an idle screen for a moment. A new version or override
@@ -644,12 +644,19 @@ Both run on a timer, not on new output.
   for 0.3 s, since a box can be drawn in parts. The text is what a bordered
   dialog shows above its answers, so neither the selection nor a timer outside
   the box counts. It is a new request. A dialog without a border, or with
-  unmarked answers, is told apart only by its rule. A resize starts over.
+  unmarked answers, is told apart only by its rule. Text that only goes on from
+  the first one drawn, or from the one before a resize, is the same question.
 - **Silence**, for a CLI typed by hand only: 3 s in which no rule matches, on a
   screen that is whole, while the CLI does not report itself with OSC 7501,
   mean Idle. Outside a turn that is plain Idle; inside one, the turn ends
   Unconfirmed. Only a match stops the clock, however much is printed. An agent
   started from the app never uses it: silence proves nothing for the send gate.
+
+A confirmation waits for none of these. It holds for what the terminal
+showed when it was offered: that question, or the whole text without such a
+dialog. The write compares it with the terminal at the first byte, with all
+output so far in it. Any difference sends nothing and needs a new
+confirmation.
 
 ### What is read
 

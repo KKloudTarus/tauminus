@@ -345,6 +345,8 @@ struct SessionControl {
     status: Arc<PaneStatus>,
     /// Bytes of output the session has shown.
     received: AtomicU64,
+    /// How much of `received` the screen has. Changed under its lock.
+    drawn: AtomicU64,
     /// The last of it: the prompt a password fill looks for.
     recent: Mutex<Recent>,
     /// `received` when a password was last filled. 0 at first, which no
@@ -1270,14 +1272,23 @@ impl SessionManager {
         Ok(entry.picture_pending(&screen))
     }
 
+    /// The [`fingerprint`](crate::question::fingerprint) of what `id` shows.
+    pub(crate) fn shown_question(&self, id: SessionId) -> Result<u64, SessionError> {
+        let control = self.control(id)?;
+        let text = lock(&control.screen).text();
+        Ok(crate::question::fingerprint(&text))
+    }
+
     /// Hold every participating pane's output at one point through the
     /// nonblocking first write. A source prompt can reach the pump before
-    /// the renderer tells us its input epoch changed.
+    /// the renderer tells us its input epoch changed. With `confirmed`,
+    /// `target` must still show that [`Self::shown_question`].
     pub(crate) fn start_guarded_input(
         &self,
         target: SessionId,
         guards: &[crate::agents::InputGuard],
         source_echo: &[u8],
+        confirmed: Option<u64>,
         start: impl FnOnce() -> std::task::Poll<bool>,
     ) -> Result<(), Refusal> {
         let mut panes = Vec::with_capacity(guards.len() + 1);
@@ -1293,20 +1304,27 @@ impl SessionManager {
         for (id, seen) in panes {
             let entry = sessions.get(&id).ok_or(Refusal::Retargeted)?;
             // Before the ring's lock, which the pump takes first.
-            let (size, painted) = {
-                let screen = lock(&entry.control.screen);
-                (screen.size(), entry.picture_pending(&screen))
-            };
+            let mut screen = lock(&entry.control.screen);
+            let (size, painted) = (screen.size(), entry.picture_pending(&screen));
             // Its last line is the one before the picture until the picture
             // ends, and the line it shows is recorded with that end.
             if painted {
                 return Err(Refusal::PromptMoved);
+            }
+            let confirmed = confirmed.filter(|_| id == target);
+            if confirmed.is_some_and(|it| it != crate::question::fingerprint(&screen.text())) {
+                return Err(Refusal::Changed);
             }
             let recent = lock(&entry.control.recent);
             if recent.transferring {
                 return Err(Refusal::Transferring);
             }
             let received = entry.control.received.load(Ordering::Relaxed);
+            // Output the screen does not have yet can hold another question.
+            if confirmed.is_some() && entry.control.drawn.load(Ordering::Relaxed) != received {
+                return Err(Refusal::Changed);
+            }
+            drop(screen);
             let echo = if id == target { &[][..] } else { source_echo };
             if seen.is_some_and(|seen| !recent.still_completing(received, seen, echo, size)) {
                 return Err(Refusal::PromptMoved);
@@ -2563,6 +2581,8 @@ impl Pump {
             for bytes in chunk.chunks(RECENT_OUTPUT) {
                 screen.output(bytes);
             }
+            let received = self.control.received.load(Ordering::Relaxed);
+            self.control.drawn.store(received, Ordering::Relaxed);
         }
         if (!self.desktop_pending.is_empty() || !self.desktop_marks.is_empty())
             && !lock(&self.control.screen).available()

@@ -1033,17 +1033,3 @@ fn a_restored_change_comes_between_restore_marks() {
         .collect();
     assert_eq!(shape, ["restore true", "Done", "restore false", "Working"]);
 }
-
-#[test]
-fn a_question_is_told_apart_by_its_words() {
-    let ask = |lines: &str| question(&format!("{lines}\n│ ● 1. Yes, allow once │\n│   2. No"));
-    let spaced = ask("│ Allow execution of: printf 'a b'?");
-    assert!(spaced.is_some());
-    assert_ne!(spaced, ask("│ Allow execution of: printf 'ab'?"));
-    assert_eq!(
-        spaced,
-        ask("│ Allow execution of:   │\n│ printf 'a b'?   │")
-    );
-    let first = ask("│ Do you want to proceed?\n│ node first.js");
-    assert_ne!(first, ask("│ Do you want to proceed?\n│ node second.js"));
-}

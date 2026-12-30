@@ -2327,10 +2327,12 @@ mod transfers {
         .await;
         for target in [w.id, peer] {
             let mut calls = 0;
-            let result = w.sessions.start_guarded_input(target, &guards, &[], || {
-                calls += 1;
-                std::task::Poll::Ready(true)
-            });
+            let result = w
+                .sessions
+                .start_guarded_input(target, &guards, &[], None, || {
+                    calls += 1;
+                    std::task::Poll::Ready(true)
+                });
             assert_eq!(result, Err(Refusal::Transferring), "write at {target:?}");
             assert_eq!(calls, 0);
         }
@@ -2341,7 +2343,7 @@ mod transfers {
         until("decline", || SessionManager::gate(&control, false).is_ok()).await;
         assert_eq!(
             w.sessions
-                .start_guarded_input(peer, &guards, &[], || std::task::Poll::Ready(true)),
+                .start_guarded_input(peer, &guards, &[], None, || std::task::Poll::Ready(true)),
             Ok(())
         );
     }
@@ -4727,7 +4729,8 @@ async fn goes_out_after(cols: u16, before: Vec<TerminalEvent>, gap: &[u8], echo:
         epoch: 0,
         seen: Some(seen),
     }];
-    manager.start_guarded_input(peer, &guards, echo, || std::task::Poll::Ready(true)) == Ok(())
+    manager.start_guarded_input(peer, &guards, echo, None, || std::task::Poll::Ready(true))
+        == Ok(())
 }
 
 /// What the shipped console host wrote for cmd.exe at `prompt $G`, measured on

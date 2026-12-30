@@ -272,6 +272,9 @@ struct PromptTicket {
     changed_at: HostTime,
     kind: Option<tauminus_domain::agent_status::InputKind>,
     source: Source,
+    /// What the pane showed: the status hears of another question late, and
+    /// of one that looks the same to its rule not at once.
+    shown: u64,
 }
 
 /// The reason and, only for a live Needs input prompt, a one-use confirmation.
@@ -372,6 +375,7 @@ impl PendingInput {
             id,
             &guards,
             source_echo.as_deref().unwrap_or_default(),
+            ticket.as_ref().map(|ticket| ticket.shown),
             || {
                 if admitted.elapsed() <= HANDOFF {
                     start()
@@ -487,6 +491,7 @@ impl Book {
         key: &SessionKey,
         state: AgentState,
         source: Source,
+        shown: u64,
     ) -> InputConfirmation {
         self.next_ticket += 1;
         // A per-process salt prevents an offer surviving an app restart.
@@ -507,6 +512,7 @@ impl Book {
                 changed_at: state.changed_at(),
                 kind: state.input_kind(),
                 source,
+                shown,
             },
         );
         offer
@@ -1197,6 +1203,10 @@ impl AgentSessions {
                 Ok(())
             };
         };
+        let shown = self
+            .sessions
+            .shown_question(id)
+            .map_err(|_| refused(Refusal::Gone, None))?;
         let same_prompt = book
             .prompt_tickets
             .get(&id)
@@ -1206,6 +1216,7 @@ impl AgentSessions {
                     && ticket.changed_at == state.changed_at()
                     && ticket.kind == state.input_kind()
                     && ticket.source == source
+                    && ticket.shown == shown
             })
             .map(|ticket| ticket.offer.clone());
         if let Some(offer) = &same_prompt
@@ -1213,7 +1224,8 @@ impl AgentSessions {
         {
             return Ok(());
         }
-        let offer = same_prompt.unwrap_or_else(|| book.offer_prompt(id, &key, state, source));
+        let offer =
+            same_prompt.unwrap_or_else(|| book.offer_prompt(id, &key, state, source, shown));
         Err(refused(
             if confirmed.is_some() {
                 Refusal::Changed

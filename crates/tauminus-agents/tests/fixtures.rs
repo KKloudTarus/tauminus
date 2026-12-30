@@ -2026,3 +2026,112 @@ async fn the_seven_recordings_without_reports_follow_the_truth() {
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
+
+enum Then {
+    Shows(String),
+    Resized(u16),
+    RulesOff,
+}
+
+/// How many other questions a Gemini pane tells of after its first, each step
+/// taken so many ms after the one before.
+fn other_questions(steps: Vec<(u64, Then)>) -> usize {
+    let rules = RuleBook::built_in()
+        .rules_for(&HostRef::Local, "gemini-cli")
+        .unwrap();
+    let size = |cols| TerminalSize::new(cols, 24).unwrap();
+    let mut pane = PaneScreen::new(size(80), "gemini-cli", Arc::new(Sequence::new(1)));
+    let mut now = tokio::time::Instant::now();
+    let mut told = Vec::new();
+    let end = (5000, Then::Shows(String::new()));
+    let mut on = true;
+    for (after, then) in steps.into_iter().chain([end]) {
+        let until = now + Duration::from_millis(after);
+        while let Some(due) = pane.due(now).filter(|due| *due <= until) {
+            now = now.max(due);
+            told.extend(pane.evaluate(now, HostTime(1), on.then_some(&rules)));
+        }
+        now = until;
+        match then {
+            Then::Shows(screen) => pane.feed(screen.as_bytes(), HostTime(1), &mut told),
+            Then::Resized(cols) => pane.resize(size(cols)),
+            Then::RulesOff => {
+                on = false;
+                pane.rules_changed();
+                told.extend(pane.evaluate(now, HostTime(1), None));
+                on = true;
+                pane.rules_changed();
+            }
+        }
+    }
+    assert!(matches!(
+        told[0],
+        PaneSignal::Evidence {
+            evidence: Evidence::Screen(_, ScreenReport::NeedsInput(_)),
+            ..
+        }
+    ));
+    told.iter()
+        .filter(|signal| matches!(signal, PaneSignal::AnotherQuestion { .. }))
+        .count()
+}
+
+#[test]
+fn another_question_is_told_however_soon_it_comes_and_the_same_never() {
+    use Then::{Resized, RulesOff, Shows};
+    let ask = |command: &str| {
+        Shows(format!(
+            "\x1b[2J\x1b[H│ Allow execution of: {command}?\r\n│ ● 1. Yes, allow once\r\n│   2. No"
+        ))
+    };
+    let half = || Shows("\x1b[2J\x1b[H│ Allow execution of: da\r\n│ ● 1. Yes".into());
+    let cut = || Shows("\x1b[2J\x1b[H│ Allow execu…\r\n│ ● 1. Yes\r\n│   2. No".into());
+    let wrapped = |yes: &str, no: &str| {
+        Shows(format!(
+            "\x1b[2J\x1b[H│ Allow execution of: ping?\r\n│ {yes} Yes, allow it now and for\r\n\
+             │   the rest of this session\r\n│ {no} No, cancel"
+        ))
+    };
+    let cases = [
+        (
+            "replaced early",
+            vec![(0, ask("ping")), (150, ask("date"))],
+            1,
+        ),
+        (
+            "replaced late",
+            vec![(0, ask("ping")), (900, ask("date"))],
+            1,
+        ),
+        ("drawn in parts", vec![(0, half()), (150, ask("date"))], 0),
+        (
+            "replaced after a resize",
+            vec![(0, ask("ping")), (900, Resized(60)), (0, ask("date"))],
+            1,
+        ),
+        (
+            "the same after a resize",
+            vec![(0, ask("ping")), (900, Resized(60)), (0, ask("ping"))],
+            0,
+        ),
+        (
+            "cut shorter by a resize",
+            vec![(0, ask("ping")), (900, Resized(20)), (0, cut())],
+            0,
+        ),
+        (
+            "a selection that moves past a wrapped answer",
+            vec![(0, wrapped("●", " ")), (900, wrapped(" ", "●"))],
+            0,
+        ),
+        // The rules ask anew once they are back: that is the new request.
+        (
+            "replaced while the rules were off",
+            vec![(0, ask("ping")), (900, RulesOff), (0, ask("date"))],
+            0,
+        ),
+    ];
+    for (how, steps, others) in cases {
+        assert_eq!(other_questions(steps), others, "{how}");
+    }
+}

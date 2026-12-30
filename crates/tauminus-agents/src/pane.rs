@@ -4,12 +4,12 @@
 //! One agent pane's screen and what it shows, with no I/O: the worker in
 //! [`crate::tap`] feeds it and asks when to evaluate.
 
-use std::hash::{BuildHasher as _, BuildHasherDefault, DefaultHasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tauminus_app::ports::{PaneSignal, RuleRef, ScreenCheckpoint};
+use tauminus_app::question;
 use tauminus_domain::TerminalSize;
 use tauminus_domain::agent_status::{Evidence, HostTime, ScreenReport, Stamp};
 use tauminus_domain::osc_status::{OscScanner, OscSignal, StatusChange, StatusState};
@@ -93,9 +93,11 @@ pub struct PaneScreen {
     /// A CLI typed by hand: no rule matching for long means Idle.
     typed_by_hand: bool,
     /// The question last asked, until the rules report something else.
-    asked: Option<u64>,
+    asked: Option<String>,
+    /// `asked` may be half drawn, or cut for the size before a resize.
+    unsettled: bool,
     /// A question not yet taken as `asked`, and since when it shows.
-    asking: Option<(u64, Instant)>,
+    asking: Option<(String, Instant)>,
     /// Since when no rule has matched, on a CLI typed by hand.
     silent: Option<Instant>,
     /// Output was lost and the screen has not been read in sync since.
@@ -119,6 +121,7 @@ impl PaneScreen {
             idle: None,
             typed_by_hand: false,
             asked: None,
+            unsettled: false,
             asking: None,
             silent: None,
         }
@@ -335,7 +338,7 @@ impl PaneScreen {
     pub fn resize(&mut self, size: TerminalSize) {
         self.screen.resize(size);
         // The CLI can cut the same question differently at another size.
-        self.asked = None;
+        self.unsettled = true;
         self.dirty = true;
     }
 
@@ -380,7 +383,7 @@ impl PaneScreen {
             .silent
             .filter(|_| !told)
             .map(|since| since + SILENCE_AFTER);
-        let asking = self.asking.map(|(_, since)| since + IDLE_AFTER);
+        let asking = self.asking.as_ref().map(|(_, since)| *since + IDLE_AFTER);
         [changed, idle, silent, asking].into_iter().flatten().min()
     }
 
@@ -471,7 +474,12 @@ impl PaneScreen {
         }
         let signal = self.tell(at, report, set, rule.name(), *overridden, false);
         if matches!(report, ScreenReport::NeedsInput(_)) {
-            self.asking = question(&self.content).map(|question| (question, now));
+            let question = question::boxed(&self.content);
+            if self.asked.is_none() {
+                self.asked.clone_from(&question);
+                self.unsettled = true;
+            }
+            self.asking = question.map(|question| (question, now));
         } else {
             self.asked = None;
         }
@@ -482,7 +490,7 @@ impl PaneScreen {
     /// has stayed for [`IDLE_AFTER`].
     fn another_question(
         &mut self,
-        asking: Option<(u64, Instant)>,
+        asking: Option<(String, Instant)>,
         now: Instant,
         at: HostTime,
         report: ScreenReport,
@@ -490,15 +498,26 @@ impl PaneScreen {
         if !matches!(report, ScreenReport::NeedsInput(_)) {
             return None;
         }
-        let question = question(&self.content).filter(|&new| self.asked != Some(new))?;
+        let question = question::boxed(&self.content)?;
+        if !self.unsettled && self.asked.as_ref() == Some(&question) {
+            return None;
+        }
         let since = asking
-            .filter(|&(held, _)| held == question)
+            .filter(|(held, _)| *held == question)
             .map_or(now, |(_, since)| since);
         if now < since + IDLE_AFTER {
             self.asking = Some((question, since));
             return None;
         }
-        self.asked.replace(question)?;
+        let unsettled = std::mem::replace(&mut self.unsettled, false);
+        let same = self
+            .asked
+            .as_deref()
+            .is_none_or(|asked| unsettled && same_drawn(asked, &question));
+        self.asked = Some(question);
+        if same {
+            return None;
+        }
         Some(PaneSignal::AnotherQuestion {
             evidence: Evidence::Screen(self.stamp(at), report),
             rule: self.reported.as_ref()?.rule.clone(),
@@ -513,6 +532,7 @@ impl PaneScreen {
             return None;
         }
         self.withdrawn = Some(true);
+        self.asked = None;
         // It does not end a gap: the next evaluation does.
         self.dirty = self.lost;
         Some(PaneSignal::Evidence {
@@ -580,50 +600,15 @@ impl PaneScreen {
     }
 }
 
-/// A fingerprint of the question in the last box with a marked or numbered
-/// answer: the text above its answers, so neither the selection, nor what is
-/// outside the box, nor a wrap between words changes it. `None` without such
-/// a box.
-pub(crate) fn question(screen: &str) -> Option<u64> {
-    fn inner(line: &str) -> &str {
-        line.trim().trim_matches(['│', '┃']).trim()
-    }
-
-    let bordered = |line: &str| line.trim_start().starts_with(['│', '┃']);
-    let lines: Vec<&str> = screen.lines().collect();
-    let last = lines
-        .iter()
-        .rposition(|line| bordered(line) && marked_answer(inner(line)))?;
-    let top = lines[..last]
-        .iter()
-        .rposition(|line| !bordered(line))
-        .map_or(0, |edge| edge + 1);
-    let text: Vec<&str> = lines[top..=last].iter().map(|line| inner(line)).collect();
-    let mut end = text.iter().position(|line| marked_answer(line))?;
-    // Without numbers, only the selected answer is marked.
-    while end > 0 && answer(text[end - 1]) && !text[end - 1].ends_with('?') {
-        end -= 1;
-    }
-    let text = text[..end].join(" ");
-    (!text.trim().is_empty()).then(|| BuildHasherDefault::<DefaultHasher>::default().hash_one(text))
-}
-
-fn marked_answer(line: &str) -> bool {
-    let rest = line.trim_start_matches(['❯', '›', '>', '●']).trim_start();
-    let digits = rest.trim_start_matches(|c: char| c.is_ascii_digit());
-    let unnumbered = digits
-        .strip_prefix('.')
-        .filter(|_| digits.len() < rest.len())
-        .unwrap_or(rest);
-    unnumbered.len() < line.len() && answer(unnumbered.trim_start())
-}
-
-fn answer(line: &str) -> bool {
-    let line = line.to_lowercase();
-    ["yes", "no", "allow", "deny"]
-        .iter()
-        .filter_map(|word| line.strip_prefix(word))
-        .any(|rest| !rest.starts_with(char::is_alphanumeric))
+/// Whether `now` can be `before` drawn further, or cut for another width: one
+/// starts with the other, up to where either was shortened.
+fn same_drawn(before: &str, now: &str) -> bool {
+    let kept = |text: &str| -> String {
+        let end = text.find('…').unwrap_or(text.len());
+        text[..end].split_whitespace().collect()
+    };
+    let (before, now) = (kept(before), kept(now));
+    before.starts_with(&now) || now.starts_with(&before)
 }
 
 #[cfg(test)]

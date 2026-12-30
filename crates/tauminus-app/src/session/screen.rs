@@ -489,6 +489,19 @@ impl ScreenHistory {
         self.size
     }
 
+    /// The text the screen shows. O(rows * cols), once the model is built.
+    pub(super) fn text(&mut self) -> String {
+        self.materialize();
+        let Some(emulator) = &self.emulator else {
+            return String::new();
+        };
+        let screen = emulator.screen();
+        (0..usize::from(self.size.rows()))
+            .filter_map(|row| screen.line(row))
+            .flat_map(|line| line.chars().chain(['\n']))
+            .collect()
+    }
+
     /// The text before the cursor on its row. O(cols), once the model is
     /// built.
     pub(super) fn cursor_line(&mut self) -> String {

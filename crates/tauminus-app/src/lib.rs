@@ -47,6 +47,7 @@ mod preview;
 pub mod project_files;
 pub mod project_git;
 mod projects;
+pub mod question;
 pub mod recents;
 pub mod recording;
 pub mod search_path;

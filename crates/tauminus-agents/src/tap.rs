@@ -23,7 +23,6 @@
 //! the stream's order. Those of output it drops wait in the tap for the next
 //! message, or for the queue to empty.
 
-use std::hash::{BuildHasher as _, BuildHasherDefault, DefaultHasher};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -124,10 +123,7 @@ impl AgentScreens {
 fn text_hash(screen: &Screen) -> u64 {
     let mut text = String::new();
     screen.content(&mut text);
-    if let Some(question) = crate::pane::question(&text) {
-        return question;
-    }
-    BuildHasherDefault::<DefaultHasher>::default().hash_one(text)
+    tauminus_app::question::fingerprint(&text)
 }
 
 impl ScreenModel for AgentScreens {
