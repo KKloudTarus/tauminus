@@ -186,9 +186,9 @@ export function Rail({ shell }: RailProps) {
   const pickProject = (project: ProjectView) => {
     const was = opener.current;
     close(false);
-    shell.tabs.selectProject(project);
-    // A project with no tab shows its empty state; the keyboard stays on the rail.
-    if (!shell.workspace.activeTab) was?.focus();
+    const keyboard = shell.tabs.selectProject(project);
+    // The keyboard stays on the rail for a file, and for the empty state of a project with no tab.
+    if (!keyboard || !shell.workspace.activeTab) was?.focus();
   };
 
   return (

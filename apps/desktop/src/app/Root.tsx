@@ -100,6 +100,7 @@ import { type Workbench } from "@/app/workbench.ts";
 import { paneProjectPath, sessionHost } from "@/features/workspace/session-place.ts";
 import { NeedsInputButton } from "@/features/agents/NeedsInput.tsx";
 import { ConnectionCounts } from "@/features/hosts/ConnectionCounts.tsx";
+import { focusShownTab } from "@/features/workspace/focus-shown-tab.ts";
 
 const DeviceViewDialog = lazy(async () => ({
   default: (await import("@/features/mobile/DeviceViewDialog.tsx")).DeviceViewDialog,
@@ -349,6 +350,11 @@ function WorkbenchView({ shell, inspector, editor, stateNotice }: RootProps) {
     if (!editor) return undefined;
     return workspace.onTerminalChoice((projectId) => editor.cancelTabOpen(projectId));
   }, [workspace, editor]);
+  // Selecting a project leaves the keyboard outside its text, also outside that of a file still opening.
+  useLayoutEffect(() => {
+    if (!editor) return undefined;
+    return shell.tabs.onProjectChoice((projectId) => editor.leaveKeyboard(projectId));
+  }, [shell, editor]);
   const projectId = project?.id;
   // Leaving the project, or its file for a terminal, ends an open that still waits.
   useLayoutEffect(() => {
@@ -707,7 +713,11 @@ function WorkbenchView({ shell, inspector, editor, stateNotice }: RootProps) {
         onModeChange={(mode) => shell.windowLayout.setFrameMode(mode, "desktop")}
         menu={menu}
         onSearch={() => shell.commands.run("palette.open")}
-        onDismiss={() => shell.focusActivePane()}
+        onDismiss={(keyboard) => {
+          if (keyboard) shell.focusActivePane();
+          // The sheet that closes would give it back to the text it was opened from.
+          else if (shell.getState().frameMode === "narrow") focusShownTab();
+        }}
         inspectorOverlay={
           capturesOpen ? (
             <CapturesPanel
