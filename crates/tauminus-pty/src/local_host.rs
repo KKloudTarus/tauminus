@@ -473,7 +473,7 @@ fn only_idle_worktree_metadata_allows_cleanup() {
     assert!(!idle_checkout(admin, None, None).unwrap());
 }
 
-// Only the link is deleted. Folders go by plain `rmdir`, which keeps one that holds a file.
+// Folders go by plain `rmdir`, which keeps one that holds a file nobody checked.
 fn remove_checkout(
     folder: &Path,
     (admin, aside): (&Path, &Path),
