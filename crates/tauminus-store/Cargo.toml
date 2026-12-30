@@ -12,6 +12,9 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Stable file identities bind interrupted moves without reading large databases.
+# MIT/Apache-2.0, maintained by notify-rs; safe Windows and Unix API.
+file-id = "0.2.3"
 # The vault: Argon2id, XChaCha20-Poly1305, and wiping secrets. argon2,
 # chacha20, poly1305, base64ct, and zeroize are already in the tree through
 # russh; chacha20poly1305 adds only its own code.
