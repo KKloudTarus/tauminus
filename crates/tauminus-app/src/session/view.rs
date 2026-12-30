@@ -415,9 +415,7 @@ impl EndedSessions {
 }
 
 pub(super) fn unread_recovery() -> SessionError {
-    SessionError::RecoveryRecord(
-        "Its unread recovery warning is kept and shows again after Tauminus restarts".into(),
-    )
+    SessionError::RecoveryKept
 }
 
 pub(super) fn pending_recovery() -> SessionError {

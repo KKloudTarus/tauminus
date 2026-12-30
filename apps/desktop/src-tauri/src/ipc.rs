@@ -192,6 +192,9 @@ pub(crate) enum ErrorCode {
     WrongPassword,
     /// A system service, such as the OS keychain, is missing.
     Unavailable,
+    /// The tab closed, but its unread recovery warning is retained until restart.
+    /// This is not a retryable cleanup failure.
+    RecoveryKept,
     /// This host cannot do it.
     Unsupported,
     /// The state of the session forbids it, such as a transfer that is
@@ -279,6 +282,7 @@ impl From<SessionError> for CommandError {
             SessionError::ScreenCheckpointUnavailable | SessionError::RecoveryRecord(_) => {
                 ErrorCode::Unavailable
             }
+            SessionError::RecoveryKept => ErrorCode::RecoveryKept,
             SessionError::Launch(LaunchError::FolderUnavailable { .. }) => {
                 ErrorCode::FolderUnavailable
             }

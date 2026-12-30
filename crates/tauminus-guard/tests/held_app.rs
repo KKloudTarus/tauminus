@@ -2477,3 +2477,170 @@ fn a_reconnect_gives_no_status_twice_and_undoes_no_clear() {
     assert_eq!(changes(), [StatusState::Clear]);
     assert_eq!(effective(), None);
 }
+
+#[cfg(target_os = "linux")]
+fn gated_survivor_launcher(
+    home: &Home,
+    check: u32,
+    accepts_stop: bool,
+) -> (HeldPtyLauncher, PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let controls = home.0.join("lookup-control");
+    std::fs::create_dir(&controls).unwrap();
+    let wrapper = home.0.join("guard-wrapper");
+    // Paths are quoted as shell arguments, including possible apostrophes.
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let script = format!(
+        r#"#!/bin/sh
+    control={control}
+    guard={guard}
+    case "$1" in
+    hold-stop)
+        printf 'stop\n' >> "$control/effects"
+        {stop}
+        ;;
+    hold-forget) printf 'forget\n' >> "$control/effects" ;;
+    hold-list)
+        if [ -f "$control/armed" ]; then
+            n=1
+            while ! mkdir "$control/list-$n" 2>/dev/null; do n=$((n+1)); done
+            if [ "$n" = "{check}" ]; then
+                : > "$control/entered"
+                # Bounded failure escape, never a synchronization assumption.
+                tries=0
+                while [ ! -f "$control/release" ]; do
+                    tries=$((tries+1))
+                    [ "$tries" -lt 2000 ] || exit 91
+                    sleep .01
+                done
+            fi
+        fi
+        ;;
+    esac
+    exec "$guard" "$@"
+    "#,
+        control = quote(controls.to_str().unwrap()),
+        guard = quote(GUARD),
+        stop = if accepts_stop { "exit 0" } else { "exit 1" },
+    );
+    std::fs::write(&wrapper, script).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let helper = wrapper.clone();
+    let launcher = HeldPtyLauncher::new(
+        IntegratedPtyLauncher::new(ShellIntegration::new(home.0.join("integration"))),
+        &home.0,
+        Arc::new(move || Some(helper.clone())),
+        Arc::new(|| Ok(Secret::from_bytes(KEY))),
+        Arc::new(|_| Launch::HISTORY),
+    )
+    .unwrap();
+    (launcher, controls)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_explicit_join_of_a_real_survivor_lookup_does_not_dispatch_cleanup() {
+    use nix::sys::signal::{Signal::SIGKILL, kill};
+    use nix::unistd::Pid;
+
+    for check in [1, 2] {
+        for accepts_stop in [false, true] {
+            let home = Home::new();
+            let (launcher, controls) = gated_survivor_launcher(&home, check, accepts_stop);
+            let app = App::with(launcher);
+            let (id, view) =
+                app.open("trap '' HUP; echo \"pid=$$.\"; while :; do sleep .1; done 2>/dev/null");
+            let pid = eventually("survivor PID", || {
+                let text = view.0.lock().unwrap().text.clone();
+                text.split_once("pid=")?
+                    .1
+                    .split_once('.')?
+                    .0
+                    .parse::<i32>()
+                    .ok()
+            });
+            let pid = Pid::from_raw(pid);
+            let _program = SurvivingProgram(pid, program_birth(pid));
+            let record = home.folder().join(format!("{}.json", id.hex()));
+            std::fs::write(controls.join("armed"), b"").unwrap();
+            home.signal(id, SIGKILL);
+            eventually("gated survivor lookup", || {
+                controls.join("entered").exists().then_some(())
+            });
+
+            app.runtime.block_on(async {
+                let mut automatic = Box::pin(app.sessions.close_preserving_recovery(id));
+                let mut explicit = Box::pin(app.sessions.close_and_wait(id));
+                // Each future must execute its registration/takeover before release.
+                std::future::poll_fn(|cx| {
+                    assert!(Future::poll(automatic.as_mut(), cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                std::future::poll_fn(|cx| {
+                    assert!(Future::poll(explicit.as_mut(), cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                assert!(!controls.join("effects").exists());
+                std::fs::write(controls.join("release"), b"").unwrap();
+                let (automatic, explicit) = tokio::join!(automatic, explicit);
+                automatic.unwrap();
+                assert!(
+                    !controls.join("effects").exists(),
+                    "cleanup before acknowledgement: {}",
+                    std::fs::read_to_string(controls.join("effects")).unwrap_or_default()
+                );
+                assert!(matches!(
+                    explicit,
+                    Err(tauminus_app::SessionError::RecoveryKept)
+                ));
+            });
+            assert!(
+                !controls.join("effects").exists(),
+                "check {check}, accepts {accepts_stop}"
+            );
+            assert!(record.exists());
+            assert!(kill(pid, None).is_ok());
+            assert!(app.sessions.list().iter().all(|one| one.id != id));
+            drop((app, view));
+
+            // Restart uses the real helper, without gates or synthetic stop behavior.
+            let restarted = App::start(&home);
+            restarted.restore();
+            assert!(restarted.kept().contains(&(
+                id,
+                KeptState::Orphaned {
+                    pid: Some(pid.as_raw().cast_unsigned()),
+                }
+            )));
+            let summary = restarted
+                .sessions
+                .list()
+                .into_iter()
+                .find(|one| one.id == id)
+                .unwrap();
+            assert!(summary.end.unwrap().lost);
+            assert!(!summary.seen);
+            assert!(record.exists());
+            // show_numbered performs checked display confirmation, not merely told().
+            let shown = restarted.show(id);
+            shown.wait(&format!("still runs (process {})", pid.as_raw()));
+            restarted
+                .runtime
+                .block_on(restarted.sessions.close_and_wait(id))
+                .unwrap();
+            eventually("confirmed record removal", || {
+                (!record.exists()).then_some(())
+            });
+            assert!(
+                kill(pid, None).is_ok(),
+                "informed forget must not kill the survivor"
+            );
+            drop((shown, restarted));
+            let final_app = App::start(&home);
+            final_app.restore();
+            assert!(final_app.sessions.list().iter().all(|one| one.id != id));
+        }
+    }
+}

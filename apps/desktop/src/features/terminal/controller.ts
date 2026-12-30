@@ -598,6 +598,7 @@ export class TerminalController {
 
   readonly #leftRunning: (() => void) | undefined;
   readonly #closeFailed: ((retry: () => Promise<void>, error?: unknown) => void) | undefined;
+  readonly #recoveryKept: ((error: unknown) => void) | undefined;
 
   /** Nobody could say whether the session it was made for runs. */
   #unsure = false;
@@ -965,6 +966,7 @@ export class TerminalController {
       /** Called after its tab closed when its session could not be ended: nobody could say whether it runs. */
       leftRunning?: () => void;
       closeFailed?: (retry: () => Promise<void>, error?: unknown) => void;
+      recoveryKept?: (error: unknown) => void;
       /** Files hosts send with `sz`, or take with `rz`. */
       zmodem?: ZmodemHub;
       /** The Terminal settings for this pane's host; the shipped values without it. */
@@ -1006,6 +1008,7 @@ export class TerminalController {
     this.#specChanged = options.specChanged;
     this.#leftRunning = options.leftRunning;
     this.#closeFailed = options.closeFailed;
+    this.#recoveryKept = options.recoveryKept;
     this.#openLink = options.openLink;
     this.#suggestions = options.suggestions;
     this.#paths = options.paths;
@@ -4644,6 +4647,11 @@ export class TerminalController {
           else await session.close();
           release();
         } catch (error) {
+          if (error instanceof SessionCommandError && error.code === "recovery_kept") {
+            release();
+            this.#recoveryKept?.(error);
+            return;
+          }
           if (!isEndedSession(error) && this.#closeFailed) {
             this.#closeFailed(retry, error);
             return;

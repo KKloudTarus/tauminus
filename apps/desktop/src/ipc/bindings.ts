@@ -2069,6 +2069,11 @@ export type ErrorCode = "invalid_argument" | "not_found" | "limit_reached" | "la
 "vault_locked" | "wrong_password" | 
 /**  A system service, such as the OS keychain, is missing. */
 "unavailable" | 
+/**
+ *  The tab closed, but its unread recovery warning is retained until restart.
+ *  This is not a retryable cleanup failure.
+ */
+"recovery_kept" | 
 /**  This host cannot do it. */
 "unsupported" | 
 /**
