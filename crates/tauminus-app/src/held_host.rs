@@ -351,12 +351,16 @@ impl std::fmt::Debug for HostDial {
 }
 
 impl HostDial {
-    fn reset_unconfirmed(&self) {
-        self.unconfirmed
+    /// The absences seen in a row before this try. Only a list that adds one
+    /// puts them back, so a try that fails or is given up ends the series.
+    fn take_unconfirmed(&self) -> UnconfirmedAbsence {
+        let mut series = self
+            .unconfirmed
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .observe(false);
+            .unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *series)
     }
+
     fn id(&self) -> HeldId {
         self.id
     }
@@ -408,14 +412,9 @@ impl HostDial {
         let Some(socket) = self.known() else {
             return Ok(None);
         };
-        let Some(stream) = self
-            .direct(&socket)
-            .await
-            .inspect_err(|_| self.reset_unconfirmed())?
-        else {
+        let Some(stream) = self.direct(&socket).await? else {
             return Ok(None);
         };
-        self.reset_unconfirmed();
         if let Some((folder, _)) = socket.rsplit_once('/')
             && self.folder().is_none_or(|known| known == folder)
         {
@@ -430,20 +429,21 @@ impl HostDial {
     }
 
     async fn connect(&self) -> Result<Box<dyn Duplex>, DialError> {
+        let series = self.take_unconfirmed();
         if let Some(stream) = self.direct_known().await? {
             return Ok(stream);
         }
-        self.connect_listed().await
+        self.connect_listed(series).await
     }
 
     /// For when nobody listens at the known socket, or the server does not
     /// connect to sockets: only the helper can tell then.
-    async fn connect_listed(&self) -> Result<Box<dyn Duplex>, DialError> {
+    async fn connect_listed(
+        &self,
+        mut series: UnconfirmedAbsence,
+    ) -> Result<Box<dyn Duplex>, DialError> {
         let known = self.known();
-        let list = self.holders.listed().await.map_err(|why| {
-            self.reset_unconfirmed();
-            down(why)
-        })?;
+        let list = self.holders.listed().await.map_err(down)?;
         // Without a socket nobody can tell whether it was this folder.
         let whole = !list.more && known.is_some();
         let covers = list.covers_with(known.as_deref(), self.folder().as_deref())
@@ -454,15 +454,18 @@ impl HostDial {
             .filter(|(_, missing)| !missing)
             .map(|(folder, _)| folder.clone());
         let here = list.find(self.id);
+        // Any folder would do for a session without one, and its warning could
+        // not be dismissed.
         let uncertain = here.is_none()
+            && self.folder().is_some()
             && covers
             && !list.more
             && !self.absence_confirmed.load(Ordering::Acquire);
-        let warn = self
+        let warn = series.observe(uncertain);
+        *self
             .unconfirmed
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .observe(uncertain);
+            .unwrap_or_else(PoisonError::into_inner) = series;
         if warn {
             // Gone ends only the connection attempt. The survivor check still
             // refuses absence, preserving the unread recovery warning.

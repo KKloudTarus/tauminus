@@ -468,13 +468,17 @@ Windows 10 was not measured.
   before that, or during a try, the row can stay unconfirmed. Three consecutive
   complete lists of its saved folder that omit the session, spanning at least a
   minute, stop the ending retry but keep its row. With the existing backoff and
-  immediate answers this takes 62 seconds. The next app start shows the retained
-  warning; this does not reopen the closed tab in the current run.
+  immediate answers this takes 62 seconds. The closed tab does not come back in
+  the current run. The next start shows it again and first tries to reconnect: it
+  can find the session, and it warns only once the rule for reconnecting below is
+  met.
 - Each try to end a session asks about the folder its row names by then, not the
   one it had when the tab closed: another lookup may have found the session
   meanwhile. A row of an earlier run without any folder or socket says nothing
   about where the session is, so a complete list without it does not end the
-  retry; the one-minute rule above applies. Only a session that this run opened,
+  retry. It does not count for the one-minute rules either, since a warning about
+  it could not be dismissed: the app goes on asking, every 60 seconds at most,
+  until a list shows the session. Only a session that this run opened,
   and whose start no host answered yet, may be over without a known folder:
   nobody attached to it, so its program never ran.
 - Looking for a session that is still in use follows the same rule. The app takes
@@ -489,7 +493,8 @@ Windows 10 was not measured.
   out of reach and can reconnect if discovered again. Immediate answers reach
   the warning after 61.15 seconds with the reconnect waits. Any failed, partial,
   missing-folder or different-folder answer resets either series; a successful
-  connection or rediscovery also resets the reconnect series.
+  connection, a rediscovery or a try given up before its list came also resets
+  the reconnect series.
   These observations never prove that a program ended and never authorize a
   stop or forget. The warning says that the program may still run. Only after
   the current view acknowledges it can confirmed cleanup remove the local row.

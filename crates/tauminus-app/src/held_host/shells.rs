@@ -1586,7 +1586,9 @@ async fn end_suspended(
         .upgrade()
         .is_some_and(|shells| HostShells(shells).never_answered(id));
     if first.is_none() && !confirmed && !never_answered {
-        if !more && list.covers_folder(folder.as_deref()) {
+        // A row without any folder keeps asking: a warning about it could not
+        // be dismissed.
+        if !more && folder.is_some() && list.covers_folder(folder.as_deref()) {
             return Err(NotEnded::UnconfirmedAbsence);
         }
         return Err("the host's folder is not confirmed".to_owned().into());
@@ -1937,6 +1939,7 @@ impl Kept {
 impl HolderDial for Kept {
     fn dial(&self) -> BoxFuture<'_, Result<Dialled, DialError>> {
         Box::pin(async move {
+            let series = self.dial.take_unconfirmed();
             if let Some(stream) = self.dial.direct_known().await? {
                 if let Some(shells) = self.shells() {
                     let _turn = shells.lookup(self.dial.id()).lock_owned().await;
@@ -1944,13 +1947,10 @@ impl HolderDial for Kept {
                 }
                 return Ok(Dialled { stream, process: 0 });
             }
-            let lookup = self.begin_lookup().await.map_err(|why| {
-                self.dial.reset_unconfirmed();
-                super::down(why)
-            })?;
+            let lookup = self.begin_lookup().await.map_err(super::down)?;
             let result = self
                 .dial
-                .connect_listed()
+                .connect_listed(series)
                 .await
                 .map(|stream| Dialled { stream, process: 0 });
             lookup.done().await;
@@ -3591,15 +3591,85 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_close_without_any_known_folder_offers_a_warning_after_a_minute() {
-        for automatic in [false, true] {
-            let id = HeldId::from_bytes([87; 16]);
-            let rows = Arc::new(Rows::default());
-            let mut row = ending_row(id, true);
-            row.automatic = automatic;
-            rows.save(&row).unwrap();
-            unconfirmed_retry_becomes_a_warning(rows, automatic).await;
+    async fn a_close_without_any_known_folder_asks_until_its_session_is_found() {
+        let id = HeldId::from_bytes([87; 16]);
+        let rows = Arc::new(Rows::default());
+        let shells = shells_with(rows.clone(), &ending_row(id, true));
+        let empty = r#"{"folder":"/old","missing":false,"lost_is_over":true}"#;
+        let new = r#"{"folder":"/new","missing":false,"lost_is_over":true}"#;
+        let found = format!("{new}\n{{\"id\":\"{id}\",\"state\":\"running\"}}");
+        // Asked at 0, 2, 6, 14, 30, 62 and then every 60 seconds.
+        let mut replies = vec![("hold-list", whole(empty)); 8];
+        replies.extend([
+            ("hold-list", whole(&found)),
+            ("hold-stop", whole("")),
+            ("hold-forget", whole("")),
+            ("hold-list", whole(new)),
+        ]);
+        let weak = Arc::downgrade(&shells.0);
+        let ending = tokio::spawn(end(weak, scripted(replies), id, None, None));
+        tokio::time::sleep(Duration::from_secs(200)).await;
+        assert!(rows.load().unwrap()[0].ending, "a warning would stay");
+        tokio::time::timeout(Duration::from_secs(60), ending)
+            .await
+            .expect("it is found and ended")
+            .unwrap();
+        assert_eq!(rows.load().unwrap(), []);
+    }
+
+    /// Its warning could not be dismissed, and any folder would count.
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_without_any_known_folder_never_counts_absences() {
+        let id = HeldId::from_bytes([88; 16]);
+        let rows = Arc::new(Rows::default());
+        let row = ending_row(id, false);
+        let shells = shells_with(rows.clone(), &row);
+        let empty = |folder| {
+            let line = format!("{{\"folder\":\"{folder}\",\"missing\":false}}");
+            ("hold-list", whole(&line))
+        };
+        let holders = scripted(
+            ["/old", "/other"]
+                .repeat(3)
+                .into_iter()
+                .map(empty)
+                .collect(),
+        );
+        let dial = shells.dial(&holders, id, None, None);
+        for _ in 0..6 {
+            assert!(matches!(dial.dial().await, Err(DialError::Io(_))));
+            tokio::time::advance(Duration::from_secs(30)).await;
         }
+        assert_eq!(rows.load().unwrap(), [row]);
+    }
+
+    /// The greeting of a reconnect gives up before a silent list does.
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_given_up_during_its_list_starts_the_minute_again() {
+        let id = HeldId::from_bytes([89; 16]);
+        let mut row = ending_row(id, false);
+        row.folder = Some("/old".into());
+        let shells = shells_with(Arc::new(Rows::default()), &row);
+        let empty = r#"{"folder":"/old","missing":false,"lost_is_over":true}"#;
+        let host = Arc::new(ScriptedHost::new(vec![("hold-list", whole(empty)); 7]));
+        let holders = HostHolders::new(Arc::new(Open {
+            connection: host.clone(),
+            helper: "/guard".into(),
+            nonce: Arc::new(|| Ok([0; 32])),
+        }));
+        let dial = shells.dial(&holders, id, None, row.folder);
+        for _ in 0..3 {
+            assert!(matches!(dial.dial().await, Err(DialError::Io(_))));
+            tokio::time::sleep(Duration::from_secs(19)).await;
+        }
+        *host.stall.lock().unwrap() = Some("hold-list");
+        let given_up = tokio::time::timeout(Duration::from_secs(10), dial.dial()).await;
+        assert!(given_up.is_err());
+        for _ in 0..2 {
+            assert!(matches!(dial.dial().await, Err(DialError::Io(_))));
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+        assert!(matches!(dial.dial().await, Err(DialError::Gone)));
     }
 
     /// Another lookup may find the session while a close waits for its turn.
@@ -5803,12 +5873,15 @@ mod tests {
                 let restored = self::shells(Arc::new(host.clone()), &store);
                 let sessions = SessionManager::new(crate::SessionConfig::default());
                 assert!(restored.restore(&sessions, None).await);
-                // Without a folder, a socket or the session itself, nothing
-                // proves that it is over: its row stays for a warning.
-                let unproven = socket.is_none() && !present;
-                let left = unproven.then_some(false);
-                tokio::time::timeout(Duration::from_secs(70), async {
-                    while store.ending() != left {
+                if socket.is_none() && !present {
+                    // Without a folder, a socket or the session itself, nothing
+                    // proves that it is over: the close stays pending.
+                    tokio::time::sleep(Duration::from_secs(200)).await;
+                    assert_eq!(store.ending(), Some(true));
+                    continue;
+                }
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    while store.ending().is_some() {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                 })
