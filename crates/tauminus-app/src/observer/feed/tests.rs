@@ -936,10 +936,10 @@ fn a_pane_with_a_process_gets_no_prompt_return_from_a_first_a() {
     assert_eq!(drain(&mut queues), []);
 }
 
-/// With no room, of the commands that ended with changes waiting, the first is
-/// kept, which a bound run is in, and the latest.
+/// With no room in the queue, each command that ended with changes waiting is
+/// kept, up to [`MAX_CHANGES`](tauminus_domain::osc_status::MAX_CHANGES).
 #[test]
-fn of_the_commands_that_ended_with_no_room_the_first_and_the_latest_stay() {
+fn every_command_that_ended_with_no_room_stays_in_order() {
     let (_hub, feed, mut queues) = passive(1);
     let pane = pane(&feed, &mut queues, 1);
     pane.submitted_lines(1);

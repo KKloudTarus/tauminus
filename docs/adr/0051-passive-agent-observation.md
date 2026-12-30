@@ -425,9 +425,10 @@ counts for the agent that is read next.
 Panes share one bounded queue for their evidence, and the terminal never waits
 for it. A picture, and whatever finds no room, waits beside the queue and wakes
 the observer: for each pane the latest resync, one notice that its records
-changed, and the changes that returns to the prompt cleared from them, of the
-first command to end, which a listed run is in, and of the latest. So nothing
-depends on the pane having more to say. The observer takes all that has come
+changed, and the changes that returns to the prompt cleared from them, for up to
+eight ended commands in order. When more end, the first seven stay, and the
+latest takes the last place with a gap before its changes. So nothing depends
+on the pane having more to say. The observer takes all that has come
 before a read decides on a run. A resync stands for all older evidence of
 its pane, also for what is still queued. It says when the shell last came back
 to its prompt, so an agent that was stopped there turns stale behind the next

@@ -176,7 +176,10 @@ impl PaneStatus {
     /// whether a change now waits that did not before.
     pub(crate) fn repaint_end(&self) -> bool {
         let restore = self.awaiting_restore.swap(false, Ordering::Relaxed);
-        self.restored.store(restore, Ordering::Relaxed);
+        // A later picture leaves a pending screen comparison to the text.
+        if restore || self.restored_text.get().is_none() {
+            self.restored.store(restore, Ordering::Relaxed);
+        }
         let painted = lock(&self.painted).take();
         let Some(painted) = painted.filter(|one| one.cleared && !one.refused) else {
             return false;

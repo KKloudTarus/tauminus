@@ -1103,19 +1103,18 @@ const GEMINI_ASKS: &str = "│ Allow execution of: ping?\r\n│ 1. Yes, allow on
 
 #[tokio::test(start_paused = true)]
 async fn only_the_question_still_on_the_kept_gemini_screen_is_restored() {
-    for (output, restored) in [
+    const PING: &str = "\x1b[2J\x1b[H│ Allow execution of: ping?\r\n│ 1. Yes, allow once";
+    const DATE: &str = "\x1b[2J\x1b[H│ Allow execution of: date?\r\n│ 1. Yes, allow once";
+    let outputs = [
         ("", true),
         ("\x1b[?25h", true),
         ("\x1b]2;Gemini\x07", true),
-        (
-            "\x1b[2J\x1b[H│ Allow execution of: ping?\r\n│ 1. Yes, allow once",
-            true,
-        ),
-        (
-            "\x1b[2J\x1b[H│ Allow execution of: date?\r\n│ 1. Yes, allow once",
-            false,
-        ),
-    ] {
+        (PING, true),
+        (DATE, false),
+    ];
+    // The first view asks for the same picture again before the first screen read.
+    let cases = outputs.map(|case| (case, false)).into_iter();
+    for ((output, restored), replayed) in cases.chain(outputs.map(|case| (case, true))) {
         let typed = Typed::open(TerminalSize::new(80, 24).unwrap()).await;
         assert_eq!(
             typed.hub.snapshot().rows,
@@ -1131,17 +1130,32 @@ async fn only_the_question_still_on_the_kept_gemini_screen_is_restored() {
         if !output.is_empty() {
             typed.output(output.as_bytes()).await;
         }
+        if replayed {
+            typed.paints(Repaint::Start { fresh: true }).await;
+            typed
+                .draws(&format!("\x1b[?1049h{GEMINI_ASKS}{output}"))
+                .await;
+            typed.paints(Repaint::End { same: true }).await;
+        }
         wait(3000).await;
         let mark = || typed.hub.snapshot().rows[0].restored;
-        assert_eq!(asked(&typed), (Activity::NeedsInput, 0, 1), "{output:?}");
-        assert_eq!(mark(), restored.then_some((1, 0)), "{output:?}");
+        assert_eq!(
+            asked(&typed),
+            (Activity::NeedsInput, 0, 1),
+            "{output:?} {replayed}"
+        );
+        assert_eq!(mark(), restored.then_some((1, 0)), "{output:?} {replayed}");
         typed.shows(GEMINI_WORKING).await;
         wait(500).await;
         assert_eq!(typed.activity(), Some(Activity::Working));
         typed.shows(GEMINI_ASKS).await;
         wait(500).await;
-        assert_eq!(asked(&typed), (Activity::NeedsInput, 0, 2), "{output:?}");
-        assert_eq!(mark(), restored.then_some((1, 0)), "{output:?}");
+        assert_eq!(
+            asked(&typed),
+            (Activity::NeedsInput, 0, 2),
+            "{output:?} {replayed}"
+        );
+        assert_eq!(mark(), restored.then_some((1, 0)), "{output:?} {replayed}");
     }
 }
 
