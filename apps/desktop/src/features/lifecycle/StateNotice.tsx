@@ -209,9 +209,45 @@ function changedFiles(
   const oldFiles = new Set(before.files);
   const oldMissing = new Set(before.missing ?? []);
   const nextMissing = new Set(next.missing ?? []);
+  const oldWarnings = new Set(before.warnings);
+  const newWarnings = next.warnings.filter((warning) => !oldWarnings.has(warning));
   return next.files.filter(
-    (file) => !oldFiles.has(file) || oldMissing.has(file) !== nextMissing.has(file),
+    (file) =>
+      !oldFiles.has(file) ||
+      oldMissing.has(file) !== nextMissing.has(file) ||
+      newWarnings.some((warning) => namesFile(warning, file)),
   );
+}
+
+function isFileNameChar(char: string): boolean {
+  return /[A-Za-z0-9._-]/.test(char);
+}
+
+function continuesFileName(warning: string, index: number): boolean {
+  if (index >= warning.length) return false;
+  const char = warning[index]!;
+  if (char === ".") {
+    return index + 1 < warning.length && isFileNameChar(warning[index + 1]!);
+  }
+  return isFileNameChar(char);
+}
+
+function namesFile(warning: string, file: string): boolean {
+  if (file.length === 0) return false;
+  let from = 0;
+  while (from < warning.length) {
+    const at = warning.indexOf(file, from);
+    if (at === -1) return false;
+    const before = at > 0 ? warning[at - 1]! : "";
+    if (
+      (before === "" || !isFileNameChar(before)) &&
+      !continuesFileName(warning, at + file.length)
+    ) {
+      return true;
+    }
+    from = at + 1;
+  }
+  return false;
 }
 
 function NoticeBody({ notice, changes }: { notice: StateNoticeView; changes: string[] | null }) {

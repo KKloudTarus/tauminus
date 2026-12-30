@@ -1582,6 +1582,24 @@ pub(super) fn retarget(
     }
     let current_warnings = verified.warning_map(dir);
     merge_saved_warnings(dir, &mut warnings, &current_warnings, true);
+    if let Some(wal_stamp) = plan.destinations.get("-wal").cloned()
+        && let Some(moved) = plan
+            .groups
+            .get(&wal_stamp)
+            .and_then(|group| group[1].as_ref())
+    {
+        for warning in warnings.values_mut() {
+            for member in &mut warning.whole {
+                if member.index == 1
+                    && !member.absent
+                    && member.identity.as_deref() == Some(moved.identity.as_str())
+                    && member.proof.as_deref() == Some(moved.proof.as_str())
+                {
+                    member.path_stamp = Some(wal_stamp.clone());
+                }
+            }
+        }
+    }
     let journal_proofs = journal_proofs_for(dir, &plan.paths, previous.journal_proofs.clone());
     let mut record = Record {
         phase: Phase::Renaming,

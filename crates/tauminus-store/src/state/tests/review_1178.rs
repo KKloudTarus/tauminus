@@ -524,19 +524,32 @@ fn a_missing_expected_database_from_a_frozen_group_stays_named() {
     let opened = SqliteStateStore::start_empty_for_choice(&dir.0, NOW + 10, &choice)
         .unwrap_or_else(|error| panic!("choice failed: {error:?}"));
     let db_name = format!("state.db.broken-{STAMP}");
+    let false_wal = format!("{db_name}-wal");
+    let check_only_database_missing =
+        |tag: &str, notice: &tauminus_app::state::QuarantineNotice| {
+            assert_eq!(notice.missing, vec![db_name.clone()], "{tag}: {notice:?}");
+            assert!(
+                notice.files.contains(&db_name),
+                "{tag}: missing database lost: {notice:?}"
+            );
+            assert!(
+                notice
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains(&db_name)),
+                "{tag}: no warning naming the missing database: {notice:?}"
+            );
+            assert!(
+                !notice
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains(&false_wal)),
+                "{tag}: warning names a WAL that never existed: {notice:?}"
+            );
+        };
     let notice = opened.notice.clone().expect("undismissed notice");
     save(&opened);
-    assert!(
-        notice.files.contains(&db_name),
-        "missing database lost: {notice:?}"
-    );
-    assert!(
-        notice
-            .warnings
-            .iter()
-            .any(|warning| warning.contains(&db_name)),
-        "no warning naming the missing database: {notice:?}"
-    );
+    check_only_database_missing("first notice", &notice);
     assert!(
         notice.files.iter().any(|name| name.ends_with("-wal")
             && fs::read(dir.0.join(name)).is_ok_and(|bytes| !bytes.is_empty())),
@@ -548,13 +561,23 @@ fn a_missing_expected_database_from_a_frozen_group_stays_named() {
             .unwrap_or_else(|error| panic!("at {now}: {error:?}"));
         let notice = reopened.notice.clone().expect("undismissed notice");
         save(&reopened);
-        assert!(
-            notice.files.contains(&db_name) && notice.warnings.iter().any(|w| w.contains(&db_name)),
-            "at {now}: missing database lost: {notice:?}"
-        );
+        check_only_database_missing(&format!("at {now}"), &notice);
         assert!(
             notice.files.iter().any(|name| name.ends_with("-wal")),
             "at {now}: surviving WAL lost: {notice:?}"
+        );
+        drop(reopened.store);
+    }
+    let moved_aside = dir.0.join("archived-database-moved-aside");
+    fs::copy(&moved_aside, preserved(&dir, "")).unwrap();
+    for now in [NOW + 35, NOW + 36] {
+        let reopened = SqliteStateStore::open_at(&dir.0, now)
+            .unwrap_or_else(|error| panic!("restored at {now}: {error:?}"));
+        let notice = reopened.notice.clone().expect("undismissed notice");
+        save(&reopened);
+        assert!(
+            notice.missing.is_empty() && notice.warnings.is_empty(),
+            "restored database at {now} did not end the warning: {notice:?}"
         );
         drop(reopened.store);
     }
@@ -726,16 +749,32 @@ fn a_held_wal_then_moved_archived_database_stays_named_windows() {
     let choice = SqliteStateStore::recovery_choice(&dir.0, &refusal).unwrap();
     let opened = SqliteStateStore::start_empty_for_choice(&dir.0, NOW + 10, &choice).unwrap();
     let db_name = format!("state.db.broken-{STAMP}");
+    let false_wal = format!("{db_name}-wal");
+    let check_only_database_missing =
+        |tag: &str, notice: &tauminus_app::state::QuarantineNotice| {
+            assert_eq!(notice.missing, vec![db_name.clone()], "{tag}: {notice:?}");
+            assert!(
+                notice.files.contains(&db_name),
+                "{tag}: missing database lost: {notice:?}"
+            );
+            assert!(
+                notice
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains(&db_name)),
+                "{tag}: no warning naming the missing database: {notice:?}"
+            );
+            assert!(
+                !notice
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains(&false_wal)),
+                "{tag}: warning names a WAL that never existed: {notice:?}"
+            );
+        };
     let notice = opened.notice.clone().expect("undismissed notice");
     save(&opened);
-    assert!(notice.files.contains(&db_name), "{notice:?}");
-    assert!(
-        notice
-            .warnings
-            .iter()
-            .any(|warning| warning.contains(&db_name)),
-        "{notice:?}"
-    );
+    check_only_database_missing("first notice", &notice);
     assert!(
         notice.files.iter().any(|name| name.ends_with("-wal")),
         "{notice:?}"
@@ -745,14 +784,7 @@ fn a_held_wal_then_moved_archived_database_stays_named_windows() {
         let reopened = SqliteStateStore::open_at(&dir.0, now).unwrap();
         let notice = reopened.notice.clone().expect("undismissed notice");
         save(&reopened);
-        assert!(notice.files.contains(&db_name), "{notice:?}");
-        assert!(
-            notice
-                .warnings
-                .iter()
-                .any(|warning| warning.contains(&db_name)),
-            "{notice:?}"
-        );
+        check_only_database_missing(&format!("at {now}"), &notice);
         assert!(
             notice.files.iter().any(|name| name.ends_with("-wal")),
             "{notice:?}"
@@ -760,6 +792,121 @@ fn a_held_wal_then_moved_archived_database_stays_named_windows() {
         drop(reopened.store);
     }
     dismiss_ends_notice("windows held wal", &dir, NOW + 40);
+}
+
+#[test]
+fn legacy_unverified_warning_stays_text_only_across_second_damage_and_restarts() {
+    let dir = Dir::new("review-legacy-unverified-second-damage");
+    fs::create_dir_all(&dir.0).unwrap();
+    drop(SqliteStateStore::open_at(&dir.0, NOW - 5).unwrap());
+    let archived_db = PathBuf::from(preserved(&dir, ""));
+    let archived_wal = PathBuf::from(preserved(&dir, "-wal"));
+    fs::write(&archived_db, garbage()).unwrap();
+    fs::write(&archived_wal, garbage()).unwrap();
+    write_record(
+        &dir,
+        3,
+        &[
+            archived_db.display().to_string(),
+            archived_wal.display().to_string(),
+        ],
+    );
+    let db_name = format!("state.db.broken-{STAMP}");
+    let wal_name = format!("{db_name}-wal");
+    let expect_legacy_warning = |tag: &str, notice: &tauminus_app::state::QuarantineNotice| {
+        assert!(
+            notice.warnings.iter().any(|warning| {
+                warning.contains("Committed changes may be missing")
+                    && warning.contains(&db_name)
+                    && warning.contains(&wal_name)
+            }),
+            "{tag}: legacy unverified warning lost: {notice:?}"
+        );
+    };
+
+    let first = SqliteStateStore::open_at(&dir.0, NOW + 1).unwrap();
+    let notice = first.notice.clone().expect("undismissed notice");
+    expect_legacy_warning("first notice", &notice);
+    save(&first);
+    drop(first.store);
+
+    fs::write(dir.db(), garbage()).unwrap();
+    let second = SqliteStateStore::open_at(&dir.0, NOW + 10).unwrap();
+    let notice = second.notice.clone().expect("undismissed notice");
+    expect_legacy_warning("second damage first notice", &notice);
+    save(&second);
+    drop(second.store);
+    let saved = files::read_record(&dir.0).unwrap().unwrap();
+    let warning = saved
+        .warnings
+        .get(STAMP)
+        .expect("saved legacy unverified warning");
+    assert!(
+        warning.whole.is_empty() && warning.missing.is_empty(),
+        "legacy unverified warning must stay text-only: {warning:?}"
+    );
+
+    for now in [NOW + 20, NOW + 30] {
+        let opened = SqliteStateStore::open_at(&dir.0, now)
+            .unwrap_or_else(|error| panic!("restart at {now}: {error:?}"));
+        let notice = opened.notice.clone().expect("undismissed notice");
+        expect_legacy_warning(&format!("restart at {now}"), &notice);
+        save(&opened);
+        drop(opened.store);
+    }
+    dismiss_ends_notice("legacy unverified second damage", &dir, NOW + 40);
+}
+
+#[test]
+fn salvaged_replacement_wal_warning_uses_origin_name_not_metadata_stamp() {
+    use super::recovery_matrix::informed_partial_choice::pending_without_original_wal;
+
+    let dir = pending_without_original_wal(Some(true));
+    let replacement = PathBuf::from(preserved(&dir, "-wal"));
+    let size = files::MAX_COPY_WAL_BYTES + 1;
+    sparse(&replacement, size);
+    let refusal = open_err(&dir);
+    let choice = SqliteStateStore::recovery_choice(&dir.0, &refusal)
+        .unwrap_or_else(|error| panic!("no choice after {refusal:?}: {error:?}"));
+    let opened = SqliteStateStore::start_empty_for_choice(&dir.0, NOW + 10, &choice)
+        .unwrap_or_else(|error| panic!("choice failed after {refusal:?}: {error:?}"));
+    let notice = opened.notice.clone().expect("undismissed notice");
+    save(&opened);
+    let fake = "state.db.broken-19700101T000000Z-wal";
+    let origin = format!("state.db.broken-{STAMP}-wal");
+    let expect_origin_warning = |tag: &str, notice: &tauminus_app::state::QuarantineNotice| {
+        assert!(
+            !notice.warnings.iter().any(|warning| warning.contains(fake))
+                && !notice.files.iter().any(|name| name == fake)
+                && !notice.missing.iter().any(|name| name == fake),
+            "{tag}: metadata stamp leaked into notice: {notice:?}"
+        );
+        assert!(
+            notice
+                .warnings
+                .iter()
+                .any(|warning| warning.contains(&origin)),
+            "{tag}: origin WAL name missing from warning: {notice:?}"
+        );
+        assert!(
+            notice.files.iter().any(|name| name == &origin),
+            "{tag}: origin WAL missing from files: {notice:?}"
+        );
+    };
+    expect_origin_warning("first notice", &notice);
+    assert_eq!(
+        fs::metadata(&replacement).unwrap().len(),
+        size,
+        "real replacement WAL changed"
+    );
+    drop(opened.store);
+
+    let reopened = SqliteStateStore::open_at(&dir.0, NOW + 20)
+        .unwrap_or_else(|error| panic!("restart: {error:?}"));
+    let notice = reopened.notice.clone().expect("undismissed notice");
+    expect_origin_warning("restart", &notice);
+    save(&reopened);
+    drop(reopened.store);
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

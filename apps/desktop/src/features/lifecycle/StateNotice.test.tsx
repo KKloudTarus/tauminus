@@ -259,6 +259,77 @@ it.each([
   [1200, 760],
   [480, 320],
 ])(
+  "shows a rewritten file named by a new warning beside the folder on refresh at %ix%i",
+  async (width, height) => {
+    const previous = [window.innerWidth, window.innerHeight] as const;
+    await page.viewport(width, height);
+    try {
+      const files = Array.from(
+        { length: 32 },
+        (_, index) => `state.db.broken-20261228T${String(index).padStart(6, "0")}Z`,
+      );
+      const rewritten = files[30]!;
+      const warning = `Committed changes may be missing: ${rewritten} could not be verified with ${rewritten}-wal. Keep the surviving files together for recovery.`;
+      const first = { ...SET_ASIDE, files };
+      const changed = { ...first, generation: "new-generation", warnings: [warning] };
+      const client = fakeStateNotice(first);
+      vi.spyOn(client, "read").mockResolvedValueOnce(first).mockResolvedValue(changed);
+      const dismiss = vi
+        .spyOn(client, "dismiss")
+        .mockRejectedValueOnce(new Error("The workspace notice changed"));
+      await render(<StateNotice client={client} onQuit={() => {}} />);
+      await expect.element(dialog()).toBeVisible();
+      const body = dialog().element().querySelector<HTMLElement>(".tm-dialog-body")!;
+      body.scrollTop = body.scrollHeight;
+      await dialog().getByRole("button", { name: "Don't show again" }).click();
+      await dialog().getByRole("button", { name: "Read current notice" }).click();
+      await expect.element(dialog().getByRole("note")).toHaveTextContent(warning);
+      expect(dismiss).toHaveBeenCalledTimes(1);
+      await userEvent.keyboard("{Enter}");
+      expect(dismiss).toHaveBeenCalledTimes(1);
+      await expect.poll(() => body.scrollTop).toBe(0);
+      const kept = dialog().getByRole("list", { name: "Files kept" });
+      await expect.element(kept.getByRole("listitem").first()).toHaveTextContent(rewritten);
+      const bounds = body.getBoundingClientRect();
+      for (const text of [FOLDER, rewritten]) {
+        const item = dialog().getByText(text).element().getBoundingClientRect();
+        expect(item.top).toBeGreaterThanOrEqual(bounds.top);
+        expect(item.bottom).toBeLessThanOrEqual(bounds.bottom);
+      }
+    } finally {
+      await page.viewport(...previous);
+    }
+  },
+);
+
+it("does not treat a database prefix as changed for a WAL warning", async () => {
+  const files = Array.from({ length: 32 }, (_, index) =>
+    index === 5
+      ? "state.db.broken-20261228T000005Z"
+      : index === 28
+        ? "state.db.broken-20261228T000005Z-wal"
+        : `state.db.broken-20261228T${String(index).padStart(6, "0")}Z`,
+  );
+  const wal = files[28]!;
+  const warning = `Committed changes may be missing: ${wal} could not be verified as the original. Keep the surviving files together for recovery.`;
+  const first = { ...SET_ASIDE, files };
+  const changed = { ...first, generation: "new-generation", warnings: [warning] };
+  const client = fakeStateNotice(first);
+  vi.spyOn(client, "read").mockResolvedValueOnce(first).mockResolvedValue(changed);
+  vi.spyOn(client, "dismiss").mockRejectedValueOnce(new Error("The workspace notice changed"));
+  await render(<StateNotice client={client} onQuit={() => {}} />);
+  await expect.element(dialog()).toBeVisible();
+  await dialog().getByRole("button", { name: "Don't show again" }).click();
+  await dialog().getByRole("button", { name: "Read current notice" }).click();
+  const kept = dialog().getByRole("list", { name: "Files kept" });
+  await expect.element(kept.getByRole("listitem").first()).toHaveTextContent(wal);
+  expect(kept.getByRole("listitem").first().element().textContent).toBe(wal);
+});
+
+it.each([
+  [1200, 760],
+  [480, 320],
+])(
   "shows a newly missing first file beside the folder on refresh at %ix%i",
   async (width, height) => {
     const previous = [window.innerWidth, window.innerHeight] as const;

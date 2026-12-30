@@ -38,6 +38,8 @@ pub(super) struct VerifiedGroups {
     unlisted_skipped: BTreeMap<String, String>,
     /// The frozen group before partial-salvage mutations, for warning proofs.
     expected: ArchiveGroups,
+    /// Stamps whose expected members came from the journal's frozen groups.
+    recorded_stamps: BTreeSet<String>,
 }
 
 impl VerifiedGroups {
@@ -97,6 +99,7 @@ impl VerifiedGroups {
             retired: BTreeMap::new(),
             unlisted_skipped: record.unlisted_skipped.clone(),
             expected: BTreeMap::new(),
+            recorded_stamps: record.groups.keys().cloned().collect(),
         };
         verified.mark_unlisted_wals(dir, record)?;
         verified.expected = verified.members.clone();
@@ -473,13 +476,27 @@ impl VerifiedGroups {
         proofs
     }
 
+    fn warning_with_proofs(
+        &self,
+        dir: &Path,
+        stamp: &str,
+        group: &ArchiveGroup,
+        warning: SavedWarning,
+    ) -> SavedWarning {
+        if self.recorded_stamps.contains(stamp) {
+            warning.with_whole(self.group_proofs(dir, stamp, group))
+        } else {
+            warning
+        }
+    }
+
     fn warning_entry(&self, dir: &Path, stamp: &str, group: &ArchiveGroup) -> SavedWarning {
         let text = self
             .failed
             .get(stamp)
             .cloned()
             .unwrap_or_else(|| verification_warning(dir, stamp, group));
-        SavedWarning::other(text).with_whole(self.group_proofs(dir, stamp, group))
+        self.warning_with_proofs(dir, stamp, group, SavedWarning::other(text))
     }
 
     fn is_strict(&self, stamp: &str) -> bool {
@@ -575,7 +592,6 @@ impl VerifiedGroups {
         self.members
             .iter()
             .filter_map(|(stamp, group)| {
-                let whole = self.group_proofs(dir, stamp, group);
                 if let Some(names) = self.missing.get(stamp) {
                     let mut missing = Vec::new();
                     for name in names {
@@ -610,7 +626,12 @@ impl VerifiedGroups {
                     let warning = self.with_skipped(stamp, group, warning);
                     return Some((
                         stamp.clone(),
-                        SavedWarning::missing(warning, missing).with_whole(whole),
+                        self.warning_with_proofs(
+                            dir,
+                            stamp,
+                            group,
+                            SavedWarning::missing(warning, missing),
+                        ),
                     ));
                 }
                 let warning = if let Some(warning) = self.failed.get(stamp) {
@@ -630,7 +651,7 @@ impl VerifiedGroups {
                 let warning = self.with_skipped(stamp, group, warning);
                 Some((
                     stamp.clone(),
-                    SavedWarning::other(warning).with_whole(whole),
+                    self.warning_with_proofs(dir, stamp, group, SavedWarning::other(warning)),
                 ))
             })
             .collect()
@@ -676,8 +697,8 @@ impl VerifiedGroups {
                     .max()
                     .is_some_and(|candidate| candidate.as_str() == stamp),
             };
-            if concerns {
-                names.insert(short_name(&target(dir, wal_stamp, "-wal")));
+            if concerns && let Some(member) = &group[1] {
+                names.insert(member_display_name(dir, wal_stamp, member, 1));
             }
         }
         for (listed, path) in &self.unlisted_wals {
@@ -1114,11 +1135,22 @@ pub(super) struct Carried {
     pub files: BTreeSet<String>,
 }
 
+fn member_display_name(dir: &Path, stamp: &str, member: &ArchiveMember, index: usize) -> String {
+    let stamp = member
+        .origin
+        .as_ref()
+        .map_or(stamp, |origin| origin.stamp.as_str());
+    short_name(&target(dir, stamp, SUFFIXES[index]))
+}
+
 pub(super) fn verification_warning(dir: &Path, stamp: &str, group: &ArchiveGroup) -> String {
     // The index holds no committed data.
     let mut names: Vec<_> = (0..2)
-        .filter(|index| group[*index].is_some())
-        .map(|index| short_name(&target(dir, stamp, SUFFIXES[index])))
+        .filter_map(|index| {
+            group[index]
+                .as_ref()
+                .map(|member| member_display_name(dir, stamp, member, index))
+        })
         .collect();
     if names.is_empty() {
         // Name a WAL only when there is one.
