@@ -757,7 +757,17 @@ pane while that observation id still holds it, and otherwise nothing.
 
 ### WSL
 
-A WSL pane is unsupported, with `Remote` (#1053). On Windows the only
+New tab's Windows launcher lists installed user distributions by reading the
+user's WSL registration; it does not execute `wsl.exe` to discover them.
+Choosing a distribution starts `wsl.exe --distribution <name>`, with the
+verified name as one argument. This stream has no process probe root and
+uses the report-only path described above from its first attach. The holder
+persists `HeldNote.reports_only`, so reattaching after an app restart does
+not promote that stream to process tracking. Older notes without this field
+keep their previous behavior. Listing distributions is a launcher operation;
+the observer still never lists, wakes or starts a distribution.
+
+A WSL pane has no process tracking, with `Remote` (#1053). On Windows the only
 process this machine can read for it is the launcher: `wsl.exe`, the
 `bash.exe` Windows ships (in a system folder, as an app execution alias, or
 found by `PATH` under its bare name), or a distro's launcher such as

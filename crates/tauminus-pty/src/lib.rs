@@ -43,6 +43,7 @@ pub use login_path::{LoginShell, read_login_path, read_path_of};
 mod process;
 pub mod share_links;
 mod shells;
+pub mod wsl;
 
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex, PoisonError, mpsc as std_mpsc};
