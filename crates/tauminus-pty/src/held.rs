@@ -59,11 +59,19 @@ pub type HelperPath = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
 /// Gives this user's own key, from which every session's secret comes.
 pub type OwnKey = Arc<dyn Fn() -> Result<Secret, String> + Send + Sync>;
 
+#[cfg(test)]
+trait TestHolder: Send + Sync {
+    fn start(&self, launch: &Launch) -> Result<u32, String>;
+    fn connect(&self, id: HeldId) -> BoxFuture<'_, Result<Dialled, DialError>>;
+}
+
 /// The folder of the holders, and the helper that keeps it.
 #[derive(Clone)]
 struct Holders {
     helper: HelperPath,
     folder: PathBuf,
+    #[cfg(test)]
+    fake: Option<Arc<dyn TestHolder>>,
 }
 
 impl Holders {
@@ -193,7 +201,12 @@ impl HeldPtyLauncher {
         let folder = home.join(FOLDER).join(machine());
         Ok(Self {
             plain,
-            holders: Holders { helper, folder },
+            holders: Holders {
+                helper,
+                folder,
+                #[cfg(test)]
+                fake: None,
+            },
             key,
             history,
             known: Mutex::default(),
@@ -258,7 +271,14 @@ impl HeldPtyLauncher {
             history: (self.history)(None),
             note: serde_json::to_vec(note).map_err(|error| not(error.to_string()))?,
         };
-        let process = start(&helper, &launch).map_err(not)?;
+        #[cfg(test)]
+        let launch_started = match &self.holders.fake {
+            Some(fake) => fake.start(&launch),
+            None => start(&helper, &launch),
+        };
+        #[cfg(not(test))]
+        let launch_started = start(&helper, &launch);
+        let process = launch_started.map_err(not)?;
         debug!(%id, process, "a holder waits for this shell");
         let dial = self.holders.dial(id);
         dial.observed
@@ -745,6 +765,10 @@ impl SocketDial {
 
 impl HolderDial for SocketDial {
     fn dial(&self) -> BoxFuture<'_, Result<Dialled, DialError>> {
+        #[cfg(test)]
+        if let Some(fake) = &self.holders.fake {
+            return fake.connect(self.id);
+        }
         Box::pin(self.connect())
     }
 
@@ -843,7 +867,180 @@ fn restored_observable(note: &HeldNote) -> bool {
 
 #[cfg(test)]
 mod tracking_tests {
+    use std::collections::HashMap;
+
+    use tauminus_app::ports::HeldAgent;
+    use tauminus_domain::hold::{
+        Attached, Decoder, Details, Frame, Greeting, Hello, Info, Resume, Role, SessionState, Side,
+        VERSIONS,
+    };
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
     use super::*;
+
+    const KEY: [u8; 32] = [7; 32];
+
+    struct FakeHolder {
+        notes: Mutex<HashMap<HeldId, Vec<u8>>>,
+    }
+
+    impl FakeHolder {
+        fn new() -> Self {
+            Self {
+                notes: Mutex::new(HashMap::new()),
+            }
+        }
+    }
+
+    impl TestHolder for FakeHolder {
+        fn start(&self, launch: &Launch) -> Result<u32, String> {
+            self.notes
+                .lock()
+                .unwrap()
+                .insert(launch.session, launch.note.clone());
+            Ok(std::process::id())
+        }
+
+        fn connect(&self, id: HeldId) -> BoxFuture<'_, Result<Dialled, DialError>> {
+            Box::pin(async move {
+                let note = self
+                    .notes
+                    .lock()
+                    .unwrap()
+                    .get(&id)
+                    .cloned()
+                    .expect("the launch recorded a note");
+                let (ours, theirs) = tokio::io::duplex(64 * 1024);
+                std::thread::spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    runtime.block_on(serve_holder(theirs, id, note, std::process::id()));
+                });
+                Ok(Dialled {
+                    stream: Box::new(ours),
+                    process: std::process::id(),
+                })
+            })
+        }
+    }
+
+    async fn read_frame(
+        wire: &mut tokio::io::DuplexStream,
+        frames: &mut Decoder,
+        buffer: &mut [u8],
+    ) -> Option<Frame> {
+        loop {
+            match frames.next_frame() {
+                Ok(Some(frame)) => return Some(frame),
+                Ok(None) => {}
+                Err(_) => return None,
+            }
+            match wire.read(buffer).await {
+                Ok(0) | Err(_) => return None,
+                Ok(read) => frames.push(&buffer[..read]),
+            }
+        }
+    }
+
+    async fn send_frames(wire: &mut tokio::io::DuplexStream, frames: &[Frame]) {
+        for frame in frames {
+            if wire.write_all(&frame.encode()).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    async fn serve_holder(mut wire: tokio::io::DuplexStream, id: HeldId, note: Vec<u8>, pid: u32) {
+        let mut frames = Decoder::default();
+        let mut buffer = [0; 4096];
+        let Some(Frame::Hello(hello)) = read_frame(&mut wire, &mut frames, &mut buffer).await
+        else {
+            return;
+        };
+        let holder = [5; 32];
+        let greeting = Greeting {
+            session: id,
+            client: hello.nonce,
+            holder,
+            process: pid,
+        };
+        send_frames(
+            &mut wire,
+            &[Frame::Hello(Hello {
+                versions: VERSIONS,
+                features: Vec::new(),
+                nonce: holder,
+            })],
+        )
+        .await;
+        let Some(Frame::Proof { .. }) = read_frame(&mut wire, &mut frames, &mut buffer).await
+        else {
+            return;
+        };
+        let key = Secret::from_bytes(KEY).of_session(id).key(Role::Control);
+        send_frames(
+            &mut wire,
+            &[Frame::Proof {
+                role: Role::Control,
+                mac: key.proof(Side::Holder, Role::Control, &greeting),
+            }],
+        )
+        .await;
+        let Some(Frame::InfoRequest) = read_frame(&mut wire, &mut frames, &mut buffer).await else {
+            return;
+        };
+        send_frames(
+            &mut wire,
+            &[Frame::Info(Info {
+                session: id,
+                state: SessionState::Running,
+                holder: "0.0.7".into(),
+                details: Some(Details {
+                    pid,
+                    size: TerminalSize::default(),
+                    started: 0,
+                    full_access: false,
+                    offset: 0,
+                    note,
+                }),
+            })],
+        )
+        .await;
+        let Some(Frame::Attach(_)) = read_frame(&mut wire, &mut frames, &mut buffer).await else {
+            return;
+        };
+        send_frames(
+            &mut wire,
+            &[Frame::Attached(Attached {
+                resume: Resume::Fresh,
+                control: true,
+                size: TerminalSize::default(),
+                pid,
+                input: 0,
+                failure: None,
+            })],
+        )
+        .await;
+        while read_frame(&mut wire, &mut frames, &mut buffer)
+            .await
+            .is_some()
+        {}
+    }
+
+    fn launcher(fake: Arc<FakeHolder>) -> HeldPtyLauncher {
+        let mut launcher = HeldPtyLauncher::new(
+            IntegratedPtyLauncher::new(crate::ShellIntegration::new(PathBuf::from("hold-test"))),
+            Path::new("hold-test"),
+            Arc::new(|| Some(PathBuf::from("hold-test-helper"))),
+            Arc::new(|| Ok(Secret::from_bytes(KEY))),
+            Arc::new(|_| Launch::HISTORY),
+        )
+        .unwrap();
+        launcher.holders.fake = Some(fake);
+        launcher
+    }
 
     #[test]
     fn old_notes_keep_their_mode_and_report_only_notes_survive_serialization() {
@@ -857,6 +1054,80 @@ mod tracking_tests {
             serde_json::from_slice(&serde_json::to_vec(&note).unwrap()).unwrap();
         assert!(!restored_observable(&restored));
         assert!(restored_observable(&HeldNote::default()));
+        let agent = HeldNote {
+            agent: Some(HeldAgent::default()),
+            ..HeldNote::default()
+        };
+        assert!(!restored_observable(&agent));
+    }
+
+    #[test]
+    fn launch_derived_note_leaves_a_process_root_only_for_observable_shells() {
+        let fake = Arc::new(FakeHolder::new());
+        let launcher = Arc::new(launcher(Arc::clone(&fake)));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cases = [
+            (
+                SessionId::new(1),
+                LocalShell {
+                    program: Some("wsl.exe".into()),
+                    args: vec!["--distribution".into(), "Ubuntu Work 研究".into()],
+                    integration: false,
+                    typed: true,
+                    ..LocalShell::default()
+                },
+                false,
+            ),
+            (
+                SessionId::new(2),
+                LocalShell {
+                    program: Some("powershell.exe".into()),
+                    integration: false,
+                    typed: true,
+                    ..LocalShell::default()
+                },
+                true,
+            ),
+        ];
+        for (id, shell, restorable) in &cases {
+            assert_eq!(crate::observable(shell), *restorable, "{id:?}");
+            let (launcher, id, shell) = (Arc::clone(&launcher), *id, shell.clone());
+            let stream = runtime
+                .block_on(async {
+                    tokio::task::spawn_blocking(move || {
+                        launcher.launch_kept(
+                            id,
+                            &shell,
+                            TerminalSize::default(),
+                            &HeldNote::default(),
+                        )
+                    })
+                    .await
+                    .unwrap()
+                })
+                .expect("the fake holder starts the shell");
+            drop(stream);
+        }
+        for (id, _, restorable) in &cases {
+            let (launcher, id) = (Arc::clone(&launcher), *id);
+            let (note, _, stream) = runtime
+                .block_on(async {
+                    tokio::task::spawn_blocking(move || launcher.attach(id))
+                        .await
+                        .unwrap()
+                })
+                .expect("the fake holder restores the shell");
+            assert_eq!(note.reports_only, !*restorable, "{id:?}");
+            assert_eq!(
+                stream.terminator.probe_root().is_some(),
+                *restorable,
+                "{id:?}"
+            );
+            drop(stream);
+        }
     }
 }
 
@@ -875,6 +1146,7 @@ mod tests {
         let holders = Holders {
             helper: Arc::new(move || Some(helper.clone())),
             folder: folder.path().to_owned(),
+            fake: None,
         };
         let started = std::time::Instant::now();
         let listed = holders.list(Duration::from_millis(300));
