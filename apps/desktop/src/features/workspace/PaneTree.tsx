@@ -515,6 +515,14 @@ function TerminalPane({
   const pane = useRef<HTMLElement>(null);
   /** The pane is taking the keyboard by itself: no pick of the person's. */
   const takingFocus = useRef(false);
+  const fills = filling === paneId;
+  const hidden = filling !== undefined && !fills;
+  const covered = useContext(Covered);
+  // Out of sight, under another pane that fills the tab or a view over them all.
+  const unseen = hidden || covered;
+  useEffect(() => {
+    controller?.setUnseen(unseen);
+  }, [controller, unseen]);
   useEffect(() => {
     if (!focused || pane.current?.contains(document.activeElement)) return;
     // By itself a pane never takes the keyboard from a layer or a text field outside the panes.
@@ -526,15 +534,6 @@ function TerminalPane({
     handKeyboard(() => controller?.focus());
     takingFocus.current = false;
   }, [focused, controller, shell]);
-
-  const fills = filling === paneId;
-  const hidden = filling !== undefined && !fills;
-  const covered = useContext(Covered);
-  // Out of sight, under another pane that fills the tab or a view over them all.
-  const unseen = hidden || covered;
-  useEffect(() => {
-    controller?.setUnseen(unseen);
-  }, [controller, unseen]);
 
   if (!controller) {
     return null;

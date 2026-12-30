@@ -114,6 +114,9 @@ and this project adheres to
 
 ### Fixed
 
+- Terminal keyboard focus survives view reattachment while newer focus choices
+  and hidden panes keep control of the keyboard.
+
 - Windows kept terminals no longer send input from a write reported as failed.
   An oversized wake packet no longer stops the shared terminal bridge.
 
