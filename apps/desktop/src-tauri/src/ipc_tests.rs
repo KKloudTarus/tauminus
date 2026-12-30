@@ -46,6 +46,7 @@ mod wsl;
 #[cfg(target_os = "linux")]
 #[path = "../../../../crates/tauminus-ssh/tests/support/mod.rs"]
 mod sshd;
+mod state_notice;
 mod status_subscriptions;
 mod task_worktrees;
 mod transfer_recovery;

@@ -206,7 +206,7 @@ impl Projects {
         if !super::task_name(name) {
             return Err(TaskWorktreeError::Name);
         }
-        let declaration = self.remote_declaration(id, expected_path, host).await?;
+        let mut declaration = self.remote_declaration(id, expected_path, host).await?;
         let setup = &declaration.setup;
         if setup.identity != origin {
             return Err(TaskWorktreeError::ProjectChanged);
@@ -219,15 +219,51 @@ impl Projects {
         let bound = declaration.bound.as_ref();
         let root = &declaration.root;
         let tree = self
-            .add_task_checkout(id, host, root, name, &setup.pins, bound)
+            .add_task_checkout(id, host, root, (name, "HEAD"), &setup.pins, bound)
             .await?;
-        let result = if approved.is_some() {
-            self.setup_remote_checkout(id, host, &declaration, &tree)
+        if approved.is_none() {
+            // Git may have written the new branch's upstream to the pinned config.
+            let mut pins = setup.pins.clone();
+            pins.retain(|pin| !matches!(pin, PathPin::RemoteGitConfig { .. }));
+            if super::pinned_read(bound, root, &["rev-parse", "--git-dir"], 4096, &pins)
                 .await
-        } else {
-            Ok(())
-        };
+                .is_err()
+            {
+                return Err(TaskWorktreeError::Interrupted {
+                    branch: tree.branch,
+                    path: tree.path.to_string(),
+                    source: crate::ports::ExecError::Unresolved(
+                        "The source checkout could not be confirmed.".into(),
+                    ),
+                });
+            }
+            return Ok((tree, Ok(())));
+        }
+        if let Err(error) = Self::repin_config(&mut declaration).await {
+            return Ok((tree, Err(error.to_string())));
+        }
+        let result = self
+            .setup_remote_checkout(id, host, &declaration, &tree)
+            .await;
         Ok((tree, result))
+    }
+
+    /// Git may have written the new branch's upstream to the pinned config. The commands in
+    /// it must still be the approved ones.
+    async fn repin_config(declaration: &mut RemoteDeclaration) -> Result<(), TaskWorktreeError> {
+        let RemoteDeclaration { bound, root, setup } = declaration;
+        for pin in &mut setup.pins {
+            if let PathPin::RemoteGitConfig { path, .. } = pin {
+                *pin = bound
+                    .git_config_pin(path)
+                    .await
+                    .map_err(TaskWorktreeError::Execution)?;
+            }
+        }
+        if Self::setup_at(bound.as_ref(), root, &setup.pins).await? != setup.commands {
+            return Err(TaskWorktreeError::SetupChanged);
+        }
+        Ok(())
     }
 
     async fn setup_remote_checkout(

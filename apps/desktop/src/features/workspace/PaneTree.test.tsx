@@ -986,7 +986,7 @@ async function maximisedSplit() {
 
 describe("maximise and restore", () => {
   it("keeps keyboard focus on the control that selects an inactive pane", async () => {
-    const { app, left } = await maximisedSplit();
+    const { app, left, right } = await maximisedSplit();
     const maximize = section(left).querySelector<HTMLButtonElement>(
       '[aria-label="Maximize pane"]',
     )!;
@@ -995,6 +995,7 @@ describe("maximise and restore", () => {
     expect(document.activeElement).toBe(maximize);
     await userEvent.keyboard("{Enter}");
     await expect.poll(() => section(left).dataset["maximized"]).toBe("true");
+    await expect.poll(() => section(right).hasAttribute("inert")).toBe(true);
   });
 
   it("keeps the split ratio, the selected tab, the content and the focus", async () => {
@@ -1048,13 +1049,39 @@ describe("maximise and restore", () => {
   });
 
   it("restores the panes when focus moves to a pane it hides", async () => {
-    const { app, left } = await maximisedSplit();
+    const { app, left, right } = await maximisedSplit();
     app.tabs.toggleMaximize();
+    await expect.poll(() => section(right).dataset["maximized"]).toBe("true");
+    await expect.poll(() => section(left).hasAttribute("inert")).toBe(true);
     expect(app.commands.run("pane.focusLeft")).not.toBe(false);
     expect(app.getState().maximized).toBeUndefined();
     expect(tab(app).focused).toBe(left);
     await expect.poll(() => section(left).hasAttribute("inert")).toBe(false);
     await expect.poll(() => section(left).contains(document.activeElement)).toBe(true);
+  });
+
+  it("takes the keyboard and typing for the hidden pane selected by a keyboard pane choice", async () => {
+    const { app, sessions, left, right } = await maximisedSplit();
+    const old = app.workspace.terminal(right)!;
+    old.focus();
+    expect(document.activeElement).toBe(old.terminal.textarea);
+    app.tabs.toggleMaximize();
+    await expect.poll(() => section(right).dataset["maximized"]).toBe("true");
+    await expect.poll(() => section(left).hasAttribute("inert")).toBe(true);
+    expect(getComputedStyle(section(left)).visibility).toBe("hidden");
+    const selectedWrites = sessions.writes.get(app.workspace.terminal(left)!.sessionId!)!;
+    const oldWrites = sessions.writes.get(app.workspace.terminal(right)!.sessionId!)!;
+    selectedWrites.length = 0;
+    oldWrites.length = 0;
+    await userEvent.keyboard("{Alt>}{ArrowLeft}{/Alt}");
+    await expect.poll(() => app.getState().maximized).toBeUndefined();
+    expect(tab(app).focused).toBe(left);
+    await userEvent.keyboard("j");
+    expect(oldWrites).toEqual([]);
+    await expect.poll(() => selectedWrites.join("")).toBe("j");
+    await expect
+      .poll(() => document.activeElement)
+      .toBe(app.workspace.terminal(left)!.terminal.textarea);
   });
 
   it("restores the panes for a split, which shows the new pane", async () => {

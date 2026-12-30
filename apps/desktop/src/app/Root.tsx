@@ -81,9 +81,10 @@ import { SendNotesDialog } from "@/features/inspector/SendNotesDialog.tsx";
 import { AgentUploadDialog } from "@/features/agents/AgentUploadDialog.tsx";
 import { type FileTabsView, TabStrip } from "@/features/workspace/TabStrip.tsx";
 import { QuitDialog } from "@/features/lifecycle/QuitDialog.tsx";
+import { StateNotice } from "@/features/lifecycle/StateNotice.tsx";
 import { computeQuitImpact } from "@/features/lifecycle/quit-impact.ts";
 import { UpdateStatusMark } from "@/features/updates/UpdateStatusMark.tsx";
-import type { HostView, ProjectView } from "@/ipc/index.ts";
+import type { HostView, ProjectView, StateNoticeClient } from "@/ipc/index.ts";
 
 import { Palette } from "./Palette.tsx";
 import { WindowControls } from "./WindowControls.tsx";
@@ -122,6 +123,7 @@ interface RootProps {
   shell: Workbench;
   inspector?: InspectorStore;
   editor?: EditorStore;
+  stateNotice?: StateNoticeClient;
 }
 
 export function Root(props: RootProps) {
@@ -140,7 +142,7 @@ export function Root(props: RootProps) {
 const PRESSES: ReadonlySet<string> = new Set(["Enter", " "]);
 const MODIFIERS: ReadonlySet<string> = new Set(["Shift", "Alt", "Control", "Meta", "CapsLock"]);
 
-function WorkbenchView({ shell, inspector, editor }: RootProps) {
+function WorkbenchView({ shell, inspector, editor, stateNotice }: RootProps) {
   const t = useUiText();
   const { workspace } = shell;
   const serialOpen = useSyncExternalStore(
@@ -984,6 +986,9 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
           }}
         />
       ) : null}
+      {stateNotice && (
+        <StateNotice client={stateNotice} onQuit={() => shell.windowLifecycle.requestQuit()} />
+      )}
       {quitDialogOpen && (
         <QuitDialog
           impact={shutdownImpact}
