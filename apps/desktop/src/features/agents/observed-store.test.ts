@@ -10,6 +10,7 @@ import type {
   ObservedAgentEventView,
   ObservedAgentView,
 } from "@/ipc/index.ts";
+import { fakeStartOrder } from "@/ipc/fake-agents.ts";
 import { FakeObservedSessions } from "@/ipc/fake-observed-sessions.ts";
 import { OBSERVED_AGENT_FIXTURES } from "@/ipc/observed-agent-fixtures.ts";
 
@@ -36,6 +37,7 @@ function row(
     rule: null,
     stale: false,
     revision,
+    startOrder: fakeStartOrder(revision),
   };
 }
 
