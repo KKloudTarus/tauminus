@@ -1306,6 +1306,17 @@ describe("TerminalController with TerminalView", () => {
     expect(document.activeElement).toBe(document.body);
   });
 
+  it("cancels a focus wait when the terminal becomes hidden and visible again before attach", async () => {
+    const { controller } = await running("focus.test");
+    controller.focus();
+    const host = controller.terminal.element!.parentElement!;
+    controller.detach();
+    controller.setUnseen(true);
+    controller.setUnseen(false);
+    controller.attach(host);
+    expect(document.activeElement).toBe(document.body);
+  });
+
   it.each(["a button", "an editor", "another pane"] as const)(
     "lets a later focus on %s win over reattachment",
     async (chosen) => {

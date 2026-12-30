@@ -4216,6 +4216,7 @@ export class TerminalController {
   setUnseen(unseen: boolean): void {
     if (unseen === this.#unseen) return;
     this.#unseen = unseen;
+    if (unseen) this.#cancelFocusWait();
     this.#syncFind();
   }
 
