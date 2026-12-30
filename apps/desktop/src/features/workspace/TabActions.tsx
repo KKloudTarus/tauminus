@@ -103,7 +103,7 @@ export function tabActions(
     return first ? displayChord(first, shell.platform) : undefined;
   };
   const showFirst = (then: () => void) => () => {
-    shell.workspace.activateTab(tab.id);
+    shell.workspace.activateTab(tab.id, { chosen: false });
     then();
   };
   // The strip this tab sits in: the tabs of its host and project, in order.

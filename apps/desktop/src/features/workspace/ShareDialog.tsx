@@ -422,8 +422,8 @@ export function ShareBar({
       <button
         type="button"
         onClick={() => {
-          shell.workspace.activateTab(tabId);
-          shell.workspace.focusPane(paneId);
+          shell.workspace.activateTab(tabId, { chosen: false });
+          shell.workspace.focusPane(paneId, { chosen: false, focusTerminal: false });
           shell.tabs.showShare(tabId);
         }}
       >
@@ -471,8 +471,8 @@ export function ShareStatus({ shell }: { shell: Workbench }) {
       onClick={() => {
         const tab = tabOf(first);
         if (!tab) return;
-        shell.workspace.activateTab(tab.id);
-        shell.workspace.focusPane(first);
+        shell.workspace.activateTab(tab.id, { chosen: false });
+        shell.workspace.focusPane(first, { chosen: false, focusTerminal: false });
         shell.tabs.showShare(tab.id);
       }}
     >

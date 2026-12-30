@@ -416,7 +416,7 @@ export function PhoneHostCards({
               {...(editor && { editor })}
               screenTab={phoneView.screen === "Files" ? "files" : "changes"}
               onOpenFile={() => {
-                actions.shell.tabs.selectProject(phoneProject);
+                actions.shell.tabs.selectProject(phoneProject, { chosen: false });
                 setPhoneView(undefined);
                 actions.onDone();
               }}
