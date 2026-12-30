@@ -2020,6 +2020,10 @@ mod tests {
         }
         let calls = std::sync::Arc::default();
         let lost = || Box::new(Lost(std::sync::Arc::clone(&calls)));
+        #[cfg_attr(
+            not(windows),
+            expect(unused_mut, reason = "only Windows has more wrappers")
+        )]
         let mut wrapped: Vec<Box<dyn Terminator>> =
             vec![Box::new(StopFirst::new(String::new(), lost()))];
         #[cfg(windows)]
