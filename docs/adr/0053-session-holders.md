@@ -467,6 +467,22 @@ Windows 10 was not measured.
   The next try writes a confirmation again that could not be saved. If the app exits
   before that, or during a try, the row can stay unconfirmed. When the session is
   gone by then, the app goes on asking the host, every 60 seconds at most.
+- Looking for a session that is still in use follows the same rule. The app takes
+  the confirmation back before it asks the host for a list, and gives it back when
+  the list does not name another folder, also when the tab closes meanwhile. A
+  folder where a list shows the session is confirmed once it is written down. When
+  that fails, the app tries again while the session stays connected, at first after
+  2 seconds and then every 60 seconds at most. All lookups of one session, with
+  those that end it, take turns.
+- The helper names the socket of a session it just started, and a socket that
+  answers belongs to the session. Both confirm the folder of the socket, unless a
+  list named another one. The app tries the socket before it takes anything back,
+  so a full disk does not keep a running session away.
+- An older app wrote no confirmation. When it wrote only the socket of a session,
+  the folder of the socket counts until a list names another one. When it also wrote
+  a folder, that is confirmed once the session is found again. Until then an empty
+  folder proves nothing: the app keeps the record and says that the session may
+  still run.
 - A local shell keeps `SSH_AUTH_SOCK` of the app that started it. On a host,
   `SSH_CONNECTION` and what belongs to it are removed, since they would name a
   connection that is gone.

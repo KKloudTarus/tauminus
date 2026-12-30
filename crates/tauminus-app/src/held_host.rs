@@ -279,6 +279,7 @@ impl HostHolders {
             program: Mutex::new(None),
             joined: AtomicBool::new(false),
             explained: AtomicBool::new(false),
+            absence_confirmed: AtomicBool::new(true),
         })
     }
 }
@@ -310,6 +311,8 @@ pub struct HostDial {
     joined: AtomicBool,
     /// See [`HolderDial::explained`].
     explained: AtomicBool,
+    /// The saved folder still authorizes an absence-only discovery result.
+    absence_confirmed: AtomicBool,
 }
 
 #[derive(Clone, Copy)]
@@ -343,6 +346,14 @@ impl HostDial {
             .clone()
     }
 
+    /// The folder it is taken to be in until a list names one.
+    fn assume_folder(&self, folder: &str) {
+        self.folder
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_with(|| folder.to_owned());
+    }
+
     /// The folder a list that contained this session named, if any.
     fn identified_folder(&self) -> Option<String> {
         self.identified
@@ -361,16 +372,42 @@ impl HostDial {
         }
     }
 
-    async fn connect(&self) -> Result<Box<dyn Duplex>, DialError> {
-        let known = self.known();
-        if !self.joined.load(Ordering::Relaxed)
-            && let Some(socket) = &known
-            && let Some(stream) = self.direct(socket).await?
+    /// A known socket that answers needs no list, and so no write either. It
+    /// also proves its folder, unless a list named another one.
+    async fn direct_known(&self) -> Result<Option<Box<dyn Duplex>>, DialError> {
+        if self.joined.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let Some(socket) = self.known() else {
+            return Ok(None);
+        };
+        let Some(stream) = self.direct(&socket).await? else {
+            return Ok(None);
+        };
+        if let Some((folder, _)) = socket.rsplit_once('/')
+            && self.folder().is_none_or(|known| known == folder)
         {
+            let folder = folder.to_owned();
+            *self.folder.lock().unwrap_or_else(PoisonError::into_inner) = Some(folder.clone());
+            *self
+                .identified
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(folder);
+        }
+        Ok(Some(stream))
+    }
+
+    async fn connect(&self) -> Result<Box<dyn Duplex>, DialError> {
+        if let Some(stream) = self.direct_known().await? {
             return Ok(stream);
         }
-        // Nobody listens there, or the server does not connect to sockets.
-        // Only the helper can tell.
+        self.connect_listed().await
+    }
+
+    /// For when nobody listens at the known socket, or the server does not
+    /// connect to sockets: only the helper can tell then.
+    async fn connect_listed(&self) -> Result<Box<dyn Duplex>, DialError> {
+        let known = self.known();
         let list = self.holders.listed().await.map_err(down)?;
         // Without a socket nobody can tell whether it was this folder.
         let whole = !list.more && known.is_some();
@@ -382,7 +419,7 @@ impl HostDial {
             .filter(|(_, missing)| !missing)
             .map(|(folder, _)| folder.clone());
         let here = list.find(self.id);
-        if here.is_none() && !covers {
+        if here.is_none() && (!covers || !self.absence_confirmed.load(Ordering::Acquire)) {
             return Err(down("the host does not have this session's folder".into()));
         }
         let explained = match here.as_ref().map(|here| &here.session.state) {
@@ -515,7 +552,9 @@ impl HolderDial for HostDial {
                 Some(KeptState::Orphaned { pid: Some(pid) }) => Ok(Some(pid)),
                 Some(KeptState::Ended { .. } | KeptState::Lost { .. }) => Ok(None),
                 Some(_) => Err("the host cannot confirm whether the previous program ended".into()),
-                None if !whole => Err("the host's list may leave this session out".into()),
+                None if !whole || !self.absence_confirmed.load(Ordering::Acquire) => {
+                    Err("the host's list may leave this session out".into())
+                }
                 None => Ok(None),
             };
             if let Ok(pid) = found {

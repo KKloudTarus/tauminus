@@ -211,6 +211,9 @@ struct Shared {
     known: Mutex<Vec<HostSession>>,
     /// Serializes record updates and removals, including their store calls.
     writing: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    /// One host lookup of a session at a time: each withdraws the confirmation
+    /// of its folder, which another one would take for an unknown folder.
+    lookups: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     /// Folders learned in memory whose write did not reach the disk (yet).
     unsaved_folders: Mutex<HashSet<HeldId>>,
     /// The hosts the helper was seen on, once they were read.
@@ -338,6 +341,7 @@ impl HostShells {
             profile: watch::Sender::new(None),
             known: Mutex::default(),
             writing: Mutex::default(),
+            lookups: Mutex::default(),
             unsaved_folders: Mutex::default(),
             helped: tokio::sync::Mutex::default(),
             ending: Mutex::default(),
@@ -683,6 +687,7 @@ impl HostShells {
         Arc::new(Kept {
             dial: holders.dial_in(id, socket, folder),
             shells: Arc::downgrade(&self.0),
+            retrying: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -692,21 +697,30 @@ impl HostShells {
 
     /// Takes back on disk that the known folder is confirmed, before the host
     /// is asked: its answer may name another one, and saving that may fail.
-    /// Returns the folder when it was confirmed.
+    /// Returns the folder when it was confirmed. A session known by its socket
+    /// alone has the folder of that, which is written down with it.
     ///
     /// # Errors
     /// It is still confirmed on disk, so the host must not be asked.
     async fn suspend_folder(&self, id: HeldId) -> Result<Option<String>, String> {
         let name = id.to_string();
         let writing = self.writing(&name).lock_owned().await;
-        let record = {
+        let (record, previous) = {
             let mut known = self.known();
-            let record = known.iter_mut().find(|one| one.id == name);
-            let Some(record) = record.filter(|one| one.folder_confirmed) else {
+            let Some(record) = known.iter_mut().find(|one| one.id == name) else {
                 return Ok(None);
             };
+            let previous = (record.folder.clone(), record.folder_confirmed);
+            if record.folder.is_none() {
+                record.folder = folder_of_socket(record.socket.as_deref());
+            } else if !record.folder_confirmed {
+                return Ok(None);
+            }
+            if record.folder.is_none() {
+                return Ok(None);
+            }
             record.folder_confirmed = false;
-            record.clone()
+            (record.clone(), previous)
         };
         let folder = record.folder.clone();
         self.save_under_lock(record, writing, move |shared, saved| {
@@ -723,7 +737,7 @@ impl HostShells {
                 .iter_mut()
                 .find(|one| one.id == name)
             {
-                record.folder_confirmed = true;
+                (record.folder, record.folder_confirmed) = previous;
             }
         })
         .await?;
@@ -805,6 +819,32 @@ impl HostShells {
         saved.is_ok()
     }
 
+    /// A retry must not resurrect an older folder or confirm an ending row.
+    /// Check under the writer lock also used by ending and removal.
+    async fn retry_discovered_folder(&self, id: HeldId, folder: String) -> bool {
+        let name = id.to_string();
+        let writing = self.writing(&name).lock_owned().await;
+        let pending = {
+            let known = self.known();
+            let unsaved = self
+                .0
+                .unsaved_folders
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            known.iter().any(|row| {
+                row.id == name
+                    && !row.ending
+                    && row.folder.as_ref() == Some(&folder)
+                    && unsaved.contains(&id)
+            })
+        };
+        if !pending {
+            return true;
+        }
+        self.write_folder_under_lock(id, folder, true, writing)
+            .await
+    }
+
     #[cfg(test)]
     fn folder_confirmed(&self, id: HeldId, folder: Option<&str>) -> bool {
         let name = id.to_string();
@@ -835,18 +875,30 @@ impl HostShells {
     }
 
     fn writing(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut writing = self
-            .0
-            .writing
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(lock) = writing.get(id).and_then(Weak::upgrade) {
+        Self::lock_of(&self.0.writing, id)
+    }
+
+    fn lookup(&self, id: HeldId) -> Arc<tokio::sync::Mutex<()>> {
+        Self::lock_of(&self.0.lookups, &id.to_string())
+    }
+
+    fn lock_of(
+        locks: &Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+        id: &str,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = locks.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
             return lock;
         }
-        writing.retain(|_, lock| lock.strong_count() > 0);
+        locks.retain(|_, lock| lock.strong_count() > 0);
         let lock = Arc::new(tokio::sync::Mutex::new(()));
-        writing.insert(id.to_owned(), Arc::downgrade(&lock));
+        locks.insert(id.to_owned(), Arc::downgrade(&lock));
         lock
+    }
+
+    fn knows(&self, id: HeldId) -> bool {
+        let name = id.to_string();
+        self.known().iter().any(|one| one.id == name)
     }
 
     async fn save(&self, record: HostSession) -> Result<(), String> {
@@ -914,7 +966,23 @@ impl HostShells {
             return false;
         };
         record.socket = Some(socket.to_owned());
-        if let Err(why) = self.save_under_lock(record, writing, |_, _| {}).await {
+        // The helper just created this socket for this session: its parent is
+        // positive folder evidence, even before the first inventory lookup.
+        if let Some((folder, _)) = socket.rsplit_once('/') {
+            record.folder = Some(folder.to_owned());
+            record.folder_confirmed = true;
+        }
+        let saved = self.save_under_lock(record, writing, move |shared, saved| {
+            if !saved {
+                // The next connection writes the folder down.
+                shared
+                    .unsaved_folders
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(id);
+            }
+        });
+        if let Err(why) = saved.await {
             debug!(%id, why, "the socket of a session is asked for again later");
         }
         true
@@ -930,7 +998,7 @@ impl HostShells {
             let Some(record) = known.iter_mut().find(|one| one.id == name) else {
                 return false;
             };
-            let previous = (record.ending, record.automatic, record.folder_confirmed);
+            let previous = (record.ending, record.automatic);
             let first = !std::mem::replace(&mut record.ending, true);
             // The first close owns the pending discovery. A later close only
             // closes its tab; it cannot turn an unread survivor into permission
@@ -941,9 +1009,7 @@ impl HostShells {
             } else {
                 false
             };
-            if changed {
-                record.folder_confirmed = false;
-            }
+            // The folder stays confirmed: each lookup withdraws that itself.
             (changed, previous)
         };
         if changed {
@@ -952,15 +1018,21 @@ impl HostShells {
             let rollback = name.clone();
             let saved = self
                 .save_under_lock(record, writing, move |shared, saved| {
-                    if !saved
-                        && let Some(record) = shared
-                            .known
+                    if saved {
+                        // The whole record is on disk, with its folder.
+                        shared
+                            .unsaved_folders
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
-                            .iter_mut()
-                            .find(|one| one.id == rollback)
+                            .remove(&id);
+                    } else if let Some(record) = shared
+                        .known
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .iter_mut()
+                        .find(|one| one.id == rollback)
                     {
-                        (record.ending, record.automatic, record.folder_confirmed) = previous;
+                        (record.ending, record.automatic) = previous;
                     }
                 })
                 .await;
@@ -1386,8 +1458,15 @@ async fn end_attempt_with(
 ) -> Result<EndResult, NotEnded> {
     // A host that is away costs no write.
     holders.reached().await?;
-    let mut suspended = match shells.upgrade() {
-        Some(shells) => HostShells(shells).suspend_folder(id).await?,
+    let lookup = shells.upgrade().map(|shells| HostShells(shells).lookup(id));
+    let _lookup = match lookup {
+        Some(lookup) => Some(lookup.lock_owned().await),
+        None => None,
+    };
+    let mut suspended = match shells.upgrade().map(HostShells) {
+        // Another attempt was here first, and nothing is left to end.
+        Some(shells) if !shells.knows(id) => return Ok(EndResult::Ended),
+        Some(shells) => shells.suspend_folder(id).await?,
         None => None,
     };
     let result = end_suspended(
@@ -1682,26 +1761,155 @@ impl HostWay for Way {
 }
 
 /// A [`HostDial`] that keeps this computer's record true.
+#[derive(Clone)]
 struct Kept {
     dial: Arc<HostDial>,
     shells: Weak<Shared>,
+    retrying: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// A host is asked for a session whose folder is not confirmed meanwhile. What
+/// comes of that is written down also when nobody waits for the answer any
+/// more, as when the user closes the tab.
+struct Lookup {
+    kept: Kept,
+    previous: Option<String>,
+    turn: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Lookup {
+    async fn done(mut self) {
+        self.kept.save_lookup(self.previous.clone()).await;
+        self.turn = None;
+    }
+}
+
+impl Drop for Lookup {
+    fn drop(&mut self) {
+        let Some(turn) = self.turn.take() else { return };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (kept, previous) = (self.kept.clone(), self.previous.take());
+        runtime.spawn(async move {
+            kept.save_lookup(previous).await;
+            drop(turn);
+        });
+    }
 }
 
 impl Kept {
     fn shells(&self) -> Option<HostShells> {
         self.shells.upgrade().map(HostShells)
     }
+
+    /// Its turn to ask the host. Waits for no answer of the host while others
+    /// wait for their turn, when the host is away.
+    async fn begin_lookup(&self) -> Result<Lookup, String> {
+        self.dial.holders.reached().await?;
+        let Some(shells) = self.shells() else {
+            return Err("the saved host session is no longer available".into());
+        };
+        let turn = shells.lookup(self.dial.id()).lock_owned().await;
+        drop(shells);
+        let kept = self.clone();
+        // A task, so that a close in between does not lose what was withdrawn.
+        let begun = tokio::spawn(async move {
+            let previous = kept.prepare_lookup().await?;
+            Ok(Lookup {
+                kept,
+                previous,
+                turn: Some(turn),
+            })
+        });
+        begun
+            .await
+            .map_err(|error| format!("the lookup did not begin: {error}"))?
+    }
+
+    /// Revoke absence authority durably before discovery can reveal a move.
+    async fn prepare_lookup(&self) -> Result<Option<String>, String> {
+        let Some(shells) = self.shells() else {
+            return Err("the saved host session is no longer available".into());
+        };
+        let previous = shells.suspend_folder(self.dial.id()).await?;
+        if let Some(folder) = &previous {
+            self.dial.assume_folder(folder);
+        }
+        *self
+            .dial
+            .identified
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.dial.absence_confirmed.store(
+            previous.as_deref() == self.dial.folder().as_deref() && previous.is_some(),
+            std::sync::atomic::Ordering::Release,
+        );
+        Ok(previous)
+    }
+
+    async fn save_lookup(&self, previous: Option<String>) {
+        let Some(shells) = self.shells() else { return };
+        if let Some(folder) = self.dial.identified_folder() {
+            if !shells.remember_folder(self.dial.id(), folder).await {
+                self.retry_folder();
+            }
+        } else if let Some(folder) = previous {
+            shells.restore_folder(self.dial.id(), folder).await;
+        }
+    }
+
+    /// Discovery may have succeeded while storage was full. Retry without
+    /// retaining the stream, so a connected session need not reconnect to save.
+    fn retry_folder(&self) {
+        use std::sync::atomic::Ordering;
+        if self.retrying.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let retrying = Arc::clone(&self.retrying);
+        let dial = Arc::downgrade(&self.dial);
+        let shells = self.shells.clone();
+        tokio::spawn(async move {
+            let mut wait = SOONEST;
+            loop {
+                tokio::time::sleep(wait).await;
+                let (Some(dial), Some(shells)) = (dial.upgrade(), shells.upgrade()) else {
+                    retrying.store(false, Ordering::Release);
+                    return;
+                };
+                let shells = HostShells(shells);
+                let _turn = shells.lookup(dial.id()).lock_owned().await;
+                let Some(folder) = dial.identified_folder() else {
+                    retrying.store(false, Ordering::Release);
+                    return;
+                };
+                if shells.retry_discovered_folder(dial.id(), folder).await {
+                    retrying.store(false, Ordering::Release);
+                    return;
+                }
+                wait = (wait * 2).min(LATEST);
+            }
+        });
+    }
 }
 
 impl HolderDial for Kept {
     fn dial(&self) -> BoxFuture<'_, Result<Dialled, DialError>> {
         Box::pin(async move {
-            let result = self.dial.dial().await;
-            if let Some(folder) = self.dial.identified_folder()
-                && let Some(shells) = self.shells()
-            {
-                shells.remember_folder(self.dial.id(), folder).await;
+            if let Some(stream) = self.dial.direct_known().await? {
+                if let Some(shells) = self.shells() {
+                    let _turn = shells.lookup(self.dial.id()).lock_owned().await;
+                    self.save_lookup(None).await;
+                }
+                return Ok(Dialled { stream, process: 0 });
             }
+            let lookup = self.begin_lookup().await.map_err(super::down)?;
+            let result = self
+                .dial
+                .connect_listed()
+                .await
+                .map(|stream| Dialled { stream, process: 0 });
+            lookup.done().await;
             result
         })
     }
@@ -1738,12 +1946,9 @@ impl HolderDial for Kept {
 
     fn orphan(&self) -> BoxFuture<'_, Result<Option<u32>, String>> {
         Box::pin(async move {
+            let lookup = self.begin_lookup().await?;
             let found = self.dial.orphan().await;
-            if let Some(folder) = self.dial.identified_folder()
-                && let Some(shells) = self.shells()
-            {
-                shells.remember_folder(self.dial.id(), folder).await;
-            }
+            lookup.done().await;
             found
         })
     }
@@ -1820,6 +2025,7 @@ mod tests {
     use tokio::io::AsyncWriteExt as _;
 
     struct ScriptedHost {
+        reachable: bool,
         replies: Mutex<std::collections::VecDeque<(&'static str, String)>>,
         stall: Mutex<Option<&'static str>>,
         gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
@@ -1829,6 +2035,7 @@ mod tests {
     impl ScriptedHost {
         fn new(replies: Vec<(&'static str, String)>) -> Self {
             Self {
+                reachable: false,
                 replies: Mutex::new(replies.into()),
                 stall: Mutex::default(),
                 gate: Mutex::default(),
@@ -1842,6 +2049,7 @@ mod tests {
             asked: Arc<tokio::sync::Notify>,
         ) -> Self {
             Self {
+                reachable: false,
                 replies: Mutex::new(replies.into()),
                 stall: Mutex::default(),
                 gate: Mutex::new(Some(gate)),
@@ -1851,6 +2059,20 @@ mod tests {
     }
 
     impl SshConnection for ScriptedHost {
+        fn open_socket<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Box<dyn crate::held::Duplex>, crate::ports::SocketError>>
+        {
+            Box::pin(async move {
+                if !self.reachable {
+                    return Err(crate::ports::SocketError::Refused);
+                }
+                let (reader, _writer) = tokio::io::duplex(4096);
+                Ok(Box::new(reader) as Box<dyn crate::held::Duplex>)
+            })
+        }
+
         fn open_pipe<'a>(
             &'a self,
             command: &'a str,
@@ -3194,6 +3416,512 @@ mod tests {
         }
     }
 
+    /// Discovery may update memory while its durable write fails. A fresh
+    /// registry must not accept the old folder as proof that the program ended.
+    async fn unsaved_live_folder_after_restart(via_dial: bool) {
+        let id = HeldId::from_bytes([61; 16]);
+        let mut protected = Vec::new();
+        for partial in [false, true] {
+            for socket in [None, Some("/old/session.sock".to_owned())] {
+                for has_folder in [false, true] {
+                    let rows = Arc::new(Rows::default());
+                    let store = Arc::new(FlakyNewFolderRows {
+                        inner: rows.clone(),
+                        fail: std::sync::atomic::AtomicBool::new(false),
+                    });
+                    let mut row = ending_row(id, false);
+                    row.folder = has_folder.then(|| "/old".to_owned());
+                    row.folder_confirmed = has_folder;
+                    row.socket.clone_from(&socket);
+                    let shells = shells_with(store.clone(), &row);
+                    store.fail.store(true, Ordering::SeqCst);
+                    let present = format!(
+                        "{{\"folder\":\"/new\",\"missing\":false,\"lost_is_over\":true}}\n{{\"id\":\"{id}\",\"state\":\"orphaned\",\"record\":{{\"pid\":4711}}}}{}",
+                        if partial { "\n{\"more\":true}" } else { "" }
+                    );
+                    let holders = scripted(vec![("hold-list", whole(&present))]);
+                    let dial = shells.dial(&holders, id, socket.clone(), row.folder.clone());
+                    if via_dial {
+                        assert!(matches!(dial.dial().await, Err(DialError::Gone)));
+                    } else {
+                        assert_eq!(dial.orphan().await.unwrap(), Some(4711));
+                    }
+                    assert_eq!(shells.known()[0].folder.as_deref(), Some("/new"));
+                    let saved = rows.load().unwrap()[0].clone();
+                    // The folder of the socket is written down when it is withdrawn.
+                    let known = row.folder.or_else(|| folder_of_socket(socket.as_deref()));
+                    assert_eq!(saved.folder, known);
+                    assert!(!saved.folder_confirmed);
+                    drop((dial, shells));
+                    let restarted = shells_with(rows.clone(), &saved);
+                    let old = r#"{"folder":"/old","missing":false,"lost_is_over":true}"#;
+                    let holders = scripted(vec![("hold-list", whole(old))]);
+                    let dial = restarted.dial(&holders, id, saved.socket, saved.folder);
+                    let result = dial.orphan().await;
+                    protected.push((partial, socket.is_some(), has_folder, result.is_err()));
+                    assert_eq!(rows.load().unwrap().len(), 1);
+                }
+            }
+        }
+        assert!(
+            protected.iter().all(|(_, _, _, kept)| *kept),
+            "{protected:?}"
+        );
+    }
+
+    /// An older app knew a session by its socket alone. The folder of that is
+    /// what a list elsewhere puts out of date.
+    #[tokio::test(start_paused = true)]
+    async fn a_close_known_by_its_socket_survives_an_unsaved_folder_and_a_restart() {
+        let old = r#"{"folder":"/old","missing":false,"lost_is_over":true}"#;
+        for partial in [false, true] {
+            let id = HeldId::from_bytes([74; 16]);
+            let rows = Arc::new(Rows::default());
+            let store = Arc::new(FlakyNewFolderRows {
+                inner: rows.clone(),
+                fail: std::sync::atomic::AtomicBool::new(true),
+            });
+            let mut row = ending_row(id, true);
+            row.socket = Some("/old/one.sock".into());
+            let shells = shells_with(store, &row);
+            let present = format!(
+                "{{\"folder\":\"/new\",\"missing\":false,\"lost_is_over\":true}}\n{{\"id\":\"{id}\",\"state\":\"running\"}}{}",
+                if partial { "\n{\"more\":true}" } else { "" }
+            );
+            let holders = scripted(vec![("hold-list", whole(&present))]);
+            let (weak, mut folder) = (Arc::downgrade(&shells.0), Some("/old".to_owned()));
+            let tried = end_attempt(&weak, &holders, id, row.socket.as_deref(), &mut folder);
+            assert!(tried.await.is_err());
+            drop(shells);
+
+            let saved = rows.load().unwrap().remove(0);
+            let restarted = shells_with(rows.clone(), &saved);
+            let holders = scripted(vec![("hold-list", whole(old))]);
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                end(
+                    Arc::downgrade(&restarted.0),
+                    holders,
+                    id,
+                    saved.socket,
+                    saved.folder,
+                ),
+            )
+            .await;
+            assert_eq!(rows.load().unwrap().len(), 1, "partial: {partial}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_cannot_be_withdrawn_keeps_the_row_and_the_host_is_not_asked() {
+        for folder in [None, Some("/old".to_owned())] {
+            let id = HeldId::from_bytes([76; 16]);
+            let rows = Arc::new(Rows::default());
+            let store = Arc::new(FlakyRows {
+                inner: rows.clone(),
+                fail: std::sync::atomic::AtomicBool::new(false),
+            });
+            let mut row = ending_row(id, true);
+            row.socket = Some("/old/one.sock".into());
+            row.folder_confirmed = folder.is_some();
+            row.folder = folder;
+            let shells = shells_with(store.clone(), &row);
+            store.fail.store(true, Ordering::SeqCst);
+            // Any command would panic here.
+            let holders = scripted(vec![]);
+            let (weak, mut known) = (Arc::downgrade(&shells.0), Some("/old".to_owned()));
+            let tried = end_attempt(&weak, &holders, id, row.socket.as_deref(), &mut known);
+            assert!(tried.await.is_err());
+            assert_eq!(*shells.known(), vec![row.clone()]);
+            assert_eq!(rows.load().unwrap(), vec![row]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_known_by_its_socket_is_over_when_its_folder_is_empty() {
+        let old = r#"{"folder":"/old","missing":false,"lost_is_over":true}"#;
+        for ending in [false, true] {
+            let id = HeldId::from_bytes([75; 16]);
+            let rows = Arc::new(Rows::default());
+            let mut row = ending_row(id, ending);
+            row.socket = Some("/old/one.sock".into());
+            let shells = shells_with(rows.clone(), &row);
+            let holders = scripted(vec![("hold-list", whole(old))]);
+            if ending {
+                let (weak, mut folder) = (Arc::downgrade(&shells.0), Some("/old".to_owned()));
+                let tried = end_attempt(&weak, &holders, id, row.socket.as_deref(), &mut folder);
+                assert_eq!(tried.await, Ok(()));
+            } else {
+                let dial = shells.dial(&holders, id, row.socket, None);
+                assert_eq!(dial.orphan().await, Ok(None));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unsaved_live_dial_folder_cannot_be_cleared_by_the_old_folder_after_restart() {
+        unsaved_live_folder_after_restart(true).await;
+    }
+
+    #[tokio::test]
+    async fn an_unsaved_live_orphan_folder_cannot_be_cleared_by_the_old_folder_after_restart() {
+        unsaved_live_folder_after_restart(false).await;
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_live_folder_still_proves_that_its_session_ended() {
+        let id = HeldId::from_bytes([62; 16]);
+        for socket in [None, Some("/old/session.sock".to_owned())] {
+            let rows = Arc::new(Rows::default());
+            let mut row = ending_row(id, false);
+            row.folder = Some("/old".into());
+            row.folder_confirmed = true;
+            row.socket.clone_from(&socket);
+            let shells = shells_with(rows.clone(), &row);
+            let holders = scripted(vec![(
+                "hold-list",
+                whole(r#"{"folder":"/old","missing":false,"lost_is_over":true}"#),
+            )]);
+            let dial = shells.dial(&holders, id, socket, row.folder.clone());
+            assert_eq!(dial.orphan().await.unwrap(), None);
+            assert!(rows.load().unwrap()[0].folder_confirmed);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_live_discovered_folder_is_saved_again_without_another_lookup() {
+        let id = HeldId::from_bytes([63; 16]);
+        let rows = Arc::new(Rows::default());
+        let store = Arc::new(FlakyNewFolderRows {
+            inner: rows.clone(),
+            fail: std::sync::atomic::AtomicBool::new(false),
+        });
+        let mut row = ending_row(id, false);
+        row.folder = Some("/old".into());
+        row.folder_confirmed = true;
+        let shells = shells_with(store.clone(), &row);
+        store.fail.store(true, Ordering::SeqCst);
+        let present = format!(
+            "{{\"folder\":\"/new\",\"missing\":false}}\n{{\"id\":\"{id}\",\"state\":\"running\"}}"
+        );
+        // No reply is provided for a second lookup: only persistence is retried.
+        let holders = scripted(vec![
+            ("hold-list", whole(&present)),
+            ("hold-connect", String::new()),
+        ]);
+        let dial = shells.dial(&holders, id, None, row.folder);
+        let _connected = dial.dial().await.expect("the live session connects");
+        assert_eq!(rows.load().unwrap()[0].folder.as_deref(), Some("/old"));
+        store.fail.store(false, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if rows.load().unwrap()[0].folder.as_deref() == Some("/new") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(rows.load().unwrap()[0].folder_confirmed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_live_retry_cannot_confirm_an_observation_during_a_new_lookup() {
+        let id = HeldId::from_bytes([64; 16]);
+        let rows = Arc::new(Rows::default());
+        let store = Arc::new(FlakyNewFolderRows {
+            inner: rows.clone(),
+            fail: std::sync::atomic::AtomicBool::new(false),
+        });
+        let mut row = ending_row(id, false);
+        row.folder = Some("/old".into());
+        row.folder_confirmed = true;
+        let shells = shells_with(store.clone(), &row);
+        store.fail.store(true, Ordering::SeqCst);
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let asked = Arc::new(tokio::sync::Notify::new());
+        let present = format!(
+            "{{\"folder\":\"/new\",\"missing\":false}}\n{{\"id\":\"{id}\",\"state\":\"orphaned\",\"record\":{{\"pid\":4711}}}}"
+        );
+        let host = Arc::new(ScriptedHost::gated(
+            vec![("hold-list", whole(&present))],
+            gate.clone(),
+            asked.clone(),
+        ));
+        let holders = HostHolders::new(Arc::new(Open {
+            connection: host,
+            helper: "/guard".into(),
+            nonce: Arc::new(|| Ok([0; 32])),
+        }));
+        let dial = shells.dial(&holders, id, None, row.folder.clone());
+        // A retry retained the previous observation before discovery was asked again.
+        *dial.dial.identified.lock().unwrap() = Some("/old".into());
+        dial.retry_folder();
+        let checking = {
+            let dial = dial.clone();
+            tokio::spawn(async move { dial.orphan().await })
+        };
+        asked.notified().await;
+        tokio::time::advance(SOONEST * 2).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        gate.notify_one();
+        assert_eq!(checking.await.unwrap().unwrap(), Some(4711));
+        let saved = rows.load().unwrap()[0].clone();
+        drop((dial, shells));
+        let restarted = shells_with(rows.clone(), &saved);
+        let holders = scripted(vec![(
+            "hold-list",
+            whole(r#"{"folder":"/old","missing":false}"#),
+        )]);
+        let dial = restarted.dial(&holders, id, saved.socket, saved.folder);
+        assert!(
+            dial.orphan().await.is_err(),
+            "a stale retry authorized the old folder"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_helper_issued_socket_proves_absence_before_and_after_restart() {
+        let id = HeldId::from_bytes([65; 16]);
+        let rows = Arc::new(Rows::default());
+        let row = HostSession {
+            folder: None,
+            folder_confirmed: false,
+            socket: None,
+            ..ending_row(id, false)
+        };
+        let shells = shells_with(rows.clone(), &row);
+        assert!(shells.note_socket(id, "/old/session.sock").await);
+        let mut results = Vec::new();
+        for restarted in [false, true] {
+            let saved = rows.load().unwrap()[0].clone();
+            let current = if restarted {
+                shells_with(rows.clone(), &saved)
+            } else {
+                shells.clone()
+            };
+            let holders = scripted(vec![(
+                "hold-list",
+                whole(r#"{"folder":"/old","missing":false}"#),
+            )]);
+            let dial = current.dial(&holders, id, saved.socket, saved.folder);
+            results.push(dial.orphan().await == Ok(None));
+        }
+        assert_eq!(results, vec![true, true]);
+    }
+
+    #[tokio::test]
+    async fn a_direct_live_socket_still_connects_when_storage_is_full() {
+        let id = HeldId::from_bytes([66; 16]);
+        let rows = Arc::new(Rows::default());
+        let store = Arc::new(FlakyRows {
+            inner: rows,
+            fail: std::sync::atomic::AtomicBool::new(false),
+        });
+        let row = HostSession {
+            folder: Some("/old".into()),
+            folder_confirmed: true,
+            socket: Some("/old/session.sock".into()),
+            ..ending_row(id, false)
+        };
+        let shells = shells_with(store.clone(), &row);
+        store.fail.store(true, Ordering::SeqCst);
+        let mut host = ScriptedHost::new(vec![]);
+        host.reachable = true;
+        let holders = HostHolders::new(Arc::new(Open {
+            connection: Arc::new(host),
+            helper: "/guard".into(),
+            nonce: Arc::new(|| Ok([0; 32])),
+        }));
+        let dial = shells.dial(&holders, id, row.socket, row.folder);
+        assert!(
+            dial.dial().await.is_ok(),
+            "a direct connection needs no folder write"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_a_session_that_is_absent_from_its_own_folder_ends_its_record() {
+        for socket in [None, Some("/old/session.sock".to_owned())] {
+            let id = HeldId::from_bytes([68; 16]);
+            let rows = Arc::new(Rows::default());
+            let mut row = ending_row(id, false);
+            row.folder = Some("/old".into());
+            row.folder_confirmed = true;
+            row.socket.clone_from(&socket);
+            let shells = shells_with(rows.clone(), &row);
+            assert!(shells.mark_ending(id, false).await);
+            let holders = scripted(vec![(
+                "hold-list",
+                whole(r#"{"folder":"/old","missing":false,"lost_is_over":true}"#),
+            )]);
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                end(
+                    Arc::downgrade(&shells.0),
+                    holders,
+                    id,
+                    socket.clone(),
+                    row.folder,
+                ),
+            )
+            .await;
+            assert_eq!(rows.load().unwrap(), [], "socket: {socket:?}");
+        }
+    }
+
+    /// Two attempts may run at once, as when its host is removed right after.
+    #[tokio::test]
+    async fn an_attempt_after_the_one_that_ended_a_session_has_nothing_left_to_do() {
+        let id = HeldId::from_bytes([71; 16]);
+        let rows = Arc::new(Rows::default());
+        let mut row = ending_row(id, true);
+        row.folder = Some("/old".into());
+        row.folder_confirmed = true;
+        let shells = shells_with(rows.clone(), &row);
+        shells.forget(id).await;
+        let holders = scripted(vec![]);
+        let mut folder = row.folder.clone();
+        let weak = Arc::downgrade(&shells.0);
+        assert_eq!(
+            end_attempt(&weak, &holders, id, None, &mut folder).await,
+            Ok(())
+        );
+    }
+
+    /// A tab may close while the host is asked. The folder it was confirmed in
+    /// must not stay withdrawn, or the session is never known to be over.
+    #[tokio::test]
+    async fn a_lookup_that_nobody_waits_for_gives_the_confirmation_back() {
+        let id = HeldId::from_bytes([72; 16]);
+        let rows = Arc::new(Rows::default());
+        let mut row = ending_row(id, false);
+        row.folder = Some("/old".into());
+        row.folder_confirmed = true;
+        let shells = shells_with(rows.clone(), &row);
+        let (gate, asked) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let holders = HostHolders::new(Arc::new(Open {
+            connection: Arc::new(ScriptedHost::gated(
+                vec![("hold-list", whole(r#"{"folder":"/old","missing":false}"#))],
+                gate,
+                asked.clone(),
+            )),
+            helper: "/guard".into(),
+            nonce: Arc::new(|| Ok([0; 32])),
+        }));
+        let dial = shells.dial(&holders, id, None, row.folder);
+        let asking = tokio::spawn({
+            let dial = dial.clone();
+            async move { dial.orphan().await }
+        });
+        asked.notified().await;
+        assert!(!rows.load().unwrap()[0].folder_confirmed);
+        asking.abort();
+        assert!(asking.await.unwrap_err().is_cancelled());
+        let _turn = shells.lookup(id).lock_owned().await;
+        assert!(rows.load().unwrap()[0].folder_confirmed);
+    }
+
+    /// A row of an older app has no confirmation. A folder that a list named
+    /// is not replaced by the parent of a socket that still answers.
+    #[tokio::test]
+    async fn a_direct_connection_confirms_only_the_folder_of_its_socket() {
+        let id = HeldId::from_bytes([69; 16]);
+        for (known, confirmed, expected) in [
+            (None, false, (Some("/old"), true)),
+            (Some("/old"), false, (Some("/old"), true)),
+            (Some("/new"), false, (Some("/new"), false)),
+            (Some("/new"), true, (Some("/new"), true)),
+        ] {
+            let rows = Arc::new(Rows::default());
+            let row = HostSession {
+                folder: known.map(str::to_owned),
+                folder_confirmed: confirmed,
+                socket: Some("/old/session.sock".into()),
+                ..ending_row(id, false)
+            };
+            let shells = shells_with(rows.clone(), &row);
+            let mut host = ScriptedHost::new(vec![]);
+            host.reachable = true;
+            let holders = HostHolders::new(Arc::new(Open {
+                connection: Arc::new(host),
+                helper: "/guard".into(),
+                nonce: Arc::new(|| Ok([0; 32])),
+            }));
+            let dial = shells.dial(&holders, id, row.socket, row.folder);
+            assert!(dial.dial().await.is_ok());
+            let saved = rows.load().unwrap().remove(0);
+            assert_eq!(
+                (saved.folder.as_deref(), saved.folder_confirmed),
+                expected,
+                "known: {known:?}, confirmed: {confirmed}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_socket_folder_that_was_not_saved_is_saved_at_the_next_connection() {
+        let id = HeldId::from_bytes([70; 16]);
+        let rows = Arc::new(Rows::default());
+        let store = Arc::new(FlakyRows {
+            inner: rows.clone(),
+            fail: std::sync::atomic::AtomicBool::new(false),
+        });
+        let row = HostSession {
+            folder: None,
+            folder_confirmed: false,
+            socket: None,
+            ..ending_row(id, false)
+        };
+        let shells = shells_with(store.clone(), &row);
+        store.fail.store(true, Ordering::SeqCst);
+        assert!(shells.note_socket(id, "/old/session.sock").await);
+        assert_eq!(rows.load().unwrap()[0].folder, None);
+        store.fail.store(false, Ordering::SeqCst);
+        let mut host = ScriptedHost::new(vec![]);
+        host.reachable = true;
+        let holders = HostHolders::new(Arc::new(Open {
+            connection: Arc::new(host),
+            helper: "/guard".into(),
+            nonce: Arc::new(|| Ok([0; 32])),
+        }));
+        let dial = shells.dial(&holders, id, Some("/old/session.sock".into()), None);
+        assert!(dial.dial().await.is_ok());
+        let saved = rows.load().unwrap().remove(0);
+        assert_eq!(saved.folder.as_deref(), Some("/old"));
+        assert!(saved.folder_confirmed);
+    }
+
+    #[tokio::test]
+    async fn a_live_folder_retry_cannot_confirm_an_ending_row() {
+        let id = HeldId::from_bytes([67; 16]);
+        let rows = Arc::new(Rows::default());
+        let store = Arc::new(FlakyNewFolderRows {
+            inner: rows.clone(),
+            fail: std::sync::atomic::AtomicBool::new(false),
+        });
+        let mut row = ending_row(id, false);
+        row.folder = Some("/old".into());
+        row.folder_confirmed = true;
+        let shells = shells_with(store.clone(), &row);
+        store.fail.store(true, Ordering::SeqCst);
+        assert!(!shells.remember_folder(id, "/new".into()).await);
+        store.fail.store(false, Ordering::SeqCst);
+        assert!(shells.mark_ending(id, true).await);
+        // The close asks the host now, as its first step does.
+        shells.suspend_folder(id).await.unwrap();
+        assert!(shells.retry_discovered_folder(id, "/new".into()).await);
+        let saved = rows.load().unwrap()[0].clone();
+        assert!(saved.ending);
+        assert!(!saved.folder_confirmed);
+    }
+
     #[tokio::test]
     async fn a_learned_folder_replaces_the_socket_parent_at_every_lookup() {
         let id = HeldId::from_bytes([15; 16]);
@@ -3202,6 +3930,8 @@ mod tests {
         let mut row = ending_row(id, false);
         row.socket = Some("/old/x.sock".into());
         row.folder = Some("/new".into());
+        // The learned folder was saved successfully before this lookup.
+        row.folder_confirmed = true;
         let shells = shells_with(rows.clone(), &row);
         let holders = scripted(vec![("hold-list", whole(folder))]);
         let dial = shells.dial(&holders, id, row.socket.clone(), row.folder.clone());
@@ -3484,6 +4214,9 @@ mod tests {
             .await;
             let commands_left = host.replies.lock().unwrap().len();
             pending.push((saved_socket, outcome.is_err(), commands_left));
+            // The folder of its socket is written down with the row.
+            row.folder = Some("/saved".into());
+            row.folder_confirmed = true;
             assert_eq!(rows.load().unwrap(), vec![row.clone()]);
             drop(shells);
 
@@ -4392,11 +5125,11 @@ mod tests {
         let durable = store.rows();
         assert!(durable[0].ending);
         assert!(!durable[0].automatic);
-        assert!(!durable[0].folder_confirmed);
+        assert!(durable[0].folder_confirmed);
         let known = shells.known();
         assert!(known[0].ending, "the newer explicit ending stays in memory");
         assert!(!known[0].automatic);
-        assert!(!known[0].folder_confirmed);
+        assert!(known[0].folder_confirmed);
     }
 
     #[tokio::test(flavor = "current_thread")]
