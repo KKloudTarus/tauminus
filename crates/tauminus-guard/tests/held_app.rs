@@ -266,7 +266,10 @@ impl App {
     /// Gives the ids of those that still run.
     fn restore(&self) -> Vec<SessionId> {
         let (shells, launcher) = (self.shells.clone(), Arc::clone(&self.launcher));
-        self.blocking(move || shells.restore(&*launcher, None));
+        self.blocking(move || {
+            let kept: Arc<dyn KeptShells> = launcher;
+            shells.restore(&kept, None)
+        });
         let all = self.sessions.list().into_iter();
         all.filter(|one| one.end.is_none())
             .map(|one| one.id)
@@ -283,6 +286,9 @@ impl App {
         let attached = self
             .runtime
             .block_on(self.sessions.attach_view(id, view.clone()))
+            .unwrap();
+        self.runtime
+            .block_on(self.sessions.confirm_display(id, attached.view))
             .unwrap();
         (view, attached.view)
     }
@@ -636,7 +642,10 @@ fn an_agent_is_in_the_list_again_and_a_shell_is_not() {
     );
     let (shells, launcher) = (next.shells.clone(), Arc::clone(&next.launcher));
     let list = Arc::clone(&agents);
-    next.blocking(move || shells.restore(&*launcher, Some((&list, &screens))));
+    next.blocking(move || {
+        let kept: Arc<dyn KeptShells> = launcher;
+        shells.restore(&kept, Some((&list, &screens)))
+    });
     let rows = agents.rows();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].attached, Some(agent));
@@ -687,11 +696,32 @@ fn a_lost_holder_is_told_once() {
         states.iter().all(|(_, state)| *state == lost).then_some(())
     });
 
+    // An unread same-boot loss must survive the helper's ordinary 30-day
+    // retention limit, including when no program PID can be recovered.
+    let record_path = home.folder().join(format!("{}.json", unseen.hex()));
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    record["lost"] = serde_json::json!(1);
+    std::fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+    for _ in 0..2 {
+        let app = App::start(&home);
+        assert_eq!(app.restore(), []);
+        assert!(
+            app.sessions
+                .list()
+                .iter()
+                .any(|one| one.id == unseen && !one.seen && one.end.is_some_and(|end| end.lost))
+        );
+        assert!(app.kept().iter().any(|(id, _)| *id == unseen));
+    }
     let app = App::start(&home);
     assert_eq!(app.restore(), []);
     let view = app.show(unseen);
     view.wait("was lost");
     assert!(view.0.lock().unwrap().lost);
+    eventually("the shown loss to be forgotten", || {
+        app.kept().is_empty().then_some(())
+    });
     drop(app);
     let app = App::start(&home);
     app.restore();
@@ -1376,6 +1406,152 @@ fn a_program_that_outlives_its_holder_is_told_with_its_process() {
     nix::sys::signal::kill(program, nix::sys::signal::Signal::SIGKILL).unwrap();
 }
 
+struct SurvivingProgram(nix::unistd::Pid, Option<String>);
+fn program_birth(pid: nix::unistd::Pid) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()?
+        .rsplit_once(") ")?
+        .1
+        .split_whitespace()
+        .nth(19)
+        .map(str::to_owned)
+}
+impl Drop for SurvivingProgram {
+    fn drop(&mut self) {
+        if !cfg!(target_os = "linux") || self.1.is_some() && program_birth(self.0) == self.1 {
+            let _ = nix::sys::signal::kill(self.0, nix::sys::signal::Signal::SIGKILL);
+        }
+    }
+}
+
+fn restart_after_unread_close(
+    home: &Home,
+    app: App,
+    id: SessionId,
+    record: &Path,
+    pid: nix::unistd::Pid,
+) -> App {
+    let refused = app
+        .runtime
+        .block_on(app.sessions.close_and_wait(id))
+        .unwrap_err();
+    assert!(refused.to_string().contains("warning is kept"));
+    assert!(record.exists());
+    assert!(
+        nix::sys::signal::kill(pid, None).is_ok(),
+        "an unread close cannot stop the survivor"
+    );
+    assert!(app.sessions.list().iter().all(|one| one.id != id));
+    drop(app);
+    let restarted = App::start(home);
+    restarted.restore();
+    let summary = restarted
+        .sessions
+        .list()
+        .into_iter()
+        .find(|one| one.id == id)
+        .unwrap();
+    assert!(summary.end.unwrap().lost);
+    assert!(!summary.seen);
+    assert!(record.exists());
+    restarted
+}
+
+#[test]
+fn a_connected_holder_lost_behind_restore_keeps_the_exact_pid_across_unopened_restarts() {
+    use nix::sys::signal::{Signal::SIGKILL, kill};
+    use nix::unistd::Pid;
+
+    for close in [false, true] {
+        let home = Home::new();
+        let first = App::start(&home);
+        let (id, view) =
+            first.open("trap '' HUP; echo \"pid=$$.\"; while :; do sleep 0.1; done 2>/dev/null");
+        let pid = eventually("the surviving program PID", || {
+            let text = view.0.lock().unwrap().text.clone();
+            text.split_once("pid=")?
+                .1
+                .split_once('.')?
+                .0
+                .parse::<i32>()
+                .ok()
+        });
+        let pid = Pid::from_raw(pid);
+        let _survivor = SurvivingProgram(pid, program_birth(pid));
+        drop((first, view));
+
+        // Startup connects the saved session but its tab waits behind Restore.
+        let second = App::start(&home);
+        assert_eq!(second.restore(), [id]);
+        let (foreground, foreground_view) = second.open("echo foreground; read answer");
+        foreground_view.wait("foreground");
+        home.signal(id, SIGKILL);
+        eventually("the loss in the unopened session", || {
+            second
+                .sessions
+                .list()
+                .into_iter()
+                .find(|one| one.id == id)?
+                .end
+                .filter(|end| end.lost)
+        });
+        let record = home.folder().join(format!("{}.json", id.hex()));
+        assert!(
+            record.exists(),
+            "consuming the loss must not dismiss the warning"
+        );
+        assert!(kill(pid, None).is_ok(), "the exact program still runs");
+        second
+            .runtime
+            .block_on(second.sessions.close_and_wait(foreground))
+            .unwrap();
+        drop((second, foreground_view));
+
+        for _ in 0..2 {
+            let unopened = App::start(&home);
+            unopened.restore();
+            let summary = unopened
+                .sessions
+                .list()
+                .into_iter()
+                .find(|one| one.id == id)
+                .unwrap();
+            assert!(summary.end.unwrap().lost);
+            assert!(!summary.seen);
+            assert!(record.exists());
+            assert!(unopened.kept().contains(&(
+                id,
+                KeptState::Orphaned {
+                    pid: Some(pid.as_raw().cast_unsigned())
+                }
+            )));
+            assert!(kill(pid, None).is_ok());
+        }
+
+        let last = App::start(&home);
+        last.restore();
+        let last = if close {
+            restart_after_unread_close(&home, last, id, &record, pid)
+        } else {
+            last
+        };
+        let warning = last.show(id);
+        warning.wait(&format!("still runs (process {pid})"));
+        eventually("confirmed warning dismissal", || {
+            (!record.exists()).then_some(())
+        });
+        if close {
+            last.runtime
+                .block_on(last.sessions.close_and_wait(id))
+                .unwrap();
+        }
+        assert!(
+            kill(pid, None).is_ok(),
+            "dismissal does not stop the surviving program"
+        );
+    }
+}
+
 /// The holder dies in front of the user.
 #[test]
 fn a_program_that_goes_on_is_told_while_the_app_runs() {
@@ -2032,7 +2208,10 @@ fn a_kept_agents_status_comes_back_with_its_screen() {
         );
         let (shells, launcher) = (app.shells.clone(), Arc::clone(&app.launcher));
         let list = Arc::clone(&agents);
-        app.blocking(move || shells.restore(&*launcher, Some((&list, &screens))));
+        app.blocking(move || {
+            let kept: Arc<dyn KeptShells> = launcher;
+            shells.restore(&kept, Some((&list, &screens)))
+        });
         agents
     };
     let activity = |agents: &AgentSessions| {
@@ -2139,4 +2318,171 @@ fn a_reconnect_gives_no_status_twice_and_undoes_no_clear() {
     away(&clear);
     assert_eq!(changes(), [StatusState::Clear]);
     assert_eq!(effective(), None);
+}
+
+#[cfg(target_os = "linux")]
+fn gated_survivor_launcher(
+    home: &Home,
+    check: u32,
+    accepts_stop: bool,
+) -> (HeldPtyLauncher, PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let controls = home.0.join("lookup-control");
+    std::fs::create_dir(&controls).unwrap();
+    let wrapper = home.0.join("guard-wrapper");
+    // Paths are quoted as shell arguments, including possible apostrophes.
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let script = format!(
+        r#"#!/bin/sh
+    control={control}
+    guard={guard}
+    case "$1" in
+    hold-stop)
+        printf 'stop\n' >> "$control/effects"
+        {stop}
+        ;;
+    hold-forget) printf 'forget\n' >> "$control/effects" ;;
+    hold-list)
+        if [ -f "$control/armed" ]; then
+            n=1
+            while ! mkdir "$control/list-$n" 2>/dev/null; do n=$((n+1)); done
+            if [ "$n" = "{check}" ]; then
+                : > "$control/entered"
+                # Bounded failure escape, never a synchronization assumption.
+                tries=0
+                while [ ! -f "$control/release" ]; do
+                    tries=$((tries+1))
+                    [ "$tries" -lt 2000 ] || exit 91
+                    sleep .01
+                done
+            fi
+        fi
+        ;;
+    esac
+    exec "$guard" "$@"
+    "#,
+        control = quote(controls.to_str().unwrap()),
+        guard = quote(GUARD),
+        stop = if accepts_stop { "exit 0" } else { "exit 1" },
+    );
+    std::fs::write(&wrapper, script).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let helper = wrapper.clone();
+    let launcher = HeldPtyLauncher::new(
+        IntegratedPtyLauncher::new(ShellIntegration::new(home.0.join("integration"))),
+        &home.0,
+        Arc::new(move || Some(helper.clone())),
+        Arc::new(|| Ok(Secret::from_bytes(KEY))),
+        Arc::new(|_| Launch::HISTORY),
+    )
+    .unwrap();
+    (launcher, controls)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_explicit_join_of_a_real_survivor_lookup_does_not_dispatch_cleanup() {
+    use nix::sys::signal::{Signal::SIGKILL, kill};
+    use nix::unistd::Pid;
+
+    for check in [1, 2] {
+        for accepts_stop in [false, true] {
+            let home = Home::new();
+            let (launcher, controls) = gated_survivor_launcher(&home, check, accepts_stop);
+            let app = App::with(launcher);
+            let (id, view) =
+                app.open("trap '' HUP; echo \"pid=$$.\"; while :; do sleep .1; done 2>/dev/null");
+            let pid = eventually("survivor PID", || {
+                let text = view.0.lock().unwrap().text.clone();
+                text.split_once("pid=")?
+                    .1
+                    .split_once('.')?
+                    .0
+                    .parse::<i32>()
+                    .ok()
+            });
+            let pid = Pid::from_raw(pid);
+            let _program = SurvivingProgram(pid, program_birth(pid));
+            let record = home.folder().join(format!("{}.json", id.hex()));
+            std::fs::write(controls.join("armed"), b"").unwrap();
+            home.signal(id, SIGKILL);
+            eventually("gated survivor lookup", || {
+                controls.join("entered").exists().then_some(())
+            });
+
+            app.runtime.block_on(async {
+                let mut automatic = Box::pin(app.sessions.close_preserving_recovery(id));
+                let mut explicit = Box::pin(app.sessions.close_and_wait(id));
+                // Each future must execute its registration/takeover before release.
+                std::future::poll_fn(|cx| {
+                    assert!(Future::poll(automatic.as_mut(), cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                std::future::poll_fn(|cx| {
+                    assert!(Future::poll(explicit.as_mut(), cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                assert!(!controls.join("effects").exists());
+                std::fs::write(controls.join("release"), b"").unwrap();
+                let (automatic, explicit) = tokio::join!(automatic, explicit);
+                automatic.unwrap();
+                assert!(
+                    !controls.join("effects").exists(),
+                    "cleanup before acknowledgement: {}",
+                    std::fs::read_to_string(controls.join("effects")).unwrap_or_default()
+                );
+                assert!(matches!(
+                    explicit,
+                    Err(tauminus_app::SessionError::RecoveryKept)
+                ));
+            });
+            assert!(
+                !controls.join("effects").exists(),
+                "check {check}, accepts {accepts_stop}"
+            );
+            assert!(record.exists());
+            assert!(kill(pid, None).is_ok());
+            assert!(app.sessions.list().iter().all(|one| one.id != id));
+            drop((app, view));
+
+            // Restart uses the real helper, without gates or synthetic stop behavior.
+            let restarted = App::start(&home);
+            restarted.restore();
+            assert!(restarted.kept().contains(&(
+                id,
+                KeptState::Orphaned {
+                    pid: Some(pid.as_raw().cast_unsigned()),
+                }
+            )));
+            let summary = restarted
+                .sessions
+                .list()
+                .into_iter()
+                .find(|one| one.id == id)
+                .unwrap();
+            assert!(summary.end.unwrap().lost);
+            assert!(!summary.seen);
+            assert!(record.exists());
+            // show_numbered performs checked display confirmation, not merely told().
+            let shown = restarted.show(id);
+            shown.wait(&format!("still runs (process {})", pid.as_raw()));
+            restarted
+                .runtime
+                .block_on(restarted.sessions.close_and_wait(id))
+                .unwrap();
+            eventually("confirmed record removal", || {
+                (!record.exists()).then_some(())
+            });
+            assert!(
+                kill(pid, None).is_ok(),
+                "informed forget must not kill the survivor"
+            );
+            drop((shown, restarted));
+            let final_app = App::start(&home);
+            final_app.restore();
+            assert!(final_app.sessions.list().iter().all(|one| one.id != id));
+        }
+    }
 }

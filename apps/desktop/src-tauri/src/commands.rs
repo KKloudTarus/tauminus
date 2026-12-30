@@ -435,17 +435,16 @@ pub(crate) async fn session_take_control(
 /// session's first view is 1; `session_attach` numbers the later ones.
 #[tauri::command]
 #[specta::specta]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Tauri injects State by value into command handlers"
-)]
-pub(crate) fn session_acknowledge(
+pub(crate) async fn session_acknowledge(
     sessions: State<'_, Arc<SessionManager>>,
     id: SessionHandle,
     view: u32,
     bytes: u32,
 ) -> Result<(), CommandError> {
     let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+    if bytes == 0 {
+        return Ok(sessions.confirm_display(id.into(), view).await?);
+    }
     Ok(sessions.acknowledge(id.into(), view, bytes)?)
 }
 
@@ -455,10 +454,15 @@ pub(crate) async fn session_close(
     sessions: State<'_, Arc<SessionManager>>,
     clipboard_gate: State<'_, Arc<tauminus_app::clipboard::ClipboardGate>>,
     id: SessionHandle,
+    preserve_recovery: Option<bool>,
 ) -> Result<(), CommandError> {
     let session_id = id.into();
     clipboard_gate.forget_session(session_id);
-    Ok(sessions.close_and_wait(session_id).await?)
+    if preserve_recovery.unwrap_or(false) {
+        Ok(sessions.close_preserving_recovery(session_id).await?)
+    } else {
+        Ok(sessions.close_and_wait(session_id).await?)
+    }
 }
 
 /// The activity needed for polling and the optional badge for a known agent.

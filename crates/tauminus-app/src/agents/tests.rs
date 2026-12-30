@@ -2710,6 +2710,30 @@ mod streams {
         (key, session, sink)
     }
 
+    /// A view behind the stream's sink hears the recovery warning unchanged.
+    #[test]
+    fn a_wrapped_sink_forwards_the_recovery_warning() {
+        struct Watch(Arc<Mutex<Option<String>>>);
+        impl OutputSink for Watch {
+            fn send_output(&self, _: u64, _batch: Vec<u8>) -> Result<(), SinkClosed> {
+                Ok(())
+            }
+            fn send_exit(&self, _code: Option<u32>) {}
+            fn send_recovery_lost(&self, warning: &str) {
+                *self.0.lock().unwrap() = Some(warning.to_owned());
+            }
+        }
+        const WARNING: &str = "process 4711 may still run";
+        let direct = Watch(Arc::new(Mutex::new(None)));
+        direct.send_recovery_lost(WARNING);
+        assert_eq!(direct.0.lock().unwrap().as_deref(), Some(WARNING));
+        let world = world();
+        let seen = Arc::new(Mutex::new(None));
+        let (sink, _) = world.agents.sink(Watch(Arc::clone(&seen)));
+        sink.send_recovery_lost(WARNING);
+        assert_eq!(seen.lock().unwrap().as_deref(), Some(WARNING));
+    }
+
     /// The end of a stream no record shows changes nothing.
     #[tokio::test]
     async fn only_the_current_stream_s_end_changes_the_row() {

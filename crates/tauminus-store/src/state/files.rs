@@ -965,9 +965,11 @@ impl Record {
         if files.len() > MAX_RECORD_PATHS {
             files.truncate(MAX_RECORD_PATHS);
         }
+        // Another file at the path is not missing: its warning says that it
+        // could not be verified.
         let missing: Vec<String> = files
             .iter()
-            .filter(|name| unresolved.contains(*name))
+            .filter(|name| unresolved.contains(*name) && !lexists(&dir.join(name)))
             .cloned()
             .collect();
         let generation = notice_generation(generation, &files, &warnings);

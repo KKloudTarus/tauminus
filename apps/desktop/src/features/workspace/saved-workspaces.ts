@@ -470,7 +470,8 @@ export class SavedWorkspaces {
     let result: OpenedSaved;
     let closed: Promise<void> | undefined;
     try {
-      if (!front || held.launched !== front.tab) closed = this.#closeUnusedLaunchTab(held.launched);
+      if (!front || held.launched !== front.tab)
+        closed = this.#closeUnusedLaunchTab(held.launched, live);
       // Sessions no tab has were shown when this page came, or come below.
       result = this.#openSaved(loaded, undefined, live, false);
       void this.#app.terminalTools.resumeRecordings();
@@ -550,12 +551,25 @@ export class SavedWorkspaces {
    * pane that was used, stays open. Returns what settles once its session is
    * closed. O(P) for P panes of that tab.
    */
-  #closeUnusedLaunchTab(tabId: string | undefined): Promise<void> | undefined {
+  #closeUnusedLaunchTab(tabId: string | undefined, live: LiveSessions): Promise<void> | undefined {
     const tab = this.#app.workspace.getSnapshot().tabs.find((t) => t.id === tabId);
     if (!tab || tab.root.kind !== "pane") return undefined;
     const terminal = this.#app.workspace.terminal(tab.root.id);
     if (terminal?.used !== false || terminal.spec.kind !== "local") return undefined;
-    this.#app.workspace.closeTab(tab.id);
+    if (terminal.creating) {
+      return terminal
+        .waitForOpenOrPrompt()
+        .then(() => (terminal.creating ? undefined : this.#closeUnusedLaunchTab(tabId, live)));
+    }
+    // Automatic replacement of the launch tab is not a dismissal of a lost
+    // program's warning. Keep that pane accessible until display or explicit close.
+    if (
+      terminal.unreadRecovery ||
+      (terminal.status.kind === "exited" && terminal.status.lost) ||
+      live.hasUnreadLoss(terminal.keptSession)
+    )
+      return undefined;
+    this.#app.workspace.closeTab(tab.id, { preserveRecovery: true });
     return terminal.closed;
   }
 
@@ -869,23 +883,66 @@ export class SavedWorkspaces {
 
   /** The sessions that run without a pane of this page. */
   async #liveSessions(): Promise<LiveSessions> {
+    // A reply may have captured a session before its tab closed. Remember
+    // every pane that claimed an ID during this lookup, including panes
+    // opened manually or by Restore session while the reply was pending, and
+    // those that closed before it and whose sessions are still being ended.
+    const claimed = new Set<string>();
+    for (const id of this.#app.workspace.getClosingTerminals().values())
+      if (id !== undefined) claimed.add(id);
+    const watching = new Map<TerminalController, () => void>();
+    const watch = () => {
+      const terminals = [...this.#terminals(), ...this.#app.workspace.getClosingTerminals().keys()];
+      for (const terminal of terminals) {
+        if (watching.has(terminal)) continue;
+        const remember = () => {
+          for (const id of terminal.keptSessions) claimed.add(id);
+        };
+        remember();
+        watching.set(terminal, terminal.subscribe(remember));
+      }
+    };
+    watch();
+    const stopWatching = this.#app.workspace.subscribe(watch);
     let list: readonly LiveSessionView[] | undefined = [];
+    let complete = true;
     try {
-      if (this.#sessions.list) list = await this.#sessions.list();
+      if (this.#sessions.discovery) {
+        const discovered = await this.#sessions.discovery();
+        list = discovered.sessions;
+        complete = discovered.complete;
+      } else if (this.#sessions.list) list = await this.#sessions.list();
     } catch (error) {
       // The tabs still ask for their own sessions by id.
       console.warn("could not list the running sessions", error);
       list = undefined;
+    } finally {
+      stopWatching();
+      for (const [terminal, stop] of watching) {
+        for (const id of terminal.keptSessions) claimed.add(id);
+        stop();
+      }
     }
-    const live = new LiveSessions(list);
+    const present = new Set(this.#terminals());
+    // One that closed before it knew its session leaves an ID in this list
+    // that nobody can name. Look again once that session is closed as well.
+    const unnamed = [...watching.keys()].filter(
+      (terminal) => terminal.creating && !present.has(terminal),
+    );
+    if (unnamed.length > 0) {
+      await Promise.all(unnamed.map((terminal) => terminal.closed));
+      return this.#settledSessions();
+    }
+    const live = new LiveSessions(list, complete);
+    for (const id of claimed) live.forget(id);
     this.#forgetShown(live);
     return live;
   }
 
   /** Takes the sessions that panes of this page have out of `live`. */
   #forgetShown(live: LiveSessions): void {
-    for (const { keptSession } of this.#terminals())
-      if (keptSession !== undefined) live.forget(keptSession);
+    for (const { keptSessions } of this.#terminals())
+      for (const id of keptSessions) live.forget(id);
   }
 
   /** The terminals of this page, on a tab or kept from another workspace. */
@@ -903,6 +960,13 @@ export class SavedWorkspaces {
     const creating = this.#creating();
     if (creating.length > 0) {
       await Promise.all(creating.map((terminal) => terminal.waitForOpenOrPrompt()));
+      return this.#settledSessions();
+    }
+    const unnamed = [...this.#app.workspace.getClosingTerminals().keys()].filter(
+      (terminal) => terminal.creating,
+    );
+    if (unnamed.length > 0) {
+      await Promise.all(unnamed.map((terminal) => terminal.closed));
       return this.#settledSessions();
     }
     const live = await this.#liveSessions();
@@ -954,12 +1018,8 @@ export class SavedWorkspaces {
    * unseen: its tab was not saved before the page went, or was put aside for
    * another workspace. O(sessions).
    */
-  #openUnclaimed(live: LiveSessions): void {
+  #openUnclaimed(live: LiveSessions, watch = true): void {
     this.#unlisted = live.unknown;
-    if (live.unknown) {
-      this.#lookAgain();
-      return;
-    }
     for (const one of live.unclaimed()) {
       this.#app.workspace.openTemplate(
         { kind: "pane", spec: this.#unclaimedSpec(one), session: one.id },
@@ -973,6 +1033,7 @@ export class SavedWorkspaces {
       this.#sessions.end?.(id).catch((error: unknown) => {
         console.warn("could not close a session that ended", error);
       });
+    if (live.unknown && watch) this.#lookAgain();
   }
 
   /**
@@ -984,7 +1045,7 @@ export class SavedWorkspaces {
     const asking = new Map<TerminalController, () => void>();
     let shownAll = false;
     // The person had a tab for each of these. One they closed stays closed.
-    const named = this.#terminals().map((terminal) => terminal.keptSession);
+    const named = new Set(this.#terminals().flatMap((terminal) => terminal.keptSessions));
     const look = async (answered: TerminalController): Promise<void> => {
       // Each pane is a reason to look once.
       asking.get(answered)?.();
@@ -994,6 +1055,14 @@ export class SavedWorkspaces {
       await answered.closed;
       const live = await this.#settledSessions();
       if (shownAll) return;
+      for (const id of named) live.forget(id);
+      // Known rows can open even when another holder has not answered. Keep
+      // this watcher until discovery is complete rather than nesting watchers.
+      if (!this.#heldWorkspace) {
+        // A later response can still list a tab opened here and since closed.
+        for (const one of live.unclaimed()) named.add(one.id);
+        this.#openBehind(live, false);
+      }
       if (live.unknown) {
         if (asking.size === 0) this.#sayUnlisted();
         return;
@@ -1002,9 +1071,6 @@ export class SavedWorkspaces {
       for (const stop of asking.values()) stop();
       asking.clear();
       stopWatching();
-      for (const id of named) if (id !== undefined) live.forget(id);
-      // Restore session shows them otherwise: some may be of its panes.
-      if (!this.#heldWorkspace) this.#openBehind(live);
     };
     // A closed pane says nothing more. It leaves its tab before its terminal
     // is closed, so this looks once both are done.
@@ -1046,14 +1112,14 @@ export class SavedWorkspaces {
   }
 
   /** Opens tabs for sessions that have none, and leaves what is in front there. */
-  #openBehind(live: LiveSessions): void {
+  #openBehind(live: LiveSessions, watch = true): void {
     const front = this.#front();
     // A restore may have opened some since they were listed.
     this.#forgetShown(live);
     this.openingSaved = true;
     this.#keepStart = true;
     try {
-      this.#openUnclaimed(live);
+      this.#openUnclaimed(live, watch);
       front?.show();
     } finally {
       this.openingSaved = false;

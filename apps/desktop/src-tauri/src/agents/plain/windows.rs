@@ -997,6 +997,10 @@ impl StopFirst {
 }
 
 impl Terminator for StopFirst {
+    fn preserve_recovery(&self) {
+        self.inner.preserve_recovery();
+    }
+
     fn terminate(&self) {
         if !self.asked.swap(true, Ordering::SeqCst) && ask(&self.pipe) {
             return;
@@ -1037,6 +1041,10 @@ impl Holding {
 
 #[cfg(windows)]
 impl Terminator for Holding {
+    fn preserve_recovery(&self) {
+        self.inner.preserve_recovery();
+    }
+
     fn terminate(&self) {
         self.inner.terminate();
     }

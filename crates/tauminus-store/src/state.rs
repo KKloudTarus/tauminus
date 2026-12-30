@@ -677,17 +677,19 @@ fn prepare_completed_record(
 ) -> Result<Record, StateError> {
     if record.phase == Phase::Creating {
         check_creating_sidecars(dir)?;
-        if !reset
-            && files::main_path(dir).exists()
-            && let Err(
-                error @ (StateError::NewerVersion { .. }
-                | StateError::NewerVersionWithWarning { .. }
-                | StateError::TooLarge { .. }
-                | StateError::TooLargeWithWarning { .. }),
-            ) = files::diagnose(dir)
-        {
-            return Err(error);
-        }
+    }
+    // A refused workspace stays as it is, and so does its record.
+    if matches!(record.phase, Phase::Creating | Phase::NoticePending)
+        && !reset
+        && files::main_path(dir).exists()
+        && let Err(
+            error @ (StateError::NewerVersion { .. }
+            | StateError::NewerVersionWithWarning { .. }
+            | StateError::TooLarge { .. }
+            | StateError::TooLargeWithWarning { .. }),
+        ) = files::diagnose(dir)
+    {
+        return Err(error);
     }
     if record.phase == Phase::NoticePending
         || (record.phase == Phase::Creating && files::main_path(dir).exists())

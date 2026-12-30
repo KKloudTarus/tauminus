@@ -138,7 +138,10 @@ fn entry(files: &Files, id: HeldId, boot: &str, until: Instant) -> Option<Entry>
             now
         }
     };
-    if now.saturating_sub(known) > OLD {
+    // A same-boot lost program may still run. Only display confirmation or
+    // an explicit close may dismiss its unread warning, regardless of age.
+    let may_still_run = record.exit.is_none() && place::same_boot(&record.boot, boot);
+    if !may_still_run && now.saturating_sub(known) > OLD {
         let _ = forget(files);
         return None;
     }
@@ -327,6 +330,7 @@ fn forget(files: &Files) -> io::Result<()> {
     if files.listens() {
         return Err(busy());
     }
+    files.remove_record()?;
     files.remove(lock, false);
     Ok(())
 }
