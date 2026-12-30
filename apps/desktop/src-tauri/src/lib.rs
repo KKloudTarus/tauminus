@@ -86,7 +86,7 @@ macro_rules! registered_commands {
     ($registry:ident) => {
         $registry![
             commands::session_open::<tauri::Wry>,
-            commands::local_shells,
+            commands::local_shells::<tauri::Wry>,
             device_view::device_view_list,
             device_view::device_view_capture,
             preflight::preflight_run,
@@ -992,8 +992,9 @@ fn manage_agents<R: tauri::Runtime>(
     // and the producer then stays off rather than feed a hub nobody reads.
     // Both happen in setup, before any session attaches: also before those of
     // the last run are looked for, since a pane is observed from its attach on.
-    let hub = Arc::new(tauminus_app::observer::ObservationHub::new(
+    let hub = Arc::new(tauminus_app::observer::ObservationHub::with_clock(
         observed_agents::OBSERVER_MODE,
+        agents::now,
     ));
     if app.manage(observed_agents::ObservedAgents::new(hub.clone())) {
         let probe = tauminus_pty::local_probe();
@@ -1118,6 +1119,7 @@ pub(crate) fn install<R: tauri::Runtime>(app: &tauri::App<R>, paths: Paths) {
     app.manage(windows_shells::WindowsShells::new(Arc::new(
         NativeShellFinder,
     )));
+    app.manage(commands::WslShells(Arc::new(tauminus_pty::wsl::installed)));
     let (shells, kept) = held::local_shells(app, &local_data_dir, home.as_deref(), &sessions);
     app.manage(shells);
     app.manage(kept);

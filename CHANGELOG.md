@@ -10,6 +10,10 @@ and this project adheres to
 
 ### Added
 
+- Windows New tab offers installed user WSL distributions without starting
+  them during discovery. Explicit WSL shells keep report-only agent tracking
+  when reattached after an app restart.
+
 - A CLI typed into an SSH or WSL terminal, or a macOS one, shows in its row
   whether it works, waits for you or finished when it sends OSC 7501 status
   reports, as Claude Code, Codex and OpenCode do. The terminal answers the
@@ -110,6 +114,10 @@ and this project adheres to
 
 ### Fixed
 
+- Agent rows found in a terminal and sessions started from the app now share
+  one start order inside each group: unread results first, then the oldest
+  recorded start, with a stable tiebreak. Output and status updates leave the
+  order alone ([#1251](https://github.com/KKloudTarus/tauminus/issues/1251)).
 - You can cancel an agent just after answering its question, even while the
   terminal is still sending your answer
   ([#1181](https://github.com/KKloudTarus/tauminus/issues/1181)).

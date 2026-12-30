@@ -102,10 +102,11 @@ const MAX_BATCH: usize = STREAM_CAPACITY;
 
 /// Every key an [`ObservedAgentView`] serializes, and the only ones it may.
 #[cfg(test)]
-pub(crate) const OBSERVED_AGENT_FIELDS: [&str; 13] = [
+pub(crate) const OBSERVED_AGENT_FIELDS: [&str; 14] = [
     "observationId",
     "sessionId",
     "generation",
+    "startOrder",
     "cliId",
     "activity",
     "inputKind",
@@ -130,6 +131,9 @@ pub(crate) struct ObservedAgentView {
     /// The observer's epoch for the pane binding.
     #[specta(type = u32)]
     generation: u64,
+    /// Stable chronological sort key, compared lexically. The same format as
+    /// a managed session's `startOrder`.
+    start_order: String,
     /// The product catalog's id for the CLI.
     cli_id: String,
     activity: ActivityView,
@@ -269,6 +273,7 @@ impl TryFrom<&Observation> for ObservedAgentView {
             observation_id: observation_id(row.id),
             session_id: row.session.into(),
             generation: row.generation.get(),
+            start_order: row.start_order.clone(),
             cli_id: status.cli.as_str().to_owned(),
             activity: activity(status.activity),
             input_kind: status.input_kind.map(input_kind),

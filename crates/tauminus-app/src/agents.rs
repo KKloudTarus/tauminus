@@ -456,7 +456,8 @@ impl Record {
 }
 
 /// The start's time first, then its number among the starts of this run.
-fn order_of(at: HostTime, made: u64) -> String {
+/// Shared by managed records and observed runs, so both compare lexically.
+pub(crate) fn order_of(at: HostTime, made: u64) -> String {
     format!("{:016x}{:03x}l{made:016x}", at.0 / 1000, at.0 % 1000)
 }
 

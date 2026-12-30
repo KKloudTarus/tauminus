@@ -5764,6 +5764,7 @@ dependencies = [
  "tracing",
  "uds_windows",
  "windows-sys 0.101.0",
+ "winreg 0.10.1",
  "xattr",
  "zeroize",
 ]

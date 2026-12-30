@@ -18,7 +18,7 @@ import { EditorStore, type EditorFiles } from "@/features/editor/editor-store.ts
 import { FakeLifecycle } from "@/ipc/fake-lifecycle.ts";
 import { FakeObservedAgents } from "@/ipc/fake-observed-agents.ts";
 import { FakeProjectFilesClient } from "@/ipc/fake-project-files.ts";
-import { fakeAgents } from "@/ipc/fake-agents.ts";
+import { fakeAgents, fakeStartOrder } from "@/ipc/fake-agents.ts";
 import { agentKeyId, type AgentKeyView } from "@/ipc/agents.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
 import type { LiveSessionView } from "@/ipc/index.ts";
@@ -285,6 +285,7 @@ async function backgroundRun(kind: "managed" | "observed", strict = false) {
         rule: null,
         stale: false,
         revision: (observed.getRows()[0]?.revision ?? 0) + 1,
+        startOrder: fakeStartOrder(1, fakeAgents.now),
       });
   };
   report("working");
