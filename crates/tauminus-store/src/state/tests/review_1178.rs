@@ -909,6 +909,276 @@ fn salvaged_replacement_wal_warning_uses_origin_name_not_metadata_stamp() {
     drop(reopened.store);
 }
 
+#[test]
+fn n1_copied_wal_warning_names_the_actual_copy_not_its_origin() {
+    use super::recovery_matrix::informed_partial_choice::pending_without_original_wal;
+
+    let dir = pending_without_original_wal(Some(true));
+    let refusal = open_err(&dir);
+    let choice = SqliteStateStore::recovery_choice(&dir.0, &refusal)
+        .unwrap_or_else(|error| panic!("no choice after {refusal:?}: {error:?}"));
+    let opened = SqliteStateStore::start_empty_for_choice(&dir.0, NOW + 10, &choice)
+        .unwrap_or_else(|error| panic!("choice failed after {refusal:?}: {error:?}"));
+    let notice = opened.notice.clone().expect("undismissed notice");
+    save(&opened);
+    let kept_wals: Vec<&String> = notice
+        .files
+        .iter()
+        .filter(|name| name.ends_with("-wal"))
+        .collect();
+    assert!(!kept_wals.is_empty(), "{notice:?}");
+    let shown = notice.warnings.join(" ");
+    for wal in &kept_wals {
+        assert!(
+            shown.contains(wal.as_str()),
+            "kept WAL {wal} is not named in the warning: {notice:?}"
+        );
+    }
+    drop(opened.store);
+
+    let reopened = SqliteStateStore::open_at(&dir.0, NOW + 20)
+        .unwrap_or_else(|error| panic!("restart: {error:?}"));
+    let notice = reopened.notice.clone().expect("undismissed notice");
+    let shown = notice.warnings.join(" ");
+    for wal in notice.files.iter().filter(|name| name.ends_with("-wal")) {
+        assert!(
+            shown.contains(wal.as_str()),
+            "kept WAL {wal} is not named after restart: {notice:?}"
+        );
+    }
+    save(&reopened);
+    drop(reopened.store);
+}
+
+#[test]
+fn n1_copied_pair_warning_names_kept_copy_after_origin_removed_and_copy_rewritten() {
+    let dir = Dir::new("review-n1-copied-pair");
+    partial_archive_with_distinct_wals(&dir);
+    fs::remove_file(preserved(&dir, "-wal")).unwrap();
+    fs::rename(preserved(&dir, ""), dir.db()).unwrap();
+    fs::remove_file(dir.0.join("state.db-shm")).unwrap();
+    let record = files::begin(&dir.0, NOW, vec![]).unwrap();
+    files::finish_renames(&dir.0, record).unwrap();
+    drop(SqliteStateStore::open_at(&dir.0, NOW + 1).unwrap());
+    fs::write(preserved(&dir, "-shm"), b"unrelated shared memory").unwrap();
+    let copied = SqliteStateStore::open_at(&dir.0, NOW + 10).unwrap();
+    let names = copied.notice.clone().expect("undismissed notice").files;
+    drop(copied.store);
+    let copy = names
+        .iter()
+        .find(|name| {
+            name.starts_with("state.db.broken-")
+                && !name.ends_with("-wal")
+                && !name.ends_with("-shm")
+                && **name != format!("state.db.broken-{STAMP}")
+        })
+        .expect("rebuilt copy")
+        .clone();
+    let origin = format!("state.db.broken-{STAMP}");
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = fs::remove_file(dir.0.join(format!("{origin}{suffix}")));
+    }
+    fs::write(dir.0.join(&copy), garbage()).unwrap();
+    let shown_for = |tag: &str, notice: &tauminus_app::state::QuarantineNotice| {
+        let shown = notice.warnings.join(" ");
+        assert!(
+            shown.contains(&copy),
+            "{tag}: warning must name the rewritten copy {copy}: {notice:?}"
+        );
+        assert!(
+            !shown.contains(&origin),
+            "{tag}: warning names removed origin {origin}: {notice:?}"
+        );
+    };
+    let opened = SqliteStateStore::open_at(&dir.0, NOW + 20)
+        .unwrap_or_else(|error| panic!("open copied pair: {error:?}"));
+    let notice = opened.notice.clone().expect("undismissed notice");
+    save(&opened);
+    shown_for("first notice", &notice);
+    drop(opened.store);
+    let reopened = SqliteStateStore::open_at(&dir.0, NOW + 30)
+        .unwrap_or_else(|error| panic!("restart copied pair: {error:?}"));
+    let notice = reopened.notice.clone().expect("undismissed notice");
+    save(&reopened);
+    shown_for("restart", &notice);
+    drop(reopened.store);
+}
+
+fn interrupt_wal_move() {
+    files::MOVE_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|from, to| {
+            if from.file_name().unwrap() == "state.db-wal" {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            fs::rename(from, to)
+        }));
+    });
+}
+
+fn clear_move_hook() {
+    files::MOVE_HOOK.with(|hook| *hook.borrow_mut() = None);
+}
+
+#[test]
+fn n2_second_retarget_replaces_old_wal_name_in_warning_text() {
+    let dir = Dir::new("review-n2-second-retarget");
+    partial_archive_with_distinct_wals(&dir);
+    fs::remove_file(preserved(&dir, "-wal")).unwrap();
+    fs::rename(preserved(&dir, ""), dir.db()).unwrap();
+    let record = files::begin(&dir.0, NOW, vec![]).unwrap();
+    interrupt_wal_move();
+    let interrupted = files::finish_renames(&dir.0, record);
+    clear_move_hook();
+    assert!(matches!(interrupted, Err(StateError::Unavailable(_))));
+    let archived = PathBuf::from(preserved(&dir, ""));
+    fs::rename(&archived, dir.0.join("archived-database-moved-aside")).unwrap();
+
+    let refusal = open_err(&dir);
+    let choice = SqliteStateStore::recovery_choice(&dir.0, &refusal)
+        .unwrap_or_else(|error| panic!("no first choice: {error:?} after {refusal:?}"));
+    interrupt_wal_move();
+    let blocked = SqliteStateStore::start_empty_for_choice(&dir.0, NOW + 10, &choice);
+    clear_move_hook();
+    assert!(
+        blocked.is_err(),
+        "held WAL must stop the first choice from completing: {:?}",
+        blocked.as_ref().err()
+    );
+    let journal = files::read_record(&dir.0)
+        .unwrap()
+        .expect("phase one record");
+    let old_stamp = journal
+        .destinations
+        .get("-wal")
+        .expect("retargeted WAL path")
+        .clone();
+    let old_name = format!("state.db.broken-{old_stamp}-wal");
+    assert!(
+        !dir.0.join(&old_name).exists(),
+        "held WAL was moved to {old_name}"
+    );
+
+    fs::write(dir.db(), garbage()).unwrap();
+    let refusal = open_err_at(&dir, NOW + 15);
+    let choice = SqliteStateStore::recovery_choice(&dir.0, &refusal)
+        .unwrap_or_else(|error| panic!("no second choice: {error:?} after {refusal:?}"));
+    let opened = SqliteStateStore::start_empty_for_choice(&dir.0, NOW + 20, &choice)
+        .unwrap_or_else(|error| panic!("second choice failed: {error:?}"));
+    let notice = opened.notice.clone().expect("undismissed notice");
+    save(&opened);
+    let shown = notice.warnings.join(" ");
+    assert!(
+        !shown.contains(&old_name),
+        "old WAL name {old_name} remained in warning text: {notice:?}"
+    );
+    drop(opened.store);
+    let reopened = SqliteStateStore::open_at(&dir.0, NOW + 30)
+        .unwrap_or_else(|error| panic!("restart: {error:?}"));
+    let notice = reopened.notice.clone().expect("undismissed notice");
+    save(&reopened);
+    let shown = notice.warnings.join(" ");
+    assert!(
+        !shown.contains(&old_name),
+        "old WAL name {old_name} returned after restart: {notice:?}"
+    );
+    drop(reopened.store);
+}
+
+#[cfg(windows)]
+#[test]
+fn n2_second_retarget_with_held_wal_replaces_old_wal_name_windows() {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = Dir::new("review-n2-held-wal-windows");
+    partial_archive_with_distinct_wals(&dir);
+    fs::remove_file(preserved(&dir, "-wal")).unwrap();
+    fs::rename(preserved(&dir, ""), dir.db()).unwrap();
+    let record = files::begin(&dir.0, NOW, vec![]).unwrap();
+    let held = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(dir.0.join("state.db-wal"))
+        .unwrap();
+    let interrupted = files::finish_renames(&dir.0, record);
+    assert!(matches!(interrupted, Err(StateError::Unavailable(_))));
+    let archived = PathBuf::from(preserved(&dir, ""));
+    fs::rename(&archived, dir.0.join("archived-database-moved-aside")).unwrap();
+
+    let refusal = open_err(&dir);
+    let choice = SqliteStateStore::recovery_choice(&dir.0, &refusal)
+        .unwrap_or_else(|error| panic!("no first choice: {error:?} after {refusal:?}"));
+    let blocked = SqliteStateStore::start_empty_for_choice(&dir.0, NOW + 10, &choice);
+    assert!(
+        blocked.is_err(),
+        "held WAL must stop the first choice from completing: {:?}",
+        blocked.as_ref().err()
+    );
+    let journal = files::read_record(&dir.0)
+        .unwrap()
+        .expect("phase one record");
+    let old_stamp = journal
+        .destinations
+        .get("-wal")
+        .expect("retargeted WAL path")
+        .clone();
+    let old_name = format!("state.db.broken-{old_stamp}-wal");
+    assert!(!dir.0.join(&old_name).exists(), "held WAL was moved");
+
+    fs::write(dir.db(), garbage()).unwrap();
+    let refusal = open_err_at(&dir, NOW + 15);
+    let choice = SqliteStateStore::recovery_choice(&dir.0, &refusal)
+        .unwrap_or_else(|error| panic!("no second choice: {error:?} after {refusal:?}"));
+    let blocked = SqliteStateStore::start_empty_for_choice(&dir.0, NOW + 20, &choice);
+    assert!(
+        blocked.is_err(),
+        "held WAL must stop the second choice from completing: {:?}",
+        blocked.as_ref().err()
+    );
+    drop(held);
+
+    let opened = SqliteStateStore::open_at(&dir.0, NOW + 30)
+        .unwrap_or_else(|error| panic!("resume after release: {error:?}"));
+    let notice = opened.notice.clone().expect("undismissed notice");
+    save(&opened);
+    let shown = notice.warnings.join(" ");
+    assert!(
+        !shown.contains(&old_name),
+        "old WAL name {old_name} remained in warning text: {notice:?}"
+    );
+    drop(opened.store);
+    let reopened = SqliteStateStore::open_at(&dir.0, NOW + 40)
+        .unwrap_or_else(|error| panic!("restart: {error:?}"));
+    let notice = reopened.notice.clone().expect("undismissed notice");
+    save(&reopened);
+    let shown = notice.warnings.join(" ");
+    assert!(
+        !shown.contains(&old_name),
+        "old WAL name {old_name} returned after restart: {notice:?}"
+    );
+    drop(reopened.store);
+}
+
+#[test]
+fn n2_file_name_token_replacement_keeps_prefixes_and_unrelated_names() {
+    let db = "state.db.broken-20261201T000010Z";
+    let new_db = "state.db.broken-20261201T000020Z";
+    let wal = format!("{db}-wal");
+    let new_wal = format!("{new_db}-wal");
+    let text =
+        format!("{wal}. {wal}2 prefix-{wal} {wal}, unrelated state.db.broken-20261201T000030Z-wal");
+    assert_eq!(
+        files::replace_file_name_token(&text, &wal, &new_wal),
+        format!(
+            "{new_wal}. {wal}2 prefix-{wal} {new_wal}, unrelated state.db.broken-20261201T000030Z-wal"
+        )
+    );
+    assert_eq!(
+        files::replace_file_name_token(&format!("{db}-wal and {db}."), db, new_db),
+        format!("{db}-wal and {new_db}.")
+    );
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut text = String::new();

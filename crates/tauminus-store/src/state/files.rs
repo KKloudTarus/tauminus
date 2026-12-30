@@ -1588,15 +1588,23 @@ pub(super) fn retarget(
             .get(&wal_stamp)
             .and_then(|group| group[1].as_ref())
     {
-        for warning in warnings.values_mut() {
+        for (stamp, warning) in &mut warnings {
+            let mut renamed = None;
             for member in &mut warning.whole {
                 if member.index == 1
                     && !member.absent
                     && member.identity.as_deref() == Some(moved.identity.as_str())
                     && member.proof.as_deref() == Some(moved.proof.as_str())
                 {
+                    let old_stamp = member.path_stamp.as_deref().unwrap_or(stamp);
+                    let old_name = short_name(&target(dir, old_stamp, "-wal"));
+                    let new_name = short_name(&target(dir, &wal_stamp, "-wal"));
+                    renamed = Some((old_name, new_name));
                     member.path_stamp = Some(wal_stamp.clone());
                 }
+            }
+            if let Some((old_name, new_name)) = renamed {
+                warning.text = replace_file_name_token(&warning.text, &old_name, &new_name);
             }
         }
     }
@@ -1983,6 +1991,54 @@ pub(super) fn record_warnings(
 }
 
 const KEEP_TOGETHER: &str = "Keep the surviving files together for recovery.";
+
+fn is_file_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
+}
+
+fn continues_file_name(text: &str, index: usize) -> bool {
+    let Some(rest) = text.get(index..) else {
+        return false;
+    };
+    let mut chars = rest.chars();
+    let Some(c) = chars.next() else {
+        return false;
+    };
+    if c == '.' {
+        return chars.next().is_some_and(is_file_name_char);
+    }
+    is_file_name_char(c)
+}
+
+/// Replace only exact filename tokens, keeping punctuation and other names.
+pub(super) fn replace_file_name_token(text: &str, old: &str, new: &str) -> String {
+    if old.is_empty() || old == new {
+        return text.to_owned();
+    }
+    let mut result = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut search = 0;
+    while let Some(offset) = text[search..].find(old) {
+        let start = search + offset;
+        let end = start + old.len();
+        let before_ok = text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_file_name_char(c));
+        let after_ok = !continues_file_name(text, end);
+        if before_ok && after_ok {
+            result.push_str(&text[copied..start]);
+            result.push_str(new);
+            copied = end;
+        }
+        search = end;
+    }
+    if copied == 0 {
+        return text.to_owned();
+    }
+    result.push_str(&text[copied..]);
+    result
+}
 
 /// A name is called missing only while nothing is there. A file that came
 /// back without a matching proof is named as unverified instead.

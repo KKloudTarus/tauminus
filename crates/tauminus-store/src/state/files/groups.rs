@@ -1136,11 +1136,17 @@ pub(super) struct Carried {
 }
 
 fn member_display_name(dir: &Path, stamp: &str, member: &ArchiveMember, index: usize) -> String {
-    let stamp = member
-        .origin
-        .as_ref()
-        .map_or(stamp, |origin| origin.stamp.as_str());
-    short_name(&target(dir, stamp, SUFFIXES[index]))
+    let own = target(dir, stamp, SUFFIXES[index]);
+    let display = match &member.origin {
+        Some(origin) => match std::fs::symlink_metadata(&own) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                target(dir, &origin.stamp, SUFFIXES[index])
+            }
+            Ok(_) | Err(_) => own,
+        },
+        None => own,
+    };
+    short_name(&display)
 }
 
 pub(super) fn verification_warning(dir: &Path, stamp: &str, group: &ArchiveGroup) -> String {
