@@ -777,7 +777,7 @@ mod tests {
             .await
             .unwrap();
         app.sessions.close(id).unwrap();
-        assert!(record.list().unwrap().is_empty());
+        assert_eq!(record.list().unwrap(), []);
     }
 
     #[test]

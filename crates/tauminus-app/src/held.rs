@@ -2594,7 +2594,7 @@ pub(crate) mod testing {
             let shells =
                 crate::LocalShells::new(Arc::new(NoNewShell), Arc::clone(&after_dismissal));
             assert!(shells.restore(&kept, None));
-            assert!(after_dismissal.list().is_empty());
+            assert_eq!(after_dismissal.list(), []);
         }
     }
 
