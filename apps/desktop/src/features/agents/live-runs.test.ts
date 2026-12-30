@@ -33,6 +33,7 @@ function row(patch: Partial<ObservedAgentView> = {}): ObservedAgentView {
     rule: null,
     stale: false,
     revision: 1,
+    startOrder: fakeStartOrder(0),
     ...patch,
   };
 }

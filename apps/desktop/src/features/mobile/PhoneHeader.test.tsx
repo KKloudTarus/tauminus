@@ -56,6 +56,7 @@ const found = (activity: "needsInput" | "working") => ({
     rule: null,
     stale: false,
     revision: 1,
+    startOrder: fakeStartOrder(1),
   },
   tabId: "t1",
   pane: activity,

@@ -76,6 +76,10 @@ and this project adheres to
   ([#1181](https://github.com/KKloudTarus/tauminus/issues/1181)).
 - **New tab** hides missing agent CLIs. Choose **Agent CLI settings…** to see
   the full list or rescan the selected computer or host.
+- On Windows, the app process serves all kept terminal sessions from one shared
+  bridge thread instead of two per session, so keeping many sessions no longer
+  adds hundreds of bridge threads to the app
+  ([#1213](https://github.com/KKloudTarus/tauminus/issues/1213)).
 
 ### Security
 
@@ -111,6 +115,10 @@ and this project adheres to
 
 ### Fixed
 
+- Agent rows found in a terminal and sessions started from the app now share
+  one start order inside each group: unread results first, then the oldest
+  recorded start, with a stable tiebreak. Output and status updates leave the
+  order alone ([#1251](https://github.com/KKloudTarus/tauminus/issues/1251)).
 - You can cancel an agent just after answering its question, even while the
   terminal is still sending your answer
   ([#1181](https://github.com/KKloudTarus/tauminus/issues/1181)).

@@ -51,6 +51,7 @@ import {
   AGENT_GROUPS,
   attentionCountLabel,
   cliName,
+  compareRunOrder,
   displayStatus,
   groupByHost,
   inputKindText,
@@ -481,10 +482,10 @@ interface ListGroup {
 }
 
 /**
- * `groups` with each observed run added to the group `place` names, after
- * its managed rows. A group only observed runs fall in is added: in the
- * fixed order of {@link AGENT_GROUPS} by status, after the hosts by host.
- * O(g + r).
+ * `groups` with each observed run added to the group `place` names. A group
+ * only observed runs fall in is added: in the fixed order of
+ * {@link AGENT_GROUPS} by status, after the hosts by host. The caller sorts
+ * the members of each group together. O(g + r).
  */
 function withObserved(
   groups: readonly ListGroup[],
@@ -512,8 +513,18 @@ function withObserved(
   return merged;
 }
 
-function isUnseen(member: ListedAgent | ObservedRun): boolean {
-  return "pane" in member ? member.row.unseen : member.unseen;
+function memberOrder(member: ListedAgent | ObservedRun): {
+  readonly unseen: boolean;
+  readonly startOrder: string;
+  readonly key: string;
+} {
+  return "pane" in member
+    ? {
+        unseen: member.row.unseen,
+        startOrder: member.row.startOrder,
+        key: member.row.observationId,
+      }
+    : { unseen: member.unseen, startOrder: member.startOrder, key: agentKeyId(member.key) };
 }
 
 interface AgentsListProps {
@@ -633,9 +644,9 @@ export function AgentsList({
       </h3>
     );
     const ids: string[] = [];
-    // Unseen first across both sources (spec 9.2); the sort keeps each one's order.
-    const members = [...group.rows, ...group.observed].toSorted(
-      (a, b) => Number(isUnseen(b)) - Number(isUnseen(a)),
+    // Unseen first, then oldest start across both sources (spec 9.2).
+    const members = [...group.rows, ...group.observed].toSorted((a, b) =>
+      compareRunOrder(memberOrder(a), memberOrder(b), (row) => row.key),
     );
     const rows = members.map((member) => {
       if ("pane" in member) {
