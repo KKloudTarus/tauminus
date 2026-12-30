@@ -18,6 +18,242 @@ use super::files::{self, Cause};
 use super::schema;
 use super::{SqliteStateStore, StateOpened};
 
+mod finished_archive_notices;
+mod finished_archive_recovery;
+mod finished_archive_support;
+mod finished_archives;
+mod recovery_matrix;
+mod review_1178;
+
+#[test]
+fn stale_notice_generation_preserves_an_in_place_replacement_after_restart() {
+    let dir = Dir::new("notice-replaced-generation");
+    fs::create_dir_all(&dir.0).unwrap();
+    fs::write(dir.db(), garbage()).unwrap();
+    let first = SqliteStateStore::open_at(&dir.0, NOW).unwrap();
+    let journal = dir.0.join("state.db.quarantine");
+    let first_record = fs::read(&journal).unwrap();
+    drop(first);
+    fs::remove_file(&journal).unwrap();
+    fs::write(dir.db(), b"another damaged workspace").unwrap();
+    let second = SqliteStateStore::open_at(&dir.0, NOW + 100).unwrap();
+    let second_record = fs::read(&journal).unwrap();
+    drop(second);
+    fs::write(&journal, first_record).unwrap();
+    let opened = SqliteStateStore::open_at(&dir.0, NOW + 101).unwrap();
+    let shown = futures_block(opened.store.pending_notice())
+        .unwrap()
+        .unwrap();
+    fs::write(&journal, &second_record).unwrap();
+    assert!(futures_block(opened.store.dismiss_notice(shown.generation)).is_err());
+    assert_eq!(fs::read(&journal).unwrap(), second_record);
+    drop(opened);
+    let reopened = SqliteStateStore::open_at(&dir.0, NOW + 102).unwrap();
+    let unseen = futures_block(reopened.store.pending_notice())
+        .unwrap()
+        .unwrap();
+    assert_eq!(fs::read(&journal).unwrap(), second_record);
+    futures_block(reopened.store.dismiss_notice(unseen.generation)).unwrap();
+    assert!(!journal.exists());
+}
+
+#[test]
+fn a_dismissal_is_bound_to_record_identity_and_phase() {
+    for change_phase in [false, true] {
+        let dir = Dir::new("notice-identity-phase");
+        fs::create_dir_all(&dir.0).unwrap();
+        fs::write(dir.db(), garbage()).unwrap();
+        let opened = SqliteStateStore::open_at(&dir.0, NOW).unwrap();
+        let shown = futures_block(opened.store.pending_notice())
+            .unwrap()
+            .unwrap();
+        let journal = dir.0.join("state.db.quarantine");
+        let bytes = fs::read(&journal).unwrap();
+        let replacement = if change_phase {
+            let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            value["phase"] = serde_json::json!(2);
+            serde_json::to_vec(&value).unwrap()
+        } else {
+            fs::rename(&journal, dir.0.join("record-kept-for-identity")).unwrap();
+            bytes
+        };
+        fs::write(&journal, &replacement).unwrap();
+        assert!(futures_block(opened.store.dismiss_notice(shown.generation)).is_err());
+        assert_eq!(fs::read(journal).unwrap(), replacement);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unlink_failure_after_linking_retains_the_original_recovery_record() {
+    let dir = Dir::new("linked-unlink-failure");
+    fs::create_dir_all(&dir.0).unwrap();
+    fs::write(dir.db(), garbage()).unwrap();
+    let record = files::begin(&dir.0, NOW, vec![]).unwrap();
+    let original = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+    files::MOVE_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|from, to| {
+            fs::hard_link(from, to)?;
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        }));
+    });
+    let result = files::finish_renames(&dir.0, record);
+    files::MOVE_HOOK.with(|hook| *hook.borrow_mut() = None);
+    assert!(
+        matches!(result, Err(StateError::Unavailable(_))),
+        "{result:?}"
+    );
+    assert_eq!(
+        fs::read(dir.0.join("state.db.quarantine")).unwrap(),
+        original
+    );
+    let opened = SqliteStateStore::start_empty(&dir.0, NOW + 1).unwrap();
+    assert!(opened.notice.is_some());
+    assert_eq!(fs::read(preserved(&dir, "")).unwrap(), garbage());
+    assert_eq!(
+        opened.notice.unwrap().files,
+        [format!("state.db.broken-{STAMP}")]
+    );
+}
+
+#[test]
+fn an_older_foreign_schema_resumes_its_phase_one_quarantine() {
+    let dir = Dir::new("older-foreign-phase-one");
+    fs::create_dir_all(&dir.0).unwrap();
+    let mut conn = Connection::open(dir.db()).unwrap();
+    schema::migrate(&mut conn, &schema::MIGRATIONS[..1]).unwrap();
+    conn.execute_batch("CREATE TABLE unexpected (value TEXT)")
+        .unwrap();
+    drop(conn);
+    let original = fs::read(dir.db()).unwrap();
+    write_record(&dir, 1, &[]);
+    assert!(matches!(
+        files::diagnose(&dir.0),
+        Ok(files::Health::Corrupt(_))
+    ));
+    let opened = open(&dir);
+    assert!(opened.notice.is_some());
+    assert_eq!(fs::read(preserved(&dir, "")).unwrap(), original);
+}
+
+#[test]
+fn a_valid_older_schema_under_phase_one_is_left_for_a_normal_restart() {
+    let dir = Dir::new("older-valid-phase-one");
+    fs::create_dir_all(&dir.0).unwrap();
+    let mut conn = Connection::open(dir.db()).unwrap();
+    schema::migrate(&mut conn, &schema::MIGRATIONS[..1]).unwrap();
+    drop(conn);
+    let original = fs::read(dir.db()).unwrap();
+    write_record(&dir, 1, &[]);
+    let record = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+    assert!(matches!(open_err(&dir), StateError::Unavailable(_)));
+    assert!(matches!(
+        SqliteStateStore::start_empty(&dir.0, NOW),
+        Err(StateError::Unavailable(_))
+    ));
+    assert_eq!(fs::read(dir.db()).unwrap(), original);
+    assert_eq!(fs::read(dir.0.join("state.db.quarantine")).unwrap(), record);
+}
+
+#[test]
+fn a_phase_one_record_cannot_bypass_a_newer_workspace_refusal_on_ordinary_startup() {
+    let dir = Dir::new("phase-one-newer-refused");
+    seeded(&dir);
+    raw(&dir).pragma_update(None, "user_version", 999).unwrap();
+    write_record(&dir, 1, &[]);
+    let original = fs::read(dir.db()).unwrap();
+    let pending = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+    let names = dir.names();
+    let error = open_err(&dir);
+    assert!(
+        matches!(error, StateError::NewerVersion { found: 999, .. }),
+        "{error:?}"
+    );
+    assert_eq!(dir.names(), names);
+    assert_eq!(fs::read(dir.db()).unwrap(), original);
+    assert_eq!(
+        fs::read(dir.0.join("state.db.quarantine")).unwrap(),
+        pending
+    );
+    let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 1, &error).unwrap();
+    assert!(opened.notice.is_some());
+    assert_eq!(fs::read(preserved(&dir, "")).unwrap(), original);
+}
+
+#[test]
+fn an_old_quarantine_choice_cannot_reset_a_newer_phase_one_source() {
+    let dir = Dir::new("phase-one-changed-refusal");
+    seeded(&dir);
+    raw(&dir).pragma_update(None, "user_version", 999).unwrap();
+    write_record(&dir, 1, &[]);
+    let original = fs::read(dir.db()).unwrap();
+    let pending = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+    let names = dir.names();
+    let old = StateError::Quarantine("the earlier damaged file could not be moved".into());
+    let error = SqliteStateStore::start_empty_after(&dir.0, NOW, &old).unwrap_err();
+    assert!(
+        error.to_string().contains("recovery condition changed"),
+        "{error:?}"
+    );
+    assert_eq!(dir.names(), names);
+    assert_eq!(fs::read(dir.db()).unwrap(), original);
+    assert_eq!(
+        fs::read(dir.0.join("state.db.quarantine")).unwrap(),
+        pending
+    );
+}
+
+#[test]
+fn a_newer_version_choice_cannot_clear_a_new_malformed_record_over_a_restored_database() {
+    let dir = Dir::new("changed-reset-condition");
+    seeded(&dir);
+    let healthy = fs::read(dir.db()).unwrap();
+    raw(&dir).pragma_update(None, "user_version", 999).unwrap();
+    let expected = open_err(&dir);
+    assert!(matches!(expected, StateError::NewerVersion { .. }));
+    fs::write(dir.db(), &healthy).unwrap();
+    fs::write(dir.0.join("state.db.quarantine"), b"new malformed record").unwrap();
+    let names = dir.names();
+    for now in [NOW, NOW + 1] {
+        let error = SqliteStateStore::start_empty_after(&dir.0, now, &expected).unwrap_err();
+        assert!(matches!(error, StateError::Unavailable(_)), "{error:?}");
+        assert!(error.to_string().contains("restart Tauminus"));
+        assert_eq!(dir.names(), names);
+        assert_eq!(fs::read(dir.db()).unwrap(), healthy);
+        assert_eq!(
+            fs::read(dir.0.join("state.db.quarantine")).unwrap(),
+            b"new malformed record"
+        );
+    }
+    // A new launch presents the malformed-record refusal. A fresh choice
+    // for that condition remains valid, including its restored database.
+    let fresh = open_err(&dir);
+    let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 2, &fresh).unwrap();
+    assert!(opened.notice.is_some());
+}
+
+#[test]
+fn a_changed_version_requires_a_new_choice_but_the_same_version_can_start_empty() {
+    let dir = Dir::new("changed-version-choice");
+    seeded(&dir);
+    raw(&dir).pragma_update(None, "user_version", 999).unwrap();
+    let expected = open_err(&dir);
+    raw(&dir).pragma_update(None, "user_version", 1000).unwrap();
+    let before = fs::read(dir.db()).unwrap();
+    let names = dir.names();
+    let error = SqliteStateStore::start_empty_after(&dir.0, NOW, &expected).unwrap_err();
+    assert!(error.to_string().contains("recovery condition changed"));
+    assert_eq!(dir.names(), names);
+    assert_eq!(fs::read(dir.db()).unwrap(), before);
+    let fresh = open_err(&dir);
+    assert!(
+        SqliteStateStore::start_empty_after(&dir.0, NOW, &fresh)
+            .unwrap()
+            .notice
+            .is_some()
+    );
+}
+
 struct Dir(PathBuf);
 
 impl Dir {
@@ -223,6 +459,17 @@ fn garbage() -> Vec<u8> {
     vec![b'x'; 4096]
 }
 
+fn file_image(dir: &Dir) -> Vec<(String, Vec<u8>)> {
+    dir.names()
+        .into_iter()
+        .filter(|name| name != "state.db.lock")
+        .map(|name| {
+            let bytes = fs::read(dir.0.join(&name)).unwrap();
+            (name, bytes)
+        })
+        .collect()
+}
+
 #[test]
 fn data_survives_a_reopen() {
     let dir = Dir::new("reopen");
@@ -368,7 +615,15 @@ fn a_corrupt_file_is_renamed_with_its_sidecars_and_the_notice_is_reported_until_
         futures_block(again.store.pending_notice()).unwrap(),
         Some(notice)
     );
-    futures_block(again.store.dismiss_notice()).unwrap();
+    futures_block(
+        again.store.dismiss_notice(
+            futures_block(again.store.pending_notice())
+                .unwrap()
+                .unwrap()
+                .generation,
+        ),
+    )
+    .unwrap();
     assert!(!dir.0.join("state.db.quarantine").exists());
     drop(again);
     let last = open(&dir);
@@ -714,11 +969,11 @@ fn the_layout_class_check_rejects_an_unknown_class_in_the_file() {
 }
 
 #[test]
-fn a_restart_right_after_the_final_rename_creates_the_fresh_database() {
+fn a_restart_after_the_final_rename_keeps_recorded_sidecars() {
     let dir = Dir::new("after-rename");
     fs::create_dir_all(&dir.0).unwrap();
-    // Phase 1 record, every file already moved, no state.db yet.
-    write_record(&dir, 1, &[]);
+    // Phase 1 has durably recorded its moves, but not published phase 2.
+    write_record(&dir, 1, &[preserved(&dir, ""), preserved(&dir, "-wal")]);
     fs::write(dir.0.join(format!("state.db.broken-{STAMP}")), garbage()).unwrap();
     fs::write(dir.0.join(format!("state.db.broken-{STAMP}-wal")), b"wal").unwrap();
     assert!(!dir.db().exists());
@@ -820,7 +1075,15 @@ fn a_restart_before_the_notice_is_dismissed_returns_it_with_the_files_untouched(
         );
     }
     let opened = open(&dir);
-    futures_block(opened.store.dismiss_notice()).unwrap();
+    futures_block(
+        opened.store.dismiss_notice(
+            futures_block(opened.store.pending_notice())
+                .unwrap()
+                .unwrap()
+                .generation,
+        ),
+    )
+    .unwrap();
     drop(opened);
     assert!(open(&dir).notice.is_none());
     assert!(
@@ -993,6 +1256,18 @@ fn a_garbage_record_with_no_database_still_ends_in_a_notice() {
 }
 
 #[test]
+fn a_record_with_invalid_utf8_is_still_recoverable() {
+    let dir = Dir::new("bad-record-utf8");
+    seeded(&dir);
+    let bytes = [0xff, 0xfe, 0xfd];
+    fs::write(dir.0.join("state.db.quarantine"), bytes).unwrap();
+    assert!(matches!(open_err(&dir), StateError::Quarantine(_)));
+    let opened = SqliteStateStore::start_empty(&dir.0, NOW).unwrap();
+    assert!(opened.notice.is_some());
+    assert_eq!(fs::read(aside(&dir, STAMP)).unwrap(), bytes);
+}
+
+#[test]
 fn a_phase_one_conflict_names_both_files_and_start_empty_clears_it() {
     let dir = Dir::new("both-exist");
     fs::create_dir_all(&dir.0).unwrap();
@@ -1030,6 +1305,160 @@ fn a_phase_one_conflict_names_both_files_and_start_empty_clears_it() {
 }
 
 #[test]
+fn a_restored_workspace_stops_phase_one_before_any_more_moves() {
+    for reset in [false, true] {
+        let dir = Dir::new("restored-during-phase-one");
+        fs::create_dir_all(&dir.0).unwrap();
+        write_record(&dir, 1, &[]);
+        fs::write(dir.db(), garbage()).unwrap();
+        let target = dir.0.join(format!("state.db.broken-{STAMP}"));
+        fs::write(&target, b"conflicting older archive").unwrap();
+        assert!(matches!(open_err(&dir), StateError::Quarantine(_)));
+
+        let restored = Dir::new("restored-phase-one-source");
+        seeded(&restored);
+        let opened = open(&restored);
+        futures_block(opened.store.put_setting("theme".into(), "dark".into())).unwrap();
+        drop(opened);
+        fs::copy(restored.db(), dir.db()).unwrap();
+        fs::remove_file(&target).unwrap();
+        let names = dir.names();
+        let bytes = fs::read(dir.db()).unwrap();
+        let record = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+        let error = if reset {
+            SqliteStateStore::start_empty(&dir.0, NOW).unwrap_err()
+        } else {
+            open_err(&dir)
+        };
+        assert!(
+            matches!(error, StateError::Unavailable(_)),
+            "reset={reset}: {error:?}"
+        );
+        assert_eq!(dir.names(), names);
+        assert_eq!(fs::read(dir.db()).unwrap(), bytes);
+        assert_eq!(fs::read(dir.0.join("state.db.quarantine")).unwrap(), record);
+
+        // The person restoring the database can retire the stale recovery
+        // record without having to recover another newly archived copy.
+        fs::remove_file(dir.0.join("state.db.quarantine")).unwrap();
+        let reopened = open(&dir);
+        assert_eq!(
+            futures_block(reopened.store.workspaces()).unwrap(),
+            [workspace("w1")]
+        );
+        assert_eq!(
+            futures_block(reopened.store.setting("theme".into())).unwrap(),
+            Some("dark".into())
+        );
+    }
+}
+
+#[test]
+fn an_interrupted_explicit_reset_rechecks_a_healthy_phase_one_source() {
+    let dir = Dir::new("healthy-reset-marker-interrupted");
+    seeded(&dir);
+    fs::write(dir.0.join("state.db.quarantine"), b"malformed record").unwrap();
+    let bytes = fs::read(dir.db()).unwrap();
+    fail_flush_number(2); // after archiving the malformed record, before any database move
+    let failure = SqliteStateStore::start_empty(&dir.0, NOW).unwrap_err();
+    clear_flush_hook();
+    assert!(matches!(failure, StateError::Unavailable(_)));
+    let names = dir.names();
+    assert!(matches!(open_err(&dir), StateError::Unavailable(_)));
+    assert!(matches!(
+        SqliteStateStore::start_empty(&dir.0, NOW),
+        Err(StateError::Unavailable(_))
+    ));
+    assert_eq!(dir.names(), names);
+    assert_eq!(fs::read(dir.db()).unwrap(), bytes);
+    assert!(!dir.0.join(format!("state.db.broken-{STAMP}")).exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_locked_wal_keeps_one_phase_one_record_and_a_readable_archive_pair() {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = Dir::new("locked-wal-reset-retry");
+    seeded(&dir);
+    let connection = Connection::open(dir.db()).unwrap();
+    connection
+        .execute_batch(
+            "PRAGMA journal_mode=WAL;
+         PRAGMA wal_autocheckpoint=0;
+         CREATE TABLE quarantine_payload (value TEXT NOT NULL);
+         PRAGMA user_version=999;
+         PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO quarantine_payload VALUES ('committed in WAL')",
+            [],
+        )
+        .unwrap();
+    let snapshots: Vec<_> = ["", "-wal", "-shm"]
+        .into_iter()
+        .map(|suffix| {
+            (
+                suffix,
+                fs::read(dir.0.join(format!("state.db{suffix}"))).unwrap(),
+            )
+        })
+        .collect();
+    drop(connection);
+    // Restore the crash image: closing SQLite normally checkpoints its WAL.
+    for (suffix, bytes) in &snapshots {
+        fs::write(dir.0.join(format!("state.db{suffix}")), bytes).unwrap();
+    }
+    let rows = |path| {
+        Connection::open(path)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM quarantine_payload", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    let plain = Dir::new("locked-wal-main-only");
+    fs::create_dir_all(&plain.0).unwrap();
+    fs::write(plain.db(), &snapshots[0].1).unwrap();
+    assert_eq!(rows(plain.db()), 0, "the committed row is only in the WAL");
+
+    let held = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(dir.0.join("state.db-wal"))
+        .unwrap();
+    let first = SqliteStateStore::start_empty(&dir.0, NOW).unwrap_err();
+    let record = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+    let second = SqliteStateStore::start_empty(&dir.0, NOW + 1).unwrap_err();
+    let retried_record = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+    let record_archived = aside(&dir, STAMP).exists();
+    drop(held);
+
+    let reopened = SqliteStateStore::open_at(&dir.0, NOW + 2).unwrap();
+    let files = reopened.notice.unwrap().files;
+    assert_eq!(
+        rows(dir.0.join(format!("state.db.broken-{STAMP}"))),
+        1,
+        "the archive pair reads its committed row without manual repair"
+    );
+    assert!(matches!(first, StateError::Unavailable(_)), "{first:?}");
+    assert!(matches!(second, StateError::Unavailable(_)), "{second:?}");
+    assert_eq!(retried_record, record);
+    assert!(!record_archived, "the original record is not archived");
+    assert!(
+        files.contains(&format!("state.db.broken-{STAMP}")),
+        "{files:?}"
+    );
+    assert!(
+        files.contains(&format!("state.db.broken-{STAMP}-wal")),
+        "{files:?}"
+    );
+}
+
+#[test]
 fn a_phase_two_record_over_a_corrupt_database_names_it_and_start_empty_clears_it() {
     let dir = Dir::new("phase-two-corrupt");
     fs::create_dir_all(&dir.0).unwrap();
@@ -1049,8 +1478,1716 @@ fn a_phase_two_record_over_a_corrupt_database_names_it_and_start_empty_clears_it
 }
 
 #[test]
+fn a_changed_corrupt_source_under_an_unfinished_record_requires_a_fresh_choice() {
+    for phase in [1, 2] {
+        let dir = Dir::new("changed-corrupt-pending");
+        seeded(&dir);
+        raw(&dir).pragma_update(None, "user_version", 999).unwrap();
+        write_record(&dir, phase, &[]);
+        let expected = open_err(&dir);
+        assert!(matches!(expected, StateError::NewerVersion { .. }));
+        fs::write(dir.db(), garbage()).unwrap();
+        if phase == 1 {
+            fs::write(preserved(&dir, ""), b"unrelated archive").unwrap();
+        }
+        let current = open_err(&dir);
+        assert!(matches!(current, StateError::Quarantine(_)), "{current:?}");
+        let journal = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+        let names = dir.names();
+        for now in [NOW + 10, NOW + 11] {
+            let error = SqliteStateStore::start_empty_after(&dir.0, now, &expected).unwrap_err();
+            assert!(
+                error.to_string().contains("recovery condition changed"),
+                "{error:?}"
+            );
+            assert_eq!(dir.names(), names);
+            assert_eq!(fs::read(dir.db()).unwrap(), garbage());
+            assert_eq!(
+                fs::read(dir.0.join("state.db.quarantine")).unwrap(),
+                journal
+            );
+        }
+        let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 12, &current).unwrap();
+        assert!(opened.notice.is_some());
+    }
+}
+
+#[test]
+fn a_wal_destination_collision_preserves_one_readable_archive_set() {
+    for already_moved in [false, true] {
+        let dir = Dir::new("wal-destination-conflict");
+        seeded(&dir);
+        let conn = Connection::open(dir.db()).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE quarantine_payload (value TEXT);
+             PRAGMA user_version=999;
+             PRAGMA wal_checkpoint(TRUNCATE);
+             INSERT INTO quarantine_payload VALUES ('committed only in WAL');",
+        )
+        .unwrap();
+        let snapshots: Vec<_> = ["", "-wal", "-shm"]
+            .into_iter()
+            .map(|suffix| {
+                (
+                    suffix,
+                    fs::read(dir.0.join(format!("state.db{suffix}"))).unwrap(),
+                )
+            })
+            .collect();
+        drop(conn);
+        for (suffix, bytes) in &snapshots {
+            fs::write(dir.0.join(format!("state.db{suffix}")), bytes).unwrap();
+        }
+        write_record(&dir, 1, &[]);
+        if already_moved {
+            fs::rename(dir.db(), preserved(&dir, "")).unwrap();
+        }
+        let foreign = preserved(&dir, "-wal");
+        fs::write(&foreign, b"unrelated WAL archive").unwrap();
+        let expected = open_err(&dir);
+        if !already_moved {
+            assert!(dir.db().exists(), "preflight must leave the DB in place");
+        }
+        let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &expected).unwrap();
+        assert!(opened.notice.is_some());
+        let archived = dir.0.join("state.db.broken-20261201T000010Z");
+        let count: i64 = Connection::open(archived)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM quarantine_payload", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 1, "the matching archive names recover the WAL row");
+        assert_eq!(fs::read(foreign).unwrap(), b"unrelated WAL archive");
+    }
+}
+
+#[test]
+fn an_unrelated_wal_without_an_active_source_is_never_paired_with_the_archive() {
+    let dir = Dir::new("standalone-db-foreign-wal");
+    fs::create_dir_all(&dir.0).unwrap();
+    let conn = Connection::open(dir.db()).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE quarantine_theme (theme TEXT);
+         INSERT INTO quarantine_theme VALUES ('dark');
+         PRAGMA user_version=999;",
+    )
+    .unwrap();
+    drop(conn);
+    let foreign = Dir::new("foreign-wal-source");
+    fs::create_dir_all(&foreign.0).unwrap();
+    fs::copy(dir.db(), foreign.db()).unwrap();
+    let conn = Connection::open(foreign.db()).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA wal_autocheckpoint=0;
+         UPDATE quarantine_theme SET theme='foreign';",
+    )
+    .unwrap();
+    let wal = fs::read(foreign.0.join("state.db-wal")).unwrap();
+    drop(conn);
+    write_record(&dir, 1, &[]);
+    let unrelated = preserved(&dir, "-wal");
+    fs::write(&unrelated, &wal).unwrap();
+    assert!(!dir.0.join("state.db-wal").exists());
+    let expected = open_err(&dir);
+    let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &expected).unwrap();
+    let names = opened.notice.unwrap().files;
+    let archived = names
+        .iter()
+        .find(|name| {
+            name.starts_with("state.db.broken-")
+                && !name.ends_with("-wal")
+                && !name.ends_with("-shm")
+        })
+        .unwrap();
+    let theme: String = Connection::open(dir.0.join(archived))
+        .unwrap()
+        .query_row("SELECT theme FROM quarantine_theme", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        theme, "dark",
+        "an unrelated WAL must never supply archived data"
+    );
+    assert_eq!(archived, "state.db.broken-20261201T000010Z");
+    assert!(!names.contains(&format!("state.db.broken-{STAMP}-wal")));
+    assert_eq!(
+        fs::read(unrelated).unwrap(),
+        wal,
+        "opening the archive leaves the foreign WAL intact"
+    );
+}
+
+fn partial_archive_with_distinct_wals(dir: &Dir) -> (Vec<u8>, Vec<u8>) {
+    fs::create_dir_all(&dir.0).unwrap();
+    let source = Connection::open(dir.db()).unwrap();
+    source
+        .execute_batch(
+            "PRAGMA journal_mode=WAL;
+         PRAGMA wal_autocheckpoint=0;
+         CREATE TABLE quarantine_number (value INTEGER);
+         CREATE TABLE quarantine_theme (value TEXT);
+         INSERT INTO quarantine_number VALUES (1);
+         INSERT INTO quarantine_theme VALUES ('dark');
+         PRAGMA user_version=999;
+         PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+    let original = fs::read(dir.db()).unwrap();
+    source
+        .execute("UPDATE quarantine_number SET value=2", [])
+        .unwrap();
+    let active_wal = fs::read(dir.0.join("state.db-wal")).unwrap();
+    let active_shm = fs::read(dir.0.join("state.db-shm")).unwrap();
+    let foreign_dir = Dir::new("two-table-foreign-wal");
+    fs::create_dir_all(&foreign_dir.0).unwrap();
+    fs::write(foreign_dir.db(), &original).unwrap();
+    let foreign = Connection::open(foreign_dir.db()).unwrap();
+    foreign
+        .execute_batch(
+            "PRAGMA wal_autocheckpoint=0;
+         UPDATE quarantine_theme SET value='foreign';",
+        )
+        .unwrap();
+    let foreign_wal = fs::read(foreign_dir.0.join("state.db-wal")).unwrap();
+    drop(foreign);
+    drop(source);
+    fs::write(dir.db(), &original).unwrap();
+    fs::write(dir.0.join("state.db-wal"), active_wal).unwrap();
+    fs::write(dir.0.join("state.db-shm"), active_shm).unwrap();
+    fs::rename(dir.db(), preserved(dir, "")).unwrap();
+    fs::write(preserved(dir, "-wal"), &foreign_wal).unwrap();
+    (original, foreign_wal)
+}
+
+#[test]
+fn a_legacy_interrupted_pair_is_never_presented_without_its_committed_wal() {
+    let dir = Dir::new("legacy-pair-unlisted-wal");
+    partial_archive_with_distinct_wals(&dir);
+    fs::remove_file(preserved(&dir, "-wal")).unwrap();
+    fs::rename(dir.0.join("state.db-wal"), preserved(&dir, "-wal")).unwrap();
+    write_record(&dir, 1, &[]);
+    let original_db = fs::read(preserved(&dir, "")).unwrap();
+    let original_wal = fs::read(preserved(&dir, "-wal")).unwrap();
+    let journal = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+    let refusal = open_err(&dir);
+    match SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &refusal) {
+        Ok(opened) => {
+            let names = opened.notice.unwrap().files;
+            let database = names
+                .iter()
+                .find(|name| {
+                    name.starts_with("state.db.broken-")
+                        && !name.ends_with("-wal")
+                        && !name.ends_with("-shm")
+                })
+                .unwrap();
+            let check = Dir::new("legacy-pair-independent-check");
+            fs::create_dir_all(&check.0).unwrap();
+            fs::copy(dir.0.join(database), check.db()).unwrap();
+            let wal = format!("{database}-wal");
+            if names.contains(&wal) {
+                fs::copy(dir.0.join(wal), check.0.join("state.db-wal")).unwrap();
+            }
+            let conn = Connection::open(check.db()).unwrap();
+            let value: i64 = conn
+                .query_row("SELECT value FROM quarantine_number", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(value, 2, "a listed database must include its committed WAL");
+        }
+        Err(error) => {
+            let reason = error.to_string();
+            assert!(
+                reason.contains(&format!("state.db.broken-{STAMP}")),
+                "{reason}"
+            );
+            assert!(
+                reason.contains(&format!("state.db.broken-{STAMP}-wal")),
+                "{reason}"
+            );
+            assert_eq!(
+                fs::read(dir.0.join("state.db.quarantine")).unwrap(),
+                journal
+            );
+        }
+    }
+    assert_eq!(fs::read(preserved(&dir, "")).unwrap(), original_db);
+    assert_eq!(fs::read(preserved(&dir, "-wal")).unwrap(), original_wal);
+}
+
+#[test]
+fn a_legacy_pair_is_named_when_a_damaged_database_has_returned() {
+    let dir = Dir::new("legacy-pair-returned-database");
+    partial_archive_with_distinct_wals(&dir);
+    fs::remove_file(preserved(&dir, "-wal")).unwrap();
+    fs::rename(dir.0.join("state.db-wal"), preserved(&dir, "-wal")).unwrap();
+    fs::write(dir.db(), garbage()).unwrap();
+    write_record(&dir, 1, &[]);
+    let refusal = open_err(&dir);
+    let names = dir.names();
+    let before: Vec<_> = names
+        .iter()
+        .map(|name| fs::read(dir.0.join(name)).unwrap())
+        .collect();
+    let reason = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &refusal)
+        .unwrap_err()
+        .to_string();
+    for suffix in ["", "-wal"] {
+        assert!(
+            reason.contains(&format!("state.db.broken-{STAMP}{suffix} ")),
+            "{reason}"
+        );
+    }
+    assert_eq!(dir.names(), names);
+    for (name, bytes) in names.iter().zip(before) {
+        assert_eq!(fs::read(dir.0.join(name)).unwrap(), bytes);
+    }
+    // The way out the message gives: keep the pair together elsewhere.
+    let kept = Dir::new("legacy-pair-kept");
+    fs::create_dir_all(&kept.0).unwrap();
+    fs::rename(preserved(&dir, ""), kept.db()).unwrap();
+    fs::rename(preserved(&dir, "-wal"), kept.0.join("state.db-wal")).unwrap();
+    assert!(
+        SqliteStateStore::open_at(&dir.0, NOW + 20)
+            .unwrap()
+            .notice
+            .is_some()
+    );
+    assert_eq!(number_and_theme(kept.db()), (2, "dark".to_owned()));
+}
+
+#[test]
+fn interrupted_quarantine_moves_keep_the_matching_wal_at_the_original_stamp() {
+    for after_last_rename in [false, true] {
+        let dir = Dir::new("interrupted-move-wal-proof");
+        partial_archive_with_distinct_wals(&dir);
+        fs::remove_file(preserved(&dir, "-wal")).unwrap();
+        fs::rename(preserved(&dir, ""), dir.db()).unwrap();
+        let record = files::begin(&dir.0, NOW, vec![]).unwrap();
+        files::MOVE_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |from, to| {
+                if from.file_name().unwrap() == "state.db-shm" && !after_last_rename {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+                fs::rename(from, to)?;
+                assert!(
+                    from.file_name().unwrap() != "state.db-shm",
+                    "simulated crash after the last rename, before journal update"
+                );
+                Ok(())
+            }));
+        });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            files::finish_renames(&dir.0, record)
+        }));
+        files::MOVE_HOOK.with(|hook| *hook.borrow_mut() = None);
+        if after_last_rename {
+            assert!(
+                result.is_err(),
+                "the simulated process ended before updating its journal"
+            );
+        } else {
+            assert!(matches!(result.unwrap(), Err(StateError::Unavailable(_))));
+        }
+        let record = files::read_record(&dir.0).unwrap().unwrap();
+        let resumed = files::finish_renames(&dir.0, record).unwrap();
+        assert_eq!(resumed.stamp, STAMP);
+        let db = Connection::open(preserved(&dir, "")).unwrap();
+        let value: i64 = db
+            .query_row("SELECT value FROM quarantine_number", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(value, 2);
+    }
+}
+
+#[test]
+fn a_fresh_choice_recovers_a_replaced_phase_one_source() {
+    let dir = Dir::new("fresh-choice-replaced-source");
+    fs::create_dir_all(&dir.0).unwrap();
+    fs::write(dir.db(), garbage()).unwrap();
+    files::begin(&dir.0, NOW, vec![]).unwrap();
+    fs::rename(dir.db(), dir.0.join("original-outside-recovery")).unwrap();
+    let replacement = b"a different damaged workspace";
+    fs::write(dir.db(), replacement).unwrap();
+    let current = open_err(&dir);
+    assert!(
+        current.to_string().contains("changed before"),
+        "{current:?}"
+    );
+    let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &current).unwrap();
+    let notice = opened.notice.unwrap();
+    assert!(
+        notice
+            .files
+            .iter()
+            .any(|name| fs::read(dir.0.join(name)).unwrap() == replacement)
+    );
+    drop(opened.store);
+    assert!(SqliteStateStore::open_at(&dir.0, NOW + 11).is_ok());
+    assert_eq!(
+        fs::read(dir.0.join("original-outside-recovery")).unwrap(),
+        garbage()
+    );
+}
+
+#[test]
+fn a_stale_version_choice_cannot_change_a_missing_database_conflict() {
+    let dir = Dir::new("missing-db-stale-version-choice");
+    seeded(&dir);
+    raw(&dir).pragma_update(None, "user_version", 999).unwrap();
+    let stale = open_err(&dir);
+    fs::rename(dir.db(), dir.0.join("newer-workspace-outside-recovery")).unwrap();
+    fs::write(preserved(&dir, ""), garbage()).unwrap();
+    fs::write(preserved(&dir, "-wal"), b"unrelated archived WAL").unwrap();
+    write_record(&dir, 1, &[preserved(&dir, "")]);
+    let current = open_err(&dir);
+    assert!(matches!(current, StateError::Quarantine(_)), "{current:?}");
+    let before: Vec<_> = dir
+        .names()
+        .into_iter()
+        .map(|name| {
+            let bytes = fs::read(dir.0.join(&name)).unwrap();
+            (name, bytes)
+        })
+        .collect();
+    let refused = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &stale).unwrap_err();
+    assert!(
+        refused.to_string().contains("recovery condition changed"),
+        "{refused:?}"
+    );
+    assert!(!dir.db().exists());
+    for (name, bytes) in &before {
+        assert_eq!(&fs::read(dir.0.join(name)).unwrap(), bytes);
+    }
+    let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 11, &current).unwrap();
+    assert!(opened.notice.is_some());
+    assert_eq!(
+        fs::read(preserved(&dir, "-wal")).unwrap(),
+        b"unrelated archived WAL"
+    );
+}
+
+#[test]
+fn retargeting_matches_the_recorded_pair_across_both_locations() {
+    for blocked in ["state.db-shm", "state.db-wal"] {
+        let dir = Dir::new("retarget-pair-across-locations");
+        let (_, foreign_wal) = partial_archive_with_distinct_wals(&dir);
+        fs::remove_file(preserved(&dir, "-wal")).unwrap();
+        fs::rename(preserved(&dir, ""), dir.db()).unwrap();
+        let record = files::begin(&dir.0, NOW, vec![]).unwrap();
+        files::MOVE_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |from, to| {
+                if from.file_name().unwrap() == blocked {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+                fs::rename(from, to)
+            }));
+        });
+        let interrupted = files::finish_renames(&dir.0, record);
+        files::MOVE_HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert!(matches!(interrupted, Err(StateError::Unavailable(_))));
+        if blocked == "state.db-shm" {
+            fs::write(dir.0.join("state.db-wal"), &foreign_wal).unwrap();
+        } else {
+            fs::write(dir.db(), garbage()).unwrap();
+        }
+        let expected = open_err(&dir);
+        let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &expected).unwrap();
+        let names = opened.notice.unwrap().files;
+        let archived = names
+            .iter()
+            .find(|name| {
+                name.starts_with("state.db.broken-")
+                    && !name.ends_with("-wal")
+                    && !name.ends_with("-shm")
+            })
+            .unwrap();
+        let db = Connection::open(dir.0.join(archived)).unwrap();
+        let pair: (i64, String) = db
+            .query_row(
+                "SELECT quarantine_number.value, quarantine_theme.value
+                 FROM quarantine_number, quarantine_theme",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(pair, (2, "dark".into()), "blocked {blocked}: {names:?}");
+    }
+}
+
+#[test]
+fn a_replaced_pending_wal_is_kept_separate_from_the_original_database() {
+    let dir = Dir::new("replaced-pending-wal");
+    let (original, foreign_wal) = partial_archive_with_distinct_wals(&dir);
+    fs::remove_file(preserved(&dir, "-wal")).unwrap();
+    fs::rename(preserved(&dir, ""), dir.db()).unwrap();
+    let record = files::begin(&dir.0, NOW, vec![]).unwrap();
+    files::MOVE_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|from, to| {
+            if from.file_name().unwrap() == "state.db-wal" {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            fs::rename(from, to)
+        }));
+    });
+    let result = files::finish_renames(&dir.0, record);
+    files::MOVE_HOOK.with(|hook| *hook.borrow_mut() = None);
+    assert!(matches!(result, Err(StateError::Unavailable(_))));
+    fs::rename(
+        dir.0.join("state.db-wal"),
+        dir.0.join("original-wal-outside-recovery"),
+    )
+    .unwrap();
+    fs::write(dir.0.join("state.db-wal"), &foreign_wal).unwrap();
+    let expected = open_err(&dir);
+    let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &expected).unwrap();
+    let names = opened.notice.unwrap().files;
+    let database = names
+        .iter()
+        .find(|name| {
+            name.starts_with("state.db.broken-")
+                && !name.ends_with("-wal")
+                && !name.ends_with("-shm")
+        })
+        .unwrap();
+    let conn = Connection::open(dir.0.join(database)).unwrap();
+    let pair: (i64, String) = conn.query_row(
+        "SELECT quarantine_number.value, quarantine_theme.value FROM quarantine_number, quarantine_theme",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    drop(conn);
+    assert_eq!(
+        pair,
+        (1, "dark".into()),
+        "the missing original WAL cannot authorize a replacement WAL"
+    );
+    assert_eq!(fs::read(preserved(&dir, "")).unwrap(), original);
+    assert!(
+        names
+            .iter()
+            .filter(|name| name.ends_with("-wal"))
+            .any(|name| fs::read(dir.0.join(name)).unwrap() == foreign_wal)
+    );
+}
+
+#[test]
+fn an_in_place_replaced_pending_wal_is_kept_separate_from_the_original_database() {
+    let dir = Dir::new("inplace-replaced-pending-wal");
+    let (original, foreign_wal) = partial_archive_with_distinct_wals(&dir);
+    fs::remove_file(preserved(&dir, "-wal")).unwrap();
+    fs::rename(preserved(&dir, ""), dir.db()).unwrap();
+    let record = files::begin(&dir.0, NOW, vec![]).unwrap();
+    files::MOVE_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|from, to| {
+            if from.file_name().unwrap() == "state.db-wal" {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            fs::rename(from, to)
+        }));
+    });
+    let result = files::finish_renames(&dir.0, record);
+    files::MOVE_HOOK.with(|hook| *hook.borrow_mut() = None);
+    assert!(matches!(result, Err(StateError::Unavailable(_))));
+    assert_eq!(
+        fs::metadata(dir.0.join("state.db-wal")).unwrap().len(),
+        foreign_wal.len() as u64
+    );
+    fs::write(dir.0.join("state.db-wal"), &foreign_wal).unwrap();
+    let expected = open_err(&dir);
+    let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &expected).unwrap();
+    let names = opened.notice.unwrap().files;
+    let database = names
+        .iter()
+        .find(|name| {
+            name.starts_with("state.db.broken-")
+                && !name.ends_with("-wal")
+                && !name.ends_with("-shm")
+        })
+        .unwrap();
+    let conn = Connection::open(dir.0.join(database)).unwrap();
+    let pair: (i64, String) = conn.query_row(
+        "SELECT quarantine_number.value, quarantine_theme.value FROM quarantine_number, quarantine_theme",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    drop(conn);
+    assert_eq!(
+        pair,
+        (1, "dark".into()),
+        "the missing original WAL cannot authorize a replacement WAL"
+    );
+    assert_eq!(fs::read(preserved(&dir, "")).unwrap(), original);
+    assert!(
+        names
+            .iter()
+            .filter(|name| name.ends_with("-wal"))
+            .any(|name| fs::read(dir.0.join(name)).unwrap() == foreign_wal)
+    );
+}
+
+#[test]
+fn one_fresh_choice_keeps_a_copied_wal_separate_from_a_restored_damaged_database() {
+    let dir = Dir::new("copied-wal-with-restored-damaged-db");
+    partial_archive_with_distinct_wals(&dir);
+    fs::remove_file(preserved(&dir, "-wal")).unwrap();
+    fs::rename(preserved(&dir, ""), dir.db()).unwrap();
+    let record = files::begin(&dir.0, NOW, vec![]).unwrap();
+    interrupt_archive(&dir, record, "state.db-shm");
+    let replacement = b"a restored damaged workspace";
+    fs::write(dir.db(), replacement).unwrap();
+    let refusal = open_err(&dir);
+    let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &refusal).unwrap();
+    let names = opened.notice.unwrap().files;
+    assert!(
+        names
+            .iter()
+            .any(|name| fs::read(dir.0.join(name)).unwrap() == replacement)
+    );
+    let archived = names
+        .iter()
+        .find(|name| {
+            !name.ends_with("-wal")
+                && !name.ends_with("-shm")
+                && dir.0.join(format!("{name}-wal")).exists()
+        })
+        .expect("the original database and its WAL must stay together");
+    let checked = Dir::new("copied-wal-restored-db-independent-check");
+    fs::create_dir_all(&checked.0).unwrap();
+    fs::copy(dir.0.join(archived), checked.db()).unwrap();
+    fs::copy(
+        dir.0.join(format!("{archived}-wal")),
+        checked.0.join("state.db-wal"),
+    )
+    .unwrap();
+    let copy = Connection::open(checked.db()).unwrap();
+    let pair: (i64, String) = copy.query_row(
+        "SELECT quarantine_number.value, quarantine_theme.value FROM quarantine_number, quarantine_theme",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(pair, (2, "dark".into()));
+    drop(copy);
+    drop(opened.store);
+    let reopened = SqliteStateStore::open_at(&dir.0, NOW + 20).unwrap();
+    assert!(reopened.notice.unwrap().files.contains(archived));
+}
+
+#[test]
+fn repeated_retargeting_preserves_previously_separated_file_groups() {
+    for blocked in ["state.db-shm", "state.db-wal"] {
+        check_retargeted_groups(blocked);
+    }
+}
+
+fn interrupt_archive(dir: &Dir, record: files::Record, blocked: &'static str) {
+    files::MOVE_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |from, to| {
+            if from.file_name().unwrap() == blocked {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            fs::rename(from, to)
+        }));
+    });
+    let interrupted = files::finish_renames(&dir.0, record);
+    files::MOVE_HOOK.with(|hook| *hook.borrow_mut() = None);
+    assert!(matches!(interrupted, Err(StateError::Unavailable(_))));
+}
+
+fn check_retargeted_groups(blocked: &'static str) {
+    let dir = Dir::new("repeat-retarget-separate-groups");
+    let (original, foreign_wal) = partial_archive_with_distinct_wals(&dir);
+    fs::remove_file(preserved(&dir, "-wal")).unwrap();
+    fs::rename(preserved(&dir, ""), dir.db()).unwrap();
+    let first = files::begin(&dir.0, NOW, vec![]).unwrap();
+    interrupt_archive(&dir, first, blocked);
+    fs::write(dir.db(), &original).unwrap();
+    if blocked == "state.db-shm" {
+        fs::write(dir.0.join("state.db-wal"), &foreign_wal).unwrap();
+    }
+    fs::write(dir.0.join("unrelated-wal-outside-recovery"), &foreign_wal).unwrap();
+    let previous = files::read_record(&dir.0).unwrap().unwrap();
+    let second = files::retarget(&dir.0, NOW + 10, &previous, previous.paths.clone()).unwrap();
+    assert_ne!(second.destinations.get(""), second.destinations.get("-wal"));
+    interrupt_archive(&dir, second, "state.db-wal");
+    fs::write(dir.db(), garbage()).unwrap();
+    let previous = files::read_record(&dir.0).unwrap().unwrap();
+    let third = files::retarget(&dir.0, NOW + 20, &previous, previous.paths.clone()).unwrap();
+    let done = files::finish_renames(&dir.0, third).unwrap();
+    let mut pairs = Vec::new();
+    for name in &done.paths {
+        if !name.contains("state.db.broken-") || name.ends_with("-wal") || name.ends_with("-shm") {
+            continue;
+        }
+        if fs::read(name).unwrap() == garbage() {
+            continue;
+        }
+        let db = Connection::open(name).unwrap();
+        let pair: (i64, String) = db.query_row(
+            "SELECT quarantine_number.value, quarantine_theme.value FROM quarantine_number, quarantine_theme",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        pairs.push(pair);
+    }
+    pairs.sort();
+    assert_eq!(
+        pairs,
+        [(1, "dark".to_owned()), (2, "dark".to_owned())],
+        "separate groups must not acquire each other's WAL during a later retarget: {blocked}"
+    );
+    assert_eq!(fs::read(preserved(&dir, "")).unwrap(), original);
+    assert_eq!(
+        fs::read(dir.0.join("unrelated-wal-outside-recovery")).unwrap(),
+        foreign_wal
+    );
+    if blocked == "state.db-shm" {
+        assert!(
+            done.paths
+                .iter()
+                .filter(|name| name.ends_with("-wal"))
+                .any(|name| fs::read(name).is_ok_and(|bytes| bytes == foreign_wal))
+        );
+    }
+}
+
+#[test]
+fn every_reserved_archive_group_refuses_foreign_members() {
+    for attack in ["copied-wal", "absent-wal", "wal-only-database"] {
+        check_foreign_archive_member(attack);
+    }
+}
+
+fn check_foreign_archive_member(attack: &str) {
+    let dir = Dir::new("all-archive-groups-foreign-member");
+    let (original, foreign_wal) = partial_archive_with_distinct_wals(&dir);
+    fs::remove_file(preserved(&dir, "-wal")).unwrap();
+    fs::rename(preserved(&dir, ""), dir.db()).unwrap();
+    let first = files::begin(&dir.0, NOW, vec![]).unwrap();
+    interrupt_archive(&dir, first, "state.db-shm");
+    fs::write(dir.db(), &original).unwrap();
+    fs::write(dir.0.join("state.db-wal"), &foreign_wal).unwrap();
+    let previous = files::read_record(&dir.0).unwrap().unwrap();
+    let second = files::retarget(&dir.0, NOW + 10, &previous, previous.paths.clone()).unwrap();
+    interrupt_archive(&dir, second, "state.db-wal");
+    let pending = files::read_record(&dir.0).unwrap().unwrap();
+    let injected = match attack {
+        "copied-wal" => PathBuf::from(
+            pending
+                .paths
+                .iter()
+                .find(|name| name.ends_with("-wal"))
+                .unwrap(),
+        ),
+        "absent-wal" => dir.0.join(format!(
+            "state.db.broken-{}-wal",
+            pending.destinations.get("").unwrap()
+        )),
+        "wal-only-database" => dir.0.join(format!(
+            "state.db.broken-{}",
+            pending.destinations.get("-wal").unwrap()
+        )),
+        _ => unreachable!(),
+    };
+    let bytes = if attack == "wal-only-database" {
+        &original
+    } else {
+        &foreign_wal
+    };
+    fs::write(&injected, bytes).unwrap();
+    let journal = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+    let before: Vec<_> = dir
+        .names()
+        .into_iter()
+        .map(|name| {
+            let bytes = fs::read(dir.0.join(&name)).unwrap();
+            (name, bytes)
+        })
+        .collect();
+    let result = files::finish_renames(&dir.0, pending);
+    assert!(
+        result.is_err(),
+        "{attack}: every group's identities and absent names must be checked"
+    );
+    assert_eq!(
+        fs::read(dir.0.join("state.db.quarantine")).unwrap(),
+        journal,
+        "{attack}"
+    );
+    for (name, bytes) in before {
+        assert_eq!(fs::read(dir.0.join(name)).unwrap(), bytes, "{attack}");
+    }
+
+    let expected = open_err(&dir);
+    let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 20, &expected).unwrap();
+    let names = opened.notice.unwrap().files;
+    let mut readings = Vec::new();
+    for name in &names {
+        if !name.starts_with("state.db.broken-") || name.ends_with("-wal") || name.ends_with("-shm")
+        {
+            continue;
+        }
+        let connection = Connection::open(dir.0.join(name)).unwrap();
+        let pair: (i64, String) = connection.query_row(
+            "SELECT quarantine_number.value, quarantine_theme.value FROM quarantine_number, quarantine_theme",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        readings.push(pair);
+    }
+    readings.sort();
+    assert_eq!(
+        readings,
+        [(1, "dark".to_owned()), (2, "dark".to_owned())],
+        "{attack}: each listed database must be independently recoverable"
+    );
+    assert_eq!(
+        fs::read(&injected).unwrap(),
+        *bytes,
+        "{attack}: reading every listed database must leave the foreign member unchanged"
+    );
+}
+
+/// A database holding `(1, dark)` whose files are aside, with the record in
+/// phase 2 and no fresh database yet.
+fn archived_in_phase_two(dir: &Dir, with_wal: bool) -> (Vec<u8>, Vec<u8>) {
+    let (original, foreign_wal) = partial_archive_with_distinct_wals(dir);
+    fs::remove_file(preserved(dir, "-wal")).unwrap();
+    fs::rename(preserved(dir, ""), dir.db()).unwrap();
+    if !with_wal {
+        fs::remove_file(dir.0.join("state.db-wal")).unwrap();
+        fs::remove_file(dir.0.join("state.db-shm")).unwrap();
+    }
+    let record = files::begin(&dir.0, NOW, vec![]).unwrap();
+    let done = files::finish_renames(&dir.0, record).unwrap();
+    assert_eq!(done.phase, files::Phase::Creating);
+    (original, foreign_wal)
+}
+
+fn number_and_theme(path: impl AsRef<std::path::Path>) -> (i64, String) {
+    Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT quarantine_number.value, quarantine_theme.value FROM quarantine_number, quarantine_theme",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+}
+
+#[test]
+fn reading_an_archive_does_not_block_a_start_once_the_fresh_database_is_in_place() {
+    let dir = Dir::new("phase-two-archive-was-read");
+    archived_in_phase_two(&dir, true);
+    let fresh = Dir::new("phase-two-fresh-source");
+    drop(open(&fresh));
+    fs::copy(fresh.db(), dir.db()).unwrap();
+    // Closing the last connection folds the WAL into the archived database.
+    assert_eq!(
+        number_and_theme(preserved(&dir, "")),
+        (2, "dark".to_owned())
+    );
+    let opened = SqliteStateStore::open_at(&dir.0, NOW + 10).unwrap();
+    let names = opened.notice.unwrap().files;
+    assert!(
+        names.contains(&format!("state.db.broken-{STAMP}")),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn a_wal_added_beside_a_finished_archive_is_separated_before_the_archive_is_listed() {
+    let dir = Dir::new("phase-two-foreign-wal");
+    let (original, foreign_wal) = archived_in_phase_two(&dir, false);
+    let injected = preserved(&dir, "-wal");
+    fs::write(&injected, &foreign_wal).unwrap();
+    let refusal = open_err(&dir);
+    assert!(matches!(refusal, StateError::Quarantine(_)), "{refusal:?}");
+    assert!(!dir.db().exists());
+    let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &refusal).unwrap();
+    let databases: Vec<_> = opened
+        .notice
+        .unwrap()
+        .files
+        .into_iter()
+        .filter(|name| {
+            name.starts_with("state.db.broken-")
+                && !name.ends_with("-wal")
+                && !name.ends_with("-shm")
+        })
+        .collect();
+    assert_eq!(databases.len(), 1, "{databases:?}");
+    assert_eq!(
+        number_and_theme(dir.0.join(&databases[0])),
+        (1, "dark".to_owned())
+    );
+    assert_eq!(fs::read(preserved(&dir, "")).unwrap(), original);
+    assert_eq!(fs::read(injected).unwrap(), foreign_wal);
+}
+
+#[test]
+fn a_healthy_database_written_in_place_is_not_judged_by_the_old_wal() {
+    let dir = Dir::new("in-place-healthy-restoration");
+    seeded(&dir);
+    let healthy = fs::read(dir.db()).unwrap();
+    let source = raw(&dir);
+    source
+        .execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA user_version=999;",
+        )
+        .unwrap();
+    let wal = fs::read(dir.0.join("state.db-wal")).unwrap();
+    drop(source);
+    let mut damaged = healthy.clone();
+    damaged.extend_from_slice(&[0; 4096]);
+    fs::write(dir.db(), damaged).unwrap();
+    fs::write(dir.0.join("state.db-wal"), &wal).unwrap();
+    let refusal = open_err(&dir);
+    assert!(
+        matches!(refusal, StateError::NewerVersion { found: 999, .. }),
+        "{refusal:?}"
+    );
+    let record = files::begin(&dir.0, NOW, vec![]).unwrap();
+    interrupt_archive(&dir, record, "state.db");
+    fs::write(dir.db(), &healthy).unwrap();
+    let names = dir.names();
+    let journal = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+    assert!(SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &refusal).is_err());
+    assert_eq!(dir.names(), names);
+    assert_eq!(fs::read(dir.db()).unwrap(), healthy);
+    assert_eq!(fs::read(dir.0.join("state.db-wal")).unwrap(), wal);
+    assert_eq!(
+        fs::read(dir.0.join("state.db.quarantine")).unwrap(),
+        journal
+    );
+}
+
+#[test]
+fn a_healthy_restoration_without_a_wal_is_reported_as_readable_and_never_offered_for_reset() {
+    let dir = Dir::new("healthy-restoration-no-wal");
+    let healthy = Dir::new("healthy-restoration-source");
+    drop(open(&healthy));
+    fs::create_dir_all(&dir.0).unwrap();
+    fs::write(dir.db(), garbage()).unwrap();
+    let record = files::begin(&dir.0, NOW, vec![]).unwrap();
+    interrupt_archive(&dir, record, "state.db");
+    fs::rename(dir.db(), dir.0.join("damaged-kept-elsewhere")).unwrap();
+    fs::copy(healthy.db(), dir.db()).unwrap();
+    let refusal = open_err(&dir);
+    assert!(matches!(refusal, StateError::Unavailable(_)), "{refusal:?}");
+    let names = dir.names();
+    assert!(SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &refusal).is_err());
+    assert_eq!(dir.names(), names);
+}
+
+#[test]
+fn an_interrupted_quarantine_does_not_adopt_a_later_wal() {
+    let dir = Dir::new("late-wal-after-first-move");
+    let (_, foreign_wal) = partial_archive_with_distinct_wals(&dir);
+    fs::remove_file(preserved(&dir, "-wal")).unwrap();
+    fs::remove_file(dir.0.join("state.db-wal")).unwrap();
+    fs::rename(preserved(&dir, ""), dir.db()).unwrap();
+    let record = files::begin(&dir.0, NOW, vec![]).unwrap();
+    files::MOVE_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|from, to| {
+            if from.file_name().unwrap() == "state.db-shm" {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            fs::rename(from, to)
+        }));
+    });
+    let interrupted = files::finish_renames(&dir.0, record);
+    files::MOVE_HOOK.with(|hook| *hook.borrow_mut() = None);
+    assert!(matches!(interrupted, Err(StateError::Unavailable(_))));
+    fs::write(dir.0.join("state.db-wal"), &foreign_wal).unwrap();
+    let record = files::read_record(&dir.0).unwrap().unwrap();
+    let resumed = files::finish_renames(&dir.0, record);
+    assert!(
+        matches!(resumed, Err(StateError::Quarantine(_))),
+        "a later WAL must not become part of the frozen move set"
+    );
+    assert_eq!(fs::read(dir.0.join("state.db-wal")).unwrap(), foreign_wal);
+    assert!(!std::path::Path::new(&preserved(&dir, "-wal")).exists());
+}
+
+#[test]
+fn retargeting_an_unrelated_shm_records_each_copied_archive_member() {
+    let dir = Dir::new("retarget-recorded-db-wal-foreign-shm");
+    partial_archive_with_distinct_wals(&dir);
+    fs::remove_file(preserved(&dir, "-wal")).unwrap();
+    fs::rename(dir.0.join("state.db-wal"), preserved(&dir, "-wal")).unwrap();
+    fs::remove_file(dir.0.join("state.db-shm")).unwrap();
+    fs::write(preserved(&dir, "-shm"), b"unrelated archived shm").unwrap();
+    let before_db = fs::read(preserved(&dir, "")).unwrap();
+    let before_wal = fs::read(preserved(&dir, "-wal")).unwrap();
+    write_record(&dir, 1, &[preserved(&dir, ""), preserved(&dir, "-wal")]);
+    let expected = open_err(&dir);
+    let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &expected).unwrap();
+    let names = opened.notice.unwrap().files;
+    let copied = "state.db.broken-20261201T000010Z";
+    assert!(names.contains(&copied.to_owned()), "{names:?}");
+    assert!(names.contains(&format!("{copied}-wal")), "{names:?}");
+    let database = Connection::open(dir.0.join(copied)).unwrap();
+    let value: i64 = database
+        .query_row("SELECT value FROM quarantine_number", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(value, 2);
+    drop(database);
+    assert_eq!(fs::read(preserved(&dir, "")).unwrap(), before_db);
+    assert_eq!(fs::read(preserved(&dir, "-wal")).unwrap(), before_wal);
+}
+
+#[test]
+fn a_recorded_archive_is_isolated_from_a_foreign_wal_even_when_the_damaged_source_returns() {
+    let dir = Dir::new("recorded-archive-returned-source");
+    let (original, foreign_wal) = partial_archive_with_distinct_wals(&dir);
+    fs::remove_file(dir.0.join("state.db-wal")).unwrap();
+    fs::remove_file(dir.0.join("state.db-shm")).unwrap();
+    fs::write(dir.db(), garbage()).unwrap();
+    write_record(&dir, 1, &[preserved(&dir, "")]);
+    let expected = open_err(&dir);
+    let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &expected).unwrap();
+    let names = opened.notice.unwrap().files;
+    assert!(
+        !names.contains(&format!("state.db.broken-{STAMP}")),
+        "{names:?}"
+    );
+    let copy = names
+        .iter()
+        .find(|name| {
+            name.starts_with("state.db.broken-") && fs::read(dir.0.join(name)).unwrap() == original
+        })
+        .expect("independent recorded database copy");
+    let database = Connection::open(dir.0.join(copy)).unwrap();
+    let theme: String = database
+        .query_row("SELECT value FROM quarantine_theme", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(theme, "dark");
+    drop(database);
+    assert_eq!(fs::read(preserved(&dir, "")).unwrap(), original);
+    assert_eq!(fs::read(preserved(&dir, "-wal")).unwrap(), foreign_wal);
+    assert!(
+        names
+            .iter()
+            .any(|name| fs::read(dir.0.join(name)).unwrap() == garbage())
+    );
+}
+
+#[test]
+fn every_listed_database_in_a_rebuilt_partial_set_has_independent_correct_data() {
+    for recorded in [false, true] {
+        let dir = Dir::new("independent-partial-archive");
+        let (_, foreign_wal) = partial_archive_with_distinct_wals(&dir);
+        let paths = if recorded {
+            vec![preserved(&dir, ""), preserved(&dir, "-wal")]
+        } else {
+            vec![]
+        };
+        write_record(&dir, 1, &paths);
+        let expected = open_err(&dir);
+        assert!(
+            matches!(expected, StateError::Quarantine(_)),
+            "{expected:?}"
+        );
+        // Both WALs are valid and the old journal holds no digest, so nothing
+        // on disk proves which one holds the committed value.
+        let names = dir.names();
+        let before: Vec<_> = names
+            .iter()
+            .map(|name| fs::read(dir.0.join(name)).unwrap())
+            .collect();
+        let reason = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &expected)
+            .unwrap_err()
+            .to_string();
+        for name in [
+            format!("state.db.broken-{STAMP} "),
+            format!("state.db.broken-{STAMP}-wal "),
+            "state.db-wal ".to_owned(),
+        ] {
+            assert!(reason.contains(&name), "{reason}");
+        }
+        assert_eq!(dir.names(), names);
+        for (name, bytes) in names.iter().zip(before) {
+            assert_eq!(fs::read(dir.0.join(name)).unwrap(), bytes, "{name}");
+        }
+        // Once the user has moved the unrelated WAL away, the pair is known.
+        let elsewhere = Dir::new("independent-partial-archive-foreign-wal");
+        fs::create_dir_all(&elsewhere.0).unwrap();
+        let foreign_path = elsewhere.0.join("foreign-wal");
+        fs::rename(preserved(&dir, "-wal"), &foreign_path).unwrap();
+        let opened = SqliteStateStore::open_at(&dir.0, NOW + 20).unwrap();
+        let files = opened.notice.unwrap().files;
+        let mut readings = Vec::new();
+        // Read and close every advertised database in its displayed order.
+        // Opening an unsafe old pair must not mutate the later recovery copy.
+        for name in &files {
+            if !name.starts_with("state.db.broken-")
+                || name.ends_with("-wal")
+                || name.ends_with("-shm")
+            {
+                continue;
+            }
+            let connection = Connection::open(dir.0.join(name)).unwrap();
+            let number: i64 = connection
+                .query_row("SELECT value FROM quarantine_number", [], |row| row.get(0))
+                .unwrap();
+            let theme: String = connection
+                .query_row("SELECT value FROM quarantine_theme", [], |row| row.get(0))
+                .unwrap();
+            drop(connection);
+            readings.push((name.clone(), number, theme));
+        }
+        assert_eq!(readings.len(), 1, "{readings:?}");
+        assert!(
+            readings
+                .iter()
+                .all(|(_, number, theme)| *number == 2 && theme == "dark"),
+            "{readings:?}"
+        );
+        assert_eq!(
+            fs::read(&foreign_path).unwrap(),
+            foreign_wal,
+            "the unrelated WAL remains byte-identical after every listed database was closed"
+        );
+    }
+}
+
+#[test]
+fn a_recorded_partial_database_does_not_adopt_an_unrecorded_wal() {
+    for recorded in [false, true] {
+        let dir = Dir::new("recorded-db-unowned-wal");
+        let (original, foreign_wal) = partial_archive_with_distinct_wals(&dir);
+        fs::remove_file(dir.0.join("state.db-wal")).unwrap();
+        fs::remove_file(dir.0.join("state.db-shm")).unwrap();
+        let paths = if recorded {
+            vec![preserved(&dir, "")]
+        } else {
+            vec![]
+        };
+        write_record(&dir, 1, &paths);
+        let record = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+        let expected = open_err(&dir);
+        assert!(
+            matches!(expected, StateError::Quarantine(_)),
+            "{expected:?}"
+        );
+        assert_eq!(fs::read(dir.0.join("state.db.quarantine")).unwrap(), record);
+        assert_eq!(fs::read(preserved(&dir, "-wal")).unwrap(), foreign_wal);
+        if recorded {
+            // The journal names the database only, so the WAL is not its own.
+            let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &expected).unwrap();
+            let names = opened.notice.unwrap().files;
+            let databases: Vec<_> = names
+                .iter()
+                .filter(|name| {
+                    name.starts_with("state.db.broken-")
+                        && !name.ends_with("-wal")
+                        && !name.ends_with("-shm")
+                })
+                .collect();
+            assert_eq!(databases, ["state.db.broken-20261201T000010Z"], "{names:?}");
+            assert_eq!(
+                number_and_theme(dir.0.join(databases[0])),
+                (1, "dark".to_owned())
+            );
+            assert!(!names.contains(&format!("state.db.broken-{STAMP}-wal")));
+            assert_eq!(fs::read(preserved(&dir, "")).unwrap(), original);
+            assert_eq!(fs::read(preserved(&dir, "-wal")).unwrap(), foreign_wal);
+            continue;
+        }
+        let refused = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &expected).unwrap_err();
+        let reason = refused.to_string();
+        assert!(
+            reason.contains(&format!("state.db.broken-{STAMP}")),
+            "{reason}"
+        );
+        assert!(
+            reason.contains(&format!("state.db.broken-{STAMP}-wal")),
+            "{reason}"
+        );
+        assert_eq!(fs::read(dir.0.join("state.db.quarantine")).unwrap(), record);
+        assert!(!dir.db().exists());
+        assert_eq!(fs::read(preserved(&dir, "")).unwrap(), original);
+        assert_eq!(fs::read(preserved(&dir, "-wal")).unwrap(), foreign_wal);
+    }
+}
+
+#[test]
+fn a_phase_two_restart_keeps_orphaned_sidecars_before_installing_a_database() {
+    for suffixes in [vec!["-wal"], vec!["-shm"], vec!["-wal", "-shm"]] {
+        let foreign = Dir::new("phase-two-foreign-wal-source");
+        seeded(&foreign);
+        let source = Connection::open(foreign.db()).unwrap();
+        source.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; INSERT OR REPLACE INTO device_settings (id, value) VALUES ('theme', 'foreign');").unwrap();
+        let wal = fs::read(foreign.0.join("state.db-wal")).unwrap();
+        let shm = fs::read(foreign.0.join("state.db-shm")).unwrap();
+        drop(source);
+        let dir = Dir::new("phase-two-orphaned-sidecars");
+        seeded(&dir);
+        fs::rename(dir.db(), preserved(&dir, "")).unwrap();
+        write_record(&dir, 2, &[preserved(&dir, "")]);
+        let record = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+        let archive = fs::read(preserved(&dir, "")).unwrap();
+        for suffix in &suffixes {
+            fs::write(
+                dir.0.join(format!("state.db{suffix}")),
+                if *suffix == "-wal" { &wal } else { &shm },
+            )
+            .unwrap();
+        }
+        let names = dir.names();
+        for _ in 0..2 {
+            let error = open_err(&dir);
+            assert!(matches!(error, StateError::Unavailable(_)), "{error:?}");
+            assert!(!dir.db().exists());
+            assert_eq!(dir.names(), names);
+            assert_eq!(fs::read(dir.0.join("state.db.quarantine")).unwrap(), record);
+            assert_eq!(fs::read(preserved(&dir, "")).unwrap(), archive);
+            for suffix in &suffixes {
+                assert_eq!(
+                    fs::read(dir.0.join(format!("state.db{suffix}"))).unwrap(),
+                    if *suffix == "-wal" { &wal } else { &shm }.as_slice()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_old_newer_version_choice_cannot_pair_an_owned_wal_with_a_healthy_restoration() {
+    let dir = Dir::new("old-wal-healthy-restoration");
+    seeded(&dir);
+    let original = fs::read(dir.db()).unwrap();
+    let source = raw(&dir);
+    source
+        .execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA user_version=999;",
+        )
+        .unwrap();
+    let wal = fs::read(dir.0.join("state.db-wal")).unwrap();
+    let shm = fs::read(dir.0.join("state.db-shm")).unwrap();
+    drop(source);
+    fs::write(dir.db(), original).unwrap();
+    fs::write(dir.0.join("state.db-wal"), &wal).unwrap();
+    fs::write(dir.0.join("state.db-shm"), shm).unwrap();
+    let refusal = open_err(&dir);
+    assert!(matches!(
+        refusal,
+        StateError::NewerVersion { found: 999, .. }
+    ));
+    files::MOVE_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|from, to| {
+            if from.file_name().unwrap() == "state.db-wal" {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            fs::rename(from, to)
+        }));
+    });
+    let interrupted = SqliteStateStore::start_empty_after(&dir.0, NOW, &refusal);
+    files::MOVE_HOOK.with(|hook| *hook.borrow_mut() = None);
+    assert!(matches!(interrupted, Err(StateError::Unavailable(_))));
+    let restored = Dir::new("independently-healthy-light-workspace");
+    seeded(&restored);
+    raw(&restored)
+        .execute(
+            "INSERT OR REPLACE INTO device_settings (id, value) VALUES ('theme', 'light')",
+            [],
+        )
+        .unwrap();
+    drop(SqliteStateStore::open_at(&restored.0, NOW).unwrap());
+    let healthy = fs::read(restored.db()).unwrap();
+    fs::write(dir.db(), &healthy).unwrap();
+    let journal = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+    let names = dir.names();
+    let retried = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &refusal);
+    assert!(
+        retried.is_err(),
+        "an old choice must not move the healthy restoration"
+    );
+    assert_eq!(dir.names(), names);
+    assert_eq!(fs::read(dir.db()).unwrap(), healthy);
+    assert_eq!(fs::read(dir.0.join("state.db-wal")).unwrap(), wal);
+    assert_eq!(
+        fs::read(dir.0.join("state.db.quarantine")).unwrap(),
+        journal
+    );
+
+    let fresh_refusal = open_err(&dir);
+    let choice = SqliteStateStore::recovery_choice(&dir.0, &fresh_refusal);
+    if let Ok(choice) = choice {
+        assert!(
+            SqliteStateStore::start_empty_for_choice(&dir.0, NOW + 20, &choice).is_err(),
+            "a fresh choice must also leave an independently healthy restoration alone"
+        );
+    }
+    assert_eq!(fs::read(dir.db()).unwrap(), healthy);
+    assert_eq!(fs::read(dir.0.join("state.db-wal")).unwrap(), wal);
+    assert_eq!(
+        fs::read(dir.0.join("state.db.quarantine")).unwrap(),
+        journal
+    );
+
+    fs::write(dir.db(), garbage()).unwrap();
+    let refusal = open_err(&dir);
+    let choice = SqliteStateStore::recovery_choice(&dir.0, &refusal).unwrap();
+    let recovered = SqliteStateStore::start_empty_for_choice(&dir.0, NOW + 30, &choice).unwrap();
+    assert!(
+        recovered.notice.is_some(),
+        "a damaged replacement remains recoverable"
+    );
+}
+
+#[test]
+fn review_a_phase_two_installed_database_never_opens_with_an_unexplained_wal() {
+    let dir = Dir::new("installed-phase-two-unexplained-wal");
+    seeded(&dir);
+    let source = raw(&dir);
+    source.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; INSERT OR REPLACE INTO device_settings (id, value) VALUES ('theme', 'foreign');").unwrap();
+    let wal = fs::read(dir.0.join("state.db-wal")).unwrap();
+    drop(source);
+    fs::remove_file(dir.db()).unwrap();
+    seeded(&dir);
+    write_record(&dir, 2, &[]);
+    let database = fs::read(dir.db()).unwrap();
+    let journal = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+    fs::write(dir.0.join("state.db-wal"), &wal).unwrap();
+    let result = SqliteStateStore::open_at(&dir.0, NOW + 1);
+    assert!(
+        result.is_err(),
+        "an unexplained sidecar must not supply settings to the installed database"
+    );
+    assert_eq!(fs::read(dir.db()).unwrap(), database);
+    assert_eq!(fs::read(dir.0.join("state.db-wal")).unwrap(), wal);
+    assert_eq!(
+        fs::read(dir.0.join("state.db.quarantine")).unwrap(),
+        journal
+    );
+}
+
+#[test]
+fn review_a_phase_two_notice_never_lists_a_database_with_a_foreign_sidecar() {
+    check_finished_archive_sidecar("phase-two");
+}
+
+#[test]
+fn review_an_oversize_legacy_archive_is_not_copied_to_resolve_a_sidecar_collision() {
+    let dir = Dir::new("oversize-legacy-archive-sidecar");
+    let (_, foreign_wal) = archived_in_phase_two(&dir, false);
+    let fresh = Dir::new("oversize-legacy-archive-active");
+    drop(open(&fresh));
+    fs::copy(fresh.db(), dir.db()).unwrap();
+    write_record(&dir, 2, &[preserved(&dir, "")]);
+    let oversized = files::MAX_COPY_DB_BYTES + 1;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(preserved(&dir, ""))
+        .unwrap()
+        .set_len(oversized)
+        .unwrap();
+    fs::write(preserved(&dir, "-wal"), &foreign_wal).unwrap();
+    let journal = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+    let database = fs::read(dir.db()).unwrap();
+    let archive_names: Vec<_> = dir
+        .names()
+        .into_iter()
+        .filter(|name| name.starts_with("state.db.broken-"))
+        .collect();
+    let opened = SqliteStateStore::open_at(&dir.0, NOW).unwrap();
+    assert_ne!(opened.notice.unwrap().warnings, Vec::<String>::new());
+    assert_eq!(fs::metadata(preserved(&dir, "")).unwrap().len(), oversized);
+    assert_eq!(fs::read(preserved(&dir, "-wal")).unwrap(), foreign_wal);
+    assert_eq!(fs::read(dir.db()).unwrap(), database);
+    let kept: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.0.join("state.db.quarantine")).unwrap()).unwrap();
+    let before: serde_json::Value = serde_json::from_slice(&journal).unwrap();
+    assert_eq!(kept["paths"], before["paths"]);
+    assert_eq!(kept["time"], before["time"]);
+    assert_eq!(kept["phase"], 3);
+    let after: Vec<_> = dir
+        .names()
+        .into_iter()
+        .filter(|name| name.starts_with("state.db.broken-"))
+        .collect();
+    assert_eq!(
+        after, archive_names,
+        "an oversize archive must never be copied"
+    );
+    futures_block(opened.store.put_setting("theme".into(), "light".into())).unwrap();
+}
+
+#[test]
+fn review_a_phase_three_notice_never_lists_a_database_with_a_foreign_sidecar() {
+    check_finished_archive_sidecar("phase-three");
+}
+
+#[test]
+fn review_a_legacy_phase_two_notice_never_lists_a_database_with_a_foreign_sidecar() {
+    check_finished_archive_sidecar("legacy");
+}
+
+#[test]
+fn review_a_later_quarantine_never_lists_an_earlier_database_with_a_foreign_sidecar() {
+    check_finished_archive_sidecar("later-quarantine");
+}
+
+#[test]
+fn review_legacy_journal_naming_a_listed_database_refuses_competing_wals() {
+    let dir = Dir::new("listed-database-competing-wals");
+    partial_archive_with_distinct_wals(&dir);
+    write_record(&dir, 1, &[preserved(&dir, "")]);
+    let before = file_image(&dir);
+    let refusal = open_err(&dir);
+    assert!(matches!(refusal, StateError::Quarantine(_)), "{refusal:?}");
+    assert_eq!(file_image(&dir), before);
+    for now in [NOW + 10, NOW + 20] {
+        let error = SqliteStateStore::start_empty_after(&dir.0, now, &refusal).unwrap_err();
+        assert!(matches!(error, StateError::Quarantine(_)), "{error:?}");
+        let reason = error.to_string();
+        for name in [
+            format!("state.db.broken-{STAMP}"),
+            format!("state.db.broken-{STAMP}-wal"),
+            "state.db-wal".into(),
+            "state.db".into(),
+        ] {
+            assert!(reason.contains(&name), "{reason}");
+        }
+        assert_eq!(file_image(&dir), before);
+    }
+}
+
+fn newer_phase_one_missing_wal(replacement: bool) -> Dir {
+    let dir = Dir::new("newer-schema-partial-wal");
+    let (_, foreign_wal) = partial_archive_with_distinct_wals(&dir);
+    fs::remove_file(preserved(&dir, "-wal")).unwrap();
+    fs::rename(preserved(&dir, ""), dir.db()).unwrap();
+    files::begin(&dir.0, NOW, vec![]).unwrap();
+    if replacement {
+        fs::write(dir.0.join("state.db-wal"), &foreign_wal).unwrap();
+    } else {
+        fs::rename(
+            dir.0.join("state.db-wal"),
+            dir.0.join("original-wal-kept-elsewhere"),
+        )
+        .unwrap();
+    }
+    dir
+}
+
+#[test]
+fn review_newer_schema_with_partial_archive_warns_before_consent() {
+    for replacement in [false, true] {
+        let dir = newer_phase_one_missing_wal(replacement);
+        let refusal = open_err(&dir);
+        let shown = refusal.to_string();
+        assert!(
+            shown.contains("Committed changes may be missing"),
+            "{replacement}: {shown}"
+        );
+        assert!(
+            shown.contains(&format!("state.db.broken-{STAMP}")),
+            "{replacement}: {shown}"
+        );
+        assert!(
+            shown.contains(&format!("state.db.broken-{STAMP}-wal")),
+            "{replacement}: {shown}"
+        );
+        if replacement {
+            assert!(shown.contains("state.db-wal"), "{replacement}: {shown}");
+        }
+        let choice = SqliteStateStore::recovery_choice(&dir.0, &refusal)
+            .unwrap_or_else(|why| panic!("{replacement}: {why:?}"));
+        let opened = SqliteStateStore::start_empty_for_choice(&dir.0, NOW + 10, &choice)
+            .unwrap_or_else(|why| panic!("{replacement}: {why:?}"));
+        drop(opened.store);
+        for now in [NOW + 10, NOW + 20, NOW + 30] {
+            let reopened = SqliteStateStore::open_at(&dir.0, now).unwrap();
+            let notice = reopened.notice.unwrap();
+            let shown = notice.warnings.join(" ");
+            assert!(
+                shown.contains("Committed changes may be missing"),
+                "{replacement} at {now}: {notice:?}"
+            );
+            assert!(
+                shown.contains(&format!("state.db.broken-{STAMP}-wal")),
+                "{replacement} at {now}: {notice:?}"
+            );
+            for name in &notice.files {
+                if name.ends_with("-wal")
+                    || (name.starts_with("state.db.broken-") && !name.ends_with("-shm"))
+                {
+                    assert!(shown.contains(name), "{replacement} at {now}: {notice:?}");
+                }
+            }
+            if replacement {
+                assert!(
+                    shown.contains("separate") && shown.contains("-wal"),
+                    "{replacement}: {notice:?}"
+                );
+            }
+            futures_block(reopened.store.put_setting("theme".into(), "light".into())).unwrap();
+            drop(reopened.store);
+        }
+    }
+}
+
+#[test]
+fn review_phase_two_legacy_journal_persists_verified_proofs_before_a_fresh_database() {
+    let dir = Dir::new("phase-two-legacy-proofs");
+    let (_, foreign_wal) = archived_in_phase_two(&dir, true);
+    fs::remove_file(preserved(&dir, "-shm")).unwrap();
+    write_record(&dir, 2, &[preserved(&dir, ""), preserved(&dir, "-wal")]);
+    let first = SqliteStateStore::open_at(&dir.0, NOW + 1).unwrap();
+    drop(first.store);
+    fs::write(preserved(&dir, "-wal"), &foreign_wal).unwrap();
+    for now in [NOW + 2, NOW + 3] {
+        let opened = SqliteStateStore::open_at(&dir.0, now).unwrap();
+        let shown = format!("{:?}", opened.notice.unwrap());
+        assert!(
+            shown.contains("Committed changes may be missing"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains(&format!("state.db.broken-{STAMP}-wal")),
+            "{shown}"
+        );
+        futures_block(opened.store.put_setting("theme".into(), "light".into())).unwrap();
+        drop(opened.store);
+    }
+}
+
+fn check_finished_archive_sidecar(stage: &str) {
+    let dir = Dir::new("finished-archive-foreign-sidecar");
+    let (_, foreign_wal) = archived_in_phase_two(&dir, false);
+    let fresh = Dir::new("finished-archive-active-database");
+    drop(open(&fresh));
+    fs::copy(fresh.db(), dir.db()).unwrap();
+    if stage == "legacy" {
+        write_record(&dir, 2, &[preserved(&dir, "")]);
+    } else if stage != "phase-two" {
+        drop(SqliteStateStore::open_at(&dir.0, NOW + 1).unwrap());
+    }
+    if stage == "later-quarantine" {
+        fs::write(dir.db(), garbage()).unwrap();
+        drop(SqliteStateStore::open_at(&dir.0, NOW + 5).unwrap());
+    }
+    let injected = preserved(&dir, "-wal");
+    fs::write(&injected, &foreign_wal).unwrap();
+    let recovered = match SqliteStateStore::open_at(&dir.0, NOW + 10) {
+        Ok(opened) => opened,
+        Err(refusal) => SqliteStateStore::start_empty_after(&dir.0, NOW + 20, &refusal).unwrap(),
+    };
+    let notice = recovered.notice.unwrap();
+    let mut readings = Vec::new();
+    for name in &notice.files {
+        if !name.starts_with("state.db.broken-") || name.ends_with("-wal") || name.ends_with("-shm")
+        {
+            continue;
+        }
+        let path = dir.0.join(name);
+        if fs::read(&path).unwrap() == garbage() {
+            continue;
+        }
+        readings.push(number_and_theme(path));
+    }
+    assert_eq!(
+        readings,
+        [(1, "dark".to_owned())],
+        "{stage}: every listed archive must open independently with its own data"
+    );
+    assert_eq!(
+        fs::read(injected).unwrap(),
+        foreign_wal,
+        "{stage}: reading the notice must leave the unrelated WAL intact"
+    );
+}
+
+#[test]
+fn review_a_legacy_resume_records_the_contents_of_the_unmoved_wal() {
+    let dir = Dir::new("legacy-resume-in-place-wal");
+    let (_, foreign_wal) = partial_archive_with_distinct_wals(&dir);
+    fs::remove_file(preserved(&dir, "-wal")).unwrap();
+    write_record(&dir, 1, &[]);
+    let record = files::read_record(&dir.0).unwrap().unwrap();
+    interrupt_archive(&dir, record, "state.db-wal");
+    let journal = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+    let database = fs::read(preserved(&dir, "")).unwrap();
+    fs::write(dir.0.join("state.db-wal"), &foreign_wal).unwrap();
+    let result = SqliteStateStore::open_at(&dir.0, NOW + 10);
+    assert!(
+        result.is_err(),
+        "the frozen legacy resume must detect an in-place WAL replacement"
+    );
+    assert_eq!(fs::read(dir.0.join("state.db-wal")).unwrap(), foreign_wal);
+    assert_eq!(fs::read(preserved(&dir, "")).unwrap(), database);
+    assert_eq!(
+        fs::read(dir.0.join("state.db.quarantine")).unwrap(),
+        journal
+    );
+}
+
+#[test]
+fn review_a_legacy_resume_keeps_the_database_and_wal_paired_after_a_collision() {
+    let dir = Dir::new("legacy-resume-shm-collision");
+    partial_archive_with_distinct_wals(&dir);
+    fs::remove_file(preserved(&dir, "-wal")).unwrap();
+    write_record(&dir, 1, &[]);
+    let record = files::read_record(&dir.0).unwrap().unwrap();
+    interrupt_archive(&dir, record, "state.db-wal");
+    fs::write(preserved(&dir, "-shm"), b"foreign archived shm").unwrap();
+    let refusal = open_err(&dir);
+    let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 10, &refusal).unwrap();
+    let notice = opened.notice.unwrap();
+    let databases: Vec<_> = notice
+        .files
+        .iter()
+        .filter(|name| {
+            name.starts_with("state.db.broken-")
+                && !name.ends_with("-wal")
+                && !name.ends_with("-shm")
+        })
+        .collect();
+    assert_eq!(
+        databases.len(),
+        1,
+        "the legacy database must remain listed with its own WAL: {:?}",
+        notice.files
+    );
+    assert_eq!(
+        number_and_theme(dir.0.join(databases[0])),
+        (2, "dark".to_owned())
+    );
+    assert_eq!(
+        fs::read(preserved(&dir, "-shm")).unwrap(),
+        b"foreign archived shm"
+    );
+}
+
+#[test]
+fn review_a_fresh_choice_recovers_after_both_archived_databases_are_moved_out() {
+    let dir = Dir::new("moved-archive-origin-and-copy");
+    let (original, foreign_wal) = partial_archive_with_distinct_wals(&dir);
+    fs::remove_file(preserved(&dir, "-wal")).unwrap();
+    fs::rename(preserved(&dir, ""), dir.db()).unwrap();
+    let first = files::begin(&dir.0, NOW, vec![]).unwrap();
+    interrupt_archive(&dir, first, "state.db-shm");
+    fs::write(dir.db(), original).unwrap();
+    fs::write(dir.0.join("state.db-wal"), foreign_wal).unwrap();
+    let previous = files::read_record(&dir.0).unwrap().unwrap();
+    let second = files::retarget(&dir.0, NOW + 10, &previous, previous.paths.clone()).unwrap();
+    interrupt_archive(&dir, second, "state.db-wal");
+    let pending = files::read_record(&dir.0).unwrap().unwrap();
+    let copied = pending
+        .paths
+        .iter()
+        .find(|name| !name.ends_with("-wal") && !name.ends_with("-shm"))
+        .unwrap();
+    assert_eq!(
+        number_and_theme(preserved(&dir, "")),
+        (2, "dark".to_owned())
+    );
+    assert_eq!(number_and_theme(copied), (2, "dark".to_owned()));
+    let moved = Dir::new("archives-moved-outside-recovery");
+    fs::create_dir_all(&moved.0).unwrap();
+    fs::rename(preserved(&dir, ""), moved.0.join("original.db")).unwrap();
+    fs::rename(copied, moved.0.join("copy.db")).unwrap();
+    let before: Vec<_> = ["original.db", "copy.db"]
+        .into_iter()
+        .map(|name| (name, fs::read(moved.0.join(name)).unwrap()))
+        .collect();
+    let refusal = open_err(&dir);
+    let opened = SqliteStateStore::start_empty_after(&dir.0, NOW + 20, &refusal).unwrap();
+    futures_block(opened.store.put_setting("theme".into(), "usable".into())).unwrap();
+    futures_block(opened.store.make_durable()).unwrap();
+    assert_eq!(
+        futures_block(opened.store.setting("theme".into())).unwrap(),
+        Some("usable".into())
+    );
+    for (name, bytes) in before {
+        assert_eq!(fs::read(moved.0.join(name)).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn a_healthy_phase_two_replacement_requires_reopening_instead_of_an_old_reset_choice() {
+    let dir = Dir::new("phase-two-healthy-choice");
+    seeded(&dir);
+    let healthy = fs::read(dir.db()).unwrap();
+    raw(&dir).pragma_update(None, "user_version", 999).unwrap();
+    write_record(&dir, 2, &[]);
+    let expected = open_err(&dir);
+    assert!(matches!(expected, StateError::NewerVersion { .. }));
+    fs::write(dir.db(), &healthy).unwrap();
+    let journal = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+    let names = dir.names();
+    for now in [NOW + 10, NOW + 11] {
+        let error = SqliteStateStore::start_empty_after(&dir.0, now, &expected).unwrap_err();
+        assert!(matches!(error, StateError::Unavailable(_)), "{error:?}");
+        assert!(error.to_string().contains("reopen"), "{error:?}");
+        assert_eq!(dir.names(), names);
+        assert_eq!(fs::read(dir.db()).unwrap(), healthy);
+        assert_eq!(
+            fs::read(dir.0.join("state.db.quarantine")).unwrap(),
+            journal
+        );
+    }
+    let reopened = open(&dir);
+    assert_eq!(futures_block(reopened.store.workspaces()).unwrap().len(), 1);
+}
+
+#[test]
+fn a_failed_retarget_flush_keeps_the_original_set_and_a_resumable_journal() {
+    for flush in [1, 2, 3] {
+        let dir = Dir::new("retarget-flush");
+        fs::create_dir_all(&dir.0).unwrap();
+        fs::write(dir.db(), garbage()).unwrap();
+        fs::write(dir.0.join("state.db-wal"), b"remaining WAL").unwrap();
+        let previous = files::begin(&dir.0, NOW, vec![]).unwrap();
+        let original = fs::read(dir.0.join("state.db.quarantine")).unwrap();
+        fs::rename(dir.db(), preserved(&dir, "")).unwrap();
+        fs::write(preserved(&dir, "-wal"), b"foreign archive").unwrap();
+        fail_flush_number(flush);
+        let result = files::retarget(&dir.0, NOW + 10, &previous, vec![]);
+        clear_flush_hook();
+        assert!(
+            matches!(result, Err(StateError::Unavailable(_))),
+            "{result:?}"
+        );
+        assert_eq!(fs::read(preserved(&dir, "")).unwrap(), garbage());
+        assert_eq!(
+            fs::read(dir.0.join("state.db-wal")).unwrap(),
+            b"remaining WAL"
+        );
+        assert_eq!(
+            fs::read(preserved(&dir, "-wal")).unwrap(),
+            b"foreign archive"
+        );
+        if flush < 3 {
+            assert_eq!(
+                fs::read(dir.0.join("state.db.quarantine")).unwrap(),
+                original
+            );
+        }
+        let opened = SqliteStateStore::start_empty(&dir.0, NOW + 20).unwrap();
+        let notice = opened.notice.unwrap();
+        let stamp = if flush < 3 {
+            "20261201T000020Z"
+        } else {
+            "20261201T000010Z"
+        };
+        assert!(notice.files.contains(&format!("state.db.broken-{stamp}")));
+        assert!(
+            notice
+                .files
+                .contains(&format!("state.db.broken-{stamp}-wal"))
+        );
+        assert_eq!(
+            fs::read(dir.0.join(format!("state.db.broken-{stamp}-wal"))).unwrap(),
+            b"remaining WAL"
+        );
+    }
+}
+
+#[test]
 fn the_notice_lists_only_names_that_exist_in_the_folder() {
     let dir = Dir::new("notice-filter");
+    seeded(&dir);
     fs::create_dir_all(&dir.0).unwrap();
     fs::write(dir.0.join(format!("state.db.broken-{STAMP}")), garbage()).unwrap();
     write_record(
@@ -1065,9 +3202,26 @@ fn the_notice_lists_only_names_that_exist_in_the_folder() {
     );
     drop(open(&dir));
     let opened = open(&dir);
+    let notice = opened.notice.unwrap();
     assert_eq!(
-        opened.notice.unwrap().files,
-        [format!("state.db.broken-{STAMP}")]
+        notice.files,
+        [
+            format!("state.db.broken-{STAMP}"),
+            format!("state.db.broken-{STAMP}-wal"),
+        ]
+    );
+    assert!(
+        notice.warnings.iter().any(|warning| {
+            warning.contains(&format!("state.db.broken-{STAMP}-wal"))
+                && warning.contains("is missing at this path")
+        }),
+        "{notice:?}"
+    );
+    assert!(
+        !notice
+            .files
+            .iter()
+            .any(|name| name.contains("passwd") || name.contains("secret"))
     );
 }
 
@@ -1797,6 +3951,14 @@ fn a_record_keeps_only_its_latest_paths() {
         phase: files::Phase::Creating,
         stamp: STAMP.into(),
         paths,
+        planned: std::collections::BTreeMap::default(),
+        wal_digest: None,
+        groups: std::collections::BTreeMap::default(),
+        frozen: false,
+        destinations: std::collections::BTreeMap::default(),
+        warnings: std::collections::BTreeMap::default(),
+        unlisted_skipped: std::collections::BTreeMap::default(),
+        journal_proofs: std::collections::BTreeMap::default(),
     };
     files::notice_pending(&dir.0, record).unwrap();
     let read = files::read_record(&dir.0).unwrap().unwrap();
@@ -2001,6 +4163,87 @@ fn clear_flush_hook() {
 }
 
 #[test]
+fn a_pending_notice_flush_failure_does_not_authorize_replacing_saved_state() {
+    let dir = Dir::new("healthy-pending-flush");
+    seeded(&dir);
+    let opened = open(&dir);
+    futures_block(opened.store.put_setting("theme".into(), "dark".into())).unwrap();
+    drop(opened);
+    write_record(&dir, 3, &[]);
+    let names = dir.names();
+    fail_flush_number(1);
+    let error = open_err(&dir);
+    clear_flush_hook();
+    assert!(matches!(error, StateError::Unavailable(_)), "{error:?}");
+    assert_eq!(dir.names(), names);
+    let reopened = open(&dir);
+    assert_eq!(
+        futures_block(reopened.store.setting("theme".into())).unwrap(),
+        Some("dark".into())
+    );
+    assert_eq!(
+        futures_block(reopened.store.workspaces()).unwrap(),
+        [workspace("w1")]
+    );
+}
+
+#[test]
+fn start_empty_does_not_bypass_a_temporary_resume_failure() {
+    let dir = Dir::new("healthy-resume-flush");
+    seeded(&dir);
+    write_record(&dir, 2, &[]);
+    let names = dir.names();
+    fail_flush_number(1);
+    let error = SqliteStateStore::start_empty(&dir.0, NOW).unwrap_err();
+    clear_flush_hook();
+    assert!(matches!(error, StateError::Unavailable(_)), "{error:?}");
+    assert_eq!(
+        dir.names(),
+        names,
+        "a temporary flush error must not archive the record or database"
+    );
+    let reopened = open(&dir);
+    assert_eq!(
+        futures_block(reopened.store.workspaces()).unwrap(),
+        [workspace("w1")]
+    );
+}
+
+#[test]
+fn start_empty_refuses_a_workspace_that_can_be_opened_again() {
+    let dir = Dir::new("healthy-reset-refused");
+    seeded(&dir);
+    write_record(&dir, 3, &[]);
+    let names = dir.names();
+    let error = SqliteStateStore::start_empty(&dir.0, NOW).unwrap_err();
+    assert!(matches!(error, StateError::Unavailable(_)), "{error:?}");
+    assert_eq!(dir.names(), names);
+    let reopened = open(&dir);
+    assert_eq!(
+        futures_block(reopened.store.workspaces()).unwrap(),
+        [workspace("w1")]
+    );
+}
+
+#[test]
+fn a_recovery_record_write_failure_is_retryable_and_keeps_saved_state() {
+    let dir = Dir::new("healthy-record-write");
+    seeded(&dir);
+    write_record(&dir, 2, &[]);
+    let temporary = dir.0.join("state.db.quarantine.tmp");
+    fs::create_dir(&temporary).unwrap();
+    let error = open_err(&dir);
+    assert!(matches!(error, StateError::Unavailable(_)), "{error:?}");
+    assert!(dir.names().iter().all(|name| !name.contains("broken")));
+    fs::remove_dir(temporary).unwrap();
+    let reopened = open(&dir);
+    assert_eq!(
+        futures_block(reopened.store.workspaces()).unwrap(),
+        [workspace("w1")]
+    );
+}
+
+#[test]
 fn a_failed_flush_before_the_moves_stops_the_quarantine_in_phase_one() {
     let dir = Dir::new("flush-first");
     fs::create_dir_all(&dir.0).unwrap();
@@ -2008,7 +4251,7 @@ fn a_failed_flush_before_the_moves_stops_the_quarantine_in_phase_one() {
     fail_flush_number(1); // after the record is written, before any move
     let error = open_err(&dir);
     clear_flush_hook();
-    assert!(matches!(error, StateError::Quarantine(_)), "{error:?}");
+    assert!(matches!(error, StateError::Unavailable(_)), "{error:?}");
     assert_eq!(fs::read(dir.db()).unwrap(), garbage(), "nothing moved");
     let record = fs::read_to_string(dir.0.join("state.db.quarantine")).unwrap();
     assert!(record.contains("\"phase\":1"), "{record}");
@@ -2030,7 +4273,7 @@ fn a_failed_flush_after_the_moves_keeps_the_record_in_phase_one() {
     fail_flush_number(3); // after the renames, before the record says so
     let error = open_err(&dir);
     clear_flush_hook();
-    assert!(matches!(error, StateError::Quarantine(_)), "{error:?}");
+    assert!(matches!(error, StateError::Unavailable(_)), "{error:?}");
     let record = fs::read_to_string(dir.0.join("state.db.quarantine")).unwrap();
     assert!(record.contains("\"phase\":1"), "{record}");
     assert!(
@@ -2053,7 +4296,7 @@ fn a_failed_flush_after_the_fresh_database_keeps_the_record_in_phase_two() {
     fail_flush_number(6); // writing the phase 3 record
     let error = open_err(&dir);
     clear_flush_hook();
-    assert!(matches!(error, StateError::Quarantine(_)), "{error:?}");
+    assert!(matches!(error, StateError::Unavailable(_)), "{error:?}");
     let opened = open(&dir);
     assert!(opened.notice.is_some(), "the restart reaches the notice");
 }
@@ -2076,11 +4319,12 @@ fn a_failed_flush_when_dismissing_is_reported() {
     let dir = Dir::new("flush-dismiss");
     fs::create_dir_all(&dir.0).unwrap();
     write_record(&dir, 3, &[]);
+    let generation = files::pending_notice(&dir.0).unwrap().unwrap().generation;
     fail_flush_number(1);
-    let error = files::done(&dir.0).unwrap_err();
+    let error = files::done(&dir.0, &generation).unwrap_err();
     clear_flush_hook();
-    assert!(matches!(error, StateError::Quarantine(_)));
-    files::done(&dir.0).unwrap();
+    assert!(matches!(error, StateError::Unavailable(_)));
+    files::done(&dir.0, &generation).unwrap();
 }
 
 // Review round four.
@@ -2296,14 +4540,14 @@ fn a_restart_flushes_before_the_first_move_and_moves_nothing_if_it_fails() {
     // First start: the flush after the marker's rename fails, so the marker
     // is visible and not known durable.
     fail_flush_number(1);
-    assert!(matches!(open_err(&dir), StateError::Quarantine(_)));
+    assert!(matches!(open_err(&dir), StateError::Unavailable(_)));
     clear_flush_hook();
 
     // Restart: the flush fails again. The resume must not move anything.
     fail_every_flush();
     let error = open_err(&dir);
     clear_flush_hook();
-    assert!(matches!(error, StateError::Quarantine(_)), "{error:?}");
+    assert!(matches!(error, StateError::Unavailable(_)), "{error:?}");
     assert_eq!(
         fs::read(dir.db()).unwrap(),
         garbage(),
@@ -2336,7 +4580,7 @@ fn a_phase_two_restart_flushes_before_a_fresh_database_appears() {
     fail_every_flush();
     let error = open_err(&dir);
     clear_flush_hook();
-    assert!(matches!(error, StateError::Quarantine(_)), "{error:?}");
+    assert!(matches!(error, StateError::Unavailable(_)), "{error:?}");
     assert!(
         !dir.db().exists(),
         "no fresh database before the record is durable"
@@ -2355,7 +4599,7 @@ fn a_phase_three_restart_shows_the_notice_only_after_the_flush() {
     fail_every_flush();
     let error = open_err(&dir);
     clear_flush_hook();
-    assert!(matches!(error, StateError::Quarantine(_)), "{error:?}");
+    assert!(matches!(error, StateError::Unavailable(_)), "{error:?}");
     assert!(open(&dir).notice.is_some());
 }
 
@@ -2368,21 +4612,23 @@ fn start_empty_after_a_failed_post_move_flush_lists_every_archived_file() {
     // Phase 1 moves the database and the WAL, then the flush after the
     // moves fails: the record still lists nothing.
     fail_flush_number(3);
-    assert!(matches!(open_err(&dir), StateError::Quarantine(_)));
+    assert!(matches!(open_err(&dir), StateError::Unavailable(_)));
     clear_flush_hook();
     assert!(!dir.db().exists());
     assert!(dir.0.join(format!("state.db.broken-{STAMP}")).exists());
 
-    // Start empty: its resume fails at its first flush and the marker is
-    // archived. The notice must still name the files already moved.
+    // A temporary resume error must stop Start empty too. Once it clears,
+    // a retry resumes the same record and names every file already moved.
     fail_flush_number(1);
-    let opened = SqliteStateStore::start_empty(&dir.0, NOW).unwrap();
+    let refused = SqliteStateStore::start_empty(&dir.0, NOW).unwrap_err();
     clear_flush_hook();
+    assert!(matches!(refused, StateError::Unavailable(_)));
+    assert!(!aside(&dir, STAMP).exists(), "the durable record is kept");
+    let opened = SqliteStateStore::start_empty(&dir.0, NOW).unwrap();
     let notice = opened.notice.expect("the notice is pending");
     for name in [
         format!("state.db.broken-{STAMP}"),
         format!("state.db.broken-{STAMP}-wal"),
-        format!("state.db.quarantine.broken-{STAMP}"),
     ] {
         assert!(
             notice.files.contains(&name),
@@ -2407,15 +4653,18 @@ fn start_empty_with_nothing_moved_yet_moves_the_files_and_lists_them() {
     fs::write(dir.db(), garbage()).unwrap();
     fs::write(dir.0.join("state.db-wal"), b"wal bytes").unwrap();
     fail_flush_number(1); // the marker is written, nothing moved
-    assert!(matches!(open_err(&dir), StateError::Quarantine(_)));
+    assert!(matches!(open_err(&dir), StateError::Unavailable(_)));
     clear_flush_hook();
     assert!(dir.db().exists());
 
     fail_flush_number(1); // the resume inside start_empty fails before any move
-    let opened = SqliteStateStore::start_empty(&dir.0, NOW).unwrap();
+    let refused = SqliteStateStore::start_empty(&dir.0, NOW).unwrap_err();
     clear_flush_hook();
+    assert!(matches!(refused, StateError::Unavailable(_)));
+    assert!(dir.db().exists(), "the retryable failure moved nothing");
+    let opened = SqliteStateStore::start_empty(&dir.0, NOW).unwrap();
     let notice = opened.notice.unwrap();
-    assert_eq!(notice.files.len(), 3, "{notice:?}");
+    assert_eq!(notice.files.len(), 2, "{notice:?}");
     assert_eq!(
         fs::read(dir.0.join(format!("state.db.broken-{STAMP}-wal"))).unwrap(),
         b"wal bytes",
@@ -2462,11 +4711,10 @@ async fn make_durable_puts_earlier_writes_into_the_main_file() {
 #[test]
 fn a_flush_error_while_start_empty_archives_the_marker_never_leaves_a_silent_blank_database() {
     // Phase 1 moved the database and the WAL; the record does not list them.
-    // start_empty then fails twice: once in its resume (which sends it to
-    // archive the marker) and once at flush number `second`, which can land
-    // on the marker's move. Whatever the pair, the next normal open must
-    // refuse or show the notice with the preserved files: never create a
-    // blank database without one.
+    // A conflicting file makes the resume require a new marker. Inject a
+    // pair of flush failures across two explicit reset attempts. Each I/O
+    // failure stops its attempt; the next normal open must refuse or name
+    // every preserved file, never silently open an empty database.
     let pairs: [&'static [usize]; 12] = [
         &[1, 2],
         &[1, 3],
@@ -2487,13 +4735,15 @@ fn a_flush_error_while_start_empty_archives_the_marker_never_leaves_a_silent_bla
         fs::write(dir.db(), garbage()).unwrap();
         fs::write(dir.0.join("state.db-wal"), b"wal bytes").unwrap();
         fail_flush_number(3);
-        assert!(matches!(open_err(&dir), StateError::Quarantine(_)));
+        assert!(matches!(open_err(&dir), StateError::Unavailable(_)));
         clear_flush_hook();
 
+        fs::write(dir.db(), b"a second damaged database").unwrap();
         fail_flush_numbers(pair);
         let reset = SqliteStateStore::start_empty(&dir.0, NOW);
-        clear_flush_hook();
         drop(reset);
+        drop(SqliteStateStore::start_empty(&dir.0, NOW));
+        clear_flush_hook();
 
         match SqliteStateStore::open_at(&dir.0, NOW) {
             Err(_) => {}
@@ -2501,11 +4751,16 @@ fn a_flush_error_while_start_empty_archives_the_marker_never_leaves_a_silent_bla
                 let notice = opened
                     .notice
                     .unwrap_or_else(|| panic!("{pair:?}: a silent open"));
-                for name in [
-                    format!("state.db.broken-{STAMP}"),
-                    format!("state.db.broken-{STAMP}-wal"),
-                ] {
-                    assert!(notice.files.contains(&name), "{pair:?}: {notice:?}");
+                // A returned active database gives the earlier set independent
+                // names. Require the same preserved bytes in the notice, rather
+                // than advertising the original DB beside a possibly foreign WAL.
+                let shown: Vec<_> = notice
+                    .files
+                    .iter()
+                    .map(|name| fs::read(dir.0.join(name)).unwrap())
+                    .collect();
+                for bytes in [garbage().clone(), b"wal bytes".to_vec()] {
+                    assert!(shown.contains(&bytes), "{pair:?}: {notice:?}");
                 }
             }
         }

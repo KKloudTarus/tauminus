@@ -192,6 +192,7 @@ export class Workbench {
       sessionInfo: undefined,
       sharing: undefined,
       filesBehind: new Set(),
+      fileOverView: undefined,
       fileTabs: new Map(),
       // The defaults until the settings store is read.
       keymap: loadKeymap(undefined, this.platform).keymap,

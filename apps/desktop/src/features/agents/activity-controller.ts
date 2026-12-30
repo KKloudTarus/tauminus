@@ -5,8 +5,9 @@ import { flushSync } from "react-dom";
 import type { AgentKeyView } from "@/ipc/index.ts";
 import type { PaneAttention } from "@/features/terminal/activity.ts";
 import type { TerminalController } from "@/features/terminal/controller.ts";
-import { stillAtPick } from "@/design/focus.ts";
+import { focusFellBack, isTextField, overlayHasFocus, stillAtPick } from "@/design/focus.ts";
 import { isLive } from "@/features/workspace/close-tab.ts";
+import { hasAnswered } from "@/features/workspace/saved-workspaces.ts";
 import { type PaneId, paneIds } from "@/features/workspace/layout.ts";
 import type { Tab } from "@/features/workspace/workspace.ts";
 import { messageOf } from "@/features/hosts/hosts-store.ts";
@@ -28,6 +29,36 @@ type OnShow = { readonly key: AgentKeyView } | { readonly run: ObservedRun };
 
 function showId(shown: OnShow): string {
   return "key" in shown ? agentKeyId(shown.key) : shown.run.row.observationId;
+}
+
+/** A clicked notice of an agent. */
+interface Click {
+  readonly target: AgentKeyView;
+  /** Tells the app, once, that no later page needs it. */
+  readonly done: () => void;
+  /** Whether it did. */
+  readonly isDone: () => boolean;
+  /** Stops following what the person does. */
+  readonly stop: () => void;
+  /** The sessions could not be listed: only a pane that turns up shows the agent. */
+  waitsForPane?: boolean;
+  /** Restore session is offered for it. */
+  offered?: boolean;
+  /** Its agent is in front: stops following its pane and the save. */
+  stopPane?: () => void;
+  /** The pane in front, once its agent attached there. */
+  shownIn?: PaneId;
+  /** The last press or scroll was in the terminal there. */
+  pressedIn?: boolean;
+  /** The person used that terminal since: where they go from there is a newer choice. */
+  used?: boolean;
+}
+
+/** Whether the agent of `terminal` ended. One on a host may go on after its connection was lost. */
+function hasEnded(terminal: TerminalController): boolean {
+  const { spec } = terminal;
+  if (terminal.getStatus().kind !== "exited" || spec.kind !== "plain-agent") return false;
+  return spec.exited === true || spec.hostId === null;
 }
 
 /** Follows live agent sessions and marks the results shown in this window. */
@@ -90,16 +121,287 @@ export class AgentActivityController {
     return this.#atNotice.noneNewer;
   }
 
-  /** A newer notice replaces one still waiting, as a newer pick does, and another agent still looked for. */
-  queueNotification(key: AgentKeyView): void {
+  /**
+   * The last clicked notice, until its agent is shown and attached, it ended or the person chose
+   * something newer.
+   */
+  #click: Click | undefined;
+
+  /**
+   * A newer notice replaces one still waiting, as a newer pick does, and another agent still looked
+   * for. `done` is called once, when nothing is left to do for this one: until then a page that
+   * reloads needs it again.
+   */
+  queueNotification(key: AgentKeyView, done?: () => void): void {
+    this.#startClick(key, done);
+    this.#awaitAgent();
+  }
+
+  #startClick(key: AgentKeyView, done?: () => void): void {
     this.#cancelObserved?.();
     this.#app.savedWorkspaces.supersede(key);
+    this.#endClick();
+    const stopChoices = this.#app.workspace.onChoice(() => {
+      if (this.#app.savedWorkspaces.restoringTabs || this.#opensClicked) return;
+      const click = this.#click;
+      if (!click?.shownIn) return this.#endClick();
+      // It is counted before what it picks is in front and has the keyboard.
+      setTimeout(() => {
+        if (this.#click !== click) return;
+        if (this.#atAgent(click)) click.used = true;
+        else this.#endClick();
+      });
+    });
+    const stopPlaces = this.#watchPlaces();
+    let told = false;
+    this.#click = {
+      // A key of its own, so a second click on the same agent is another target.
+      target: { ...key },
+      done: () => {
+        if (told) return;
+        told = true;
+        done?.();
+      },
+      isDone: () => told,
+      stop: () => {
+        stopChoices();
+        stopPlaces();
+      },
+    };
+    this.#countFromNow();
+  }
+
+  /** What the person did so far is not newer than the click. */
+  #countFromNow(): void {
     this.#atNotice = {
       choices: this.#app.workspace.choices,
       question: this.#app.openQuestion(),
       noneNewer: this.#noneFromNow(),
     };
-    this.#app.setState({ ...this.#state, notificationTarget: key });
+  }
+
+  #awaitAgent(): void {
+    if (!this.#click) return;
+    this.#countFromNow();
+    this.#app.setState({ ...this.#state, notificationTarget: this.#click.target });
+  }
+
+  #endClick(): void {
+    const click = this.#click;
+    this.#click = undefined;
+    this.#clearTarget();
+    click?.stopPane?.();
+    click?.stop();
+    click?.done();
+  }
+
+  #clearTarget(): void {
+    const { notificationTarget: target, ...rest } = this.#state;
+    if (target) this.#app.setState(rest);
+  }
+
+  /** The clicked notice, if it is for `key`. */
+  #clickFor(key: AgentKeyView): Click | undefined {
+    return this.#click && agentKeyId(this.#click.target) === agentKeyId(key)
+      ? this.#click
+      : undefined;
+  }
+
+  /** Whether the waiting notice needs a pane that turns up, as the sessions could not be listed. */
+  get waitsForPane(): boolean {
+    return this.#click?.waitsForPane === true;
+  }
+
+  #opensClicked = false;
+
+  /** Runs `open`, which shows the agent `key`: for a clicked notice of it that is no newer choice. */
+  opens<T>(key: AgentKeyView, open: () => T): T {
+    if (!this.#clickFor(key)) return open();
+    const before = this.#opensClicked;
+    this.#opensClicked = true;
+    try {
+      return open();
+    } finally {
+      this.#opensClicked = before;
+    }
+  }
+
+  /**
+   * The agent `key` was looked for: `found` is `undefined` when nobody could say where it is. Then
+   * a clicked notice for it goes on waiting, for its pane or for the next page, unless the person
+   * went elsewhere since. One whose agent is in front now waits until that attached and is saved.
+   */
+  lookedFor(key: AgentKeyView, found: boolean | undefined): void {
+    const click = this.#clickFor(key);
+    if (!click) return;
+    if (found) {
+      const { activeTab } = this.#app.workspace;
+      // The keyboard may have moved by itself since, as when the page starts.
+      const inFront = activeTab && this.agentPane(key)?.tab.id === activeTab.id;
+      return inFront || this.noneSinceNotice() ? this.#awaitAttached(click) : this.#endClick();
+    }
+    if (found === false || click.isDone()) return this.#endClick();
+    click.waitsForPane = true;
+    this.#app.setState({ ...this.#state, notificationTarget: click.target });
+  }
+
+  /**
+   * Ends `click` once the pane in front, which has its agent, attached and is saved as the one in
+   * front, or once the agent ended. A page that reloads before may still show another, as it does
+   * while the tabs cannot be saved.
+   */
+  #awaitAttached(click: Click): void {
+    const pane = this.#app.workspace.activeTab?.focused;
+    click.stopPane?.();
+    delete click.shownIn;
+    delete click.pressedIn;
+    delete click.used;
+    const end = () => {
+      if (this.#click === click) this.#endClick();
+    };
+    let stopSave: (() => void) | undefined;
+    const check = () => {
+      const terminal = pane && this.#app.workspace.terminal(pane);
+      if (!terminal || hasEnded(terminal)) return end();
+      if (stopSave || !hasAnswered(terminal)) return;
+      click.shownIn = pane;
+      stopSave = this.#app.savedWorkspaces.whenSaved(end);
+    };
+    const stopPanes = this.subscribePanes(check);
+    click.stopPane = () => {
+      stopPanes();
+      stopSave?.();
+    };
+    check();
+  }
+
+  /**
+   * Whether the person is in the terminal that shows the agent of `click`: using it is no newer
+   * choice. Find, a button or a menu of its pane is.
+   */
+  #atAgent({ shownIn, pressedIn }: Click): boolean {
+    if (shownIn === undefined || this.#app.workspace.activeTab?.focused !== shownIn) return false;
+    if (this.#app.start.getSnapshot().open) return false;
+    const input = this.#app.workspace.terminal(shownIn)?.terminal.textarea;
+    return (
+      (input !== undefined && document.activeElement === input) ||
+      (pressedIn === true && focusFellBack())
+    );
+  }
+
+  /** Whether `target` is in the terminal that shows the agent of `click`. */
+  #inAgent({ shownIn }: Click, target: EventTarget | null): boolean {
+    const element = shownIn && this.#app.workspace.terminal(shownIn)?.terminal.element;
+    return element instanceof Element && target instanceof Node && element.contains(target);
+  }
+
+  /**
+   * Follows the presses of the person and the fields they go to, which count as no pick. One that is
+   * newer than the click is known to the app at once, so no later page opens the agent.
+   */
+  #watchPlaces(): () => void {
+    const check = () => this.#checkPlace();
+    // Whether it was in the terminal of the agent in front, which is remembered.
+    const touched = (target: EventTarget | null) => {
+      const click = this.#click;
+      return click !== undefined && (click.pressedIn = this.#inAgent(click, target));
+    };
+    const pressed = ({ target }: Event) => {
+      if (this.takesPress(target)) return;
+      // The keyboard comes to the terminal after the press.
+      if (!touched(target)) check();
+      // A menu it opens comes after it.
+      setTimeout(check);
+    };
+    const wheel = ({ target }: Event) => void touched(target);
+    // Tab may pass a field on the way to Retry or to the offer.
+    let tabbing = false;
+    const key = ({ key: pressedKey }: KeyboardEvent) => {
+      if (pressedKey !== "Tab" || !(this.offersRetry || this.offersRestore)) return;
+      tabbing = true;
+      setTimeout(() => (tabbing = false));
+    };
+    const moved = () => {
+      if (tabbing) return;
+      const field = isTextField(document.activeElement) && !overlayHasFocus();
+      if (field || this.#click?.used) check();
+    };
+    window.addEventListener("pointerdown", pressed, true);
+    window.addEventListener("click", pressed, true);
+    window.addEventListener("wheel", wheel, { capture: true, passive: true });
+    window.addEventListener("keydown", key, true);
+    window.addEventListener("focusin", moved, true);
+    return () => {
+      window.removeEventListener("pointerdown", pressed, true);
+      window.removeEventListener("click", pressed, true);
+      window.removeEventListener("wheel", wheel, true);
+      window.removeEventListener("keydown", key, true);
+      window.removeEventListener("focusin", moved, true);
+    };
+  }
+
+  #checkPlace(): void {
+    const click = this.#click;
+    if (!click || this.noneSinceNotice()) return;
+    if (this.#atAgent(click)) {
+      click.used = true;
+      return;
+    }
+    // An offer of Restore session stays there and still works, but no later page makes it again.
+    if (click.offered || click.waitsForPane || click.stopPane) this.#endClick();
+    // Its agent may still open, but behind.
+    else click.done();
+  }
+
+  /**
+   * Whether a press of `target` is for the clicked notice: on the way to Retry, or in an offer of
+   * Restore session. A second click makes a second offer, which stays when the first is taken.
+   */
+  takesPress(target: EventTarget | null): boolean {
+    if (!(target instanceof Element)) return false;
+    return (
+      (this.offersRetry && target.closest("[data-to-agents]") !== null) ||
+      (this.#click !== undefined && target.closest("[data-for-notice]") !== null)
+    );
+  }
+
+  /** Whether Restore session is there for a clicked notice, so that keys may be on their way to it. */
+  get offersRestore(): boolean {
+    return this.#click?.offered === true && document.querySelector("[data-for-notice]") !== null;
+  }
+
+  /**
+   * Puts the clicked notice for `key` aside while the person is asked whether to restore the
+   * workspace that has it. It is not done until then. `restore` shows the agent after it, unless
+   * the person chose something newer meanwhile, and `decline` drops the notice.
+   */
+  offerRestore(key: AgentKeyView): { restore: () => Promise<void>; decline: () => void } {
+    const click = this.#clickFor(key);
+    if (click) {
+      click.offered = true;
+      this.#clearTarget();
+    }
+    return {
+      restore: async () => {
+        // None when it was picked in a list, or after something newer than the notice. A second
+        // click on the same notice goes on with the offer of the first.
+        if (!this.#clickFor(key)) this.#startClick(key);
+        const restored = this.#click;
+        if (!restored) return;
+        restored.offered = false;
+        this.#countFromNow();
+        // A field or a menu the person goes to meanwhile keeps the keyboard, though it is no pick.
+        const stayed = await this.#app.savedWorkspaces.restoreSession(this.noneSinceNotice);
+        if (this.#click !== restored) return;
+        if (stayed) this.#awaitAgent();
+        else this.#endClick();
+      },
+      decline: () => {
+        if (click && this.#click === click) this.#endClick();
+        // The press was on the older offer, not on something newer than this one.
+        else if (!this.#click?.offered) this.#checkPlace();
+      },
+    };
   }
 
   #noneFromNow(): () => boolean {
@@ -128,12 +430,12 @@ export class AgentActivityController {
    */
   takeNotificationTarget(expected: AgentKeyView, ended = false): boolean {
     if (this.#state.notificationTarget !== expected) return false;
-    const { notificationTarget: _target, ...rest } = this.#state;
-    this.#app.setState(rest);
-    return (
+    this.#clearTarget();
+    const current =
       this.#app.workspace.choices === this.#atNotice.choices &&
-      (ended || !this.#app.questionCame(this.#atNotice.question))
-    );
+      (ended || !this.#app.questionCame(this.#atNotice.question));
+    if (!current || ended) this.#endClick();
+    return current;
   }
 
   /**
@@ -174,8 +476,7 @@ export class AgentActivityController {
   openObservedNotice(ref: ObservedRunRef): void {
     this.#cancelObserved?.();
     const { observedRuns, workspace } = this.#app;
-    const { notificationTarget, ...rest } = this.#state;
-    if (notificationTarget) this.#app.setState(rest);
+    this.#endClick();
     this.#app.savedWorkspaces.supersede();
     if (observedRuns.resolve(ref)?.live) {
       this.#showObserved(ref);
@@ -248,6 +549,25 @@ export class AgentActivityController {
     }
     return undefined;
   }
+
+  /** Follows the open panes and what each holds. */
+  subscribePanes = (listener: () => void): (() => void) => {
+    let panes: (() => void)[] = [];
+    const watchPanes = () => {
+      for (const stop of panes) stop();
+      panes = [];
+      this.#app.workspace.forEachTerminal((terminal) => panes.push(terminal.subscribe(listener)));
+    };
+    watchPanes();
+    const stopWorkspace = this.#app.workspace.subscribe(() => {
+      watchPanes();
+      listener();
+    });
+    return () => {
+      stopWorkspace();
+      for (const stop of panes) stop();
+    };
+  };
 
   /** As {@link agentPane}, only while the agent runs or starts there. O(p). */
   plainAgentPane(key: AgentKeyView): { tab: Tab; pane: PaneId } | undefined {
@@ -448,5 +768,9 @@ export class AgentActivityController {
     this.#cancelObserved?.();
     this.#stopConversations?.();
     this.#stopSeenWatch?.();
+    // The next page needs it again.
+    this.#click?.stopPane?.();
+    this.#click?.stop();
+    this.#click = undefined;
   }
 }

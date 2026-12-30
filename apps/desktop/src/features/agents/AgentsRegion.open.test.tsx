@@ -8,6 +8,7 @@
 
 import "@/app/styles.css";
 
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { cdp, page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
@@ -20,12 +21,20 @@ import { FOCUSABLE, shown as onScreen } from "@/design/focus.ts";
 import { fakeFiles } from "@/ipc/fake-files.ts";
 import { FakeLifecycle } from "@/ipc/fake-lifecycle.ts";
 import { type FilesClient } from "@/ipc/files.ts";
+import { FakeProjectFilesClient } from "@/ipc/fake-project-files.ts";
+import { EditorStore } from "@/features/editor/editor-store.ts";
 import { hostKey, projectKey } from "@/features/hosts/tree-state.ts";
 import { FakeAgents, fakeAgents } from "@/ipc/fake-agents.ts";
 import type { AgentKeyView } from "@/ipc/agents.ts";
 import { fakeSessions } from "@/ipc/fake.ts";
-import { type LiveSessionView, type PromptKind, SessionCommandError } from "@/ipc/index.ts";
+import {
+  type LiveSessionView,
+  type PromptKind,
+  SessionCommandError,
+  type TerminalSession,
+} from "@/ipc/index.ts";
 import type { SessionClient, SessionEvents } from "@/ipc/sessions.ts";
+import type { SavedTabSpec } from "@/ipc/workspaces.ts";
 import { fakeHosts } from "@/ipc/fake-hosts.ts";
 import { fakeProjects } from "@/ipc/fake-projects.ts";
 import { fakeVault } from "@/ipc/fake-vault.ts";
@@ -76,6 +85,8 @@ interface SetupOptions {
   readonly agents?: FakeAgents;
   readonly sessions?: SessionClient;
   readonly store?: ReturnType<typeof fakeWorkspace>;
+  /** False for New local terminal at launch. */
+  readonly restore?: boolean;
 }
 
 async function setup(options: SetupOptions = {}) {
@@ -106,17 +117,17 @@ async function setup(options: SetupOptions = {}) {
   });
   shells.push(app);
   await app.hosts.load();
-  await app.savedWorkspaces.restoreWorkspace(options.store ?? fakeWorkspace());
+  await app.savedWorkspaces.restoreWorkspace(options.store ?? fakeWorkspace(), options.restore);
   await Promise.all([app.projects.load(), app.tree.load()]);
   const host = app.hosts.getSnapshot().view.hosts[0];
   if (!host) throw new Error("the fake saved a host");
   return { app, agents, host, projects, lifecycle };
 }
 
-async function show(app: Workbench, width = 1400) {
+async function show(app: Workbench, width = 1400, editor?: EditorStore) {
   return render(
     <div style={{ width, height: 700 }}>
-      <Root shell={app} />
+      <Root shell={app} {...(editor ? { editor } : {})} />
     </div>,
   );
 }
@@ -124,6 +135,7 @@ async function show(app: Workbench, width = 1400) {
 const region = () => page.getByRole("region", { name: "Agents" });
 const tabMark = (tabId: string) => document.getElementById(`tab-agent-status-${tabId}`);
 const rowButton = (name: string | RegExp) => region().getByRole("button", { name });
+const restoreButton = () => page.getByRole("button", { name: "Restore session" });
 const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 40));
 const waitFor = (check: () => unknown) => vi.waitFor(check, { timeout: 5000 });
 
@@ -226,6 +238,34 @@ async function clickRowOwnPane(app: Workbench, tabId: string, session: string): 
   await waitFor(() => expect(view?.contains(document.activeElement)).toBe(true));
   expect(fakeAgents.starts.length).toBe(starts);
 }
+
+/** Opens `notes.txt` over the tab in front, as a file picked in the tree does. */
+async function openNotes(app: Workbench, editor: EditorStore) {
+  const files = new FakeProjectFilesClient();
+  await files.create("home", "notes.txt", "file");
+  await files.write("home", "notes.txt", "work");
+  editor.open({
+    projectId: "home",
+    projectName: "Home",
+    host: "This computer",
+    hostId: null,
+    scope: { host: null, root: "/home/me", context: "test" },
+    files: {
+      read: (project, path) => files.read(project, path),
+      readRange: (project, path, offset, length) => files.readRange(project, path, offset, length),
+      write: (project, _scope, path, body, { expected }) =>
+        files.save(project, path, body, expected),
+    },
+    path: "notes.txt",
+  });
+  app.tabs.setFileBehind("home", false);
+  const text = page.getByRole("textbox", { name: /notes\.txt/ });
+  await expect.element(text).toHaveFocus();
+  return text;
+}
+
+const selectedTab = () =>
+  document.querySelector<HTMLElement>('[role="tab"][aria-selected="true"][data-tab-id]')!;
 
 describe("Needs input", () => {
   it.each(["pending", "rejected"] as const)(
@@ -613,6 +653,1714 @@ describe("opening an Agents row", () => {
     leave(app);
     lifecycle.openAgentNotice(key);
     await waitFor(() => expect(app.workspace.activeTab?.id).toBe(tabId));
+  });
+
+  describe("while the pane of a reloaded page attaches", () => {
+    const key: AgentKeyView = { hostId: null, runtimeId: "kept", instance: "i" };
+
+    const AGENT = "a".repeat(32);
+    const SHELL = "b".repeat(32);
+
+    /** What was typed in the agent's terminal since `recordAgent`. */
+    const written: string[] = [];
+    beforeEach(() => void written.splice(0));
+    // The fake session shows no screen, so the keys never get as far as it.
+    const recordAgent = (app: Workbench) => {
+      const { pane } = app.agentActivity.agentPane(key)!;
+      app.workspace.terminal(pane)!.terminal.onData((data) => written.push(data));
+    };
+
+    const session = (id = AGENT): TerminalSession => ({
+      id,
+      ...(id === AGENT ? { agentKey: key } : {}),
+      write: () => Promise.resolve(),
+      writeBytes: () => Promise.resolve(),
+      resize: () => Promise.resolve(),
+      acknowledge: () => Promise.resolve(),
+      close: () => Promise.resolve(),
+    });
+
+    /**
+     * The agent's tab, kept for `reason`, behind a shell's. Without a
+     * `reason` only the shell's was kept, with its session.
+     */
+    async function kept(reason?: "plainAgent" | "notRestorable") {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      fakeAgents.restore(key, "claude-code");
+      const workspace = fakeWorkspace();
+      const tab = { title: "", hostId: null, projectId: "home", folder: null };
+      await workspace.save({
+        tabs: [
+          ...(reason
+            ? [
+                {
+                  ...tab,
+                  id: "agent",
+                  kind: "agent" as const,
+                  tree: {
+                    kind: "pane" as const,
+                    launch: {
+                      kind: "unavailable" as const,
+                      label: "work",
+                      reason,
+                      conversation: null,
+                    },
+                    session: AGENT,
+                  },
+                },
+              ]
+            : []),
+          {
+            ...tab,
+            id: "shell",
+            kind: "terminal",
+            tree: {
+              kind: "pane",
+              launch: { kind: "local", folder: null },
+              ...(reason ? {} : { session: SHELL }),
+            },
+          },
+        ],
+        activeTab: "shell",
+        selections: [],
+      });
+      const answer: {
+        resolve?: (session: TerminalSession) => void;
+        reject?: (error: Error) => void;
+      } = {};
+      const attached = new Promise<TerminalSession>((resolve, reject) => {
+        Object.assign(answer, { resolve, reject });
+      });
+      const live: LiveSessionView = {
+        id: AGENT,
+        kind: "local",
+        hostId: null,
+        outlives: true,
+        runsAgent: true,
+        agent: { key, cli: "claude-code", project: null, conversation: null },
+        end: null,
+        seen: false,
+      };
+      const list = vi.fn<() => Promise<LiveSessionView[]>>().mockResolvedValue([live]);
+      const sessions: SessionClient = {
+        open: (...args) => fakeSessions.open(...args),
+        list,
+        attach: (id) => (reason || id === SHELL ? attached : Promise.resolve(session())),
+      };
+      return { workspace, sessions, list, answer };
+    }
+
+    /**
+     * Loads while the sessions cannot be listed, nor when the notice is
+     * clicked, but can be the next time. `before` runs before the click.
+     */
+    async function reload(
+      reason?: "plainAgent" | "notRestorable",
+      before?: () => Promise<unknown>,
+    ) {
+      const { workspace, sessions, list, answer } = await kept(reason);
+      for (let once = 0; once < 2; once += 1)
+        list.mockRejectedValueOnce(new Error("Too many lists"));
+      const { app, lifecycle } = await setup({ store: workspace, sessions });
+      const tabId = app.workspace.getSnapshot().tabs[0]!.id;
+      expect(app.workspace.activeTab?.id === tabId).toBe(reason === undefined);
+      const toast = vi.spyOn(app, "toast");
+      const showTab = vi.spyOn(app.tabs, "showTab");
+      const shown = () => showTab.mock.calls.map(([id]) => id);
+      await show(app);
+      await waitFor(() => expect(app.agentSessions?.getSnapshot().loaded).toBe(true));
+      await before?.();
+      lifecycle.openAgentNotice(key);
+      await waitFor(() => expect(app.agentActivity.waitsForPane).toBe(true));
+      expect(app.getState().notificationTarget).toEqual(key);
+      expect(toast.mock.calls).toEqual([["Too many lists", { kind: "error" }]]);
+      toast.mockClear();
+      expect(shown()).toEqual([]);
+      // A page that reloads now gets the click again.
+      expect(lifecycle.doneClicks).toEqual([]);
+      return { app, answer, lifecycle, tabId, toast, showTab, shown };
+    }
+
+    it.each(["plainAgent", "notRestorable"] as const)(
+      "keeps the click, then shows the tab kept as %s once",
+      async (reason) => {
+        const { app, answer, lifecycle, tabId, toast, shown } = await reload(reason);
+        answer.resolve?.(session());
+        await waitFor(() => expect(app.workspace.activeTab?.id).toBe(tabId));
+        expect(app.getState().notificationTarget).toBeUndefined();
+        await settle();
+        expect(shown()).toEqual([tabId]);
+        expect(toast).not.toHaveBeenCalled();
+        expect(app.agentActivity.agentPane(key)?.tab.id).toBe(tabId);
+        expect(lifecycle.doneClicks).toEqual([1]);
+      },
+    );
+
+    it("keeps the click until a session without a tab got one", async () => {
+      const { app, answer, tabId: shellTab, toast, shown } = await reload();
+      answer.resolve?.(session(SHELL));
+      await waitFor(() => expect(app.getState().notificationTarget).toBeUndefined());
+      const tabId = app.agentActivity.agentPane(key)?.tab.id;
+      expect(tabId).toBeDefined();
+      expect(tabId).not.toBe(shellTab);
+      expect(app.workspace.activeTab?.id).toBe(tabId);
+      await settle();
+      expect(shown()).toEqual([tabId]);
+      expect(toast).not.toHaveBeenCalled();
+    });
+
+    it("drops the click when a session without a tab ended before it got one", async () => {
+      const { app, lifecycle, toast, shown } = await reload();
+      fakeAgents.remove(key);
+      await waitFor(() => expect(app.getState().notificationTarget).toBeUndefined());
+      expect(lifecycle.doneClicks).toEqual([1]);
+      expect(toast.mock.calls).toEqual([["This agent session has ended"]]);
+      expect(shown()).toEqual([]);
+    });
+
+    it("opens a later click at once and drops the one that waits", async () => {
+      const { app, answer, lifecycle, toast, showTab, shown } = await reload("plainAgent");
+      expect(
+        app.tabs.openPlainAgent({ ...startRequest, hostId: null }, "ready", "This computer").ok,
+      ).toBe(true);
+      const readyTab = app.workspace.activeTab!.id;
+      const { key: ready } = await agentIn(app, readyTab);
+      leave(app);
+      showTab.mockClear();
+      lifecycle.openAgentNotice(ready);
+      await waitFor(() => expect(app.workspace.activeTab?.id).toBe(readyTab));
+      expect(app.getState().notificationTarget).toBeUndefined();
+      // The one that waits is between two others here.
+      for (const clicked of [ready, key, ready]) lifecycle.openAgentNotice(clicked);
+      await waitFor(() => expect(app.getState().notificationTarget).toBeUndefined());
+      answer.resolve?.(session());
+      await waitFor(() => expect(app.agentActivity.agentPane(key)).toBeDefined());
+      await settle();
+      expect(app.workspace.activeTab?.id).toBe(readyTab);
+      expect(new Set(shown())).toEqual(new Set([readyTab]));
+      expect(toast).not.toHaveBeenCalled();
+      expect(lifecycle.doneClicks).toEqual([1, 2, 3, 4, 5]);
+    });
+
+    /** Lets the agent's pane attach, which must not take the shell's place. */
+    async function attachBehind(
+      app: Workbench,
+      answer: { resolve?: (s: TerminalSession) => void },
+    ) {
+      const front = app.workspace.activeTab?.id;
+      answer.resolve?.(session());
+      await waitFor(() => expect(app.agentActivity.agentPane(key)).toBeDefined());
+      recordAgent(app);
+      await settle();
+      expect(app.workspace.activeTab?.id).toBe(front);
+    }
+
+    it("drops the click once the person types in another terminal", async () => {
+      const { app, answer, lifecycle, shown } = await reload("plainAgent");
+      const shell = app.workspace.terminal(app.workspace.activeTab!.focused)!.terminal;
+      const typed: string[] = [];
+      shell.onData((data) => typed.push(data));
+      shell.focus();
+      await userEvent.keyboard("echo ");
+      expect(app.getState().notificationTarget).toBeUndefined();
+      expect(lifecycle.doneClicks).toEqual([1]);
+      await attachBehind(app, answer);
+      await userEvent.keyboard("test{Enter}");
+      expect(typed.join("")).toBe("echo test\r");
+      expect(written).toEqual([]);
+      expect(shown()).toEqual([]);
+    });
+
+    it.each([
+      ["{Tab}", "More host actions"],
+      ["{Shift>}{Tab}{/Shift}", "This computer"],
+    ])("drops the click once %s from %s puts the keyboard in Search hosts", async (keys, from) => {
+      const search = page.getByRole("searchbox", { name: "Search hosts" });
+      const { app, answer, lifecycle, shown } = await reload("plainAgent", async () => {
+        await page.getByRole("button", { name: "More host actions" }).click();
+        await page.getByRole("menuitem", { name: "Search hosts" }).click();
+        await expect.element(search).toHaveFocus();
+      });
+      const left =
+        keys === "{Tab}"
+          ? page.getByRole("button", { name: from })
+          : page.getByRole("treeitem", { name: new RegExp(from) }).first();
+      const element = left.element();
+      if (!(element instanceof HTMLElement)) throw new Error("not an HTML element");
+      element.focus();
+      expect(app.getState().notificationTarget).toEqual(key);
+      await userEvent.keyboard(keys);
+      await expect.element(search).toHaveFocus();
+      expect(app.getState().notificationTarget).toBeUndefined();
+      expect(lifecycle.doneClicks).toEqual([1]);
+      await attachBehind(app, answer);
+      await userEvent.keyboard("dev");
+      await expect.element(search).toHaveValue("dev");
+      expect(written).toEqual([]);
+      expect(shown()).toEqual([]);
+    });
+
+    it("drops the click once the person picks the tab in front", async () => {
+      const { app, answer } = await reload("plainAgent");
+      await page.getByRole("tab", { selected: true }).first().click();
+      expect(app.getState().notificationTarget).toBeUndefined();
+      await attachBehind(app, answer);
+    });
+
+    it("drops the click once the person picks the row of the tab in front", async () => {
+      const { app, answer } = await reload("plainAgent");
+      app.tree.setOpen(hostKey(null), true);
+      app.tree.setOpen(projectKey("home"), true);
+      const row = () =>
+        document.querySelector(`[role="treeitem"][data-key="t:${app.workspace.activeTab!.id}"]`);
+      await expect.poll(row).toBeVisible();
+      expect(app.getState().notificationTarget).toEqual(key);
+      await userEvent.click(row()!);
+      expect(app.getState().notificationTarget).toBeUndefined();
+      await attachBehind(app, answer);
+    });
+
+    it.each(["click on its row", "Enter on its row", "Enter on its tab", "a pane command"])(
+      "leaves the keyboard to the tab in front when the list comes right after %s",
+      async (pick) => {
+        const { app, answer, lifecycle, showTab } = await reload("plainAgent");
+        const front = app.workspace.activeTab!;
+        app.tree.setOpen(hostKey(null), true);
+        app.tree.setOpen(projectKey("home"), true);
+        const selector = pick.endsWith("tab")
+          ? `[role="tab"][data-tab-id="${front.id}"]`
+          : `[role="treeitem"][data-key="t:${front.id}"]`;
+        await expect.poll(() => document.querySelector(selector)).toBeVisible();
+        const element = document.querySelector<HTMLElement>(selector)!;
+        element.focus();
+        const typed: string[] = [];
+        app.workspace.terminal(front.focused)!.terminal.onData((data) => typed.push(data));
+        showTab.mockClear();
+        if (pick.startsWith("click")) element.click();
+        else if (pick.startsWith("Enter"))
+          element.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+          );
+        else app.commands.run("tab.moveLeft");
+        // Before the frame in which the terminal gets the keyboard.
+        expect(app.getState().notificationTarget).toBeUndefined();
+        expect(lifecycle.doneClicks).toEqual([1]);
+        await attachBehind(app, answer);
+        // On a busy machine that frame can take a while.
+        const shell = app.workspace.terminal(front.focused)!.terminal.element;
+        await waitFor(() => expect(shell?.contains(document.activeElement)).toBe(true));
+        await userEvent.keyboard("dev");
+        expect(typed.join("")).toBe("dev");
+        expect(written).toEqual([]);
+      },
+    );
+
+    it.each(["a press", "a screen reader"])(
+      "leaves the keyboard in Find when %s puts it there as the agent opens",
+      async (by) => {
+        const { app, answer, lifecycle, tabId } = await reload("plainAgent");
+        answer.resolve?.(session());
+        await waitFor(() => expect(app.workspace.activeTab?.id).toBe(tabId));
+        await settle();
+        recordAgent(app);
+        expect(app.commands.run("terminal.find").status).toBe("ran");
+        const find = page.getByRole("textbox", { name: "Find", exact: true });
+        await expect.element(find).toBeVisible();
+        const field = find.element();
+        if (!(field instanceof HTMLElement)) throw new Error("not an HTML element");
+        app.workspace.terminal(app.workspace.activeTab!.focused)!.focus();
+        const focusLater = app.focusActivePane.bind(app);
+        const asked = vi.spyOn(app, "focusActivePane").mockImplementation((mayFocus) => {
+          focusLater(mayFocus);
+          // Before the next frame.
+          queueMicrotask(() => {
+            if (by === "a press")
+              field.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+            field.focus();
+          });
+        });
+        lifecycle.openAgentNotice(key);
+        await waitFor(() => expect(lifecycle.doneClicks).toEqual([1, 2]));
+        expect(asked).toHaveBeenCalled();
+        await settle();
+        await expect.element(find).toHaveFocus();
+        await userEvent.keyboard("dev");
+        await expect.element(find).toHaveValue("dev");
+        expect(written).toEqual([]);
+      },
+    );
+
+    it.each(["a click", "Enter"])(
+      "shows the file again once a preview picked with %s closes",
+      async (pick) => {
+        const { workspace, sessions, answer } = await kept("plainAgent");
+        answer.resolve?.(session());
+        const { app } = await setup({ store: workspace, sessions });
+        const editor = new EditorStore();
+        await show(app, 1400, editor);
+        const front = app.workspace.activeTab!.id;
+        app.tabs.openPreview({ id: "home", host: null });
+        const preview = app.workspace.activeTab!.id;
+        app.tabs.showTab(front);
+        await settle();
+        const text = await openNotes(app, editor);
+        const tab = document.querySelector<HTMLElement>(`[role="tab"][data-tab-id="${preview}"]`)!;
+        if (pick === "a click") await userEvent.click(tab);
+        else {
+          tab.focus();
+          await userEvent.keyboard("{Enter}");
+        }
+        expect(app.workspace.activeTab?.id).toBe(preview);
+        await expect.element(text).not.toBeInTheDocument();
+        app.workspace.closeTab(preview);
+        await expect.element(text).toBeVisible();
+        app.tabs.showTab(front);
+        await expect.element(text).not.toBeInTheDocument();
+      },
+    );
+
+    it("keeps the keyboard in Needs input opened while the click waits", async () => {
+      const { app, answer, lifecycle, shown } = await reload("plainAgent");
+      fakeAgents.report(key, { activity: "needsInput", inputKind: "question", changedMs: 100 });
+      await page.getByRole("button", { name: /^1 needs? attention$/ }).click();
+      const flyout = page.getByRole("dialog", { name: "Needs input", exact: true });
+      await expect.element(flyout.getByRole("button").first()).toHaveFocus();
+      await attachBehind(app, answer);
+      await userEvent.keyboard("{ArrowDown}");
+      expect(flyout.element().contains(document.activeElement)).toBe(true);
+      expect(shown()).toEqual([]);
+      expect(lifecycle.doneClicks).toEqual([1]);
+      expect(written).toEqual([]);
+    });
+
+    it("keeps the keyboard in Needs input that opens as the agent does", async () => {
+      const { app, answer, lifecycle, tabId } = await reload("plainAgent");
+      answer.resolve?.(session());
+      await waitFor(() => expect(app.workspace.activeTab?.id).toBe(tabId));
+      await settle();
+      recordAgent(app);
+      const opener = page.getByRole("button", { name: "Nothing needs attention" }).element();
+      if (!(opener instanceof HTMLElement)) throw new Error("not an HTML element");
+      opener.focus();
+      opener.click();
+      lifecycle.openAgentNotice(key);
+      const flyout = page.getByRole("dialog", { name: "Needs input", exact: true });
+      await expect.element(flyout).toBeVisible();
+      await settle();
+      expect(flyout.element().contains(document.activeElement)).toBe(true);
+      await userEvent.keyboard("{ArrowDown}");
+      expect(lifecycle.doneClicks).toEqual([1, 2]);
+      expect(written).toEqual([]);
+    });
+
+    it("drops the click once a press that began before it picks the tab in front", async () => {
+      const { app, answer, lifecycle } = await reload("plainAgent", async () => {
+        selectedTab().dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+      });
+      selectedTab().click();
+      expect(app.getState().notificationTarget).toBeUndefined();
+      expect(lifecycle.doneClicks).toEqual([1]);
+      await attachBehind(app, answer);
+    });
+
+    it("drops the click once a screen reader moves the keyboard to Search hosts", async () => {
+      const search = page.getByRole("searchbox", { name: "Search hosts" });
+      const { app, answer, lifecycle } = await reload("plainAgent", async () => {
+        await page.getByRole("button", { name: "More host actions" }).click();
+        await page.getByRole("menuitem", { name: "Search hosts" }).click();
+        await search.fill("dev");
+      });
+      const field = search.element();
+      if (!(field instanceof HTMLElement)) throw new Error("not an HTML element");
+      // The window gets the focus back, and with it the field that had it.
+      field.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+      expect(app.getState().notificationTarget).toEqual(key);
+      const row = document.querySelector<HTMLElement>('[role="treeitem"]')!;
+      row.focus();
+      expect(app.getState().notificationTarget).toEqual(key);
+      field.focus();
+      expect(app.getState().notificationTarget).toBeUndefined();
+      expect(lifecycle.doneClicks).toEqual([1]);
+      await attachBehind(app, answer);
+      await expect.element(search).toHaveFocus();
+    });
+
+    it("keeps the click for the next page while the sessions cannot be listed", async () => {
+      const { workspace, sessions, list, answer } = await kept();
+      const listed = await list();
+      list.mockRejectedValue(new Error("Too many lists"));
+      const first = await setup({ store: workspace, sessions });
+      const toast = vi.spyOn(first.app, "toast");
+      const page1 = await show(first.app);
+      const front = first.app.workspace.activeTab?.id;
+      first.lifecycle.openAgentNotice(key);
+      answer.resolve?.(session(SHELL));
+      await waitFor(() => expect(toast).toHaveBeenCalledOnce());
+      fakeAgents.report(key, { activity: "working" });
+      await settle();
+      expect(toast.mock.calls).toEqual([["Too many lists", { kind: "error" }]]);
+      expect(first.app.workspace.activeTab?.id).toBe(front);
+      expect(first.lifecycle.doneClicks).toEqual([]);
+      await page1.unmount();
+      shells.splice(shells.indexOf(first.app), 1);
+      first.app.dispose();
+      expect(first.lifecycle.doneClicks).toEqual([]);
+
+      list.mockResolvedValue(listed);
+      const next = await setup({ store: workspace, sessions });
+      await show(next.app);
+      next.lifecycle.openAgentNotice(key);
+      await waitFor(() => expect(next.lifecycle.doneClicks).toEqual([1]));
+      const pane = next.app.agentActivity.agentPane(key);
+      expect(pane).toBeDefined();
+      expect(next.app.workspace.activeTab?.id).toBe(pane?.tab.id);
+    });
+
+    it.each(["typed in it", "clicked its row under Hosts", "did nothing"])(
+      "shows the right tab after Restore session when the person %s while it loads",
+      async (did) => {
+        const stays = did !== "did nothing";
+        const typing = did === "typed in it";
+        const { workspace, sessions, answer } = await kept("plainAgent");
+        const { workspace: saved } = await workspace.load();
+        await workspace.save({ ...saved, activeTab: "agent" });
+        workspace.relaunch();
+        const { app, lifecycle } = await setup({ store: workspace, sessions, restore: false });
+        await show(app);
+        const front = app.workspace.activeTab!;
+        const typed: string[] = [];
+        const shell = app.workspace.terminal(front.focused)!.terminal;
+        shell.onData((data) => typed.push(data));
+        await waitFor(() => expect(app.agentSessions?.getSnapshot().loaded).toBe(true));
+        lifecycle.openAgentNotice(key);
+        const load = workspace.load.bind(workspace);
+        let go!: () => void;
+        const held = new Promise<void>((resolve) => (go = resolve));
+        vi.spyOn(workspace, "load").mockImplementation(() => held.then(load));
+        await page.getByRole("button", { name: "Restore session" }).click();
+        if (typing) {
+          await userEvent.click(document.querySelector(`[role="tab"][data-tab-id="${front.id}"]`)!);
+        } else if (stays) {
+          app.tree.setOpen(hostKey(null), true);
+          app.tree.setOpen(projectKey("home"), true);
+          const row = await vi.waitUntil(() =>
+            document.querySelector(`[role="treeitem"][data-key="t:${front.id}"]`),
+          );
+          await userEvent.click(row);
+        }
+        if (stays)
+          await waitFor(() => {
+            if (!shell.element?.contains(document.activeElement))
+              throw new Error("no keyboard yet");
+          });
+        if (typing) await userEvent.keyboard("echo ");
+        go();
+        await waitFor(() => expect(app.agentActivity.agentPane(key)).toBeDefined());
+        answer.resolve?.(session());
+        recordAgent(app);
+        await settle();
+        if (stays) await userEvent.keyboard("test{Enter}");
+        const agent = app.agentActivity.agentPane(key)?.tab.id;
+        expect(app.workspace.activeTab?.id).toBe(stays ? front.id : agent);
+        expect(typed.join("")).toBe(`${typing ? "echo " : ""}${stays ? "test\r" : ""}`);
+        expect(written).toEqual([]);
+        expect(lifecycle.doneClicks).toEqual([1]);
+      },
+    );
+
+    it.each(["as the agent opens", "with the click"])(
+      "leaves the keyboard to a menu that opens %s",
+      async (when) => {
+        const { app, answer, lifecycle, tabId } = await reload("plainAgent");
+        answer.resolve?.(session());
+        await waitFor(() => expect(app.workspace.activeTab?.id).toBe(tabId));
+        await settle();
+        recordAgent(app);
+        const opener = page.getByRole("button", { name: "More host actions" }).element();
+        if (!(opener instanceof HTMLElement)) throw new Error("not an HTML element");
+        const press = () => {
+          opener.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+          opener.focus();
+          opener.click();
+        };
+        const focusLater = app.focusActivePane.bind(app);
+        const asked = vi.spyOn(app, "focusActivePane").mockImplementation((mayFocus) => {
+          focusLater(mayFocus);
+          if (when === "as the agent opens") press();
+        });
+        if (when === "with the click") press();
+        lifecycle.openAgentNotice(key);
+        const menu = page.getByRole("menu");
+        await expect.element(menu).toBeVisible();
+        await settle();
+        const items = menu.getByRole("menuitem");
+        await expect.element(items.first()).toHaveFocus();
+        await userEvent.keyboard("{ArrowDown}");
+        await expect.element(items.nth(1)).toHaveFocus();
+        await userEvent.keyboard("{ArrowUp}{Enter}");
+        await expect.element(page.getByRole("searchbox", { name: "Search hosts" })).toHaveFocus();
+        expect(lifecycle.doneClicks).toEqual([1, 2]);
+        expect(asked.mock.calls.length > 0).toBe(when === "as the agent opens");
+        await settle();
+        expect(written).toEqual([]);
+      },
+    );
+
+    it.each([
+      "a notification",
+      "a click on its row",
+      "Enter on its row",
+      "Open in its menu",
+      "its row under Hosts",
+      "Needs input",
+    ])("shows the agent in place of the file open over its own tab from %s", async (from) => {
+      const { workspace, sessions, answer } = await kept("plainAgent");
+      answer.resolve?.(session());
+      const { app, lifecycle } = await setup({ store: workspace, sessions });
+      const editor = new EditorStore();
+      await show(app, 1400, editor);
+      lifecycle.openAgentNotice(key);
+      await waitFor(() => expect(lifecycle.doneClicks).toEqual([1]));
+      const tab = app.workspace.activeTab?.id;
+      expect(app.agentActivity.agentPane(key)?.tab.id).toBe(tab);
+      recordAgent(app);
+      await openNotes(app, editor);
+      const row = region()
+        .getByRole("button", { name: /Claude Code,/ })
+        .first();
+      if (from === "a notification") lifecycle.openAgentNotice(key);
+      else if (from === "a click on its row") await row.click();
+      else if (from === "Enter on its row") {
+        const element = row.element();
+        if (!(element instanceof HTMLElement)) throw new Error("not an HTML element");
+        element.focus();
+        await userEvent.keyboard("{Enter}");
+      } else if (from === "Open in its menu") {
+        await region()
+          .getByRole("button", { name: /actions/i })
+          .first()
+          .click();
+        await page.getByRole("menuitem", { name: "Open", exact: true }).click();
+      } else if (from === "Needs input") {
+        fakeAgents.report(key, { activity: "needsInput", inputKind: "question", changedMs: 100 });
+        await page.getByRole("button", { name: /^1 needs? attention$/ }).click();
+        await page
+          .getByRole("dialog", { name: "Needs input", exact: true })
+          .getByRole("button", { name: /Claude Code/ })
+          .first()
+          .click();
+      } else {
+        app.tree.setOpen(hostKey(null), true);
+        app.tree.setOpen(projectKey("home"), true);
+        const item = await vi.waitFor(() => {
+          const found = document.querySelector(`[role="treeitem"][data-key="t:${tab}"]`);
+          if (!found) throw new Error("the row is not there yet");
+          return found;
+        });
+        await userEvent.click(item);
+      }
+      await waitFor(() =>
+        expect(app.activeController()?.terminal.element?.contains(document.activeElement)).toBe(
+          true,
+        ),
+      );
+      await userEvent.keyboard("dev");
+      expect(written.join("")).toBe("dev");
+      expect(app.workspace.activeTab?.id).toBe(tab);
+      expect(editor.getSnapshot().docs.get("home")).toMatchObject({ dirty: false });
+    });
+
+    it("drops the click once a press opens the palette, which has a field", async () => {
+      const { app, answer } = await reload("plainAgent");
+      await page.getByRole("button", { name: /Search commands/ }).click();
+      await expect.element(page.getByRole("combobox")).toHaveFocus();
+      expect(app.getState().notificationTarget).toBeUndefined();
+      await attachBehind(app, answer);
+      await expect.element(page.getByRole("combobox")).toHaveFocus();
+    });
+
+    it("drops the click once the person presses anywhere, not for a tab that opens by itself", async () => {
+      const { app, answer } = await reload("plainAgent");
+      app.workspace.newTab(HOME_TERMINAL);
+      expect(app.getState().notificationTarget).toEqual(key);
+      await userEvent.click(document.querySelector("header")!, { position: { x: 2, y: 2 } });
+      expect(app.getState().notificationTarget).toBeUndefined();
+      await attachBehind(app, answer);
+    });
+
+    it.each(["{ArrowDown}{Enter}", "{Escape}"])(
+      "leaves the keyboard to a menu opened while the click waits, then takes %s",
+      async (keys) => {
+        const { app, answer, lifecycle, shown } = await reload("plainAgent");
+        await region()
+          .getByRole("button", { name: /actions/i })
+          .first()
+          .click();
+        const menu = page.getByRole("menu");
+        await expect.element(menu).toBeVisible();
+        await attachBehind(app, answer);
+        expect(lifecycle.doneClicks).toEqual([1]);
+        expect(menu.element().contains(document.activeElement)).toBe(true);
+        await userEvent.keyboard(keys);
+        await settle();
+        expect(shown()).toEqual([]);
+        expect(written).toEqual([]);
+      },
+    );
+
+    it("forgets the click once the person types instead of restoring", async () => {
+      const { workspace, sessions } = await kept("plainAgent");
+      workspace.relaunch();
+      const { app, lifecycle } = await setup({ store: workspace, sessions, restore: false });
+      await show(app);
+      lifecycle.openAgentNotice(key);
+      await expect.element(page.getByRole("button", { name: "Restore session" })).toBeVisible();
+      app.workspace.terminal(app.workspace.activeTab!.focused)!.terminal.focus();
+      await userEvent.keyboard("ls");
+      expect(lifecycle.doneClicks).toEqual([1]);
+    });
+
+    it("forgets the click once the person dismisses the offer, but not a later one", async () => {
+      const { workspace, sessions } = await kept("plainAgent");
+      workspace.relaunch();
+      const { app, lifecycle } = await setup({ store: workspace, sessions, restore: false });
+      await show(app);
+      const offer = page.getByRole("button", { name: "Restore session" });
+      const dismiss = page.getByRole("button", { name: "Dismiss" });
+      lifecycle.openAgentNotice(key);
+      await expect.element(offer).toBeVisible();
+      expect(lifecycle.doneClicks).toEqual([]);
+      await dismiss.last().click();
+      expect(lifecycle.doneClicks).toEqual([1]);
+      await expect.element(offer).not.toBeInTheDocument();
+      lifecycle.openAgentNotice(key);
+      await expect.element(offer).toBeVisible();
+      lifecycle.openAgentNotice(key);
+      await expect.poll(() => offer.elements().length).toBe(2);
+      expect(lifecycle.doneClicks).toEqual([1, 2]);
+      await dismiss.nth(dismiss.elements().length - 2).click();
+      await expect.poll(() => offer.elements().length).toBe(1);
+      expect(lifecycle.doneClicks).toEqual([1, 2]);
+      await dismiss.last().click();
+      expect(lifecycle.doneClicks).toEqual([1, 2, 3]);
+    });
+
+    it("drops the click once the person opens Hosts on a phone", async () => {
+      const { app, answer, lifecycle } = await reload("plainAgent");
+      try {
+        await page.viewport(390, 844);
+        const nav = page.getByRole("navigation", { name: "Workspace views" });
+        const hosts = nav.getByRole("button", { name: "Hosts" });
+        await hosts.click();
+        expect(app.getState().notificationTarget).toBeUndefined();
+        expect(lifecycle.doneClicks).toEqual([1]);
+        await attachBehind(app, answer);
+        await expect.element(hosts).toHaveAttribute("aria-current", "page");
+      } finally {
+        await page.viewport(1200, 760);
+      }
+    });
+
+    /** A relaunch whose saved workspace shows `front`, its next read held until `go`. */
+    async function heldRestore(front: "agent" | "shell" = "agent") {
+      const { workspace, sessions, list, answer } = await kept("plainAgent");
+      const { workspace: saved } = await workspace.load();
+      await workspace.save({ ...saved, activeTab: front });
+      workspace.relaunch();
+      const made = await setup({ store: workspace, sessions, restore: false });
+      const load = workspace.load.bind(workspace);
+      let go!: () => void;
+      const held = new Promise<void>((resolve) => (go = resolve));
+      vi.spyOn(workspace, "load").mockImplementation(() => held.then(load));
+      const loaded = () =>
+        waitFor(() => expect(made.app.agentSessions?.getSnapshot().loaded).toBe(true));
+      return { ...made, workspace, sessions, list, answer, go, loaded };
+    }
+
+    it.each([
+      ["Search hosts", "the notice"],
+      ["Find", "the notice"],
+      ["More host actions", "the notice"],
+      ["Needs input", "the notice"],
+      ["Search hosts", "Start"],
+      ["Find", "Start"],
+    ] as const)(
+      "leaves the keyboard in %s, gone to while Restore session of %s loads",
+      async (where, from) => {
+        const { app, lifecycle, answer, go, loaded } = await heldRestore();
+        await show(app);
+        await loaded();
+        await searchHostsShown();
+        const { focused } = app.workspace.activeTab!;
+        app.workspace.terminal(focused)!.focus();
+        await focusIn(focused);
+        if (where === "Find") {
+          app.commands.run("terminal.find");
+          const open = page.getByRole("textbox", { name: "Find" });
+          await vi.waitUntil(() => open.query()?.contains(document.activeElement));
+          app.workspace.terminal(focused)!.focus();
+          await focusIn(focused);
+        }
+        if (from === "the notice") {
+          lifecycle.openAgentNotice(key);
+          await restoreButton().click();
+        } else void app.savedWorkspaces.restoreSession();
+        const field = where === "Search hosts" || where === "Find";
+        let there: Element | null;
+        if (field) {
+          // A screen reader moves it with no key or press.
+          const input =
+            where === "Find" ? page.getByRole("textbox", { name: "Find" }) : searchHosts();
+          there = input.element();
+          if (there instanceof HTMLElement) there.focus();
+        } else {
+          if (where === "Needs input")
+            fakeAgents.report(key, { activity: "needsInput", inputKind: "question", changedMs: 1 });
+          const name = where === "Needs input" ? "1 needs attention" : where;
+          await page.getByRole("button", { name, exact: true }).click();
+          await vi.waitUntil(() =>
+            document.activeElement?.closest('[role="menu"], dialog, [role="dialog"]'),
+          );
+          there = document.activeElement;
+        }
+        go();
+        await waitFor(() => expect(app.agentActivity.agentPane(key)).toBeDefined());
+        answer.resolve?.(session());
+        recordAgent(app);
+        await settle();
+        await settle();
+        expect(document.activeElement).toBe(there);
+        await userEvent.keyboard(field ? "dev" : "{ArrowDown}");
+        const value = there instanceof HTMLInputElement ? there.value : "";
+        expect(value).toBe(field ? "dev" : "");
+        expect(written).toEqual([]);
+        expect(lifecycle.doneClicks).toEqual(from === "the notice" ? [1] : []);
+      },
+    );
+
+    it("ends the click at once when the person picks a tab while Restore session loads", async () => {
+      const { app, lifecycle, go, loaded } = await heldRestore();
+      await show(app);
+      await loaded();
+      lifecycle.openAgentNotice(key);
+      await restoreButton().click();
+      expect(lifecycle.doneClicks).toEqual([]);
+      const { id } = app.workspace.activeTab!;
+      await userEvent.click(document.querySelector(`[role="tab"][data-tab-id="${id}"]`)!);
+      // A page that reloads now does not offer it again.
+      expect(lifecycle.doneClicks).toEqual([1]);
+      go();
+      await waitFor(() => expect(app.agentActivity.agentPane(key)).toBeDefined());
+      await settle();
+      expect(app.workspace.activeTab?.id).toBe(id);
+    });
+
+    it("offers Restore session once in StrictMode", async () => {
+      const { app, lifecycle } = await heldRestore();
+      lifecycle.openAgentNotice(key);
+      await render(
+        <StrictMode>
+          <div style={{ width: 1400, height: 700 }}>
+            <Root shell={app} />
+          </div>
+        </StrictMode>,
+      );
+      await expect.element(restoreButton().first()).toBeVisible();
+      await settle();
+      expect(restoreButton().elements()).toHaveLength(1);
+      expect(lifecycle.doneClicks).toEqual([]);
+    });
+
+    it.each([
+      ["the workspace is read", "{Enter}"],
+      ["the workspace is read", " "],
+      ["the pane attaches", "{Enter}"],
+      ["the pane attaches", " "],
+    ])(
+      "keeps the click for a page that reloads while %s, with Restore session pressed by the key %j",
+      async (when, press) => {
+        const { app, lifecycle, workspace, sessions, list, answer, go, loaded } =
+          await heldRestore();
+        const listed = await list();
+        list.mockRejectedValue(new Error("Too many lists"));
+        lifecycle.openAgentNotice(key);
+        const page1 = await show(app);
+        await loaded();
+        await expect.element(restoreButton()).toBeVisible();
+        const all = Array.from(document.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(onScreen);
+        all[all.findIndex((one) => one === restoreButton().element()) - 1]!.focus();
+        await userEvent.keyboard("{Tab}");
+        await expect.element(restoreButton()).toHaveFocus();
+        await userEvent.keyboard(press);
+        await settle();
+        const reading = when === "the workspace is read";
+        if (!reading) {
+          go();
+          await vi.waitUntil(() => app.workspace.getSnapshot().tabs.length > 1);
+          await vi.waitUntil(() => workspace.saves > 1);
+        }
+        expect(lifecycle.doneClicks).toEqual([]);
+        await page1.unmount();
+        shells.splice(shells.indexOf(app), 1);
+        app.dispose();
+        expect(lifecycle.doneClicks).toEqual([]);
+
+        go();
+        list.mockResolvedValue(listed);
+        const next = await setup({ store: workspace, sessions, restore: false });
+        next.lifecycle.openAgentNotice(key);
+        await show(next.app);
+        if (reading) {
+          await restoreButton().click();
+          await vi.waitUntil(() => next.app.agentActivity.agentPane(key) !== undefined);
+        }
+        answer.resolve?.(session());
+        await waitFor(() => {
+          const pane = next.app.agentActivity.agentPane(key);
+          expect(pane).toBeDefined();
+          expect(next.app.workspace.activeTab?.id).toBe(pane?.tab.id);
+        });
+        await settle();
+        expect(next.lifecycle.doneClicks).toEqual([1]);
+      },
+    );
+
+    /** The page after a reload gets the click, shows the agent and is done with it once. */
+    async function opensOnNextPage(
+      workspace: ReturnType<typeof fakeWorkspace>,
+      sessions: SessionClient,
+      attach: () => void,
+    ) {
+      const next = await setup({ store: workspace, sessions, restore: false });
+      expect(next.app.workspace.activeTab?.id).not.toBe(
+        next.app.agentActivity.agentPane(key)?.tab.id,
+      );
+      next.lifecycle.openAgentNotice(key);
+      await show(next.app);
+      await waitFor(() => {
+        const pane = next.app.agentActivity.agentPane(key);
+        expect(pane).toBeDefined();
+        expect(next.app.workspace.activeTab?.id).toBe(pane?.tab.id);
+      });
+      await settle();
+      expect(next.lifecycle.doneClicks).toEqual([]);
+      attach();
+      await waitFor(() => expect(next.lifecycle.doneClicks).toEqual([1]));
+      await settle();
+      expect(next.lifecycle.doneClicks).toEqual([1]);
+    }
+
+    it.each(["attaches", "is saved in front"])(
+      "keeps the click for a page that reloads before the agent it shows %s",
+      async (until) => {
+        const { workspace, sessions, answer } = await kept("plainAgent");
+        const save = holdFirstAnswer(workspace);
+        const first = await setup({ store: workspace, sessions });
+        first.lifecycle.openAgentNotice(key);
+        const page1 = await show(first.app);
+        await waitFor(() => {
+          const pane = first.app.agentActivity.agentPane(key);
+          expect(pane).toBeDefined();
+          expect(first.app.workspace.activeTab?.id).toBe(pane?.tab.id);
+        });
+        if (until === "is saved in front") {
+          answer.resolve?.(session());
+          const { focused } = first.app.workspace.activeTab!;
+          await vi.waitUntil(
+            () => first.app.workspace.terminal(focused)?.getStatus().kind === "running",
+          );
+        }
+        await settle();
+        expect(first.lifecycle.doneClicks).toEqual([]);
+        await leavePage(first, page1);
+        save.mockRestore();
+
+        let attached = false;
+        const attach = sessions.attach!.bind(sessions);
+        const again = new Promise<TerminalSession>((resolve) => {
+          answer.resolve = (one) => {
+            attached = true;
+            resolve(one);
+          };
+        });
+        sessions.attach = (id, ...rest) => (id === AGENT ? again : attach(id, ...rest));
+        await opensOnNextPage(workspace, sessions, () => answer.resolve?.(session()));
+        expect(attached).toBe(true);
+      },
+    );
+
+    /**
+     * A shell in front of the running agent, in a window that cannot save the agent in front: the
+     * saves are rejected, or a third tab cannot be read. The agent's notice is clicked, and it
+     * attached.
+     */
+    async function attachedUnsaved(why: string, when = "before the page appears") {
+      const { workspace, sessions, answer } = await kept("plainAgent");
+      const refused = { on: why === "the saves are rejected" };
+      if (!refused.on) {
+        const { workspace: saved } = await workspace.load();
+        const broken: SavedTabSpec = { ...saved.tabs[1]!, id: "broken" };
+        Object.assign(broken, { tree: { kind: "split", children: [] } });
+        await workspace.save({ ...saved, tabs: [...saved.tabs, broken] });
+      }
+      const ends: { agent?: (code: number) => void } = {};
+      const old = sessions.attach!.bind(sessions);
+      sessions.attach = (id, events, ...rest) => {
+        if (id === AGENT) ends.agent = (code) => events.onExit(code);
+        return old(id, events, ...rest);
+      };
+      const save = workspace.save.bind(workspace);
+      const asked = vi
+        .spyOn(workspace, "save")
+        .mockImplementation((spec) =>
+          refused.on && spec.activeTab !== "shell"
+            ? Promise.reject(new Error("disk full"))
+            : save(spec),
+        );
+      const made = await setup({ store: workspace, sessions });
+      const { app, lifecycle } = made;
+      if (when === "before the page appears") lifecycle.openAgentNotice(key);
+      const shownPage = await show(app);
+      if (when !== "before the page appears") {
+        await settle();
+        lifecycle.openAgentNotice(key);
+      }
+      const inFront = () => {
+        const pane = app.agentActivity.agentPane(key);
+        return pane !== undefined && app.workspace.activeTab?.id === pane.tab.id;
+      };
+      await vi.waitUntil(inFront);
+      answer.resolve?.(session());
+      const { focused } = app.workspace.activeTab!;
+      const terminal = app.workspace.terminal(focused)!;
+      await vi.waitUntil(() => terminal.getStatus().kind === "running");
+      await settle();
+      expect(inFront()).toBe(true);
+      expect(workspace.saved?.activeTab).toBe("shell");
+      expect(lifecycle.doneClicks).toEqual([]);
+      const opened = { shownPage, terminal, focused, ends };
+      return { ...made, workspace, sessions, asked, refused, ...opened };
+    }
+
+    /** The next page can save again: it opens the agent and is done with the click once. */
+    async function recovers(workspace: ReturnType<typeof fakeWorkspace>, sessions: SessionClient) {
+      let attach!: (one: TerminalSession) => void;
+      const held = new Promise<TerminalSession>((resolve) => (attach = resolve));
+      const old = sessions.attach!.bind(sessions);
+      sessions.attach = (id, ...rest) => (id === AGENT ? held : old(id, ...rest));
+      await opensOnNextPage(workspace, sessions, () => attach(session()));
+      expect(workspace.saved?.activeTab).toBe("agent");
+    }
+
+    it.each(["before the page appears", "while the agent attaches"])(
+      "keeps the click for the next page when the saves are rejected, clicked %s",
+      async (when) => {
+        const first = await attachedUnsaved("the saves are rejected", when);
+        expect(first.asked).toHaveBeenCalled();
+        await leavePage(first, first.shownPage);
+        first.asked.mockRestore();
+        await recovers(first.workspace, first.sessions);
+      },
+    );
+
+    it.each(["before the page appears", "while the agent attaches"])(
+      "keeps the click for each next page while another tab cannot be read, clicked %s",
+      async (when) => {
+        const first = await attachedUnsaved("another tab cannot be read", when);
+        const { workspace, sessions } = first;
+        await leavePage(first, first.shownPage);
+
+        const second = await setup({ store: workspace, sessions });
+        second.lifecycle.openAgentNotice(key);
+        const page2 = await show(second.app);
+        await waitFor(() =>
+          expect(second.app.workspace.activeTab?.id).toBe(
+            second.app.agentActivity.agentPane(key)?.tab.id,
+          ),
+        );
+        await settle();
+        expect(second.lifecycle.doneClicks).toEqual([]);
+        await leavePage(second, page2);
+        expect(first.asked).not.toHaveBeenCalled();
+        const saved = workspace.saved!;
+        expect(saved.tabs[2]).toMatchObject({
+          id: "broken",
+          tree: { kind: "split", children: [] },
+        });
+
+        await workspace.save({ ...saved, tabs: saved.tabs.slice(0, 2) });
+        await recovers(workspace, sessions);
+      },
+    );
+
+    it("ends the click on the same page once a later save succeeds", async () => {
+      const { app, lifecycle, workspace, refused, focused } =
+        await attachedUnsaved("the saves are rejected");
+      refused.on = false;
+      app.workspace.renamePane(focused, "work");
+      await waitFor(() => expect(lifecycle.doneClicks).toEqual([1]));
+      expect(workspace.saved?.activeTab).toBe("agent");
+    });
+
+    it.each(["the saves are rejected", "another tab cannot be read"])(
+      "keeps the click while the person types in its agent, and ends it for another tab, when %s",
+      async (why) => {
+        const { app, lifecycle, terminal, focused } = await attachedUnsaved(why);
+        terminal.focus();
+        await focusIn(focused);
+        await userEvent.click(document.querySelector(`[data-pane-id="${focused}"]`)!);
+        await userEvent.keyboard("dev");
+        await settle();
+        expect(lifecycle.doneClicks).toEqual([]);
+        const shell = app.workspace.getSnapshot().tabs[1]!.id;
+        await userEvent.click(document.querySelector(`[role="tab"][data-tab-id="${shell}"]`)!);
+        await waitFor(() => expect(lifecycle.doneClicks).toEqual([1]));
+        expect(app.workspace.activeTab?.id).toBe(shell);
+      },
+    );
+
+    it.each(["Search hosts", "More host actions", "Start", "its tab closed"])(
+      "ends the click that waits for a save for %s",
+      async (newer) => {
+        const { app, lifecycle, terminal, focused } = await attachedUnsaved(
+          "another tab cannot be read",
+        );
+        await searchHostsShown();
+        expect(lifecycle.doneClicks).toEqual([1]);
+        lifecycle.openAgentNotice(key);
+        await settle();
+        terminal.focus();
+        await focusIn(focused);
+        await settle();
+        expect(lifecycle.doneClicks).toEqual([1]);
+        if (newer === "Start") app.savedWorkspaces.openStart();
+        else if (newer === "its tab closed") app.workspace.closeTab(app.workspace.activeTab!.id);
+        else await goTo(newer);
+        await waitFor(() => expect(lifecycle.doneClicks).toEqual([1, 2]));
+      },
+    );
+
+    it.each([
+      ["the saves are rejected", "before the page appears"],
+      ["the saves are rejected", "while the agent attaches"],
+      ["another tab cannot be read", "before the page appears"],
+      ["another tab cannot be read", "while the agent attaches"],
+    ])(
+      "ends the click once the person used its agent and went to Find, when %s, clicked %s",
+      async (why, when) => {
+        const first = await attachedUnsaved(why, when);
+        const { app, lifecycle, workspace, sessions, terminal, focused } = first;
+        const typed: string[] = [];
+        terminal.terminal.onData((data) => typed.push(data));
+        await userEvent.click(terminal.terminal.element!);
+        await focusIn(focused);
+        await settle();
+        expect(lifecycle.doneClicks).toEqual([]);
+        await userEvent.keyboard("{Control>}{Shift>}f{/Shift}{/Control}");
+        const find = page.getByRole("textbox", { name: "Find" });
+        await userEvent.click(find);
+        await userEvent.keyboard("dev");
+        await expect.element(find).toHaveValue("dev");
+        await waitFor(() => expect(lifecycle.doneClicks).toEqual([1]));
+        expect(typed).toEqual([]);
+        expect(app.workspace.activeTab?.focused).toBe(focused);
+        await leavePage(first, first.shownPage);
+
+        first.asked.mockRestore();
+        const next = await setup({ store: workspace, sessions });
+        await show(next.app);
+        await settle();
+        expect(next.app.workspace.activeTab?.id).toBe("shell");
+        const agent = next.app.agentActivity.agentPane(key);
+        expect(agent?.tab.id).toBe("agent");
+        expect(next.app.workspace.terminal(agent!.pane)?.getStatus().kind).toBe("running");
+        expect(next.lifecycle.doneClicks).toEqual([]);
+      },
+    );
+
+    it.each(["Find", "the command palette", "a button of the pane", "Hosts by a key"])(
+      "ends the click that waits for a save when the person goes from its agent to %s",
+      async (where) => {
+        const { app, lifecycle, terminal, focused } = await attachedUnsaved(
+          "another tab cannot be read",
+        );
+        terminal.focus();
+        await focusIn(focused);
+        await userEvent.keyboard("d");
+        await settle();
+        expect(lifecycle.doneClicks).toEqual([]);
+        if (where === "Find") app.commands.run("terminal.find");
+        else if (where === "the command palette") app.commands.run("palette.open");
+        else if (where === "a button of the pane") {
+          const pane = document.querySelector(`[data-pane-id="${focused}"]`)!;
+          const button = Object.assign(document.createElement("button"), { textContent: "Extra" });
+          pane.append(button);
+          onTestFinished(() => button.remove());
+          await userEvent.click(button);
+        } else document.querySelector<HTMLElement>('[role="treeitem"][tabindex="0"]')!.focus();
+        await waitFor(() => expect(lifecycle.doneClicks).toEqual([1]));
+      },
+    );
+
+    it.each(["at once", "after a scroll"])(
+      "keeps the click when the person, with the keyboard nowhere, presses its agent %s",
+      async (how) => {
+        const { app, lifecycle, terminal, focused } = await attachedUnsaved(
+          "another tab cannot be read",
+        );
+        const { activeElement } = document;
+        if (activeElement instanceof HTMLElement) activeElement.blur();
+        expect(document.activeElement).toBe(document.body);
+        const { element } = terminal.terminal;
+        if (how === "after a scroll")
+          element!.dispatchEvent(new WheelEvent("wheel", { deltaY: 10, bubbles: true }));
+        await settle();
+        const typed: string[] = [];
+        terminal.terminal.onData((data) => typed.push(data));
+        expect(lifecycle.doneClicks).toEqual([]);
+        await userEvent.click(element!);
+        await focusIn(focused);
+        await userEvent.keyboard("dev");
+        await settle();
+        expect(typed.join("")).toBe("dev");
+        expect(app.workspace.activeTab?.focused).toBe(focused);
+        expect(lifecycle.doneClicks).toEqual([]);
+      },
+    );
+
+    it.each([
+      ["More host actions", "is there"],
+      ["Needs input", "is there"],
+      ["Search hosts", "is there"],
+      ["More host actions", "expired"],
+    ])(
+      "ends the click once the person goes to %s while the offer of Restore session %s",
+      async (where, offer) => {
+        const { app, lifecycle, answer, go, loaded } = await heldRestore();
+        await show(app);
+        await loaded();
+        await searchHostsShown();
+        const { focused } = app.workspace.activeTab!;
+        app.workspace.terminal(focused)!.focus();
+        await focusIn(focused);
+        lifecycle.openAgentNotice(key);
+        await expect.element(restoreButton()).toBeVisible();
+        const there = offer === "is there" ? 1 : 0;
+        await vi.waitUntil(() => restoreButton().elements().length === there, { timeout: 9000 });
+        await settle();
+        expect(lifecycle.doneClicks).toEqual([]);
+        await goTo(where);
+        await waitFor(() => expect(lifecycle.doneClicks).toEqual([1]));
+        // The offer still works, for no click.
+        await settle();
+        expect(restoreButton().elements()).toHaveLength(there);
+        go();
+        await userEvent.keyboard("{Escape}");
+        if (there === 1) await restoreButton().click();
+        answer.resolve?.(session());
+        const opened = () =>
+          app.workspace.activeTab?.id === app.agentActivity.agentPane(key)?.tab.id;
+        await vi.waitUntil(() => there === 0 || opened());
+        await settle();
+        expect(lifecycle.doneClicks).toEqual([1]);
+      },
+      20_000,
+    );
+
+    it("keeps the click while Tab passes Search hosts on the way to Restore session", async () => {
+      const { app, lifecycle, answer, go, loaded } = await heldRestore();
+      await show(app);
+      await loaded();
+      await searchHostsShown();
+      const { focused } = app.workspace.activeTab!;
+      app.workspace.terminal(focused)!.focus();
+      await focusIn(focused);
+      lifecycle.openAgentNotice(key);
+      await expect.element(restoreButton()).toBeVisible();
+      await tabTo(searchHosts().element());
+      await settle();
+      expect(lifecycle.doneClicks).toEqual([]);
+      // A press on what the offer says is no press elsewhere.
+      await userEvent.click(
+        restoreButton().element().closest(".tm-toast")!.querySelector(".tm-toast-text")!,
+      );
+      await tabTo(restoreButton().element());
+      await userEvent.keyboard("{Enter}");
+      go();
+      await waitFor(() => expect(app.agentActivity.agentPane(key)).toBeDefined());
+      await settle();
+      expect(lifecycle.doneClicks).toEqual([]);
+      answer.resolve?.(session());
+      await waitFor(() => expect(lifecycle.doneClicks).toEqual([1]));
+      expect(app.workspace.activeTab?.id).toBe(app.agentActivity.agentPane(key)?.tab.id);
+    });
+
+    it("ends the click that waits for a save once its agent ended", async () => {
+      const { lifecycle, terminal, ends } = await attachedUnsaved("another tab cannot be read");
+      ends.agent?.(1);
+      await vi.waitUntil(() => terminal.getStatus().kind === "exited");
+      await waitFor(() => expect(lifecycle.doneClicks).toEqual([1]));
+    });
+
+    it.each(["{Enter}", " ", "the mouse"])(
+      "keeps the click for a page that reloads while the agent of Restore session, accepted with %j, attaches",
+      async (press) => {
+        const { app, lifecycle, workspace, sessions, answer, go, loaded } =
+          await heldRestore("shell");
+        const save = holdFirstAnswer(workspace);
+        lifecycle.openAgentNotice(key);
+        const page1 = await show(app);
+        await loaded();
+        if (press === "the mouse") await restoreButton().click();
+        else {
+          const button = restoreButton().element();
+          if (button instanceof HTMLElement) button.focus();
+          await userEvent.keyboard(press);
+        }
+        go();
+        await waitFor(() => {
+          const pane = app.agentActivity.agentPane(key);
+          expect(pane).toBeDefined();
+          expect(app.workspace.activeTab?.id).toBe(pane?.tab.id);
+        });
+        await settle();
+        expect(lifecycle.doneClicks).toEqual([]);
+        await leavePage({ app, lifecycle }, page1);
+        save.mockRestore();
+        await opensOnNextPage(workspace, sessions, () => answer.resolve?.(session()));
+      },
+    );
+
+    it.each(["another tab", "a key", "Search hosts", "More host actions"])(
+      "ends the click at once for %s while the agent in front attaches",
+      async (newer) => {
+        const { workspace, sessions } = await kept("plainAgent");
+        const { app, lifecycle } = await setup({ store: workspace, sessions });
+        await show(app);
+        await searchHostsShown();
+        const shell = app.workspace.activeTab!.id;
+        lifecycle.openAgentNotice(key);
+        await waitFor(() => expect(app.workspace.activeTab?.id).not.toBe(shell));
+        await settle();
+        expect(lifecycle.doneClicks).toEqual([]);
+        if (newer === "another tab")
+          await userEvent.click(document.querySelector(`[role="tab"][data-tab-id="${shell}"]`)!);
+        else if (newer === "a key") await userEvent.keyboard("d");
+        else await goTo(newer);
+        await waitFor(() => expect(lifecycle.doneClicks).toEqual([1]));
+      },
+    );
+
+    it.each(["nowhere", "Search hosts", "More host actions", "Needs input"])(
+      "tells the app at once that the click is over when the person goes to %s while it is looked up",
+      async (where) => {
+        const { workspace, sessions, list } = await kept();
+        list.mockRejectedValueOnce(new Error("Too many lists"));
+        const { app, lifecycle } = await setup({ store: workspace, sessions });
+        await show(app);
+        await searchHostsShown();
+        const { focused } = app.workspace.activeTab!;
+        app.workspace.terminal(focused)!.focus();
+        await focusIn(focused);
+        await waitFor(() => expect(app.agentSessions?.getSnapshot().loaded).toBe(true));
+        const calls = list.mock.calls.length;
+        list.mockImplementation(() => new Promise(() => {}));
+        lifecycle.openAgentNotice(key);
+        await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(calls));
+        await goTo(where);
+        await settle();
+        expect(lifecycle.doneClicks).toEqual(where === "nowhere" ? [] : [1]);
+      },
+    );
+
+    it.each(["nowhere", "Search hosts", "Find", "More host actions", "Needs input"])(
+      "tells the app at once that the click is over when the person goes to %s while Restore session loads",
+      async (where) => {
+        const { app, lifecycle, loaded } = await heldRestore();
+        await show(app);
+        await loaded();
+        await searchHostsShown();
+        const { focused } = app.workspace.activeTab!;
+        app.workspace.terminal(focused)!.focus();
+        await focusIn(focused);
+        if (where === "Find") {
+          app.commands.run("terminal.find");
+          const find = page.getByRole("textbox", { name: "Find" });
+          await vi.waitUntil(() => find.query()?.contains(document.activeElement));
+          app.workspace.terminal(focused)!.focus();
+          await focusIn(focused);
+        }
+        lifecycle.openAgentNotice(key);
+        await restoreButton().click();
+        await settle();
+        expect(lifecycle.doneClicks).toEqual([]);
+        await goTo(where);
+        await settle();
+        expect(lifecycle.doneClicks).toEqual(where === "nowhere" ? [] : [1]);
+      },
+    );
+
+    it.each([
+      ["a project with no tab", "the mouse"],
+      ["a project with no tab", "Enter"],
+      ["Start", "the mouse"],
+    ])(
+      "leaves the keyboard in %s, picked with %s while Restore session loads",
+      async (place, by) => {
+        const { app, projects, lifecycle, answer, go, loaded } = await heldRestore();
+        await show(app);
+        await loaded();
+        projects.setFolder({ host: null, path: "/srv/bare" });
+        const { added } = await app.projects.add({ host: null, path: "/srv/bare", name: "Bare" });
+        app.tree.setOpen(hostKey(null), true);
+        lifecycle.openAgentNotice(key);
+        await restoreButton().click();
+        const typed: string[] = [];
+        app.workspace
+          .terminal(app.workspace.activeTab!.focused)!
+          .terminal.onData((data) => typed.push(data));
+        if (place === "Start") {
+          app.savedWorkspaces.openStart();
+          await vi.waitUntil(() => document.activeElement?.closest("[data-pane-id]") === null);
+        } else {
+          const row = await vi.waitUntil(() =>
+            document.querySelector<HTMLElement>(
+              `[role="treeitem"][data-key="${projectKey(added.id)}"]`,
+            ),
+          );
+          if (by === "Enter") {
+            row.focus();
+            await userEvent.keyboard("{Enter}");
+          } else await userEvent.click(row);
+          await vi.waitUntil(() => app.getState().pickedProject === added.id);
+        }
+        const there = document.activeElement;
+        go();
+        await waitFor(() => expect(app.agentActivity.agentPane(key)).toBeDefined());
+        answer.resolve?.(session());
+        recordAgent(app);
+        await settle();
+        await settle();
+        expect(document.activeElement).toBe(there);
+        expect(app.start.getSnapshot().open).toBe(place === "Start");
+        expect(app.getState().pickedProject).toBe(place === "Start" ? undefined : added.id);
+        expect(app.workspace.activeTab === undefined).toBe(place !== "Start");
+        await userEvent.keyboard("{ArrowDown}{Enter}");
+        await settle();
+        expect(written).toEqual([]);
+        expect(typed).toEqual([]);
+        expect(lifecycle.doneClicks).toEqual([1]);
+      },
+    );
+
+    it.each(["{Enter}", " "])(
+      "keeps the newer of two clicks when the older offer is dismissed with the key %j",
+      async (press) => {
+        const { app, lifecycle, loaded } = await heldRestore();
+        await show(app);
+        await loaded();
+        lifecycle.openAgentNotice(key);
+        await expect.element(restoreButton()).toBeVisible();
+        lifecycle.openAgentNotice(key);
+        await expect.poll(() => restoreButton().elements().length).toBe(2);
+        expect(lifecycle.doneClicks).toEqual([1]);
+        const dismiss = page.getByRole("button", { name: "Dismiss" });
+        const offers = () =>
+          dismiss
+            .elements()
+            .filter((one) => one.closest(".tm-toast")?.textContent?.includes("Restore"));
+        const dismissBy = async (one: Element) => {
+          if (one instanceof HTMLElement) one.focus();
+          await userEvent.keyboard(press);
+        };
+        await dismissBy(offers()[0]!);
+        await expect.poll(() => restoreButton().elements().length).toBe(1);
+        await settle();
+        expect(lifecycle.doneClicks).toEqual([1]);
+        await dismissBy(offers()[0]!);
+        await expect.element(restoreButton()).not.toBeInTheDocument();
+        expect(lifecycle.doneClicks).toEqual([1, 2]);
+      },
+    );
+
+    it.each([
+      "the older offer is",
+      "both offers are",
+      "both offers, the second as the agent attaches, are",
+    ])("keeps the newer of two clicks when %s accepted", async (accepted) => {
+      const { app, lifecycle, answer, go, loaded } = await heldRestore();
+      await show(app);
+      await loaded();
+      lifecycle.openAgentNotice(key);
+      await expect.element(restoreButton()).toBeVisible();
+      lifecycle.openAgentNotice(key);
+      await expect.poll(() => restoreButton().elements().length).toBe(2);
+      await restoreButton().first().click();
+      await expect.poll(() => restoreButton().elements().length).toBe(1);
+      if (accepted === "both offers are") await restoreButton().click();
+      await settle();
+      expect(lifecycle.doneClicks).toEqual([1]);
+      go();
+      await waitFor(() => {
+        const pane = app.agentActivity.agentPane(key);
+        expect(pane).toBeDefined();
+        expect(app.workspace.activeTab?.id).toBe(pane?.tab.id);
+      });
+      await settle();
+      if (accepted.includes("second")) await restoreButton().click();
+      await settle();
+      expect(lifecycle.doneClicks).toEqual([1]);
+      answer.resolve?.(session());
+      await waitFor(() => expect(lifecycle.doneClicks).toEqual([1, 2]));
+    });
+
+    it.each(["a tab", "no tab"])(
+      "keeps the click until the agent, with %s at first, attached in StrictMode",
+      async (what) => {
+        const { workspace, sessions, list } = await kept(
+          what === "no tab" ? undefined : "plainAgent",
+        );
+        if (what === "no tab") list.mockRejectedValueOnce(new Error("Too many lists"));
+        let attach!: (one: TerminalSession) => void;
+        const held = new Promise<TerminalSession>((resolve) => (attach = resolve));
+        const old = sessions.attach!.bind(sessions);
+        sessions.attach = (id, ...rest) => (id === AGENT ? held : old(id, ...rest));
+        const { app, lifecycle } = await setup({ store: workspace, sessions });
+        expect(app.agentActivity.agentPane(key) === undefined).toBe(what === "no tab");
+        lifecycle.openAgentNotice(key);
+        await render(
+          <StrictMode>
+            <div style={{ width: 1400, height: 700 }}>
+              <Root shell={app} />
+            </div>
+          </StrictMode>,
+        );
+        await waitFor(() => expect(app.agentActivity.agentPane(key)).toBeDefined());
+        await waitFor(() =>
+          expect(app.workspace.activeTab?.id).toBe(app.agentActivity.agentPane(key)?.tab.id),
+        );
+        await settle();
+        await settle();
+        expect(lifecycle.doneClicks).toEqual([]);
+        attach(session());
+        await waitFor(() => expect(lifecycle.doneClicks).toEqual([1]));
+      },
+    );
+
+    it("keeps the click on a phone until the agent it shows over Hosts attached", async () => {
+      const { workspace, sessions, answer } = await kept("plainAgent");
+      try {
+        await page.viewport(390, 844);
+        const { app, lifecycle } = await setup({ store: workspace, sessions });
+        await show(app, 390);
+        const nav = page.getByRole("navigation", { name: "Workspace views" });
+        await nav.getByRole("button", { name: "Hosts" }).click();
+        lifecycle.openAgentNotice(key);
+        await waitFor(() =>
+          expect(app.workspace.activeTab?.id).toBe(app.agentActivity.agentPane(key)?.tab.id),
+        );
+        await settle();
+        expect(lifecycle.doneClicks).toEqual([]);
+        answer.resolve?.(session());
+        await waitFor(() => expect(lifecycle.doneClicks).toEqual([1]));
+        expect(app.agentActivity.phoneTerminalVisible).toBe(true);
+      } finally {
+        await page.viewport(1200, 760);
+      }
+    });
+
+    it("ends the click once the person opens Hosts on a phone while the agent attaches", async () => {
+      const { workspace, sessions } = await kept("plainAgent");
+      try {
+        await page.viewport(390, 844);
+        const { app, lifecycle } = await setup({ store: workspace, sessions });
+        await show(app, 390);
+        const nav = page.getByRole("navigation", { name: "Workspace views" });
+        lifecycle.openAgentNotice(key);
+        await waitFor(() =>
+          expect(app.workspace.activeTab?.id).toBe(app.agentActivity.agentPane(key)?.tab.id),
+        );
+        await settle();
+        expect(lifecycle.doneClicks).toEqual([]);
+        await nav.getByRole("button", { name: "Hosts" }).click();
+        await settle();
+        expect(lifecycle.doneClicks).toEqual([1]);
+      } finally {
+        await page.viewport(1200, 760);
+      }
+    });
+
+    it.each(["the agent", "a project with no tab picked meanwhile"])(
+      "shows %s once Restore session opened the sessions it could not list before",
+      async (front) => {
+        const idle = front === "the agent";
+        const { workspace, sessions, list } = await kept("plainAgent");
+        const listed = await list();
+        workspace.relaunch();
+        list.mockRejectedValue(new Error("Too many lists"));
+        const { app, projects, lifecycle } = await setup({
+          store: workspace,
+          sessions,
+          restore: false,
+        });
+        await show(app);
+        await waitFor(() => expect(app.agentSessions?.getSnapshot().loaded).toBe(true));
+        projects.setFolder({ host: null, path: "/srv/bare" });
+        const { added } = await app.projects.add({ host: null, path: "/srv/bare", name: "Bare" });
+        const load = workspace.load.bind(workspace);
+        let go!: () => void;
+        const held = new Promise<void>((resolve) => (go = resolve));
+        vi.spyOn(workspace, "load").mockImplementation(() => held.then(load));
+        lifecycle.openAgentNotice(key);
+        await restoreButton().click();
+        if (!idle) app.tabs.selectProject(added);
+        list.mockResolvedValue([
+          ...listed,
+          { ...listed[0]!, id: "c".repeat(32), kind: "local", runsAgent: false, agent: null },
+        ]);
+        go();
+        await waitFor(() => expect(app.workspace.getSnapshot().tabs.length).toBeGreaterThan(2));
+        await settle();
+        await settle();
+        const agent = app.agentActivity.agentPane(key)?.tab.id;
+        expect(agent).toBeDefined();
+        expect(app.workspace.activeTab?.id).toBe(idle ? agent : undefined);
+        expect(app.getState().pickedProject).toBe(idle ? undefined : added.id);
+        expect(lifecycle.doneClicks).toEqual(idle ? [] : [1]);
+      },
+    );
+
+    it.each(["Search hosts", "More host actions", "Needs input"])(
+      "ends the click when its last lookup fails after the person went to %s",
+      async (where) => {
+        const { workspace, sessions, list } = await kept();
+        list.mockRejectedValueOnce(new Error("Too many lists"));
+        const { app, lifecycle } = await setup({ store: workspace, sessions });
+        await show(app);
+        await searchHostsShown();
+        const { focused } = app.workspace.activeTab!;
+        app.workspace.terminal(focused)!.focus();
+        await focusIn(focused);
+        await waitFor(() => expect(app.agentSessions?.getSnapshot().loaded).toBe(true));
+        let fail!: () => void;
+        const calls = list.mock.calls.length;
+        list.mockImplementation(
+          () =>
+            new Promise((_resolve, reject) => {
+              fail = () => reject(new Error("Too many lists"));
+            }),
+        );
+        lifecycle.openAgentNotice(key);
+        await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(calls));
+        if (where === "Search hosts") {
+          const field = searchHosts().element();
+          if (field instanceof HTMLElement) field.focus();
+        } else {
+          const name = where === "Needs input" ? "Nothing needs attention" : where;
+          await page.getByRole("button", { name, exact: true }).click();
+        }
+        await waitFor(() => expect(lifecycle.doneClicks).toEqual([1]));
+        fail();
+        await settle();
+        expect(lifecycle.doneClicks).toEqual([1]);
+        expect(app.agentActivity.waitsForPane).toBe(false);
+      },
+    );
+
+    it.each([true, false])(
+      "offers Restore session for an agent held since launch, listed: %s",
+      async (listed) => {
+        const { workspace, sessions, list, answer } = await kept("plainAgent");
+        workspace.relaunch();
+        if (!listed) list.mockRejectedValue(new Error("Too many lists"));
+        const open = vi.spyOn(sessions, "open");
+        const { app, lifecycle } = await setup({ store: workspace, sessions, restore: false });
+        await show(app);
+        await waitFor(() => expect(app.agentSessions?.getSnapshot().loaded).toBe(true));
+        const opened = open.mock.calls.length;
+        lifecycle.openAgentNotice(key);
+        await expect
+          .element(
+            page.getByText(
+              `This agent's terminal ${listed ? "is" : "may be"} in the last workspace.`,
+            ),
+          )
+          .toBeVisible();
+        // A page that reloads before the agent is shown gets the click again.
+        expect(lifecycle.doneClicks).toEqual([]);
+        await page.getByRole("button", { name: "Restore session" }).click();
+        await waitFor(() => expect(app.workspace.getSnapshot().tabs.length).toBeGreaterThan(1));
+        await settle();
+        expect(lifecycle.doneClicks).toEqual([]);
+        answer.resolve?.(session());
+        await waitFor(() => {
+          const pane = app.agentActivity.agentPane(key);
+          expect(pane).toBeDefined();
+          expect(app.workspace.activeTab?.id).toBe(pane?.tab.id);
+        });
+        expect(app.getState().notificationTarget).toBeUndefined();
+        await waitFor(() => expect(lifecycle.doneClicks).toEqual([1]));
+        // Only the shell of the last workspace started.
+        expect(open.mock.calls.length - opened).toBeLessThanOrEqual(1);
+        expect(open.mock.calls.some(([spec]) => spec.kind === "plain-agent")).toBe(false);
+      },
+    );
+
+    it("opens the agent once after a reload during Restore session, and not after the next", async () => {
+      const { workspace, sessions, list, answer } = await kept("plainAgent");
+      workspace.relaunch();
+      const listed = await list();
+      list.mockRejectedValue(new Error("Too many lists"));
+      const first = await setup({ store: workspace, sessions, restore: false });
+      const page1 = await show(first.app);
+      await waitFor(() => expect(first.app.agentSessions?.getSnapshot().loaded).toBe(true));
+      first.lifecycle.openAgentNotice(key);
+      await page.getByRole("button", { name: "Restore session" }).click();
+      await waitFor(() => expect(first.app.workspace.getSnapshot().tabs.length).toBeGreaterThan(1));
+      await waitFor(() => expect(workspace.saves).toBeGreaterThan(1));
+      // The page reloads while the pane attaches, so the app sends the click again.
+      expect(first.lifecycle.doneClicks).toEqual([]);
+      await page1.unmount();
+      shells.splice(shells.indexOf(first.app), 1);
+      first.app.dispose();
+      expect(first.lifecycle.doneClicks).toEqual([]);
+
+      list.mockResolvedValue(listed);
+      const next = await setup({ store: workspace, sessions, restore: false });
+      const shown = vi.spyOn(next.app.tabs, "showTab");
+      await show(next.app);
+      next.lifecycle.openAgentNotice(key);
+      answer.resolve?.(session());
+      await waitFor(() => {
+        const pane = next.app.agentActivity.agentPane(key);
+        expect(pane).toBeDefined();
+        expect(next.app.workspace.activeTab?.id).toBe(pane?.tab.id);
+      });
+      await settle();
+      expect(shown).toHaveBeenCalledTimes(1);
+      // Done with, so the page after this one does not get it.
+      expect(next.lifecycle.doneClicks).toEqual([1]);
+    });
+
+    it("drops the click of a session that ended meanwhile", async () => {
+      const { app, answer, toast, shown } = await reload("plainAgent");
+      fakeAgents.remove(key);
+      answer.reject?.(new SessionCommandError({ code: "not_found", message: "no session" }));
+      await waitFor(() => expect(app.getState().notificationTarget).toBeUndefined());
+      expect(toast.mock.calls).toEqual([["This agent session has ended"]]);
+      expect(shown()).toEqual([]);
+    });
+
+    it("keeps the click and says nothing more when the pane could not attach", async () => {
+      const { app, answer, lifecycle, toast, shown } = await reload("plainAgent");
+      answer.reject?.(new SessionCommandError({ code: "unavailable", message: "It may run." }));
+      await settle();
+      await settle();
+      expect(toast).not.toHaveBeenCalled();
+      expect(app.getState().notificationTarget).toEqual(key);
+      expect(lifecycle.doneClicks).toEqual([]);
+      expect(shown()).toEqual([]);
+    });
   });
 
   it("opens the newer of two notified sessions", async () => {
@@ -1701,42 +3449,52 @@ describe("opening a row whose agent has no pane", () => {
     expect(tabs()).toHaveLength(before + 1);
   });
 
-  it("brings back the pane kept from another workspace, with its name and output", async () => {
-    const backend = new Listed();
-    const store = fakeWorkspace();
-    await store.saveNamed("Empty", { tabs: [], activeTab: null });
-    const { app, agents } = await setup({ sessions: backend.client, store });
-    const request = { ...codex, folder: "/home/me" };
-    expect(app.tabs.openPlainAgent(request, "Codex", "This computer").ok).toBe(true);
-    const agentTab = app.workspace.activeTab!.id;
-    await show(app);
-    const { pane, key } = await agentIn(app, agentTab);
-    const controller = app.workspace.terminal(pane)!;
-    app.workspace.renameTab(agentTab, "Release review");
-    app.workspace.renamePane(pane, "Reviewer");
-    controller.type("echo walnut\r");
-    await waitFor(() => expect(screen(app, pane)).toContain("walnut"));
-    app.savedWorkspaces.setWorkspaceAction("open");
-    const [empty] = await store.listNamed();
-    expect(await app.savedWorkspaces.openNamedWorkspace(empty!.id)).toBe(true);
-    app.savedWorkspaces.setWorkspaceAction(undefined);
-    expect(app.workspace.getRetainedTerminals().map(({ paneId }) => paneId)).toEqual([pane]);
-    backend.live.push(running(controller.sessionId!, key));
-    // Without a tab it is called what its CLI is.
-    await codexRow().click();
-    await waitFor(() => expect(app.workspace.terminal(pane)).toBe(controller));
-    expect(app.workspace.getRetainedTerminals()).toEqual([]);
-    expect(app.workspace.activeTab).toMatchObject({
-      name: "Release review",
-      folder: "/home/me",
-      focused: pane,
-    });
-    expect(app.workspace.paneName(pane)).toBe("Reviewer");
-    expect(screen(app, pane)).toContain("walnut");
-    expect(backend.attached).toEqual([]);
-    expect(agents.starts).toHaveLength(1);
-    await expect.element(rowButton(/^Reviewer\./u)).toBeVisible();
-  });
+  it.each(["its row", "a notice"])(
+    "brings back the pane kept from another workspace, with its name and output, from %s",
+    async (from) => {
+      const backend = new Listed();
+      const store = fakeWorkspace();
+      await store.saveNamed("Empty", { tabs: [], activeTab: null });
+      const { app, agents, lifecycle } = await setup({ sessions: backend.client, store });
+      const request = { ...codex, folder: "/home/me" };
+      expect(app.tabs.openPlainAgent(request, "Codex", "This computer").ok).toBe(true);
+      const agentTab = app.workspace.activeTab!.id;
+      await show(app);
+      const { pane, key } = await agentIn(app, agentTab);
+      const controller = app.workspace.terminal(pane)!;
+      app.workspace.renameTab(agentTab, "Release review");
+      app.workspace.renamePane(pane, "Reviewer");
+      controller.type("echo walnut\r");
+      await waitFor(() => expect(screen(app, pane)).toContain("walnut"));
+      app.savedWorkspaces.setWorkspaceAction("open");
+      const [empty] = await store.listNamed();
+      expect(await app.savedWorkspaces.openNamedWorkspace(empty!.id)).toBe(true);
+      app.savedWorkspaces.setWorkspaceAction(undefined);
+      expect(app.workspace.getRetainedTerminals().map(({ paneId }) => paneId)).toEqual([pane]);
+      backend.live.push(running(controller.sessionId!, key));
+      // Without a tab it is called what its CLI is.
+      if (from === "its row") await codexRow().click();
+      else lifecycle.openAgentNotice(key);
+      await waitFor(() => expect(app.workspace.terminal(pane)).toBe(controller));
+      expect(app.workspace.getRetainedTerminals()).toEqual([]);
+      expect(app.workspace.activeTab).toMatchObject({
+        name: "Release review",
+        folder: "/home/me",
+        focused: pane,
+      });
+      expect(app.workspace.paneName(pane)).toBe("Reviewer");
+      expect(screen(app, pane)).toContain("walnut");
+      expect(backend.attached).toEqual([]);
+      expect(agents.starts).toHaveLength(1);
+      await focusIn(pane);
+      const typed: string[] = [];
+      controller.terminal.onData((data) => typed.push(data));
+      await userEvent.keyboard("dev");
+      expect(typed.join("")).toBe("dev");
+      expect(lifecycle.doneClicks).toEqual(from === "its row" ? [] : [1]);
+      await expect.element(rowButton(/^Reviewer\./u)).toBeVisible();
+    },
+  );
 
   it("does not give the agent the name of the terminal tab it was in", async () => {
     const store = fakeWorkspace();
@@ -2531,6 +4289,29 @@ const WAITING = [
 ] as const;
 
 describe("a notice that arrives before the first list of agents", () => {
+  it.each(["More host actions", "Retry"])(
+    "tells the app at once that the click at Retry is over only for another place, pressed: %s",
+    async (where) => {
+      const { lifecycle } = await atRetry();
+      expect(lifecycle.doneClicks).toEqual([]);
+      vi.spyOn(fakeAgents, "list").mockImplementation(() => new Promise(() => {}));
+      await page.getByRole("button", { name: where, exact: true }).first().click();
+      await settle();
+      expect(lifecycle.doneClicks).toEqual(where === "Retry" ? [] : [1]);
+    },
+  );
+
+  it.each(["More host actions", "nowhere"])(
+    "tells the app at once that the click is over when the person goes to %s before the first list",
+    async (where) => {
+      const { lifecycle, key } = await beforeFirstList();
+      lifecycle.openAgentNotice(key);
+      if (where !== "nowhere") await page.getByRole("button", { name: where, exact: true }).click();
+      await settle();
+      expect(lifecycle.doneClicks).toEqual(where === "nowhere" ? [] : [1]);
+    },
+  );
+
   it.each(WAITING)(
     "leaves the keys to Needs input opened since, for an agent with %s that %s lists",
     async (where, _by, fails) => {
@@ -2619,6 +4400,25 @@ describe("a notice that arrives before the first list of agents", () => {
       expect(app.getState().notificationTarget).toBeUndefined();
     },
   );
+
+  it("leaves the keyboard in Find, gone to with no key or press", async () => {
+    const { app, listAgents, work, lifecycle } = await beforeFirstList();
+    expect(app.commands.run("terminal.find").status).toBe("ran");
+    const find = page.getByRole("textbox", { name: "Find", exact: true });
+    await expect.element(find).toHaveFocus();
+    app.workspace.terminal(work.pane)!.focus();
+    await focusIn(work.pane);
+    window.tauminusSentToHost = [];
+    lifecycle.openAgentNotice(work.key);
+    const field = find.element();
+    if (!(field instanceof HTMLElement)) throw new Error("not an HTML element");
+    field.focus();
+    await listedAtLast(app, listAgents, false);
+    await userEvent.keyboard("dev");
+    await expect.element(find).toHaveValue("dev");
+    expect(window.tauminusSentToHost).toEqual([]);
+    expect(lifecycle.doneClicks).toEqual([1]);
+  });
 
   it("opens one that arrived after the typing, though an older one is stale", async () => {
     const { listAgents, backend, key, review, lifecycle } = await beforeFirstList();
@@ -2948,6 +4748,48 @@ async function givesWay(
 }
 
 const searchHosts = () => page.getByRole("searchbox", { name: "Search hosts" });
+
+/** Goes to `where`, a field as a screen reader does and the others with a press. */
+async function goTo(where: string) {
+  if (where === "nowhere") return;
+  if (where === "Search hosts" || where === "Find") {
+    const field = where === "Find" ? page.getByRole("textbox", { name: "Find" }) : searchHosts();
+    const input = field.element();
+    if (input instanceof HTMLElement) input.focus();
+    return;
+  }
+  const name = where === "Needs input" ? "Nothing needs attention" : where;
+  await page.getByRole("button", { name, exact: true }).click();
+}
+
+/** Goes to `target` with Tab, from the element before it. */
+async function tabTo(target: Element) {
+  const all = Array.from(document.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(onScreen);
+  all[all.findIndex((one) => one === target) - 1]!.focus();
+  await userEvent.keyboard("{Tab}");
+  expect(document.activeElement).toBe(target);
+}
+
+/** Closes the page as a reload does, with nothing said about the click by that. */
+async function leavePage(
+  { app, lifecycle }: Pick<Awaited<ReturnType<typeof setup>>, "app" | "lifecycle">,
+  shownPage: Awaited<ReturnType<typeof show>>,
+) {
+  const done = [...lifecycle.doneClicks];
+  await shownPage.unmount();
+  shells.splice(shells.indexOf(app), 1);
+  app.dispose();
+  expect(lifecycle.doneClicks).toEqual(done);
+}
+
+/** The first save keeps its workspace, but the answer to it never comes. */
+function holdFirstAnswer(workspace: ReturnType<typeof fakeWorkspace>) {
+  const save = workspace.save.bind(workspace);
+  return vi.spyOn(workspace, "save").mockImplementation(async (spec) => {
+    await save(spec);
+    await new Promise(() => {});
+  });
+}
 
 async function searchHostsShown() {
   await page.getByRole("button", { name: "More host actions" }).click();

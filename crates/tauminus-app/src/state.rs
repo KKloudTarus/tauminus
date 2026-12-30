@@ -74,7 +74,7 @@ pub const MAX_RECENTS_PER_KIND: usize = 50;
 pub const MAX_RECENT_KINDS: usize = 32;
 
 /// Why a state call failed.
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum StateError {
     /// The file was written by a newer build. It was left as it is, not
     /// opened for writing, and no state is read or saved until a build that
@@ -83,6 +83,15 @@ pub enum StateError {
         "the workspace file was written by a newer version of Tauminus (schema {found}, this build reads up to {supported})"
     )]
     NewerVersion { found: i64, supported: i64 },
+    /// A newer schema whose recovery group also lost a verified member.
+    #[error(
+        "the workspace file was written by a newer version of Tauminus (schema {found}, this build reads up to {supported}); a compatible build may open the file. {warning}"
+    )]
+    NewerVersionWithWarning {
+        found: i64,
+        supported: i64,
+        warning: String,
+    },
     /// A bound from ADR 0042 would be exceeded; nothing was written.
     #[error("{what} is over its limit of {max}")]
     Limit { what: &'static str, max: usize },
@@ -99,8 +108,10 @@ pub enum StateError {
     /// place, unchanged, and the next start retries.
     #[error("the workspace file could not be upgraded and was left as it was: {0}")]
     Migration(String),
-    /// The file is busy, locked, read-only, or the disk is full. Nothing is
-    /// quarantined; trying again later works.
+    /// The workspace or its recovery record is busy, locked, read-only, or
+    /// cannot be flushed, or the disk is full. Trying again later can work;
+    /// this error alone never authorizes replacing a potentially healthy
+    /// workspace.
     #[error("the workspace file is unavailable: {0}")]
     Unavailable(String),
     /// The file is damaged.
@@ -120,6 +131,14 @@ pub enum StateError {
     /// left as it is, unread; starting empty sets it aside by renaming it.
     #[error("{file} is {bytes} bytes, over the limit of {max}")]
     TooLarge { file: String, bytes: u64, max: u64 },
+    /// An oversize file whose recovery group also lost a verified member.
+    #[error("{file} is {bytes} bytes, over the limit of {max}. {warning}")]
+    TooLargeWithWarning {
+        file: String,
+        bytes: u64,
+        max: u64,
+        warning: String,
+    },
     /// Another window or process has the workspace file open.
     #[error("the workspace file is open in another window")]
     InUse,
@@ -224,8 +243,14 @@ pub struct RecentRecord {
 /// names. The notice stays pending, at each window, until it is dismissed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuarantineNotice {
+    /// Opaque identity of the exact record shown, including its contents.
+    pub generation: String,
     pub folder: String,
     pub files: Vec<String>,
+    /// Preserved names that are no longer at their recorded path.
+    pub missing: Vec<String>,
+    /// Preserved groups whose committed contents could not be established.
+    pub warnings: Vec<String>,
 }
 
 /// The device state store. See the module docs for ordering and cost.
@@ -370,7 +395,7 @@ pub trait StateStore: Send + Sync + 'static {
     fn pending_notice(&self) -> BoxFuture<'_, Result<Option<QuarantineNotice>, StateError>>;
     /// Clears the notice and ends the quarantine record. Does nothing when
     /// none is pending.
-    fn dismiss_notice(&self) -> BoxFuture<'_, Result<(), StateError>>;
+    fn dismiss_notice(&self, generation: String) -> BoxFuture<'_, Result<(), StateError>>;
 }
 
 // Checks shared by every implementation, so a fake and an adapter refuse the

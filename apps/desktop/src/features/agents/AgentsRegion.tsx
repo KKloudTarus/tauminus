@@ -180,6 +180,7 @@ export function labelsOf(hosts: HostsState, projects: ProjectsSnapshot): Labels 
  * shown. A dialog or menu opened since the pick keeps the keyboard, and
  * `dismiss` does not run: `noneNewer` says whether there is none, and is passed
  * on for what takes the keyboard later. `accept` is asked first and may refuse.
+ * An agent of a workspace held at launch offers Restore session instead.
  */
 export function useOpenRow(shell: Workbench, dismiss: (noneNewer: () => boolean) => void) {
   return useCallback(
@@ -189,11 +190,30 @@ export function useOpenRow(shell: Workbench, dismiss: (noneNewer: () => boolean)
       noneNewer: () => boolean = stillAtPick(),
     ) => {
       if (accept && !accept()) return;
-      if (shell.savedWorkspaces.showAgent(key, noneNewer)) {
-        if (noneNewer()) dismiss(noneNewer);
+      const { agentActivity, savedWorkspaces } = shell;
+      const saved = agentActivity.agentPane(key) ? "no" : savedWorkspaces.holdsAgent(key);
+      if (saved !== "no") {
+        const { restore, decline } = agentActivity.offerRestore(key);
+        shell.toast(
+          `This agent's terminal ${saved === "yes" ? "is" : "may be"} in the last workspace.`,
+          {
+            onDismiss: decline,
+            action: { label: "Restore session", run: () => void restore(), forNotice: true },
+          },
+        );
         return;
       }
-      void shell.savedWorkspaces.reopenAgent(key, noneNewer).then((shown) => {
+      const held = agentActivity.opens(key, () => {
+        if (!savedWorkspaces.showAgent(key, noneNewer)) return false;
+        if (noneNewer()) dismiss(noneNewer);
+        return true;
+      });
+      if (held) {
+        agentActivity.lookedFor(key, true);
+        return;
+      }
+      void savedWorkspaces.reopenAgent(key, noneNewer).then((shown) => {
+        agentActivity.lookedFor(key, shown);
         // `dismiss` must not close a surface other than the one that asked.
         if (shown && noneNewer()) shell.finishPick(() => dismiss(noneNewer));
       });

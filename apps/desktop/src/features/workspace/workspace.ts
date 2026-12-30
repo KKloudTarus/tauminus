@@ -248,6 +248,15 @@ export class Workspace<T extends PaneTerminal = PaneTerminal, S = undefined> {
   /** Counts a pick, also of what is shown already, or an input. */
   noteChoice(): void {
     this.#choices += 1;
+    for (const listener of this.#choiceListeners) listener();
+  }
+
+  readonly #choiceListeners = new Set<() => void>();
+
+  /** Tells `listener` of each of those. */
+  onChoice(listener: () => void): () => void {
+    this.#choiceListeners.add(listener);
+    return () => this.#choiceListeners.delete(listener);
   }
 
   /** The strip `tab` shows in. O(1) plus the group function's cost. */
