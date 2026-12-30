@@ -54,9 +54,11 @@ fn needs_a_choice(error: &StateError) -> bool {
     matches!(
         error,
         StateError::NewerVersion { .. }
+            | StateError::NewerVersionWithWarning { .. }
             | StateError::Corrupt(_)
             | StateError::Quarantine(_)
             | StateError::TooLarge { .. }
+            | StateError::TooLargeWithWarning { .. }
     )
 }
 

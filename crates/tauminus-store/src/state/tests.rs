@@ -23,6 +23,7 @@ mod finished_archive_recovery;
 mod finished_archive_support;
 mod finished_archives;
 mod recovery_matrix;
+mod review_1178;
 
 #[test]
 fn stale_notice_generation_preserves_an_in_place_replacement_after_restart() {
@@ -3957,6 +3958,7 @@ fn a_record_keeps_only_its_latest_paths() {
         destinations: std::collections::BTreeMap::default(),
         warnings: std::collections::BTreeMap::default(),
         unlisted_skipped: std::collections::BTreeMap::default(),
+        journal_proofs: std::collections::BTreeMap::default(),
     };
     files::notice_pending(&dir.0, record).unwrap();
     let read = files::read_record(&dir.0).unwrap().unwrap();

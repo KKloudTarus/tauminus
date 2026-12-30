@@ -666,10 +666,9 @@ try {
         ]);
     const before = stateFiles();
     app = await start(profile);
-    await app.page.getByRole("button", { name: "Start empty", exact: true }).click();
-    const refusal = app.page.getByRole("dialog").getByRole("alert");
-    await refusal.waitFor();
-    const reason = await refusal.textContent();
+    const initialDialog = app.page.getByRole("dialog");
+    await initialDialog.waitFor();
+    const reason = await initialDialog.textContent();
     for (const candidate of [
       path.basename(partialOldDb),
       path.basename(partialOldWal),
@@ -678,7 +677,19 @@ try {
       assert.ok(reason.includes(candidate), reason);
     }
     assert.equal(
-      await app.page.getByRole("button", { name: "Quit Tauminus", exact: true }).count(),
+      await initialDialog.getByRole("button", { name: "Start empty", exact: true }).count(),
+      0,
+      "both competing-WAL orders must refuse before a reset button is offered",
+    );
+    assert.equal(
+      await initialDialog
+        .getByRole("button", { name: "Continue without saving", exact: true })
+        .count(),
+      1,
+      reason,
+    );
+    assert.equal(
+      await initialDialog.getByRole("button", { name: "Quit Tauminus", exact: true }).count(),
       0,
     );
     assert.deepEqual(stateFiles(), before);

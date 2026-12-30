@@ -164,19 +164,23 @@ rewrite, so an older device never erases a value that a newer one saved.
   database has already been installed. It never opens that database with a
   WAL that appeared before the notice could be saved.
   Completed notices check every displayed archive, including files kept by
-  an earlier quarantine. An unexpected adjacent file is left untouched;
-  only verified members are copied under an independent basename before
-  the archive is presented as complete. An archive that cannot be verified
-  is shown with a dismissible warning and its candidate names. Independently
-  healthy installed state still opens and saves; archive ownership does not
-  decide the health of the active workspace. This applies to current groups
-  as well as legacy journals, including a byte-identical pair restored with
-  new native identities. The active workspace is not part of an archive copy.
-  One group verifier makes the membership decision for moves, rebuilds,
-  phase handoffs and displayed notices. It resolves every member before an
-  attempt creates a copy, then rechecks each source while copying it. Phase 2
-  carries earlier groups with their identities and proofs, even when another
-  damaged database requires a new quarantine.
+  an earlier quarantine. An unexpected adjacent file is left untouched; an
+  archive that cannot be verified stays in place with a dismissible warning
+  and its candidate names, never copied into a new plan. Only an active
+  salvage or a missing copied member is rebuilt from verified members under
+  an independent basename. Completed historical groups stay in place and
+  never enter a new active move or copy plan, including groups over 512 MiB.
+  Independently healthy installed state still opens and saves; archive
+  ownership does not decide the health of the active workspace. This applies
+  to current groups as well as legacy journals, including a byte-identical
+  pair restored with new native identities. The active workspace is not part
+  of an archive copy. One group verifier makes the membership decision for
+  moves, rebuilds, phase handoffs and displayed notices. It resolves every
+  member before an attempt creates a copy, then rechecks each source while
+  copying it. Later phases carry earlier groups with their identities,
+  digests, proofs and expected absences, even when another damaged database
+  requires a new quarantine. Startup and a recovery recheck derive the same
+  candidates and error from the same observation.
   The committed data is the DB/WAL pair. SHM is a rebuildable index: when the
   pair is verified, moving the index aside cannot prevent opening or saving.
   A missing index can be omitted, and a foreign adjacent index is left alone
@@ -200,7 +204,14 @@ rewrite, so an older device never erases a value that a newer one saved.
   archive yields a group or a saved warning, never an error; strict checks
   apply only to that active group. A change to that active group while its
   fresh database is not installed is refused, and no Start empty choice is
-  offered that the same check would refuse, in either phase. When a legacy
+  offered that the same check would refuse, in either phase. An existing
+  active database is checked before an unchanged journal is rewritten, so a
+  newer-schema refusal and a stale reset after healthy restoration preserve
+  the journal. A new missing fresh database still saves verified proofs
+  durably before installation. A partial-recovery warning supplements a
+  newer-schema or size refusal instead of replacing it, naming both the
+  missing or replaced WAL and the newer schema a compatible build may open.
+  When a legacy
   phase 2 journal has no archived database or WAL left at its names, nothing
   there needs protection: the fresh database is created with a warning. An
   unreadable or non-file
@@ -209,10 +220,12 @@ rewrite, so an older device never erases a value that a newer one saved.
   A changed observation makes an earlier choice stale. An ordinary SQLite
   read and close therefore does not disable saving or recovery. A listed path
   that does not exist is an expected member that is missing for every
-  journal format and phase; it stays listed with a warning until it is
-  restored and verified against its recorded proof, or the notice is
-  dismissed. A finished archive that cannot be verified gives a saved
-  warning, and only the database/WAL pair decides membership.
+  journal format and phase. Expected databases from a frozen group and
+  archived recovery journals are tracked the same way with their names and
+  proofs; they stay listed with a warning until restored and verified against
+  the recorded proof, or the notice is dismissed, and never use an empty
+  name. A finished archive that cannot be verified gives a saved warning, and
+  only the database/WAL pair decides membership.
   A changed standalone database from a group that never had sidecars remains
   unverified and cannot authorize recovery. Restoring an originally standalone archive
   from a backup may give it a new native identity: an exact bounded digest
@@ -226,11 +239,14 @@ rewrite, so an older device never erases a value that a newer one saved.
   move can resume, identities, content digests and absences are recorded for
   both the already archived and still active members before another move.
   An old journal with multiple plausible database/WAL pairings cannot select
-  one by arrival order. It stops with all candidate names and changes no
-  file. A file whose bytes lack a WAL header is not a competing WAL; it stays
-  separate. A journal that names only an archived database cannot authorize a
-  later active WAL to join that database. When it names a WAL that is still
-  active and not yet archived, its still-active SHM remains with that group.
+  one by arrival order. It stops with all candidate names and changes no file
+  or journal. Two names for the same regular file are one interrupted Unix
+  move and resume; two distinct WAL files, even with equal bytes, remain
+  competing. A file whose bytes lack a WAL header is not a competing WAL; it
+  stays separate. A journal that names only an archived database cannot
+  authorize a later active WAL to join that database. When it names a WAL that
+  is still active and not yet archived, its still-active SHM remains with
+  that group.
   A fresh, observed Start empty choice retains the earlier salvage behavior
   only when the original WAL is missing or replaced at every recorded
   location: the verified database is preserved independently and any
@@ -250,18 +266,20 @@ rewrite, so an older device never erases a value that a newer one saved.
   eligible entry across journal-only names and complete groups; it removes
   a group's metadata and paths together and keeps the newest group.
   Saved warnings are kept per archive stamp, are only added to, move with
-  their stamp on a rebuild, and protect that stamp from rotation. A saved
-  missing warning records the expected member proofs and leaves only when
-  every missing member verifies against them or on dismissal; old text-only
-  entries stay until dismissal. An equal bounded content digest is enough,
-  also for a copy; a proof that holds only a length also needs the same native
-  identity. A name is called missing only while nothing is there. A file that
-  is there again without a matching proof is named as not verified as the
-  original. Only the missing members' proofs are kept with the warning, so a
-  change to a remaining member is not detected once the missing one has been
-  verified. A journal from an older build has no proofs, so it cannot detect
-  an archive that was rewritten in place, and a file put back stays unverified
-  until dismissal. The "kept separately" list names only the
+  their stamp on a rebuild, and protect it from rotation. A warning for a
+  frozen group records every member's identity, digest, checkpoint image and
+  expected absence, not only the missing member's proof, and a temporarily
+  missing member does not discard a surviving proof. The warning leaves only
+  after the whole database/WAL pair verifies against the recorded proofs, or
+  after the recorded checkpoint image matches the database and the original
+  WAL is absent. A rewritten surviving member continues to warn and is named.
+  An equal bounded content digest is enough, also for a restored copy; a
+  proof that counts only a length also needs the same native identity. A name
+  is called missing only while nothing is there. A file that is there again
+  without a matching proof is named as not verified as the original. Old
+  text-only warnings and journals from an older build have no whole-group
+  proofs, so they cannot detect an archive rewritten in place and stay until
+  dismissal. The "kept separately" list names only the
   archives it concerns. The 64-entry and 4096-byte bounds are applied when
   writing, before the fresh database is created, so the journal stays
   readable. An unlisted WAL whose copy is over the limit or failed is named
@@ -294,9 +312,9 @@ rewrite, so an older device never erases a value that a newer one saved.
   the visible dialog body while focus remains inside the dialog. Dismissal
   remains blocked while a command runs. Reading a changed generation resets
   the dialog body to the beginning before further keyboard input, showing
-  the folder and changed first name at both supported narrow and wide sizes;
-  when it has warnings, focus moves to the content so Enter cannot dismiss
-  them unseen.
+  the folder and the first changed name beside it at both supported narrow
+  and wide sizes. Focus moves to the non-action content on every refresh, so
+  Enter alone cannot dismiss unseen additions with or without warnings.
 - A JSON document that does not parse, or has a newer version, is reported and
   never overwritten ([ADR 0005](0005-saved-hosts.md)).
 

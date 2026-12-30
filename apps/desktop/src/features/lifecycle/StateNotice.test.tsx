@@ -207,6 +207,116 @@ it.each([
   }
 });
 
+it.each([
+  [1200, 760],
+  [480, 320],
+])(
+  "shows an appended file beside the folder on refresh and keeps Enter safe at %ix%i",
+  async (width, height) => {
+    const previous = [window.innerWidth, window.innerHeight] as const;
+    await page.viewport(width, height);
+    try {
+      const files = Array.from(
+        { length: 32 },
+        (_, index) => `state.db.broken-20261228T${String(index).padStart(6, "0")}Z`,
+      );
+      const appended = "state.db.broken-20261229T999999Z";
+      const first = { ...SET_ASIDE, files };
+      const changed = { ...first, generation: "new-generation", files: [...files, appended] };
+      const client = fakeStateNotice(first);
+      vi.spyOn(client, "read").mockResolvedValueOnce(first).mockResolvedValue(changed);
+      const dismiss = vi
+        .spyOn(client, "dismiss")
+        .mockRejectedValueOnce(new Error("The workspace notice changed"));
+      await render(<StateNotice client={client} onQuit={() => {}} />);
+      await expect.element(dialog()).toBeVisible();
+      const body = dialog().element().querySelector<HTMLElement>(".tm-dialog-body")!;
+      body.scrollTop = body.scrollHeight;
+      await dialog().getByRole("button", { name: "Don't show again" }).click();
+      await dialog().getByRole("button", { name: "Read current notice" }).click();
+      await expect.element(dialog().getByText(appended)).toBeVisible();
+      expect(dismiss).toHaveBeenCalledTimes(1);
+      expect(dialog().element().contains(document.activeElement)).toBe(true);
+      expect(document.activeElement).not.toBe(
+        dialog().getByRole("button", { name: "Don't show again" }).element(),
+      );
+      await userEvent.keyboard("{Enter}");
+      expect(dismiss).toHaveBeenCalledTimes(1);
+      await expect.poll(() => body.scrollTop).toBe(0);
+      const bounds = body.getBoundingClientRect();
+      for (const text of [FOLDER, appended]) {
+        const item = dialog().getByText(text).element().getBoundingClientRect();
+        expect(item.top).toBeGreaterThanOrEqual(bounds.top);
+        expect(item.bottom).toBeLessThanOrEqual(bounds.bottom);
+      }
+    } finally {
+      await page.viewport(...previous);
+    }
+  },
+);
+
+it.each([
+  [1200, 760],
+  [480, 320],
+])(
+  "shows a newly missing first file beside the folder on refresh at %ix%i",
+  async (width, height) => {
+    const previous = [window.innerWidth, window.innerHeight] as const;
+    await page.viewport(width, height);
+    try {
+      const files = Array.from(
+        { length: 32 },
+        (_, index) => `state.db.broken-20261228T${String(index).padStart(6, "0")}Z`,
+      );
+      const first = { ...SET_ASIDE, files };
+      const changed = { ...first, generation: "new-generation", missing: [files[0]!] };
+      const client = fakeStateNotice(first);
+      vi.spyOn(client, "read").mockResolvedValueOnce(first).mockResolvedValue(changed);
+      const dismiss = vi
+        .spyOn(client, "dismiss")
+        .mockRejectedValueOnce(new Error("The workspace notice changed"));
+      await render(<StateNotice client={client} onQuit={() => {}} />);
+      await expect.element(dialog()).toBeVisible();
+      const body = dialog().element().querySelector<HTMLElement>(".tm-dialog-body")!;
+      body.scrollTop = body.scrollHeight;
+      await dialog().getByRole("button", { name: "Don't show again" }).click();
+      await dialog().getByRole("button", { name: "Read current notice" }).click();
+      await expect
+        .element(dialog().getByText(`${files[0]} (missing at this path)`))
+        .toBeVisible();
+      expect(dismiss).toHaveBeenCalledTimes(1);
+      expect(dialog().element().contains(document.activeElement)).toBe(true);
+      await userEvent.keyboard("{Enter}");
+      expect(dismiss).toHaveBeenCalledTimes(1);
+      await expect.poll(() => body.scrollTop).toBe(0);
+      const bounds = body.getBoundingClientRect();
+      for (const text of [FOLDER, `${files[0]} (missing at this path)`]) {
+        const item = dialog().getByText(text).element().getBoundingClientRect();
+        expect(item.top).toBeGreaterThanOrEqual(bounds.top);
+        expect(item.bottom).toBeLessThanOrEqual(bounds.bottom);
+      }
+    } finally {
+      await page.viewport(...previous);
+    }
+  },
+);
+
+it("blocks closing a refreshing notice while dismissal is running", async () => {
+  const client = fakeStateNotice(SET_ASIDE);
+  let reject!: (error: Error) => void;
+  const pending = new Promise<void>((_, no) => {
+    reject = no;
+  });
+  vi.spyOn(client, "dismiss").mockReturnValueOnce(pending);
+  await render(<StateNotice client={client} onQuit={() => {}} />);
+  await dialog().getByRole("button", { name: "Don't show again" }).click();
+  await expect.element(dialog().getByRole("button", { name: "Close", exact: true })).toBeDisabled();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(dialog()).toBeVisible();
+  reject(new Error("the notice changed"));
+  await expect.element(dialog().getByRole("alert")).toHaveTextContent("the notice changed");
+});
+
 it("marks names missing at this path apart from files kept", async () => {
   const missingName = "state.db.broken-20261225-wal";
   const notice = { ...SET_ASIDE, missing: [missingName] };
@@ -452,7 +562,14 @@ it.each([false, true])(
     if (fails) reject(new Error("the retry failed"));
     else resolve(newer);
     await expect.element(primary).not.toBeDisabled();
-    await expect.element(primary).toHaveFocus();
+    if (fails) {
+      await expect.element(primary).toHaveFocus();
+    } else {
+      // A refreshed generation moves focus to its non-action text.
+      await expect.element(dialog().getByText(newer.files[0]!)).toBeVisible();
+      expect(dialog().element().contains(document.activeElement)).toBe(true);
+      expect(document.activeElement).not.toBe(primary.element());
+    }
     const outcome = fails
       ? dialog().getByRole("alert")
       : dialog().getByText("state.db.broken-newer");

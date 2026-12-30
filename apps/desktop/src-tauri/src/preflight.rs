@@ -257,7 +257,11 @@ impl InventoryCache {
                 // This computer never has a saved SSH login binding.
                 Ok(Ok(inventory)) if inventory.host_binding.is_none() => inventory,
                 Ok(Ok(_)) => return Ok(None),
-                Ok(Err(StateError::Corrupt(_) | StateError::NewerVersion { .. })) => {
+                Ok(Err(
+                    StateError::Corrupt(_)
+                    | StateError::NewerVersion { .. }
+                    | StateError::NewerVersionWithWarning { .. },
+                )) => {
                     return Ok(None);
                 }
                 _ => {

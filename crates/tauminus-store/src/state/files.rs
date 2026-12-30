@@ -392,6 +392,9 @@ pub(super) struct ArchiveMember {
     /// A fresh informed choice preserved only part of this database group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     incomplete: Option<String>,
+    /// Expected proof of the missing original WAL beside an incomplete database.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    missing_member: Option<ArchivePeer>,
 }
 
 type ArchiveGroup = [Option<ArchiveMember>; 3];
@@ -408,13 +411,40 @@ pub(super) struct MissingProof {
     pub(super) proof: Option<String>,
 }
 
+/// The expected identity, digest, checkpoint image or absence of one member
+/// of a warned recovery group.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct GroupProof {
+    pub(super) index: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) absent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) proof: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) checkpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) path_stamp: Option<String>,
+}
+
+/// The expected proof of the original WAL a partial database was separated
+/// from. Its file stays at the original archive stamp.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct ArchivePeer {
+    pub(super) identity: String,
+    pub(super) proof: String,
+}
+
 /// A warning kept in the journal. Missing warnings carry the expected
 /// member proofs so a restored file can be verified; old text-only entries
-/// read as other warnings that stay until dismissal.
+/// read as other warnings that stay until dismissal. Warnings for a whole
+/// group keep stored proofs even when a later quarantine carries them on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SavedWarning {
     pub(super) text: String,
     pub(super) missing: Vec<MissingProof>,
+    pub(super) whole: Vec<GroupProof>,
 }
 
 impl MissingProof {
@@ -442,14 +472,31 @@ impl SavedWarning {
         Self {
             text,
             missing: Vec::new(),
+            whole: Vec::new(),
         }
     }
 
     pub(super) fn missing(text: String, missing: Vec<MissingProof>) -> Self {
-        Self { text, missing }
+        Self {
+            text,
+            missing,
+            whole: Vec::new(),
+        }
+    }
+
+    pub(super) fn with_whole(mut self, whole: Vec<GroupProof>) -> Self {
+        self.whole = whole;
+        self
     }
 
     fn still_missing(&mut self, dir: &Path, stamp: &str) -> bool {
+        if !self.whole.is_empty() {
+            if self.whole_verifies(dir, stamp) {
+                return false;
+            }
+            self.describe(dir, stamp);
+            return true;
+        }
         if self.missing.is_empty() {
             return true;
         }
@@ -462,8 +509,182 @@ impl SavedWarning {
         true
     }
 
+    fn member_path(dir: &Path, stamp: &str, member: &GroupProof) -> PathBuf {
+        target(
+            dir,
+            member.path_stamp.as_deref().unwrap_or(stamp),
+            SUFFIXES[member.index],
+        )
+    }
+
+    fn whole_member_verified(dir: &Path, stamp: &str, member: &GroupProof) -> bool {
+        let path = Self::member_path(dir, stamp, member);
+        let (Some(identity), Some(proof)) = (&member.identity, &member.proof) else {
+            return false;
+        };
+        archive_proof(&path, member.index).is_ok_and(|current| {
+            &current == proof
+                && (!proof.starts_with("oversize:")
+                    || native_identity(&path).is_ok_and(|found| &found == identity))
+        })
+    }
+
+    fn whole_verifies(&self, dir: &Path, stamp: &str) -> bool {
+        let members: Vec<&GroupProof> = self.whole.iter().filter(|p| p.index != 2).collect();
+        if members.is_empty() {
+            return false;
+        }
+        let mut pair = true;
+        for member in &members {
+            let path = Self::member_path(dir, stamp, member);
+            if member.absent {
+                if lexists(&path) {
+                    pair = false;
+                }
+                continue;
+            }
+            if !Self::whole_member_verified(dir, stamp, member) {
+                pair = false;
+            }
+        }
+        if pair {
+            return true;
+        }
+        let database = members.iter().any(|member| {
+            member.index == 0
+                && !member.absent
+                && member.checkpoint.as_ref().is_some_and(|checkpoint| {
+                    !checkpoint.is_empty()
+                        && archive_proof(&Self::member_path(dir, stamp, member), 0)
+                            .is_ok_and(|current| &current == checkpoint)
+                })
+        });
+        database
+            && !lexists(&target(
+                dir,
+                self.whole
+                    .iter()
+                    .find(|member| member.index == 1)
+                    .and_then(|member| member.path_stamp.as_deref())
+                    .unwrap_or(stamp),
+                "-wal",
+            ))
+            && !members.iter().any(|member| {
+                member.index == 0
+                    && member.absent
+                    && lexists(&Self::member_path(dir, stamp, member))
+            })
+    }
+
+    fn missing_names(&self, dir: &Path, stamp: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        if self.whole.is_empty() {
+            for proof in &self.missing {
+                if let Some(suffix) = SUFFIXES.get(proof.index) {
+                    let name = short_name(&target(dir, stamp, suffix));
+                    if !name.is_empty() {
+                        names.push(name);
+                    }
+                }
+            }
+        } else {
+            for member in &self.whole {
+                if member.index == 2 || member.absent {
+                    continue;
+                }
+                let path = Self::member_path(dir, stamp, member);
+                let name = short_name(&path);
+                if !name.is_empty() && !Self::whole_member_verified(dir, stamp, member) {
+                    names.push(name);
+                }
+            }
+        }
+        names
+    }
+
     /// Say what is at each expected name now, and keep the added sentences.
     fn describe(&mut self, dir: &Path, stamp: &str) {
+        if !self.whole.is_empty() {
+            let mut absent_names = Vec::new();
+            let mut present_names = Vec::new();
+            for member in &self.whole {
+                if member.index == 2 || member.absent {
+                    continue;
+                }
+                let path = Self::member_path(dir, stamp, member);
+                let name = short_name(&path);
+                if name.is_empty() {
+                    continue;
+                }
+                if !lexists(&path) {
+                    absent_names.push(name);
+                } else if !Self::whole_member_verified(dir, stamp, member) {
+                    present_names.push(name);
+                }
+            }
+            for word in self.text.split_whitespace() {
+                let name = word
+                    .trim_end_matches(['.', ',', ';', ':', ')', '('])
+                    .trim_matches(|c: char| {
+                        !c.is_ascii_alphanumeric() && c != '-' && c != '_' && c != '.'
+                    });
+                if !name.contains(".broken-") {
+                    continue;
+                }
+                if absent_names.iter().any(|existing| existing == name)
+                    || present_names.iter().any(|existing| existing == name)
+                {
+                    continue;
+                }
+                if !lexists(&dir.join(name)) {
+                    absent_names.push(name.to_owned());
+                }
+            }
+            let mut parts = Vec::new();
+            if !absent_names.is_empty() {
+                parts.push(format!(
+                    "the preserved file {} is missing at this path",
+                    absent_names.join(" and ")
+                ));
+            }
+            if !present_names.is_empty() {
+                parts.push(format!(
+                    "the file now at {} could not be verified as the original",
+                    present_names.join(" and ")
+                ));
+            }
+            if self.text.contains("could not be verified with ")
+                || self.text.contains("could not be verified. Keep")
+            {
+                // A saved partial or verification warning keeps its earlier
+                // wording; any current status is added after it.
+                let base = self
+                    .text
+                    .split_once(" This recovery still needs attention: ")
+                    .map_or_else(|| self.text.clone(), |(base, _)| base.to_owned());
+                self.text = if parts.is_empty() {
+                    base
+                } else {
+                    format!(
+                        "{base} This recovery still needs attention: {}.",
+                        parts.join("; ")
+                    )
+                };
+                return;
+            }
+            if parts.is_empty() {
+                return;
+            }
+            let added = self
+                .text
+                .split_once(KEEP_TOGETHER)
+                .map_or("", |(_, added)| added);
+            self.text = format!(
+                "Committed changes may be missing: {}. {KEEP_TOGETHER}{added}",
+                parts.join("; ")
+            );
+            return;
+        }
         if let Some(text) = missing_warning_text(dir, stamp, &self.missing) {
             let added = self
                 .text
@@ -476,13 +697,19 @@ impl SavedWarning {
 
 impl serde::Serialize for SavedWarning {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if self.missing.is_empty() {
+        if self.missing.is_empty() && self.whole.is_empty() {
             serializer.serialize_str(&self.text)
         } else {
             use serde::ser::SerializeMap as _;
-            let mut map = serializer.serialize_map(Some(2))?;
+            let entries = 2 + usize::from(!self.whole.is_empty());
+            let mut map = serializer.serialize_map(Some(entries))?;
             map.serialize_entry("text", &self.text)?;
-            map.serialize_entry("missing", &self.missing)?;
+            if !self.missing.is_empty() || self.whole.is_empty() {
+                map.serialize_entry("missing", &self.missing)?;
+            }
+            if !self.whole.is_empty() {
+                map.serialize_entry("whole", &self.whole)?;
+            }
             map.end()
         }
     }
@@ -499,16 +726,27 @@ impl<'de> serde::Deserialize<'de> for SavedWarning {
                     .and_then(serde_json::Value::as_str)
                     .ok_or_else(|| serde::de::Error::custom("warning text is missing"))?
                     .to_owned();
-                let missing: Vec<MissingProof> = serde_json::from_value(
-                    map.get("missing")
-                        .cloned()
-                        .ok_or_else(|| serde::de::Error::custom("warning proof is missing"))?,
-                )
-                .map_err(serde::de::Error::custom)?;
-                if missing.is_empty() {
+                let whole: Vec<GroupProof> = match map.get("whole") {
+                    Some(value) => {
+                        serde_json::from_value(value.clone()).map_err(serde::de::Error::custom)?
+                    }
+                    None => Vec::new(),
+                };
+                let missing: Vec<MissingProof> = match map.get("missing") {
+                    Some(value) => {
+                        serde_json::from_value(value.clone()).map_err(serde::de::Error::custom)?
+                    }
+                    None if !whole.is_empty() => Vec::new(),
+                    None => return Err(serde::de::Error::custom("warning proof is missing")),
+                };
+                if missing.is_empty() && whole.is_empty() {
                     return Err(serde::de::Error::custom("warning proof is empty"));
                 }
-                Ok(Self::missing(text, missing))
+                Ok(Self {
+                    text,
+                    missing,
+                    whole,
+                })
             }
             _ => Err(serde::de::Error::custom("unknown warning entry")),
         }
@@ -540,6 +778,32 @@ pub(super) struct Record {
     /// Unlisted WALs that were left uncopied, with the reason. Bound like
     /// the other journal lists; a retry never copies the same file again.
     pub unlisted_skipped: std::collections::BTreeMap<String, String>,
+    /// Identity and digest of each archived recovery journal, by file name.
+    pub journal_proofs: std::collections::BTreeMap<String, PathProof>,
+}
+
+/// The recorded identity and content proof of an archived recovery journal.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct PathProof {
+    pub(super) identity: String,
+    pub(super) proof: String,
+}
+
+impl PathProof {
+    fn verifies(&self, path: &Path) -> bool {
+        let Ok(metadata) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if !metadata.is_file() {
+            return false;
+        }
+        if let Some(size) = self.proof.strip_prefix("oversize:") {
+            size.parse::<u64>().ok() == Some(metadata.len())
+                && native_identity(path).is_ok_and(|found| found == self.identity)
+        } else {
+            content_digest_bounded(path, MAX_RECORD_BYTES).is_ok_and(|proof| proof == self.proof)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -565,6 +829,7 @@ impl Record {
             "groups": self.groups,
             "warnings": self.warnings,
             "unlisted_skipped": self.unlisted_skipped,
+            "journal_proofs": self.journal_proofs,
         })
         .to_string()
     }
@@ -644,6 +909,7 @@ impl Record {
             return None;
         }
         let unlisted_skipped = decode_unlisted_skipped(value.get("unlisted_skipped"))?;
+        let journal_proofs = decode_journal_proofs(value.get("journal_proofs"))?;
         Some(Self {
             phase,
             stamp,
@@ -658,6 +924,7 @@ impl Record {
             groups: decode_archive_groups(value.get("groups"))?,
             warnings,
             unlisted_skipped,
+            journal_proofs,
         })
     }
 
@@ -680,9 +947,23 @@ impl Record {
             .map(|n| n.to_string_lossy().into_owned())
             .collect();
         for name in extra_files {
-            if !files.contains(&name) {
+            if !name.is_empty() && !files.contains(&name) {
                 files.push(name);
             }
+        }
+        for name in &unresolved {
+            if !name.is_empty() && !files.contains(name) {
+                files.push(name.clone());
+            }
+        }
+        while files.len() > MAX_RECORD_PATHS {
+            let Some(index) = files.iter().position(|name| !unresolved.contains(name)) else {
+                break;
+            };
+            files.remove(index);
+        }
+        if files.len() > MAX_RECORD_PATHS {
+            files.truncate(MAX_RECORD_PATHS);
         }
         let missing: Vec<String> = files
             .iter()
@@ -754,6 +1035,11 @@ pub(super) fn prepare_notice_archives(
         groups: previous.groups.clone(),
         ..ArchivePlan::default()
     };
+    for path in verified.missing_paths(dir) {
+        if !plan.paths.contains(&path) {
+            plan.paths.push(path);
+        }
+    }
     let mut extra_warnings: std::collections::BTreeMap<String, SavedWarning> =
         std::collections::BTreeMap::new();
     for (stamp, members) in &groups {
@@ -914,6 +1200,110 @@ fn read_record_generation(dir: &Path) -> Result<Option<(Record, String)>, StateE
         })
 }
 
+fn observe_journal_proof(path: &Path) -> Option<PathProof> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let identity = native_identity(path).ok()?;
+    let proof = if metadata.len() > MAX_RECORD_BYTES {
+        format!("oversize:{}", metadata.len())
+    } else {
+        content_digest_bounded(path, MAX_RECORD_BYTES).ok()?
+    };
+    Some(PathProof { identity, proof })
+}
+
+fn is_journal_archive_name(name: &str) -> Option<&str> {
+    name.strip_prefix("state.db.quarantine.broken-")
+        .filter(|stamp| valid_stamp(stamp))
+}
+
+fn journal_proofs_for(
+    dir: &Path,
+    paths: &[String],
+    previous: std::collections::BTreeMap<String, PathProof>,
+) -> std::collections::BTreeMap<String, PathProof> {
+    let mut proofs = previous;
+    for path in paths {
+        let Some(name) = Path::new(path).file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if is_journal_archive_name(name).is_none() || proofs.contains_key(name) {
+            continue;
+        }
+        if let Some(proof) = observe_journal_proof(&dir.join(name)) {
+            proofs.insert(name.to_owned(), proof);
+        }
+    }
+    proofs
+}
+
+/// Warnings for archived recovery journals that are missing or changed.
+pub(super) fn journal_archive_observations(
+    dir: &Path,
+    record: &Record,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut missing = Vec::new();
+    let mut unverified = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for path in &record.paths {
+        let Some(name) = Path::new(path).file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name.is_empty()
+            || is_journal_archive_name(name).is_none()
+            || !seen.insert(name.to_owned())
+        {
+            continue;
+        }
+        let at = dir.join(name);
+        if !lexists(&at) {
+            missing.push(name.to_owned());
+            warnings.push(format!(
+                "Committed changes may be missing: the preserved recovery journal {name} is missing at this path. {KEEP_TOGETHER}"
+            ));
+        } else if record
+            .journal_proofs
+            .get(name)
+            .is_some_and(|proof| !proof.verifies(&at))
+        {
+            unverified.push(name.to_owned());
+            warnings.push(format!(
+                "Committed changes may be missing: the file now at {name} could not be verified as the original recovery journal. {KEEP_TOGETHER}"
+            ));
+        }
+    }
+    (warnings, missing, unverified)
+}
+
+fn decode_journal_proofs(
+    value: Option<&serde_json::Value>,
+) -> Option<std::collections::BTreeMap<String, PathProof>> {
+    let proofs: std::collections::BTreeMap<String, PathProof> =
+        serde_json::from_value(value.cloned().unwrap_or_else(|| serde_json::json!({}))).ok()?;
+    if proofs.len() > MAX_RECORD_PATHS
+        || proofs.iter().any(|(name, proof)| {
+            is_journal_archive_name(name).is_none()
+                || !valid_path_proof(&proof.identity, &proof.proof)
+        })
+    {
+        return None;
+    }
+    Some(proofs)
+}
+
+fn valid_path_proof(identity: &str, proof: &str) -> bool {
+    !identity.is_empty()
+        && identity.len() <= 128
+        && ((proof.len() == 64 && proof.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            || proof.strip_prefix("oversize:").is_some_and(|size| {
+                size.parse::<u64>()
+                    .is_ok_and(|size| size > MAX_RECORD_BYTES)
+            }))
+}
+
 /// Keeps a copy of the record that start-empty is about to replace, as
 /// `state.db.quarantine.broken-<time>`, and returns its path so the notice
 /// can list it. The active record stays where it is: it is replaced
@@ -1028,6 +1418,14 @@ pub(super) fn begin(dir: &Path, now_secs: u64, earlier: Vec<String>) -> Result<R
     }
     let stamp = free_stamp_avoiding(dir, now_secs, &groups.keys().cloned().collect())?;
     groups.insert(stamp.clone(), observe_active_group(dir)?);
+    let journal_proofs = journal_proofs_for(
+        dir,
+        &earlier,
+        previous
+            .as_ref()
+            .map(|record| record.journal_proofs.clone())
+            .unwrap_or_default(),
+    );
     let mut record = Record {
         phase: Phase::Renaming,
         groups,
@@ -1042,6 +1440,7 @@ pub(super) fn begin(dir: &Path, now_secs: u64, earlier: Vec<String>) -> Result<R
             .as_ref()
             .map(|record| record.unlisted_skipped.clone())
             .unwrap_or_default(),
+        journal_proofs,
     };
     groups::trim_record(&mut record)?;
     write_record(dir, &mut record)?;
@@ -1071,6 +1470,10 @@ fn free_stamp_avoiding(
 
 /// Retarget a partially moved set without ever separating its DB and WAL.
 /// Old names remain durable until the replacement journal is durable too.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the retarget plan keeps every archive group decision together"
+)]
 pub(super) fn retarget(
     dir: &Path,
     now_secs: u64,
@@ -1101,7 +1504,26 @@ pub(super) fn retarget(
         paths: earlier,
         ..ArchivePlan::default()
     };
-    for group in previous.groups.keys() {
+    for path in verified.missing_paths(dir) {
+        if !plan.paths.contains(&path) {
+            plan.paths.push(path);
+        }
+    }
+    let active_stamps: std::collections::BTreeSet<String> = std::iter::once(previous.stamp.clone())
+        .chain(previous.destinations.values().cloned())
+        .collect();
+    for (group, members) in &previous.groups {
+        // Historical groups stay where they are and never enter a new copy plan.
+        if !active_stamps.contains(group) {
+            let kept = verified
+                .expected_group(group)
+                .cloned()
+                .unwrap_or_else(|| members.clone());
+            if kept.iter().any(Option::is_some) {
+                plan.groups.insert(group.clone(), kept);
+            }
+            continue;
+        }
         if !verified.can_rebuild(group) {
             continue;
         }
@@ -1160,6 +1582,7 @@ pub(super) fn retarget(
     }
     let current_warnings = verified.warning_map(dir);
     merge_saved_warnings(dir, &mut warnings, &current_warnings, true);
+    let journal_proofs = journal_proofs_for(dir, &plan.paths, previous.journal_proofs.clone());
     let mut record = Record {
         phase: Phase::Renaming,
         stamp,
@@ -1171,6 +1594,7 @@ pub(super) fn retarget(
         groups: plan.groups,
         warnings,
         unlisted_skipped,
+        journal_proofs,
     };
     groups::trim_record(&mut record)?;
     publish_record(dir, &record, Some(&mut plan.copies))?;
@@ -1199,6 +1623,10 @@ fn reserve_archive_group(
     Ok(stamp)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "a rebuild copies every verified member as one plan"
+)]
 fn rebuild_archive_group(
     dir: &Path,
     previous: &Record,
@@ -1242,6 +1670,7 @@ fn rebuild_archive_group(
         {
             before.checkpoint.clone_from(&expected.checkpoint);
             before.incomplete.clone_from(&expected.incomplete);
+            before.missing_member.clone_from(&expected.missing_member);
         }
         if source == dir.join(format!("{DB}{suffix}")) {
             local.destinations.insert(suffix.to_owned(), stamp.clone());
@@ -1270,6 +1699,7 @@ fn rebuild_archive_group(
             let mut copied = observe_archive_member(&copy, index)?;
             copied.checkpoint.clone_from(&before.checkpoint);
             copied.incomplete.clone_from(&before.incomplete);
+            copied.missing_member.clone_from(&before.missing_member);
             local.copies.seal(&copy, index, copied.proof.clone());
             if copied.proof != before.proof
                 || !archive_member_matches(&source, &before, index)
@@ -1977,6 +2407,10 @@ fn decode_archive_groups(value: Option<&serde_json::Value>) -> Option<ArchiveGro
                                         index,
                                     )
                             })
+                            || member.missing_member.as_ref().is_some_and(|peer| {
+                                index != 0
+                                    || !valid_archive_identity(&peer.identity, &peer.proof, 1)
+                            })
                     })
                 })
         })
@@ -2015,11 +2449,14 @@ fn decode_unlisted_skipped(
 }
 
 fn valid_saved_warning(warning: &SavedWarning) -> bool {
-    if warning.text.len() > 4096 || warning.missing.len() > SUFFIXES.len() {
+    if warning.text.len() > 4096
+        || warning.missing.len() > SUFFIXES.len()
+        || warning.whole.len() > SUFFIXES.len()
+    {
         return false;
     }
     let mut seen = std::collections::BTreeSet::new();
-    warning.missing.iter().all(|proof| {
+    let missing = warning.missing.iter().all(|proof| {
         proof.index < SUFFIXES.len()
             && seen.insert(proof.index)
             && match (&proof.identity, &proof.proof) {
@@ -2029,7 +2466,48 @@ fn valid_saved_warning(warning: &SavedWarning) -> bool {
                 (None, None) => true,
                 _ => false,
             }
-    })
+    });
+    if !missing {
+        return false;
+    }
+    if warning.whole.is_empty() {
+        return true;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let valid = warning.whole.iter().all(|proof| {
+        proof.index < SUFFIXES.len()
+            && seen.insert(proof.index)
+            && proof
+                .checkpoint
+                .as_ref()
+                .is_none_or(|checkpoint| proof.index == 0 && valid_wal_proof(checkpoint))
+            && proof.path_stamp.as_deref().is_none_or(|stamp| {
+                proof.index == 1
+                    && !proof.absent
+                    && proof.identity.is_some()
+                    && proof.proof.is_some()
+                    && valid_stamp(stamp)
+            })
+            && if proof.absent {
+                proof.identity.is_none() && proof.proof.is_none() && proof.checkpoint.is_none()
+            } else {
+                match (&proof.identity, &proof.proof) {
+                    (Some(identity), Some(content)) => {
+                        valid_archive_identity(identity, content, proof.index)
+                    }
+                    (None, None) => proof.checkpoint.is_none(),
+                    _ => false,
+                }
+            }
+    });
+    valid
+        && warning.whole.len() == SUFFIXES.len()
+        && seen.len() == SUFFIXES.len()
+        && warning
+            .whole
+            .iter()
+            .enumerate()
+            .all(|(position, member)| member.index == position)
 }
 
 fn available_identities(dir: &Path) -> std::collections::BTreeMap<String, String> {

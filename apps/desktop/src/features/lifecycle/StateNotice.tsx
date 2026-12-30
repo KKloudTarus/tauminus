@@ -28,6 +28,7 @@ const TITLES: Record<StateNoticeView["kind"], string> = {
  */
 export function StateNotice({ client, onQuit }: StateNoticeProps) {
   const [notice, setNotice] = useState<StateNoticeView | null>(null);
+  const [changes, setChanges] = useState<string[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [loadFailed, setLoadFailed] = useState(false);
@@ -37,14 +38,15 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
   const screen = loadFailed ? "loadFailed" : notice?.kind;
   const generation = notice?.kind === "setAside" ? notice.generation : undefined;
   const hasWarnings = notice?.kind === "setAside" && notice.warnings.length > 0;
+  const refreshed = changes !== null;
+  const focusContent = hasWarnings || refreshed;
 
   // The dialog remains mounted when an action replaces its contents. Keep
   // keyboard focus on the new action instead of the button that was removed.
-  // Warnings come first, again for each notice that has some.
-  const warned = hasWarnings ? generation : undefined;
+  // Warnings and refreshed generations put focus on the non-action text.
   useLayoutEffect(() => {
-    if (screen) (warned === undefined ? primary.current : contentRef.current)?.focus();
-  }, [screen, warned]);
+    if (screen) (focusContent ? contentRef.current : primary.current)?.focus();
+  }, [screen, generation, focusContent]);
 
   useLayoutEffect(() => {
     if (error !== undefined) alertRef.current?.scrollIntoView({ block: "nearest" });
@@ -78,6 +80,18 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
     setNotice(null);
     setLoadFailed(false);
   };
+  const show = (next: StateNoticeView | null) => {
+    const before = notice;
+    const changed =
+      before?.kind === "setAside" &&
+      next?.kind === "setAside" &&
+      before.generation !== next.generation
+        ? changedFiles(before, next)
+        : null;
+    setChanges(changed);
+    setNotice(next);
+    setLoadFailed(false);
+  };
   const act = async (action: () => Promise<void>, noticeAfter?: StateNoticeView) => {
     // Refresh removes its own error action. Transfer focus before that button
     // disappears, even when the replacement notice has the same screen kind.
@@ -86,8 +100,7 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
     setError(undefined);
     try {
       await action();
-      setNotice(noticeAfter ?? (await client.read()));
-      setLoadFailed(false);
+      show(noticeAfter ?? (await client.read()));
     } catch (failure) {
       setError(messageOf(failure));
     } finally {
@@ -173,11 +186,11 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
     >
       <div
         ref={contentRef}
-        tabIndex={hasWarnings ? -1 : undefined}
-        data-autofocus={hasWarnings ? true : undefined}
+        tabIndex={focusContent ? -1 : undefined}
+        data-autofocus={focusContent ? true : undefined}
         className="space-y-3 text-[13px]"
       >
-        {notice && <NoticeBody notice={notice} />}
+        {notice && <NoticeBody notice={notice} changes={changes} />}
         {error !== undefined && (
           <p ref={alertRef} role="alert" className="break-words text-danger">
             {error}
@@ -188,7 +201,25 @@ export function StateNotice({ client, onQuit }: StateNoticeProps) {
   );
 }
 
-function NoticeBody({ notice }: { notice: StateNoticeView }) {
+function changedFiles(
+  before: Extract<StateNoticeView, { kind: "setAside" }>,
+  next: Extract<StateNoticeView, { kind: "setAside" }>,
+): string[] {
+  const oldFiles = new Set(before.files);
+  const oldMissing = new Set(before.missing ?? []);
+  const nextMissing = new Set(next.missing ?? []);
+  return next.files.filter(
+    (file) => !oldFiles.has(file) || oldMissing.has(file) !== nextMissing.has(file),
+  );
+}
+
+function NoticeBody({
+  notice,
+  changes,
+}: {
+  notice: StateNoticeView;
+  changes: string[] | null;
+}) {
   if (notice.kind === "restartNeeded") {
     return (
       <p>
@@ -199,8 +230,35 @@ function NoticeBody({ notice }: { notice: StateNoticeView }) {
   }
   if (notice.kind === "setAside") {
     const missing = new Set(notice.missing ?? []);
-    const kept = notice.files.filter((file) => !missing.has(file));
-    const gone = notice.files.filter((file) => missing.has(file));
+    const changed = new Set(changes ?? []);
+    const changedFirst = (list: string[]) => [
+      ...list.filter((file) => changed.has(file)),
+      ...list.filter((file) => !changed.has(file)),
+    ];
+    const kept = changedFirst(notice.files.filter((file) => !missing.has(file)));
+    const gone = changedFirst(notice.files.filter((file) => missing.has(file)));
+    const firstChange = notice.files.find((file) => changed.has(file));
+    const goneFirst = firstChange !== undefined && missing.has(firstChange);
+    const keptList =
+      kept.length > 0 ? (
+        <ul aria-label="Files kept" className="space-y-1">
+          {kept.map((file) => (
+            <li key={file} className="select-text break-all font-mono text-[12px]">
+              {file}
+            </li>
+          ))}
+        </ul>
+      ) : null;
+    const goneList =
+      gone.length > 0 ? (
+        <ul aria-label="Files missing at this path" className="space-y-1">
+          {gone.map((file) => (
+            <li key={file} className="select-text break-all font-mono text-[12px]">
+              {file} (missing at this path)
+            </li>
+          ))}
+        </ul>
+      ) : null;
     return (
       <>
         <p>
@@ -211,23 +269,16 @@ function NoticeBody({ notice }: { notice: StateNoticeView }) {
             : "the surviving files are in this folder; names marked missing are no longer at these paths."}
         </p>
         <Folder path={notice.folder} />
-        {kept.length > 0 && (
-          <ul aria-label="Files kept" className="space-y-1">
-            {kept.map((file) => (
-              <li key={file} className="select-text break-all font-mono text-[12px]">
-                {file}
-              </li>
-            ))}
-          </ul>
-        )}
-        {gone.length > 0 && (
-          <ul aria-label="Files missing at this path" className="space-y-1">
-            {gone.map((file) => (
-              <li key={file} className="select-text break-all font-mono text-[12px]">
-                {file} (missing at this path)
-              </li>
-            ))}
-          </ul>
+        {goneFirst ? (
+          <>
+            {goneList}
+            {keptList}
+          </>
+        ) : (
+          <>
+            {keptList}
+            {goneList}
+          </>
         )}
         {notice.warnings.map((warning) => (
           <p key={warning} role="note" className="select-text break-words">

@@ -233,9 +233,7 @@ impl SqliteStateStore {
         files::check_regular(dir)?;
         check_observed_choice(dir, generation, expected)?;
         let (mut record, mut earlier) = prepare_record(dir, now_secs, reset, expected)?;
-        record = record
-            .map(|current| prepare_completed_record(dir, now_secs, current))
-            .transpose()?;
+        record = prepare_existing_record(dir, now_secs, record, reset)?;
         if let Some(current) = record.as_ref() {
             // The source may have been restored while an earlier launch was
             // blocked. Recheck an existing phase-1 record before any move,
@@ -258,7 +256,9 @@ impl SqliteStateStore {
                         StateError::Quarantine(_)
                             | StateError::Corrupt(_)
                             | StateError::NewerVersion { .. }
+                            | StateError::NewerVersionWithWarning { .. }
                             | StateError::TooLarge { .. }
+                            | StateError::TooLargeWithWarning { .. }
                     ) =>
                 {
                     return Err(error);
@@ -627,7 +627,12 @@ fn needs_quarantine(dir: &Path, reset: bool, record_unusable: bool) -> Result<bo
             "the workspace can be opened again; quit and reopen Tauminus to use it".into(),
         )),
         Ok(health) => Ok(health != Health::Healthy),
-        Err(StateError::NewerVersion { .. } | StateError::TooLarge { .. }) if reset => Ok(true),
+        Err(
+            StateError::NewerVersion { .. }
+            | StateError::NewerVersionWithWarning { .. }
+            | StateError::TooLarge { .. }
+            | StateError::TooLargeWithWarning { .. },
+        ) if reset => Ok(true),
         Err(error) => Err(error),
     }
 }
@@ -652,14 +657,37 @@ fn check_observed_choice(
     Ok(())
 }
 
+fn prepare_existing_record(
+    dir: &Path,
+    now_secs: u64,
+    record: Option<Record>,
+    reset: bool,
+) -> Result<Option<Record>, StateError> {
+    record
+        .map(|current| prepare_completed_record(dir, now_secs, current, reset))
+        .transpose()
+}
+
 /// Recheck completed archives without authorizing changes to the active state.
 fn prepare_completed_record(
     dir: &Path,
     now_secs: u64,
     record: Record,
+    reset: bool,
 ) -> Result<Record, StateError> {
     if record.phase == Phase::Creating {
         check_creating_sidecars(dir)?;
+        if !reset
+            && files::main_path(dir).exists()
+            && let Err(
+                error @ (StateError::NewerVersion { .. }
+                | StateError::NewerVersionWithWarning { .. }
+                | StateError::TooLarge { .. }
+                | StateError::TooLargeWithWarning { .. }),
+            ) = files::diagnose(dir)
+        {
+            return Err(error);
+        }
     }
     if record.phase == Phase::NoticePending
         || (record.phase == Phase::Creating && files::main_path(dir).exists())
@@ -694,14 +722,35 @@ fn keep_healthy_workspace(dir: &Path, archive_error: StateError) -> Result<(), S
     }
 }
 
-/// A schema or size refusal must not hide a missing recovery member.
+/// A schema or size refusal must not hide a missing recovery member. Keep
+/// both reasons so the prompt names the newer schema and the missing files.
 fn prefer_member_warning(dir: &Path, record: &Record, error: StateError) -> StateError {
     if matches!(
         error,
-        StateError::NewerVersion { .. } | StateError::TooLarge { .. }
+        StateError::NewerVersion { .. }
+            | StateError::NewerVersionWithWarning { .. }
+            | StateError::TooLarge { .. }
+            | StateError::TooLargeWithWarning { .. }
     ) && let Err(partial) = files::check_members(dir, record)
     {
-        return partial;
+        let warning = match partial {
+            StateError::Quarantine(text) | StateError::Corrupt(text) => text,
+            other => other.to_string(),
+        };
+        return match error {
+            StateError::NewerVersion { found, supported } => StateError::NewerVersionWithWarning {
+                found,
+                supported,
+                warning,
+            },
+            StateError::TooLarge { file, bytes, max } => StateError::TooLargeWithWarning {
+                file,
+                bytes,
+                max,
+                warning,
+            },
+            other => other,
+        };
     }
     error
 }
@@ -721,7 +770,9 @@ fn recheck_phase_one(dir: &Path, reset: bool, record: &Record) -> Result<(), Sta
                 StateError::Quarantine(_)
                     | StateError::Corrupt(_)
                     | StateError::NewerVersion { .. }
+                    | StateError::NewerVersionWithWarning { .. }
                     | StateError::TooLarge { .. }
+                    | StateError::TooLargeWithWarning { .. }
             ) {
             Ok(())
         } else {
@@ -736,15 +787,15 @@ fn recheck_phase_one(dir: &Path, reset: bool, record: &Record) -> Result<(), Sta
             "state.db can be read, but an earlier state.db.quarantine record is still present; the files were left unchanged for recovery".into(),
         )),
         Ok(Health::Corrupt(_)) => Ok(()),
-        Err(error @ (StateError::NewerVersion { .. } | StateError::TooLarge { .. })) => {
+        Err(error @ (StateError::NewerVersion { .. } | StateError::NewerVersionWithWarning { .. } | StateError::TooLarge { .. } | StateError::TooLargeWithWarning { .. })) => {
             let error = prefer_member_warning(dir, record, error);
             if reset
                 && matches!(
                     error,
                     StateError::Quarantine(_)
                         | StateError::Corrupt(_)
-                        | StateError::NewerVersion { .. }
-                        | StateError::TooLarge { .. }
+                        | StateError::NewerVersion { .. } | StateError::NewerVersionWithWarning { .. }
+                        | StateError::TooLarge { .. } | StateError::TooLargeWithWarning { .. }
                 )
             {
                 Ok(())
@@ -787,9 +838,11 @@ fn prepare_record(
     }
     match files::read_record(dir) {
         Ok(record) => Ok((record, Vec::new())),
-        Err(StateError::Quarantine(_) | StateError::TooLarge { .. }) if reset => {
-            Ok((None, vec![files::archive_record(dir, now_secs)?]))
-        }
+        Err(
+            StateError::Quarantine(_)
+            | StateError::TooLarge { .. }
+            | StateError::TooLargeWithWarning { .. },
+        ) if reset => Ok((None, vec![files::archive_record(dir, now_secs)?])),
         Err(error) => Err(error),
     }
 }
@@ -808,7 +861,11 @@ fn recheck_choice(dir: &Path, expected: &StateError) -> Result<(), StateError> {
 /// to clear a new malformed record over a replacement workspace.
 fn recheck_refusal(dir: &Path, expected: &StateError) -> Result<(), StateError> {
     let current = match files::read_record(dir) {
-        Err(error @ (StateError::Quarantine(_) | StateError::TooLarge { .. })) => error,
+        Err(
+            error @ (StateError::Quarantine(_)
+            | StateError::TooLarge { .. }
+            | StateError::TooLargeWithWarning { .. }),
+        ) => error,
         Err(error) => return Err(error),
         Ok(Some(record)) if record.phase != Phase::NoticePending => {
             if record.phase == Phase::Creating
@@ -853,9 +910,12 @@ fn recheck_refusal(dir: &Path, expected: &StateError) -> Result<(), StateError> 
                 }
             }
             match files::diagnose(dir) {
-                Err(error @ (StateError::NewerVersion { .. } | StateError::TooLarge { .. })) => {
-                    prefer_member_warning(dir, &record, error)
-                }
+                Err(
+                    error @ (StateError::NewerVersion { .. }
+                    | StateError::NewerVersionWithWarning { .. }
+                    | StateError::TooLarge { .. }
+                    | StateError::TooLargeWithWarning { .. }),
+                ) => prefer_member_warning(dir, &record, error),
                 Ok(Health::Corrupt(_)) if record.phase == Phase::Creating => {
                     StateError::Quarantine(
                         "the fresh state.db is unusable; starting empty sets it aside".into(),
@@ -885,7 +945,12 @@ fn recheck_refusal(dir: &Path, expected: &StateError) -> Result<(), StateError> 
                 ));
             }
             Ok(Health::Corrupt(reason)) => StateError::Corrupt(reason),
-            Err(error @ (StateError::NewerVersion { .. } | StateError::TooLarge { .. })) => error,
+            Err(
+                error @ (StateError::NewerVersion { .. }
+                | StateError::NewerVersionWithWarning { .. }
+                | StateError::TooLarge { .. }
+                | StateError::TooLargeWithWarning { .. }),
+            ) => error,
             Err(error) => return Err(error),
         },
     };
@@ -913,8 +978,19 @@ fn advance(dir: &Path, now_secs: u64, mut record: Record) -> Result<(Record, boo
         record = files::finish_renames(dir, record)?;
     }
     if record.phase == Phase::Creating {
-        // Persist the verified members and their proofs before the fresh
-        // database is installed, so a later restart can still verify them.
+        // An existing active database is diagnosed before an unchanged
+        // journal is rewritten.
+        if files::main_path(dir).exists() {
+            check_creating_sidecars(dir)?;
+            if let Health::Corrupt(_) = files::diagnose(dir)? {
+                return Err(StateError::Quarantine(
+                    "the fresh state.db is unusable; starting empty sets it aside".into(),
+                ));
+            }
+        }
+        let before = record.clone();
+        // Persist the verified members and their proofs before a missing
+        // fresh database is installed, so a restart can still verify them.
         match files::prepare_notice_archives(dir, now_secs, record.clone()) {
             Ok(prepared) => record = prepared,
             Err(error) => {
@@ -922,11 +998,13 @@ fn advance(dir: &Path, now_secs: u64, mut record: Record) -> Result<(Record, boo
                 record = files::read_record(dir)?.unwrap_or(record);
             }
         }
-        // The phase 2 record must be durable before a fresh state.db can
-        // appear beside the moved files, with its warnings already saved.
         let warnings = files::record_warnings(dir, &record)?;
         files::merge_saved_warnings(dir, &mut record.warnings, &warnings, true);
-        files::save_record(dir, &mut record)?;
+        if record != before {
+            // The phase 2 record must be durable before a fresh state.db can
+            // appear beside the moved files, with its warnings already saved.
+            files::save_record(dir, &mut record)?;
+        }
         files::sync_dir(dir)?;
         made = create_fresh(dir)?;
         record = files::notice_pending(dir, record)?;

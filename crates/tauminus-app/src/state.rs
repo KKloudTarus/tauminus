@@ -83,6 +83,15 @@ pub enum StateError {
         "the workspace file was written by a newer version of Tauminus (schema {found}, this build reads up to {supported})"
     )]
     NewerVersion { found: i64, supported: i64 },
+    /// A newer schema whose recovery group also lost a verified member.
+    #[error(
+        "the workspace file was written by a newer version of Tauminus (schema {found}, this build reads up to {supported}); a compatible build may open the file. {warning}"
+    )]
+    NewerVersionWithWarning {
+        found: i64,
+        supported: i64,
+        warning: String,
+    },
     /// A bound from ADR 0042 would be exceeded; nothing was written.
     #[error("{what} is over its limit of {max}")]
     Limit { what: &'static str, max: usize },
@@ -122,6 +131,14 @@ pub enum StateError {
     /// left as it is, unread; starting empty sets it aside by renaming it.
     #[error("{file} is {bytes} bytes, over the limit of {max}")]
     TooLarge { file: String, bytes: u64, max: u64 },
+    /// An oversize file whose recovery group also lost a verified member.
+    #[error("{file} is {bytes} bytes, over the limit of {max}. {warning}")]
+    TooLargeWithWarning {
+        file: String,
+        bytes: u64,
+        max: u64,
+        warning: String,
+    },
     /// Another window or process has the workspace file open.
     #[error("the workspace file is open in another window")]
     InUse,
