@@ -199,6 +199,7 @@ macro_rules! registered_commands {
             agents::agent_input_changed,
             agents::agent_seen,
             notices::agents::agent_notice_pane,
+            lifecycle::app_agent_notice_done,
             notices::agents::agent_notice_mute,
             guard::guard_helper_status,
             guard::guard_helper_login,
@@ -1598,21 +1599,7 @@ pub fn run() -> anyhow::Result<()> {
         // next page to attach to.
         .on_page_load(|webview, payload| {
             if ends_page(webview.label(), payload.event() == PageLoadEvent::Started) {
-                // The main page's tabs are gone with it, and their previews.
-                let previews = Arc::clone(&webview.state::<Arc<tauminus_app::Previews>>());
-                // First, so an open that is still resolving registers nothing.
-                previews.page_reloaded();
-                webview.state::<lifecycle::LifecycleState>().page_reloaded();
-                webview
-                    .state::<files::grants::TransferGrants>()
-                    .page_reloaded();
-                tauri::async_runtime::spawn(async move { previews.close_retired().await });
-                webview
-                    .state::<Arc<host_links::SavedLinks>>()
-                    .clear_streams();
-                webview.state::<agents::AgentsState>().clear_streams();
-                observed_agents::page_reloaded(webview);
-                host_opens::page_reloaded(webview);
+                page_reloaded(webview);
             }
         });
     let context = tauri::generate_context!();
@@ -1693,6 +1680,25 @@ fn apply_bench_browser_args(
             window.additional_browser_args = Some(args.clone());
         }
     }
+}
+
+/// Lets go of what the main webview's last page held, as another starts.
+fn page_reloaded<R: tauri::Runtime>(webview: &tauri::Webview<R>) {
+    // The main page's tabs are gone with it, and their previews.
+    let previews = Arc::clone(&webview.state::<Arc<tauminus_app::Previews>>());
+    // First, so an open that is still resolving registers nothing.
+    previews.page_reloaded();
+    webview.state::<lifecycle::LifecycleState>().page_reloaded();
+    webview
+        .state::<files::grants::TransferGrants>()
+        .page_reloaded();
+    tauri::async_runtime::spawn(async move { previews.close_retired().await });
+    webview
+        .state::<Arc<host_links::SavedLinks>>()
+        .clear_streams();
+    webview.state::<agents::AgentsState>().clear_streams();
+    observed_agents::page_reloaded(webview);
+    host_opens::page_reloaded(webview);
 }
 
 /// Whether a page load ends every terminal view and prompt: only the

@@ -269,8 +269,11 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
     active?.diff || active?.kind === "preview"
       ? JSON.stringify([active.id, active.diff?.revision ?? active.previewRevision])
       : undefined;
-  const [fileOverView, setFileOverView] = useState<string>();
-  if (fileOverView && fileOverView !== viewKey) setFileOverView(undefined);
+  const fileOverView = useSyncExternalStore(shell.subscribe, () => shell.getState().fileOverView);
+  // Another view, or the same one shown again, is in front of the file.
+  useLayoutEffect(() => {
+    if (fileOverView !== viewKey) shell.tabs.setFileOverView(undefined);
+  }, [shell, fileOverView, viewKey]);
   const openFromTab = useCallback(
     (path: string) => {
       if (!project || !editor || !inspector) return;
@@ -303,7 +306,7 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
     !phone && activeTabId !== undefined && project !== undefined && filesBehind.has(project.id);
   const suspended = (viewKey === undefined ? phone : fileOverView !== viewKey) || behind;
   const showFile = () => {
-    setFileOverView(viewKey);
+    shell.tabs.setFileOverView(viewKey);
     if (project) shell.tabs.setFileBehind(project.id, false);
   };
   /** The shown project's file tabs: the kept ones, then the preview. */
@@ -328,10 +331,6 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
         openFromTab(path);
         if (path === open) shell.focusActivePane();
       },
-      onHide: () => {
-        store.cancelTabOpen(projectId);
-        shell.tabs.setFileBehind(projectId, true);
-      },
       onKeep: (path) => shell.tabs.fileTab(projectId, path, "keep"),
       onClose: (path) => {
         if (path !== open) {
@@ -345,10 +344,11 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
     };
   };
   const projectId = project?.id;
+  // Leaving the project, or its file for a terminal, ends an open that still waits.
   useLayoutEffect(() => {
-    if (projectId && editor && !phone) return () => editor.cancelTabOpen(projectId);
+    if (projectId && editor && !phone && !behind) return () => editor.cancelTabOpen(projectId);
     return undefined;
-  }, [projectId, editor, phone]);
+  }, [projectId, editor, phone, behind]);
   const openPath = fileDoc?.path;
   const keepIt =
     fileDoc !== undefined && (fileDoc.keepTab || fileDoc.dirty || fileDoc.savedAt !== undefined);
@@ -443,27 +443,29 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
       if (event.pointerType === "touch") noteOnPane(event);
       else noteClick(event);
     };
-    // Keys that lead to the list of agents and its Retry are for the notice that waits for it.
-    // Once Retry was pressed they lead away from it.
-    const toRetry = ({ key, target }: KeyboardEvent) =>
-      shell.agentActivity.offersRetry &&
-      (key === "Tab" || (PRESSES.has(key) && within(target, "[data-to-agents]")));
-    let pressed: { code: string; outside: boolean; toRetry: boolean } | undefined;
+    // Keys that lead to the list of agents and its Retry, or to the offer of Restore session, are
+    // for the notice that waits for it. Once that was pressed they lead away from it.
+    const forNotice = ({ key, target }: KeyboardEvent) => {
+      const { agentActivity } = shell;
+      if (key === "Tab") return agentActivity.offersRetry || agentActivity.offersRestore;
+      return PRESSES.has(key) && agentActivity.takesPress(target);
+    };
+    let pressed: { code: string; outside: boolean; forNotice: boolean } | undefined;
     const noteKey = (event: KeyboardEvent) => {
       const { code, key, repeat } = event;
       if (MODIFIERS.has(key)) {
         // Alone it types nothing, as when the person goes to another app and comes back.
-        if (!shell.agentActivity.awaitsRetry) note();
+        if (!shell.agentActivity.awaitsRetry && !shell.agentActivity.offersRestore) note();
         return;
       }
       const outside = !within(event.target, own);
-      if (!repeat) pressed = { code, outside, toRetry: toRetry(event) };
+      if (!repeat) pressed = { code, outside, forNotice: forNotice(event) };
       const first = pressed?.code === code ? pressed : undefined;
       if (first?.outside && !outside && PRESSES.has(key)) {
         // Still held from the button that opened this pane: it does not answer the agent in there.
         event.preventDefault();
         event.stopImmediatePropagation();
-      } else if (!first?.toRetry || !outside) note();
+      } else if (!first?.forNotice || !outside) note();
     };
     const typed = ["beforeinput", "compositionstart", "paste", "drop"] as const;
     window.addEventListener("keydown", noteKey, true);

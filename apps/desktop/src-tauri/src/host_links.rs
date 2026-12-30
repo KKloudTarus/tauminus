@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde::Serialize;
 use specta::Type;
 use tauminus_app::host_links::{
-    CheckedSignIn, Fresh, HostLinks, LinkFailure, LinkSource, LinkStatus,
+    CheckedSignIn, Fresh, HostLinks, LinkFailure, LinkSource, LinkStatus, StatusObserver,
 };
 use tauminus_app::ports::BoxFuture;
 use tauminus_app::vault::{Vault, VaultError};
@@ -63,6 +63,12 @@ impl SavedLinks {
         self.links
             .as_ref()
             .map(|links| links.status_with_incarnation(host))
+    }
+
+    pub(crate) fn observe(&self, host: &HostId, observer: StatusObserver) {
+        if let Some(links) = &self.links {
+            links.observe(host, observer);
+        }
     }
 
     pub(crate) fn agent_link(&self, host: &HostId) -> Option<tauminus_app::ports::AgentLink> {

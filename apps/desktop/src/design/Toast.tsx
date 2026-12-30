@@ -57,6 +57,7 @@ function ToastItem({ item, dismiss }: { item: Item; dismiss: (id: number) => voi
     <div
       className={cx("tm-toast", `tm-toast-${kind}`)}
       role={kind === "error" ? "alert" : "status"}
+      data-for-notice={item.action?.forNotice ? "" : undefined}
       onPointerEnter={(event) => setHovered(event.pointerType !== "touch")}
       onPointerLeave={() => setHovered(false)}
       onFocus={() => setFocused(true)}
@@ -75,7 +76,15 @@ function ToastItem({ item, dismiss }: { item: Item; dismiss: (id: number) => voi
           {item.action.label}
         </Button>
       ) : null}
-      <IconButton label="Dismiss" icon={<Close />} size="sm" onClick={() => dismiss(id)} />
+      <IconButton
+        label="Dismiss"
+        icon={<Close />}
+        size="sm"
+        onClick={() => {
+          dismiss(id);
+          item.onDismiss?.();
+        }}
+      />
     </div>
   );
 }

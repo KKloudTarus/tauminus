@@ -106,6 +106,7 @@ const COMMANDS: &[&str] = &[
     "agent_input_changed",
     "agent_seen",
     "agent_notice_pane",
+    "app_agent_notice_done",
     "agent_notice_mute",
     "guard_helper_status",
     "guard_helper_login",
