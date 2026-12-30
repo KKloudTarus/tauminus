@@ -445,7 +445,9 @@ describe("TabStrip", () => {
     const id = app.workspace.activeTab!.id;
     await show(app);
     const status = () => document.getElementById(`tab-agent-status-${id}`);
-    await vi.waitFor(() => expect(status()?.textContent).toBe("Starting"));
+    // Starting is Working; the tooltip says which.
+    await vi.waitFor(() => expect(status()?.textContent).toBe("Working"));
+    expect(status()?.getAttribute("data-tip")).toBe("Starting");
     const tab = app.workspace.getSnapshot().tabs.find((t) => t.id === id)!;
     expect(app.workspace.terminal(tab.focused)?.getStatus().kind).toBe("starting");
 

@@ -150,15 +150,15 @@ last turn** ([ADR 0037](adr/0037-agent-status-from-events.md)).
 | Starting | Launch requested, readiness not confirmed. | |
 | Working | The agent confirmed it is processing. | A process that is merely alive. |
 | Needs input | The agent waits for the user, with its kind (*permission*, *question* or *sign-in*) when the source gives one. | A screen that does not clearly match an interaction request. |
-| Idle | The session is alive and waits for a new task. | Silent output. |
+| Idle | The session is alive and waits for a new task. | Silent output, but for a CLI typed by hand (2.3). |
 | Cancelling… | A cancel was sent; confirmation is pending. | |
 | Unknown | Not enough reliable data, for example only a process is seen. | |
 
 - Idle does not allow input to be sent on its own: sending still needs the
   user. When unsure, the status is Unknown.
-- Cancel shows Cancelling… while it waits, records the result Cancelled only
-  on confirmation, and otherwise returns to the previous activity with the
-  reason.
+- Cancel shows Working, with Cancelling…, while it waits, records the result
+  Cancelled only on confirmation, and otherwise returns to the previous
+  activity with the reason.
 - A host with no status source still runs agents in a terminal when the CLI is
   available; the status shows Unknown.
 
@@ -173,15 +173,16 @@ last turn** ([ADR 0037](adr/0037-agent-status-from-events.md)).
 | Unconfirmed | The turn ended with no evidence of its result. |
 
 - No result means not known, never success.
+- A turn that the screen ends, by a rule or by silence (2.3), is Unconfirmed.
 - Closing a tab is not Completed, a lost connection is not Cancelled, and a
   lost connection is not Interrupted.
-- Completed and Failed stay marked **unseen** until the user opens the
+- Every result but Cancelled stays **unseen** until the user looks at the
   session. Seen is counted per device: looking on the phone does not clear the
   mark on the desktop.
 
 ### 2.3 Status sources and trust
 
-Sources, in order of precedence:
+Sources, which hold the status as the rules after them say:
 
 1. The agent CLI's hooks or official integration.
 2. **OSC 7501**, the open Program Status Protocol:
@@ -189,26 +190,49 @@ Sources, in order of precedence:
    `permission`, `question` or `auth` where the program sends one.
    Which agent CLIs send it is checked per agent; without a kind from any
    source, Needs input shows no kind.
-3. Screen rules per agent, matched against the end of the buffer (never the
-   part the user scrolled to).
+3. Screen rules per agent, matched against the visible screen, the title and
+   the progress report (never the part the user scrolled to).
 4. Only a known running process.
 
-- A live hook beats screen rules. When the process exits, the hook loses its
-  precedence.
+- While OSC 7501 is live it holds the status: a hook's Idle, Working or Needs
+  input moves nothing, and its turn end, cancel and session end still act. A
+  prompt the screen shows wins over OSC 7501 and over a live hook. Otherwise a
+  live hook beats screen rules; when the process exits, the hook loses its
+  precedence ([ADR 0037](adr/0037-agent-status-from-events.md)).
 - A report older than one already applied from the same source is ignored.
-- Screen rules may set the activity, never a Completed result: a turn they see
-  end is Unconfirmed. OSC 9, OSC 777 and BEL count only as weak evidence of
+- Screen rules may set the activity, never a Completed or Failed result: a turn
+  they see end is Unconfirmed. They report Idle only once the same rule has
+  matched for 0.3 s. OSC 9, OSC 777 and BEL count only as weak evidence of
   Needs input.
+- A CLI typed into a local terminal is read while it runs interactively and
+  does not report itself with OSC 7501. For it alone, 3 s in which no rule
+  matches a complete screen means Idle. A one-shot command is never read, and
+  after the shell's prompt comes back the screen counts only once the CLI is
+  found running again. An agent started from the app is always read, and
+  silence never makes it Idle.
+- At attach, an SSH or WSL terminal, and a local terminal with no probe root
+  or an unsupported process backend, uses OSC 7501 reports alone: the report's
+  `app` names the CLI, and it has no screen rules. A local pane attached with
+  a probe root stays observer-owned if a later process read fails; a report
+  alone cannot identify its CLI before a process is bound. A local macOS
+  terminal with a usable process probe is read from its process and screen,
+  as on Windows and Linux. The app answers the status query over
+  SSH, never over Telnet, serial or Mosh. A `clear` makes the status Unknown,
+  and the row goes 3 s later unless a report follows, or at the next prompt
+  with shell integration. Any program that prints a valid report can make such
+  a row and one notification for each cooldown; a report opens no gate, sends
+  nothing and starts nothing ([ADR 0051](adr/0051-passive-agent-observation.md)).
 - Each agent's rule set is versioned, can be updated, and can be overridden
   per host (22.2).
 - **Explain status** in Session info shows the source in use, the rule that
-  matched and the evidence, and the rule set's version.
+  matched and the rule set's version, and never text of the screen.
 - Each session records when its status last changed and when its current
   source last confirmed it. A repeat report updates the confirmation time.
   A status stays as its source reported it; a lost connection marks it stale.
-- The same words and icons appear in the Agents list, tabs, panes and
-  notifications; project rows carry no status (7.4). The Needs input count is
-  one number everywhere.
+- The words and marks of 9.2 appear in the Agents list, tabs, popovers and
+  notifications, for agents started from the app and found in a terminal;
+  project rows carry no status (7.4). The attention count is one number
+  everywhere.
 
 ### 2.4 Host status
 
@@ -653,7 +677,7 @@ rebound.
   disappears. Dragging it below a threshold switches to the rail; the toggle
   shortcut (`Ctrl+Shift+H`, `⌘⇧H` on macOS) switches between the two forms.
 - The rail: frequent hosts (tooltip with name and state), Agents (badge
-  with the Needs input count), Host tools, Settings, Add host; search stays
+  with the attention count, 9.2), Host tools, Settings, Add host; search stays
   in the window header. Each button shows its name under the icon. The
   header's sidebar button is the only control that expands it.
   Choosing a host on the rail opens a flyout with its projects and tabs.
@@ -733,7 +757,7 @@ rebound.
 - Several sessions of one agent, and several kinds of agent, in one project.
   Sessions are never merged.
 - Prompts, answers, confirmations and interrupts go straight into the agent's
-  terminal. An answer updates the session and the Needs input count.
+  terminal. An answer updates the session and the attention count.
 - Sign-in, model and execution rights follow what each CLI offers; agents are
   never assumed to be alike. Each agent has a capability matrix (launch,
   status source, structured mode, resume, pre-tool hook); a missing capability
@@ -765,33 +789,42 @@ rebound.
 ### 9.2 The Agents list
 
 - Gathers the agent sessions Tauminus opened on **every host the user has
-  access to**, not only the selected project.
-- Groups, in this order. A session sits in the first group it matches:
-  1. **Need attention:** activity Needs input, or a last result of Failed or
-     Interrupted.
-  2. **In progress:** activity Starting, Working or Cancelling….
-  3. **Completed:** activity Idle with a last result of Completed or
-     Cancelled.
-  4. **Idle:** activity Idle with no result or an Unconfirmed one.
-  5. **Unknown:** activity Unknown. It is never shown under Idle.
+  access to**, not only the selected project, and the runs found in this
+  computer's terminals, its SSH terminals to other hosts included
+  ([ADR 0051](adr/0051-passive-agent-observation.md)).
+- One table decides what a status looks like, and nothing else does. The first
+  row that matches wins:
 
-  Empty groups are hidden. Colour tells the groups apart on their headings:
-  the attention colour, the accent, aqua for Completed, grey for Idle and
-  violet for Unknown. On desktop the Agents header can regroup by host.
-  This preserves session identities, unseen results and each status colour.
-  The first match also applies during a device-local cancel request. An
-  outstanding Needs input, Failed or Interrupted match stays under Need
-  attention with the Cancelling… label until fresh evidence or timeout.
-  This refines the placement described in ADR 0037. The device-local
-  request, timeout, evidence and result rules are unchanged.
+  | # | When | Group and word | Tooltip |
+  |---|---|---|---|
+  | 1 | Last known: a run found in a terminal, Needs input, or an unseen result | Unknown | Needs input (last known), or Last known |
+  | 2 | Needs input | Needs input | Needs input, with permission, question or sign-in when known |
+  | 3 | A cancel waits on this device | Working | Cancelling… |
+  | 4 | Starting or Working | Working | Starting, or Working |
+  | 5 | Unseen Failed or Interrupted | Needs input, word **Failed** | Failed, or Stopped unexpectedly |
+  | 6 | Unseen Completed or Unconfirmed | Done | Completed, or Finished. The CLI did not report a result |
+  | 7 | Idle | Idle | Idle |
+  | 8 | Anything else | Unknown | No status report yet, or No status rules for this CLI |
+
+  **Unseen** means there is a result, it is not Cancelled, and this device has
+  not shown it. An agent Tauminus started that was Starting, Working or Idle
+  keeps its word when last known: its own reports say what it was doing, and
+  that word counts toward no attention.
+- The groups show in the order Needs input, Done, Working, Idle, Unknown.
+  Empty groups are hidden. On desktop the Agents header can regroup by host.
+- Each word has its own mark and colour: Needs input a red dot; Failed a red
+  filled circle with an x; Done a teal filled circle with a check; Working a
+  yellow spinner, still for a started agent's last known Working or with
+  reduced motion;
+  Idle a green ring; Unknown a grey dashed ring. The word is in the mark's name
+  for screen readers, so colour never carries it alone.
+- The **attention count** is the number of agents in the Needs input group,
+  Failed included, each once. The rail, the Agents heading, the status bar, its
+  popover and the phone layout show the same number, as "1 needs attention" or
+  "2 need attention".
 - Each row: the agent, the session or task name, the project on its host, and
-  the time of the last update. Rows repeat no status word the heading already
-  gives; a row's status icon names its exact status (Needs input, Failed or
-  Interrupted; Starting, Working or Cancelling…; Completed or Cancelled; no
-  result or Unconfirmed) to screen readers and in its tooltip, and on touch screens the word shows beside the icon. A
-  result not seen yet carries an **unseen** mark, and Needs input names its
-  kind, when the source gives one, the same way: in the icon's name and
-  tooltip, and as a word on touch screens.
+  the time of the last update. On touch screens the word shows beside the mark,
+  and Needs input names its kind, when the source gives one.
 - A desktop row shows the title and time above the project and status.
   Its accessible name and tooltip identify the agent and host. Stronger
   title weight and accessible text identify unseen results. Its menu button shows
@@ -800,8 +833,11 @@ rebound.
 - No filter bar and no search field in the Agents region; the command palette
   finds sessions by name, agent, host or project.
 - Within a group, unseen results come first, then the rest by start time,
-  oldest first. The order stays stable and never jumps with each line of
-  output.
+  oldest first. Start time is when Tauminus first recorded the run:
+  registration for an agent started from the app, and creation of the
+  observation for a run found in a terminal, including one known only by its
+  reports. A replacement run gets a new time; equal times keep a stable order.
+  The order stays stable and never jumps with each line of output.
 - Several sessions of one agent are several rows.
 - Clicking a row switches to that session: it focuses the pane that holds it,
   even when that pane is disconnected or its agent has ended. With no such pane
@@ -1207,15 +1243,21 @@ Triggers cannot request YOLO or inherit local launch grants.
 
 - One place gathers running sessions, unread output, Needs input, errors and
   lost connections. From an event, go straight to its host, project and tab.
-- Notifications for agents (Needs input, Completed, Failed, Interrupted),
-  transfers and reconnects, each by setting.
+- Notifications for agents (Needs input, Done, Failed), started from the app
+  or found in a terminal, and for transfers and reconnects, each by setting.
+  Needs input and Failed go out at once; a turn that ended Completed or
+  Unconfirmed is a Done; an Interrupted one is a Failed, with its setting.
+  There is one notification for each request and each result. A click focuses
+  its pane, and does nothing when the run ended or another one holds the pane.
 - **Against noise:**
-  - Wait a short time (about 1.5 s) before reporting that an agent finished,
+  - Wait a short time (about 1.5 s) before reporting that an agent is Done,
     so an agent that flips between done and working raises nothing.
   - Rate limit per session and project (about 5 s between two notifications).
   - No notification for the pane the user is looking at on that device.
   - Drop a notification if the user saw the session before it went out.
   - No notification when the user cancelled or stopped the agent.
+  - None for what a terminal kept from before a restart of the app showed
+    then; only for what changes after.
 - Mute per session or host; sound; OS notifications; quiet mode.
 - Patterns and regexes highlight output. A trigger runs only the action it was
   set up for; running a command from output must be turned on explicitly.
@@ -1347,7 +1389,7 @@ The device-local Agent CLIs selection is excluded from sync and import.
 | Connections & hosts | Defaults for reconnect, timeout, keepalive, jump host or proxy, inherited identity; links to a host's settings and to running preflight again. In Host scope, the host's **Tag**: `connections.tag` (text, host-only, synced) and `connections.tagColor` (one of six colours, default neutral); only a host's own values count. |
 | Agents & sessions | Agent CLIs found, executables and arguments, restore, status sources, agent modes (section 27). |
 | Files & transfers | Hidden files, open and preview behaviour, editor and auto save, conflict confirmation, default destination folder, concurrent transfers, queue history. |
-| Notifications | Needs input, completed, failed, transfer, connection; sound, OS notifications, mute, quiet mode. |
+| Notifications | Needs input, done, failed, transfer, connection; sound, OS notifications, mute, quiet mode. |
 | Keyboard shortcuts | Search commands, view and edit, conflict detection naming the clashing command, reset; keys for the app told apart from keys passed to the terminal. |
 | Security, vault & sync | Auto-lock, identities and known hosts, secret sources, sync scope and status, conflicts; links to the tools that manage them, never a second form. |
 | History & recordings | On or off, retention, keeping full command output with its days and size, storage location, export, deletion with an explicit scope, and deleting all full output. |
@@ -1439,8 +1481,8 @@ The app can update itself. It only checks agent CLIs on a host.
       of the project's tabs and panes, swipes to the previous or next tab, and
       has a New tab button that opens the launcher (7.2). The panes of the
       project are part of that sheet; there is no separate Panes screen.
-    - **Agents:** the same groups as on desktop, with a badge counting agents
-      in Needs input. **Needs input** is the first group of the list.
+    - **Agents:** the same groups as on desktop, with a badge showing the
+      attention count (9.2). **Needs input** is the first group of the list.
     - **Hosts:** hosts with their connection state, projects as cards with
       their markers and tabs; a project's menu opens its Files and Changes; Add
       host at the end. A host's settings open Settings in Host scope, and its

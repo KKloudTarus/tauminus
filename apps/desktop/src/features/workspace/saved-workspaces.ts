@@ -1202,7 +1202,7 @@ export class SavedWorkspaces {
   /** Shows the tab of the pane that holds the agent `key`. False when no tab has it. O(P). */
   showAgent(key: AgentKeyView, mayFocus: () => boolean = () => true): boolean {
     const held = this.#app.agentActivity.agentPane(key);
-    if (held) this.#showPane(held.tab.id, held.pane, mayFocus);
+    if (held) this.showAgentPane(held.tab.id, held.pane, mayFocus);
     return held !== undefined;
   }
 
@@ -1210,7 +1210,7 @@ export class SavedWorkspaces {
    * Shows `pane` with the keyboard, if the person is still at the pick: else a tab shown now would
    * hide the place they went to, or take its keys.
    */
-  #showPane(tabId: string, pane: PaneId, mayFocus: () => boolean): void {
+  showAgentPane(tabId: string, pane: PaneId, mayFocus: () => boolean): void {
     if (!mayFocus()) return;
     // One that was open before would stay in front while the agent gets its keys.
     dismissFloating();
@@ -1337,7 +1337,7 @@ export class SavedWorkspaces {
     for (const tab of workspace.getSnapshot().tabs) {
       const pane = paneIds(tab.root).find((p) => workspace.terminal(p)?.keptSession === one.id);
       if (pane === undefined) continue;
-      this.#showPane(tab.id, pane, this.#mayFocus);
+      this.showAgentPane(tab.id, pane, this.#mayFocus);
       return true;
     }
     // Another workspace may have left its pane running.
@@ -1369,7 +1369,7 @@ export class SavedWorkspaces {
       this.#app.say(opened);
       return false;
     }
-    this.#showPane(tab.id, tab.focused, this.#mayFocus);
+    this.showAgentPane(tab.id, tab.focused, this.#mayFocus);
     return true;
   }
 

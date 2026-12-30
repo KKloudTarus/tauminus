@@ -82,8 +82,8 @@ function defaultCapabilities(family?: HostFamilyView): AgentCapabilitiesView[] {
       id,
       name,
       launch: available,
-      status: "process",
-      statusNote: "no hook, status report or screen rule is known for this agent yet",
+      status: "screen",
+      statusNote: "no hook is known for this agent yet, so screen rules report",
       structured: notMeasured,
       resume: notMeasured,
       preToolHook: notMeasured,
@@ -121,6 +121,9 @@ export class FakeAgents implements AgentsClient {
   readonly #awaitingReport = new Set<string>();
   /** Every key this device was told it showed, in order. */
   readonly seenCalls: AgentKeyView[] = [];
+  /** Immediate Failed deliveries to the fake notification sink. */
+  readonly deliveredNotices: { kind: AgentAttentionView; key: AgentKeyView }[] = [];
+  #shown: string | undefined;
   capabilityRows?: AgentCapabilitiesView[];
   policy: YoloPolicyView = {
     revision: 0,
@@ -222,6 +225,8 @@ export class FakeAgents implements AgentsClient {
     this.cancels.length = 0;
     this.#awaitingReport.clear();
     this.seenCalls.length = 0;
+    this.deliveredNotices.length = 0;
+    this.#shown = undefined;
     this.policy = new FakeAgents().policy;
     this.confirmYolo = undefined;
   }
@@ -300,6 +305,11 @@ export class FakeAgents implements AgentsClient {
     return Promise.resolve();
   }
 
+  noticePane(key: AgentKeyView | null): Promise<void> {
+    this.#shown = key ? agentKeyId(key) : undefined;
+    return Promise.resolve();
+  }
+
   /** Evidence arrived for `key`: the fields it changed. */
   report(key: AgentKeyView, patch: Partial<AgentRowView>, attention?: AgentAttentionView): void {
     const old = this.#row(key);
@@ -308,7 +318,8 @@ export class FakeAgents implements AgentsClient {
       (patch.result !== old.result ||
         (patch.activity !== undefined && patch.activity !== old.activity) ||
         old.stale);
-    const unseen = patch.result === "completed" || patch.result === "failed";
+    const unseen = patch.result != null && patch.result !== "cancelled";
+    const failed = ended && (patch.result === "failed" || patch.result === "interrupted");
     this.#change(
       key,
       {
@@ -321,7 +332,7 @@ export class FakeAgents implements AgentsClient {
           this.#row(key).cancelReport + Number(this.#awaitingReport.delete(agentKeyId(key))),
         ...patch,
       },
-      attention,
+      attention ?? (failed ? "failed" : undefined),
     );
   }
 
@@ -395,7 +406,7 @@ export class FakeAgents implements AgentsClient {
       cancelReport: 0,
       conversation,
       tracked: plain ? ATTACHED_TRACKED : DETACHED_TRACKED,
-      startOrder: fakeStartOrder(this.#next),
+      startOrder: fakeStartOrder(this.#next, this.now),
     };
   }
 
@@ -411,8 +422,17 @@ export class FakeAgents implements AgentsClient {
         if (agentKeyId(offer.key) === agentKeyId(key)) this.#offers.delete(session);
       }
     }
-    const row = { ...this.#row(key), ...patch, key: this.#row(key).key };
+    const old = this.#row(key);
+    const row = { ...old, ...patch, key: old.key };
     this.#rows.set(agentKeyId(key), row);
+    if (
+      attention === "failed" &&
+      row.resultSerial !== old.resultSerial &&
+      row.unseen &&
+      !row.stale &&
+      this.#shown !== agentKeyId(key)
+    )
+      this.deliveredNotices.push({ kind: attention, key });
     this.#emit({ kind: "row", row, ...(attention && { attention }) });
   }
 
@@ -421,9 +441,13 @@ export class FakeAgents implements AgentsClient {
   }
 }
 
-/** Order of a fake session created in the same second as its peers. */
-export function fakeStartOrder(sequence: number): string {
-  return `0000000000000000000l${sequence.toString(16).padStart(16, "0")}`;
+/** The backend's sortable start order for a fake run at `ms`. */
+export function fakeStartOrder(sequence: number, ms = 0): string {
+  const seconds = Math.floor(ms / 1000)
+    .toString(16)
+    .padStart(16, "0");
+  const millis = (ms % 1000).toString(16).padStart(3, "0");
+  return `${seconds}${millis}l${sequence.toString(16).padStart(16, "0")}`;
 }
 
 export const fakeAgents = new FakeAgents();

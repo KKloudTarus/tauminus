@@ -893,6 +893,11 @@ pub(crate) enum LifecycleEvent {
     /// The user clicked the native notification for this agent session.
     /// The page reports `click` as done once it dealt with it.
     AgentNoticeOpened { key: AgentKeyView, click: u32 },
+    /// The user clicked the native notification for a run found in a terminal.
+    ObservedNoticeOpened {
+        observation_id: String,
+        generation: u32,
+    },
     /// The main window was hidden into the tray.
     HiddenToTray,
     /// The main window was restored from the tray.
@@ -913,23 +918,12 @@ struct HideProbeState {
     in_flight: Option<u64>,
 }
 
-/// The last click on an agent notification.
+/// The last click on a notification of an agent.
 #[derive(Debug, Default)]
-struct AgentClick {
+struct NoticeClick {
     /// Counts the clicks, so a late answer does not end a newer one.
     count: u32,
-    pending: Option<AgentKeyView>,
-}
-
-impl AgentClick {
-    fn event(&self) -> Option<LifecycleEvent> {
-        self.pending
-            .clone()
-            .map(|key| LifecycleEvent::AgentNoticeOpened {
-                key,
-                click: self.count,
-            })
-    }
+    pending: Option<LifecycleEvent>,
 }
 
 /// Shared lifecycle state managed by Tauri.
@@ -959,9 +953,9 @@ pub(crate) struct LifecycleState {
     /// Set when Quit is requested before the main webview registers its channel,
     /// so confirmation is never bypassed during startup.
     pending_quit: AtomicBool,
-    /// The session of the last clicked agent notification, until a page says
-    /// that it is done with it.
-    agent_click: Mutex<AgentClick>,
+    /// The last clicked agent notification: one of an agent session until a
+    /// page says that it is done with it, one of a run until a page got it.
+    notice_click: Mutex<NoticeClick>,
     events: Mutex<Option<Channel<LifecycleEvent>>>,
 }
 
@@ -1181,20 +1175,18 @@ impl LifecycleState {
     /// agent notification that no page has dealt with yet.
     pub(crate) fn set_channel(&self, channel: Channel<LifecycleEvent>) {
         // Held until it is sent, so a click meanwhile is not sent twice.
-        let click = self.agent_click();
+        let mut click = self.notice_click();
         *self.events.lock().unwrap_or_else(PoisonError::into_inner) = Some(channel);
         if self.pending_quit.swap(false, Ordering::SeqCst)
             && !self.send(LifecycleEvent::QuitRequested)
         {
             self.pending_quit.store(true, Ordering::SeqCst);
         }
-        if let Some(event) = click.event() {
-            self.send(event);
-        }
+        self.send_click(&mut click);
     }
 
-    fn agent_click(&self) -> std::sync::MutexGuard<'_, AgentClick> {
-        self.agent_click
+    fn notice_click(&self) -> std::sync::MutexGuard<'_, NoticeClick> {
+        self.notice_click
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
@@ -1203,19 +1195,42 @@ impl LifecycleState {
     /// Each page that registers gets it again until one is done with it. Only
     /// the last click counts.
     pub(crate) fn open_agent_notice(&self, key: AgentKeyView) {
+        self.clicked(|click| LifecycleEvent::AgentNoticeOpened { key, click });
+    }
+
+    /// Shows the run of a clicked notification in the main webview. It waits
+    /// while no page is registered, and only the last click counts.
+    pub(crate) fn open_observed_notice(&self, observation_id: String, generation: u32) {
+        self.clicked(|_| LifecycleEvent::ObservedNoticeOpened {
+            observation_id,
+            generation,
+        });
+    }
+
+    fn clicked(&self, event: impl FnOnce(u32) -> LifecycleEvent) {
         // Held while sending, so a page cannot register in between.
-        let mut click = self.agent_click();
+        let mut click = self.notice_click();
         click.count = click.count.wrapping_add(1);
-        click.pending = Some(key);
-        if let Some(event) = click.event() {
-            self.send(event);
+        click.pending = Some(event(click.count));
+        self.send_click(&mut click);
+    }
+
+    fn send_click(&self, click: &mut NoticeClick) {
+        if let Some(event) = click.pending.clone()
+            && self.send(event)
+            && matches!(
+                click.pending,
+                Some(LifecycleEvent::ObservedNoticeOpened { .. })
+            )
+        {
+            click.pending = None;
         }
     }
 
     /// The page opened the session of `click`, or found it ended or replaced
     /// by something the person did since.
     fn agent_notice_done(&self, click: u32) {
-        let mut last = self.agent_click();
+        let mut last = self.notice_click();
         if last.count == click {
             last.pending = None;
         }
@@ -1920,15 +1935,20 @@ mod tests {
             mac_main, &expected,
             "the macOS window differs beyond its frame"
         );
-        // No other platform file brings the frame back.
-        for file in ["tauri.windows.conf.json", "tauri.linux.conf.json"] {
-            assert!(
-                !std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join(file)
-                    .exists(),
-                "{file} overrides the window"
-            );
-        }
+        // No other platform file brings the frame back. The Windows one only
+        // adds bundled files (#1181), so it has no `app` section to merge.
+        let windows_file: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.windows.conf.json")).unwrap();
+        assert!(
+            windows_file.get("app").is_none(),
+            "tauri.windows.conf.json overrides the window"
+        );
+        assert!(
+            !std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tauri.linux.conf.json")
+                .exists(),
+            "tauri.linux.conf.json overrides the window"
+        );
     }
 
     #[test]
@@ -2423,13 +2443,14 @@ plugin=org.kde.plasma.digitalclock
 
     #[test]
     fn agent_notice_restores_its_session_and_discards_pending_close_probes() {
+        use crate::agents::{AgentsState, Quiet, open_agent};
         use crate::notices::agents::activate_session;
-        use tauri::test::{mock_builder, mock_context, noop_assets};
+        use tauminus_domain::agent_launch::AgentCli;
+        use tauminus_domain::{HostId, HostRef};
 
-        let app = mock_builder()
-            .manage(LifecycleState::default())
-            .build(mock_context(noop_assets()))
-            .unwrap();
+        let (app, _scratch) = crate::ipc_tests::app("notice-managed-click");
+        let host = HostRef::Saved(HostId::parse("web").unwrap());
+        let agent = open_agent(&app, &host, AgentCli::ClaudeCode, None, Quiet);
         let window = tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
             .build()
             .unwrap();
@@ -2437,11 +2458,7 @@ plugin=org.kde.plasma.digitalclock
         let (channel, seen) = capture_channel();
         state.set_tray_status(true, false);
         state.set_channel(channel);
-        let key = AgentKeyView {
-            host_id: Some("web".into()),
-            instance: "plain:0123456789abcdef0123456789abcdef".into(),
-            runtime_id: "pty".into(),
-        };
+        let key = AgentKeyView::from(&agent.key);
         let opened = |click| LifecycleEvent::AgentNoticeOpened {
             key: key.clone(),
             click,
@@ -2459,24 +2476,39 @@ plugin=org.kde.plasma.digitalclock
             assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), [opened(click)]);
         }
 
+        let expect_open = |click| {
+            hide_to_tray(app.handle(), &window);
+            assert!(state.in_tray());
+            activate_session(app.handle(), key.clone());
+            assert!(!state.in_tray());
+            assert_eq!(
+                std::mem::take(&mut *seen.lock().unwrap()),
+                [
+                    LifecycleEvent::HiddenToTray,
+                    LifecycleEvent::RestoredFromTray,
+                    opened(click)
+                ]
+            );
+        };
+        expect_open(3);
+
+        let sessions = &app.state::<AgentsState>().sessions;
+        sessions.stream_lost(agent.session);
+        let detached = sessions.row(&agent.key).unwrap();
+        assert!(detached.attached.is_none());
+        assert!(detached.state.is_stale());
+        expect_open(4);
+
+        sessions.remove(&agent.key).unwrap();
         hide_to_tray(app.handle(), &window);
-        assert!(state.in_tray());
+        seen.lock().unwrap().clear();
         activate_session(app.handle(), key.clone());
-        assert!(!state.in_tray());
-        assert_eq!(
-            *seen.lock().unwrap(),
-            [
-                LifecycleEvent::HiddenToTray,
-                LifecycleEvent::RestoredFromTray,
-                opened(3)
-            ]
-        );
+        assert!(state.in_tray());
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     #[test]
     fn each_page_gets_the_last_click_until_one_is_done_with_it() {
-        use crate::notices::agents::activate_session;
-
         let (app, _dir) = crate::ipc_tests::app("agent-notice-click");
         let window = tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
             .build()
@@ -2507,8 +2539,8 @@ plugin=org.kde.plasma.digitalclock
             )
             .unwrap();
         };
-        activate_session(app.handle(), key("first"));
-        activate_session(app.handle(), key("last"));
+        state.open_agent_notice(key("first"));
+        state.open_agent_notice(key("last"));
         // The first page reloads before it opened the session.
         assert_eq!(*page().lock().unwrap(), opened("last", 2));
         let seen = page();
@@ -2521,7 +2553,7 @@ plugin=org.kde.plasma.digitalclock
         let seen = page();
         assert_eq!(*seen.lock().unwrap(), []);
         // One that comes while a page is there is kept too.
-        activate_session(app.handle(), key("next"));
+        state.open_agent_notice(key("next"));
         assert_eq!(*seen.lock().unwrap(), opened("next", 3));
         assert_eq!(*page().lock().unwrap(), opened("next", 3));
         done(3);

@@ -329,6 +329,9 @@ export class WindowLifecycle {
               console.warn("an agent notification could not be marked done", error);
             });
           });
+        } else if (event.kind === "observedNoticeOpened") {
+          const { observationId, generation } = event;
+          this.#app.agentActivity.openObservedNotice({ observationId, generation });
         } else if (event.kind === "quitRequested") {
           this.openQuitDialog();
         } else if (event.kind === "maximizedChanged") {

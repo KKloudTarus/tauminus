@@ -20,11 +20,11 @@ export function RegionHead({
   children,
 }: {
   label: string;
-  /** How many rows the region holds; left out while it is unknown. */
+  /** The region's count, left out while it is unknown. */
   count?: number | undefined;
   open: boolean;
   onToggle: () => void;
-  /** Shown after the count, inside the toggle: the Needs input count of Agents. */
+  /** Shown after the count, inside the toggle: the attention count of Agents. */
   badge?: ReactNode;
   /** The region's actions, at the right edge. */
   children?: ReactNode;

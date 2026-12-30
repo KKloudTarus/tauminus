@@ -291,9 +291,10 @@ pub struct FakeProducer {
 }
 
 impl FakeProducer {
-    /// A passive hub whose local backend is supported.
+    /// A passive hub whose local backend is supported, on a fixed clock so
+    /// recordings and fixtures keep one start order.
     pub fn new() -> Self {
-        let hub = ObservationHub::new(ObserverMode::Passive);
+        let hub = ObservationHub::with_clock(ObserverMode::Passive, || HostTime(0));
         hub.register_backend(HostRef::Local, ObserverCapability::Supported);
         Self { hub: Arc::new(hub) }
     }

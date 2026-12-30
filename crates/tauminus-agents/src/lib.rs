@@ -9,6 +9,7 @@
 pub mod capability;
 pub mod config_entry;
 pub mod launch;
+pub mod manifest;
 pub mod pane;
 pub mod rules;
 pub mod runtime;
@@ -21,5 +22,5 @@ pub use capability::{
 };
 pub use launch::{LaunchError, LaunchPlan, LaunchRequest, Launcher, Recheck, is_conversation_uuid};
 pub use rules::{RuleBook, RuleSet, RuleSetError};
-pub use screen::{Screen, Tail};
+pub use screen::Screen;
 pub use tap::AgentScreens;

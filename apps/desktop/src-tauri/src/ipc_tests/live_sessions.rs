@@ -142,7 +142,10 @@ fn a_reloaded_page_finds_its_session_attaches_and_goes_on() {
     )
     .unwrap();
     assert!(writer.blocking_recv().is_some());
-    let end = TerminalEvent::Exited { code: Some(7) };
+    let end = TerminalEvent::Exited {
+        code: Some(7),
+        signal: None,
+    };
     output.blocking_send(end).unwrap();
     let ended = json!({"exitCode": 7, "lost": false, "outputBytes": 0, "checkpoints": 1});
     assert_eq!(next(&messages), (71, Err(ended.clone())));
@@ -183,7 +186,10 @@ fn a_session_says_that_it_ran_an_agent_after_the_agent_is_gone() {
         let (id, output, _writer) = tauri::async_runtime::block_on(async {
             attach_terminal(&sessions, meta, Channel::new(|_| Ok(())))
         });
-        let end = TerminalEvent::Exited { code: Some(0) };
+        let end = TerminalEvent::Exited {
+            code: Some(0),
+            signal: None,
+        };
         output.blocking_send(end).unwrap();
         call(
             &app,
@@ -209,4 +215,32 @@ fn sessions_received(sessions: &SessionManager, id: tauminus_domain::SessionId, 
     }
     assert_eq!(sessions.received(id).unwrap(), bytes);
     bytes
+}
+
+/// A local terminal shown again is told under the project its tab says, as
+/// one opened now is, so a run found in it after a restart keeps it (#1182).
+#[test]
+fn an_attached_terminal_takes_its_project() {
+    let (app, _scratch) = app_with_builder("live-sessions-project", |_| {}, mock_builder());
+    let sessions = Arc::clone(&app.state::<Arc<SessionManager>>());
+    let (id, _output, _writer) = tauri::async_runtime::block_on(async {
+        attach_terminal(&sessions, SessionMeta::local(), Channel::new(|_| Ok(())))
+    });
+    assert_eq!(sessions.project(id), None);
+    let attached = call(
+        &app,
+        "session_attach",
+        json!({
+            "id": id.hex(), "project": "home",
+            "onOutput": "__CHANNEL__:1", "onExit": "__CHANNEL__:2",
+        }),
+    );
+    assert!(attached.is_ok(), "{attached:?}");
+    assert_eq!(
+        sessions
+            .project(id)
+            .map(|p| p.as_str().to_owned())
+            .as_deref(),
+        Some("home")
+    );
 }

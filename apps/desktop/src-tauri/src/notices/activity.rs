@@ -15,7 +15,7 @@ use tauri::{AppHandle, Manager, Runtime};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use crate::agents::AgentKeyView;
+use super::agents::Clicked;
 
 /// The least time between two transfer notices, and between two connection
 /// notices, about one host (spec 17).
@@ -27,21 +27,34 @@ pub(crate) fn show<R: Runtime>(
     title: &str,
     body: &str,
     sound: bool,
-    agent: Option<&AgentKeyView>,
+    agent: Option<&Clicked>,
 ) -> tauri_plugin_notification::Result<()> {
-    use tauri_plugin_notification::NotificationExt as _;
     #[cfg(target_os = "macos")]
     if super::mac::show(title, body, sound, agent) {
         return Ok(());
     }
-    let mut item = app.notification().builder().title(title).body(body);
+    let item = builder(app, title, body, sound);
+    match agent {
+        Some(Clicked::Agent(key)) => item.extra("agentSession", key),
+        Some(Clicked::Observed(run)) => item.extra("observedRun", run),
+        None => item,
+    }
+    .show()
+}
+
+fn builder<R: Runtime>(
+    app: &AppHandle<R>,
+    title: &str,
+    body: &str,
+    sound: bool,
+) -> tauri_plugin_notification::NotificationBuilder<R> {
+    use tauri_plugin_notification::NotificationExt as _;
+    let item = app.notification().builder().title(title).body(body);
     if sound {
-        item = item.sound(if cfg!(windows) { "Default" } else { "default" });
+        item.sound(if cfg!(windows) { "Default" } else { "default" })
+    } else {
+        item
     }
-    if let Some(key) = agent {
-        item = item.extra("agentSession", key);
-    }
-    item.show()
 }
 
 /// Whether the settings allow a notice about `host` now.

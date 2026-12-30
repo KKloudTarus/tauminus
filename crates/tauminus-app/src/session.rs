@@ -9,9 +9,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use tauminus_domain::agent_gate::Refusal;
+use tauminus_domain::osc_status::QUERY_ANSWER;
 use tauminus_domain::{
-    FlowControl, FlowSignal, OutputBatcher, PROMPT_TAIL, SessionId, SessionMeta, TerminalSize,
-    Wants, Watermarks, at_secret_prompt,
+    FlowControl, FlowSignal, OutputBatcher, PROMPT_TAIL, ProjectId, SessionId, SessionMeta,
+    TerminalSize, Wants, Watermarks, at_secret_prompt,
 };
 use thiserror::Error;
 use tokio::sync::mpsc::error::TryRecvError;
@@ -19,9 +20,10 @@ use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
+use crate::pane_status::PaneStatus;
 use crate::ports::{
-    Foreground, InputDelivery, LaunchError, OutputSink, OutputTap, Repaint, Secret, TerminalEvent,
-    TerminalInput, TerminalStream, Terminator, TransferAnswer, TransferHost,
+    Foreground, InputDelivery, LaunchError, OutputSink, OutputTap, ReaderHold, Repaint, Secret,
+    TerminalEvent, TerminalInput, TerminalStream, Terminator, TransferAnswer, TransferHost,
 };
 
 /// Limits and timings for terminal sessions.
@@ -213,9 +215,42 @@ struct SessionEntry {
     input: mpsc::Sender<TerminalInput>,
     control: Arc<SessionControl>,
     meta: SessionMeta,
+    project: SessionProject,
     /// The pump owns the terminator; this only reads what runs in front of
     /// the shell, and never keeps a session's stream from ending.
     terminator: Weak<dyn Terminator>,
+}
+
+impl SessionEntry {
+    /// [`SessionManager::picture_pending`], against this session's `screen`.
+    fn picture_pending(&self, screen: &screen::ScreenHistory) -> bool {
+        screen.painting()
+            || self
+                .terminator
+                .upgrade()
+                .is_some_and(|terminator| terminator.unpainted())
+    }
+}
+
+#[derive(Debug)]
+enum SessionProject {
+    AwaitingTab(watch::Sender<Option<ProjectId>>),
+    Known(Option<ProjectId>),
+}
+
+impl SessionProject {
+    fn new(meta: &SessionMeta, kept: bool) -> Self {
+        use tauminus_domain::SessionKind;
+
+        if !meta.agent
+            && ((kept && meta.kind == SessionKind::Local)
+                || (meta.kind == SessionKind::Ssh && meta.host.is_some()))
+        {
+            Self::AwaitingTab(watch::channel(None).0)
+        } else {
+            Self::Known(None)
+        }
+    }
 }
 
 /// A managed desktop send may wait for the agent gate after it reserves space.
@@ -290,7 +325,7 @@ struct SessionControl {
     /// Views up to this number are gone, whether or not their channel says so.
     views_gone: AtomicU32,
     view_gone: Notify,
-    /// Someone sent the session a line.
+    /// A line was sent since the pump last checked for a submission.
     line_sent: AtomicBool,
     /// The session's host cannot be reached for now.
     away: AtomicBool,
@@ -305,6 +340,9 @@ struct SessionControl {
     tap: TapSlot,
     /// The passive observer's feed, when it owns the pane. Set at attach.
     observed: Option<Arc<crate::observer::feed::PaneFeed>>,
+    /// What the program reported with OSC 7501; the feed's, for an observed
+    /// pane.
+    status: Arc<PaneStatus>,
     /// Bytes of output the session has shown.
     received: AtomicU64,
     /// The last of it: the prompt a password fill looks for.
@@ -355,6 +393,12 @@ struct Recent {
     buf: Vec<u8>,
     /// Where the oldest byte is, once `buf` is full.
     start: usize,
+    /// How many bytes had come when the screen last changed by other than
+    /// them: a resize or a holder's picture.
+    redrawn: Option<u64>,
+    /// How many bytes had come when a holder's picture last showed a screen
+    /// the output did not draw, and the text before the cursor on its row.
+    pictured: Option<(u64, Vec<u8>)>,
 }
 
 impl Recent {
@@ -383,6 +427,9 @@ impl Recent {
 
     fn moved_on(&self, received: u64, seen: u64) -> bool {
         const MARK: &[u8] = b"\x1b]133;A";
+        if self.pictured_since(seen) {
+            return true;
+        }
         let Some(gap) = received.checked_sub(seen).filter(|gap| *gap > 0) else {
             return false;
         };
@@ -403,14 +450,39 @@ impl Recent {
 
     /// Since the view accepted a completion, only display modes may
     /// change. On a peer write the source may also have echoed all or a
-    /// prefix of the suffix it already received.
-    fn still_completing(&self, received: u64, seen: u64, mut echo: &[u8]) -> bool {
+    /// prefix of the suffix it already received. The console host shipped on
+    /// Windows writes such an echo between cursor positions (#1181), so a
+    /// position passes where the echo so far leaves the cursor, and nowhere
+    /// else: not another row but by wrapping, not after a scroll. Once output
+    /// is lost to the ring or the screen was redrawn, the cursor is known
+    /// only from a position in what is kept ([`EchoCursor::anchored`]). After a
+    /// holder's picture of another screen nothing passes.
+    fn still_completing(
+        &self,
+        received: u64,
+        seen: u64,
+        mut echo: &[u8],
+        size: TerminalSize,
+    ) -> bool {
         let gap = received.saturating_sub(seen);
-        if gap > self.buf.len() as u64 {
+        if gap > self.buf.len() as u64 || self.pictured_since(seen) {
             return false;
         }
-        let bytes = self.last(usize::try_from(gap).unwrap_or(self.buf.len()));
-        let mut rest = bytes.as_slice();
+        let gap = usize::try_from(gap).unwrap_or(self.buf.len());
+        let kept = self.last(self.buf.len());
+        let (before, bytes) = kept.split_at(kept.len() - gap);
+        // Followed only when a position is there to check.
+        let cursor = bytes.contains(&b'H').then(|| {
+            let lost = received.saturating_sub(self.buf.len() as u64);
+            if lost == 0 && self.redrawn.is_none() {
+                return Some(EchoCursor::at(before, size));
+            }
+            let from = self.redrawn.unwrap_or(0).saturating_sub(lost);
+            let from = usize::try_from(from).unwrap_or(usize::MAX);
+            EchoCursor::anchored(before.get(from..)?, size)
+        });
+        let mut cursor = cursor.flatten();
+        let mut rest = bytes;
         while let Some((&byte, next)) = rest.split_first() {
             if let Some(csi) = rest.strip_prefix(b"\x1b[") {
                 let Some(end) = csi.iter().position(|b| (0x40..=0x7e).contains(b)) else {
@@ -422,11 +494,18 @@ impl Recent {
                         .iter()
                         .all(|b| b.is_ascii_digit() || matches!(b, b';' | b':'));
                 let mode = matches!(command[0], b'h' | b'l') && matches!(params, b"?25" | b"?2004");
-                if !appearance && !mode {
+                let position = command[0] == b'H'
+                    && cursor
+                        .as_mut()
+                        .is_some_and(|cursor| cursor.position(&rest[..end + 3]));
+                if !appearance && !mode && !position {
                     return false;
                 }
                 rest = &command[1..];
             } else if !byte.is_ascii_control() && echo.first() == Some(&byte) {
+                if cursor.as_mut().is_some_and(|cursor| !cursor.echoed(byte)) {
+                    return false;
+                }
                 echo = &echo[1..];
                 rest = next;
             } else {
@@ -434,6 +513,30 @@ impl Recent {
             }
         }
         true
+    }
+
+    /// Whether a picture replaced the screen after the view parsed `seen`
+    /// bytes. A picture adds none, so one that came just before the view
+    /// asked counts too.
+    fn pictured_since(&self, seen: u64) -> bool {
+        self.pictured.as_ref().is_some_and(|&(at, _)| at >= seen)
+    }
+
+    /// The last `n` bytes, from which the line the screen ends on is read.
+    /// After a picture that is its cursor's row, then the output since.
+    /// O(n).
+    fn prompt_tail(&self, received: u64, n: usize) -> Vec<u8> {
+        let Some((at, line)) = &self.pictured else {
+            return self.last(n);
+        };
+        match usize::try_from(received.saturating_sub(*at)) {
+            Ok(since) if since < n && since <= self.buf.len() => {
+                let mut out = line.clone();
+                out.extend_from_slice(&self.last(since));
+                out.split_off(out.len().saturating_sub(n))
+            }
+            _ => self.last(n),
+        }
     }
 
     /// The last `n` bytes, oldest first. O(n).
@@ -448,6 +551,151 @@ impl Recent {
             out.extend_from_slice(&newer[skip - older.len()..]);
         }
         out
+    }
+}
+
+/// Where the cursor was when the view asked, as the output kept before then
+/// leaves it, and where the echo takes it from there.
+struct EchoCursor {
+    terminal: avt::Terminal,
+    cols: usize,
+    /// The start of a character whose other bytes have not come.
+    part: Vec<u8>,
+    /// All the output that shaped the screen was read.
+    whole: bool,
+}
+
+/// Whether `bytes` start with an absolute position, `CSI r;cH`.
+fn is_position(bytes: &[u8]) -> bool {
+    bytes.strip_prefix(b"\x1b[").is_some_and(|csi| {
+        csi.iter()
+            .find(|&&b| !b.is_ascii_digit() && b != b';')
+            .is_some_and(|&b| b == b'H')
+    })
+}
+
+impl EchoCursor {
+    /// O(`before`), at most [`RECENT_OUTPUT`].
+    fn at(before: &[u8], size: TerminalSize) -> Self {
+        let (cols, rows) = (usize::from(size.cols()), usize::from(size.rows()));
+        #[expect(clippy::expect_used, reason = "a `TerminalSize` is never empty")]
+        let mut terminal = avt::Terminal::new(cols, rows).expect("a size with cells");
+        terminal.feed(String::from_utf8_lossy(before).as_ref());
+        Self {
+            terminal,
+            cols,
+            part: Vec::new(),
+            whole: true,
+        }
+    }
+
+    /// From the last absolute position in `kept`, when what came before it is
+    /// unknown: cut from the ring, or drawn by a resize or a picture. Unseen
+    /// there, a scroll region, no autowrap, tab stops, a saved cursor, the
+    /// alternate screen or an origin mode may be set. An origin mode offsets
+    /// every position alike, but the others change where a newline, a wrap, a
+    /// tab or a restore takes the cursor. So `None` without a position, or
+    /// when more follows it than text on its row, `CR`, colors, erases,
+    /// titles and modes that move nothing. O(`kept`).
+    fn anchored(kept: &[u8], size: TerminalSize) -> Option<Self> {
+        let from = (0..kept.len()).rev().find(|&at| is_position(&kept[at..]))?;
+        let mut rest = &kept[from..];
+        let mut cursor = Self::at(&[], size);
+        cursor.whole = false;
+        while let Some((&byte, next)) = rest.split_first() {
+            if byte >= b' ' && byte != 0x7f {
+                if !cursor.echoed(byte) {
+                    return None;
+                }
+                rest = next;
+                continue;
+            }
+            // A character cut off by a control is not one the cursor passed.
+            if !cursor.part.is_empty() {
+                return None;
+            }
+            let len = if let Some(csi) = rest.strip_prefix(b"\x1b[") {
+                let end = csi.iter().position(|b| (0x40..=0x7e).contains(b))?;
+                let still = match csi[end] {
+                    // The first is the position itself: none comes later.
+                    b'H' => true,
+                    b'm' | b'K' | b'J' | b'X' => csi[..end]
+                        .iter()
+                        .all(|b| b.is_ascii_digit() || matches!(b, b';' | b':')),
+                    b'h' | b'l' => {
+                        matches!(&csi[..end], b"?7" | b"?25" | b"?1004" | b"?2004" | b"?9001")
+                    }
+                    _ => false,
+                };
+                still.then_some(end + 3)?
+            } else if let Some(osc) = rest.strip_prefix(b"\x1b]") {
+                let end = osc.iter().position(|&b| b == 0x07 || b == 0x1b)?;
+                match osc[end..] {
+                    [0x07, ..] => end + 3,
+                    [0x1b, b'\\', ..] => end + 4,
+                    _ => return None,
+                }
+            } else {
+                matches!(byte, b'\r' | 0x07).then_some(1)?
+            };
+            let (control, after) = rest.split_at(len);
+            cursor.terminal.feed(std::str::from_utf8(control).ok()?);
+            rest = after;
+        }
+        Some(cursor)
+    }
+
+    /// Takes one byte of text. False when its character scrolled the screen,
+    /// the cursor going back and no row down, or, without the whole output,
+    /// left its row: it may wrap elsewhere or nowhere.
+    fn echoed(&mut self, byte: u8) -> bool {
+        self.part.push(byte);
+        let Ok(text) = std::str::from_utf8(&self.part) else {
+            return true;
+        };
+        if !self.whole && text.chars().any(char::is_control) {
+            return false;
+        }
+        let before = self.terminal.cursor();
+        self.terminal.feed(text);
+        self.part.clear();
+        let after = self.terminal.cursor();
+        if self.whole {
+            after.row > before.row || after.col >= before.col
+        } else {
+            after.row == before.row && after.col >= before.col
+        }
+    }
+
+    /// Apply the position even when it only cancels a pending wrap. The
+    /// terminal resolves the row relative to the margins in origin mode.
+    fn position(&mut self, control: &[u8]) -> bool {
+        if !self.part.is_empty() || !self.terminal.parser_in_ground_state() {
+            return false;
+        }
+        let Ok(control) = std::str::from_utf8(control) else {
+            return false;
+        };
+        let mut numbers = control[2..control.len() - 1].split(';').map(|n| {
+            if n.is_empty() {
+                Some(1)
+            } else if n.bytes().all(|b| b.is_ascii_digit()) {
+                n.parse::<u16>().ok().map(|v| usize::from(v.max(1)))
+            } else {
+                None
+            }
+        });
+        let row = numbers.next().flatten();
+        let col = numbers.next().unwrap_or(Some(1));
+        let (cols, rows) = self.terminal.size();
+        if numbers.next().is_some() || row.is_none_or(|r| r > rows) || col.is_none_or(|c| c > cols)
+        {
+            return false;
+        }
+        let before = self.terminal.cursor();
+        self.terminal.feed(control);
+        let after = self.terminal.cursor();
+        before.row == after.row && before.col.min(self.cols - 1) == after.col
     }
 }
 
@@ -472,6 +720,7 @@ struct TapSlot(Mutex<Taps>);
 struct Taps {
     recording: Option<Arc<dyn OutputTap>>,
     agent: Option<Arc<dyn OutputTap>>,
+    agent_reader: Option<tokio::task::JoinHandle<()>>,
     outputs: Option<Arc<dyn OutputTap>>,
     ended: bool,
 }
@@ -678,7 +927,7 @@ impl SessionManager {
         if let Some(sink) = sink.as_ref().filter(|_| terminator.outlives()) {
             sink.send_answered();
         }
-        let agent = meta.agent;
+        let (agent, queries) = (meta.agent, query_input(&meta, terminator.as_ref(), &input));
         let feed = self.observer.get().cloned();
         // Claimed before the pump starts, so the feed hears the first byte,
         // and before the handle reaches the view.
@@ -686,6 +935,7 @@ impl SessionManager {
             .as_ref()
             .and_then(|feed| feed.attach(id, &meta, terminator.probe_root()));
         let control = Arc::new(SessionControl {
+            status: status_of(observed.as_deref(), kept),
             observed,
             screen: Mutex::new(screen::ScreenHistory::new(size)),
             desktop: Mutex::new(DesktopControl {
@@ -720,6 +970,7 @@ impl SessionManager {
                         input,
                         control: Arc::clone(&control),
                         meta: meta.clone(),
+                        project: SessionProject::new(&meta, kept),
                         terminator: Arc::downgrade(&terminator),
                     },
                 );
@@ -730,6 +981,7 @@ impl SessionManager {
         }
 
         let mut pump = Pump {
+            queries,
             view_requests,
             id,
             meta,
@@ -752,7 +1004,7 @@ impl SessionManager {
             last_flush: None,
             closing: false,
             transfer,
-            awaiting_tap: agent && !kept,
+            agent_tap: AgentTap::at_start(agent && !kept),
         };
         let close = Close {
             registry: Arc::clone(&self.sessions),
@@ -907,14 +1159,15 @@ impl SessionManager {
         text: String,
         check: (crate::ports::BeginWrite, crate::ports::ReportWrite),
         complete: Option<crate::ports::ReportComplete>,
+        at_once: bool,
     ) -> Result<bool, SessionError> {
         let interrupt = text.contains(char::from(3));
         let line = text.bytes().any(|b| SUBMITS.contains(&b));
         // Scanned before the lock; reported once the text is admitted.
-        let lines = permit
+        let (lines, suspend) = permit
             .observed
             .as_ref()
-            .map_or(0, |feed| feed.submits(text.as_bytes()));
+            .map_or((0, false), |feed| feed.scan_input(text.as_bytes()));
         let sessions = lock(&self.sessions);
         let entry = sessions.get(&id).ok_or(SessionError::NotFound(id))?;
         entry.check_controller(InputSource::Desktop)?;
@@ -925,11 +1178,14 @@ impl SessionManager {
             if entry.input.is_closed() {
                 return Err(SessionError::NotFound(id));
             }
-            let Some(delivery) = InputDelivery::reserve_with_completion(
-                &entry.control.pending_writes,
-                Some(check),
-                complete,
-            ) else {
+            let pending = &entry.control.pending_writes;
+            let delivery = if at_once {
+                InputDelivery::at_once(pending, check)
+            } else if let Some(delivery) =
+                InputDelivery::reserve_with_completion(pending, Some(check), complete)
+            {
+                delivery
+            } else {
                 return Ok(false);
             };
             if !interrupt {
@@ -938,14 +1194,13 @@ impl SessionManager {
             if line {
                 entry.control.line_sent.store(true, Ordering::Relaxed);
             }
-            let observed = permit.observed.filter(|_| lines > 0);
             permit
                 .permit
                 .send(TerminalInput::Text(text).with_delivery(Some(delivery)));
             // Not under the registry's lock.
             drop(sessions);
-            if let Some(observed) = observed {
-                observed.submitted_lines(lines);
+            if let Some(observed) = permit.observed {
+                observed.accepted_input(lines, suspend);
             }
         }
         Ok(true)
@@ -986,24 +1241,33 @@ impl SessionManager {
     }
 
     /// The last [`PROMPT_TAIL`] bytes of output, and how many came in all.
-    /// O(`PROMPT_TAIL`).
+    /// After a holder's picture they begin with the row its cursor is on, as
+    /// the line the output ends on is the screen's. O(`PROMPT_TAIL`).
     pub fn tail(&self, id: SessionId) -> Result<(Vec<u8>, u64), SessionError> {
         let control = self.control(id)?;
         let recent = lock(&control.recent);
-        Ok((
-            recent.last(PROMPT_TAIL),
-            control.received.load(Ordering::Relaxed),
-        ))
+        let received = control.received.load(Ordering::Relaxed);
+        Ok((recent.prompt_tail(received, PROMPT_TAIL), received))
     }
 
     /// Whether the output after its first `seen` bytes holds a line feed
-    /// or a prompt mark (OSC 133;A), or more of it came than is kept: the
-    /// line the view had when it parsed `seen` bytes may be gone.
+    /// or a prompt mark (OSC 133;A), or more of it came than is kept, or a
+    /// holder's picture replaced the screen: the line the view had when it
+    /// parsed `seen` bytes may be gone.
     /// O(`RECENT_OUTPUT`).
     pub fn moved_on(&self, id: SessionId, seen: u64) -> Result<bool, SessionError> {
         let control = self.control(id)?;
         let recent = lock(&control.recent);
         Ok(recent.moved_on(control.received.load(Ordering::Relaxed), seen))
+    }
+
+    /// Whether a holder's picture, or what a new link of it brought first, is
+    /// not painted to its end yet: the line the output ends on may not be shown.
+    pub fn picture_pending(&self, id: SessionId) -> Result<bool, SessionError> {
+        let sessions = lock(&self.sessions);
+        let entry = sessions.get(&id).ok_or(SessionError::NotFound(id))?;
+        let screen = lock(&entry.control.screen);
+        Ok(entry.picture_pending(&screen))
     }
 
     /// Hold every participating pane's output at one point through the
@@ -1028,20 +1292,31 @@ impl SessionManager {
         let mut outputs = Vec::with_capacity(panes.len());
         for (id, seen) in panes {
             let entry = sessions.get(&id).ok_or(Refusal::Retargeted)?;
+            // Before the ring's lock, which the pump takes first.
+            let (size, painted) = {
+                let screen = lock(&entry.control.screen);
+                (screen.size(), entry.picture_pending(&screen))
+            };
+            // Its last line is the one before the picture until the picture
+            // ends, and the line it shows is recorded with that end.
+            if painted {
+                return Err(Refusal::PromptMoved);
+            }
             let recent = lock(&entry.control.recent);
             if recent.transferring {
                 return Err(Refusal::Transferring);
             }
             let received = entry.control.received.load(Ordering::Relaxed);
             let echo = if id == target { &[][..] } else { source_echo };
-            if seen.is_some_and(|seen| !recent.still_completing(received, seen, echo)) {
+            if seen.is_some_and(|seen| !recent.still_completing(received, seen, echo, size)) {
                 return Err(Refusal::PromptMoved);
             }
-            outputs.push(recent);
+            outputs.push((recent, received));
         }
+        // The line the screen shows now, a picture's too.
         if outputs
             .iter()
-            .any(|recent| at_secret_prompt(&recent.last(PROMPT_TAIL)))
+            .any(|(recent, received)| at_secret_prompt(&recent.prompt_tail(*received, PROMPT_TAIL)))
         {
             return Err(Refusal::SecretPrompt);
         }
@@ -1144,12 +1419,24 @@ impl SessionManager {
     /// Puts `tap` in the session's `kind` slot, or takes it off with
     /// `None`, returning the one it replaces; that one hears nothing more
     /// but is not ended, which is the caller's to do, except an outputs
-    /// tap, which is ended here. The other slots are left alone.
+    /// tap, which is ended here. The other slots are left alone. An agent's
+    /// tap hears the status changes pending now from the pump, between two
+    /// batches, so none comes before the bytes of a batch it hears.
     pub fn set_tap(
         &self,
         id: SessionId,
         kind: TapKind,
         tap: Option<Arc<dyn OutputTap>>,
+    ) -> Result<Option<Arc<dyn OutputTap>>, SessionError> {
+        self.install_tap(id, kind, tap, None)
+    }
+
+    pub(crate) fn install_tap(
+        &self,
+        id: SessionId,
+        kind: TapKind,
+        tap: Option<Arc<dyn OutputTap>>,
+        reader: Option<tokio::task::JoinHandle<()>>,
     ) -> Result<Option<Arc<dyn OutputTap>>, SessionError> {
         let control = self.control(id)?;
         let mut taps = lock(&control.tap.0);
@@ -1158,6 +1445,7 @@ impl SessionManager {
         }
         let replaced = std::mem::replace(taps.slot(kind), tap);
         if matches!(kind, TapKind::Agent) {
+            taps.agent_reader = reader;
             // After the tap is in place, under the lock, so what the pump
             // reads next is tapped from its first byte.
             control.agent_tap_set.notify_one();
@@ -1212,6 +1500,28 @@ impl SessionManager {
         let _ = tokio::time::timeout(RELEASE_WAIT, ended).await;
     }
 
+    /// Ends the sessions opened from saved host `host`, and waits as
+    /// [`close_and_wait`](Self::close_and_wait) does. Before the host's
+    /// holders are told to end what they keep there, so that each session
+    /// knows its end was asked for. They stay listed until their tabs close.
+    pub async fn close_opened_from(&self, host: &tauminus_domain::HostId) {
+        let ending: Vec<_> = {
+            let sessions = lock(&self.sessions);
+            let from = |entry: &&SessionEntry| entry.meta.opened_from.as_ref() == Some(host);
+            let controls = sessions.values().filter(from);
+            controls.map(|entry| Arc::clone(&entry.control)).collect()
+        };
+        for control in &ending {
+            control.closed.notify_one();
+        }
+        let ended = async {
+            for control in &ending {
+                control.released().await;
+            }
+        };
+        let _ = tokio::time::timeout(RELEASE_WAIT, ended).await;
+    }
+
     /// Ends the session and waits up to [`RELEASE_WAIT`] for its pump to finish.
     ///
     /// # Errors
@@ -1228,11 +1538,60 @@ impl SessionManager {
         Ok(())
     }
 
+    /// The session's OSC 7501 scanner and records.
+    ///
+    /// # Errors
+    /// [`SessionError::NotFound`].
+    pub fn status(&self, id: SessionId) -> Result<Arc<PaneStatus>, SessionError> {
+        Ok(Arc::clone(&self.control(id)?.status))
+    }
+
     pub fn meta(&self, id: SessionId) -> Result<SessionMeta, SessionError> {
         lock(&self.sessions)
             .get(&id)
             .map(|entry| entry.meta.clone())
             .ok_or(SessionError::NotFound(id))
+    }
+
+    /// Remember where the terminal was opened for as long as it runs.
+    pub fn set_project(&self, id: SessionId, project: impl Into<Option<ProjectId>>) {
+        if let Some(entry) = lock(&self.sessions).get_mut(&id) {
+            let project = project.into();
+            if let SessionProject::AwaitingTab(waiting) = &entry.project {
+                let _ = waiting.send(project.clone());
+            } else if project.is_none() {
+                return;
+            }
+            entry.project = SessionProject::Known(project);
+        }
+    }
+
+    /// A kept shell learns its project from its tab. Closing the shell
+    /// while the tab is still missing ends the wait with an error.
+    pub async fn notice_project(&self, id: SessionId) -> Result<Option<ProjectId>, SessionError> {
+        let mut pending = {
+            let sessions = lock(&self.sessions);
+            let Some(entry) = sessions.get(&id) else {
+                return Ok(None);
+            };
+            match &entry.project {
+                SessionProject::Known(project) => return Ok(project.clone()),
+                SessionProject::AwaitingTab(pending) => pending.subscribe(),
+            }
+        };
+        pending
+            .changed()
+            .await
+            .map_err(|_| SessionError::NotFound(id))?;
+        Ok(pending.borrow().clone())
+    }
+
+    #[must_use]
+    pub fn project(&self, id: SessionId) -> Option<ProjectId> {
+        match &lock(&self.sessions).get(&id)?.project {
+            SessionProject::Known(project) => project.clone(),
+            SessionProject::AwaitingTab(_) => None,
+        }
     }
 
     pub fn open_count(&self) -> usize {
@@ -1337,22 +1696,31 @@ impl SessionManager {
             return Ok(());
         };
         // Scanned outside the registry's lock, and only for an observed pane.
-        let observed = observed.and_then(|feed| {
-            let lines = feed.submits(typed);
-            (lines > 0).then_some((feed, lines))
-        });
+        let (lines, suspend) = observed
+            .as_ref()
+            .map_or((0, false), |feed| feed.scan_input(typed));
         input
             .send(message.with_delivery(Some(delivery)))
             .await
             .map_err(|_| SessionError::NotFound(id))?;
-        if let Some((observed, lines)) = observed {
-            observed.submitted_lines(lines);
+        if let Some(observed) = observed {
+            observed.accepted_input(lines, suspend);
         }
         Ok(())
     }
 }
 
 impl SessionControl {
+    /// Apply a submission once, before the next output or a reader that
+    /// starts before any output arrives.
+    fn screen_after_input(&self) -> MutexGuard<'_, screen::ScreenHistory> {
+        let mut screen = lock(&self.screen);
+        if self.line_sent.swap(false, Ordering::Relaxed) {
+            screen.line_sent();
+        }
+        screen
+    }
+
     /// Waits until the session's pump ended.
     async fn released(&self) {
         loop {
@@ -1368,6 +1736,23 @@ impl SessionControl {
         let taps = lock(&self.tap.0).all();
         for tap in taps.into_iter().flatten() {
             tap.resize(size);
+        }
+        if let Some(reader) = self.screen_reader() {
+            reader.resize(size);
+        }
+    }
+
+    /// The observer's reader of the screen, of an observed pane.
+    fn screen_reader(&self) -> Option<Arc<dyn OutputTap>> {
+        self.observed.as_ref()?.screen().reader()
+    }
+
+    /// Waits until the observer asks for a reader; forever for a pane it does
+    /// not observe.
+    async fn reader_asked(&self) {
+        match &self.observed {
+            Some(observed) => observed.screen().asked().await,
+            None => std::future::pending().await,
         }
     }
 }
@@ -1439,6 +1824,29 @@ fn new_id() -> SessionId {
     SessionId::new((half(0) << 64) | half(1))
 }
 
+/// The observed pane's records, which its feed fills, else records of the
+/// session's own.
+/// `kept`: a session from before this run of the app, which its first
+/// picture restores.
+fn status_of(observed: Option<&crate::observer::feed::PaneFeed>, kept: bool) -> Arc<PaneStatus> {
+    let status = observed.map_or_else(Arc::default, |feed| Arc::clone(feed.status()));
+    status.await_restore(kept);
+    status
+}
+
+/// Where the status query of a session is answered: a local or SSH terminal,
+/// which says so that it reads OSC 7501. A holder answers for its own. Telnet,
+/// serial and Mosh may have no terminal program at the other end, so no byte
+/// goes there. Weak, so it never keeps the stream open.
+fn query_input(
+    meta: &SessionMeta,
+    terminator: &dyn Terminator,
+    input: &mpsc::Sender<TerminalInput>,
+) -> Option<mpsc::WeakSender<TerminalInput>> {
+    use tauminus_domain::SessionKind::{Local, Ssh};
+    (matches!(meta.kind, Local | Ssh) && !terminator.outlives()).then(|| input.downgrade())
+}
+
 /// What to do once a session's stream ended.
 struct Close {
     registry: Arc<Mutex<HashMap<SessionId, SessionEntry>>>,
@@ -1455,20 +1863,40 @@ impl Close {
         let id = pump.id;
         // Whoever follows the stream hears of its end even when no view does.
         if let Some(follower) = &self.follower {
+            if !pump.closing && !end.lost {
+                pump.drain_agent().await;
+            }
+            // Only a failure nobody asked for: not a close, not a lost link.
+            if let Some(cause) = end.failure().filter(|_| !pump.closing) {
+                follower.failed(cause);
+            }
             follower.ended(end.lost);
         }
         // Taken out first: `end` may take a while to write its last lines.
-        let taps = {
+        // An agent's tap set after the pump stopped had nobody to hand it the
+        // changes the records hold; with no batch to come, it hears them here.
+        let (taps, pending) = {
             let mut taps = lock(&pump.control.tap.0);
             taps.ended = true;
-            [
+            let pending = taps
+                .agent
+                .clone()
+                .filter(|_| pump.control.status.records().has_pending());
+            let all = [
                 taps.recording.take(),
                 taps.agent.take(),
                 taps.outputs.take(),
-            ]
+            ];
+            (all, pending)
         };
+        if let Some(agent) = pending {
+            agent.reported();
+        }
         for tap in taps.into_iter().flatten() {
             tap.end();
+        }
+        if let Some(observed) = &pump.control.observed {
+            observed.screen().end();
         }
         if let Some(feed) = &self.feed {
             feed.ended(id, pump.meta.kind);
@@ -1505,6 +1933,8 @@ impl Close {
 /// Moves one session's output from the stream to the view, and into the
 /// screen model whether or not there is one.
 struct Pump {
+    /// Where the status query is answered (see [`query_input`]).
+    queries: Option<mpsc::WeakSender<TerminalInput>>,
     view_requests: mpsc::Receiver<ViewRequest>,
     id: SessionId,
     meta: SessionMeta,
@@ -1530,9 +1960,27 @@ struct Pump {
     closing: bool,
     /// File transfers, where the session can carry one.
     transfer: Option<transfer::Transfer>,
+    agent_tap: AgentTap,
+}
+
+/// Where an agent's screen model's tap stands, for the pump.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgentTap {
     /// An agent's session holds its output until its screen model's tap is
     /// in, or [`AGENT_TAP_WAIT`] passed, or the session closed.
-    awaiting_tap: bool,
+    Awaited,
+    /// The tap came while a picture was being painted, so it heard only
+    /// part of it: it gets the whole screen at the picture's end.
+    Unpainted,
+    /// Neither.
+    Ready,
+}
+
+impl AgentTap {
+    /// As a session starts: an agent's new session awaits its tap.
+    const fn at_start(awaited: bool) -> Self {
+        if awaited { Self::Awaited } else { Self::Ready }
+    }
 }
 
 enum Step {
@@ -1566,6 +2014,17 @@ impl Pump {
         }
     }
 
+    fn begin_close(&mut self) {
+        self.closing = true;
+        if self.agent_tap == AgentTap::Awaited {
+            self.agent_tap = AgentTap::Ready;
+        }
+        if let Some(reader) = lock(&self.control.tap.0).agent_reader.take() {
+            reader.abort();
+        }
+        self.terminator.terminate();
+    }
+
     /// Runs until the stream ends, and says how it did.
     async fn run(&mut self) -> SessionEnd {
         // One timer, re-armed with `reset`, instead of a new future per loop.
@@ -1585,19 +2044,17 @@ impl Pump {
             let step = tokio::select! {
                 biased;
                 () = self.control.closed.notified(), if !self.closing => {
-                    self.closing = true;
-                    self.awaiting_tap = false;
-                    self.terminator.terminate();
+                    self.begin_close();
                     grace.as_mut().reset(Instant::now() + self.closing_wait());
                     Step::Continue
                 }
-                () = self.control.agent_tap_set.notified(), if self.awaiting_tap => {
-                    self.awaiting_tap = false;
+                () = self.control.agent_tap_set.notified() => {
+                    self.agent_tap_set();
                     Step::Continue
                 }
-                () = &mut tap_wait, if self.awaiting_tap => {
+                () = &mut tap_wait, if self.agent_tap == AgentTap::Awaited => {
                     warn!(id = %self.id, "no screen model tap came; showing the output");
-                    self.awaiting_tap = false;
+                    self.agent_tap = AgentTap::Ready;
                     Step::Continue
                 }
                 () = &mut grace, if self.closing => {
@@ -1641,6 +2098,7 @@ impl Pump {
                     self.acked();
                     Step::Continue
                 }
+                () = self.control.reader_asked() => self.start_reader(),
                 () = &mut timer, if timer_armed => {
                     timer_armed = false;
                     self.flush();
@@ -1649,7 +2107,7 @@ impl Pump {
                 // While paused, events stay in the bounded channel. The adapter's
                 // reader then blocks, and the remote process blocks on its
                 // terminal write.
-                event = self.events.recv(), if self.accepting() && !self.awaiting_tap => {
+                event = self.events.recv(), if self.accepting() && self.agent_tap != AgentTap::Awaited => {
                     let step = self.absorb_burst(event);
                     self.rearm(idle.as_mut());
                     if !matches!(step, Step::Stop(_)) && !self.batcher.is_empty() {
@@ -1670,6 +2128,29 @@ impl Pump {
                 Step::Stop(end) => return end,
             }
         }
+    }
+
+    /// Makes the reader the observer asked for, from the screen as it is now.
+    fn start_reader(&mut self) -> Step {
+        let Some(observed) = self.control.observed.clone() else {
+            return Step::Continue;
+        };
+        // Half a picture is no screen: the request waits for its end.
+        if lock(&self.control.screen).painting() {
+            return Step::Continue;
+        }
+        let Some((number, make)) = observed.screen().take_wanted() else {
+            return Step::Continue;
+        };
+        // The screen has every byte received, a batch not yet sent included:
+        // it goes out first, so the reader hears none of it again.
+        self.flush();
+        let checkpoint = self.control.screen_after_input().checkpoint();
+        // A screen the model cannot draw: the request is dropped with `make`.
+        if let Ok(checkpoint) = checkpoint {
+            observed.screen().install(number, make(checkpoint));
+        }
+        Step::Continue
     }
 
     /// Takes the user's answer to the offer: what the view shows next.
@@ -1769,21 +2250,38 @@ impl Pump {
     fn absorb_burst(&mut self, first: Option<TerminalEvent>) -> Step {
         let mut next = first;
         let mut left = MAX_BURST;
-        loop {
+        let end = loop {
             left = left.saturating_sub(MIN_BURST_STEP);
             match next {
                 Some(TerminalEvent::Output(chunk)) => {
                     left = left.saturating_sub(chunk.len());
+                    self.control.status.live_output();
                     self.absorb_output(chunk);
                 }
-                Some(TerminalEvent::Exited { code }) => {
-                    return self.finish(SessionEnd { code, lost: false });
+                Some(TerminalEvent::Exited { code, signal }) => {
+                    // A process wait and its final read can queue in either order.
+                    if self.meta.agent && !self.closing {
+                        self.events.close();
+                        while let Ok(event) = self.events.try_recv() {
+                            self.terminator.taken();
+                            let TerminalEvent::Output(chunk) = event else {
+                                break;
+                            };
+                            self.control.status.live_output();
+                            self.absorb_output(chunk);
+                        }
+                    }
+                    break SessionEnd {
+                        code,
+                        signal,
+                        lost: false,
+                    };
                 }
                 Some(TerminalEvent::Lost) => {
-                    return self.finish(SessionEnd {
-                        code: None,
+                    break SessionEnd {
                         lost: true,
-                    });
+                        ..SessionEnd::default()
+                    };
                 }
                 // In order with the output: the screen before it goes first.
                 Some(TerminalEvent::Resized(size)) => self.screen_boundary(size),
@@ -1792,6 +2290,9 @@ impl Pump {
                     // What came before it is seen before it.
                     self.flush();
                     self.control.away.store(away, Ordering::Relaxed);
+                    if let Some(observed) = &self.control.observed {
+                        observed.link(!away);
+                    }
                     // A password sent meanwhile may not have arrived.
                     self.control.filled_at.store(0, Ordering::Relaxed);
                     if let Some(view) = &self.view {
@@ -1800,8 +2301,10 @@ impl Pump {
                 }
                 // No exit report (a close, or the stream is gone): the pane shows the session
                 // as closed, as it did for an exit without a status.
-                Some(TerminalEvent::Closed) | None => return self.finish(SessionEnd::default()),
+                Some(TerminalEvent::Closed) => break SessionEnd::default(),
+                None => return self.finish(SessionEnd::default()),
             }
+            self.terminator.taken();
             if !self.accepting() {
                 return Step::Continue;
             }
@@ -1813,7 +2316,10 @@ impl Pump {
                 Err(TryRecvError::Empty) => return Step::Continue,
                 Err(TryRecvError::Disconnected) => None,
             };
-        }
+        };
+        let step = self.finish(end);
+        self.terminator.taken();
+        step
     }
 
     /// Paints the screen model alone, and then the view from it. What a held
@@ -1828,12 +2334,25 @@ impl Pump {
         if let Some(observed) = &self.control.observed {
             observed.repaint(&paint);
         }
+        // The taps hear the picture as it comes; its end below, once the
+        // records took its reports.
+        if !matches!(paint, Repaint::End { .. }) {
+            let taps = lock(&self.control.tap.0).all();
+            for tap in taps.into_iter().flatten() {
+                tap.repaint(&paint);
+            }
+        }
         match paint {
             Repaint::Start { fresh } => {
                 self.flush();
+                self.redrawn();
+                self.control.status.repaint_start();
                 // The view waits for the whole picture.
                 self.desktop_gapped = true;
                 lock(&self.control.screen).start_repaint(fresh);
+                if let Some(reader) = self.control.screen_reader() {
+                    reader.hold(ReaderHold::Repaint, true);
+                }
             }
             Repaint::Rows(bytes) => {
                 let mut screen = lock(&self.control.screen);
@@ -1841,15 +2360,145 @@ impl Pump {
                     screen.paint_row(bytes);
                 }
             }
-            Repaint::Bytes(bytes) => lock(&self.control.screen).paint_screen(&bytes),
+            Repaint::Bytes(bytes) => {
+                let text = self.control.observed.is_none();
+                self.control.status.repaint(&bytes, text);
+                lock(&self.control.screen).paint_screen(&bytes);
+            }
             Repaint::End { same } => {
+                // Output that came before the picture is read before it
+                // takes the records' place.
+                self.flush();
+                self.redrawn();
+                // A report cut off where output was lost is never finished;
+                // with all of it here a split one still joins.
+                if !same {
+                    self.control.status.output_resumed();
+                }
+                // A registering agent either finds the changes pending or
+                // is in this snapshot. Call the taps outside both locks.
+                let (taps, notified) = {
+                    let taps = lock(&self.control.tap.0);
+                    (taps.all(), self.control.status.repaint_end())
+                };
+                if notified && let Some(observed) = &self.control.observed {
+                    observed.reported();
+                }
+                // The picture's end first: a screen model reads the picture
+                // before the reports it brought count. An agent's tap that
+                // came during the picture missed its start, and hears the
+                // whole screen once it is painted.
+                let unpainted = self.agent_tap == AgentTap::Unpainted;
+                if unpainted {
+                    self.agent_tap = AgentTap::Ready;
+                }
+                let [recording, agent, outputs] = taps;
+                let agent = agent.filter(|_| !unpainted);
+                for tap in [recording, agent, outputs].into_iter().flatten() {
+                    tap.repaint(&Repaint::End { same });
+                    if notified {
+                        tap.reported();
+                    }
+                }
+                // The same picture again leaves the reader where it was; for
+                // another one it stays held until it is replaced.
+                if let Some(reader) = self.control.screen_reader() {
+                    if same {
+                        reader.hold(ReaderHold::Repaint, false);
+                    } else {
+                        reader.repainted();
+                    }
+                }
                 self.drop_gone_view();
                 let watched = self.view.is_some();
-                let snapshot = lock(&self.control.screen).end_repaint(same, watched);
+                let snapshot = {
+                    let mut screen = lock(&self.control.screen);
+                    let snapshot = screen.end_repaint(same, watched);
+                    // Under the same lock: a write that finds the picture
+                    // over finds the line it shows.
+                    if !same {
+                        self.pictured(&mut screen);
+                    }
+                    snapshot
+                };
+                if unpainted {
+                    self.show_agent_the_screen();
+                    self.report_pending();
+                }
                 // Without a view the next one asks for the picture itself.
                 let _ = self.show_checkpoint(snapshot);
+                // A reader asked for meanwhile starts from the whole picture.
+                self.start_reader();
             }
         }
+    }
+
+    /// An agent's tap was set: it hears the screen, now or at the end of
+    /// the picture being painted, then the changes the records hold.
+    fn agent_tap_set(&mut self) {
+        if lock(&self.control.screen).painting() {
+            self.agent_tap = AgentTap::Unpainted;
+        } else {
+            self.agent_tap = AgentTap::Ready;
+            self.show_agent_the_screen();
+        }
+        self.report_pending();
+    }
+
+    /// An agent's tap that was just set hears the whole screen as a
+    /// picture, which carries the changes the records hold, so it reads a
+    /// prompt the screen shows before any report and whether or not a
+    /// restore painted the screen before it came. A screen the session
+    /// cannot give is lost to it. A session that has shown nothing yet has
+    /// nothing to give: its tap reads its first output as it comes.
+    fn show_agent_the_screen(&self) {
+        let blank = self.control.received.load(Ordering::Relaxed) == 0
+            && lock(&self.control.recent).redrawn.is_none();
+        let Some(agent) = lock(&self.control.tap.0).agent.clone().filter(|_| !blank) else {
+            return;
+        };
+        let snapshot = lock(&self.control.screen).snapshot();
+        match snapshot {
+            Ok(snapshot) => {
+                agent.repaint(&Repaint::Start { fresh: true });
+                agent.repaint(&Repaint::Bytes(snapshot.contents.into_bytes()));
+                agent.repaint(&Repaint::End { same: false });
+            }
+            Err(error) => {
+                warn!(id = %self.id, %error, "the agent's tap cannot be given the screen");
+                agent.missed();
+            }
+        }
+    }
+
+    /// An agent's tap was set: it hears the changes the records hold. Here,
+    /// between batches, they are all of batches the tap did not hear; taken
+    /// while a batch is tapped, its own changes would come before its bytes.
+    fn report_pending(&self) {
+        let agent = {
+            let taps = lock(&self.control.tap.0);
+            taps.agent
+                .clone()
+                .filter(|_| self.control.status.records().has_pending())
+        };
+        if let Some(agent) = agent {
+            agent.reported();
+        }
+    }
+
+    /// The screen changed by other than the output so far.
+    fn redrawn(&self) {
+        let mut recent = lock(&self.control.recent);
+        recent.redrawn = Some(self.control.received.load(Ordering::Relaxed));
+    }
+
+    /// A picture showed a screen the output did not draw: what was decided on
+    /// the line before it holds no more, and its cursor's row is the line.
+    fn pictured(&self, screen: &mut screen::ScreenHistory) {
+        let line = screen.cursor_line();
+        let mut recent = lock(&self.control.recent);
+        let at = self.control.received.load(Ordering::Relaxed);
+        recent.pictured = Some((at, line.into_bytes()));
     }
 
     fn absorb_output(&mut self, chunk: Vec<u8>) {
@@ -1906,10 +2555,7 @@ impl Pump {
             }
         }
         {
-            let mut screen = lock(&self.control.screen);
-            if self.control.line_sent.load(Ordering::Relaxed) {
-                screen.line_sent();
-            }
+            let mut screen = self.control.screen_after_input();
             for bytes in chunk.chunks(RECENT_OUTPUT) {
                 screen.output(bytes);
             }
@@ -1942,12 +2588,29 @@ impl Pump {
     /// screen model and the keeping of commands' output. O(1) under the
     /// lock; the taps run outside it.
     fn tap(&self, batch: &[u8]) {
+        // The records first: the screen model takes a batch's status changes
+        // with the batch.
+        let asked = match &self.control.observed {
+            Some(observed) => observed.output(batch),
+            None => self.control.status.output(batch),
+        };
         let taps = lock(&self.control.tap.0).all();
         for tap in taps.into_iter().flatten() {
             tap.output(batch);
         }
-        if let Some(observed) = &self.control.observed {
-            observed.output(batch);
+        if let Some(reader) = self.control.screen_reader() {
+            reader.output(batch);
+        }
+        if asked {
+            self.answer_query();
+        }
+    }
+
+    /// One answer for a batch that asked, never waiting: a program that
+    /// does not read its input loses it.
+    fn answer_query(&self) {
+        if let Some(input) = self.queries.as_ref().and_then(mpsc::WeakSender::upgrade) {
+            let _ = input.try_send(TerminalInput::Data(QUERY_ANSWER.to_vec()));
         }
     }
 
@@ -1989,7 +2652,12 @@ impl Pump {
             }
             self.flush_desktop_backlog();
         }
+        let resized = lock(&self.control.screen).size() != size;
         lock(&self.control.screen).resize(size);
+        // A blank screen is the same at any size.
+        if resized && self.control.received.load(Ordering::Relaxed) > 0 {
+            self.redrawn();
+        }
         {
             let mut desktop = lock(&self.control.desktop);
             desktop.grid = size;
@@ -2093,6 +2761,25 @@ impl Pump {
         if self.flow.record_sent(len) == FlowSignal::Pause {
             debug!(id = %self.id, in_flight = self.flow.in_flight(), "output paused");
         }
+    }
+
+    async fn drain_agent(&mut self) {
+        let (agent, reader) = {
+            let mut taps = lock(&self.control.tap.0);
+            let Some(reader) = taps.agent_reader.take() else {
+                return;
+            };
+            (taps.agent.take(), reader)
+        };
+        // Ending the tap closes its worker's queue. Only the worker can
+        // close the signal channel, after its last send has room.
+        if let Some(agent) = agent {
+            if self.control.status.records().has_pending() {
+                agent.reported();
+            }
+            agent.end();
+        }
+        let _ = reader.await;
     }
 
     /// The stream ended: the view gets the rest of the output and how.

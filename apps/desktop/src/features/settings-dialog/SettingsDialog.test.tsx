@@ -1091,9 +1091,7 @@ it("lists one row per installed catalog product and folds the products not found
   await qwen.click();
   const qwenRow = clis.getByRole("listitem").filter({ hasText: "Qwen Code" });
   // What Tauminus reads from it is text in the row, not only a tooltip.
-  await expect
-    .element(qwenRow.getByText("Status from process presence. Not measured for this agent yet."))
-    .toBeVisible();
+  await expect.element(qwenRow.getByText("Status from the terminal screen.")).toBeVisible();
   // One installation reached by two PATH entries stays one row, with both.
   await expect.element(clis.getByText("/usr/bin/qwen", { exact: true })).toBeVisible();
   await expect.element(clis.getByText("/usr/local/bin/qwen", { exact: true })).toBeVisible();

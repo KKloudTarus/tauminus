@@ -1284,7 +1284,11 @@ mod tests {
             product("qwen-code").launch,
             SupportView::Unavailable { .. }
         ));
-        assert_eq!(product("qwen-code").status_sources, None);
+        assert_eq!(
+            product("qwen-code").status_sources,
+            Some(vec![StatusSourceView::Screen])
+        );
+        assert_eq!(product("goose").status_sources, None);
         assert!(matches!(
             &product("auggie").platform,
             SupportView::Unavailable { reason } if reason.contains("WSL")

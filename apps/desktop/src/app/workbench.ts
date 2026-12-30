@@ -235,7 +235,6 @@ export class Workbench {
       stopSettings();
       stopVault();
     };
-    this.windowLifecycle.watchLifecycle(options);
     this.hostActions.watchReview();
     // Under "system" the OS can switch light and dark at any time; the
     // terminals re-read their colors then, as they do for a chosen theme.
@@ -270,6 +269,7 @@ export class Workbench {
       return spec.key && terminal.getStatus().kind !== "exited" ? agentKeyId(spec.key) : null;
     });
     this.agentActivity.watchSessions();
+    this.windowLifecycle.watchLifecycle(options);
     this.workspace.subscribe(() => this.tabs.syncWatched());
     this.terminalTools.watchHistoryPolicy();
     // A closed pane leaves the broadcast. Read from the layout, which
@@ -598,8 +598,12 @@ export class Workbench {
    */
   coverWorkArea(focus: () => boolean): () => void {
     this.#cover = focus;
+    this.agentActivity.coverChanged();
     return () => {
-      if (this.#cover === focus) this.#cover = undefined;
+      if (this.#cover !== focus) return;
+      this.#cover = undefined;
+      // Switching projects can put another editor over the pane in the same render.
+      queueMicrotask(() => this.agentActivity.coverChanged());
     };
   }
 

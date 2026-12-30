@@ -39,13 +39,13 @@ it("announces the Needs input count and keeps a toast above a growing status bar
     </ToastProvider>
   );
   const view = await render(frame(2, ["First action"]));
-  const agents = view.getByRole("button", { name: "Agents, 2 need input" });
+  const agents = view.getByRole("button", { name: "Agents, 2 need attention" });
   expect(agents.element().querySelector(".tm-phone-count")?.textContent).toBe("2");
   await agents.click();
   expect(pick).toHaveBeenCalledWith("Agents");
   await view.rerender(frame(1, ["First action"]));
   await expect
-    .element(view.getByRole("button", { name: "Agents, 1 needs input" }))
+    .element(view.getByRole("button", { name: "Agents, 1 needs attention" }))
     .toBeInTheDocument();
   await view.getByRole("button", { name: "Show notice" }).click();
   await expect.element(view.getByText("Save failed", { exact: true })).toBeVisible();

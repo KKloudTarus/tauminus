@@ -1311,6 +1311,7 @@ pub(crate) async fn host_delete(
     state: State<'_, crate::settings::StateDb>,
     guard: State<'_, crate::guard::GuardState>,
     kept: State<'_, Arc<crate::held::Kept>>,
+    sessions: State<'_, Arc<tauminus_app::SessionManager>>,
     id: String,
 ) -> Result<HostsView, CommandError> {
     let id = HostId::parse(&id).map_err(invalid)?;
@@ -1331,6 +1332,9 @@ pub(crate) async fn host_delete(
         .await;
     if removed {
         if let Some(kept) = kept {
+            // Ended by the app, first: an agent the holder ends there would
+            // otherwise look killed by someone else, and be told Failed.
+            sessions.close_opened_from(&id).await;
             let left = kept.end().await;
             if left > 0 {
                 tracing::warn!(left, "terminals may still run on a deleted host");

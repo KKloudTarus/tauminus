@@ -70,8 +70,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -92,8 +94,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -137,8 +141,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": "opencode",
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": "no hook is known for this agent yet, so screen rules report",
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "state": "available"
       }
@@ -157,8 +163,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": "gemini",
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": "no hook is known for this agent yet, so screen rules report",
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "state": "available"
       }
@@ -179,8 +187,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -201,8 +211,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -223,8 +235,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -245,8 +259,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -311,8 +327,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -334,8 +352,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "unavailable"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -357,8 +377,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -471,8 +493,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -493,8 +517,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -538,8 +564,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": "opencode",
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": "no hook is known for this agent yet, so screen rules report",
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "state": "available"
       }
@@ -558,8 +586,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": "gemini",
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": "no hook is known for this agent yet, so screen rules report",
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "state": "available"
       }
@@ -580,8 +610,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -602,8 +634,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -624,8 +658,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -646,8 +682,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -712,8 +750,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -735,8 +775,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "unavailable"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -758,8 +800,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -875,8 +919,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "limited"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -898,8 +944,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "limited"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -945,8 +993,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "limited"
       },
       "probeGroup": "opencode",
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": "no hook is known for this agent yet, so screen rules report",
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "state": "available"
       }
@@ -966,8 +1016,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "limited"
       },
       "probeGroup": "gemini",
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": "no hook is known for this agent yet, so screen rules report",
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "state": "available"
       }
@@ -989,8 +1041,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "limited"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -1012,8 +1066,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "limited"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -1035,8 +1091,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "limited"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -1058,8 +1116,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "limited"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -1127,8 +1187,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "limited"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -1150,8 +1212,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "limited"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -1174,8 +1238,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "limited"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -1293,8 +1359,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "unavailable"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -1316,8 +1384,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "unavailable"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -1363,8 +1433,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "unavailable"
       },
       "probeGroup": "opencode",
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": "no hook is known for this agent yet, so screen rules report",
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "state": "available"
       }
@@ -1384,8 +1456,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "unavailable"
       },
       "probeGroup": "gemini",
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": "no hook is known for this agent yet, so screen rules report",
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "state": "available"
       }
@@ -1407,8 +1481,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "unavailable"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -1430,8 +1506,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "unavailable"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -1453,8 +1531,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "unavailable"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -1476,8 +1556,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "unavailable"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -1545,8 +1627,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "unavailable"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -1568,8 +1652,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "unavailable"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -1592,8 +1678,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "unavailable"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -1708,8 +1796,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -1730,8 +1820,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -1775,8 +1867,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": "opencode",
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": "no hook is known for this agent yet, so screen rules report",
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "state": "available"
       }
@@ -1795,8 +1889,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": "gemini",
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": "no hook is known for this agent yet, so screen rules report",
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "state": "available"
       }
@@ -1818,8 +1914,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "unavailable"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -1840,8 +1938,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -1862,8 +1962,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -1884,8 +1986,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -1951,8 +2055,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "unavailable"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -1974,8 +2080,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "unavailable"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"
@@ -1997,8 +2105,10 @@ export const AGENT_PRODUCTS: Readonly<
         "state": "available"
       },
       "probeGroup": null,
-      "statusNote": "not measured for this agent yet",
-      "statusSources": null,
+      "statusNote": null,
+      "statusSources": [
+        "screen"
+      ],
       "update": {
         "reason": "Tauminus does not compare this agent with its releases",
         "state": "unavailable"

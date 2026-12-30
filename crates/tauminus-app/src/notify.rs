@@ -261,7 +261,6 @@ mod tests {
             "notify.connection",
             "notify.transfer",
             "notify.input",
-            "notify.interrupted",
             "notify.failed",
             "notify.completed",
         ] {
@@ -281,7 +280,6 @@ mod tests {
         for setting in [
             "notify.input",
             "notify.failed",
-            "notify.interrupted",
             "notify.transfer",
             "notify.connection",
         ] {
