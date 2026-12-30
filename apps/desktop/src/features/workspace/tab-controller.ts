@@ -82,6 +82,7 @@ export class TabController {
 
   /** The tab each project showed last, keyed by host and project. */
   readonly #lastTab = new Map<string, string>();
+  readonly #projectChoiceListeners = new Set<(projectId: string) => void>();
 
   readonly #projects: ProjectsClient | undefined;
 
@@ -128,6 +129,12 @@ export class TabController {
     return { host: first.id, project: null, hostLabel: first.label };
   }
 
+  /** Calls `listener` as a project is selected, before what it shows can take the keyboard. */
+  onProjectChoice(listener: (projectId: string) => void): () => void {
+    this.#projectChoiceListeners.add(listener);
+    return () => this.#projectChoiceListeners.delete(listener);
+  }
+
   /**
    * Selects a project from the host tree: shows the tab it showed last, else
    * its first tab, else marks it picked. A project's tabs are the ones the
@@ -137,6 +144,7 @@ export class TabController {
    * edit. O(P) for P panes.
    */
   selectProject(project: ProjectView, { chosen = true }: { chosen?: boolean } = {}): boolean {
+    for (const listener of this.#projectChoiceListeners) listener(project.id);
     const { tabs } = this.#app.workspace.getSnapshot();
     const mine = tabs.filter((t) => {
       const place = this.tabPlace(t);

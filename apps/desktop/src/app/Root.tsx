@@ -350,6 +350,11 @@ function WorkbenchView({ shell, inspector, editor, stateNotice }: RootProps) {
     if (!editor) return undefined;
     return workspace.onTerminalChoice((projectId) => editor.cancelTabOpen(projectId));
   }, [workspace, editor]);
+  // Selecting a project leaves the keyboard outside its text, also outside that of a file still opening.
+  useLayoutEffect(() => {
+    if (!editor) return undefined;
+    return shell.tabs.onProjectChoice((projectId) => editor.leaveKeyboard(projectId));
+  }, [shell, editor]);
   const projectId = project?.id;
   // Leaving the project, or its file for a terminal, ends an open that still waits.
   useLayoutEffect(() => {

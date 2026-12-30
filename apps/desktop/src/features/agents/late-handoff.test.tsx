@@ -3441,6 +3441,131 @@ describe("the Home project outside the docked Hosts tree with clean notes.txt in
   );
 });
 
+/** Auto save would write a changed file 900 ms after the last key. */
+const PAST_AUTO_SAVE_MS = 1150;
+
+const fileBytes = async (files: FakeProjectFilesClient, path: string) =>
+  new TextDecoder().decode((await openedText(files, path)).bytes);
+
+type NotesInFront = Awaited<ReturnType<typeof notesOverReleaseReview>>;
+
+const plansTab = () => page.getByRole("tab", { name: "plans.txt, file", exact: true });
+
+/** Picks plans.txt while an edit of notes.txt is written; the returned release ends the write. */
+async function plansBehindSave(made: NotesInFront) {
+  const opened = vi.spyOn(made.editor!, "open");
+  onTestFinished(() => opened.mockRestore());
+  const saving = holdFileSave(made.files!);
+  made.view.focus();
+  await userEvent.keyboard("u");
+  await expect.poll(() => saving.save.mock.calls.length, { timeout: 3000 }).toBe(1);
+  await plansTab().click();
+  await waitFor(() => expect(opened).toHaveBeenCalled());
+  return saving.release;
+}
+
+/** Picks plans.txt, whose read or connection lookup ends with the returned release. */
+async function plansBehindHost(made: NotesInFront, waits: "read" | "connection lookup") {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const read = made.files!.read.bind(made.files);
+  const pending =
+    waits === "read"
+      ? vi.spyOn(made.files!, "read").mockImplementation(async (...args) => {
+          await held;
+          return read(...args);
+        })
+      : vi
+          .spyOn(made.inspector!.client, "context")
+          .mockImplementation(() => held.then(() => "test"));
+  onTestFinished(() => pending.mockRestore());
+  await plansTab().click();
+  await waitFor(() => expect(pending).toHaveBeenCalled());
+  return release;
+}
+
+describe("a key right after a project was chosen, with auto save on", () => {
+  it.each(["as they come", "held"] as const)(
+    "in the sheet opened from the text, frames %s, does not edit notes.txt",
+    async (frames) => {
+      expect.hasAssertions();
+      const made = await notesOverReleaseReview(true, false, true, NARROW_WIDTH);
+      made.view.focus();
+      await userEvent.keyboard("{Control>}{Shift>}h{/Shift}{/Control}");
+      await waitFor(() => expect(made.app.getState().navSheet).toBe(true));
+      const row = page.getByRole("treeitem", { name: "Home", exact: true });
+      await expect.element(row).toBeVisible();
+      row.element().focus();
+      await settle();
+      window.tauminusSentToHost = [];
+      const release = frames === "held" ? holdFrames() : undefined;
+      await userEvent.keyboard("{Enter}j");
+      release?.();
+      await waitFor(() => expect(made.app.getState().navSheet).toBe(false));
+      await new Promise((resolve) => setTimeout(resolve, PAST_AUTO_SAVE_MS));
+      expect(await fileBytes(made.files!, "notes.txt")).toBe(made.text);
+      expect(made.view.state.doc.toString()).toBe(made.text);
+      expect(sentToTerminals(made.backend)).toEqual([]);
+      await expect.element(page.getByRole("tab", { name: /^notes\.txt, file/u })).toHaveFocus();
+    },
+  );
+
+  it("in the palette opened from the text, does not edit notes.txt", async () => {
+    expect.hasAssertions();
+    const made = await notesOverReleaseReview(true, false, true);
+    made.view.focus();
+    made.app.setPaletteOpen(true);
+    await page.getByRole("combobox").fill("Home");
+    await expect
+      .element(page.getByRole("option", { name: /^Home\s*\/home\/me on This computer/u }))
+      .toHaveAttribute("aria-selected", "true");
+    window.tauminusSentToHost = [];
+    const release = holdFrames();
+    await userEvent.keyboard("{Enter}j");
+    release();
+    await waitFor(() => expect(made.app.getState().paletteOpen).toBe(false));
+    await new Promise((resolve) => setTimeout(resolve, PAST_AUTO_SAVE_MS));
+    expect(await fileBytes(made.files!, "notes.txt")).toBe(made.text);
+    expect(made.view.state.doc.toString()).toBe(made.text);
+    expect(sentToTerminals(made.backend)).toEqual([]);
+    await expect.element(page.getByRole("tab", { name: /^notes\.txt, file/u })).toHaveFocus();
+  });
+
+  it.each([
+    ["read", "click"],
+    ["read", "Enter"],
+    ["connection lookup", "click"],
+    ["connection lookup", "Enter"],
+    ["save of notes.txt", "click"],
+    ["save of notes.txt", "Enter"],
+  ] as const)(
+    "with plans.txt still waiting for its %s, chosen in Hosts by %s, does not edit plans.txt",
+    async (waits, activation) => {
+      expect.hasAssertions();
+      const made = await notesOverReleaseReview(true, false, true);
+      made.app.tabs.fileTab("home", "plans.txt", "keep");
+      const release = await (waits === "save of notes.txt"
+        ? plansBehindSave(made)
+        : plansBehindHost(made, waits));
+      const row = await chooseHostsRow("project", activation);
+      await expect.element(row).toHaveFocus();
+      release();
+      await expect
+        .element(page.getByRole("textbox", { name: "Edit plans.txt" }))
+        .toHaveTextContent("later plan");
+      await settle();
+      window.tauminusSentToHost = [];
+      await userEvent.keyboard("j");
+      await new Promise((resolve) => setTimeout(resolve, PAST_AUTO_SAVE_MS));
+      expect(await fileBytes(made.files!, "plans.txt")).toBe("later plan\n");
+      expect(sentToTerminals(made.backend)).toEqual([]);
+      await expect.element(row).toHaveFocus();
+    },
+  );
+});
+
 /** A shop terminal with shop's notes.txt in front of it; `away` then shows a Home terminal. */
 async function shopNotesInFront(away: boolean) {
   const made = await notesOverReleaseReview(true);

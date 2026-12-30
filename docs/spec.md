@@ -1031,11 +1031,11 @@ What a session survives (the expected defaults):
   was in front. Selecting the project shows that one again. For a file the
   keyboard stays in the host tree, or goes to the file's tab when the tree
   closes or the project was chosen on Start or in the palette, so the next
-  key does not edit it. One file is open in the editor at a time: picking
-  another file tab opens that file, asking first when the open one has
-  unsaved content. Closing a file tab, or the editor, returns to the session
-  the user was in. Unsaved content asks first. Changing view never loses
-  edits.
+  key does not edit it, also while the file is still opening. One file is
+  open in the editor at a time: picking another file tab opens that file,
+  asking first when the open one has unsaved content. Closing a file tab, or
+  the editor, returns to the session the user was in. Unsaved content asks
+  first. Changing view never loses edits.
 
 ### 11.1 Markdown view and wrapping
 
