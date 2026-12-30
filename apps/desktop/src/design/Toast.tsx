@@ -80,6 +80,7 @@ function ToastItem({ item, dismiss }: { item: Item; dismiss: (id: number) => voi
         label="Dismiss"
         icon={<Close />}
         size="sm"
+        data-for-notice={item.action?.forNotice ? "" : undefined}
         onClick={() => {
           dismiss(id);
           item.onDismiss?.();

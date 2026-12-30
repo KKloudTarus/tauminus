@@ -203,8 +203,12 @@ export function useOpenRow(shell: Workbench, dismiss: (noneNewer: () => boolean)
         );
         return;
       }
-      if (savedWorkspaces.showAgent(key, noneNewer)) {
+      const held = agentActivity.opens(key, () => {
+        if (!savedWorkspaces.showAgent(key, noneNewer)) return false;
         if (noneNewer()) dismiss(noneNewer);
+        return true;
+      });
+      if (held) {
         agentActivity.lookedFor(key, true);
         return;
       }

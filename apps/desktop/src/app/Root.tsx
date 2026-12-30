@@ -446,13 +446,9 @@ function WorkbenchView({ shell, inspector, editor }: RootProps) {
     // Keys that lead to the list of agents and its Retry, or to the offer of Restore session, are
     // for the notice that waits for it. Once that was pressed they lead away from it.
     const forNotice = ({ key, target }: KeyboardEvent) => {
-      const { offersRetry, offersRestore } = shell.agentActivity;
-      if (key === "Tab") return offersRetry || offersRestore;
-      if (!PRESSES.has(key)) return false;
-      return (
-        (offersRetry && within(target, "[data-to-agents]")) ||
-        (offersRestore && within(target, "[data-for-notice]"))
-      );
+      const { agentActivity } = shell;
+      if (key === "Tab") return agentActivity.offersRetry || agentActivity.offersRestore;
+      return PRESSES.has(key) && agentActivity.takesPress(target);
     };
     let pressed: { code: string; outside: boolean; forNotice: boolean } | undefined;
     const noteKey = (event: KeyboardEvent) => {
